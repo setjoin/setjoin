@@ -30,6 +30,8 @@ use crate::xml::{
 
 const MAX_CELLS_ERROR: &str = "cell count";
 
+type ArrayAnchorMap = BTreeMap<CellAddr, Option<CellAddr>>;
+
 fn is_element(node: Node<'_, '_>) -> bool {
     node.is_element()
 }
@@ -617,7 +619,7 @@ fn parse_sheet(
     styles: &StyleTable,
     limits: &Limits,
     total_cells: &mut usize,
-) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
+) -> Result<(BTreeMap<u32, Row>, SheetLayout, ArrayAnchorMap)> {
     let document = parse_xml(xml, part)?;
     let root = document.root_element();
     if root.tag_name().name() != "worksheet" || root.tag_name().namespace() != Some(MAIN_NS) {
@@ -712,7 +714,7 @@ fn parse_sheet(
     }
     let sheet_data =
         sheet_data.ok_or_else(|| Error::Invalid(format!("{part}: missing <sheetData>")))?;
-    let rows = parse_sheet_data(
+    let (rows, array_anchors) = parse_sheet_data(
         sheet_data,
         xml,
         part,
@@ -722,7 +724,7 @@ fn parse_sheet(
         limits,
         total_cells,
     )?;
-    Ok((rows, layout))
+    Ok((rows, layout, array_anchors))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -735,9 +737,10 @@ fn parse_sheet_data(
     styles: &StyleTable,
     limits: &Limits,
     total_cells: &mut usize,
-) -> Result<BTreeMap<u32, Row>> {
+) -> Result<(BTreeMap<u32, Row>, ArrayAnchorMap)> {
     check_no_unqualified_attrs(node, part)?;
     let mut rows: BTreeMap<u32, Row> = BTreeMap::new();
+    let mut array_anchors: BTreeMap<CellAddr, Option<CellAddr>> = BTreeMap::new();
     let mut previous_row = 0u32;
     for row_node in element_children(node) {
         require_main_element(row_node, part)?;
@@ -814,7 +817,7 @@ fn parse_sheet_data(
                     limits.max_cells
                 )));
             }
-            let (column, cell) = parse_cell(
+            let (column, cell, array_ref_end) = parse_cell(
                 cell_node,
                 row_index,
                 &mut previous_column,
@@ -823,6 +826,11 @@ fn parse_sheet_data(
                 shared_strings,
                 styles,
             )?;
+            if let Some(end_opt) = array_ref_end {
+                if let Ok(addr) = CellAddr::new(row_index, column) {
+                    array_anchors.insert(addr, end_opt);
+                }
+            }
             if row.cells.insert(column, cell).is_some() {
                 return Err(Error::Invalid(format!(
                     "{part}: duplicate cell in row {row_index}, column {column}"
@@ -832,7 +840,7 @@ fn parse_sheet_data(
         rows.insert(row_index, row);
     }
     let _ = xml;
-    Ok(rows)
+    Ok((rows, array_anchors))
 }
 
 fn parse_cell(
@@ -843,7 +851,7 @@ fn parse_cell(
     sheet_names: &[String],
     shared_strings: &[String],
     styles: &StyleTable,
-) -> Result<(u32, Cell)> {
+) -> Result<(u32, Cell, Option<Option<CellAddr>>)> {
     if let Some(name) = unexpected_unqualified_attr(cell_node, &["r", "s", "t"]) {
         return Err(Error::Unsupported(format!(
             "{part}: cell attribute {name:?} is outside the supported profile"
@@ -927,7 +935,7 @@ fn parse_cell(
                 "{part}: formula cells with inline strings are not supported"
             )));
         }
-        if let Some(name) = unexpected_unqualified_attr(formula_node, &["t"]) {
+        if let Some(name) = unexpected_unqualified_attr(formula_node, &["t", "ref"]) {
             return Err(Error::Unsupported(format!(
                 "{part}: formula attribute {name:?} is not supported"
             )));
@@ -940,13 +948,58 @@ fn parse_cell(
                 "{part}: namespaced formula attributes are not supported"
             )));
         }
-        if let Some(kind) = attr_value(formula_node, "t") {
-            if kind != "normal" {
+        let kind = attr_value(formula_node, "t");
+        let array_ref_attr = attr_value(formula_node, "ref");
+        let array_anchor_info: Option<Option<CellAddr>> = match kind {
+            None | Some("normal") => {
+                if array_ref_attr.is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "{part}: formula attribute \"ref\" is only supported on t=\"array\" formulas"
+                    )));
+                }
+                None
+            }
+            Some("array") => {
+                let anchor_addr = CellAddr::new(row_index, column)?;
+                let end_opt = match array_ref_attr {
+                    None => None,
+                    Some(reference) => {
+                        let (start_text, end_text) = match reference.split_once(':') {
+                            Some((s, e)) => (s, e),
+                            None => (reference, reference),
+                        };
+                        let start = CellAddr::from_a1(start_text).map_err(|_| {
+                            Error::Invalid(format!(
+                                "{part}: invalid array formula ref {reference:?}"
+                            ))
+                        })?;
+                        let end = CellAddr::from_a1(end_text).map_err(|_| {
+                            Error::Invalid(format!(
+                                "{part}: invalid array formula ref {reference:?}"
+                            ))
+                        })?;
+                        if start.row() > end.row() || start.column() > end.column() {
+                            return Err(Error::Invalid(format!(
+                                "{part}: array formula ref {reference:?} is reversed"
+                            )));
+                        }
+                        if start != anchor_addr {
+                            return Err(Error::Unsupported(format!(
+                                "{part}: array formula ref {reference:?} does not start at anchor {}",
+                                anchor_addr.to_a1()
+                            )));
+                        }
+                        Some(end)
+                    }
+                };
+                Some(end_opt)
+            }
+            Some(other) => {
                 return Err(Error::Unsupported(format!(
-                    "{part}: formula type {kind:?} (shared/array/dataTable) is not supported"
+                    "{part}: formula type {other:?} (shared/dataTable) is not supported"
                 )));
             }
-        }
+        };
         match cell_type {
             None | Some("n") | Some("str") | Some("b") | Some("e") => {}
             Some(other) => {
@@ -988,6 +1041,7 @@ fn parse_cell(
                 cached,
                 style,
             },
+            array_anchor_info,
         ));
     }
 
@@ -1006,6 +1060,7 @@ fn parse_cell(
                 cached: None,
                 style,
             },
+            None,
         ));
     }
 
@@ -1085,6 +1140,7 @@ fn parse_cell(
                 cached: None,
                 style,
             },
+            None,
         ));
     }
 
@@ -1096,6 +1152,7 @@ fn parse_cell(
             cached: None,
             style,
         },
+        None,
     ))
 }
 
@@ -1651,10 +1708,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
 
     let sheet_names: Vec<String> = raw_sheets.iter().map(|sheet| sheet.name.clone()).collect();
     let mut sheets: Vec<Sheet> = Vec::new();
+    let mut array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>> = BTreeMap::new();
     let mut total_cells: usize = 0;
-    for raw in raw_sheets {
+    for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
         let xml = read_part_utf8(&entries, &raw.part)?;
-        let (rows, layout) = parse_sheet(
+        let (rows, layout, sheet_arrays) = parse_sheet(
             &raw.part,
             xml,
             &sheet_names,
@@ -1663,6 +1721,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        for (addr, end_opt) in sheet_arrays {
+            array_anchors.insert((sheet_index, addr), end_opt);
+        }
         sheets.push(Sheet {
             name: raw.name,
             sheet_id: raw.sheet_id,
@@ -1720,7 +1781,10 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         sheet_indexed_metadata,
         drop_caches_on_save: false,
         full_calc_on_load,
-        calc: Default::default(),
+        calc: crate::recalc::CalcState {
+            array_anchors,
+            ..Default::default()
+        },
     })
 }
 
@@ -1877,6 +1941,7 @@ mod tests {
             limits,
             &mut total_cells,
         )
+        .map(|(rows, layout, _)| (rows, layout))
     }
 
     fn parse_sheet_xml(xml: &str) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
@@ -2949,11 +3014,31 @@ mod tests {
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"shared\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/array/dataTable) is not supported",
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"shared\" (shared/dataTable) is not supported",
             ),
             (
-                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\">1</f></c></row>"),
-                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"array\" (shared/array/dataTable) is not supported",
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"dataTable\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula type \"dataTable\" (shared/dataTable) is not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f ref=\"A1:B2\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: formula attribute \"ref\" is only supported on t=\"array\" formulas",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"B2:C3\">1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): xl/worksheets/sheet1.xml: array formula ref \"B2:C3\" does not start at anchor A1",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"B2:A1\">1</f></c></row>"),
+                "invalid spreadsheet package: xl/worksheets/sheet1.xml: array formula ref \"B2:A1\" is reversed",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">Sheet1:Sheet2!A1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): 3D sheet references in formulas are not supported",
+            ),
+            (
+                worksheet_rows("<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">[Book.xlsx]Sheet1!A1</f></c></row>"),
+                "unsupported spreadsheet content (keep the original): external workbook and structured references in formulas are not supported",
             ),
             (
                 worksheet_rows("<row r=\"1\"><c r=\"A1\" t=\"s\"><f>1</f></c></row>"),

@@ -34,6 +34,7 @@ fn write_cell(
     cell: &Cell,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_ref: Option<&str>,
 ) -> Result<()> {
     let mut open = format!("<c r=\"{}\"", address.to_a1());
     if let Some(style) = cell.style {
@@ -62,7 +63,13 @@ fn write_cell(
         }
         out.push_str(&open);
         out.push('>');
-        out.push_str("<f>");
+        if let Some(reference) = array_ref {
+            out.push_str("<f t=\"array\" ref=\"");
+            out.push_str(&escape_attr(reference));
+            out.push_str("\">");
+        } else {
+            out.push_str("<f>");
+        }
         out.push_str(&escape_text(formula));
         out.push_str("</f>");
         match cached {
@@ -143,6 +150,7 @@ fn write_row(
     row: &Row,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_refs: &BTreeMap<CellAddr, String>,
 ) -> Result<()> {
     let open = set_attr(&row.open, "r", &row_index.to_string());
     if row.cells.is_empty() {
@@ -166,7 +174,8 @@ fn write_row(
     for (column, cell) in &row.cells {
         let address = CellAddr::new(row_index, *column)
             .map_err(|error| Error::Invalid(format!("row {row_index} column {column}: {error}")))?;
-        write_cell(out, address, cell, shared_index, write_caches)?;
+        let array_ref = array_refs.get(&address).map(String::as_str);
+        write_cell(out, address, cell, shared_index, write_caches, array_ref)?;
     }
     out.push_str("</row>");
     Ok(())
@@ -205,6 +214,7 @@ fn write_sheet(
     sheet: &Sheet,
     shared_index: &BTreeMap<String, usize>,
     write_caches: bool,
+    array_refs: &BTreeMap<CellAddr, String>,
 ) -> Result<String> {
     let mut out = String::with_capacity(1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
@@ -242,7 +252,14 @@ fn write_sheet(
     } else {
         out.push_str("<sheetData>");
         for (row_index, row) in &sheet.rows {
-            write_row(&mut out, *row_index, row, shared_index, write_caches)?;
+            write_row(
+                &mut out,
+                *row_index,
+                row,
+                shared_index,
+                write_caches,
+                array_refs,
+            )?;
         }
         out.push_str("</sheetData>");
     }
@@ -692,10 +709,37 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     let root_rels = write_root_rels(has_core, has_app);
     let content_types = write_content_types(workbook);
     let mut sheet_xml: Vec<(String, String)> = Vec::new();
-    for sheet in &workbook.sheets {
+    for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
+        let mut array_refs: BTreeMap<CellAddr, String> = BTreeMap::new();
+        // Explicit array-formula anchors preserve `t="array"` metadata (and
+        // their declared range when no live calculation has replaced it).
+        for ((anchor_sheet, anchor), end_opt) in &workbook.calc.array_anchors {
+            if *anchor_sheet != sheet_index {
+                continue;
+            }
+            let reference = match end_opt {
+                Some(end) if *end != *anchor => format!("{}:{}", anchor.to_a1(), end.to_a1()),
+                _ => anchor.to_a1(),
+            };
+            array_refs.insert(*anchor, reference);
+        }
+        // Live computed spill ranges override declared refs with their exact
+        // active extent; blocked anchors fall back to their own cell address.
+        if write_caches {
+            for ((spill_sheet, anchor), range) in &workbook.calc.spill.ranges {
+                if *spill_sheet == sheet_index {
+                    array_refs.insert(*anchor, range.to_a1_ref());
+                }
+            }
+            for (blocked_sheet, anchor) in workbook.calc.spill.blocked.keys() {
+                if *blocked_sheet == sheet_index {
+                    array_refs.insert(*anchor, anchor.to_a1());
+                }
+            }
+        }
         sheet_xml.push((
             sheet.part.clone(),
-            write_sheet(sheet, &shared_index, write_caches)?,
+            write_sheet(sheet, &shared_index, write_caches, &array_refs)?,
         ));
     }
 
@@ -796,7 +840,7 @@ mod tests {
             cached: Some(CellValue::Boolean(false)),
             style: Some(2),
         };
-        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true).expect("bool cache");
+        write_cell(&mut out, addr("B2"), &cached_bool, &shared, true, None).expect("bool cache");
         assert_eq!(
             out,
             "<c r=\"B2\" s=\"2\" t=\"b\"><f>IF(1,TRUE,FALSE)</f><v>0</v></c>"
@@ -809,7 +853,7 @@ mod tests {
             cached: Some(CellValue::Boolean(true)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_true, &shared, true).expect("true cache");
+        write_cell(&mut out, addr("A1"), &cached_true, &shared, true, None).expect("true cache");
         assert_eq!(out, "<c r=\"A1\" t=\"b\"><f>TRUE()</f><v>1</v></c>");
 
         let mut out = String::new();
@@ -819,7 +863,8 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &cached_number, &shared, true).expect("number cache");
+        write_cell(&mut out, addr("A1"), &cached_number, &shared, true, None)
+            .expect("number cache");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f><v>2</v></c>");
 
         let mut out = String::new();
@@ -829,7 +874,7 @@ mod tests {
             cached: Some(CellValue::Text("Hi".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("C3"), &cached_text, &shared, true).expect("text cache");
+        write_cell(&mut out, addr("C3"), &cached_text, &shared, true, None).expect("text cache");
         assert_eq!(out, "<c r=\"C3\" t=\"str\"><f>A1</f><v>Hi</v></c>");
 
         let mut out = String::new();
@@ -839,7 +884,7 @@ mod tests {
             cached: Some(CellValue::Error("#DIV/0!".to_owned())),
             style: None,
         };
-        write_cell(&mut out, addr("D4"), &cached_error, &shared, true).expect("error cache");
+        write_cell(&mut out, addr("D4"), &cached_error, &shared, true, None).expect("error cache");
         assert_eq!(out, "<c r=\"D4\" t=\"e\"><f>1/0</f><v>#DIV/0!</v></c>");
 
         let mut out = String::new();
@@ -849,7 +894,8 @@ mod tests {
             cached: Some(CellValue::Empty),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true).expect("empty cache omitted");
+        write_cell(&mut out, addr("A1"), &empty_cache, &shared, true, None)
+            .expect("empty cache omitted");
         assert_eq!(out, "<c r=\"A1\"><f>1</f></c>");
 
         let mut out = String::new();
@@ -859,7 +905,8 @@ mod tests {
             cached: Some(CellValue::Number(2.0)),
             style: None,
         };
-        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false).expect("caches dropped");
+        write_cell(&mut out, addr("A1"), &dropped_cache, &shared, false, None)
+            .expect("caches dropped");
         assert_eq!(out, "<c r=\"A1\"><f>1+1</f></c>");
 
         let mut out = String::new();
@@ -870,7 +917,7 @@ mod tests {
             cached: Some(CellValue::Date(date)),
             style: None,
         };
-        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true)
+        let error = write_cell(&mut out, addr("A1"), &cached_date, &shared, true, None)
             .expect_err("date cache must fail");
         assert_eq!(
             error.to_string(),
@@ -879,7 +926,7 @@ mod tests {
 
         let mut out = String::new();
         let missing_shared = cell(CellValue::Text("Missing".to_owned()));
-        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true)
+        let error = write_cell(&mut out, addr("A1"), &missing_shared, &shared, true, None)
             .expect_err("missing shared index");
         assert_eq!(
             error.to_string(),
@@ -888,13 +935,13 @@ mod tests {
 
         let mut out = String::new();
         let text = cell(CellValue::Text("Hello".to_owned()));
-        write_cell(&mut out, addr("A1"), &text, &shared, true).expect("shared text");
+        write_cell(&mut out, addr("A1"), &text, &shared, true, None).expect("shared text");
         assert_eq!(out, "<c r=\"A1\" t=\"s\"><v>0</v></c>");
 
         let mut out = String::new();
         let mut empty = cell(CellValue::Empty);
         empty.style = Some(1);
-        write_cell(&mut out, addr("A1"), &empty, &shared, true).expect("empty style");
+        write_cell(&mut out, addr("A1"), &empty, &shared, true, None).expect("empty style");
         assert_eq!(out, "<c r=\"A1\" s=\"1\"/>");
 
         let mut out = String::new();
@@ -904,6 +951,7 @@ mod tests {
             &cell(CellValue::Number(1.5)),
             &shared,
             true,
+            None,
         )
         .expect("number literal");
         assert_eq!(out, "<c r=\"A1\"><v>1.5</v></c>");
@@ -915,6 +963,7 @@ mod tests {
             &cell(CellValue::Date(date)),
             &shared,
             true,
+            None,
         )
         .expect("date literal");
         assert!(out.starts_with("<c r=\"A1\"><v>"));
@@ -927,6 +976,7 @@ mod tests {
             &cell(CellValue::Boolean(true)),
             &shared,
             true,
+            None,
         )
         .expect("bool literal");
         assert_eq!(out, "<c r=\"A1\" t=\"b\"><v>1</v></c>");
@@ -938,6 +988,7 @@ mod tests {
             &cell(CellValue::Error("#N/A".to_owned())),
             &shared,
             true,
+            None,
         )
         .expect("error literal");
         assert_eq!(out, "<c r=\"A1\" t=\"e\"><v>#N/A</v></c>");
@@ -946,6 +997,7 @@ mod tests {
     #[test]
     fn write_row_handles_self_closing_open_and_invalid_positions() {
         let shared = BTreeMap::new();
+        let no_arrays = BTreeMap::new();
 
         let mut out = String::new();
         let mut row = Row {
@@ -953,7 +1005,8 @@ mod tests {
             cells: BTreeMap::new(),
         };
         row.cells.insert(1, cell(CellValue::Number(2.0)));
-        write_row(&mut out, 1, &row, &shared, true).expect("self-closing row with cells");
+        write_row(&mut out, 1, &row, &shared, true, &no_arrays)
+            .expect("self-closing row with cells");
         assert_eq!(out, "<row r=\"1\"><c r=\"A1\"><v>2</v></c></row>");
 
         let mut out = String::new();
@@ -962,7 +1015,7 @@ mod tests {
             cells: BTreeMap::new(),
         };
         row.cells.insert(1, cell(CellValue::Number(3.0)));
-        write_row(&mut out, 1, &row, &shared, true).expect("open row with cells");
+        write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect("open row with cells");
         assert_eq!(out, "<row r=\"1\" ht=\"20\"><c r=\"A1\"><v>3</v></c></row>");
 
         let mut out = String::new();
@@ -970,7 +1023,7 @@ mod tests {
             open: "<row/>".to_owned(),
             cells: BTreeMap::new(),
         };
-        write_row(&mut out, 5, &row, &shared, true).expect("empty self-closing row");
+        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty self-closing row");
         assert_eq!(out, "<row r=\"5\"/>");
 
         let mut out = String::new();
@@ -978,7 +1031,7 @@ mod tests {
             open: "<row ht=\"20\">".to_owned(),
             cells: BTreeMap::new(),
         };
-        write_row(&mut out, 5, &row, &shared, true).expect("empty open row");
+        write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty open row");
         assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
 
         let mut out = String::new();
@@ -987,7 +1040,8 @@ mod tests {
             cells: BTreeMap::new(),
         };
         row.cells.insert(1, cell(CellValue::Empty));
-        let error = write_row(&mut out, 0, &row, &shared, true).expect_err("invalid row");
+        let error =
+            write_row(&mut out, 0, &row, &shared, true, &no_arrays).expect_err("invalid row");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 0 column 1: invalid spreadsheet package: row 0 is outside 1..=1048576"
@@ -999,7 +1053,8 @@ mod tests {
             cells: BTreeMap::new(),
         };
         row.cells.insert(0, cell(CellValue::Empty));
-        let error = write_row(&mut out, 1, &row, &shared, true).expect_err("invalid column");
+        let error =
+            write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect_err("invalid column");
         assert_eq!(
             error.to_string(),
             "invalid spreadsheet package: row 1 column 0: invalid spreadsheet package: column 0 is outside 1..=16384"

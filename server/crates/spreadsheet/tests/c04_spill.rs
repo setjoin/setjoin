@@ -1,0 +1,892 @@
+//! Integration tests for C04 (#1076) dynamic array spill, implicit
+//! intersection, `#SPILL!` obstruction/recovery, dependency propagation and
+//! XLSX round-trip persistence.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
+
+use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, SpillBlockerKind, Workbook};
+use zip::ZipArchive;
+
+fn a1(text: &str) -> CellAddr {
+    CellAddr::from_a1(text).expect("valid A1 address")
+}
+
+fn xlsx_entries(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+    let mut out = BTreeMap::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).expect("entry");
+        let name = entry.name().expect("entry name").into_owned();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).expect("read entry");
+        out.insert(name, data);
+    }
+    out
+}
+
+fn sheet_xml(bytes: &[u8], sheet_num: usize) -> String {
+    let entries = xlsx_entries(bytes);
+    let path = format!("xl/worksheets/sheet{sheet_num}.xml");
+    String::from_utf8(entries[&path].clone()).expect("utf8 sheet xml")
+}
+
+fn replace_zip_entry(bytes: &[u8], target: &str, new_contents: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).expect("open zip");
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::DEFAULT.compression_method(zip::CompressionMethod::Deflated);
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).expect("entry");
+        let name = entry.name().expect("entry name").into_owned();
+        out.start_file(&name, options).expect("start file");
+        if name == target {
+            out.write_all(new_contents).expect("write replaced");
+        } else {
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).expect("read entry");
+            out.write_all(&data).expect("write copied");
+        }
+    }
+    out.finish().expect("finish zip").into_inner()
+}
+
+fn add_merge_cells(bytes: &[u8], merge_xml: &str) -> Vec<u8> {
+    let xml = sheet_xml(bytes, 1);
+    let updated = xml.replace("</worksheet>", &format!("{merge_xml}</worksheet>"));
+    replace_zip_entry(bytes, "xl/worksheets/sheet1.xml", updated.as_bytes())
+}
+
+#[test]
+fn multi_row_col_array_literal_and_range_spill_populate_ghost_cells() {
+    let mut wb = Workbook::with_sheet_name("Spill").expect("wb");
+    wb.set_array_formula(0, a1("A1"), "={1,2,3;4,5,6}")
+        .expect("array literal");
+    wb.set_formula(0, a1("A4"), "=A1:C2*10")
+        .expect("range arithmetic");
+    wb.set_formula(0, a1("A7"), "=-{1,2;3,4}")
+        .expect("unary negate array");
+    wb.set_formula(0, a1("D7"), "={50,100}%")
+        .expect("percent array");
+    wb.set_formula(0, a1("A10"), "={1,2;3,4}+{10,20,30}")
+        .expect("broadcast + mismatch");
+    wb.set_formula(0, a1("D1"), "=\"x\"&{1;2}")
+        .expect("concat array");
+    wb.set_formula(0, a1("E1"), "={1,2}={1,3}")
+        .expect("compare array");
+
+    let report = wb.recalculate().expect("recalc");
+    assert_eq!(report.total_formulas, 7);
+    assert!(!report.has_cycles());
+
+    let range = wb.spill_range(0, a1("A1")).expect("A1 spill range");
+    assert_eq!(range.rows, 2);
+    assert_eq!(range.cols, 3);
+    assert_eq!(range.end, a1("C2"));
+    assert_eq!(range.to_a1_ref(), "A1:C2");
+    assert_eq!(wb.spill_ranges(0).len(), 7);
+    assert_eq!(wb.spill_anchor_of(0, a1("A1")), None);
+    assert!(!wb.is_spilled_cell(0, a1("A1")));
+    assert_eq!(wb.spill_anchor_of(0, a1("C2")), Some(a1("A1")));
+    assert!(wb.is_spilled_cell(0, a1("C2")));
+    assert_eq!(wb.spilled_value(0, a1("B2")), Some(&CellValue::Number(5.0)));
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Number(1.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(6.0))
+    );
+    assert_eq!(
+        wb.evaluate_cell(0, a1("C2")).expect("eval ghost"),
+        CellValue::Number(6.0)
+    );
+    assert!(wb.is_array_formula(0, a1("A1")));
+
+    // Range arithmetic spill (A4:C5).
+    assert_eq!(
+        wb.effective_value(0, a1("A4")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B4")),
+        Some(&CellValue::Number(20.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C5")),
+        Some(&CellValue::Number(60.0))
+    );
+
+    // Unary negate and postfix percent on arrays.
+    assert_eq!(
+        wb.effective_value(0, a1("A7")),
+        Some(&CellValue::Number(-1.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B8")),
+        Some(&CellValue::Number(-4.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D7")),
+        Some(&CellValue::Number(0.5))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("E7")),
+        Some(&CellValue::Number(1.0))
+    );
+
+    // Broadcasting (1x3 across 2 rows) and out-of-bounds mismatch -> #N/A.
+    assert_eq!(
+        wb.effective_value(0, a1("A10")),
+        Some(&CellValue::Number(11.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B10")),
+        Some(&CellValue::Number(22.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C10")),
+        Some(&CellValue::Error("#N/A".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("A11")),
+        Some(&CellValue::Number(13.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C11")),
+        Some(&CellValue::Error("#N/A".to_owned()))
+    );
+
+    // Concatenation and comparisons.
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Text("x1".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D2")),
+        Some(&CellValue::Text("x2".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("E1")),
+        Some(&CellValue::Boolean(true))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("F1")),
+        Some(&CellValue::Boolean(false))
+    );
+}
+
+#[test]
+fn implicit_intersection_operator_covers_vertical_horizontal_2d_and_spill_refs() {
+    let mut wb = Workbook::with_sheet_name("Imp").expect("wb");
+    for (r, v) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
+        wb.set_cell_value(0, CellAddr::new(r, 1).unwrap(), CellValue::Number(v))
+            .expect("col A");
+    }
+    for (c, v) in [(1, 100.0), (2, 200.0), (3, 300.0)] {
+        wb.set_cell_value(0, CellAddr::new(5, c).unwrap(), CellValue::Number(v))
+            .expect("row 5");
+    }
+    // Vertical @ on matching row and out-of-range row.
+    wb.set_formula(0, a1("B2"), "=@A1:A3+5").expect("B2");
+    wb.set_formula(0, a1("B4"), "=@A1:A3").expect("B4 OOB");
+    // Horizontal @ on matching col and out-of-range col.
+    wb.set_formula(0, a1("B6"), "=@A5:C5").expect("B6");
+    wb.set_formula(0, a1("D6"), "=@A5:C5").expect("D6 OOB");
+    // 2D @ -> #VALUE!.
+    wb.set_formula(0, a1("C1"), "=@A1:B3").expect("C1 2D");
+    // Single cell @ and constant array literal @ and empty array @.
+    wb.set_formula(0, a1("C2"), "=@A1").expect("C2 single");
+    wb.set_formula(0, a1("C3"), "=@{7,8,9}").expect("C3 const");
+    wb.set_formula(0, a1("C4"), "=@{}").expect("C4 empty");
+    // @ applied to vertical and horizontal spill ranges.
+    wb.set_formula(0, a1("E1"), "={11;22;33}")
+        .expect("E1 vert spill");
+    wb.set_formula(0, a1("F2"), "=@E1#").expect("F2 vert @#");
+    wb.set_formula(0, a1("F4"), "=@E1#")
+        .expect("F4 vert OOB @#");
+    wb.set_formula(0, a1("A8"), "={41,42,43}")
+        .expect("A8 horiz spill");
+    wb.set_formula(0, a1("B9"), "=@A8#").expect("B9 horiz @#");
+    wb.set_formula(0, a1("D9"), "=@A8#")
+        .expect("D9 horiz OOB @#");
+
+    wb.recalculate().expect("recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("B2")),
+        Some(&CellValue::Number(25.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B4")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B6")),
+        Some(&CellValue::Number(200.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D6")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C1")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C3")),
+        Some(&CellValue::Number(7.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C4")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("F2")),
+        Some(&CellValue::Number(22.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("F4")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B9")),
+        Some(&CellValue::Number(42.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D9")),
+        Some(&CellValue::Error("#VALUE!".to_owned()))
+    );
+}
+
+#[test]
+fn spill_refs_work_same_sheet_cross_sheet_and_in_aggregates() {
+    let mut wb = Workbook::with_sheet_name("My Sheet").expect("wb");
+    wb.add_sheet("Summary").expect("add Summary");
+    wb.set_formula(0, a1("A1"), "={1,2;3,4}").expect("A1");
+    wb.set_formula(0, a1("D1"), "=A1#*2").expect("D1 chain");
+    wb.set_formula(0, a1("D4"), "=SUM($A$1#)").expect("D4 SUM");
+    wb.set_formula(0, a1("D5"), "=AVERAGE(A1#)")
+        .expect("D5 AVG");
+    wb.set_formula(0, a1("D6"), "=COUNT(A1#)")
+        .expect("D6 COUNT");
+    wb.set_formula(0, a1("D7"), "=COUNTA(A1#)")
+        .expect("D7 COUNTA");
+    wb.set_formula(0, a1("D8"), "=MIN(A1#)").expect("D8 MIN");
+    wb.set_formula(0, a1("D9"), "=MAX(A1#)").expect("D9 MAX");
+    wb.set_formula(0, a1("D10"), "=CONCAT(A1#)")
+        .expect("D10 CONCAT");
+    wb.set_formula(0, a1("D11"), "=AND(A1#)").expect("D11 AND");
+    wb.set_formula(0, a1("D12"), "=OR(A1#)").expect("D12 OR");
+    wb.set_cell_value(0, a1("G1"), CellValue::Number(42.0))
+        .expect("G1 scalar");
+    wb.set_formula(0, a1("G2"), "=G1#")
+        .expect("G2 scalar spill ref");
+    wb.set_formula(0, a1("G3"), "=H1#")
+        .expect("G3 empty spill ref");
+    wb.set_formula(1, a1("A1"), "=SUM('My Sheet'!A1#)")
+        .expect("cross-sheet sum");
+    wb.set_formula(1, a1("B1"), "=SUM('My Sheet'!$D$1#)")
+        .expect("cross-sheet chain sum");
+
+    wb.recalculate().expect("recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(2.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("E2")),
+        Some(&CellValue::Number(8.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D4")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D5")),
+        Some(&CellValue::Number(2.5))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D6")),
+        Some(&CellValue::Number(4.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D7")),
+        Some(&CellValue::Number(4.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D8")),
+        Some(&CellValue::Number(1.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D9")),
+        Some(&CellValue::Number(4.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D10")),
+        Some(&CellValue::Text("1234".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D11")),
+        Some(&CellValue::Boolean(true))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D12")),
+        Some(&CellValue::Boolean(true))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("G2")),
+        Some(&CellValue::Number(42.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("G3")),
+        Some(&CellValue::Number(0.0))
+    );
+    assert_eq!(
+        wb.effective_value(1, a1("A1")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        wb.effective_value(1, a1("B1")),
+        Some(&CellValue::Number(20.0))
+    );
+}
+
+#[test]
+fn empty_inputs_empty_array_and_styled_blank_cells_behave_cleanly() {
+    let mut wb = Workbook::with_sheet_name("Empty").expect("wb");
+    wb.set_cell_value(0, a1("A1"), CellValue::Number(7.0))
+        .expect("A1");
+    // B1 and A2 are empty; B2 is formatted blank (must NOT block spill!).
+    let bold = CellFormat::general().with_bold();
+    wb.set_cell_format(0, a1("D1"), &bold)
+        .expect("styled blank");
+    wb.set_formula(0, a1("C1"), "=A1:B2")
+        .expect("range with blanks");
+    wb.set_formula(0, a1("A4"), "={}")
+        .expect("empty array literal");
+    wb.set_formula(0, a1("A5"), "=A10:A10")
+        .expect("single empty range");
+
+    wb.recalculate().expect("recalc");
+    assert_eq!(
+        wb.spill_range(0, a1("C1")).map(|r| (r.rows, r.cols)),
+        Some((2, 2))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C1")),
+        Some(&CellValue::Number(7.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(0.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(0.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D2")),
+        Some(&CellValue::Number(0.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("A4")),
+        Some(&CellValue::Error("#CALC!".to_owned()))
+    );
+    assert!(wb.spill_range(0, a1("A4")).is_none());
+    assert_eq!(
+        wb.effective_value(0, a1("A5")),
+        Some(&CellValue::Number(0.0))
+    );
+}
+
+#[test]
+fn obstructions_report_accurate_diagnostics_without_overwriting_blockers() {
+    let mut wb = Workbook::with_sheet_name("Block").expect("wb");
+    // 1. Occupied by literal value.
+    wb.set_cell_value(0, a1("B2"), CellValue::Text("KEEP".to_owned()))
+        .expect("B2 blocker");
+    wb.set_array_formula(0, a1("A1"), "={1,2;3,4}")
+        .expect("A1 blocked by lit");
+    // 2. Occupied by formula cell.
+    wb.set_formula(0, a1("E1"), "=99")
+        .expect("E1 formula blocker");
+    wb.set_array_formula(0, a1("D1"), "={1,2}")
+        .expect("D1 blocked by formula");
+    // 3. Boundary overflow (col, row, and whole-column range without OOM).
+    wb.set_formula(0, a1("XFD1"), "={1,2}")
+        .expect("col boundary");
+    wb.set_formula(0, a1("A1048576"), "={1;2}")
+        .expect("row boundary");
+    wb.set_formula(0, a1("G2"), "=Z:Z")
+        .expect("whole-col boundary");
+    // 4. Overlap with another live spill range.
+    wb.set_formula(0, a1("J1"), "={1,2;3,4;5,6}")
+        .expect("J1:K3 live");
+    wb.set_formula(0, a1("I2"), "={10,20,30;40,50,60}")
+        .expect("I2:K3 overlaps J1:K3");
+
+    wb.recalculate().expect("recalc");
+    // Literal blocker preserved.
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    let diag = wb.spill_diagnostic(0, a1("A1")).expect("A1 diag");
+    assert_eq!(diag.kind, SpillBlockerKind::Occupied);
+    assert_eq!(diag.blockers, vec![a1("B2")]);
+    assert_eq!(
+        wb.effective_value(0, a1("B2")),
+        Some(&CellValue::Text("KEEP".to_owned()))
+    );
+    assert!(!wb.is_spilled_cell(0, a1("B1")));
+    assert!(!wb.is_spilled_cell(0, a1("A2")));
+
+    // Formula blocker preserved.
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    let d1_diag = wb.spill_diagnostic(0, a1("D1")).expect("D1 diag");
+    assert_eq!(d1_diag.kind, SpillBlockerKind::Occupied);
+    assert_eq!(d1_diag.blockers, vec![a1("E1")]);
+    assert_eq!(
+        wb.effective_value(0, a1("E1")),
+        Some(&CellValue::Number(99.0))
+    );
+
+    // Boundary diagnostics.
+    for addr in [a1("XFD1"), a1("A1048576"), a1("G2")] {
+        assert_eq!(
+            wb.effective_value(0, addr),
+            Some(&CellValue::Error("#SPILL!".to_owned()))
+        );
+        let d = wb.spill_diagnostic(0, addr).expect("boundary diag");
+        assert_eq!(d.kind, SpillBlockerKind::Boundary);
+    }
+
+    // Overlap diagnostic.
+    assert_eq!(wb.spill_range(0, a1("J1")).map(|r| r.end), Some(a1("K3")));
+    assert_eq!(
+        wb.effective_value(0, a1("I2")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    let ov_diag = wb.spill_diagnostic(0, a1("I2")).expect("I2 diag");
+    assert_eq!(ov_diag.kind, SpillBlockerKind::Overlap);
+    assert!(ov_diag.blockers.contains(&a1("J2")));
+
+    // Recover overlap by clearing J1 incrementally.
+    wb.clear_cell(0, a1("J1")).expect("clear J1");
+    wb.recalculate_incremental().expect("recover overlap");
+    assert!(wb.spill_diagnostic(0, a1("I2")).is_none());
+    assert_eq!(wb.spill_range(0, a1("I2")).map(|r| r.end), Some(a1("K3")));
+    assert_eq!(
+        wb.effective_value(0, a1("K3")),
+        Some(&CellValue::Number(60.0))
+    );
+}
+
+#[test]
+fn merged_cell_collision_reports_merged_spill_error_and_preserves_merge() {
+    let base = Workbook::with_sheet_name("Merged").expect("wb");
+    let bytes = add_merge_cells(
+        &base.to_bytes().expect("bytes"),
+        "<mergeCells count=\"1\"><mergeCell ref=\"B2:C3\"/></mergeCells>",
+    );
+    let mut wb = Workbook::from_bytes(&bytes).expect("open merged");
+    wb.set_array_formula(0, a1("A1"), "={1,2;3,4}").expect("A1");
+    wb.recalculate().expect("recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    let diag = wb.spill_diagnostic(0, a1("A1")).expect("merged diag");
+    assert_eq!(diag.kind, SpillBlockerKind::Merged);
+    assert_eq!(diag.blockers, vec![a1("B2")]);
+    assert!(diag.message.contains("merged"));
+    let saved_xml = sheet_xml(&wb.to_bytes().expect("save"), 1);
+    assert!(saved_xml.contains("<mergeCell ref=\"B2:C3\"/>"));
+}
+
+#[test]
+fn clearing_blocker_shrink_expand_and_cross_sheet_dependencies_recover_atomically() {
+    let mut wb = Workbook::with_sheet_name("Main").expect("wb");
+    wb.add_sheet("Other").expect("add Other");
+    wb.set_cell_value(0, a1("B2"), CellValue::Number(999.0))
+        .expect("blocker");
+    wb.set_array_formula(0, a1("A1"), "={1,2;3,4}")
+        .expect("A1 spill");
+    wb.set_formula(1, a1("A1"), "=SUM(Main!A1#)")
+        .expect("cross-sheet A1#");
+    wb.set_formula(0, a1("D1"), "=B2+100")
+        .expect("direct ghost ref");
+
+    wb.recalculate().expect("initial recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(1, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(1099.0))
+    );
+
+    // Clear blocker -> A1 spills, cross-sheet A1# and direct D1 recover!
+    wb.clear_cell(0, a1("B2")).expect("clear blocker");
+    wb.recalculate_incremental().expect("recover");
+    assert!(wb.spill_diagnostic(0, a1("A1")).is_none());
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Number(1.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B2")),
+        Some(&CellValue::Number(4.0))
+    );
+    assert_eq!(
+        wb.effective_value(1, a1("A1")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(104.0))
+    );
+
+    // Shrink A1 from 2x2 to 1x2 -> stale ghosts A2, B2 cleared & dependents updated.
+    wb.set_array_formula(0, a1("A1"), "={5,6}")
+        .expect("shrink A1");
+    wb.recalculate_incremental().expect("shrink recalc");
+    assert_eq!(wb.spill_range(0, a1("A1")).map(|r| r.end), Some(a1("B1")));
+    assert!(!wb.is_spilled_cell(0, a1("A2")));
+    assert!(!wb.is_spilled_cell(0, a1("B2")));
+    assert_eq!(wb.spilled_value(0, a1("B2")), None);
+    assert_eq!(
+        wb.effective_value(1, a1("A1")),
+        Some(&CellValue::Number(11.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(100.0))
+    );
+
+    // Writing into live ghost cell B1 blocks A1 again and clears ghosts.
+    wb.set_cell_value(0, a1("B1"), CellValue::Number(77.0))
+        .expect("block live ghost");
+    wb.recalculate_incremental().expect("re-block");
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert!(!wb.is_spilled_cell(0, a1("B1")));
+    assert_eq!(
+        wb.effective_value(0, a1("B1")),
+        Some(&CellValue::Number(77.0))
+    );
+    assert_eq!(
+        wb.effective_value(1, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+}
+
+#[test]
+fn xlsx_roundtrip_preserves_array_metadata_and_never_trusts_poisoned_caches() {
+    let mut wb = Workbook::with_sheet_name("Data").expect("wb");
+    wb.add_sheet("Out").expect("add Out");
+    wb.set_cell_value(0, a1("B2"), CellValue::Number(50.0))
+        .expect("blocker");
+    wb.set_array_formula(0, a1("A1"), "={1,2;3,4}")
+        .expect("A1 blocked");
+    wb.set_array_formula(0, a1("D1"), "={10,20;30,40}")
+        .expect("D1 live");
+    wb.set_formula(1, a1("A1"), "=SUM(Data!D1#)")
+        .expect("Out A1");
+    wb.recalculate().expect("recalc");
+
+    let saved = wb.to_bytes().expect("save");
+    let xml = sheet_xml(&saved, 1);
+    assert!(
+        xml.contains("<f t=\"array\" ref=\"D1:E2\">{10,20;30,40}</f>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<f t=\"array\" ref=\"A1\">{1,2;3,4}</f>"),
+        "{xml}"
+    );
+    // Ghost cells MUST NOT be emitted as fake literal cells.
+    assert!(
+        !xml.contains("r=\"E1\""),
+        "ghost E1 must not be written: {xml}"
+    );
+    assert!(
+        !xml.contains("r=\"D2\""),
+        "ghost D2 must not be written: {xml}"
+    );
+    assert!(
+        !xml.contains("r=\"E2\""),
+        "ghost E2 must not be written: {xml}"
+    );
+
+    // Poison D1's cached <v> with a bogus number before reopening.
+    let poisoned_xml = xml.replace("<v>10</v>", "<v>999999</v>");
+    let poisoned = replace_zip_entry(&saved, "xl/worksheets/sheet1.xml", poisoned_xml.as_bytes());
+    let mut reopened = Workbook::from_bytes(&poisoned).expect("reopen poisoned");
+    assert!(reopened.is_array_formula(0, a1("D1")));
+    assert_eq!(
+        reopened
+            .evaluate_cell(0, a1("D1"))
+            .expect("eval ignores poison"),
+        CellValue::Number(10.0)
+    );
+    assert_eq!(
+        reopened
+            .evaluate_cell(0, a1("E2"))
+            .expect("eval ghost before recalc"),
+        CellValue::Number(40.0)
+    );
+
+    reopened
+        .recalculate_incremental()
+        .expect("first recalc is full");
+    assert_eq!(
+        reopened.effective_value(0, a1("A1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert_eq!(
+        reopened.spill_diagnostic(0, a1("A1")).map(|d| d.kind),
+        Some(SpillBlockerKind::Occupied)
+    );
+    assert_eq!(
+        reopened.spill_range(0, a1("D1")).map(|r| r.end),
+        Some(a1("E2"))
+    );
+    assert_eq!(
+        reopened.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        reopened.effective_value(0, a1("E2")),
+        Some(&CellValue::Number(40.0))
+    );
+    assert_eq!(
+        reopened.effective_value(1, a1("A1")),
+        Some(&CellValue::Number(100.0))
+    );
+
+    // Unsupported array formula metadata fails safely as Unsupported/Invalid.
+    let bad_3d = xml.replace("{10,20;30,40}", "Data:Out!A1");
+    let err = Workbook::from_bytes(&replace_zip_entry(
+        &saved,
+        "xl/worksheets/sheet1.xml",
+        bad_3d.as_bytes(),
+    ))
+    .expect_err("3D array formula refused");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+}
+
+#[test]
+fn grid_edits_copy_cells_and_sheet_ops_keep_array_metadata_and_spills_consistent() {
+    let mut wb = Workbook::with_sheet_name("Src").expect("wb");
+    wb.set_array_formula(0, a1("A1"), "={1,2;3,4}").expect("A1");
+    wb.set_formula(0, a1("D1"), "=SUM(A1#)").expect("D1");
+    wb.recalculate().expect("recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("D1")),
+        Some(&CellValue::Number(10.0))
+    );
+
+    wb.insert_rows(0, 1, 2).expect("insert 2 rows");
+    assert!(wb.is_array_formula(0, a1("A3")));
+    assert_eq!(
+        wb.cell(0, a1("D3")).and_then(|c| c.formula.as_deref()),
+        Some("SUM(A3#)")
+    );
+    wb.recalculate_incremental().expect("recalc after insert");
+    assert_eq!(wb.spill_range(0, a1("A3")).map(|r| r.end), Some(a1("B4")));
+    assert_eq!(
+        wb.effective_value(0, a1("D3")),
+        Some(&CellValue::Number(10.0))
+    );
+
+    // Copy array formula + spill ref formula down by 5 rows.
+    wb.copy_cells(0, a1("A3"), a1("D3"), 0, a1("A8"))
+        .expect("copy_cells");
+    assert!(wb.is_array_formula(0, a1("A8")));
+    assert_eq!(
+        wb.cell(0, a1("D8")).and_then(|c| c.formula.as_deref()),
+        Some("SUM(A8#)")
+    );
+    wb.recalculate_incremental().expect("recalc after copy");
+    assert_eq!(
+        wb.effective_value(0, a1("D8")),
+        Some(&CellValue::Number(10.0))
+    );
+
+    // Insert & move sheet keeps live spill state aligned.
+    wb.insert_sheet(0, "Prefix").expect("insert sheet");
+    assert_eq!(wb.spill_range(1, a1("A3")).map(|r| r.end), Some(a1("B4")));
+    assert!(wb.is_array_formula(1, a1("A3")));
+    wb.copy_sheet(1, Some("SrcCopy")).expect("copy sheet");
+    assert!(wb.is_array_formula(2, a1("A3")));
+    wb.move_sheet(1, 0).expect("move sheet");
+    assert_eq!(wb.spill_range(0, a1("A3")).map(|r| r.end), Some(a1("B4")));
+    wb.move_sheet(0, 2).expect("move sheet forward");
+    assert_eq!(wb.spill_range(2, a1("A3")).map(|r| r.end), Some(a1("B4")));
+    wb.move_sheet(2, 2).expect("move sheet no-op");
+
+    // Delete & insert columns and delete rows update/remove array anchors cleanly.
+    wb.insert_columns(2, 1, 2).expect("insert 2 cols");
+    assert!(wb.is_array_formula(2, a1("C3")));
+    wb.delete_columns(2, 1, 1)
+        .expect("delete 1 col before anchor");
+    assert!(wb.is_array_formula(2, a1("B3")));
+    wb.delete_rows(2, 1, 1).expect("delete 1 row above anchor");
+    assert!(wb.is_array_formula(2, a1("B2")));
+    wb.delete_rows(2, 2, 1).expect("delete anchor row");
+    assert!(!wb.is_array_formula(2, a1("B2")));
+}
+
+#[test]
+fn edge_cases_cover_array_errors_broadcasting_range_consumers_and_read_variants() {
+    let mut wb = Workbook::with_sheet_name("Edges").expect("wb");
+    // 1x1 array literal stays scalar with no spill range.
+    wb.set_formula(0, a1("A1"), "={42}").expect("1x1");
+    // Empty array arithmetic / unary / percent.
+    wb.set_formula(0, a1("A2"), "={}+1").expect("empty add");
+    wb.set_formula(0, a1("A3"), "=-{}").expect("empty neg");
+    wb.set_formula(0, a1("A4"), "={}%").expect("empty pct");
+    // Column-vector broadcasting + scalar-on-left broadcasting.
+    wb.set_formula(0, a1("B1"), "={1;2}+{10,20}")
+        .expect("outer sum");
+    wb.set_formula(0, a1("E1"), "=1+{1,2}")
+        .expect("scalar + array");
+    // Parse errors for malformed array literals and range spill syntax.
+    wb.set_formula(0, a1("A5"), "={,1}").expect("missing elem");
+    wb.set_formula(0, a1("A6"), "={1,2;3}").expect("jagged");
+    wb.set_formula(0, a1("A7"), "={1,2").expect("unterminated");
+    wb.set_formula(0, a1("A8"), "=SUM(A1:B2#)")
+        .expect("range spill");
+    wb.set_formula(0, a1("A9"), "=SUM(A:A#)")
+        .expect("whole col spill");
+    wb.set_formula(0, a1("A10"), "=SUM(1:1#)")
+        .expect("whole row spill");
+    // 2D spill referenced with @ -> #VALUE!.
+    wb.set_formula(0, a1("H1"), "={1,2;3,4}").expect("H1 2D");
+    wb.set_formula(0, a1("H4"), "=@H1#").expect("H4 2D @#");
+    // Direct range consumer over a ghost cell (woken on shrink).
+    wb.set_formula(0, a1("K1"), "=SUM(I2:I2)")
+        .expect("range consumer of ghost I2");
+    // Evaluate empty cell when workbook has formulas (before recalc).
+    assert_eq!(
+        wb.evaluate_cell(0, a1("Z99")).expect("blank eval"),
+        CellValue::Empty
+    );
+
+    wb.recalculate().expect("recalc");
+    assert!(wb.spill_range(0, a1("A1")).is_none());
+    assert_eq!(
+        wb.effective_value(0, a1("A1")),
+        Some(&CellValue::Number(42.0))
+    );
+    for cell in ["A2", "A3", "A4"] {
+        assert_eq!(
+            wb.effective_value(0, a1(cell)),
+            Some(&CellValue::Error("#CALC!".to_owned())),
+            "{cell}"
+        );
+    }
+    for cell in ["A5", "A6", "A7", "A8", "A9", "A10", "H4"] {
+        assert_eq!(
+            wb.effective_value(0, a1(cell)),
+            Some(&CellValue::Error("#VALUE!".to_owned())),
+            "{cell}"
+        );
+    }
+    assert_eq!(
+        wb.effective_value(0, a1("B1")),
+        Some(&CellValue::Number(11.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(22.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("E1")),
+        Some(&CellValue::Number(2.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("F1")),
+        Some(&CellValue::Number(3.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("K1")),
+        Some(&CellValue::Number(4.0))
+    );
+
+    // Shrink H1 -> ghost I2 disappears -> range consumer K1 updates to 0.
+    wb.set_formula(0, a1("H1"), "={9}").expect("shrink H1");
+    wb.recalculate_incremental().expect("shrink recalc");
+    assert_eq!(
+        wb.effective_value(0, a1("K1")),
+        Some(&CellValue::Number(0.0))
+    );
+
+    // Clearing a blocked anchor clears its diagnostic cleanly.
+    wb.set_cell_value(0, a1("M2"), CellValue::Number(5.0))
+        .expect("blocker");
+    wb.set_formula(0, a1("M1"), "={1;2}").expect("blocked M1");
+    wb.recalculate_incremental().expect("block M1");
+    assert!(wb.spill_diagnostic(0, a1("M1")).is_some());
+    wb.clear_cell(0, a1("M1")).expect("clear blocked anchor");
+    wb.recalculate_incremental().expect("clean stale blocked");
+    assert!(wb.spill_diagnostic(0, a1("M1")).is_none());
+
+    // Whole-column range at row 1 hits MAX_SPILL_CELLS and fails closed.
+    let mut huge = Workbook::with_sheet_name("Huge").expect("huge");
+    huge.set_formula(0, a1("B1"), "=A:A").expect("B1=A:A");
+    assert!(matches!(huge.recalculate(), Err(Error::LimitExceeded(_))));
+
+    // XLSX t="array" without ref, single-cell ref, and invalid ref.
+    let mut arr_wb = Workbook::with_sheet_name("Arr").expect("arr");
+    arr_wb
+        .set_array_formula(0, a1("A1"), "={1,2;3,4}")
+        .expect("set arr");
+    let saved = arr_wb.to_bytes().expect("save");
+    let xml = sheet_xml(&saved, 1);
+
+    let no_ref = xml.replace("<f t=\"array\" ref=\"A1\">", "<f t=\"array\">");
+    let reopened = Workbook::from_bytes(&replace_zip_entry(
+        &saved,
+        "xl/worksheets/sheet1.xml",
+        no_ref.as_bytes(),
+    ))
+    .expect("t=array without ref");
+    assert!(reopened.is_array_formula(0, a1("A1")));
+
+    let bad_ref = xml.replace("ref=\"A1\"", "ref=\"NOT_A_CELL\"");
+    assert!(matches!(
+        Workbook::from_bytes(&replace_zip_entry(
+            &saved,
+            "xl/worksheets/sheet1.xml",
+            bad_ref.as_bytes(),
+        )),
+        Err(Error::Invalid(_))
+    ));
+    let bad_end = xml.replace("ref=\"A1\"", "ref=\"A1:BAD\"");
+    assert!(matches!(
+        Workbook::from_bytes(&replace_zip_entry(
+            &saved,
+            "xl/worksheets/sheet1.xml",
+            bad_end.as_bytes(),
+        )),
+        Err(Error::Invalid(_))
+    ));
+}

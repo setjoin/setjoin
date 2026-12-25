@@ -654,10 +654,8 @@ impl<'a> Translation<'a> {
         let formula = self.formula;
         if let Some(first) = parse_cell_ref_at(formula, pos) {
             let group_start = qualifier.as_ref().map_or(first.start, |q| q.start);
-            if formula.as_bytes().get(first.end) == Some(&b'#') {
-                return Err(Self::spill_error());
-            }
-            if formula.as_bytes().get(first.end) == Some(&b':') {
+            let is_spill = formula.as_bytes().get(first.end) == Some(&b'#');
+            if !is_spill && formula.as_bytes().get(first.end) == Some(&b':') {
                 let (second_qualifier, second_pos) =
                     parse_qualifier_after_colon(formula, first.end + 1)?;
                 if let Some(second) = parse_cell_ref_at(formula, second_pos) {
@@ -765,13 +763,14 @@ impl<'a> Translation<'a> {
                     return Ok(Some(second.end));
                 }
             }
-            // A plain (non-range) cell reference.
+            // A plain (non-range) cell reference, optionally followed by `#`.
+            let token_end = if is_spill { first.end + 1 } else { first.end };
             let target: &str = match &qualifier {
                 Some(qualifier) => qualifier.name.as_str(),
                 None => self.resolve_unqualified("formula reference")?,
             };
             if !sheet_names_equal(target, self.edited_sheet) {
-                return Ok(Some(first.end));
+                return Ok(Some(token_end));
             }
             let mut deleted = false;
             let mut new_row = first.row;
@@ -805,16 +804,16 @@ impl<'a> Translation<'a> {
             }
             if deleted {
                 self.edits
-                    .push((group_start..first.end, "#REF!".to_owned()));
+                    .push((group_start..token_end, "#REF!".to_owned()));
                 self.changed_groups += 1;
-                return Ok(Some(first.end));
+                return Ok(Some(token_end));
             }
             let rendered = first.render(new_column, new_row);
             if formula[first.start..first.end] != rendered {
                 self.edits.push((first.start..first.end, rendered));
                 self.changed_groups += 1;
             }
-            return Ok(Some(first.end));
+            return Ok(Some(token_end));
         }
 
         if let Some(range) = parse_whole_row_range(formula, pos) {
@@ -1027,10 +1026,8 @@ impl<'a> CopyShift<'a> {
             let group_start = qualifier
                 .as_ref()
                 .map_or(first.start, |qualifier| qualifier.start);
-            if formula.as_bytes().get(first.end) == Some(&b'#') {
-                return Err(Self::spill_error());
-            }
-            if formula.as_bytes().get(first.end) == Some(&b':') {
+            let is_spill = formula.as_bytes().get(first.end) == Some(&b'#');
+            if !is_spill && formula.as_bytes().get(first.end) == Some(&b':') {
                 let (second_qualifier, second_pos) =
                     parse_qualifier_after_colon(formula, first.end + 1)?;
                 if let Some(second) = parse_cell_ref_at(formula, second_pos) {
@@ -1093,6 +1090,7 @@ impl<'a> CopyShift<'a> {
                     return Ok(Some(second.end));
                 }
             }
+            let token_end = if is_spill { first.end + 1 } else { first.end };
             let new_column = if first.abs_column {
                 Some(first.column)
             } else {
@@ -1105,14 +1103,14 @@ impl<'a> CopyShift<'a> {
             };
             let (Some(new_column), Some(new_row)) = (new_column, new_row) else {
                 self.edits
-                    .push((group_start..first.end, "#REF!".to_owned()));
-                return Ok(Some(first.end));
+                    .push((group_start..token_end, "#REF!".to_owned()));
+                return Ok(Some(token_end));
             };
             let rendered = first.render(new_column, new_row);
             if formula[first.start..first.end] != rendered {
                 self.edits.push((first.start..first.end, rendered));
             }
-            return Ok(Some(first.end));
+            return Ok(Some(token_end));
         }
 
         if let Some(range) = parse_whole_row_range(formula, pos) {
@@ -1483,9 +1481,23 @@ mod tests {
             translate_formula_references("2026!A1+SUM(2026!B1:B2)", Some("Other"), "2026", top),
             Ok(("2026!A2+SUM(2026!B2:B3)".to_owned(), 2))
         );
-        // Spill postfix references and R1C1-style names are outside the grid
-        // edit profile and are refused instead of being mistranslated.
-        for formula in ["A1#+1", "SUM(A1:B2#)", "R1C1+1", "R[1]C[1]"] {
+        // Single-cell spill references translate while preserving `#` and turn
+        // into `#REF!` if the anchor is deleted; range spill syntax and
+        // R1C1-style names remain refused.
+        assert_eq!(
+            translate_on_sheet("A1#+SUM($B$2#)", "Grid", top),
+            Ok(("A2#+SUM($B$3#)".to_owned(), 2))
+        );
+        assert_eq!(
+            translate_formula_references(
+                "'My Sheet'!B2#+1",
+                Some("Data"),
+                "My Sheet",
+                GridEdit::DeleteRows { at: 2, count: 1 }
+            ),
+            Ok(("#REF!+1".to_owned(), 1))
+        );
+        for formula in ["SUM(A1:B2#)", "R1C1+1", "R[1]C[1]"] {
             assert!(
                 translate_on_sheet(formula, "Grid", top).is_err(),
                 "{formula:?} must be refused"
@@ -1631,9 +1643,20 @@ mod tests {
     }
 
     #[test]
-    fn copy_shift_refuses_unsupported_shapes() {
+    fn copy_shift_translates_single_cell_spill_refs_and_refuses_unsupported_shapes() {
+        assert_eq!(
+            shift_formula_references("A1#+$B$2#+Sheet1!C3#+'My Sheet'!D$4#", 2, 1),
+            Ok("B3#+$B$2#+Sheet1!D5#+'My Sheet'!E$4#".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("Sheet1!A1#+1", -1, 0),
+            Ok("#REF!+1".to_owned())
+        );
+        assert_eq!(
+            shift_formula_references("A1#+1", 0, 0),
+            Ok("A1#+1".to_owned())
+        );
         for formula in [
-            "A1#+1",
             "SUM(A1:B2#)",
             "R1C1+1",
             "SUM(Sheet1!A1:Sheet2!B2)",
@@ -1649,9 +1672,8 @@ mod tests {
     }
 
     #[test]
-    fn copy_shift_refuses_unsupported_shapes_even_at_zero_offset() {
+    fn copy_shift_refuses_unsupported_shapes_even_at_zero_axis() {
         for formula in [
-            "A1#+1",
             "SUM(A1:B2#)",
             "R1C1+1",
             "R[1]C[1]",

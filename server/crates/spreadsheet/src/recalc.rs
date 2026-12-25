@@ -18,13 +18,17 @@ use std::rc::Rc;
 use crate::address::CellAddr;
 use crate::error::{Error, Result};
 use crate::eval::{
-    evaluate_to_cell_value_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
-    Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
+    evaluate_for_spill_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
+    EvalOutput, Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
     MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
 use crate::names::parse_defined_names;
+use crate::spill::{
+    check_spill_obstruction, parse_merge_ranges, remap_array_anchors_for_move, shift_array_anchors,
+    SpillBlockerKind, SpillDiagnostic, SpillRange, SpillState,
+};
 use crate::value::CellValue;
 
 /// A cell location in the workbook (sheet index plus address).
@@ -75,6 +79,11 @@ pub(crate) struct CalcState {
     /// Conservative full-recalculation request (for example when pending dirty
     /// seeds cannot be shifted safely by a grid edit).
     pub(crate) dirty_all: bool,
+    /// Formula cells explicitly marked as dynamic array (`t="array"`) formulas
+    /// and their optional declared range end address from OOXML `ref`.
+    pub(crate) array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>>,
+    /// Live dynamic array spill ranges, ghost cells and `#SPILL!` diagnostics.
+    pub(crate) spill: SpillState,
 }
 
 impl CalcState {
@@ -101,6 +110,8 @@ pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usiz
         updated.insert((shifted, address));
     }
     state.dirty_cells = updated;
+    shift_array_anchors(&mut state.array_anchors, inserted_at);
+    state.spill.shift_sheet_indices(inserted_at);
 }
 
 /// Remap pending dirty cell sheet indices after `move_sheet(from, to)`.
@@ -123,6 +134,44 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
         updated.insert((mapped, address));
     }
     state.dirty_cells = updated;
+    remap_array_anchors_for_move(&mut state.array_anchors, from, to);
+    state.spill.remap_sheet_indices_for_move(from, to);
+}
+
+fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Option<CellAddr> {
+    let mut row = addr.row();
+    let mut column = addr.column();
+    match edit {
+        GridEdit::InsertRows { at, count } => {
+            if row >= at {
+                row = row.checked_add(count).filter(|v| *v <= CellAddr::MAX_ROW)?;
+            }
+        }
+        GridEdit::DeleteRows { at, count } => {
+            let end = at.saturating_add(count).saturating_sub(1);
+            if row >= at && row <= end {
+                return None;
+            } else if row > end {
+                row -= count;
+            }
+        }
+        GridEdit::InsertColumns { at, count } => {
+            if column >= at {
+                column = column
+                    .checked_add(count)
+                    .filter(|v| *v <= CellAddr::MAX_COLUMN)?;
+            }
+        }
+        GridEdit::DeleteColumns { at, count } => {
+            let end = at.saturating_add(count).saturating_sub(1);
+            if column >= at && column <= end {
+                return None;
+            } else if column > end {
+                column -= count;
+            }
+        }
+    }
+    CellAddr::new(row, column).ok()
 }
 
 /// Move or remove pending dirty cells in the edited sheet according to a grid
@@ -133,6 +182,24 @@ pub(crate) fn transform_dirty_for_grid_edit(
     sheet_index: usize,
     edit: GridEdit,
 ) {
+    // Shift explicit array-anchor metadata with the grid edit and clear
+    // runtime spill coordinates (which must be recomputed after grid moves).
+    let old_anchors = std::mem::take(&mut state.array_anchors);
+    for ((sheet, anchor), end_opt) in old_anchors {
+        if sheet != sheet_index {
+            state.array_anchors.insert((sheet, anchor), end_opt);
+            continue;
+        }
+        if let Some(new_anchor) = transform_addr_for_grid_edit(anchor, edit) {
+            let new_end = end_opt.and_then(|end| transform_addr_for_grid_edit(end, edit));
+            state.array_anchors.insert((sheet, new_anchor), new_end);
+        }
+    }
+    if !state.spill.ranges.is_empty() || !state.spill.blocked.is_empty() {
+        state.spill.clear_all();
+        state.dirty_all = true;
+    }
+
     if state.dirty_all {
         return;
     }
@@ -398,13 +465,25 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
                     collector.charge(sheet.len())?;
                 }
             }
+            Expr::SpillRef { sheet, .. } => {
+                if let Some(sheet) = sheet {
+                    collector.charge(sheet.len())?;
+                }
+            }
             Expr::Call { name, args } => {
                 collector.charge(name.len())?;
                 for argument in args {
                     stack.push(argument);
                 }
             }
-            Expr::Unary { operand, .. } | Expr::Percent(operand) => stack.push(operand),
+            Expr::Array { values, .. } => {
+                for value in values {
+                    stack.push(value);
+                }
+            }
+            Expr::Unary { operand, .. }
+            | Expr::Percent(operand)
+            | Expr::ImplicitIntersect(operand) => stack.push(operand),
             Expr::Binary { left, right, .. } => {
                 stack.push(left);
                 stack.push(right);
@@ -564,8 +643,34 @@ impl ExpansionContext<'_> {
                 }
                 Ok(())
             }
+            Expr::SpillRef { sheet, row, column } => {
+                let target_sheet = match sheet {
+                    Some(name) => self.workbook.sheet_index(name),
+                    None => Some(context_sheet),
+                };
+                if let (Some(target_sheet), Ok(addr)) = (target_sheet, CellAddr::new(*row, *column))
+                {
+                    self.collector.charge(1)?;
+                    output.regions.insert(Region {
+                        sheet: target_sheet,
+                        row_start: addr.row(),
+                        row_end: addr.row(),
+                        column_start: addr.column(),
+                        column_end: addr.column(),
+                    });
+                }
+                Ok(())
+            }
+            Expr::Array { values, .. } => {
+                for value in values {
+                    self.collect_expression(value, context_sheet, depth + 1, output)?;
+                }
+                Ok(())
+            }
             Expr::Name(name) => self.collect_name(name, context_sheet, depth, output),
-            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
+            Expr::Unary { operand, .. }
+            | Expr::Percent(operand)
+            | Expr::ImplicitIntersect(operand) => {
                 self.collect_expression(operand, context_sheet, depth + 1, output)
             }
             Expr::Binary { left, right, .. } => {
@@ -1015,6 +1120,11 @@ impl DependencyGraph {
                         seed(*id, &mut dirty, &mut queue);
                     }
                 }
+                for anchor in state.spill.anchors_overlapping_cell(sheet_index, address) {
+                    if let Some(id) = self.node_by_cell.get(&(sheet_index, anchor)) {
+                        seed(*id, &mut dirty, &mut queue);
+                    }
+                }
             }
             if let Some(ranges) = self.range_rev.get(&sheet_index) {
                 let comparisons = ranges.len().saturating_mul(addresses.len());
@@ -1247,191 +1357,400 @@ fn recalculate_with_limits(
     }
     let full = matches!(mode, RecalcMode::Full);
     let total_formulas = graph.nodes.len();
-    let dirty = match graph.dirty_nodes(&workbook.calc, full) {
+    let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
+        workbook.sheets.iter().map(parse_merge_ranges).collect();
+    let blocked = graph.cycle_blocked_nodes();
+
+    let mut base_dirty = match graph.dirty_nodes(&workbook.calc, full) {
         DirtyNodes::Selected(dirty) => dirty,
         DirtyNodes::All => (0..total_formulas).collect(),
     };
-    let blocked = graph.cycle_blocked_nodes();
-    let active_dirty: BTreeSet<usize> = dirty
-        .iter()
-        .copied()
-        .filter(|id| !blocked.contains(id))
-        .collect();
-    let has_active_dirty_consumer = |id: usize| {
-        graph
-            .dependents
-            .get(id)
-            .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+    let is_full_selection = base_dirty.len() == total_formulas;
+    let max_waves = if full || is_full_selection {
+        1
+    } else {
+        total_formulas.saturating_add(1)
     };
 
-    let mut overlay: ResultOverlay = BTreeMap::new();
-    let mut total_cache_bytes = 0usize;
-    // Only a workbook that has completed a valid calculation may reuse cached
-    // formula results as inputs, and only for clean (non-dirty) nodes during
-    // incremental work. Imported `<v>` caches start with `has_calculated ==
-    // false` and are never seeded into the overlay.
-    if workbook.calc.has_calculated && !full {
-        for (id, node) in graph.nodes.iter().enumerate() {
-            if dirty.contains(&id) {
-                continue;
-            }
-            if !has_active_dirty_consumer(id) {
-                continue;
-            }
-            let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
-                continue;
-            };
-            if cell.formula.is_none() {
-                continue;
-            }
-            if let Some(cached) = &cell.cached {
-                charge_cache_bytes(
-                    &mut total_cache_bytes,
-                    cell_value_payload_bytes(cached),
-                    limits.total_cache_bytes,
-                )?;
-                overlay.insert(node.key, cached.clone());
-            }
-        }
-    }
-    let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
-    let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
-    let mut total_work = 0usize;
-    let mut total_value_elements = 0usize;
+    let mut final_assignments: Vec<((usize, CellAddr), CellValue)> = Vec::new();
+    let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
+    let mut final_dirty_count = 0usize;
+    let mut final_spill = SpillState::default();
 
-    let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
-    for id in &active_dirty {
-        let mut count = 0usize;
-        if let Some(dependencies) = graph.forward.get(*id) {
-            for dependency in dependencies {
-                if active_dirty.contains(dependency) {
-                    count += 1;
+    for _wave in 0..max_waves {
+        let dirty = base_dirty.clone();
+        let active_dirty: BTreeSet<usize> = dirty
+            .iter()
+            .copied()
+            .filter(|id| !blocked.contains(id))
+            .collect();
+        let has_active_dirty_consumer = |id: usize| {
+            graph
+                .dependents
+                .get(id)
+                .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+        };
+
+        let mut overlay: ResultOverlay = BTreeMap::new();
+        let mut total_cache_bytes = 0usize;
+        let mut next_spill = if full || !workbook.calc.has_calculated || is_full_selection {
+            SpillState::default()
+        } else {
+            let mut state = workbook.calc.spill.clone();
+            for id in &dirty {
+                let key = graph.nodes[*id].key;
+                state.clear_anchor(key.0, key.1);
+            }
+            // Also clear any formerly live spill anchor whose formula cell was
+            // deleted or replaced with a literal since the previous run.
+            let stale_anchors: Vec<(usize, CellAddr)> = state
+                .ranges
+                .keys()
+                .copied()
+                .filter(|key| !graph.node_by_cell.contains_key(key))
+                .collect();
+            for (sheet_index, anchor) in stale_anchors {
+                state.clear_anchor(sheet_index, anchor);
+            }
+            let stale_blocked: Vec<(usize, CellAddr)> = state
+                .blocked
+                .keys()
+                .copied()
+                .filter(|key| !graph.node_by_cell.contains_key(key))
+                .collect();
+            for (sheet_index, anchor) in stale_blocked {
+                state.clear_anchor(sheet_index, anchor);
+            }
+            state
+        };
+
+        // Only a workbook that has completed a valid calculation may reuse cached
+        // formula results (and clean spilled ghost values) as inputs, and only for
+        // clean (non-dirty) nodes during incremental work. Imported `<v>` caches
+        // start with `has_calculated == false` and are never seeded into the
+        // overlay.
+        if workbook.calc.has_calculated && !full && !is_full_selection {
+            for (id, node) in graph.nodes.iter().enumerate() {
+                if dirty.contains(&id) {
+                    continue;
+                }
+                if !has_active_dirty_consumer(id) {
+                    continue;
+                }
+                let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
+                    continue;
+                };
+                if cell.formula.is_none() {
+                    continue;
+                }
+                if let Some(cached) = &cell.cached {
+                    charge_cache_bytes(
+                        &mut total_cache_bytes,
+                        cell_value_payload_bytes(cached),
+                        limits.total_cache_bytes,
+                    )?;
+                    overlay.insert(node.key, cached.clone());
                 }
             }
+            // Seed clean spilled ghost values so dirty formulas referencing
+            // clean ghost cells (directly or via `A1#`) observe live values.
+            for ((sheet_index, ghost_addr), value) in &next_spill.ghost_values {
+                charge_cache_bytes(
+                    &mut total_cache_bytes,
+                    cell_value_payload_bytes(value),
+                    limits.total_cache_bytes,
+                )?;
+                overlay.insert((*sheet_index, *ghost_addr), value.clone());
+            }
         }
-        indegree.insert(*id, count);
-    }
-    let mut ready: BTreeSet<usize> = active_dirty
-        .iter()
-        .filter(|id| indegree.get(id) == Some(&0))
-        .copied()
-        .collect();
-    let mut evaluated: BTreeSet<usize> = BTreeSet::new();
 
-    while let Some(id) = ready.pop_first() {
-        let node = &graph.nodes[id];
-        let (result, is_cycle) = if node.name_cycle {
-            (CellValue::Error("#VALUE!".to_owned()), true)
-        } else if let Some(expression) = &node.expression {
-            let remaining_work = limits.total_work.saturating_sub(total_work);
-            let remaining_elements = limits
-                .total_value_elements
-                .saturating_sub(total_value_elements);
-            let node_work_limit = limits.node_work.min(remaining_work);
-            let node_element_limit = limits.node_value_elements.min(remaining_elements);
-            let mut node_budget = EvalBudget::with_value_limit(node_work_limit, node_element_limit);
-            let result = evaluate_to_cell_value_with_budget(
-                expression,
-                node.key.0,
-                workbook,
-                &graph.names,
-                &overlay,
-                &mut node_budget,
-            );
-            if node_budget.exhausted() {
-                let reason = if node_budget.remaining_name_cache_bytes() == 0 {
-                    "defined-name cache byte budget"
-                } else if node_budget.remaining_value_elements() == 0 {
-                    "materialized value element budget"
-                } else if node_budget.remaining() == 0 {
-                    "work budget"
-                } else if node_budget.is_truncated() {
-                    "formula depth limit"
-                } else {
-                    "evaluation budget"
-                };
-                return Err(Error::LimitExceeded(format!(
-                    "recalculation cell evaluation exhausted the {reason}"
-                )));
+        let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
+        let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+        let mut total_work = 0usize;
+        let mut total_value_elements = 0usize;
+
+        let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
+        for id in &active_dirty {
+            let mut count = 0usize;
+            if let Some(dependencies) = graph.forward.get(*id) {
+                for dependency in dependencies {
+                    if active_dirty.contains(dependency) {
+                        count += 1;
+                    }
+                }
             }
-            let node_work = node_work_limit.saturating_sub(node_budget.remaining());
-            let node_value_elements =
-                node_element_limit.saturating_sub(node_budget.remaining_value_elements());
-            total_work = total_work.saturating_add(node_work);
-            total_value_elements = total_value_elements.saturating_add(node_value_elements);
-            if total_work > limits.total_work || total_value_elements > limits.total_value_elements
-            {
-                return Err(Error::LimitExceeded(format!(
-                    "recalculation exceeded {} work units or {} materialized value elements",
-                    limits.total_work, limits.total_value_elements
-                )));
-            }
-            (result, false)
-        } else {
-            (CellValue::Error("#VALUE!".to_owned()), false)
-        };
-        if is_cycle {
-            cycle_keys.insert(node.key);
+            indegree.insert(*id, count);
         }
-        let payload_bytes = cell_value_payload_bytes(&result);
-        charge_cache_bytes(
-            &mut total_cache_bytes,
-            payload_bytes,
-            limits.total_cache_bytes,
-        )?;
-        if has_active_dirty_consumer(id) {
+        let mut ready: BTreeSet<usize> = active_dirty
+            .iter()
+            .filter(|id| indegree.get(id) == Some(&0))
+            .copied()
+            .collect();
+        let mut evaluated: BTreeSet<usize> = BTreeSet::new();
+
+        while let Some(id) = ready.pop_first() {
+            let node = &graph.nodes[id];
+            let (sheet_index, anchor) = node.key;
+            let (result, is_cycle) = if node.name_cycle {
+                next_spill.clear_anchor(sheet_index, anchor);
+                (CellValue::Error("#VALUE!".to_owned()), true)
+            } else if let Some(expression) = &node.expression {
+                let remaining_work = limits.total_work.saturating_sub(total_work);
+                let remaining_elements = limits
+                    .total_value_elements
+                    .saturating_sub(total_value_elements);
+                let node_work_limit = limits.node_work.min(remaining_work);
+                let node_element_limit = limits.node_value_elements.min(remaining_elements);
+                let mut node_budget =
+                    EvalBudget::with_value_limit(node_work_limit, node_element_limit);
+                let output = evaluate_for_spill_with_budget(
+                    expression,
+                    CellLocation {
+                        sheet_index,
+                        address: anchor,
+                    },
+                    workbook,
+                    &graph.names,
+                    &overlay,
+                    &next_spill.ranges,
+                    &mut node_budget,
+                );
+                if node_budget.exhausted() {
+                    let reason = if node_budget.remaining_name_cache_bytes() == 0 {
+                        "defined-name cache byte budget"
+                    } else if node_budget.remaining_value_elements() == 0 {
+                        "materialized value element budget"
+                    } else if node_budget.remaining() == 0 {
+                        "work budget"
+                    } else if node_budget.is_truncated() {
+                        "formula depth limit"
+                    } else {
+                        "evaluation budget"
+                    };
+                    return Err(Error::LimitExceeded(format!(
+                        "recalculation cell evaluation exhausted the {reason}"
+                    )));
+                }
+                let node_work = node_work_limit.saturating_sub(node_budget.remaining());
+                let node_value_elements =
+                    node_element_limit.saturating_sub(node_budget.remaining_value_elements());
+                total_work = total_work.saturating_add(node_work);
+                total_value_elements = total_value_elements.saturating_add(node_value_elements);
+                if total_work > limits.total_work
+                    || total_value_elements > limits.total_value_elements
+                {
+                    return Err(Error::LimitExceeded(format!(
+                        "recalculation exceeded {} work units or {} materialized value elements",
+                        limits.total_work, limits.total_value_elements
+                    )));
+                }
+                let anchor_value = match output {
+                    EvalOutput::Scalar(value) => {
+                        next_spill.clear_anchor(sheet_index, anchor);
+                        value
+                    }
+                    EvalOutput::EmptyArray => {
+                        next_spill.clear_anchor(sheet_index, anchor);
+                        CellValue::Error("#CALC!".to_owned())
+                    }
+                    EvalOutput::BoundaryOverflow { rows, cols } => {
+                        next_spill.record_blocked(SpillDiagnostic {
+                            anchor: CellLocation {
+                                sheet_index,
+                                address: anchor,
+                            },
+                            kind: SpillBlockerKind::Boundary,
+                            target_rows: rows,
+                            target_cols: cols,
+                            blockers: vec![anchor],
+                            message: format!(
+                                "spill from {} ({rows}x{cols}) overflows worksheet boundary ({} rows x {} cols)",
+                                anchor.to_a1(),
+                                CellAddr::MAX_ROW,
+                                CellAddr::MAX_COLUMN
+                            ),
+                        });
+                        CellValue::Error("#SPILL!".to_owned())
+                    }
+                    EvalOutput::Array { rows, cols, values } => {
+                        let merges = merges_by_sheet
+                            .get(sheet_index)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Some(sheet) = workbook.sheet(sheet_index) {
+                            if let Some(diag) = check_spill_obstruction(
+                                sheet_index,
+                                sheet,
+                                anchor,
+                                rows,
+                                cols,
+                                merges,
+                                &next_spill.ranges,
+                            ) {
+                                next_spill.record_blocked(diag);
+                                CellValue::Error("#SPILL!".to_owned())
+                            } else if let Some(range) =
+                                SpillRange::new(sheet_index, anchor, rows, cols)
+                            {
+                                let first =
+                                    values.first().cloned().unwrap_or(CellValue::Number(0.0));
+                                next_spill.record_range(range.clone(), values);
+                                // Expose ghost values in the run overlay so both
+                                // `A1#` and direct references to ghost cells see
+                                // live results during this run.
+                                for ghost in range.ghost_cells() {
+                                    if let Some(gval) =
+                                        next_spill.ghost_values.get(&(sheet_index, ghost))
+                                    {
+                                        charge_cache_bytes(
+                                            &mut total_cache_bytes,
+                                            cell_value_payload_bytes(gval),
+                                            limits.total_cache_bytes,
+                                        )?;
+                                        overlay.insert((sheet_index, ghost), gval.clone());
+                                    }
+                                }
+                                first
+                            } else {
+                                next_spill.clear_anchor(sheet_index, anchor);
+                                CellValue::Error("#SPILL!".to_owned())
+                            }
+                        } else {
+                            CellValue::Error("#REF!".to_owned())
+                        }
+                    }
+                };
+                (anchor_value, false)
+            } else {
+                next_spill.clear_anchor(sheet_index, anchor);
+                (CellValue::Error("#VALUE!".to_owned()), false)
+            };
+            if is_cycle {
+                cycle_keys.insert(node.key);
+            }
+            let payload_bytes = cell_value_payload_bytes(&result);
             charge_cache_bytes(
                 &mut total_cache_bytes,
                 payload_bytes,
                 limits.total_cache_bytes,
             )?;
-            overlay.insert(node.key, result.clone());
-        }
-        assignments.push((node.key, result));
-        evaluated.insert(id);
-        if let Some(consumers) = graph.dependents.get(id) {
-            for consumer in consumers {
-                let Some(entry) = indegree.get_mut(consumer) else {
-                    continue;
-                };
-                if *entry > 0 {
-                    *entry -= 1;
-                    if *entry == 0 && active_dirty.contains(consumer) {
-                        ready.insert(*consumer);
+            if has_active_dirty_consumer(id) {
+                charge_cache_bytes(
+                    &mut total_cache_bytes,
+                    payload_bytes,
+                    limits.total_cache_bytes,
+                )?;
+                overlay.insert(node.key, result.clone());
+            }
+            assignments.push((node.key, result));
+            evaluated.insert(id);
+            if let Some(consumers) = graph.dependents.get(id) {
+                for consumer in consumers {
+                    let Some(entry) = indegree.get_mut(consumer) else {
+                        continue;
+                    };
+                    if *entry > 0 {
+                        *entry -= 1;
+                        if *entry == 0 && active_dirty.contains(consumer) {
+                            ready.insert(*consumer);
+                        }
                     }
                 }
             }
         }
-    }
 
-    for id in &dirty {
-        if evaluated.contains(id) {
-            continue;
+        for id in &dirty {
+            if evaluated.contains(id) {
+                continue;
+            }
+            let key = graph.nodes[*id].key;
+            next_spill.clear_anchor(key.0, key.1);
+            let result = CellValue::Error("#VALUE!".to_owned());
+            cycle_keys.insert(key);
+            charge_cache_bytes(
+                &mut total_cache_bytes,
+                cell_value_payload_bytes(&result),
+                limits.total_cache_bytes,
+            )?;
+            assignments.push((key, result));
         }
-        let key = graph.nodes[*id].key;
-        let result = CellValue::Error("#VALUE!".to_owned());
-        cycle_keys.insert(key);
-        charge_cache_bytes(
-            &mut total_cache_bytes,
-            cell_value_payload_bytes(&result),
-            limits.total_cache_bytes,
-        )?;
-        assignments.push((key, result));
+
+        // If this incremental run changed any spilled ghost cell (expanded,
+        // shrank, became blocked, or cleared), wake any clean formula that
+        // references that ghost cell directly or any blocked anchor whose
+        // target overlapped it.
+        let mut extra_dirty: BTreeSet<usize> = BTreeSet::new();
+        if !full && !is_full_selection {
+            let mut changed_ghosts: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+            for (key, old_val) in &workbook.calc.spill.ghost_values {
+                if next_spill.ghost_values.get(key) != Some(old_val) {
+                    changed_ghosts.insert(*key);
+                }
+            }
+            for (key, new_val) in &next_spill.ghost_values {
+                if workbook.calc.spill.ghost_values.get(key) != Some(new_val) {
+                    changed_ghosts.insert(*key);
+                }
+            }
+            for (sheet_index, ghost_addr) in changed_ghosts {
+                if let Some(ids) = graph.cell_rev.get(&(sheet_index, ghost_addr)) {
+                    for id in ids {
+                        if !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+                if let Some(ranges) = graph.range_rev.get(&sheet_index) {
+                    for (region, id) in ranges {
+                        if region.contains(ghost_addr) && !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+                for blocked_anchor in next_spill.anchors_overlapping_cell(sheet_index, ghost_addr) {
+                    if let Some(id) = graph.node_by_cell.get(&(sheet_index, blocked_anchor)) {
+                        if !base_dirty.contains(id) {
+                            extra_dirty.insert(*id);
+                        }
+                    }
+                }
+            }
+            if !extra_dirty.is_empty() {
+                let mut queue: VecDeque<usize> = extra_dirty.iter().copied().collect();
+                while let Some(id) = queue.pop_front() {
+                    if base_dirty.insert(id) {
+                        if let Some(consumers) = graph.dependents.get(id) {
+                            for consumer in consumers {
+                                if !base_dirty.contains(consumer) {
+                                    extra_dirty.insert(*consumer);
+                                    queue.push_back(*consumer);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        let mut cycle_cells: Vec<CellLocation> = cycle_keys
+            .into_iter()
+            .map(|(sheet_index, address)| CellLocation {
+                sheet_index,
+                address,
+            })
+            .collect();
+        cycle_cells.sort();
+
+        final_assignments = assignments;
+        final_cycle_cells = cycle_cells;
+        final_dirty_count = dirty.len();
+        final_spill = next_spill;
+        break;
     }
 
-    let mut cycle_cells: Vec<CellLocation> = cycle_keys
-        .into_iter()
-        .map(|(sheet_index, address)| CellLocation {
-            sheet_index,
-            address,
-        })
-        .collect();
-    cycle_cells.sort();
-
-    let recalculated = assignments.len();
-    let dirty_count = dirty.len();
-    drop(overlay);
-    for ((sheet_index, address), result) in assignments {
+    let recalculated = final_assignments.len();
+    for ((sheet_index, address), result) in final_assignments {
         let Some(sheet) = workbook.sheets.get_mut(sheet_index) else {
             continue;
         };
@@ -1446,6 +1765,7 @@ fn recalculate_with_limits(
         }
     }
 
+    workbook.calc.spill = final_spill;
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
@@ -1455,8 +1775,8 @@ fn recalculate_with_limits(
     Ok(RecalcReport {
         total_formulas,
         recalculated,
-        dirty: dirty_count,
-        cycle_cells,
+        dirty: final_dirty_count,
+        cycle_cells: final_cycle_cells,
     })
 }
 
