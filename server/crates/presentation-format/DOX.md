@@ -197,7 +197,11 @@ read-only in the PPTX slice and are supplied by the caller.
   exit/re-enter so Escape+F5 cannot bypass an unresolved
   `PrimaryDisplaySwapped`, and the pre-present dual-screen topology on
   fullscreen entry is the initial confirmed presenter only when that shield
-  is clear. A single-screen entry or a sole primary display attached during
+  is clear. A display's confirmed presenter authorization is revoked whenever
+  that display detaches or falls back to sole-primary audience-only output, so
+  reconnecting it alone and then attaching a second display requires explicit
+  fresh confirmation before any presenter frame or speaker note is emitted.
+  A single-screen entry or a sole primary display attached during
   an active slideshow is audience-only and is never implicitly confirmed as
   presenter: attaching a second display later (including zero displays → one
   projector → laptop secondary, or hot-plugging after a primary change) stays
@@ -238,7 +242,9 @@ the original when read-only; random single-text edits round-trip or change
 nothing; random mixed-run edits round-trip or change nothing; random edit
 sequences save/reopen and undo/redo every revision; and arbitrary slideshow
 command/display-event sequences assert that the synthetic canary speaker notes
-  `SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that display
+  `SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that every
+  audience slide frame's lines exactly equal the current slide's public lines
+  (no next-slide preview or notes), that display
   events blank audience output first and shield every retained display, that
   every attach/reconnect retains its display with conflicting primaries kept
   sticky, that any `PrimaryDisplaySwapped` emits no presenter frame to any
@@ -252,10 +258,10 @@ command/display-event sequences assert that the synthetic canary speaker notes
   restoration on exit/escape/cancel, timer elapsed/paused/reset, preview
   resolution, single-screen fallback and display attach/detach/primary-swap/
   reconnect/ambiguity/confirmation transitions, including dedicated P1
-  regressions proving that a projector swapped to primary receives zero
-  presenter frames or canary until confirmed and that a conflicting primary
-  third display stays recorded and shielded until detached, scanning every
-  emitted audience frame for the canary. Setting
+regressions proving that a projector swapped to primary receives zero
+presenter frames or canary until confirmed and that a conflicting primary
+third display stays recorded and shielded until detached, scanning every
+emitted audience frame for the canary and exact public-line equality. Setting
 `SETJOIN_PPTX_EVIDENCE_DIR` makes the test suite write `fixture-original.pptx`,
 `edited-slice.pptx`, `placeholder-original.pptx` and `placeholder-edited.pptx`
 for external inspection.

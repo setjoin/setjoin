@@ -42,6 +42,7 @@ fn new_controller() -> SlideshowController {
 }
 
 fn assert_no_canary(frames: &[AudienceFrame]) {
+    let deck = deck();
     for frame in frames {
         let debug = format!("{frame:?}");
         assert!(
@@ -53,6 +54,18 @@ fn assert_no_canary(frames: &[AudienceFrame]) {
             "audience frame exposes a notes field: {debug}"
         );
         if let AudienceContent::Slide(slide) = frame.content() {
+            let expected = deck
+                .slide(slide.index)
+                .expect("audience frame slide index must address the deck");
+            assert_eq!(
+                slide.slide_id, expected.id,
+                "audience frame must show the expected current slide identity"
+            );
+            assert_eq!(
+                slide.lines, expected.lines,
+                "audience lines must exactly match the current public slide lines \
+                 (no extra lines, next-slide preview or speaker notes)"
+            );
             for line in &slide.lines {
                 assert!(!line.contains(CANARY), "canary appeared in public lines");
             }
@@ -1056,17 +1069,38 @@ fn p1_conflicting_primary_attach_retains_third_display_and_stays_shielded_until_
     });
     assert_eq!(
         reattached.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(reattached.presenter_frames.is_empty());
+    assert!(reattached
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&reattached.audience_frames);
+
+    // P served audience-only output while alone, so its old authorization was
+    // revoked and reattaching A requires explicit fresh confirmation.
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("confirm P as presenter");
+    assert_eq!(
+        confirmed.layout,
         OutputLayout::DualScreen {
             presenter: PresenterDisplay::new(P),
             audience: AudienceDisplay::new(A),
         }
     );
-    assert_eq!(reattached.presenter_frames.len(), 1);
+    assert_eq!(confirmed.presenter_frames.len(), 1);
     assert_eq!(
-        reattached.presenter_frames[0].destination(),
+        confirmed.presenter_frames[0].destination(),
         PresenterDisplay::new(P)
     );
-    assert_no_canary(&reattached.audience_frames);
+    assert_no_canary(&confirmed.audience_frames);
 
     // A conflicting-primary reconnect is likewise retained and shielded.
     let mut controller = new_controller();
@@ -1241,11 +1275,12 @@ fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
     });
     assert_eq!(
         reconnected.layout,
-        OutputLayout::DualScreen {
-            presenter: PresenterDisplay::new(P),
-            audience: AudienceDisplay::new(A),
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
         }
     );
+    assert!(reconnected.presenter_frames.is_empty());
+    assert_eq!(reconnected.audience_frames.len(), 2);
     assert_eq!(
         reconnected.audience_frames[0].content(),
         &AudienceContent::Blank(ShieldReason::DisplayReconnected)
@@ -1256,18 +1291,49 @@ fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
     );
     assert_eq!(
         reconnected.audience_frames[1].content(),
-        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+        &AudienceContent::Blank(ShieldReason::PrimaryDisplaySwapped)
     );
     assert_eq!(
         reconnected.audience_frames[1].destination(),
         AudienceDisplay::new(A)
     );
-    assert_eq!(reconnected.audience_frames.len(), 3);
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&reconnected.audience_frames);
+
+    // Detaching the audience display made P sole-primary audience output, so
+    // its confirmation was revoked; returning to dual-screen needs a fresh
+    // explicit confirmation before any presenter frame.
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("fresh confirmation of P");
     assert_eq!(
-        reconnected.presenter_frames[0].destination(),
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(confirmed.audience_frames.len(), 2);
+    assert_eq!(
+        confirmed.audience_frames[0].content(),
+        &AudienceContent::Blank(ShieldReason::DisplayRebind)
+    );
+    assert_eq!(
+        confirmed.audience_frames[0].destination(),
+        AudienceDisplay::new(A)
+    );
+    assert_eq!(
+        confirmed.audience_frames[1].slide().expect("slide").index,
+        0
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_eq!(
+        confirmed.presenter_frames[0].destination(),
         PresenterDisplay::new(P)
     );
-    assert_no_canary(&reconnected.audience_frames);
+    assert_no_canary(&confirmed.audience_frames);
 
     // Reconnecting an already-attached display is ambiguous: shield every
     // attached display and emit no presenter frame until resolution.
@@ -2172,4 +2238,118 @@ fn p1_three_display_confirmation_never_auto_promotes_after_detach() {
         .display_topology()
         .is_presenter_confirmation_required());
     assert_no_canary(&detached_third.audience_frames);
+}
+
+#[test]
+fn p1_detach_both_reconnect_sole_primary_clears_presenter_authorization() {
+    for detach_order in [[P, A], [A, P]] {
+        let mut controller = new_controller();
+        let enter = enter_dual(&mut controller);
+        assert_eq!(enter.presenter_frames.len(), 1);
+        assert_eq!(
+            enter.presenter_frames[0].destination().id(),
+            P,
+            "pre-present dual topology starts with P confirmed as presenter"
+        );
+
+        let first = controller.handle_display_event(DisplayEvent::DisplayDetached {
+            display: detach_order[0],
+        });
+        assert!(first.presenter_frames.is_empty());
+        assert_no_canary(&first.audience_frames);
+        let second = controller.handle_display_event(DisplayEvent::DisplayDetached {
+            display: detach_order[1],
+        });
+        assert!(second.presenter_frames.is_empty());
+        assert_no_canary(&second.audience_frames);
+        assert!(controller.display_topology().attached_displays().is_empty());
+
+        // Former presenter P reconnects alone as sole primary. It is
+        // audience-only and its old confirmed authorization must be revoked.
+        let reconnect = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+            display: P,
+            primary: true,
+        });
+        assert_eq!(
+            reconnect.layout,
+            OutputLayout::SingleScreenAudienceOnly {
+                audience: AudienceDisplay::new(P),
+            }
+        );
+        assert!(reconnect.presenter_frames.is_empty());
+        assert!(!format!("{reconnect:?}").contains(CANARY));
+        assert!(reconnect
+            .audience_frames
+            .iter()
+            .all(|frame| frame.destination().id() == P));
+        assert!(reconnect
+            .audience_frames
+            .iter()
+            .any(|frame| frame.slide().is_some()));
+        assert_no_canary(&reconnect.audience_frames);
+        assert!(!controller
+            .display_topology()
+            .is_presenter_confirmation_required());
+
+        // Attaching secondary display B/C while P is the sole-primary audience
+        // surface stays shielded: no presenter notes may reach P until fresh
+        // explicit confirmation.
+        let attach_secondary = controller.handle_display_event(DisplayEvent::DisplayAttached {
+            display: B,
+            primary: false,
+        });
+        assert_eq!(
+            attach_secondary.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::PrimaryDisplaySwapped,
+            }
+        );
+        assert!(attach_secondary.presenter_frames.is_empty());
+        assert!(!format!("{attach_secondary:?}").contains(CANARY));
+        assert!(attach_secondary
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        assert!(attach_secondary
+            .audience_frames
+            .iter()
+            .any(|frame| frame.destination().id() == P));
+        assert!(attach_secondary
+            .audience_frames
+            .iter()
+            .any(|frame| frame.destination().id() == B));
+        assert_no_canary(&attach_secondary.audience_frames);
+        assert!(controller
+            .display_topology()
+            .is_presenter_confirmation_required());
+
+        let next = controller.next_slide().expect("next while shielded");
+        assert!(next.is_empty());
+        let tick = controller.tick(Duration::from_secs(2));
+        assert!(tick.presenter_frames.is_empty());
+        assert!(tick.audience_frames.is_empty());
+
+        // Only explicit fresh confirmation restores presenter output.
+        let confirmed = controller
+            .confirm_presenter_display(P)
+            .expect("fresh confirmation of P");
+        assert_eq!(
+            confirmed.layout,
+            OutputLayout::DualScreen {
+                presenter: PresenterDisplay::new(P),
+                audience: AudienceDisplay::new(B),
+            }
+        );
+        assert_eq!(confirmed.presenter_frames.len(), 1);
+        assert_eq!(
+            confirmed.presenter_frames[0].destination(),
+            PresenterDisplay::new(P)
+        );
+        assert!(format!("{:?}", confirmed.presenter_frames[0]).contains(CANARY));
+        assert!(confirmed
+            .audience_frames
+            .iter()
+            .all(|frame| frame.destination().id() == B));
+        assert_no_canary(&confirmed.audience_frames);
+    }
 }

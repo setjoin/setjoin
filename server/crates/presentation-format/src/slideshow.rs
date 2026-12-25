@@ -35,7 +35,10 @@
 //! even if every display was detached in between. The confirmed presenter and
 //! seen-audience sets are session-scoped and reset on a clean exit; the
 //! pre-present dual-screen topology on fullscreen entry is the initial
-//! confirmed presenter.
+//! confirmed presenter. A display's confirmed presenter authorization is
+//! revoked whenever that display detaches or falls back to sole-primary
+//! audience-only output, so a later dual-screen topology requires explicit
+//! fresh confirmation before any presenter frame is emitted.
 //!
 //! A single attached primary display falls back to audience-only rendering
 //! ([`OutputLayout::SingleScreenAudienceOnly`]): the controller never emits a
@@ -432,6 +435,9 @@ impl DisplayTopology {
                         self.primary = None;
                     }
                     self.conflicting_primaries.remove(&display);
+                    if self.confirmed_presenter == Some(display) {
+                        self.confirmed_presenter = None;
+                    }
                     true
                 } else {
                     false
@@ -452,6 +458,14 @@ impl DisplayTopology {
             }
         };
         self.ambiguous_event = !valid;
+        if valid && self.displays.len() == 1 {
+            let sole = self.displays.iter().next().copied();
+            if sole.is_some() && sole == self.primary && self.confirmed_presenter == sole {
+                // The confirmed presenter fell back to sole-primary audience
+                // output, so its presenter authorization is revoked.
+                self.confirmed_presenter = None;
+            }
+        }
         if valid
             && self.session_active
             && self.displays.len() == 2
@@ -505,7 +519,11 @@ impl DisplayTopology {
                 // detach/reconnect. Stay shielded until confirmation.
                 self.presenter_confirmation_required = true;
             }
-        } else if !self.seen_audience_displays.is_empty() {
+        } else if self
+            .seen_audience_displays
+            .iter()
+            .any(|seen| self.displays.contains(seen))
+        {
             self.presenter_confirmation_required = true;
         } else {
             // A sole primary display attached during an active session is the

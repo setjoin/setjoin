@@ -448,6 +448,9 @@ proptest! {
                             } else {
                                 oracle_primary = Some(id);
                                 if was_presenting {
+                                    let seen_attached_audience = oracle_audience_displays
+                                        .iter()
+                                        .any(|seen| oracle_attached.contains(seen));
                                     let needs_confirmation =
                                         oracle_audience_displays.contains(&id)
                                             || matches!(
@@ -455,7 +458,7 @@ proptest! {
                                                 Some(confirmed) if confirmed != id
                                             )
                                             || (oracle_confirmed_presenter.is_none()
-                                                && !oracle_audience_displays.is_empty());
+                                                && seen_attached_audience);
                                     if needs_confirmation {
                                         oracle_confirmation_required = true;
                                     } else if oracle_confirmed_presenter.is_none() {
@@ -494,11 +497,23 @@ proptest! {
                             oracle_primary = None;
                         }
                         sticky_conflicts.remove(&id);
+                        if oracle_confirmed_presenter == Some(id) {
+                            oracle_confirmed_presenter = None;
+                        }
                         true
                     } else {
                         false
                     };
                     oracle_ambiguous_event = !valid;
+                    if valid && oracle_attached.len() == 1 {
+                        let sole = oracle_attached.iter().next().copied();
+                        if sole.is_some()
+                            && sole == oracle_primary
+                            && oracle_confirmed_presenter == sole
+                        {
+                            oracle_confirmed_presenter = None;
+                        }
+                    }
                     if valid
                         && was_presenting
                         && oracle_attached.len() == 2
@@ -599,6 +614,27 @@ proptest! {
                 );
                 prop_assert!(!debug.contains("SpeakerNotes"));
                 if let AudienceContent::Slide(slide) = frame.content() {
+                    let current = controller.current_index().ok_or_else(|| {
+                        TestCaseError::fail("audience slide frame without current slide")
+                    })?;
+                    let expected = controller.deck().slide(current).ok_or_else(|| {
+                        TestCaseError::fail("current slide index out of range")
+                    })?;
+                    prop_assert_eq!(
+                        slide.index,
+                        current,
+                        "audience slide frame must show the current slide"
+                    );
+                    prop_assert_eq!(
+                        slide.slide_id,
+                        expected.id,
+                        "audience slide identity must match the current slide"
+                    );
+                    prop_assert_eq!(
+                        &slide.lines,
+                        &expected.lines,
+                        "audience lines must exactly match the current public slide lines"
+                    );
                     for line in &slide.lines {
                         prop_assert!(!line.contains(SLIDESHOW_CANARY));
                     }
