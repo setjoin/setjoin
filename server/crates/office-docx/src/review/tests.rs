@@ -4046,3 +4046,70 @@ fn unaccepted_move_with_inner_comment_markers_roundtrips_ooxml() {
     assert_eq!(accepted.comment_anchor_text(3).expect("span text"), "Y");
     assert_eq!(accepted.comment_anchor_text(4).expect("reply text"), "Y");
 }
+
+#[test]
+fn accept_all_and_accept_by_author_agree_when_comment_spans_delete_and_move() {
+    for (delete_id, move_id) in [(1, 2), (2, 1)] {
+        let mut document = ReviewDocument::from_text("abc").expect("doc");
+        document
+            .add_comment(alice(10, "2026-12-23T09:00:00Z"), "on ab", 0, 0, 2)
+            .expect("comment ab");
+        document
+            .track_deletion(0, 0, 1, alice(delete_id, "2026-12-23T09:01:00Z"))
+            .expect("delete a");
+        document
+            .track_move(0, 1, 2, 0, 3, alice(move_id, "2026-12-23T09:02:00Z"))
+            .expect("move b after c");
+
+        let mut accepted_all = document.clone();
+        let all_outcome = accepted_all.accept_all();
+        assert_eq!(all_outcome.applied(), &[1, 2]);
+        assert_eq!(all_outcome.cascade_removed(), &[] as &[u32]);
+
+        let mut accepted_author = document;
+        let author_outcome = accepted_author
+            .accept_by_author(&Author::new("Alice").expect("alice"))
+            .expect("accept Alice");
+        assert_eq!(author_outcome.applied(), &[1, 2]);
+        assert_eq!(author_outcome.cascade_removed(), &[] as &[u32]);
+
+        let expected_anchor = CommentAnchor {
+            paragraph: 0,
+            start: 1,
+            end: 2,
+        };
+        assert_eq!(
+            accepted_all.raw_text(),
+            "cb",
+            "order delete={delete_id}, move={move_id}"
+        );
+        assert_eq!(
+            accepted_author.raw_text(),
+            "cb",
+            "order delete={delete_id}, move={move_id}"
+        );
+        assert_eq!(
+            accepted_all.comment_anchor(10).expect("all anchor"),
+            expected_anchor,
+            "order delete={delete_id}, move={move_id}"
+        );
+        assert_eq!(
+            accepted_author.comment_anchor(10).expect("author anchor"),
+            expected_anchor,
+            "order delete={delete_id}, move={move_id}"
+        );
+        assert_eq!(
+            accepted_all
+                .comment_anchor_text(10)
+                .expect("all anchor text"),
+            "b"
+        );
+        assert_eq!(
+            accepted_author
+                .comment_anchor_text(10)
+                .expect("author anchor text"),
+            "b"
+        );
+        assert_eq!(accepted_all, accepted_author);
+    }
+}

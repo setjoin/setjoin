@@ -1536,9 +1536,28 @@ impl ReviewDocument {
             .map(|(id, _)| *id)
             .collect();
         let target_set: BTreeSet<RevisionId> = targets.iter().copied().collect();
-        for id in &targets {
-            if candidate.revisions.contains_key(id) {
-                let _ = candidate.apply_single_inner(*id, decision)?;
+        let execution_order: Vec<RevisionId> = if decision == Decision::Accept {
+            let mut non_moves = Vec::with_capacity(targets.len());
+            let mut moves = Vec::new();
+            for &id in &targets {
+                if candidate
+                    .revisions
+                    .get(&id)
+                    .is_some_and(|revision| revision.kind() == RevisionKind::Move)
+                {
+                    moves.push(id);
+                } else {
+                    non_moves.push(id);
+                }
+            }
+            non_moves.extend(moves);
+            non_moves
+        } else {
+            targets.clone()
+        };
+        for id in execution_order {
+            if candidate.revisions.contains_key(&id) {
+                let _ = candidate.apply_single_inner(id, decision)?;
             }
         }
         let remaining: BTreeSet<RevisionId> = candidate.revisions.keys().copied().collect();
@@ -1569,14 +1588,31 @@ impl ReviewDocument {
     /// revision annotations left. Comment markers are preserved.
     pub fn accept_all(&mut self) -> ApplyOutcome {
         let applied: Vec<RevisionId> = self.revisions.keys().copied().collect();
-        // Relocate wholly-contained comment anchors for pending moves before
-        // stripping deleted tokens; moves are mutually disjoint per validate().
+        // Remove accepted non-Move deletions before relocating move comment
+        // anchors so a comment spanning deleted + moved text follows the
+        // surviving moved text, matching accept_by_author().
+        let delete_ids: BTreeSet<RevisionId> = self
+            .revisions
+            .iter()
+            .filter(|(_, revision)| revision.kind() == RevisionKind::Delete)
+            .map(|(id, _)| *id)
+            .collect();
         let move_ids: Vec<RevisionId> = self
             .revisions
             .iter()
             .filter(|(_, revision)| revision.kind() == RevisionKind::Move)
             .map(|(id, _)| *id)
             .collect();
+        if !delete_ids.is_empty() {
+            for paragraph in &mut self.paragraphs {
+                paragraph.tokens.retain(|token| match token {
+                    Token::Char { deletions, .. } => deletions.is_disjoint(&delete_ids),
+                    _ => true,
+                });
+            }
+        }
+        // Relocate wholly-contained comment anchors for pending moves before
+        // stripping move-source tokens; moves are mutually disjoint per validate().
         for move_id in move_ids {
             relocate_move_comment_anchors(&mut self.paragraphs, move_id);
         }
