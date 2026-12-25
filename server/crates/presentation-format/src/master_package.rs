@@ -864,7 +864,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         // Slides bound to that exact layout raw idx and chrome kind follow the
         // synthetic id in memory; no package part is rewritten here.
         let master_id = draft.id;
-        let max_raw_id = original
+        let reserved_ids: BTreeSet<u32> = original
             .iter()
             .map(|placeholder| placeholder.id.0)
             .chain(
@@ -879,8 +879,8 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                     }),
             )
             .chain(slide_raw_ids.iter().copied())
-            .max()
-            .unwrap_or(0);
+            .collect();
+        let max_raw_id = reserved_ids.iter().copied().max().unwrap_or(0);
         let mut next_synthetic = u64::from(max_raw_id) + 1;
         for kind in [
             PlaceholderKind::Date,
@@ -922,7 +922,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         Some(_) => {
                             let synthetic = allocate_placeholder_id(
                                 &final_master,
-                                &slide_raw_ids,
+                                &reserved_ids,
                                 &mut next_synthetic,
                             )?;
                             let synthesized = MasterPlaceholder::new(
@@ -946,7 +946,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             } else if used_indices.is_empty() {
                 for placeholder in &originals {
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
-                        allocate_placeholder_id(&final_master, &slide_raw_ids, &mut next_synthetic)?
+                        allocate_placeholder_id(&final_master, &reserved_ids, &mut next_synthetic)?
                     } else {
                         placeholder.id.0
                     };
@@ -966,7 +966,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         Some(_) => {
                             let synthetic = allocate_placeholder_id(
                                 &final_master,
-                                &slide_raw_ids,
+                                &reserved_ids,
                                 &mut next_synthetic,
                             )?;
                             let mut bound = template.clone();
@@ -986,7 +986,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         continue;
                     }
                     let target_id = if final_master.contains_key(&placeholder.id.0) {
-                        allocate_placeholder_id(&final_master, &slide_raw_ids, &mut next_synthetic)?
+                        allocate_placeholder_id(&final_master, &reserved_ids, &mut next_synthetic)?
                     } else {
                         placeholder.id.0
                     };
@@ -1139,10 +1139,10 @@ fn allocate_placeholder_id(
             return Ok(candidate);
         }
     }
-    // A raw slide placeholder index may sit at `u32::MAX`, pushing the direct
-    // allocation cursor past the representable range. Scan the whole `u32`
-    // space for an id unused by the master and unreserved by raw slide indices
-    // before failing closed.
+    // A raw master, layout or slide placeholder index may sit at `u32::MAX`,
+    // pushing the direct allocation cursor past the representable range. Scan
+    // the whole `u32` space for an id unused by the master and unreserved by
+    // any raw placeholder id before failing closed.
     for candidate in 0..=u32::MAX {
         if !used.contains_key(&candidate) && !reserved.contains(&candidate) {
             return Ok(candidate);

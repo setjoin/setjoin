@@ -4969,3 +4969,172 @@ fn slide_placeholder_idx_u32_max_does_not_overflow_synthetic_id_allocation() {
         .expect("u32::MAX slide placeholder resolves");
     assert_eq!(resolved.placeholder, Some(PlaceholderId(u32::MAX)));
 }
+
+#[test]
+fn synthetic_chrome_ids_reserve_raw_master_layout_and_slide_placeholder_ids() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Master: title(0), body(1), dt(2).
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "<p:ph type=\"subTitle\" idx=\"2\"/>",
+        "<p:ph type=\"dt\" idx=\"2\"/>",
+        1,
+    );
+    assert!(master.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+
+    // Layout 1 defines content obj(2), which occupies idx 2 in the master and
+    // forces layout 2's date chrome at idx 2 to allocate a synthetic id.
+    let layout1 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        ),
+        "name=\"Layout Body\"",
+    );
+    assert!(layout1.contains("<p:ph type=\"obj\" idx=\"2\"/>"));
+
+    // Layout 2 defines date chrome at idx 2 and idx 3, plus a body placeholder
+    // at u32::MAX that pushes direct synthetic allocation past the id space.
+    let date_extra = extra_placeholder_shape(
+        5,
+        "Layout Extra Date",
+        "<p:ph type=\"dt\" idx=\"3\"/>",
+        Some(geometry(10, 20, 30, 40)),
+    );
+    let layout2 = remove_shape_markup(
+        &fixture::read_part(&base, fixture::LAYOUT2_PART)
+            .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+            .replacen(
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                "<p:ph type=\"body\" idx=\"4294967295\"/>",
+                1,
+            )
+            .replacen("</p:spTree>", &format!("{date_extra}</p:spTree>"), 1),
+        "name=\"Layout Subtitle\"",
+    );
+    assert!(layout2.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+    assert!(layout2.contains("<p:ph type=\"dt\" idx=\"3\"/>"));
+    assert!(layout2.contains("<p:ph type=\"body\" idx=\"4294967295\"/>"));
+
+    let slide = remove_shape_markup(
+        &remove_shape_markup(
+            &fixture::read_part(&base, fixture::SLIDE_PART),
+            "name=\"Title 1\"",
+        ),
+        "name=\"Content Placeholder 2\"",
+    );
+    let slide = slide.replacen(
+        "</p:spTree>",
+        &format!(
+            "{}</p:spTree>",
+            extra_placeholder_shape(
+                2,
+                "Max Index",
+                "<p:ph type=\"body\" idx=\"4294967295\"/>",
+                None
+            ),
+        ),
+        1,
+    );
+    assert!(slide.contains("<p:ph type=\"body\" idx=\"4294967295\"/>"));
+    assert!(!slide.contains("idx=\"3\""));
+    let slide_rels = fixture::read_part(&base, fixture::SLIDE_RELS_PART).replacen(
+        "../slideLayouts/slideLayout1.xml",
+        "../slideLayouts/slideLayout2.xml",
+        1,
+    );
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(
+                &fixture::with_part(
+                    &fixture::with_part(&base, fixture::MASTER_PART, &master),
+                    fixture::LAYOUT1_PART,
+                    &layout1,
+                ),
+                fixture::LAYOUT2_PART,
+                &layout2,
+            ),
+            fixture::SLIDE_PART,
+            &slide,
+        ),
+        fixture::SLIDE_RELS_PART,
+        &slide_rels,
+    );
+    let mut document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("raw layout idx 3 must stay reserved during synthetic allocation");
+    let stored_layout2 = engine.layout(LayoutId(2)).expect("layout 2");
+    let mut dates: Vec<u32> = stored_layout2
+        .placeholders
+        .iter()
+        .filter(|placeholder| placeholder.kind == PlaceholderKind::Date)
+        .map(|placeholder| placeholder.id.0)
+        .collect();
+    dates.sort_unstable();
+    let synthetic = *dates
+        .iter()
+        .find(|&&id| id != 3)
+        .expect("synthetic date id for raw idx 2");
+    assert_ne!(
+        synthetic, 3,
+        "synthetic id for dt idx 2 must not hijack raw dt idx 3"
+    );
+    assert_ne!(synthetic, u32::MAX);
+    assert_eq!(dates.len(), 2);
+    assert!(
+        dates.contains(&3),
+        "raw dt idx 3 must keep its id: {dates:?}"
+    );
+    let stored_master = engine.master(MasterId(1)).expect("master 1");
+    assert!(stored_master
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.kind == PlaceholderKind::Date
+            && placeholder.id == PlaceholderId(3)));
+    assert!(stored_master
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.kind == PlaceholderKind::Date
+            && placeholder.id == PlaceholderId(synthetic)));
+    let resolved = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("u32::MAX slide placeholder resolves");
+    assert_eq!(resolved.placeholder, Some(PlaceholderId(u32::MAX)));
+    assert!(stored_layout2
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.id == PlaceholderId(u32::MAX)
+            && placeholder.kind == PlaceholderKind::Body));
+
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply_layout must reserve raw master/layout/slide ids too");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 1);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Body),
+            idx: Some(u32::MAX),
+        })
+    );
+    let reopened = editable_document(document.to_bytes().expect("save reapplied deck"));
+    let engine = reopened
+        .inheritance_engine()
+        .expect("reopened deck extracts after reapply_layout");
+    let reopened_layout2 = engine.layout(LayoutId(2)).expect("layout 2");
+    assert!(reopened_layout2
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.kind == PlaceholderKind::Date
+            && placeholder.id == PlaceholderId(3)));
+    assert!(reopened_layout2
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.kind == PlaceholderKind::Date
+            && placeholder.id != PlaceholderId(3)
+            && placeholder.id != PlaceholderId(u32::MAX)));
+}
