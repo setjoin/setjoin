@@ -420,6 +420,19 @@ fn effective_placeholder_kind(ph: Node<'_, '_>) -> Option<PlaceholderKind> {
     }
 }
 
+/// OOXML `CT_Placeholder/@idx` defaults to `0` only when the attribute is
+/// absent; a present malformed value is rejected instead of coerced to `0`.
+fn parse_placeholder_idx(ph: Node<'_, '_>, part: &str) -> Result<u32, EditError> {
+    match ph.attribute("idx") {
+        None => Ok(0),
+        Some(raw) => raw.parse::<u32>().map_err(|_| {
+            invalid_edit(format!(
+                "{part}: placeholder idx {raw:?} is not a non-negative integer"
+            ))
+        }),
+    }
+}
+
 /// OOXML layouts under one master commonly reuse an `idx` with compatible
 /// content roles (for example `ctrTitle`/`title` at idx 0 or
 /// `subTitle`/`body`/default `obj` at idx 1). Chrome roles (`dt`, `ftr`,
@@ -448,13 +461,10 @@ fn parse_placeholder_shapes(
         else {
             continue;
         };
+        let idx = parse_placeholder_idx(ph, part)?;
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
         };
-        let idx = ph
-            .attribute("idx")
-            .and_then(|raw| raw.parse::<u32>().ok())
-            .unwrap_or(0);
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
             .map(parse_lst_style)
@@ -594,16 +604,17 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
             .and_then(|raw| raw.parse::<u32>().ok())
             .ok_or_else(|| invalid_edit(format!("{part}: shape has invalid cNvPr id")))?;
         let name = cnv_pr.attribute("name").unwrap_or("").to_owned();
-        let placeholder = child(nv_sp, PM_NS, "nvPr")
-            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
-            .map(|ph| PlaceholderRef {
-                kind: effective_placeholder_kind(ph),
-                idx: Some(
-                    ph.attribute("idx")
-                        .and_then(|raw| raw.parse::<u32>().ok())
-                        .unwrap_or(0),
-                ),
-            });
+        let placeholder =
+            match child(nv_sp, PM_NS, "nvPr").and_then(|nv_pr| child(nv_pr, PM_NS, "ph")) {
+                Some(ph) => {
+                    let idx = parse_placeholder_idx(ph, part)?;
+                    effective_placeholder_kind(ph).map(|kind| PlaceholderRef {
+                        kind: Some(kind),
+                        idx: Some(idx),
+                    })
+                }
+                None => None,
+            };
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
             .and_then(|body| child(body, A_NS, "p"))
@@ -843,10 +854,10 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             let Some(layout_kind) = layout_kind else {
                 continue;
             };
-            if reference
-                .kind
-                .is_none_or(|kind| placeholder_kinds_compatible(kind, layout_kind))
-            {
+            let Some(kind) = reference.kind else {
+                continue;
+            };
+            if placeholder_kinds_compatible(kind, layout_kind) {
                 reference.kind = Some(layout_kind);
             }
         }
@@ -1015,11 +1026,11 @@ pub(crate) fn set_placeholder_geometry(
         else {
             continue;
         };
+        let idx = parse_placeholder_idx(ph, part)?;
         let Some(kind) = effective_placeholder_kind(ph) else {
             continue;
         };
-        let idx = ph.attribute("idx").and_then(|raw| raw.parse::<u32>().ok());
-        if placeholder_selector_matches(kind, idx, selector) {
+        if placeholder_selector_matches(kind, Some(idx), selector) {
             matched = Some(candidate);
             break;
         }
@@ -1223,4 +1234,62 @@ fn rewrite_slide_layout_relationship(
     )
     .ok_or_else(|| invalid_edit(format!("{rels_part}: could not rewrite Target")))?;
     Ok(Some(updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NAMESPACES: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main""#;
+
+    fn slide_shape(id: u32, ph: &str) -> String {
+        format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"Shape {id}\"/><p:cNvSpPr/><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr/></p:sp>"
+        )
+    }
+
+    fn slide_xml(shapes: &[String]) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld {NAMESPACES}><p:cSld><p:spTree>{}</p:spTree></p:cSld></p:sld>",
+            shapes.join("")
+        )
+    }
+
+    #[test]
+    fn slide_elements_leave_non_text_or_unknown_placeholders_unbound() {
+        let xml = slide_xml(&[
+            slide_shape(2, r#"<p:ph type="title"/>"#),
+            slide_shape(3, r#"<p:ph type="pic" idx="2"/>"#),
+            slide_shape(4, r#"<p:ph type="bogus" idx="2"/>"#),
+        ]);
+        let elements =
+            parse_slide_elements(&xml, "ppt/slides/slide1.xml").expect("slide XML parses");
+        assert_eq!(elements.len(), 3);
+        assert_eq!(
+            elements[0].placeholder,
+            Some(PlaceholderRef {
+                kind: Some(PlaceholderKind::Title),
+                idx: Some(0),
+            })
+        );
+        assert_eq!(elements[1].placeholder, None);
+        assert_eq!(elements[2].placeholder, None);
+    }
+
+    #[test]
+    fn slide_elements_reject_malformed_present_placeholder_idx() {
+        for bad_idx in ["abc", "-1"] {
+            let xml = slide_xml(&[slide_shape(
+                2,
+                &format!(r#"<p:ph type="body" idx="{bad_idx}"/>"#),
+            )]);
+            let error = parse_slide_elements(&xml, "ppt/slides/slide1.xml")
+                .expect_err("malformed present idx must fail");
+            assert!(
+                matches!(error, EditError::InvalidEdit(_)),
+                "expected InvalidEdit for idx={bad_idx}, got {error:?}"
+            );
+            assert!(error.to_string().contains("idx"));
+        }
+    }
 }

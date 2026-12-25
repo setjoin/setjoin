@@ -205,13 +205,15 @@ instead of silent fallbacks.
   reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
   bare `p:ph` and aligns compatible content placeholder roles that reuse an
   `idx` across layouts under one master; genuinely incompatible roles still
-  fail explicitly. `reapply_layout(slide, layout_part)` rewrites the slide's
-  `slideLayout` relationship, materializes missing target-layout content
-  placeholders as structured empty `p:sp` placeholder shapes, and preserves
-  every existing slide shape byte-for-byte (user text, bindings, local
-  formatting and local geometry overrides). It never creates a `p:pic` or
-  whole-page image; non-text layout placeholders are skipped, and shapes absent
-  from the new layout are preserved rather than deleted.
+  fail explicitly, a present malformed `idx` fails as `InvalidEdit` instead of
+  coercing to `0`, and non-text/unknown `type` placeholders stay unbound (slide
+  elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
+  rewrites the slide's `slideLayout` relationship, materializes missing
+  target-layout content placeholders as structured empty `p:sp` placeholder
+  shapes, and preserves every existing slide shape byte-for-byte (user text,
+  bindings, local formatting and local geometry overrides). It never creates a
+  `p:pic` or whole-page image; non-text layout placeholders are skipped, and
+  shapes absent from the new layout are preserved rather than deleted.
 
 The engine and layout diagnostics are pure and deterministic. The package
 bridge is narrow and honest: it edits/reads the listed DrawingML/PresentationML

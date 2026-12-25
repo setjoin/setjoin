@@ -3409,3 +3409,52 @@ fn invalid_color_transform_values_return_invalid_edit() {
         vec![ColorTransform::Tint(50_000)]
     );
 }
+
+#[test]
+fn malformed_present_placeholder_idx_returns_invalid_edit() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let original = "<p:ph type=\"body\" idx=\"1\"/>";
+    for bad_idx in ["abc", "-1"] {
+        for part in [fixture::LAYOUT1_PART, fixture::MASTER_PART] {
+            let xml = fixture::read_part(&base, part);
+            assert!(xml.contains(original));
+            let modified = xml.replacen(
+                original,
+                &format!("<p:ph type=\"body\" idx=\"{bad_idx}\"/>"),
+                1,
+            );
+            let bytes = fixture::with_part(&base, part, &modified);
+            let document = editable_document(bytes);
+            let error = document
+                .inheritance_engine()
+                .expect_err("malformed present idx must fail extraction");
+            assert!(
+                matches!(error, EditError::InvalidEdit(_)),
+                "expected InvalidEdit for {part} idx={bad_idx}, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("idx"),
+                "error should mention idx for {part} idx={bad_idx}: {error}"
+            );
+        }
+    }
+
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        original,
+        "<p:ph type=\"body\" idx=\"abc\"/>",
+        1,
+    );
+    let bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout);
+    let mut document = editable_document(bytes);
+    let error = document
+        .set_placeholder_geometry(
+            fixture::LAYOUT1_PART,
+            PlaceholderRef::by_kind(PlaceholderKind::Body),
+            geometry(1, 2, 3, 4),
+        )
+        .expect_err("malformed present layout idx must fail geometry edit");
+    assert!(matches!(error, EditError::InvalidEdit(_)));
+    assert!(error.to_string().contains("idx"));
+}
