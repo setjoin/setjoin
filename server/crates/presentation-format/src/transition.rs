@@ -865,7 +865,8 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
                 return None;
             }
             let dir = match node.attribute("dir") {
-                None => OrdinalDirection::LeftDown,
+                // ECMA-376 Part 1 §19.5.79 (`CT_CornerDirectionTransition`): default is `lu`.
+                None => OrdinalDirection::LeftUp,
                 Some(raw) => OrdinalDirection::parse(raw)?,
             };
             Some(TransitionEffect::Strips { dir })
@@ -1105,17 +1106,10 @@ pub(crate) fn parse_transition_element(
     })
 }
 
-/// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
-///
-/// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
-/// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
-/// Preserves the entire `<mc:AlternateContent>...</mc:AlternateContent>` XML
-/// verbatim as [`TransitionEffect::Unknown`].
-pub(crate) fn parse_alternate_content_transition(
-    node: Node<'_, '_>,
-    xml: &str,
+fn validate_alternate_content_branches<'a, 'input>(
+    node: Node<'a, 'input>,
     part: &str,
-) -> Result<SlideTransition, ReadOnlyReason> {
+) -> Result<Option<Node<'a, 'input>>, ReadOnlyReason> {
     let kids = element_children(node);
     if kids.is_empty() || has_non_whitespace_text(node) {
         return Err(ro(
@@ -1123,7 +1117,7 @@ pub(crate) fn parse_alternate_content_transition(
             format!("{part}: mc:AlternateContent must contain transition branches"),
         ));
     }
-    let mut primary_transition: Option<Node<'_, '_>> = None;
+    let mut primary_transition: Option<Node<'a, 'input>> = None;
     for branch in &kids {
         if !(is_el(*branch, MC_NS, "Choice") || is_el(*branch, MC_NS, "Fallback")) {
             return Err(ro(
@@ -1144,15 +1138,28 @@ pub(crate) fn parse_alternate_content_transition(
         if branch_kids.len() != 1 || !is_el(branch_kids[0], PM_NS, "transition") {
             return Err(ro(
                 ReadOnlyCode::UnsupportedSlide,
-                format!(
-                    "{part}: mc:AlternateContent branch must wrap exactly one p:transition"
-                ),
+                format!("{part}: mc:AlternateContent branch must wrap exactly one p:transition"),
             ));
         }
         if primary_transition.is_none() {
             primary_transition = Some(branch_kids[0]);
         }
     }
+    Ok(primary_transition)
+}
+
+/// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
+///
+/// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
+/// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
+/// Preserves the entire `<mc:AlternateContent>...</mc:AlternateContent>` XML
+/// verbatim as [`TransitionEffect::Unknown`].
+pub(crate) fn parse_alternate_content_transition(
+    node: Node<'_, '_>,
+    xml: &str,
+    part: &str,
+) -> Result<SlideTransition, ReadOnlyReason> {
+    let primary_transition = validate_alternate_content_branches(node, part)?;
 
     let raw_xml = xml
         .get(node.range())
@@ -1196,6 +1203,39 @@ fn root_declares_ns(root: Node<'_, '_>, prefix: &str, uri: &str) -> bool {
         .any(|ns| ns.name() == Some(prefix) && ns.uri() == uri)
 }
 
+fn validate_transition_element_node(node: Node<'_, '_>) -> Result<(), TransitionError> {
+    if is_el(node, PM_NS, "transition") {
+        return Ok(());
+    }
+    if is_el(node, MC_NS, "AlternateContent") {
+        validate_alternate_content_branches(node, "transition")
+            .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+        return Ok(());
+    }
+    Err(TransitionError::InvalidUnknownXml(
+        "unknown transition root must be p:transition or mc:AlternateContent".to_owned(),
+    ))
+}
+
+fn validate_wrapped_unknown(raw_xml: &str, decls: &str) -> Result<(), TransitionError> {
+    let wrapped = format!("<_sj_wrap {decls}>{raw_xml}</_sj_wrap>");
+    let doc = parse_xml("transition", &wrapped)
+        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+    let wrapper = doc.root_element();
+    if has_non_whitespace_text(wrapper) {
+        return Err(TransitionError::InvalidUnknownXml(
+            "unknown transition XML must not contain stray text outside the element".to_owned(),
+        ));
+    }
+    let kids = element_children(wrapper);
+    if kids.len() != 1 {
+        return Err(TransitionError::InvalidUnknownXml(
+            "unknown transition XML must contain exactly one root element".to_owned(),
+        ));
+    }
+    validate_transition_element_node(kids[0])
+}
+
 fn validate_unknown_raw_xml(
     raw_xml: &str,
     enclosing_ns_decls: Option<&str>,
@@ -1204,30 +1244,10 @@ fn validate_unknown_raw_xml(
         return Err(TransitionError::EmptyUnknownXml);
     }
     if let Some(decls) = enclosing_ns_decls {
-        let wrapped = format!("<_sj_wrap {decls}>{raw_xml}</_sj_wrap>");
-        let doc = parse_xml("transition", &wrapped)
-            .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
-        let kids = element_children(doc.root_element());
-        if kids.len() != 1
-            || !(is_el(kids[0], PM_NS, "transition") || is_el(kids[0], MC_NS, "AlternateContent"))
-        {
-            return Err(TransitionError::InvalidUnknownXml(
-                "unknown transition root must be p:transition or mc:AlternateContent".to_owned(),
-            ));
-        }
-        return Ok(());
+        return validate_wrapped_unknown(raw_xml, decls);
     }
     match parse_xml("transition", raw_xml) {
-        Ok(doc) => {
-            let root = doc.root_element();
-            if !(is_el(root, PM_NS, "transition") || is_el(root, MC_NS, "AlternateContent")) {
-                return Err(TransitionError::InvalidUnknownXml(
-                    "unknown transition root must be p:transition or mc:AlternateContent"
-                        .to_owned(),
-                ));
-            }
-            Ok(())
-        }
+        Ok(doc) => validate_transition_element_node(doc.root_element()),
         Err(reason) if reason.detail.contains("unknown namespace prefix") => {
             // Verbatim slices extracted from a slide may inherit xmlns:*
             // declarations from the enclosing `<p:sld>`. Re-validate with
@@ -1238,20 +1258,7 @@ fn validate_unknown_raw_xml(
                 crate::ooxml::P15_NS,
                 crate::ooxml::P159_NS
             );
-            let wrapped = format!("<_sj_wrap {decls}>{raw_xml}</_sj_wrap>");
-            let doc = parse_xml("transition", &wrapped)
-                .map_err(|err| TransitionError::InvalidUnknownXml(err.detail))?;
-            let kids = element_children(doc.root_element());
-            if kids.len() != 1
-                || !(is_el(kids[0], PM_NS, "transition")
-                    || is_el(kids[0], MC_NS, "AlternateContent"))
-            {
-                return Err(TransitionError::InvalidUnknownXml(
-                    "unknown transition root must be p:transition or mc:AlternateContent"
-                        .to_owned(),
-                ));
-            }
-            Ok(())
+            validate_wrapped_unknown(raw_xml, &decls)
         }
         Err(reason) => Err(TransitionError::InvalidUnknownXml(reason.detail)),
     }
@@ -1300,6 +1307,24 @@ pub(crate) fn splice_slide_transition(
         })?;
         if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
             if existing_raw == raw_xml.as_str() {
+                let parsed_existing = if is_el(node, MC_NS, "AlternateContent") {
+                    parse_alternate_content_transition(node, xml, "slide")
+                } else {
+                    parse_transition_element(node, xml, "slide")
+                };
+                if let Ok(parsed) = parsed_existing {
+                    if parsed.speed != transition.speed
+                        || parsed.duration_ms != transition.duration_ms
+                        || parsed.advance_on_click != transition.advance_on_click
+                        || parsed.advance_after_ms != transition.advance_after_ms
+                        || parsed.sound != transition.sound
+                    {
+                        return Err(TransitionError::InvalidUnknownXml(
+                            "cannot modify timing or sound fields on an unknown transition while leaving raw_xml unchanged"
+                                .to_owned(),
+                        ));
+                    }
+                }
                 return Ok(xml.to_owned());
             }
         }

@@ -921,14 +921,11 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
     assert_eq!(click_blocked.current_slide, Some(1));
     assert!(click_blocked.audience_frames.is_empty());
 
-    // Jump to slide 0, overflow past transition + advTm in one call.
+    // Jump to slide 0, overflow past slide 0 (1000+500=1500ms) AND slide 1
+    // (400+0=400ms) in one 2000ms tick -> residual time carries cleanly to slide 2!
     let _ = controller.jump_to(0).expect("jump 0");
     let overflow = controller.tick(Duration::from_millis(2_000));
-    assert_eq!(overflow.current_slide, Some(1));
-    // Wait: slide 1 has advTm=0; ticking 500ms completes fade and immediately
-    // auto-advances to slide 2!
-    let adv_zero = controller.tick(Duration::from_millis(500));
-    assert_eq!(adv_zero.current_slide, Some(2));
+    assert_eq!(overflow.current_slide, Some(2));
     assert!(matches!(
         controller.transition_state().status,
         TransitionPlaybackStatus::Completed {
@@ -948,7 +945,6 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
         .audience_frames
         .iter()
         .chain(overflow.audience_frames.iter())
-        .chain(adv_zero.audience_frames.iter())
     {
         assert!(!format!("{frame:?}").contains(CANARY));
     }
@@ -1159,7 +1155,7 @@ fn timeline_and_parser_edge_cases_cover_defaults_and_rejections() {
         (
             "<p:transition><p:strips/></p:transition>",
             TransitionEffect::Strips {
-                dir: OrdinalDirection::LeftDown,
+                dir: OrdinalDirection::LeftUp,
             },
         ),
         (
@@ -1264,4 +1260,160 @@ fn timeline_and_parser_edge_cases_cover_defaults_and_rejections() {
         idle_ctrl.cancel_transition().err(),
         Some(SlideshowError::NotPresenting)
     );
+}
+
+#[test]
+fn d05_review_regressions_timing_cancel_strips_raw_xml_and_unknown_metadata() {
+    // 1. Clicking during an active automatic-only transition (`advClick=false`,
+    //    `advTm=Some(100)`) must keep auto-advance armed instead of stranding.
+    let auto_only = SlideTransition::new(TransitionEffect::Fade { thru_blk: false })
+        .with_duration_ms(500)
+        .with_advance_on_click(false)
+        .with_advance_after_ms(100);
+    let deck = SlideshowDeck::new(vec![
+        SlideshowSlide::new(SlideId(1), false, vec!["A".into()], "").with_transition(auto_only),
+        SlideshowSlide::new(SlideId(2), false, vec!["B".into()], ""),
+    ]);
+    let mut ctrl = SlideshowController::new(deck, FocusTarget::new("f"));
+    let _ = ctrl.enter_fullscreen().expect("enter");
+    let clicked = ctrl.manual_click().expect("click during active auto-only");
+    assert_eq!(clicked.current_slide, Some(0));
+    assert!(clicked
+        .transition_events
+        .contains(&TransitionEvent::AutoAdvanceArmed {
+            slide_id: SlideId(1),
+            delay_ms: 100,
+        }));
+    // Idle manual click still MUST NOT bypass `advClick=false`.
+    let blocked = ctrl.manual_click().expect("blocked manual click");
+    assert_eq!(blocked.current_slide, Some(0));
+    // Tick advances cleanly once the armed 100ms delay completes.
+    let adv = ctrl.tick(Duration::from_millis(100));
+    assert_eq!(adv.current_slide, Some(1));
+
+    // 2. `tick(200)` and `tick(100); tick(100)` land on the exact same slide for
+    //    consecutive `advTm=Some(100)` slides, and sub-ms fractions are carried.
+    let step_100 = SlideTransition::none().with_advance_after_ms(100);
+    let make_3 = || {
+        SlideshowDeck::new(vec![
+            SlideshowSlide::new(SlideId(1), false, vec!["0".into()], "")
+                .with_transition(step_100.clone()),
+            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], "")
+                .with_transition(step_100.clone()),
+            SlideshowSlide::new(SlideId(3), false, vec!["2".into()], ""),
+        ])
+    };
+    let mut c_one = SlideshowController::new(make_3(), FocusTarget::new("f"));
+    let _ = c_one.enter_fullscreen().expect("enter");
+    let t_one = c_one.tick(Duration::from_millis(200));
+
+    let mut c_two = SlideshowController::new(make_3(), FocusTarget::new("f"));
+    let _ = c_two.enter_fullscreen().expect("enter");
+    let _ = c_two.tick(Duration::from_millis(100));
+    let t_two = c_two.tick(Duration::from_millis(100));
+    assert_eq!(t_one.current_slide, Some(2));
+    assert_eq!(t_one.current_slide, t_two.current_slide);
+
+    // Sub-ms accumulation: 600us + 600us = 1.2ms -> advances 1ms cleanly.
+    let tiny = SlideTransition::none().with_advance_after_ms(1);
+    let mut c_frac = SlideshowController::new(
+        SlideshowDeck::new(vec![
+            SlideshowSlide::new(SlideId(1), false, vec!["0".into()], "").with_transition(tiny),
+            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], ""),
+        ]),
+        FocusTarget::new("f"),
+    );
+    let _ = c_frac.enter_fullscreen().expect("enter");
+    assert_eq!(c_frac.tick(Duration::from_micros(600)).current_slide, Some(0));
+    assert_eq!(c_frac.tick(Duration::from_micros(600)).current_slide, Some(1));
+
+    // Loop termination for consecutive `duration=0, advTm=Some(0)` slides.
+    let zero_adv = SlideTransition::none().with_advance_after_ms(0);
+    let mut c_zero = SlideshowController::new(
+        SlideshowDeck::new(vec![
+            SlideshowSlide::new(SlideId(1), false, vec!["0".into()], "")
+                .with_transition(zero_adv.clone()),
+            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], "")
+                .with_transition(zero_adv),
+            SlideshowSlide::new(SlideId(3), false, vec!["2".into()], ""),
+        ]),
+        FocusTarget::new("f"),
+    );
+    let _ = c_zero.enter_fullscreen().expect("enter");
+    assert_eq!(c_zero.tick(Duration::from_millis(0)).current_slide, Some(2));
+
+    // 3. `cancel_transition()` preserves `advClick=false` (never bypasses it).
+    let no_click = SlideTransition::new(TransitionEffect::Dissolve)
+        .with_duration_ms(1_000)
+        .with_advance_on_click(false);
+    let mut c_cancel = SlideshowController::new(
+        SlideshowDeck::new(vec![
+            SlideshowSlide::new(SlideId(1), false, vec!["0".into()], "").with_transition(no_click),
+            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], ""),
+        ]),
+        FocusTarget::new("f"),
+    );
+    let _ = c_cancel.enter_fullscreen().expect("enter");
+    let cancelled = c_cancel.cancel_transition().expect("cancel");
+    assert!(cancelled.transition_state.is_clean());
+    let after_cancel_click = c_cancel.manual_click().expect("click after cancel");
+    assert_eq!(after_cancel_click.current_slide, Some(0));
+    assert!(after_cancel_click.audience_frames.is_empty());
+
+    // 4. `validate_unknown_raw_xml` rejects stray non-XML text and smuggled `<p:timing>`
+    //    inside `<mc:AlternateContent>`.
+    for bad_raw in [
+        "<p:transition/>INJECTED_TEXT".to_owned(),
+        "JUNK<p:transition/>JUNK".to_owned(),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Fallback><p:timing><p:tnLst/></p:timing></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice Requires=\"p14\"><p:transition/></mc:Choice><mc:Fallback><p:timing/></mc:Fallback></mc:AlternateContent>"
+        ),
+    ] {
+        let trans = SlideTransition::new(TransitionEffect::Unknown {
+            raw_xml: bad_raw.clone(),
+            namespace_hints: Vec::new(),
+        });
+        assert!(
+            matches!(trans.validate(), Err(TransitionError::InvalidUnknownXml(_))),
+            "standalone validate must reject {bad_raw}"
+        );
+        assert!(
+            matches!(
+                splice_slide_transition(
+                    &format!("<p:sld xmlns:p=\"{PM_NS}\"><p:cSld><p:spTree/></p:cSld></p:sld>"),
+                    &trans,
+                    true,
+                ),
+                Err(TransitionError::InvalidUnknownXml(_))
+            ),
+            "splice must reject {bad_raw}"
+        );
+    }
+
+    // 5. Reject silent discard of edited timing/sound on an Unknown transition
+    //    whose `raw_xml` is left unchanged.
+    let morph_xml = "<p:transition spd=\"med\" p14:dur=\"1200\"><p159:morph option=\"byObject\"/></p:transition>";
+    let bytes = deck_with_transition_xml(
+        "ppt/slides/slide1.xml",
+        morph_xml,
+        &format!("xmlns:p14=\"{P14_NS}\" xmlns:p159=\"{P159_NS}\""),
+    );
+    let mut doc = editable(bytes);
+    let mut edited = doc
+        .slide_transition(SlideId(256))
+        .expect("read")
+        .expect("present");
+    edited.duration_ms = Some(2_500);
+    assert!(matches!(
+        doc.set_slide_transition(SlideId(256), edited.clone()),
+        Err(EditError::InvalidEdit(_))
+    ));
+    assert!(matches!(
+        doc.replace_slide_transition(SlideId(256), edited),
+        Err(EditError::InvalidEdit(_))
+    ));
+    assert_eq!(doc.revision(), 0);
 }

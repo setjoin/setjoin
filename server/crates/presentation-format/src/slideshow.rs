@@ -368,8 +368,17 @@ impl TransitionTimeline {
     /// Returns `(events, auto_advance_due)`. When `auto_advance_due` is `true`,
     /// the auto-advance delay has elapsed after transition completion.
     pub fn advance_ms(&mut self, delta_ms: u32) -> (Vec<TransitionEvent>, bool) {
+        let (events, auto_advance_due, _) = self.advance_ms_with_leftover(delta_ms);
+        (events, auto_advance_due)
+    }
+
+    pub(crate) fn advance_ms_with_leftover(
+        &mut self,
+        delta_ms: u32,
+    ) -> (Vec<TransitionEvent>, bool, u32) {
         let mut events = Vec::new();
         let mut auto_advance_due = false;
+        let mut leftover_ms = 0u32;
 
         match &mut self.status {
             TransitionPlaybackStatus::Idle => {}
@@ -410,6 +419,7 @@ impl TransitionTimeline {
                     if let Some(delay_ms) = self.advance_after_ms {
                         events.push(TransitionEvent::AutoAdvanceArmed { slide_id, delay_ms });
                         if overflow >= delay_ms {
+                            leftover_ms = overflow.saturating_sub(delay_ms);
                             events.push(TransitionEvent::AutoAdvanceTriggered {
                                 from_slide: slide_id,
                             });
@@ -443,26 +453,32 @@ impl TransitionTimeline {
                 if let Some(delay_ms) = *auto_advance_armed_ms {
                     let slide_id = *slide_id;
                     let next_elapsed = auto_advance_elapsed_ms.saturating_add(delta_ms);
-                    *auto_advance_elapsed_ms = next_elapsed;
                     if next_elapsed >= delay_ms {
+                        leftover_ms = next_elapsed.saturating_sub(delay_ms);
+                        *auto_advance_elapsed_ms = delay_ms;
                         *auto_advance_armed_ms = None;
                         events.push(TransitionEvent::AutoAdvanceTriggered {
                             from_slide: slide_id,
                         });
                         auto_advance_due = true;
+                    } else {
+                        *auto_advance_elapsed_ms = next_elapsed;
                     }
                 }
             }
         }
 
         self.last_events = events.clone();
-        (events, auto_advance_due)
+        (events, auto_advance_due, leftover_ms)
     }
 
     /// Handle a manual click against the current transition state.
     ///
     /// - While a transition is active: cancels the active transition and stops
-    ///   its sound cleanly without advancing past the current slide.
+    ///   its sound cleanly without advancing past the current slide. On
+    ///   automatic-only slides (`advClick == false` with `advTm` set), keeps
+    ///   the auto-advance timer armed so subsequent ticks still advance instead
+    ///   of stranding the slideshow.
     /// - When completed or idle: returns `should_advance = true` iff
     ///   `advance_on_click` (`advClick`) is enabled.
     pub fn manual_click(&mut self) -> (Vec<TransitionEvent>, bool) {
@@ -479,9 +495,17 @@ impl TransitionTimeline {
                         reason: TransitionCancelReason::ManualClick,
                     });
                 }
+                let armed_delay = if !self.advance_on_click {
+                    self.advance_after_ms
+                } else {
+                    None
+                };
+                if let Some(delay_ms) = armed_delay {
+                    events.push(TransitionEvent::AutoAdvanceArmed { slide_id, delay_ms });
+                }
                 self.status = TransitionPlaybackStatus::Completed {
                     slide_id,
-                    auto_advance_armed_ms: None,
+                    auto_advance_armed_ms: armed_delay,
                     auto_advance_elapsed_ms: 0,
                 };
                 self.last_events = events.clone();
@@ -496,6 +520,10 @@ impl TransitionTimeline {
 
     /// Cancel any active transition and stop any active sound, leaving zero
     /// residual state.
+    ///
+    /// `advance_on_click` is preserved on explicit in-slide cancellation so
+    /// cancelling a transition cannot bypass `advClick="0"`. It resets to
+    /// `true` only on session exit or replay reset.
     pub fn cancel(&mut self, reason: TransitionCancelReason) -> Vec<TransitionEvent> {
         let mut events = Vec::new();
         if let TransitionPlaybackStatus::Active { slide_id, .. } = self.status {
@@ -508,7 +536,12 @@ impl TransitionTimeline {
             });
         }
         self.status = TransitionPlaybackStatus::Idle;
-        self.advance_on_click = true;
+        if matches!(
+            reason,
+            TransitionCancelReason::ExitedSlideshow | TransitionCancelReason::ReplayReset
+        ) {
+            self.advance_on_click = true;
+        }
         self.advance_after_ms = None;
         self.last_events = events.clone();
         events
@@ -1427,6 +1460,7 @@ pub struct SlideshowController {
     next_frame_sequence: u64,
     session_serial: u64,
     transition_timeline: TransitionTimeline,
+    pending_sub_ms_nanos: u32,
 }
 
 impl SlideshowController {
@@ -1444,6 +1478,7 @@ impl SlideshowController {
             next_frame_sequence: 0,
             session_serial: 0,
             transition_timeline: TransitionTimeline::new(),
+            pending_sub_ms_nanos: 0,
         }
     }
 
@@ -1774,26 +1809,53 @@ impl SlideshowController {
             return self.empty_transition();
         }
         let timer_changed = self.timer.tick(delta);
-        let delta_ms = u32::try_from(delta.as_millis()).unwrap_or(u32::MAX);
-        let (mut transition_events, auto_advance_due) =
-            self.transition_timeline.advance_ms(delta_ms);
-        if auto_advance_due {
-            if let Some(current) = self.current {
-                if let Some(next) = self.deck.next_visible_after(current) {
-                    self.current = Some(next);
-                    transition_events.extend(
-                        self.enter_slide_transition(next, TransitionCancelReason::SlideChanged),
-                    );
-                    let (audience_frames, presenter_frames) = self.render_current();
-                    return self.make_transition_with_events(
-                        audience_frames,
-                        presenter_frames,
-                        None,
-                        None,
-                        transition_events,
-                    );
-                }
+        // Preserve sub-millisecond fractional time across calls so small ticks
+        // cannot lose precision to truncation.
+        let total_nanos = u128::from(self.pending_sub_ms_nanos).saturating_add(delta.as_nanos());
+        let mut remaining_ms = u32::try_from(total_nanos / 1_000_000).unwrap_or(u32::MAX);
+        self.pending_sub_ms_nanos = (total_nanos % 1_000_000) as u32;
+
+        let mut transition_events = Vec::new();
+        let mut advanced = false;
+        let max_steps = self.deck.slides.len();
+        for _ in 0..max_steps {
+            let (events, auto_advance_due, leftover_ms) = self
+                .transition_timeline
+                .advance_ms_with_leftover(remaining_ms);
+            transition_events.extend(events);
+            if !auto_advance_due {
+                break;
             }
+            let Some(current) = self.current else {
+                break;
+            };
+            let Some(next) = self.deck.next_visible_after(current) else {
+                break;
+            };
+            self.current = Some(next);
+            advanced = true;
+            transition_events
+                .extend(self.enter_slide_transition(next, TransitionCancelReason::SlideChanged));
+            remaining_ms = leftover_ms;
+            let next_is_instant_zero = self
+                .deck
+                .slides
+                .get(next)
+                .and_then(|s| s.transition.as_ref())
+                .is_some_and(|t| t.effective_duration_ms() == 0 && t.advance_after_ms == Some(0));
+            if remaining_ms == 0 && !next_is_instant_zero {
+                break;
+            }
+        }
+        if advanced {
+            let (audience_frames, presenter_frames) = self.render_current();
+            return self.make_transition_with_events(
+                audience_frames,
+                presenter_frames,
+                None,
+                None,
+                transition_events,
+            );
         }
         let mut presenter_frames = Vec::new();
         if timer_changed {
@@ -1803,7 +1865,13 @@ impl SlideshowController {
                 }
             }
         }
-        self.make_transition_with_events(Vec::new(), presenter_frames, None, None, transition_events)
+        self.make_transition_with_events(
+            Vec::new(),
+            presenter_frames,
+            None,
+            None,
+            transition_events,
+        )
     }
 
     pub fn pause_timer(&mut self) -> Result<SlideshowTransition, SlideshowError> {
@@ -1957,6 +2025,7 @@ impl SlideshowController {
             .cancel(TransitionCancelReason::ExitedSlideshow);
         self.phase = SlideshowPhase::Idle;
         self.current = None;
+        self.pending_sub_ms_nanos = 0;
         self.timer.stop();
         self.topology.end_session();
         let restored = self.captured_focus.take();
@@ -2029,6 +2098,12 @@ impl SlideshowController {
         let Some(slide) = self.deck.slides.get(index) else {
             return Vec::new();
         };
+        if matches!(
+            cancel_reason,
+            TransitionCancelReason::ReplayReset | TransitionCancelReason::JumpToSlide
+        ) {
+            self.pending_sub_ms_nanos = 0;
+        }
         self.transition_timeline.enter_slide(
             TransitionPlaybackMode::ActualPlayback,
             slide.id,
