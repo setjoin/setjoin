@@ -8,7 +8,7 @@ use roxmltree::Node;
 
 use crate::address::CellAddr;
 use crate::error::{Error, Result};
-use crate::formula::{normalize_formula, scan_sheet_references};
+use crate::formula::{normalize_formula, scan_sheet_references, sheet_names_equal};
 use crate::model::MAX_FORMULA_CHARS;
 use crate::value::is_xml_safe_text;
 use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, parse_xml, MAIN_NS};
@@ -240,7 +240,7 @@ pub(crate) fn validate_defined_name_formula(
     for reference in scan_sheet_references(normalized)? {
         if !sheet_names
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(&reference.sheet))
+            .any(|name| sheet_names_equal(name, &reference.sheet))
         {
             return Err(Error::Unsupported(format!(
                 "defined name formula references unknown worksheet {:?}",

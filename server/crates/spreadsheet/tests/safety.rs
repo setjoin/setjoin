@@ -725,6 +725,7 @@ fn public_value_types_validate_dates_errors_and_addresses() {
     assert!(ExcelDate::from_ymd(2024, 2, 29).is_ok());
     assert!(ExcelDate::from_serial(f64::NAN).is_err());
     assert!(setjoin_spreadsheet::is_supported_error("#N/A"));
+    assert!(!setjoin_spreadsheet::is_supported_error("#CYCLE!"));
     assert!(!setjoin_spreadsheet::is_supported_error("#BOGUS!"));
     assert!(CellAddr::from_a1("A0").is_err());
     assert!(CellAddr::from_a1("XFE1").is_err());

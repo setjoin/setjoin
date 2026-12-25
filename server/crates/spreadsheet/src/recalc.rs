@@ -7,15 +7,20 @@
 //! only evaluates the dirty closure in topological order; full recalculation
 //! marks every formula cell dirty. Cached `<v>` values read from an XLSX file
 //! are never used as inputs for dirty formulas and are overwritten by the
-//! recomputed result.
+//! recomputed result. Defined-name expansions are memoized per caller sheet
+//! and bounded by a hard work budget; circular dependencies are tracked
+//! internally, reported through `RecalcReport::cycle_cells` and cached as the
+//! native Excel error `#VALUE!` so no non-native `#CYCLE!` literal is written.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
 use crate::address::CellAddr;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::eval::{
-    evaluate_to_cell_value, parse_defined_name_expressions, parse_formula, Expr, ParsedNames,
-    RefShape, Reference, ResultOverlay, MAX_FORMULA_DEPTH,
+    evaluate_to_cell_value_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
+    Expr, ParsedNames, RefShape, Reference, ResultOverlay, MAX_FORMULA_DEPTH,
+    RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
@@ -36,18 +41,21 @@ pub struct CellLocation {
 pub struct RecalcReport {
     /// Total formula cells in the workbook after the run.
     pub total_formulas: usize,
-    /// Formula cells evaluated during this run (including deterministic
-    /// `#CYCLE!` assignments).
+    /// Formula cells evaluated during this run (including deterministic cycle
+    /// assignments, whose native cached error is `#VALUE!`).
     pub recalculated: usize,
     /// Formula cells selected as dirty before evaluation.
     pub dirty: usize,
-    /// Evaluated cells whose result is the engine's canonical `#CYCLE!` error
-    /// (cycle members and their affected dependents), in workbook order.
+    /// Evaluated cells that are circular dependencies or their affected
+    /// dependents, in workbook order. Their stored/cached value is the native
+    /// Excel error `#VALUE!`; cycle state is kept here rather than in a
+    /// non-native error literal.
     pub cycle_cells: Vec<CellLocation>,
 }
 
 impl RecalcReport {
-    /// True when any evaluated formula cell ended with `#CYCLE!`.
+    /// True when any evaluated formula cell is part of a cycle or depends on
+    /// one.
     pub fn has_cycles(&self) -> bool {
         !self.cycle_cells.is_empty()
     }
@@ -210,7 +218,7 @@ pub(crate) enum RecalcMode {
     Incremental,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Region {
     sheet: usize,
     row_start: u32,
@@ -249,12 +257,58 @@ impl Region {
     }
 }
 
-#[derive(Default)]
-struct Collector {
-    regions: Vec<Region>,
+/// Hard dependency-expansion work budget for one graph build or grid-edit
+/// seed pass (formula/name AST nodes plus merged region/name sets).
+const COLLECT_WORK_BUDGET: usize = 10_000_000;
+
+#[derive(Clone, Default)]
+struct NameExpansion {
+    regions: BTreeSet<Region>,
     used_names: BTreeSet<String>,
     name_cycle: bool,
+    max_depth: usize,
     depth_exceeded: bool,
+}
+
+#[derive(Default)]
+struct Collected {
+    regions: BTreeSet<Region>,
+    used_names: BTreeSet<String>,
+    max_depth: usize,
+    name_cycle: bool,
+    depth_exceeded: bool,
+}
+
+struct Collector {
+    work: usize,
+    budget: usize,
+}
+
+impl Collector {
+    fn new() -> Self {
+        Self {
+            work: 0,
+            budget: COLLECT_WORK_BUDGET,
+        }
+    }
+
+    fn charge(&mut self, units: usize) -> Result<()> {
+        self.work = self.work.saturating_add(units.max(1));
+        if self.work > self.budget {
+            return Err(Error::LimitExceeded(format!(
+                "defined-name dependency expansion exceeded {COLLECT_WORK_BUDGET} work units"
+            )));
+        }
+        Ok(())
+    }
+}
+
+struct ExpansionContext<'a> {
+    workbook: &'a Workbook,
+    names: &'a ParsedNames,
+    expansions: &'a mut BTreeMap<(usize, String), Rc<NameExpansion>>,
+    name_stack: Vec<String>,
+    collector: Collector,
 }
 
 struct GraphNode {
@@ -268,6 +322,7 @@ struct GraphNode {
 struct DependencyGraph {
     nodes: Vec<GraphNode>,
     names: ParsedNames,
+    expansions: BTreeMap<(usize, String), Rc<NameExpansion>>,
     node_by_cell: BTreeMap<(usize, CellAddr), usize>,
     cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
     range_rev: BTreeMap<usize, Vec<(Region, usize)>>,
@@ -323,93 +378,115 @@ fn resolve_reference_region(
     })
 }
 
-fn collect_expr(
-    expression: &Expr,
-    context_sheet: usize,
-    workbook: &Workbook,
-    names: &ParsedNames,
-    name_stack: &mut Vec<String>,
-    depth: usize,
-    collector: &mut Collector,
-) {
-    if depth > MAX_FORMULA_DEPTH {
-        collector.depth_exceeded = true;
-        return;
+impl ExpansionContext<'_> {
+    fn collect_expression(
+        &mut self,
+        expression: &Expr,
+        context_sheet: usize,
+        depth: usize,
+        output: &mut Collected,
+    ) -> Result<()> {
+        self.collector.charge(1)?;
+        if depth > MAX_FORMULA_DEPTH {
+            output.depth_exceeded = true;
+            return Ok(());
+        }
+        output.max_depth = output.max_depth.max(depth);
+        match expression {
+            Expr::Reference(reference) => {
+                let workbook = self.workbook;
+                if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
+                    self.collector.charge(1)?;
+                    output.regions.insert(region);
+                }
+                Ok(())
+            }
+            Expr::Name(name) => self.collect_name(name, context_sheet, depth, output),
+            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
+                self.collect_expression(operand, context_sheet, depth + 1, output)
+            }
+            Expr::Binary { left, right, .. } => {
+                self.collect_expression(left, context_sheet, depth + 1, output)?;
+                self.collect_expression(right, context_sheet, depth + 1, output)
+            }
+            Expr::Call { args, .. } => {
+                for argument in args {
+                    self.collect_expression(argument, context_sheet, depth + 1, output)?;
+                }
+                Ok(())
+            }
+            Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {
+                Ok(())
+            }
+        }
     }
-    match expression {
-        Expr::Reference(reference) => {
-            if let Some(region) = resolve_reference_region(reference, context_sheet, workbook) {
-                collector.regions.push(region);
+
+    fn collect_name(
+        &mut self,
+        name: &str,
+        context_sheet: usize,
+        depth: usize,
+        output: &mut Collected,
+    ) -> Result<()> {
+        let folded = name.to_lowercase();
+        self.collector.charge(1)?;
+        output.used_names.insert(folded.clone());
+        let names = self.names;
+        let Some(definition) = names.get(&folded) else {
+            return Ok(());
+        };
+        if self.name_stack.iter().any(|entry| entry == &folded) {
+            output.name_cycle = true;
+            return Ok(());
+        }
+        let Some(program) = definition else {
+            return Ok(());
+        };
+        if depth + 1 > MAX_FORMULA_DEPTH {
+            output.depth_exceeded = true;
+            return Ok(());
+        }
+        let key = (context_sheet, folded.clone());
+        let expansion = if let Some(cached) = self.expansions.get(&key) {
+            Rc::clone(cached)
+        } else {
+            self.name_stack.push(folded.clone());
+            let mut collected = Collected::default();
+            self.collect_expression(program, context_sheet, 0, &mut collected)?;
+            self.name_stack.pop();
+            let combined_depth_exceeded =
+                collected.depth_exceeded || collected.max_depth > MAX_FORMULA_DEPTH;
+            let expansion = Rc::new(NameExpansion {
+                regions: collected.regions,
+                used_names: collected.used_names,
+                name_cycle: collected.name_cycle,
+                max_depth: collected.max_depth,
+                depth_exceeded: combined_depth_exceeded,
+            });
+            if !expansion.name_cycle && !expansion.depth_exceeded {
+                self.expansions.insert(key, Rc::clone(&expansion));
             }
+            expansion
+        };
+        let actual_max_depth = depth + 1 + expansion.max_depth;
+        if expansion.depth_exceeded || actual_max_depth > MAX_FORMULA_DEPTH {
+            output.depth_exceeded = true;
         }
-        Expr::Name(name) => {
-            let folded = name.to_lowercase();
-            collector.used_names.insert(folded.clone());
-            let Some(definition) = names.get(&folded) else {
-                return;
-            };
-            if name_stack.iter().any(|entry| entry == &folded) {
-                collector.name_cycle = true;
-                return;
-            }
-            let Some(expression) = definition else {
-                return;
-            };
-            name_stack.push(folded);
-            collect_expr(
-                expression,
-                context_sheet,
-                workbook,
-                names,
-                name_stack,
-                depth + 1,
-                collector,
-            );
-            name_stack.pop();
-        }
-        Expr::Unary { operand, .. } | Expr::Percent(operand) => collect_expr(
-            operand,
-            context_sheet,
-            workbook,
-            names,
-            name_stack,
-            depth + 1,
-            collector,
-        ),
-        Expr::Binary { left, right, .. } => {
-            collect_expr(
-                left,
-                context_sheet,
-                workbook,
-                names,
-                name_stack,
-                depth + 1,
-                collector,
-            );
-            collect_expr(
-                right,
-                context_sheet,
-                workbook,
-                names,
-                name_stack,
-                depth + 1,
-                collector,
-            );
-        }
-        Expr::Call { args, .. } => {
-            for argument in args {
-                collect_expr(
-                    argument,
-                    context_sheet,
-                    workbook,
-                    names,
-                    name_stack,
-                    depth + 1,
-                    collector,
-                );
-            }
-        }
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {}
+        output.max_depth = output
+            .max_depth
+            .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
+        output.name_cycle |= expansion.name_cycle;
+        let merge_cost = expansion
+            .regions
+            .len()
+            .saturating_add(expansion.used_names.len())
+            .saturating_mul(2);
+        self.collector.charge(merge_cost.max(1))?;
+        output.regions.extend(expansion.regions.iter().copied());
+        output
+            .used_names
+            .extend(expansion.used_names.iter().cloned());
+        Ok(())
     }
 }
 
@@ -456,25 +533,27 @@ impl DependencyGraph {
             }
         }
 
+        let mut expansions: BTreeMap<(usize, String), Rc<NameExpansion>> = BTreeMap::new();
         let mut regions_per_node: Vec<Vec<Region>> = Vec::with_capacity(nodes.len());
-        for node in &mut nodes {
-            let mut collector = Collector::default();
-            if let Some(expression) = &node.expression {
-                let mut name_stack = Vec::new();
-                collect_expr(
-                    expression,
-                    node.key.0,
-                    workbook,
-                    &names,
-                    &mut name_stack,
-                    0,
-                    &mut collector,
-                );
+        {
+            let mut context = ExpansionContext {
+                workbook,
+                names: &names,
+                expansions: &mut expansions,
+                name_stack: Vec::new(),
+                collector: Collector::new(),
+            };
+            for node in &mut nodes {
+                let mut collected = Collected::default();
+                if let Some(expression) = &node.expression {
+                    context.name_stack.clear();
+                    context.collect_expression(expression, node.key.0, 0, &mut collected)?;
+                }
+                node.used_names = collected.used_names;
+                node.name_cycle = collected.name_cycle;
+                node.invalid = collected.depth_exceeded;
+                regions_per_node.push(collected.regions.into_iter().collect());
             }
-            node.used_names = std::mem::take(&mut collector.used_names);
-            node.name_cycle = collector.name_cycle;
-            node.invalid = collector.depth_exceeded;
-            regions_per_node.push(collector.regions);
         }
 
         let node_count = nodes.len();
@@ -560,6 +639,7 @@ impl DependencyGraph {
         Ok(Self {
             nodes,
             names,
+            expansions,
             node_by_cell,
             cell_rev,
             range_rev,
@@ -672,28 +752,29 @@ impl DependencyGraph {
     }
 
     fn names_affected_by_grid_edit(
-        &self,
+        &mut self,
         workbook: &Workbook,
         edited_sheet: usize,
         edit: GridEdit,
-    ) -> BTreeSet<String> {
+    ) -> Result<BTreeSet<String>> {
         let mut affected = BTreeSet::new();
-        for (name, definition) in &self.names {
-            let Some(expression) = definition else {
+        let names = &self.names;
+        let expansions = &mut self.expansions;
+        let mut context = ExpansionContext {
+            workbook,
+            names,
+            expansions,
+            name_stack: Vec::new(),
+            collector: Collector::new(),
+        };
+        for (name, definition) in names {
+            if definition.is_none() {
                 continue;
-            };
-            let mut collector = Collector::default();
-            let mut name_stack = Vec::new();
-            collect_expr(
-                expression,
-                edited_sheet,
-                workbook,
-                &self.names,
-                &mut name_stack,
-                0,
-                &mut collector,
-            );
-            if collector
+            }
+            let mut collected = Collected::default();
+            context.name_stack.clear();
+            context.collect_name(name, edited_sheet, 0, &mut collected)?;
+            if collected
                 .regions
                 .iter()
                 .any(|region| region.intersects_grid_edit(edited_sheet, edit))
@@ -701,7 +782,7 @@ impl DependencyGraph {
                 affected.insert(name.clone());
             }
         }
-        affected
+        Ok(affected)
     }
 }
 
@@ -719,13 +800,13 @@ pub(crate) fn grid_edit_affected_seeds(
     edited_sheet: usize,
     edit: GridEdit,
 ) -> Result<GridEditSeeds> {
-    let graph = DependencyGraph::build(workbook)?;
+    let mut graph = DependencyGraph::build(workbook)?;
     let cells = graph
         .nodes_affected_by_grid_edit(edited_sheet, edit)
         .into_iter()
         .map(|id| graph.nodes[id].key)
         .collect();
-    let names = graph.names_affected_by_grid_edit(workbook, edited_sheet, edit);
+    let names = graph.names_affected_by_grid_edit(workbook, edited_sheet, edit)?;
     Ok(GridEditSeeds { cells, names })
 }
 
@@ -744,6 +825,8 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
 
     let mut overlay: ResultOverlay = BTreeMap::new();
     let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
+    let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
+    let mut eval_budget = EvalBudget::new(RECALC_EVAL_WORK_BUDGET);
 
     let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
     for id in &active_dirty {
@@ -766,15 +849,28 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
 
     while let Some(id) = ready.pop_first() {
         let node = &graph.nodes[id];
-        let result = if node.name_cycle {
-            CellValue::Error("#CYCLE!".to_owned())
+        let (result, is_cycle) = if node.name_cycle {
+            (CellValue::Error("#VALUE!".to_owned()), true)
         } else if node.invalid {
-            CellValue::Error("#VALUE!".to_owned())
+            (CellValue::Error("#VALUE!".to_owned()), false)
         } else if let Some(expression) = &node.expression {
-            evaluate_to_cell_value(expression, node.key.0, workbook, &graph.names, &overlay)
+            (
+                evaluate_to_cell_value_with_budget(
+                    expression,
+                    node.key.0,
+                    workbook,
+                    &graph.names,
+                    &overlay,
+                    &mut eval_budget,
+                ),
+                false,
+            )
         } else {
-            CellValue::Error("#VALUE!".to_owned())
+            (CellValue::Error("#VALUE!".to_owned()), false)
         };
+        if is_cycle {
+            cycle_keys.insert(node.key);
+        }
         overlay.insert(node.key, result.clone());
         assignments.push((node.key, result));
         evaluated.insert(id);
@@ -798,19 +894,17 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
             continue;
         }
         let key = graph.nodes[*id].key;
-        let result = CellValue::Error("#CYCLE!".to_owned());
+        let result = CellValue::Error("#VALUE!".to_owned());
+        cycle_keys.insert(key);
         overlay.insert(key, result.clone());
         assignments.push((key, result));
     }
 
-    let mut cycle_cells: Vec<CellLocation> = assignments
-        .iter()
-        .filter_map(|((sheet_index, address), result)| match result {
-            CellValue::Error(literal) if literal == "#CYCLE!" => Some(CellLocation {
-                sheet_index: *sheet_index,
-                address: *address,
-            }),
-            _ => None,
+    let mut cycle_cells: Vec<CellLocation> = cycle_keys
+        .into_iter()
+        .map(|(sheet_index, address)| CellLocation {
+            sheet_index,
+            address,
         })
         .collect();
     cycle_cells.sort();

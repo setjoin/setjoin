@@ -51,13 +51,17 @@
 //! over parsed single-cell, range, cross-sheet and defined-name dependencies).
 //! Cached `<v>` values read from an XLSX package are never used as inputs to a
 //! calculation and are overwritten with real results; cycles resolve
-//! deterministically to `#CYCLE!`. Editing a literal value or formula, or
-//! inserting/deleting rows or columns, discards every cached formula result on
-//! save and sets `fullCalcOnLoad`; sheet copies clear only rewritten formulas'
-//! caches and also request recalculation. After a recalculation, save writes
-//! the computed caches. A clean save preserves a source `fullCalcOnLoad`
-//! request. Native Excel/LibreOffice reopen and formula parity are not proven
-//! by this crate's tests and remain external verification steps.
+//! deterministically to the native Excel error `#VALUE!` and are listed in
+//! `RecalcReport::cycle_cells`; the non-native `#CYCLE!` literal is never
+//! accepted, cached or written to OOXML. Defined-name evaluation and
+//! dependency expansion are memoized per caller sheet under hard work budgets.
+//! Editing a literal value or formula, or inserting/deleting rows or columns,
+//! discards every cached formula result on save and sets `fullCalcOnLoad`;
+//! sheet copies clear only rewritten formulas' caches and also request
+//! recalculation. After a recalculation, save writes the computed caches. A
+//! clean save preserves a source `fullCalcOnLoad` request. Native
+//! Excel/LibreOffice reopen and formula parity are not proven by this crate's
+//! tests and remain external verification steps.
 //!
 //! # Safe save
 //!

@@ -5,6 +5,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use setjoin_spreadsheet::{CellLocation, CellValue, Error, ExcelDate, Workbook};
 use support::{a1, fixture, replace_part_text, xlsx_entries};
 
@@ -1042,7 +1044,7 @@ fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
         ]
     );
     for address in ["A1", "B1", "C1", "E1"] {
-        cached_error(&workbook, 0, address, "#CYCLE!");
+        cached_error(&workbook, 0, address, "#VALUE!");
     }
     assert_eq!(
         workbook.cell(0, a1("D1")).map(|cell| cell.value.clone()),
@@ -1054,11 +1056,20 @@ fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
     assert_eq!(workbook_snapshot(&workbook), snapshot);
     assert_eq!(
         workbook.evaluate_cell(0, a1("A1")).expect("evaluate cycle"),
-        CellValue::Error("#CYCLE!".to_owned())
+        CellValue::Error("#VALUE!".to_owned())
     );
 
     // Cycles round-trip through XLSX as deterministic cached error states.
     let bytes = workbook.to_bytes().expect("serialize cycles");
+    for (name, data) in xlsx_entries(&bytes) {
+        assert!(
+            !data
+                .windows(b"#CYCLE!".len())
+                .any(|window| window == b"#CYCLE!"),
+            "saved part {name} must not contain the non-native #CYCLE! literal"
+        );
+    }
+    assert!(!setjoin_spreadsheet::is_supported_error("#CYCLE!"));
     let reopened_cycle = Workbook::from_bytes(&bytes).expect("reopen cycles");
     assert_eq!(workbook_snapshot(&reopened_cycle), snapshot);
     let mut reopened_cycle_recalc = Workbook::from_bytes(&bytes).expect("reopen cycles recalc");
@@ -1101,7 +1112,7 @@ fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
             address: a1("F1")
         }]
     );
-    cached_error(&workbook, 0, "F1", "#CYCLE!");
+    cached_error(&workbook, 0, "F1", "#VALUE!");
 
     // Cross-sheet cycles are detected too.
     let mut cross = Workbook::with_sheet_name("One").expect("One");
@@ -1113,7 +1124,7 @@ fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
     assert_eq!(report.cycle_cells.len(), 2);
     assert_cells_cycle(&cross, &report.cycle_cells);
 
-    // A cycle through a defined name resolves to #CYCLE! and can be broken.
+    // A cycle through a defined name resolves to a native error and can be broken.
     let mut named_cycle = Workbook::with_sheet_name("NameCycle").expect("NameCycle");
     named_cycle
         .set_defined_name("Loop", "Loop+1")
@@ -1130,7 +1141,7 @@ fn cycle_detection_is_deterministic_cross_sheet_and_breakable() {
             address: a1("A1")
         }]
     );
-    cached_error(&named_cycle, 0, "A1", "#CYCLE!");
+    cached_error(&named_cycle, 0, "A1", "#VALUE!");
     named_cycle
         .set_defined_name("Loop", "5")
         .expect("break Loop");
@@ -1146,7 +1157,7 @@ fn assert_cells_cycle(workbook: &Workbook, cycle_cells: &[CellLocation]) {
     for location in cycle_cells {
         assert_eq!(
             cached(workbook, location.sheet_index, &location.address.to_a1()),
-            Some(CellValue::Error("#CYCLE!".to_owned()))
+            Some(CellValue::Error("#VALUE!".to_owned()))
         );
     }
 }
@@ -1352,12 +1363,12 @@ fn cycle_downstream_incremental_matches_full_and_recovers_when_broken() {
         ]
     );
     for address in ["A1", "B1", "C1", "E1"] {
-        cached_error(&workbook, 0, address, "#CYCLE!");
+        cached_error(&workbook, 0, address, "#VALUE!");
     }
     cached_number(&workbook, 0, "F1", 2.0);
 
     // Editing D1 dirties only C1/E1, which still depend on the clean A1/B1
-    // cycle. Incremental recalculation must keep them at #CYCLE! just like a
+    // cycle. Incremental recalculation must keep them as cycle errors just like a
     // full recalculation, instead of evaluating the D1 branch.
     workbook
         .set_cell_value(0, a1("D1"), CellValue::Number(7.0))
@@ -1381,8 +1392,8 @@ fn cycle_downstream_incremental_matches_full_and_recovers_when_broken() {
             },
         ]
     );
-    cached_error(&workbook, 0, "C1", "#CYCLE!");
-    cached_error(&workbook, 0, "E1", "#CYCLE!");
+    cached_error(&workbook, 0, "C1", "#VALUE!");
+    cached_error(&workbook, 0, "E1", "#VALUE!");
     let mut full = workbook.clone();
     full.recalculate()
         .expect("full with clean cycle dependency");
@@ -1728,4 +1739,144 @@ fn percent_text_coercion_and_concatenation_text_limit_return_value_errors() {
     for row in 2..=30 {
         cached_error(&workbook, 0, &format!("D{row}"), "#VALUE!");
     }
+}
+
+#[test]
+fn exponential_defined_name_dags_finish_within_budget_for_eval_recalc_and_grid_edits() {
+    let mut workbook = Workbook::with_sheet_name("Dag").expect("workbook");
+    workbook.set_defined_name("DAG_0", "1").expect("DAG_0");
+    for level in 1..=40 {
+        let previous = format!("DAG_{}", level - 1);
+        workbook
+            .set_defined_name(&format!("DAG_{level}"), &format!("{previous}+{previous}"))
+            .unwrap_or_else(|error| panic!("DAG_{level}: {error}"));
+    }
+    workbook.set_defined_name("WIDE_0", "1").expect("WIDE_0");
+    for level in 1..=26 {
+        let previous = format!("WIDE_{}", level - 1);
+        let arguments = vec![previous.as_str(); 100].join(",");
+        workbook
+            .set_defined_name(&format!("WIDE_{level}"), &format!("SUM({arguments})"))
+            .unwrap_or_else(|error| panic!("WIDE_{level}: {error}"));
+    }
+    workbook.set_formula(0, a1("B1"), "=DAG_40").expect("B1");
+    workbook.set_formula(0, a1("B2"), "=WIDE_26").expect("B2");
+
+    let mut expected_double = 1.0;
+    for _ in 0..40 {
+        expected_double += expected_double;
+    }
+    let mut expected_wide = 1.0;
+    for _ in 0..26 {
+        let mut next = 0.0;
+        for _ in 0..100 {
+            next += expected_wide;
+        }
+        expected_wide = next;
+    }
+
+    let started = Instant::now();
+    assert_eq!(
+        workbook
+            .evaluate_cell(0, a1("B1"))
+            .expect("evaluate DAG_40"),
+        CellValue::Number(expected_double)
+    );
+    assert_eq!(
+        workbook
+            .evaluate_cell(0, a1("B2"))
+            .expect("evaluate WIDE_26"),
+        CellValue::Number(expected_wide)
+    );
+    let report = workbook.recalculate().expect("full DAG recalc");
+    assert_eq!(report.total_formulas, 2);
+    assert!(!report.has_cycles());
+    cached_number(&workbook, 0, "B1", expected_double);
+    cached_number(&workbook, 0, "B2", expected_wide);
+
+    workbook
+        .set_defined_name("DAG_0", "2")
+        .expect("update DAG_0");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental DAG recalc");
+    assert_eq!(report.dirty, 1);
+    assert_eq!(report.recalculated, 1);
+    cached_number(&workbook, 0, "B1", expected_double * 2.0);
+
+    workbook.insert_rows(0, 1, 1).expect("insert row");
+    workbook.delete_rows(0, 1, 1).expect("delete row");
+    workbook.insert_columns(0, 1, 1).expect("insert column");
+    workbook.delete_columns(0, 1, 1).expect("delete column");
+    workbook.recalculate().expect("recalc after grid edits");
+    cached_number(&workbook, 0, "B1", expected_double * 2.0);
+    cached_number(&workbook, 0, "B2", expected_wide);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "defined-name DAG work must finish within one second, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn sparse_copy_cells_handles_large_empty_ranges_without_dense_allocation() {
+    let mut workbook = Workbook::with_sheet_name("Sparse").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    let first = setjoin_spreadsheet::CellAddr::new(1, 1).expect("first");
+    let last = setjoin_spreadsheet::CellAddr::new(100_000, 1_000).expect("last");
+    let started = Instant::now();
+    workbook
+        .copy_cells(0, first, last, 0, first)
+        .expect("large sparse copy");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "large sparse copy must finish quickly, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.cell(0, a1("A1")).map(|cell| cell.value.clone()),
+        Some(CellValue::Number(1.0))
+    );
+    assert_eq!(workbook.sheets()[0].cell_count(), 1);
+}
+
+#[test]
+fn unicode_defined_name_case_folding_updates_in_place() {
+    let mut workbook = Workbook::with_sheet_name("UnicodeNames").expect("workbook");
+    workbook
+        .set_defined_name("Résumé", "1")
+        .expect("set first spelling");
+    workbook
+        .set_defined_name("RÉSUMÉ", "2")
+        .expect("update Unicode-folded spelling");
+    let names = workbook.defined_names().expect("names");
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].name, "Résumé");
+    assert_eq!(names[0].formula, "2");
+    assert_eq!(
+        workbook.defined_name("résumé").expect("lookup"),
+        Some("2".to_owned())
+    );
+    assert!(workbook
+        .remove_defined_name("RÉSUMÉ")
+        .expect("remove folded spelling"));
+    assert!(workbook.defined_names().expect("after remove").is_empty());
+}
+
+#[test]
+fn upper_and_lower_enforce_the_cell_text_limit() {
+    let mut workbook = Workbook::with_sheet_name("CaseLimit").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Text("ß".repeat(16_384)))
+        .expect("A1");
+    workbook
+        .set_cell_value(0, a1("A2"), CellValue::Text("İ".repeat(16_384)))
+        .expect("A2");
+    workbook.set_formula(0, a1("B1"), "=UPPER(A1)").expect("B1");
+    workbook.set_formula(0, a1("B2"), "=LOWER(A2)").expect("B2");
+    workbook.recalculate().expect("case limit recalc");
+    cached_error(&workbook, 0, "B1", "#VALUE!");
+    cached_error(&workbook, 0, "B2", "#VALUE!");
 }

@@ -300,8 +300,11 @@ as their numeric 1900-system serial.
 An unqualified reference inside a defined name resolves against the sheet of
 the formula using the name (the same deterministic caller-sheet context used
 by dependency extraction), while qualified references keep their sheet target.
-Defined-name recursion is detected and yields `#CYCLE!`; it never recurses
-without bound.
+Defined-name recursion is detected internally (never recursing without bound)
+and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
+reports the affected cells. Defined-name evaluation is memoized per caller
+sheet and runs under a hard per-evaluation/per-recalculation work budget;
+exceeding the budget yields `#VALUE!` instead of unbounded CPU or memory work.
 
 ### Value typing, coercion and errors
 
@@ -322,16 +325,19 @@ the selected/failed arguments as needed.
 - Concatenation (`&`) coerces empty to `""`, numbers to their shortest Rust
   decimal display, and booleans to `TRUE`/`FALSE`; results over the 32,767
   UTF-16 code unit cell text limit (including `CONCAT`/`CONCATENATE`) yield
-  `#VALUE!`; errors propagate.
+  `#VALUE!`; `UPPER`/`LOWER` outputs over the same limit also yield `#VALUE!`;
+  errors propagate.
 - Comparisons rank types Number < Text < Boolean; text compares
   case-insensitively; empty is coerced to the other operand's type (0, `""`,
   `FALSE`) for comparison; errors propagate. `#NULL!` is supported as a literal
   error value (no intersection operator is parsed).
-- Canonical errors are the literals in `value.rs`: `#NULL!`, `#DIV/0!`,
-  `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A`, the other supported error
-  literals, and the engine's synthetic `#CYCLE!` for circular dependencies.
-  `#CYCLE!` is written as a supported cached error literal for deterministic
-  round trips; it is not a native Excel error code.
+- Canonical errors are the native Excel literals in `value.rs`: `#NULL!`,
+  `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A` and the other
+  supported native error literals. Circular dependencies are tracked as
+  internal engine state (and listed by `RecalcReport::cycle_cells`) and cached
+  as the native error `#VALUE!`; the non-native `#CYCLE!` literal is not an
+  accepted error literal, is not parsed, is never cached and never appears in
+  saved OOXML.
 
 Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
@@ -356,8 +362,9 @@ naming shape (1–255 characters; starts with a letter, `_` or `\`; remaining
 letters/digits/`_`/`.`/`\`; not `TRUE`/`FALSE`; not an A1 cell reference;
 XML-safe) and `set_defined_name` validates the formula length, XML safety and
 sheet qualifiers before mutation. Lookups and updates are case-insensitive and
-keep the authored entry spelling and unrelated unqualified attributes in
-original order. Updating an existing name changes only its formula text;
+use Unicode case folding consistent with formula/name evaluation, keeping the
+authored entry spelling and unrelated unqualified attributes in original order.
+Updating an existing name changes only its formula text;
 adding/removing entries serializes a canonical `<definedNames>` fragment
 (comments/processing instructions and namespaced attributes are refused rather
 than dropped, and removing the last name removes the element). Failed name
@@ -383,15 +390,22 @@ ranges, grid overflow and the formula length limit atomically. It copies cells
 only; merges, column definitions, rows' layout attributes and other objects
 are not duplicated into the destination. Copies mark destination cells dirty
 for incremental recalculation; sheet copy remains governed by its existing
-qualifier-rewrite contract.
+qualifier-rewrite contract. Snapshot and destination-clearing walks visit only
+explicit `BTreeMap` cells, so a large empty rectangle never allocates a dense
+`rows * columns` buffer.
 
 ### Dependency graph and incremental recalculation
 
 Every formula cell is a graph node whose dependencies are extracted from its
 parsed AST: single cells, cell ranges, whole-row/whole-column ranges,
 cross-sheet references and defined names expanded transitively in the caller
-sheet context. Reverse maps track single-cell dependencies, range containment
-and case-folded name use. Mutations add dirty seeds: `set_cell_value`,
+sheet context. Each defined name's resolved regions and referenced names are
+memoized once per caller sheet, and expansion work is bounded by a hard budget
+whose exhaustion returns a deterministic `LimitExceeded` error rather than
+hanging; shared DAG-style defined names therefore expand linearly instead of
+exponentially during graph build and grid-edit seed collection. Reverse maps
+track single-cell dependencies, range containment and case-folded name use.
+Mutations add dirty seeds: `set_cell_value`,
 `set_formula`, `clear_cell`, changed/removed defined names, destination cells
 of `copy_cells`, copied formula cells of `copy_sheet`, and translated formula
 cells plus changed defined names on grid edits. Grid edits additionally seed
@@ -410,11 +424,12 @@ formula as dirty on the first run, so stale file caches can never satisfy a
 dependency. `recalculate` always marks every formula cell dirty. Nodes that
 cannot be ordered (self-reference, multi-cell cycle, cross-sheet cycle,
 defined-name cycle) and their affected downstream nodes deterministically
-receive `#CYCLE!`; `RecalcReport::cycle_cells` lists them in workbook order.
+receive the native error `#VALUE!`; `RecalcReport::cycle_cells` lists them in
+workbook order as the internal cycle report.
 Cycle closure (cycle members and their downstream dependents) is computed from
 the full dependency graph in both modes, so incremental recalculation after an
 edit that reaches a formula downstream of a clean cycle member produces the
-same `#CYCLE!` state as full recalculation and save/reopen. Breaking a cycle
+same cycle-error state as full recalculation and save/reopen. Breaking a cycle
 seeds the changed cell/name and the same topological run recomputes the
 recovered chain. Each recalculation overwrites `Cell.cached` with the real
 result and retains computed caches on the next save.
@@ -543,7 +558,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The current suite is 98 unit tests (including 11 proptest properties),
-13 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 154
+17 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 158
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -589,8 +604,10 @@ bash scripts/guards/check-agent-docs.sh
   core subset and the X series owns full per-function semantics; volatile
   functions, locale/date formatting parity, Excel's General-format text
   rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. `#CYCLE!` is the engine's deterministic
-  synthetic cycle error rather than native Excel circular-reference behaviour.
+  results are not implemented. Circular dependencies are reported through
+  `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
+  than native Excel circular-reference behaviour; the non-native `#CYCLE!`
+  literal is never written.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
 - Refused outside this slice: shared/array formulas, sheet rename/delete,

@@ -3,11 +3,9 @@
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 
-/// Error literals this slice is willing to carry, copy and write back.
-///
-/// `#CYCLE!` is the calculation engine's canonical deterministic error for
-/// circular formula or defined-name dependencies; it is not a native Excel
-/// error literal.
+/// Native Excel error literals this slice is willing to carry, copy and write
+/// back. Internal engine states such as circular-dependency detection are
+/// never added here; they map to a native literal before they enter the model.
 pub(crate) const ERROR_LITERALS: &[&str] = &[
     "#NULL!",
     "#DIV/0!",
@@ -23,7 +21,6 @@ pub(crate) const ERROR_LITERALS: &[&str] = &[
     "#UNKNOWN!",
     "#CONNECT!",
     "#BUSY!",
-    "#CYCLE!",
 ];
 
 /// Maximum cell text length in UTF-16 code units (the Excel cell limit).
@@ -152,6 +149,8 @@ mod tests {
             literal_error.to_string(),
             "unsupported spreadsheet content (keep the original): error literal \"#BOGUS!\" is outside the supported set"
         );
+        assert!(!is_supported_error("#CYCLE!"));
+        assert!(CellValue::Error("#CYCLE!".to_owned()).validate().is_err());
 
         let xml_unsafe = CellValue::Text("nul\u{0}".to_owned())
             .validate()

@@ -26,6 +26,12 @@ use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
+/// Work budget for one standalone evaluation (expression nodes, range cells
+/// and cached defined-name values visited).
+#[cfg(test)]
+pub(crate) const EVAL_WORK_BUDGET: usize = 4_000_000;
+/// Work budget shared by every formula evaluated in one recalculation run.
+pub(crate) const RECALC_EVAL_WORK_BUDGET: usize = 64_000_000;
 
 const ERR_DIV0: &str = "#DIV/0!";
 const ERR_VALUE: &str = "#VALUE!";
@@ -33,6 +39,7 @@ const ERR_REF: &str = "#REF!";
 const ERR_NAME: &str = "#NAME?";
 const ERR_NA: &str = "#N/A";
 const ERR_NUM: &str = "#NUM!";
+/// Internal cycle marker; never accepted by `CellValue` or written to OOXML.
 const ERR_CYCLE: &str = "#CYCLE!";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -867,18 +874,79 @@ pub(crate) type ParsedNames = BTreeMap<String, Option<Expr>>;
 /// A cell formula's evaluated result overlay keyed by `(sheet index, address)`.
 pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 
+/// Shared evaluation work budget. A single cell evaluation gets its own
+/// budget; one recalculation shares a larger budget across all formula cells.
+pub(crate) struct EvalBudget {
+    remaining: usize,
+}
+
+impl EvalBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { remaining: limit }
+    }
+
+    fn charge(&mut self, units: usize) -> bool {
+        let units = units.max(1);
+        match self.remaining.checked_sub(units) {
+            Some(remaining) => {
+                self.remaining = remaining;
+                true
+            }
+            None => {
+                self.remaining = 0;
+                false
+            }
+        }
+    }
+}
+
+struct EvalContext<'a> {
+    workbook: &'a Workbook,
+    names: &'a ParsedNames,
+    overlay: &'a ResultOverlay,
+    name_stack: Vec<String>,
+    /// Memoized defined-name results keyed by calling sheet and lowercased
+    /// name. Unqualified references inside a name resolve against the caller
+    /// sheet, so the sheet is part of the key.
+    name_cache: BTreeMap<(usize, String), Value>,
+    budget: &'a mut EvalBudget,
+    truncated: bool,
+}
+
+impl EvalContext<'_> {
+    fn charge(&mut self, units: usize) -> bool {
+        let allowed = self.budget.charge(units);
+        if !allowed {
+            self.truncated = true;
+        }
+        allowed
+    }
+}
+
+fn value_work_units(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => 1usize.saturating_add(text.encode_utf16().count()),
+        Value::Error(literal) => 1usize.saturating_add(literal.len()),
+        Value::Range(items) => items.iter().fold(1usize, |total, item| {
+            total.saturating_add(value_work_units(item))
+        }),
+        Value::Reference(inner) => 1usize.saturating_add(value_work_units(inner)),
+        Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
+    }
+}
+
 /// Evaluate an AST in the context of `sheet_index`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn evaluate_expr(
+fn evaluate_expr(
     expr: &Expr,
     sheet_index: usize,
-    workbook: &Workbook,
-    names: &ParsedNames,
-    overlay: &ResultOverlay,
-    name_stack: &mut Vec<String>,
+    ctx: &mut EvalContext<'_>,
     depth: usize,
 ) -> Value {
     if depth > MAX_FORMULA_DEPTH {
+        ctx.truncated = true;
+        return Value::error(ERR_VALUE);
+    }
+    if !ctx.charge(1) {
         return Value::error(ERR_VALUE);
     }
     match expr {
@@ -887,26 +955,10 @@ pub(crate) fn evaluate_expr(
         Expr::Bool(flag) => Value::Bool(*flag),
         Expr::Error(literal) => Value::Error(literal.clone()),
         Expr::Missing => Value::Empty,
-        Expr::Reference(reference) => evaluate_reference(reference, sheet_index, workbook, overlay),
-        Expr::Name(name) => evaluate_name(
-            name,
-            sheet_index,
-            workbook,
-            names,
-            overlay,
-            name_stack,
-            depth,
-        ),
+        Expr::Reference(reference) => evaluate_reference(reference, sheet_index, ctx),
+        Expr::Name(name) => evaluate_name(name, sheet_index, ctx, depth),
         Expr::Unary { negate, operand } => {
-            let value = evaluate_expr(
-                operand,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
             if *negate {
                 match value.coerce_number() {
                     Ok(number) => {
@@ -927,15 +979,7 @@ pub(crate) fn evaluate_expr(
             }
         }
         Expr::Percent(operand) => {
-            let value = evaluate_expr(
-                operand,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
             match value.coerce_number() {
                 Ok(number) => {
                     let scaled = number / 100.0;
@@ -949,42 +993,17 @@ pub(crate) fn evaluate_expr(
             }
         }
         Expr::Binary { op, left, right } => {
-            let left = evaluate_expr(
-                left,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let left = evaluate_expr(left, sheet_index, ctx, depth + 1);
             if let Some(literal) = left.error_literal() {
                 return Value::Error(literal.to_owned());
             }
-            let right = evaluate_expr(
-                right,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let right = evaluate_expr(right, sheet_index, ctx, depth + 1);
             if let Some(literal) = right.error_literal() {
                 return Value::Error(literal.to_owned());
             }
             evaluate_binary(*op, left, right)
         }
-        Expr::Call { name, args } => evaluate_call(
-            name,
-            args,
-            sheet_index,
-            workbook,
-            names,
-            overlay,
-            name_stack,
-            depth,
-        ),
+        Expr::Call { name, args } => evaluate_call(name, args, sheet_index, ctx, depth),
     }
 }
 
@@ -1075,46 +1094,43 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value) -> Value {
     }
 }
 
-fn evaluate_name(
-    name: &str,
-    sheet_index: usize,
-    workbook: &Workbook,
-    names: &ParsedNames,
-    overlay: &ResultOverlay,
-    name_stack: &mut Vec<String>,
-    depth: usize,
-) -> Value {
+fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, depth: usize) -> Value {
     let folded = name.to_lowercase();
+    let key = (sheet_index, folded.clone());
+    if let Some(cost) = ctx.name_cache.get(&key).map(value_work_units) {
+        if !ctx.charge(cost) {
+            return Value::error(ERR_VALUE);
+        }
+        if let Some(cached) = ctx.name_cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let names = ctx.names;
     let Some(definition) = names.get(&folded) else {
         return Value::error(ERR_NAME);
     };
-    if name_stack.iter().any(|entry| entry == &folded) {
+    if ctx.name_stack.iter().any(|entry| entry == &folded) {
         return Value::error(ERR_CYCLE);
     }
     let Some(expr) = definition else {
         return Value::error(ERR_VALUE);
     };
-    name_stack.push(folded);
-    let value = evaluate_expr(
-        expr,
-        sheet_index,
-        workbook,
-        names,
-        overlay,
-        name_stack,
-        depth + 1,
-    );
-    name_stack.pop();
+    ctx.name_stack.push(folded);
+    let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
+    ctx.name_stack.pop();
+    if !ctx.truncated {
+        ctx.name_cache.insert(key, value.clone());
+    }
     value
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_reference(
     reference: &Reference,
     sheet_index: usize,
-    workbook: &Workbook,
-    overlay: &ResultOverlay,
+    ctx: &mut EvalContext<'_>,
 ) -> Value {
+    let workbook = ctx.workbook;
+    let overlay = ctx.overlay;
     let target_sheet = match &reference.sheet {
         Some(name) => match workbook.sheet_index(name) {
             Some(index) => index,
@@ -1149,6 +1165,10 @@ fn evaluate_reference(
             return Value::error(ERR_REF);
         };
         let value = read_cell_value(workbook, overlay, target_sheet, address);
+        let cost = value_work_units(&value);
+        if !ctx.charge(cost) {
+            return Value::error(ERR_VALUE);
+        }
         return Value::Reference(Box::new(value));
     }
     let Some(sheet) = workbook.sheet(target_sheet) else {
@@ -1160,7 +1180,12 @@ fn evaluate_reference(
             let Ok(address) = CellAddr::new(*row_index, *column) else {
                 continue;
             };
-            values.push(read_cell_value(workbook, overlay, target_sheet, address));
+            let value = read_cell_value(workbook, overlay, target_sheet, address);
+            let cost = value_work_units(&value);
+            if !ctx.charge(cost) {
+                return Value::error(ERR_VALUE);
+            }
+            values.push(value);
         }
     }
     Value::Range(values)
@@ -1190,15 +1215,11 @@ fn read_cell_value(
     Value::from_cell_value(&cell.value)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn evaluate_call(
     name: &str,
     args: &[Expr],
     sheet_index: usize,
-    workbook: &Workbook,
-    names: &ParsedNames,
-    overlay: &ResultOverlay,
-    name_stack: &mut Vec<String>,
+    ctx: &mut EvalContext<'_>,
     depth: usize,
 ) -> Value {
     let upper = name.to_ascii_uppercase();
@@ -1210,15 +1231,7 @@ fn evaluate_call(
             let Some(condition) = args.first() else {
                 return Value::error(ERR_VALUE);
             };
-            let condition = evaluate_expr(
-                condition,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let condition = evaluate_expr(condition, sheet_index, ctx, depth + 1);
             let flag = match condition.coerce_bool() {
                 Ok(flag) => flag,
                 Err(literal) => return Value::Error(literal),
@@ -1233,15 +1246,7 @@ fn evaluate_call(
             let Some(selected) = selected else {
                 return Value::error(ERR_VALUE);
             };
-            let value = evaluate_expr(
-                selected,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(selected, sheet_index, ctx, depth + 1);
             return value.scalar().unwrap_or_else(Value::Error);
         }
         "IFERROR" | "IFNA" => {
@@ -1251,15 +1256,7 @@ fn evaluate_call(
             let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
                 return Value::error(ERR_VALUE);
             };
-            let value = evaluate_expr(
-                value,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
             let should_fallback = match value.error_literal() {
                 Some(literal) => upper == "IFERROR" || literal == ERR_NA,
                 None => false,
@@ -1267,15 +1264,7 @@ fn evaluate_call(
             if !should_fallback {
                 return value;
             }
-            let fallback = evaluate_expr(
-                fallback,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let fallback = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
             return fallback.scalar().unwrap_or_else(Value::Error);
         }
         "ISERROR" | "ISNA" => {
@@ -1285,15 +1274,7 @@ fn evaluate_call(
             let Some(argument) = args.first() else {
                 return Value::error(ERR_VALUE);
             };
-            let value = evaluate_expr(
-                argument,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
             return match value.error_literal() {
                 Some(literal) => {
                     if upper == "ISNA" {
@@ -1312,15 +1293,7 @@ fn evaluate_call(
             let Some(argument) = args.first() else {
                 return Value::error(ERR_VALUE);
             };
-            let value = evaluate_expr(
-                argument,
-                sheet_index,
-                workbook,
-                names,
-                overlay,
-                name_stack,
-                depth + 1,
-            );
+            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
             let value = value.dereference();
             return match value {
                 Value::Empty => Value::Bool(true),
@@ -1332,15 +1305,7 @@ fn evaluate_call(
     }
     let mut evaluated = Vec::with_capacity(args.len());
     for argument in args {
-        evaluated.push(evaluate_expr(
-            argument,
-            sheet_index,
-            workbook,
-            names,
-            overlay,
-            name_stack,
-            depth + 1,
-        ));
+        evaluated.push(evaluate_expr(argument, sheet_index, ctx, depth + 1));
     }
     evaluate_function(&upper, evaluated)
 }
@@ -1604,7 +1569,11 @@ fn evaluate_function(name: &str, args: Vec<Value>) -> Value {
                         "LOWER" => text.to_lowercase(),
                         _ => text.split_whitespace().collect::<Vec<_>>().join(" "),
                     };
-                    Value::Text(converted)
+                    if converted.encode_utf16().count() > MAX_TEXT_UNITS {
+                        Value::error(ERR_VALUE)
+                    } else {
+                        Value::Text(converted)
+                    }
                 }
                 Err(literal) => Value::Error(literal),
             }
@@ -1899,7 +1868,7 @@ pub(crate) fn finalize_value(value: Value) -> CellValue {
 
 /// Evaluate one parsed AST without touching the workbook caches. Used by the
 /// recalculator and by already-parsed testing helpers.
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn evaluate_to_cell_value(
     expr: &Expr,
     sheet_index: usize,
@@ -1907,16 +1876,30 @@ pub(crate) fn evaluate_to_cell_value(
     names: &ParsedNames,
     overlay: &ResultOverlay,
 ) -> CellValue {
-    let mut name_stack = Vec::new();
-    let value = evaluate_expr(
-        expr,
-        sheet_index,
+    let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+    evaluate_to_cell_value_with_budget(expr, sheet_index, workbook, names, overlay, &mut budget)
+}
+
+/// Evaluate one parsed AST using a caller-owned work budget so a whole
+/// recalculation run can bound its total evaluation work.
+pub(crate) fn evaluate_to_cell_value_with_budget(
+    expr: &Expr,
+    sheet_index: usize,
+    workbook: &Workbook,
+    names: &ParsedNames,
+    overlay: &ResultOverlay,
+    budget: &mut EvalBudget,
+) -> CellValue {
+    let mut ctx = EvalContext {
         workbook,
         names,
         overlay,
-        &mut name_stack,
-        0,
-    );
+        name_stack: Vec::new(),
+        name_cache: BTreeMap::new(),
+        budget,
+        truncated: false,
+    };
+    let value = evaluate_expr(expr, sheet_index, &mut ctx, 0);
     finalize_value(value)
 }
 
@@ -2166,7 +2149,7 @@ mod tests {
         }
         assert_eq!(
             eval(&workbook, 0, "A"),
-            CellValue::Error("#CYCLE!".to_owned())
+            CellValue::Error("#VALUE!".to_owned())
         );
         // Several hundred chained terms must parse/evaluate without stack
         // overflow; over the depth bound is rejected as #VALUE!.
