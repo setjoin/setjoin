@@ -3156,6 +3156,203 @@ fn reapply_layout_materializes_distinct_multi_body_idx_placeholders() {
 }
 
 #[test]
+fn extraction_resolves_compatible_shared_idx_across_layouts_under_one_master() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Title Slide layout uses ctrTitle (idx 0) and subTitle (idx 1).
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"ctrTitle\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"subTitle\" idx=\"1\"/>",
+            1,
+        );
+    // Title & Content layout reuses idx 0/1 with title and default obj.
+    let layout2 = fixture::read_part(&base, fixture::LAYOUT2_PART).replacen(
+        "<p:ph type=\"body\" idx=\"1\"/>",
+        "<p:ph idx=\"1\"/>",
+        1,
+    );
+    assert!(layout1.contains("ctrTitle"));
+    assert!(layout1.contains("subTitle"));
+    assert!(layout2.contains("<p:ph idx=\"1\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout1),
+        fixture::LAYOUT2_PART,
+        &layout2,
+    );
+    // Remove master placeholders so master synthesis sees both layouts reusing
+    // idx 0/1 with compatible content roles.
+    let master = fixture::read_part(&bytes, fixture::MASTER_PART)
+        .replace("<p:ph type=\"title\"/>", "")
+        .replace("<p:ph type=\"body\" idx=\"1\"/>", "")
+        .replace("<p:ph type=\"subTitle\" idx=\"2\"/>", "");
+    assert!(!master.contains("<p:ph "));
+    let bytes = fixture::with_part(&bytes, fixture::MASTER_PART, &master);
+
+    let document = editable_document(bytes);
+    let engine = document
+        .inheritance_engine()
+        .expect("multi-layout deck extraction succeeds");
+    assert_eq!(
+        engine
+            .layout(LayoutId(1))
+            .expect("layout 1")
+            .placeholders
+            .len(),
+        2
+    );
+    assert_eq!(
+        engine
+            .layout(LayoutId(2))
+            .expect("layout 2")
+            .placeholders
+            .len(),
+        3
+    );
+    let title = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title resolves through compatible ctrTitle/title idx 0");
+    assert_eq!(title.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(title.geometry, fixture::LAYOUT1_TITLE);
+    let body = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("body resolves through compatible subTitle/body idx 1");
+    assert_eq!(body.placeholder, Some(PlaceholderId(1)));
+    assert_eq!(body.geometry, fixture::LOCAL_BODY);
+    assert_eq!(body.geometry_source, ResolutionSource::SlideElement);
+}
+
+#[test]
+fn reapply_layout_body_binding_to_default_obj_layout_resolves_after_reopen() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"body\" idx=\"1\"/>",
+        "<p:ph idx=\"1\"/>",
+        1,
+    );
+    assert!(layout.contains("<p:ph idx=\"1\"/>"));
+    let bytes = fixture::with_part(&base, fixture::LAYOUT1_PART, &layout);
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply layout with default obj idx 1");
+    let saved = document.to_bytes().expect("save reapplied layout");
+    let reopened = editable_document(saved);
+    let body = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("slide body idx 1 resolves against layout default obj idx 1");
+    assert_eq!(body.placeholder, Some(PlaceholderId(1)));
+    assert_eq!(body.geometry, fixture::LOCAL_BODY);
+    let engine = reopened
+        .inheritance_engine()
+        .expect("engine extracts reapplied layout");
+    let layout = engine.layout(LayoutId(1)).expect("layout 1");
+    assert!(layout
+        .placeholders
+        .iter()
+        .any(|placeholder| placeholder.id == PlaceholderId(1)
+            && placeholder.kind == PlaceholderKind::Body));
+}
+
+#[test]
+fn bare_placeholder_defaults_and_reapply_materialization_resolve_to_layout_id_zero() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    // Existing bare <p:ph/> applies CT_Placeholder defaults obj/idx 0 and
+    // inherits layout PlaceholderId(0), before and after save/reopen.
+    let bare_slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    assert!(bare_slide.contains("<p:ph/>"));
+    let bytes = fixture::with_part(&base, fixture::SLIDE_PART, &bare_slide);
+    let document = editable_document(bytes);
+    let title = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("existing bare placeholder resolves");
+    assert_eq!(title.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(title.geometry, fixture::LAYOUT1_TITLE);
+    assert_eq!(title.geometry_source, ResolutionSource::LayoutPlaceholder);
+    let reopened = editable_document(document.to_bytes().expect("save existing bare"));
+    let persisted_title = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("existing bare placeholder resolves after reopen");
+    assert_eq!(persisted_title.placeholder, Some(PlaceholderId(0)));
+
+    // A bare layout placeholder materialized onto a slide by reapply_layout
+    // also resolves to layout PlaceholderId(0) after save/reopen.
+    let bare_layout = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:ph type=\"title\"/>",
+        "<p:ph/>",
+        1,
+    );
+    let slide_xml = fixture::read_part(&base, fixture::SLIDE_PART);
+    let start = slide_xml
+        .find("<p:sp><p:nvSpPr><p:cNvPr id=\"2\"")
+        .expect("title shape start");
+    let end =
+        slide_xml[start..].find("</p:sp>").expect("title shape end") + start + "</p:sp>".len();
+    let slide_without_title = format!("{}{}", &slide_xml[..start], &slide_xml[end..]);
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::SLIDE_PART, &slide_without_title),
+        fixture::LAYOUT1_PART,
+        &bare_layout,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply bare layout placeholder");
+    let saved = document
+        .to_bytes()
+        .expect("save materialized bare placeholder");
+    let saved_slide = fixture::read_part(&saved, fixture::SLIDE_PART);
+    assert!(saved_slide.contains("<p:ph/>"));
+    let reopened = editable_document(saved);
+    assert_eq!(reopened.snapshot().slides[0].shapes.len(), 2);
+    let materialized = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("materialized bare placeholder resolves");
+    assert_eq!(materialized.placeholder, Some(PlaceholderId(0)));
+    assert_eq!(materialized.geometry, fixture::LAYOUT1_TITLE);
+    assert_eq!(
+        materialized.geometry_source,
+        ResolutionSource::LayoutPlaceholder
+    );
+}
+
+#[test]
+fn trailing_overflowing_space_does_not_emit_an_empty_line() {
+    let resolved = setjoin_presentation_format::master_theme::ResolvedFontSet {
+        latin: "Aptos".to_owned(),
+        east_asian: "Microsoft YaHei".to_owned(),
+        complex_script: "Arial".to_owned(),
+    };
+    let catalog = FontCatalog::new()
+        .with_family("Aptos")
+        .with_family("Microsoft YaHei")
+        .with_family("Arial");
+    // One narrow glyph (114_300 EMU) fits; the trailing space overflows and is
+    // discarded without emitting a second empty line.
+    let layout = layout_text(
+        "a ",
+        &resolved,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        geometry(0, 0, 114_300, 10 * 274_320),
+        &catalog,
+    )
+    .expect("trailing space layout");
+    assert_eq!(layout.lines.len(), 1);
+    assert_eq!(layout.lines[0].text, "a");
+    assert_eq!(layout.required_height_emu, 274_320);
+}
+
+#[test]
 fn invalid_color_transform_values_return_invalid_edit() {
     use pptx_roundtrip_fixture as fixture;
 

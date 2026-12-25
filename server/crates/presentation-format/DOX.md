@@ -202,7 +202,10 @@ instead of silent fallbacks.
   overrides, and `inheritance_engine` / `resolve_slide_element` extract the D02
   subset (theme color/font schemes, text placeholders and level-1 default
   styles, slide bindings/geometry/first-run style) for verification after
-  reopen. `reapply_layout(slide, layout_part)` rewrites the slide's
+  reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
+  bare `p:ph` and aligns compatible content placeholder roles that reuse an
+  `idx` across layouts under one master; genuinely incompatible roles still
+  fail explicitly. `reapply_layout(slide, layout_part)` rewrites the slide's
   `slideLayout` relationship, materializes missing target-layout content
   placeholders as structured empty `p:sp` placeholder shapes, and preserves
   every existing slide shape byte-for-byte (user text, bindings, local

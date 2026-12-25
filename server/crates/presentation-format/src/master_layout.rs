@@ -338,6 +338,7 @@ fn wrap_paragraph(
     let mut current = String::new();
     let mut current_width: u128 = 0;
     let mut index = 0usize;
+    let line_start = lines.len();
 
     let push_line =
         |lines: &mut Vec<WrappedLine>, current: &mut String, current_width: &mut u128| {
@@ -411,7 +412,9 @@ fn wrap_paragraph(
             }
         }
     }
-    push_line(lines, &mut current, &mut current_width);
+    if !current.is_empty() || lines.len() == line_start {
+        push_line(lines, &mut current, &mut current_width);
+    }
 }
 
 /// Deterministically wrap `text` to `geometry`'s box and emit structured

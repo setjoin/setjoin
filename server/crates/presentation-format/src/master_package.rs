@@ -14,7 +14,7 @@
 //! [`InheritanceEngine`] model and writes targeted XML splices that preserve
 //! every untouched byte of the surrounding parts.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use roxmltree::Node;
 
@@ -420,6 +420,14 @@ fn effective_placeholder_kind(ph: Node<'_, '_>) -> Option<PlaceholderKind> {
     }
 }
 
+/// OOXML layouts under one master commonly reuse an `idx` with compatible
+/// content roles (for example `ctrTitle`/`title` at idx 0 or
+/// `subTitle`/`body`/default `obj` at idx 1). Chrome roles (`dt`, `ftr`,
+/// `sldNum`, `hdr`) remain distinct.
+fn placeholder_kinds_compatible(a: PlaceholderKind, b: PlaceholderKind) -> bool {
+    a == b || (a.is_content() && b.is_content())
+}
+
 fn parse_placeholder_shapes(
     xml: &str,
     part: &str,
@@ -589,8 +597,12 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
         let placeholder = child(nv_sp, PM_NS, "nvPr")
             .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
             .map(|ph| PlaceholderRef {
-                kind: ph.attribute("type").and_then(PlaceholderKind::parse),
-                idx: ph.attribute("idx").and_then(|raw| raw.parse::<u32>().ok()),
+                kind: effective_placeholder_kind(ph),
+                idx: Some(
+                    ph.attribute("idx")
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .unwrap_or(0),
+                ),
             });
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
@@ -612,8 +624,9 @@ fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, Edit
 /// Build a live [`InheritanceEngine`] from the current package parts. Missing
 /// master placeholders are synthesized from their layout placeholders (common
 /// in minimal or externally authored decks) so layout inheritance remains
-/// resolvable; duplicate and mismatched placeholder identities are still
-/// rejected by the engine.
+/// resolvable; compatible content roles sharing an `idx` across layouts under
+/// one master are aligned to the master role, while duplicate and genuinely
+/// incompatible placeholder identities are still rejected by the engine.
 pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, EditError> {
     let state = parse_state(entries).map_err(integrity_reason)?;
 
@@ -743,23 +756,31 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         layout_drafts.push(LayoutDraft { layout });
     }
 
-    // Synthesize master placeholders for layout placeholders that have no
-    // master placeholder with the same id.
+    // Reconcile layout placeholders with their master by id/idx. Missing
+    // master placeholders are synthesized from the first layout placeholder at
+    // each id; compatible content roles reused at the same idx by another
+    // layout are aligned to the master role, while incompatible roles are left
+    // for the engine to reject explicitly.
     for draft in &mut master_drafts {
-        let existing: BTreeSet<u32> = draft
+        let mut canonical: BTreeMap<u32, PlaceholderKind> = draft
             .master
             .placeholders
             .iter()
-            .map(|placeholder| placeholder.id.0)
+            .map(|placeholder| (placeholder.id.0, placeholder.kind))
             .collect();
-        let mut additions = Vec::new();
-        for layout_draft in &layout_drafts {
+        for layout_draft in &mut layout_drafts {
             if layout_draft.layout.master != draft.id {
                 continue;
             }
-            for placeholder in &layout_draft.layout.placeholders {
-                if !existing.contains(&placeholder.id.0) {
-                    additions.push(MasterPlaceholder::new(
+            for placeholder in &mut layout_draft.layout.placeholders {
+                let idx = placeholder.id.0;
+                if let Some(&kind) = canonical.get(&idx) {
+                    if placeholder_kinds_compatible(placeholder.kind, kind) {
+                        placeholder.kind = kind;
+                    }
+                } else {
+                    canonical.insert(idx, placeholder.kind);
+                    draft.master.placeholders.push(MasterPlaceholder::new(
                         placeholder.id,
                         placeholder.kind,
                         placeholder.geometry.unwrap_or_else(|| {
@@ -767,16 +788,6 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
                         }),
                     ));
                 }
-            }
-        }
-        for addition in additions {
-            if draft
-                .master
-                .placeholders
-                .iter()
-                .all(|placeholder| placeholder.id != addition.id)
-            {
-                draft.master.placeholders.push(addition);
             }
         }
     }
@@ -808,7 +819,37 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         )
         .ok_or_else(|| invalid_edit(format!("{}: unexpected layout target", slide_state.part)))?;
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
-        let elements = parse_slide_elements(xml, &slide_state.part)?;
+        let mut elements = parse_slide_elements(xml, &slide_state.part)?;
+        for element in &mut elements {
+            let Some(reference) = element.placeholder.as_mut() else {
+                continue;
+            };
+            let Some(idx) = reference.idx else {
+                continue;
+            };
+            let layout_kind = engine.layout(LayoutId(layout_id)).and_then(|layout| {
+                let id = PlaceholderId(idx);
+                let mut matches = layout
+                    .placeholders
+                    .iter()
+                    .filter(|placeholder| placeholder.id == id);
+                let first = matches.next()?;
+                if matches.next().is_some() {
+                    None
+                } else {
+                    Some(first.kind)
+                }
+            });
+            let Some(layout_kind) = layout_kind else {
+                continue;
+            };
+            if reference
+                .kind
+                .is_none_or(|kind| placeholder_kinds_compatible(kind, layout_kind))
+            {
+                reference.kind = Some(layout_kind);
+            }
+        }
         let mut slide = Slide::new(
             slide_state.id,
             format!("Slide {}", slide_state.id),
