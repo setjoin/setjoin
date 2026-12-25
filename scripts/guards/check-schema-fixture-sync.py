@@ -28,7 +28,8 @@ DIGEST_CONST_RE = re.compile(
 DIGEST_COMMENT_RE = re.compile(r"--\s*registry-digest:\s*(\S+)")
 DIGEST_UPDATE_RE = re.compile(
     r"\bUPDATE\s+(?:public\.)?feature_toggle_registry_state\b"
-    r"[\s\S]*?\bSET\b[\s\S]*?\bregistry_digest\s*=\s*'([^']*)'",
+    r"[^;]*?\bSET\b(?:(?!\bWHERE\b|\bRETURNING\b)[^;])*?"
+    r"\bregistry_digest\s*=\s*'([^']*)'",
     re.IGNORECASE,
 )
 CLASSIFY_FN_RE = re.compile(
@@ -250,7 +251,9 @@ def _normalize_sql_ws_outside_quotes(block: str) -> str:
     parts: list[str] = []
     in_ws = False
     for kind, value in _iter_sql_tokens(block):
-        if kind in ("string", "ident", "dollar"):
+        if kind == "comment":
+            in_ws = True
+        elif kind in ("string", "ident", "dollar"):
             if in_ws and parts:
                 parts.append(" ")
             in_ws = False
