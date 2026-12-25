@@ -1415,6 +1415,32 @@ fn pdf_fit_to_height_packs_tall_content_onto_one_page() {
 }
 
 #[test]
+fn pdf_fit_to_height_exact_letter_fit_reports_no_page_edge_clipping() {
+    let mut workbook = Workbook::with_sheet_name("LetterFit").expect("workbook");
+    for row in 1..=50u32 {
+        let address = CellAddr::new(row, 1).expect("addr");
+        workbook
+            .set_cell_value(0, address, CellValue::Text(format!("R{row}")))
+            .expect("set row");
+    }
+    let settings = PrintSettings {
+        sheet_name: Some("LetterFit".to_owned()),
+        area: Some(CellRange::parse("A1:A50").expect("range")),
+        paper: PaperSize::Letter,
+        orientation: Orientation::Portrait,
+        margins: Margins::default(),
+        row_height: 20.0,
+        scaling: Scaling::fit_to_height(1),
+        ..default_settings()
+    };
+    let fitted = export(&workbook, &settings);
+    assert_eq!(fitted.diagnostics.page_count, 1);
+    assert_eq!(fitted.diagnostics.overflows.len(), 0);
+    assert_valid_pdf_structure(&fitted.bytes, 1);
+    assert!(contains_bytes(&fitted.bytes, b"(R50)"));
+}
+
+#[test]
 fn pdf_fit_to_width_uses_actual_floored_page_capacity() {
     let mut workbook = Workbook::with_sheet_name("Wide15").expect("workbook");
     for column in 1..=15u32 {

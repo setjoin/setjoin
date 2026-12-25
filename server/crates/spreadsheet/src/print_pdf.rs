@@ -2324,7 +2324,7 @@ impl PaginationInput<'_> {
         let col_width = self.column_width * scale;
         let body_count = self.body_columns.len();
         if body_count == 0 {
-            if self.repeat_visible_columns as f64 * col_width > self.content_width + 1e-9 {
+            if self.repeat_visible_columns as f64 * col_width > self.content_width {
                 return Err(PrintPdfError::Layout(
                     "repeated columns exceed the page width at this scale".to_owned(),
                 ));
@@ -2337,7 +2337,7 @@ impl PaginationInput<'_> {
                 "repeated columns occupy the full page width; no room for body columns".to_owned(),
             ));
         }
-        let raw = (available + 1e-9) / col_width;
+        let raw = available / col_width;
         if raw < 1.0 {
             return Err(PrintPdfError::Layout(
                 "a body column does not fit on the page at this scale".to_owned(),
@@ -2356,7 +2356,7 @@ impl PaginationInput<'_> {
         let row_height = self.row_height * scale;
         let body_count = self.body_rows.len();
         if body_count == 0 {
-            if self.repeat_visible_rows as f64 * row_height > self.content_height + 1e-9 {
+            if self.repeat_visible_rows as f64 * row_height > self.content_height {
                 return Err(PrintPdfError::Layout(
                     "repeated rows exceed the page height at this scale".to_owned(),
                 ));
@@ -2369,7 +2369,7 @@ impl PaginationInput<'_> {
                 "repeated rows occupy the full page height; no room for body rows".to_owned(),
             ));
         }
-        let raw = (available + 1e-9) / row_height;
+        let raw = available / row_height;
         if raw < 1.0 {
             return Err(PrintPdfError::Layout(
                 "a body row does not fit on the page at this scale".to_owned(),
@@ -3359,10 +3359,10 @@ impl LayoutContext<'_> {
                 let clip_bottom = cell_bottom.max(self.content_bottom);
                 let clipped_width = (clip_right - clip_left).max(0.0);
                 let clipped_height = (clip_top - clip_bottom).max(0.0);
-                let clipped_by_page_edge = (clip_left - cell_left).abs() > 1e-9
-                    || (cell_right - clip_right).abs() > 1e-9
-                    || (cell_top - clip_top).abs() > 1e-9
-                    || (cell_bottom - clip_bottom).abs() > 1e-9;
+                let clipped_by_page_edge = (clip_left - cell_left).abs() > 1e-6
+                    || (cell_right - clip_right).abs() > 1e-6
+                    || (cell_top - clip_top).abs() > 1e-6
+                    || (cell_bottom - clip_bottom).abs() > 1e-6;
                 let available_width = (clipped_width - 2.0 * self.padding).max(0.0);
                 let available_height = (clipped_height - 2.0 * self.padding).max(0.0);
                 let clipped_horizontal = required_width > available_width + 1e-6;
