@@ -17,17 +17,36 @@
 	// re-fetches wholesale on space switch, which is the common case P1 needs).
 	let childrenCache = $state<Map<number, DriveNode[]>>(new Map());
 	let expanded = $state<Set<number>>(new Set());
+	let treeRequestSeq = 0;
+	let expandRequestSeq = 0;
+	let mounted = true;
 
-	async function loadRoot() {
-		const nodes = await fetchTree(spaceId, {});
-		rootFolders = nodes.filter((n) => n.kind === 'folder');
+	async function loadRoot(targetSpaceId: number) {
+		const requestId = ++treeRequestSeq;
+		try {
+			const nodes = await fetchTree(targetSpaceId, {});
+			if (!mounted || requestId !== treeRequestSeq) return;
+			rootFolders = nodes.filter((n) => n.kind === 'folder');
+		} catch {
+			if (!mounted || requestId !== treeRequestSeq) return;
+			rootFolders = [];
+		}
 	}
 
 	$effect(() => {
-		void spaceId;
+		const targetSpaceId = spaceId;
+		mounted = true;
+		treeRequestSeq += 1;
+		expandRequestSeq += 1;
+		rootFolders = [];
 		expanded = new Set();
 		childrenCache = new Map();
-		void loadRoot();
+		void loadRoot(targetSpaceId);
+		return () => {
+			mounted = false;
+			treeRequestSeq += 1;
+			expandRequestSeq += 1;
+		};
 	});
 
 	async function toggle(node: DriveNode) {
@@ -36,14 +55,24 @@
 			expanded = new Set(expanded);
 			return;
 		}
+		const targetSpaceId = spaceId;
+		const rootGen = treeRequestSeq;
+		const expandGen = ++expandRequestSeq;
 		if (!childrenCache.has(node.id)) {
-			const nodes = await fetchTree(spaceId, { parent: node.id });
-			childrenCache.set(
-				node.id,
-				nodes.filter((n) => n.kind === 'folder'),
-			);
-			childrenCache = new Map(childrenCache);
+			try {
+				const nodes = await fetchTree(targetSpaceId, { parent: node.id });
+				if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId) return;
+				childrenCache.set(
+					node.id,
+					nodes.filter((n) => n.kind === 'folder'),
+				);
+				childrenCache = new Map(childrenCache);
+			} catch {
+				if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId || expandGen !== expandRequestSeq) return;
+				return;
+			}
 		}
+		if (rootGen !== treeRequestSeq || spaceId !== targetSpaceId) return;
 		expanded.add(node.id);
 		expanded = new Set(expanded);
 	}

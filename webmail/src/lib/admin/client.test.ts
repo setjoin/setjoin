@@ -39,6 +39,14 @@ import {
   adminUserSetQuota,
   adminRuleList,
   adminDeptTree,
+  adminDeptCreate,
+  adminDeptUpdate,
+  adminDeptDelete,
+  adminCreateEAPolicy,
+  adminUpdateEAPolicy,
+  adminDeleteEAPolicy,
+  adminReorderEAPolicies,
+  adminPreviewEAPolicy,
   adminUpdateGroupMappings,
   adminIdentitySources,
   adminIdentitySourcesPage,
@@ -312,27 +320,38 @@ describe("admin client", () => {
   });
 
   it("Exchange comparison clients exercise every read, transition, evidence, publish, and deletion contract", async () => {
-    const mockFetch = vi
-      .fn()
-      .mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ ok: true }),
-      });
+    // The assessment reducers return database column names for writes.
+    // Only GET projections are camelCase.
+    const project = { id: 11, domainId: 7, name: "Migration", state: "active" };
+    const run = { id: 12, projectId: 11, generation: 3, state: "partial" };
+    const digest = "a".repeat(64);
+    const mockFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ registryVersion: 1, sourceDigest: digest, capabilities: [], supportCells: [] }))
+      .mockResolvedValueOnce(Response.json([project]))
+      .mockResolvedValueOnce(Response.json({ id: 11, domain_id: 7 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json([run]))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 3 }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ id: 12, project_id: 11, generation: 4, state: "ready" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, capability_id: "calendar", decision: "accepted", outcome_mapping: "native" }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, kind: "completeness", subject_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, run_generation: 5, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ claims: [{ run_id: 12 }], attestations: [], evidence: [], publications: [] }))
+      .mockResolvedValueOnce(Response.json({ run_id: 12, projection_digest: digest }, { status: 201 }))
+      .mockResolvedValueOnce(Response.json({ project_id: 11, run_id: 12, artifact_id: null, scope: "run" }, { status: 202 }));
     vi.stubGlobal("fetch", mockFetch);
     await adminExchangeRegistry();
-    await adminExchangeProjects();
-    await adminCreateExchangeProject({ domainId: 7, name: "Migration" });
-    await adminExchangeRuns(11);
-    await adminCreateExchangeRun(11, {
+    expect(await adminExchangeProjects()).toEqual([project]);
+    expect(await adminCreateExchangeProject({ domainId: 7, name: "Migration" })).toEqual({ id: 11, domain_id: 7 });
+    expect(await adminExchangeRuns(11)).toEqual([run]);
+    expect(await adminCreateExchangeRun(11, {
       supportCellId: "cell",
       supportCellDigest: "digest",
       registryVersion: 1,
       registryDigest: "registry",
       catalogVersion: 1,
       collectorVersion: "1.0.0",
-    });
-    await adminExchangeTransitionRun(12, 3, "collecting");
+    })).toEqual({ id: 12, project_id: 11, generation: 3 });
+    expect(await adminExchangeTransitionRun(12, 3, "ready")).toEqual({ id: 12, project_id: 11, generation: 4 });
     await adminExchangeDecision(12, {
       expectedGeneration: 4,
       capabilityId: "calendar",
@@ -341,13 +360,13 @@ describe("admin client", () => {
       reason: "兼容性已验证",
     });
     await adminExchangeAttest(12, {
-      kind: "operator",
-      subjectDigest: "subject",
+      kind: "completeness",
+      subjectDigest: digest,
       statement: { verified: true },
     });
     await adminExchangeResolveClaims(12, 5);
     await adminExchangeAudit(12);
-    await adminExchangePublish(12, "projection");
+    await adminExchangePublish(12, digest);
     await adminExchangeDelete(11, {
       scope: "run",
       runId: 12,
@@ -472,6 +491,52 @@ describe("admin client", () => {
     await adminUserResetPassword(7, "newpass88");
     const opts = mockFetch.mock.calls[0][1];
     expect(JSON.parse(opts.body).mustChange).toBe(true);
+  });
+
+  it("adminUserResetPassword surfaces the server's password policy rejection", async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        title: "Bad Request",
+        detail: "Password must be at least 12 characters",
+      }),
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    await expect(adminUserResetPassword(7, "short")).rejects.toThrow(
+      "Password must be at least 12 characters",
+    );
+  });
+
+  it("adminUserResetPassword never leaks 500/503 detail and ignores blank 400 detail", async () => {
+    for (const [status, detail] of [
+      [500, "database error"],
+      [503, "password hashing failed"],
+    ] as const) {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status,
+        json: async () => ({ detail }),
+      });
+      vi.stubGlobal("fetch", mockFetch);
+      let message = "";
+      try {
+        await adminUserResetPassword(7, "newpass88");
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe("Request failed");
+      expect(message).not.toContain(detail);
+    }
+
+    const blankDetail = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: async () => ({ detail: "   " }),
+    });
+    vi.stubGlobal("fetch", blankDetail);
+    await expect(adminUserResetPassword(7, "newpass88")).rejects.toThrow("Request failed");
   });
 
   it("identity v2 list clients preserve bounded items and reject missing items", async () => {
@@ -1221,6 +1286,111 @@ describe("admin client", () => {
     const opts = mockFetch.mock.calls[0][1];
     expect(opts.signal).toBeInstanceOf(AbortSignal);
   });
+});
+
+describe("admin 4xx-only problem detail on directory and EAP mutations", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", { location: { href: "" } });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const scenarios = [
+    {
+      name: "adminUserAddAlias",
+      method: "POST",
+      path: "/api/admin/users/3/aliases",
+      invoke: () => adminUserAddAlias(3, "alias@example.com"),
+    },
+    {
+      name: "adminDeptCreate",
+      method: "POST",
+      path: "/api/admin/departments",
+      invoke: () => adminDeptCreate({ name: "Engineering" }),
+    },
+    {
+      name: "adminDeptUpdate",
+      method: "PUT",
+      path: "/api/admin/departments/4",
+      invoke: () => adminDeptUpdate(4, { name: "Platform" }),
+    },
+    {
+      name: "adminDeptDelete",
+      method: "DELETE",
+      path: "/api/admin/departments/4",
+      invoke: () => adminDeptDelete(4),
+    },
+    {
+      name: "adminCreateEAPolicy",
+      method: "POST",
+      path: "/api/admin/email-address-policies",
+      invoke: () =>
+        adminCreateEAPolicy({ name: "Engineering", primaryTemplate: "{user_name}@{domain}" }),
+    },
+    {
+      name: "adminUpdateEAPolicy",
+      method: "PUT",
+      path: "/api/admin/email-address-policies/7",
+      invoke: () =>
+        adminUpdateEAPolicy(7, { name: "Engineering", primaryTemplate: "{user_name}@{domain}" }),
+    },
+    {
+      name: "adminDeleteEAPolicy",
+      method: "DELETE",
+      path: "/api/admin/email-address-policies/7",
+      invoke: () => adminDeleteEAPolicy(7),
+    },
+    {
+      name: "adminReorderEAPolicies",
+      method: "POST",
+      path: "/api/admin/email-address-policies/reorder",
+      invoke: () => adminReorderEAPolicies([2, 1]),
+    },
+    {
+      name: "adminPreviewEAPolicy",
+      method: "POST",
+      path: "/api/admin/email-address-policies/7/preview",
+      invoke: () => adminPreviewEAPolicy(7, 5, 9),
+    },
+  ] as const;
+
+  for (const scenario of scenarios) {
+    it(`${scenario.name} surfaces trimmed 4xx detail and suppresses 5xx detail`, async () => {
+      const detail = "  Actionable validation failure  ";
+      const badRequest = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: async () => ({ detail }),
+      });
+      vi.stubGlobal("fetch", badRequest);
+      await expect(scenario.invoke()).rejects.toThrow(/^Actionable validation failure$/);
+      expect(badRequest).toHaveBeenCalledTimes(1);
+      expect(badRequest.mock.calls[0][0]).toBe(scenario.path);
+      expect(badRequest.mock.calls[0][1].method).toBe(scenario.method);
+
+      for (const [status, secret] of [
+        [500, "database error"],
+        [503, "password hashing failed"],
+      ] as const) {
+        const serverError = vi.fn().mockResolvedValue({
+          ok: false,
+          status,
+          json: async () => ({ detail: secret }),
+        });
+        vi.stubGlobal("fetch", serverError);
+        let message = "";
+        try {
+          await scenario.invoke();
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        expect(message).toBe("Request failed");
+        expect(message).not.toContain(secret);
+        expect(serverError).toHaveBeenCalledTimes(1);
+      }
+    });
+  }
 });
 
 // ── adminUpdateGroupMappings — X-Audit-Reason header (identity area) ─────────

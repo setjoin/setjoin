@@ -11,12 +11,14 @@ migration, runtime, network or file-system dependency and is not wired into
 
 Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
 The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
-layout diagnostics and `reapply_layout` package round-trip are implemented and
-tested **inside this library only**. Native PowerPoint LTSC 2024 comparative
-verification of typography, missing-font prompts, overflow prompts and layout
-reapplication, plus desktop/web UI host wiring, remain **未验 / UNVERIFIED**
-(out of scope here). The whole ticket is not complete and no deployment or
-rollout decision is made here.
+layout diagnostics and `reapply_layout` package round-trip, plus the D04
+(#1034) pure slideshow controller and dual-screen privacy state machine, are
+implemented and tested **inside this library only**. Native PowerPoint LTSC
+2024 re-open, round-trip, playback, timing, media, typography, missing-font
+prompts, overflow prompts, layout reapplication and real dual-monitor
+window-system acceptance remain **未验 / NOT RUN / UNVERIFIED** (out of scope
+here). The whole ticket is not complete and no deployment or rollout decision
+is made here.
 
 ## Editable slice
 
@@ -145,6 +147,83 @@ partial write.
   whole-revision history. Known limitation: `docProps/app.xml` extended
   properties are preserved verbatim and its slide counts are not refreshed; it
   is not part of the acceptance evidence.
+
+## Slideshow controller and dual-screen privacy (#1034)
+
+`SlideshowController` is a pure, deterministic session state machine over a
+`SlideshowDeck` (slides with stable `SlideId`, hidden flag, public lines and
+`SpeakerNotes`). `SlideshowDeck::from_snapshot` projects a
+`PresentationSnapshot`; notes default to empty because notes parts remain
+read-only in the PPTX slice and are supplied by the caller.
+
+- **Session and navigation.** `enter_fullscreen` starts at the first visible
+  slide, resets the presenter timer and captures a `FocusTarget`; `exit_fullscreen`,
+  `cancel` and Escape restore that capture exactly once and record the exit
+  reason. `next_slide`/`previous_slide` skip hidden slides and clamp at the
+  ends. `jump_to(index)` is bounds-checked and refuses hidden targets with
+  `SlideHidden`; `first_slide`/`last_slide` resolve visible edges. Refused
+  commands mutate nothing and emit no frames. `KeyboardCommand` and
+  `PresentationKey` map F5, Escape, arrows, Space, PageUp/PageDown, Home/End,
+  P (timer pause/resume) and R (timer reset); `JumpToSlide` is explicit.
+- **Presenter timer and preview.** `PresenterTimer` tracks elapsed time through
+  explicit `tick` calls, `pause_timer`/`resume_timer`/`toggle_timer` and
+  `reset_timer`; elapsed time saturates instead of overflowing, pauses stop
+  accumulation, and a new fullscreen session resets to zero running. The
+  presenter frame and `next_preview_index` resolve the next visible slide
+  while skipping hidden slides.
+- **Typed frames.** `AudienceFrame` contains only an `AudienceDisplay`
+  destination, a monotonic sequence and `AudienceContent` (`Blank(reason)` or
+  public `AudienceSlide` lines); its field list structurally cannot carry
+  speaker notes, presenter timer, next-slide preview or presenter metadata.
+  `PresenterFrame` carries the current public slide plus `SpeakerNotes`,
+  `SlidePreview`, `PresenterTimer` and presenter-only metadata, and is
+  addressed to a distinct `PresenterDisplay` type. No presenter frame is
+  emitted while shielded or on the single-screen fallback.
+- **Fail-closed topology.** `DisplayAttached`, `DisplayDetached`,
+  `PrimaryDisplaySwapped` and `DisplayReconnected` are all boundary events.
+  Every attached/reconnected display is always retained in topologies,
+  including a conflicting-primary attach/reconnect. For every such event while
+  presenting, the emitted audience frame stream starts with a blank/shield
+  frame to the previously bound audience display; a newly selected audience
+  display is likewise blanked before it receives a slide. Ambiguous events
+  (duplicate attach/reconnect, conflicting primary, unknown detach/swap) and
+  incomplete topologies (no displays, missing primary, multiple audience
+  candidates) enter `OutputLayout::Shielded`: every retained attached display,
+  including the conflicting display, receives a blank audience frame and no
+  presenter frame is emitted. Conflicting-primary ambiguity is sticky across
+  unrelated valid events until the conflicting display is detached or the
+  primary is explicitly reassigned. Any `PrimaryDisplaySwapped` shields every
+  display and suppresses all presenter frames — a former audience display is
+  never automatically promoted to the presenter surface. The same sticky
+  confirmation shield applies when a different display becomes primary
+  mid-session after a primary detach/reconnect (including after a full
+  detach/reconnect cycle) or when a previously bound non-primary audience
+  display reconnects as primary; the confirmed presenter and seen-audience
+  sets are session-scoped and reset on clean exit, but
+  `presenter_confirmation_required` is intentionally retained across
+  exit/re-enter so Escape+F5 cannot bypass an unresolved
+  `PrimaryDisplaySwapped`, and the pre-present dual-screen topology on
+  fullscreen entry is the initial confirmed presenter only when that shield
+  is clear. A display's confirmed presenter authorization is revoked whenever
+  that display detaches or falls back to sole-primary audience-only output, so
+  reconnecting it alone and then attaching a second display requires explicit
+  fresh confirmation before any presenter frame or speaker note is emitted.
+  A single-screen entry or a sole primary display attached during
+  an active slideshow is audience-only and is never implicitly confirmed as
+  presenter: attaching a second display later (including zero displays → one
+  projector → laptop secondary, or hot-plugging after a primary change) stays
+  shielded with zero presenter frames until explicit confirmation. Only an
+  explicit
+  `SlideshowController::confirm_presenter_display(display)` call (while
+  presenting, with an attached display) clears the confirmation shield,
+  rebinds the topology and confirms/reassigns the private presenter display
+  only when exactly two displays are attached (a single-display confirmation
+  resumes `SingleScreenAudienceOnly` without arming a presenter), refusing
+  an unattached display with `SlideshowError::DisplayNotAttached`. A single
+  attached primary display uses `SingleScreenAudienceOnly` (audience output
+  only, never presenter view on that display); attaching or detaching the
+  second display blanks the old and new destinations in order before
+  rebinding.
 
 ## Verification
 
@@ -280,7 +359,28 @@ read-only gates. `src/proptest_test.rs` adds deterministic proptest suites (256
 cases each, fixed seed, no persistence): arbitrary bytes never panic and keep
 the original when read-only; random single-text edits round-trip or change
 nothing; random mixed-run edits round-trip or change nothing; random edit
-sequences save/reopen and undo/redo every revision. Setting
+sequences save/reopen and undo/redo every revision; and arbitrary slideshow
+command/display-event sequences assert that the synthetic canary speaker notes
+  `SECRET-CANARY-NOTES-XYZ` are absent from every `AudienceFrame`, that every
+  audience slide frame's lines exactly equal the current slide's public lines
+  (no next-slide preview or notes), that display
+  events blank audience output first and shield every retained display, that
+  every attach/reconnect retains its display with conflicting primaries kept
+  sticky, that any `PrimaryDisplaySwapped` emits no presenter frame to any
+  display until explicit confirmation, that an independent oracle tracks the
+  confirmed presenter and previously bound non-primary audience displays so no
+  former audience display or unconfirmed replacement primary receives a
+  presenter frame without an intervening confirmation, that slide frames never target the
+  presenter display, and that single-screen/shielded output never carries a
+  presenter frame. `src/tests/slideshow.rs` covers fullscreen enter/exit,
+  hidden-skip next/previous, bounds-checked jump, keyboard mapping, focus
+  restoration on exit/escape/cancel, timer elapsed/paused/reset, preview
+  resolution, single-screen fallback and display attach/detach/primary-swap/
+  reconnect/ambiguity/confirmation transitions, including dedicated P1
+regressions proving that a projector swapped to primary receives zero
+presenter frames or canary until confirmed and that a conflicting primary
+third display stays recorded and shielded until detached, scanning every
+emitted audience frame for the canary and exact public-line equality. Setting
 `SETJOIN_PPTX_EVIDENCE_DIR` makes the test suite write `fixture-original.pptx`,
 `edited-slice.pptx`, `placeholder-original.pptx` and `placeholder-edited.pptx`
 for external inspection.
@@ -297,10 +397,12 @@ structural validity; it does not qualify native PowerPoint.
 ## Out of scope / not yet verified
 
 - Native PowerPoint LTSC 2024 open, edit, save and re-open; dual-screen
-  playback, timings, transitions, embedded media, animations and presenter
-  privacy; native comparative checks of mixed CJK/Latin typography,
-  missing-font prompts and overflow prompts. **未验 / UNVERIFIED** (no
-  authorization in this slice).
+  playback on real Windows monitors, timings, transitions, embedded media,
+  animations, window-system presenter privacy, and native comparative checks of
+  mixed CJK/Latin typography, missing-font prompts and overflow prompts. The
+  pure fail-closed controller is unit/property tested, but no native display
+  integration or PowerPoint LTSC 2024 hardware evidence exists. **未验 /
+  UNVERIFIED** (no authorization in this slice).
 - Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
   documents, notes/comments, embedded objects, charts, pictures, tables,
   groups, SmartArt, non-text placeholders, full layout/master/theme authoring,

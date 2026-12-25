@@ -22,6 +22,7 @@
 		node,
 		spaceId = 0,
 		versions,
+		versionsError = '',
 		loading,
 		classification,
 		canWrite,
@@ -33,10 +34,12 @@
 		onUploadNewVersion,
 		onView,
 		onLabelsChanged,
+		onRetryVersions,
 	}: {
 		node: DriveNode;
 		spaceId?: number;
 		versions: DriveVersion[];
+		versionsError?: string;
 		loading: boolean;
 		classification: 'regular' | 'secure' | 'gxp';
 		canWrite: boolean;
@@ -51,6 +54,8 @@
 		onView: (version: DriveVersion) => void;
 		/** Fired after a label add/remove so the parent can re-fetch versions. */
 		onLabelsChanged?: () => void;
+		/** Retry callback when loading the version list failed. */
+		onRetryVersions?: () => void;
 	} = $props();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
@@ -58,17 +63,22 @@
 	let localOfficeChoices = $state<Array<{ id: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'; label: string }>>([]);
 	let officeLoading = $state(false);
 	let officeError = $state('');
+	let officeRequestSeq = 0;
 
 	$effect(() => {
 		const nodeId = node.id;
+		const reqId = ++officeRequestSeq;
 		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
 		officeError = '';
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
+			if (reqId !== officeRequestSeq || node.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
 			if (native && result.localOpenAllowed) {
-				localOfficeChoices = await getNative().driveMirror?.officeChoices() ?? [];
+				const local = await getNative().driveMirror?.officeChoices() ?? [];
+				if (reqId !== officeRequestSeq || node.id !== nodeId) return;
+				localOfficeChoices = local;
 			}
 		}).catch(() => {
 			// Provider discovery is progressive enhancement: OFF/older servers keep
@@ -137,13 +147,19 @@
 	// the P1 versionOut wire shape (content.go) doesn't carry
 	// mergedFromVersionId, so that lineage isn't reachable from this read yet.
 	let branches = $state<DriveBranch[]>([]);
+	let branchesRequestSeq = 0;
 	$effect(() => {
+		const nodeId = node.id;
+		const reqId = ++branchesRequestSeq;
+		branches = [];
 		api
-			.listBranches(node.id, { all: true })
+			.listBranches(nodeId, { all: true })
 			.then((b) => {
+				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
 				branches = b;
 			})
 			.catch(() => {
+				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
 				branches = [];
 			});
 	});
@@ -493,6 +509,14 @@
 	{#if loading}
 		<div class="vd__loading"><Spinner /></div>
 	{:else}
+		{#if versionsError}
+			<div class="vd__versions-error" role="alert">
+				<p class="vd__error">{versionsError}</p>
+				{#if onRetryVersions}
+					<Button variant="secondary" size="sm" onclick={onRetryVersions}>{t('common.retry')}</Button>
+				{/if}
+			</div>
+		{/if}
 		{#if error}
 			<p class="vd__error" role="alert">{error}</p>
 		{/if}

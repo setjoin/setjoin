@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { waitFor } from '@testing-library/svelte/svelte5';
 
 import AdminDashboard from './admin/+page.svelte';
@@ -181,8 +182,20 @@ describe('Admin Mailboxes Error States', () => {
 			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
 		}));
 
-		const { findByText } = await renderAsUser(AdminMailboxes, {}, { isAdmin: true });
-		expect(await findByText(/failed to load users/i)).toBeTruthy();
+		sessionResolved.set(true);
+		const { findByText, unmount } = await renderAsUser(AdminMailboxes, {}, { isAdmin: true });
+		try {
+			jmapSession.update((current) => {
+				if (!current) throw new Error('Expected a mounted member session');
+				return { ...current, capabilities: { ...current.capabilities,
+					'urn:setjoin:params:jmap:mail': { admin: { consoles: ['mail'], permissions: ['domains.read', 'users.read', 'users.create'] } }
+				} };
+			});
+			expect(await findByText(/failed to load users/i)).toBeTruthy();
+		} finally {
+			unmount();
+			sessionResolved.set(false);
+		}
 	});
 });
 

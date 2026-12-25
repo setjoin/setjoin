@@ -132,11 +132,24 @@ export function parseError(err: unknown): ParsedError {
  * onError callback's Response — the gateway emits problem+json for every
  * app-JSON-API error, so this is the one shape any onError that needs the
  * server's actionable message (not just a generic status string) should read.
- * Falls back to `title`, then the caller-supplied fallback (localized).
+ * Only 4xx responses are safe to surface: 5xx bodies can carry internal
+ * diagnostics ("database error", "password hashing failed") and are always
+ * suppressed in favour of the localized fallback. Blank/whitespace detail or
+ * title values are ignored. Falls back to the caller-supplied fallback.
  */
 export async function problemDetail(res: Response, fallback?: string): Promise<string> {
+	const trimmedFallback = typeof fallback === 'string' ? fallback.trim() : '';
+	const safeFallback = trimmedFallback || translateWithFallback('errors.request_failed', 'Request failed');
+	// Strictly 4xx-only: never read or echo a server 5xx body.
+	if (!(typeof res.status === 'number' && res.status >= 400 && res.status < 500)) {
+		return safeFallback;
+	}
 	const body = (await res.json().catch(() => null)) as { detail?: unknown; title?: unknown } | null;
-	if (body && typeof body.detail === 'string') return body.detail;
-	if (body && typeof body.title === 'string') return body.title;
-	return fallback ?? translateWithFallback('errors.request_failed', 'Request failed');
+	for (const candidate of [body?.detail, body?.title]) {
+		if (typeof candidate === 'string') {
+			const trimmed = candidate.trim();
+			if (trimmed.length > 0) return trimmed;
+		}
+	}
+	return safeFallback;
 }
