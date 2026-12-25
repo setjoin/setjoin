@@ -1134,12 +1134,25 @@ impl ReviewDocument {
                 index: start,
                 count: char_count,
             })?;
-        let end_index =
-            boundary_token_index(&target.tokens, end).ok_or(ReviewError::PositionOutOfRange {
+        // Anchor the comment end immediately after the last covered character so
+        // it never lands after a CommentStart sitting at the `end` boundary.
+        // Keeping the end before such a marker keeps disjoint adjacent comments
+        // ordered (CommentEnd before the next CommentStart), so later moves at
+        // that boundary stay outside the following comment. Step past any
+        // already-nested CommentEnd at the same boundary so nesting stays clean.
+        let mut end_index = boundary_token_index(&target.tokens, end - 1)
+            .map(|index| index + 1)
+            .ok_or(ReviewError::PositionOutOfRange {
                 paragraph,
                 index: end,
                 count: char_count,
             })?;
+        while let Some(Token::CommentEnd(existing)) = target.tokens.get(end_index) {
+            match comment_start_offset(&target.tokens, *existing) {
+                Some(existing_start) if existing_start > start => end_index += 1,
+                _ => break,
+            }
+        }
         target.tokens.insert(end_index, Token::CommentEnd(id));
         target.tokens.insert(start_index, Token::CommentStart(id));
         self.comments
@@ -1995,12 +2008,16 @@ impl ReviewDocument {
                 let right_contains = right_first <= left_first && left_last <= right_last;
                 let both_text = matches!(left_kind, RevisionKind::Insert | RevisionKind::Delete)
                     && matches!(right_kind, RevisionKind::Insert | RevisionKind::Delete);
-                let cross_author_text = both_text
+                let format_and_text = (left_kind == RevisionKind::FormatChange
+                    && matches!(right_kind, RevisionKind::Insert | RevisionKind::Delete))
+                    || (right_kind == RevisionKind::FormatChange
+                        && matches!(left_kind, RevisionKind::Insert | RevisionKind::Delete));
+                let cross_author_overlap = (both_text || format_and_text)
                     && self.revisions.get(&left_id).map(Revision::author)
                         != self.revisions.get(&right_id).map(Revision::author);
                 if involves_move
                     || both_format
-                    || cross_author_text
+                    || cross_author_overlap
                     || (!left_contains && !right_contains)
                 {
                     return Err(ReviewError::OverlappingRevisions {
@@ -2152,4 +2169,16 @@ fn boundary_token_index(tokens: &[Token], char_offset: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn comment_start_offset(tokens: &[Token], comment_id: CommentId) -> Option<usize> {
+    let mut char_index = 0usize;
+    for token in tokens {
+        match token {
+            Token::Char { .. } => char_index += 1,
+            Token::CommentStart(id) if *id == comment_id => return Some(char_index),
+            _ => {}
+        }
+    }
+    None
 }

@@ -437,6 +437,68 @@ fn cross_author_nested_deletion_over_pending_insertion_is_rejected_atomically() 
 }
 
 #[test]
+fn cross_author_format_change_over_pending_insertion_is_rejected_atomically() {
+    let mut document = ReviewDocument::from_text("ab").expect("document");
+    document
+        .track_insertion(0, 1, "XY", bob(1, "2026-12-23T09:00:00Z"))
+        .expect("bob insertion");
+    let before = document.clone();
+    assert_eq!(
+        document.track_run_format_change(0, 1, 3, "<w:b/>", alice(2, "2026-12-23T09:01:00Z")),
+        Err(ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        })
+    );
+    assert_eq!(document, before);
+    assert_eq!(
+        document.revision(1).expect("pending insertion").kind(),
+        RevisionKind::Insert
+    );
+    assert_eq!(document.revision(2), None);
+    assert_eq!(document.raw_text(), "aXYb");
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(1).expect("accept insertion");
+    assert_eq!(accepted.raw_text(), "aXYb");
+    assert_eq!(accepted.run_properties_at(0, 1).expect("props"), "");
+    let mut rejected = document;
+    rejected.reject_revision(1).expect("reject insertion");
+    assert_eq!(rejected.raw_text(), "ab");
+}
+
+#[test]
+fn cross_author_deletion_over_pending_format_change_is_rejected_atomically() {
+    let mut document = ReviewDocument::from_text("abc").expect("document");
+    document
+        .track_run_format_change(0, 0, 3, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .expect("alice format");
+    let before = document.clone();
+    assert_eq!(
+        document.track_deletion(0, 1, 3, bob(2, "2026-12-23T09:01:00Z")),
+        Err(ReviewError::OverlappingRevisions {
+            first: 1,
+            second: 2
+        })
+    );
+    assert_eq!(document, before);
+    assert_eq!(
+        document.revision(1).expect("pending format").kind(),
+        RevisionKind::FormatChange
+    );
+    assert_eq!(document.revision(2), None);
+    assert_eq!(document.raw_text(), "abc");
+    assert_eq!(document.run_properties_at(0, 1).expect("props"), "<w:b/>");
+
+    let mut accepted = document.clone();
+    accepted.accept_revision(1).expect("accept format");
+    assert_eq!(accepted.run_properties_at(0, 1).expect("props"), "<w:b/>");
+    let mut rejected = document;
+    rejected.reject_revision(1).expect("reject format");
+    assert_eq!(rejected.run_properties_at(0, 1).expect("props"), "");
+}
+
+#[test]
 fn same_author_deletion_inside_insertion_is_nested_and_roundtrips() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
@@ -2520,7 +2582,7 @@ fn format_revisions_separated_by_comment_marker_stay_independent() {
 fn format_run_split_across_insert_and_delete_roundtrips_with_unique_ids() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_insertion(0, 2, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 2, "XY", bob(1, "2026-12-23T09:00:00Z"))
         .expect("insertion");
     document
         .track_deletion(0, 0, 1, bob(2, "2026-12-23T09:01:00Z"))
@@ -2774,6 +2836,78 @@ fn moving_content_before_comment_anchor_keeps_comment_anchored_to_target() {
     rejected.reject_revision(1).expect("reject move");
     assert_eq!(rejected.raw_text(), "abc");
     assert_eq!(rejected.comment_anchor_text(2).expect("anchor"), "b");
+}
+
+#[test]
+fn adjacent_comments_added_right_to_left_stay_disjoint_after_move() {
+    let mut document = ReviewDocument::from_text("hello world!").expect("document");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "world comment", 0, 6, 11)
+        .expect("comment on world");
+    document
+        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "hello comment", 0, 0, 6)
+        .expect("comment on hello");
+    assert_eq!(
+        document.comment_anchor_text(1).expect("world anchor"),
+        "world"
+    );
+    assert_eq!(
+        document.comment_anchor_text(2).expect("hello anchor"),
+        "hello "
+    );
+
+    document
+        .track_move(0, 11, 12, 0, 6, alice(3, "2026-12-23T09:02:00Z"))
+        .expect("move ! before world");
+    let mut accepted = document.clone();
+    accepted.accept_revision(3).expect("accept move");
+    assert_eq!(accepted.raw_text(), "hello !world");
+    assert_eq!(
+        accepted.comment_anchor_text(1).expect("world anchor"),
+        "world"
+    );
+    assert_eq!(
+        accepted.comment_anchor_text(2).expect("hello anchor"),
+        "hello "
+    );
+    assert_eq!(
+        accepted.comment_anchor(1).expect("world anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 7,
+            end: 12
+        }
+    );
+    assert_eq!(
+        accepted.comment_anchor(2).expect("hello anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 6
+        }
+    );
+    let fragments = accepted.to_ooxml_fragments().expect("serialize accepted");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse accepted");
+    assert_eq!(
+        reparsed.comment_anchor_text(1).expect("world anchor"),
+        "world"
+    );
+    assert_eq!(
+        reparsed.comment_anchor_text(2).expect("hello anchor"),
+        "hello "
+    );
+
+    let mut rejected = document;
+    rejected.reject_revision(3).expect("reject move");
+    assert_eq!(rejected.raw_text(), "hello world!");
+    assert_eq!(
+        rejected.comment_anchor_text(1).expect("world anchor"),
+        "world"
+    );
+    assert_eq!(
+        rejected.comment_anchor_text(2).expect("hello anchor"),
+        "hello "
+    );
 }
 
 #[test]
