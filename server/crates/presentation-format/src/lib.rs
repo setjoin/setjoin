@@ -87,6 +87,7 @@ pub mod master_layout;
 mod master_package;
 pub mod master_theme;
 mod model;
+pub mod objects;
 mod ooxml;
 mod slide;
 mod slideshow;
@@ -101,6 +102,16 @@ pub use model::{
     EditError, ObjectId, ParagraphSnapshot, PlaceholderKind, PlaceholderRef, PresentationSnapshot,
     ReadOnlyCode, ReadOnlyReason, SaveError, SectionSnapshot, ShapeSnapshot, SlideId,
     SlideSnapshot,
+};
+pub use objects::{
+    copy_selection_to_slide, duplicate_slide_objects, validate_slide_objects, AlignMode,
+    AlignReference, Bounds, ChartError, ChartKind, ChartSeries, ConnectorAnchor, ConnectorEndpoint,
+    ConnectorObject, ConnectorRouting, ConnectorSide, CopyDetachDiagnostic, CopyReport,
+    DegradationDiagnostic, DetachDiagnostic, DetachReason, EditableChart, EditableFormula,
+    EditableTable, FormulaDisplayMode, FormulaError, FormulaSyntax, GeometryError, GroupObject,
+    GroupTransform, ObjectError, ObjectMeta, ObjectRegistry, Point, RemoveReport, ShapeFill,
+    ShapeGeometry, ShapeObject, SlideObject, TableCell, TableError, TableRange, UngroupReport,
+    UnsupportedEmbedded, CONNECTOR_SITE_COUNT, FIRST_OBJECT_ID, MAX_GROUP_DEPTH, MAX_TABLE_CELLS,
 };
 pub use slideshow::{
     AudienceContent, AudienceDisplay, AudienceFrame, AudienceSlide, DisplayEvent, DisplayId,

@@ -1,3 +1,4 @@
+pub mod a01;
 pub mod blob;
 pub mod cipher;
 pub mod drive;
@@ -155,7 +156,15 @@ impl OfflineCore {
             | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. }
             | AuthAction::Delete { table_name } => {
-                if table_name.to_ascii_lowercase().starts_with("oc_attachment") {
+                let name = table_name.to_ascii_lowercase();
+                // A01 owner-scoped cache rows and admission/license state are
+                // reachable only through the native fixed-SQL A01 API (which
+                // enforces owner/account/lock/license gates). Renderer SQL
+                // must not bypass those gates by reading the tables directly.
+                if name.starts_with("oc_attachment")
+                    || name.starts_with("a01_")
+                    || name == "mail_owners"
+                {
                     Authorization::Deny
                 } else {
                     Authorization::Allow

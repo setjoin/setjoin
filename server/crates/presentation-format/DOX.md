@@ -11,14 +11,15 @@ migration, runtime, network or file-system dependency and is not wired into
 
 Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
 The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
-layout diagnostics and `reapply_layout` package round-trip, plus the D04
-(#1034) pure slideshow controller and dual-screen privacy state machine, are
-implemented and tested **inside this library only**. Native PowerPoint LTSC
-2024 re-open, round-trip, playback, timing, media, typography, missing-font
-prompts, overflow prompts, layout reapplication and real dual-monitor
-window-system acceptance remain **未验 / NOT RUN / UNVERIFIED** (out of scope
-here). The whole ticket is not complete and no deployment or rollout decision
-is made here.
+layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
+object model slice, and the D04 (#1034) pure slideshow controller and
+dual-screen privacy state machine are implemented and tested **inside this
+library only**. Native PowerPoint LTSC 2024 re-open, round-trip, playback,
+timing, media, typography, missing-font prompts, overflow prompts, layout
+reapplication, desktop/web UI wiring and real dual-monitor window-system
+acceptance remain **未验 / NOT RUN / UNVERIFIED** (out of scope here). The
+whole ticket is not complete and no deployment or rollout decision is made
+here.
 
 ## Editable slice
 
@@ -147,6 +148,42 @@ partial write.
   whole-revision history. Known limitation: `docProps/app.xml` extended
   properties are preserved verbatim and its slide counts are not refreshed; it
   is not part of the acceptance evidence.
+
+## D03 object model slice (#1033)
+
+`src/objects/` (`setjoin_presentation_format::objects`, re-exported at the
+crate root) is a pure-library slide object model for D03 (`Refs #1033`),
+independent of the `.pptx` byte editor above. It provides slide-scoped
+`ObjectRegistry` identity (`ObjectId`), `SlideObject` shape/group/connector/
+table/chart/formula/`UnsupportedEmbedded` variants carrying alt text,
+decorative flag, z-order and explicit reading order; checked EMU `Bounds`;
+move/align, nested group/ungroup, connector binding with cross-slide endpoint
+rejection and structured detach diagnostics, reading-order permutation and
+traversal, and fail-closed `validate_slide_objects` (unique ids/orders, exact
+group child-union bounds, no cycles/duplicate parents/orphans/depth overflow,
+same-slide anchor targets, table span coverage, chart lengths/finiteness,
+non-empty formula text). `copy_selection_to_slide` and
+`duplicate_slide_objects` mint fresh target ids disjoint from source ids,
+preserve hierarchy, metadata and relative orders, remap internal connector
+anchors and detach endpoints outside the selection to absolute free points
+with diagnostics; the source registry is never mutated. Editable tables
+validate merged-span coverage and support merge/split/text edits; grids whose
+dimensions or cell product exceed `MAX_TABLE_CELLS` (100,000) are refused with
+`TableError::GridTooLarge` before allocating the cell vector; charts support
+category/series add/update/rename/remove validation; formulas stay
+structured text with display mode and optional cached preview (never
+rasterized); unsupported embedded objects remain present and report
+`DegradationDiagnostic { editable: false, ... }`.
+
+`tests/objects_d03.rs` covers nested groups, ungroup coordinate preservation,
+cycle/self-group/depth rejection, all six align modes, checked overflow
+rollback, connector cross-slide rejection and delete/ungroup detach,
+copy/duplicate with fresh ids and source immutability, table/chart/formula
+editing across copy, alt text/decorative/reading-order preservation,
+degradation diagnostics and a bounded operation sequence validating after each
+step. This slice is not yet wired into `open`/`to_bytes`, WOPI, Drive,
+`setjoind` or desktop/web UI, and has no native PowerPoint LTSC 2024
+comparative verification; those downstream items remain open on `#1033`.
 
 ## Slideshow controller and dual-screen privacy (#1034)
 
