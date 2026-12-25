@@ -691,12 +691,16 @@ impl OfflineCore {
                    (owner_id, account_id, expires_at, revoked, updated_at)
                  VALUES (?1,?2,?3,?4,?5)
                  ON CONFLICT(owner_id, account_id) DO UPDATE SET
-                   expires_at = excluded.expires_at,
-                   revoked = excluded.revoked,
+                   expires_at = CASE
+                     WHEN excluded.updated_at > a01_offline_licenses.updated_at THEN excluded.expires_at
+                     ELSE MIN(a01_offline_licenses.expires_at, excluded.expires_at)
+                   END,
+                   revoked = CASE
+                     WHEN excluded.updated_at > a01_offline_licenses.updated_at THEN excluded.revoked
+                     ELSE MAX(a01_offline_licenses.revoked, excluded.revoked)
+                   END,
                    updated_at = excluded.updated_at
-                 WHERE excluded.updated_at > a01_offline_licenses.updated_at
-                    OR (excluded.updated_at = a01_offline_licenses.updated_at
-                        AND excluded.revoked >= a01_offline_licenses.revoked)",
+                 WHERE excluded.updated_at >= a01_offline_licenses.updated_at",
                 params![
                     owner_id,
                     account_id,
@@ -1103,7 +1107,7 @@ fn build_coverage(
         params![owner_id, account_id, mailbox_id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    let status: Option<(
+    type SyncStatusRow = (
         Option<i64>,
         Option<i64>,
         Option<i64>,
@@ -1111,7 +1115,8 @@ fn build_coverage(
         i64,
         String,
         String,
-    )> = conn
+    );
+    let status: Option<SyncStatusRow> = conn
         .query_row(
             "SELECT last_successful_sync_at, last_complete_at, window_start_at,
                     window_days, incomplete, running, last_error
@@ -1574,7 +1579,7 @@ impl A01Session {
                         });
                     }
                 };
-            let row: Option<(
+            type BodyRow = (
                 String,
                 String,
                 String,
@@ -1583,7 +1588,8 @@ impl A01Session {
                 Option<String>,
                 Option<String>,
                 Option<i64>,
-            )> = conn
+            );
+            let row: Option<BodyRow> = conn
                 .query_row(
                     "SELECT m.subject, m.preview, m.cache_state, (b.id IS NOT NULL),
                             b.html_body, b.text_body, b.inline_refs, b.downloaded_at

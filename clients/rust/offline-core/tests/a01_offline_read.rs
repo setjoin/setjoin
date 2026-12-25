@@ -68,6 +68,7 @@ fn owner_with_inbox(
     (owner, mailbox_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upsert_message(
     core: &OfflineCore,
     owner: &str,
@@ -94,6 +95,7 @@ fn cache_body(core: &OfflineCore, owner: &str, account: &str, id: &str, text: &s
     core.a01_store_body(&body).expect("store body");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cached_inbox_message(
     core: &OfflineCore,
     owner: &str,
@@ -704,14 +706,7 @@ fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
     };
 
     let cases = [
-        (
-            "never synced",
-            None,
-            false,
-            0i64,
-            None,
-            "never completed",
-        ),
+        ("never synced", None, false, 0i64, None, "never completed"),
         (
             "incomplete sync",
             Some(SYNC_AT),
@@ -849,13 +844,8 @@ fn license_upserts_fence_on_updated_at_and_fail_closed_on_ties() {
         ))
         .unwrap();
     let inbox = "inbox-7";
-    core.a01_put_mailbox(&A01MailboxRecord::new(
-        owner.as_str(),
-        "7",
-        inbox,
-        "inbox",
-    ))
-    .unwrap();
+    core.a01_put_mailbox(&A01MailboxRecord::new(owner.as_str(), "7", inbox, "inbox"))
+        .unwrap();
     let mut status = A01SyncStatusRecord::new(owner.as_str(), "7", inbox, "inbox", Some(now));
     status.last_complete_at = Some(now);
     status.window_days = 30;
@@ -915,6 +905,82 @@ fn license_upserts_fence_on_updated_at_and_fail_closed_on_ties() {
     assert_eq!(restored.access, A01AccessState::Allowed);
     assert_eq!(restored.state, A01SearchState::Hits);
     assert_eq!(restored.hits.len(), 1);
+}
+
+#[test]
+fn equal_timestamp_license_ties_keep_earlier_expiry_in_both_insertion_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_500i64;
+    let core = open_core(&dir, "a01-pass-license-min-expiry");
+    let owner = core
+        .a01_register_owner(&A01OwnerRecord::new(
+            ORIGIN,
+            1,
+            "7",
+            "min-expiry@example.test",
+            1_000,
+            now,
+        ))
+        .unwrap();
+    let short_expiry = now + 10_000;
+    let long_expiry = now + 100_000;
+    let between = now + 50_000;
+    let updated_at = 2_000i64;
+
+    // Shorter expiry inserted first, then a same-timestamp longer grant.
+    core.a01_set_offline_license(&owner, "7", short_expiry, false, updated_at)
+        .unwrap();
+    core.a01_set_offline_license(&owner, "7", long_expiry, false, updated_at)
+        .unwrap();
+    let mut session = A01Session::open(core.clone(), owner.as_str(), "7");
+    assert_eq!(
+        session.unlock(between).unwrap(),
+        A01AccessState::LicenseExpired
+    );
+    assert!(!session.is_unlocked());
+
+    // A strictly newer update can extend the expiry.
+    core.a01_set_offline_license(&owner, "7", long_expiry, false, updated_at + 1)
+        .unwrap();
+    assert_eq!(session.unlock(between).unwrap(), A01AccessState::Allowed);
+    assert!(session.is_unlocked());
+
+    // An older update is ignored and cannot shorten the newer expiry.
+    core.a01_set_offline_license(&owner, "7", short_expiry, false, updated_at)
+        .unwrap();
+    assert_eq!(session.unlock(between).unwrap(), A01AccessState::Allowed);
+    assert!(session.is_unlocked());
+
+    // Longer expiry inserted first, then a same-timestamp shorter grant.
+    let dir_reverse = tempfile::tempdir().unwrap();
+    let core_reverse = open_core(&dir_reverse, "a01-pass-license-min-expiry-reverse");
+    let owner_reverse = core_reverse
+        .a01_register_owner(&A01OwnerRecord::new(
+            ORIGIN,
+            1,
+            "7",
+            "min-expiry-reverse@example.test",
+            1_000,
+            now,
+        ))
+        .unwrap();
+    core_reverse
+        .a01_set_offline_license(&owner_reverse, "7", long_expiry, false, updated_at)
+        .unwrap();
+    core_reverse
+        .a01_set_offline_license(&owner_reverse, "7", short_expiry, false, updated_at)
+        .unwrap();
+    let mut reverse_session = A01Session::open(core_reverse.clone(), owner_reverse.as_str(), "7");
+    assert_eq!(
+        reverse_session.unlock(between).unwrap(),
+        A01AccessState::LicenseExpired
+    );
+    assert!(!reverse_session.is_unlocked());
+    assert_eq!(
+        reverse_session.unlock(short_expiry - 1).unwrap(),
+        A01AccessState::Allowed
+    );
+    assert!(reverse_session.is_unlocked());
 }
 
 fn legacy_v3_tables(db: &Connection) {
