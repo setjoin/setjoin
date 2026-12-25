@@ -946,10 +946,7 @@ struct HandoffServer {
     _objects: Arc<Mutex<BTreeMap<String, Bytes>>>,
 }
 
-async fn start_handoff_server(
-    db: &Db,
-    initial_bytes: Bytes,
-) -> Result<HandoffServer, BoxError> {
+async fn start_handoff_server(db: &Db, initial_bytes: Bytes) -> Result<HandoffServer, BoxError> {
     let initial = format!("/mailblobs/drive/g/{}", digest(&initial_bytes));
     let objects = Arc::new(Mutex::new(BTreeMap::from([(initial, initial_bytes)])));
     let store = objects.clone();
@@ -1251,7 +1248,12 @@ async fn put_file_stale_base_branches() -> Result<(), BoxError> {
         let other_sha = digest(other_bytes);
         c.query_one(
             "SELECT drive_chunk_register($1,$2,$3,$4)",
-            &[&seed.account.user, &seed.space, &other_sha, &(other_bytes.len() as i32)],
+            &[
+                &seed.account.user,
+                &seed.space,
+                &other_sha,
+                &(other_bytes.len() as i32),
+            ],
         )
         .await?;
         let manifest = json!([{"sha256":other_sha,"size":other_bytes.len()}]).to_string();
@@ -1305,7 +1307,10 @@ async fn put_file_stale_base_branches() -> Result<(), BoxError> {
             )
             .await?;
         assert_eq!(sess.get::<_, i64>(0), seed.version, "cohort base unchanged");
-        assert!(sess.get::<_, Option<i64>>(1).is_none(), "cohort stays on main");
+        assert!(
+            sess.get::<_, Option<i64>>(1).is_none(),
+            "cohort stays on main"
+        );
 
         let b_status: String = c
             .query_one(
@@ -1384,12 +1389,27 @@ async fn put_file_lock_mismatch_expired_and_post_unlock() -> Result<(), BoxError
         assert_eq!(status, 409, "expired lock: {body}");
         assert_eq!(body["code"], "BZ325");
 
-        // Restore expiry, UNLOCK via HTTP, then PutFile with stale lock -> 409 BZ325.
+        // Restore expiry, verify positive locked PutFile succeeds (200), then UNLOCK.
         c.execute(
             "UPDATE office_wopi_locks SET expires_at=now()+interval '10 minutes' WHERE file_node_id=$1",
             &[&seed.node],
         )
         .await?;
+        let locked_ok_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/office/wopi/files/{}/contents?access_token={}",
+                seed.node, seed.token
+            ))
+            .header("host", "mail.test")
+            .header("x-request-id", "p02-locked-ok")
+            .header("x-wopi-lock", "p02-lock-1")
+            .header("x-setjoin-operation-key", "p02-lock-op-ok")
+            .body(common::full(Bytes::from_static(b"locked valid save")))?;
+        let (status, body) = json_body(common::send(srv.address, locked_ok_req).await).await?;
+        assert_eq!(status, 200, "matching locked put must succeed: {body}");
+        assert_eq!(body["conflict"], false);
+        let locked_v = body["versionId"].as_i64().ok_or("locked version")?;
         let unlock_req = Request::builder()
             .method("POST")
             .uri(format!(
@@ -1425,7 +1445,7 @@ async fn put_file_lock_mismatch_expired_and_post_unlock() -> Result<(), BoxError
             )
             .await?
             .get(0);
-        assert_eq!(head, seed.version);
+        assert_eq!(head, locked_v);
 
         srv.task.abort();
         let _ = srv.task.await;
@@ -1433,6 +1453,121 @@ async fn put_file_lock_mismatch_expired_and_post_unlock() -> Result<(), BoxError
     };
     let result = std::panic::AssertUnwindSafe(exercise).catch_unwind().await;
     office_fixture::cleanup(&c, &seed).await?;
+    result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+#[tokio::test]
+async fn put_file_cross_cohort_lock_blocked() -> Result<(), BoxError> {
+    let _serial = office_fixture::SERIAL.lock().await;
+    let Some(db) = Db::for_case("office-wopi") else {
+        return Ok(());
+    };
+    let (c, seed) = office_fixture::seed(&db).await?;
+    let mut cohort_b_editor = None;
+    let exercise = async {
+        let ed = setjoin_conformance::fixture::account(&c, "p02-cohort-b").await?;
+        c.query_one(
+            "SELECT drive_member_grant($1,$2,$3,'editor')",
+            &[&seed.account.user, &seed.space, &ed.user],
+        )
+        .await?;
+        let b_token = format!("p02-cohort-b-token-{}", ed.user);
+        let b_hash = setjoin_office::token_hash(&b_token);
+        c.query_one(
+            "SELECT office_launch_begin($1,$2,$3,'office1','b-dev','cohort-b',$4,3600)",
+            &[&ed.user, &seed.node, &seed.version, &b_hash],
+        )
+        .await?;
+        cohort_b_editor = Some(ed);
+
+        let srv = start_handoff_server(&db, Bytes::from_static(b"0123456789")).await?;
+        let lock_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/office/wopi/files/{}?access_token={}",
+                seed.node, seed.token
+            ))
+            .header("host", "mail.test")
+            .header("x-request-id", "p02-ca-lock")
+            .header("x-wopi-override", "LOCK")
+            .header("x-wopi-lock", "p02-cohort-a-lock")
+            .body(common::full(""))?;
+        assert_eq!(common::send(srv.address, lock_req).await.status(), 200);
+
+        // Independent cohort B cannot save while cohort A holds an active WOPI lock.
+        let blocked_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/office/wopi/files/{}/contents?access_token={b_token}",
+                seed.node
+            ))
+            .header("host", "mail.test")
+            .header("x-request-id", "p02-cb-blocked")
+            .header("x-setjoin-operation-key", "p02-cb-op-1")
+            .body(common::full(Bytes::from_static(b"cohort-b unlocked save")))?;
+        let (status, body) = json_body(common::send(srv.address, blocked_req).await).await?;
+        assert_eq!(status, 409, "cross-cohort save must fail 409: {body}");
+        assert_eq!(body["code"], "BZ325");
+        assert!(
+            !body.to_string().contains("p02-cohort-a-lock"),
+            "error payload must not leak opaque lock value"
+        );
+        let head: i64 = c
+            .query_one(
+                "SELECT head_version_id FROM drive_files WHERE node_id=$1",
+                &[&seed.node],
+            )
+            .await?
+            .get(0);
+        assert_eq!(head, seed.version);
+
+        // Once cohort A unlocks, cohort B saves cleanly and advances Size/Version.
+        let unlock_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/office/wopi/files/{}?access_token={}",
+                seed.node, seed.token
+            ))
+            .header("host", "mail.test")
+            .header("x-request-id", "p02-ca-unlock")
+            .header("x-wopi-override", "UNLOCK")
+            .header("x-wopi-lock", "p02-cohort-a-lock")
+            .body(common::full(""))?;
+        assert_eq!(common::send(srv.address, unlock_req).await.status(), 200);
+
+        let saved = Bytes::from_static(b"cohort-b unlocked save");
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/office/wopi/files/{}/contents?access_token={b_token}",
+                seed.node
+            ))
+            .header("host", "mail.test")
+            .header("x-request-id", "p02-cb-ok")
+            .header("x-setjoin-operation-key", "p02-cb-op-2")
+            .body(common::full(saved.clone()))?;
+        let (status, body) = json_body(common::send(srv.address, ok_req).await).await?;
+        assert_eq!(status, 200, "cohort B save after unlock failed: {body}");
+        assert_eq!(body["conflict"], false);
+        let v2 = body["versionId"].as_i64().ok_or("cohort B version")?;
+        let head: i64 = c
+            .query_one(
+                "SELECT head_version_id FROM drive_files WHERE node_id=$1",
+                &[&seed.node],
+            )
+            .await?
+            .get(0);
+        assert_eq!(head, v2);
+
+        srv.task.abort();
+        let _ = srv.task.await;
+        Ok::<_, BoxError>(())
+    };
+    let result = std::panic::AssertUnwindSafe(exercise).catch_unwind().await;
+    office_fixture::cleanup(&c, &seed).await?;
+    if let Some(ed) = &cohort_b_editor {
+        cleanup_extra_member(&c, seed.space, ed).await?;
+    }
     result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 

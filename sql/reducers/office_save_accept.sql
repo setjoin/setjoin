@@ -25,7 +25,7 @@ BEGIN
   SELECT * INTO v_launch FROM public.office_editor_launches
    WHERE id=p_launch_id AND token_hash=p_token_hash AND revoked_at IS NULL AND expires_at>now()
    FOR UPDATE;
-  IF NOT FOUND THEN
+  IF NOT FOUND OR v_launch.expires_at<=clock_timestamp() THEN
     RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
       HINT='{"type":"notFound","detail":"Office launch unavailable"}';
   END IF;
@@ -47,7 +47,7 @@ BEGIN
     RAISE EXCEPTION 'Office save forbidden' USING ERRCODE='BZ323',
       HINT='{"type":"forbidden","detail":"Office write authority is no longer current"}';
   END IF;
-  IF v_session.status NOT IN ('active','saving','draining') OR v_session.lease_expires_at<=now()
+  IF v_session.status NOT IN ('active','saving','draining') OR v_session.lease_expires_at<=clock_timestamp()
      OR v_launch.fence_generation<>v_session.fence_generation THEN
     RAISE EXCEPTION 'Office session fenced' USING ERRCODE='BZ324',
       HINT='{"type":"stateMismatch","detail":"Office session is no longer current"}';
@@ -74,7 +74,7 @@ BEGIN
   END IF;
   SELECT * INTO v_lock FROM public.office_wopi_locks WHERE session_id=v_session.id FOR UPDATE;
   IF FOUND THEN
-    IF v_lock.expires_at<=now()
+    IF v_lock.expires_at<=clock_timestamp()
        OR p_lock_hash IS NULL
        OR v_lock.opaque_lock_hash<>p_lock_hash
        OR v_lock.fence_generation<>v_session.fence_generation THEN
@@ -84,6 +84,15 @@ BEGIN
   ELSIF p_lock_hash IS NOT NULL THEN
     RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
       HINT='{"type":"conflict","detail":"WOPI lock mismatch"}';
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM public.office_wopi_locks
+     WHERE file_node_id=v_session.file_node_id
+       AND session_id<>v_session.id
+       AND expires_at>clock_timestamp()
+  ) THEN
+    RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
+      HINT='{"type":"conflict","detail":"WOPI lock held by another active session"}';
   END IF;
 
   v_prev_status := v_session.status;
