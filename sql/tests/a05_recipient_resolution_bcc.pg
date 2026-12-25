@@ -3,7 +3,7 @@
 -- DIVERGENT IDS (ADR-003): user ids (881xx) != mailbox ids (991xx).
 -- Safe historical fixture dates only (2024-06-15).
 BEGIN;
-SELECT plan(37);
+SELECT plan(45);
 
 -- ── Fixtures ────────────────────────────────────────────────────────────────
 INSERT INTO domains (id, name, is_local) OVERRIDING SYSTEM VALUE
@@ -241,22 +241,36 @@ SELECT is(
   '[]'::JSONB,
   'envelope: null recipient copy keeps empty bcc_addrs');
 
--- ── 6b. Malformed non-null envelope fails closed (never falls back) ─────────
+-- ── 6b. Malformed/empty non-null envelope fails closed BEFORE any mutation ──
 INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
-    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+    to_addrs, cc_addrs, bcc_addrs, body_text, thread_id, raw_ref, received_at)
 VALUES (88204, 99101, get_tag_id('Drafts', 99101), '<a05-sub-4@a05.test>', 'Sub bad env',
     'sender@a05.test', 'Sender',
     '[{"email":"alice@a05.test"}]'::JSONB, '[]'::JSONB, '[{"email":"bcc1@a05.test"}]'::JSONB,
-    'thr-a05-sub-4', 'blobs/a05-sub-4', '2024-06-15T12:30:00Z'::TIMESTAMPTZ);
+    'keep cleartext', 'thr-a05-sub-4', 'blobs/a05-sub-4', '2024-06-15T12:30:00Z'::TIMESTAMPTZ);
 INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
 VALUES (88204, '2024-06-15T12:30:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
 
 SELECT is(
-  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
-    'bad1', jsonb_build_object('emailId', '88204', 'envelope', '{}'::JSONB)
-  ))->'notCreated'->'bad1'->>'type')),
+  (SELECT (jmap_email_submission_set(
+    99101, 88101,
+    jsonb_build_object('bad1', jsonb_build_object('emailId', '88204', 'envelope', '{}'::JSONB)),
+    '{"bad1":"blobs/a05-sub-4-new"}'::JSONB,
+    '{"bad1":true}'::JSONB
+  )->'notCreated'->'bad1'->>'type')),
   'invalidProperties',
-  'envelope: {} fails closed with invalidProperties');
+  'envelope: {} with processed raw_ref and is_encrypted fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE id = 88204 AND mailbox_id = 99101
+     AND raw_ref = 'blobs/a05-sub-4' AND body_text = 'keep cleartext' AND crypto_type IS NULL),
+  1::BIGINT,
+  'rejected malformed envelope leaves draft raw_ref, body_text, and crypto_type untouched');
+
+SELECT is(
+  (SELECT count(*) FROM orphaned_message_blobs WHERE raw_ref = 'blobs/a05-sub-4'),
+  0::BIGINT,
+  'rejected malformed envelope inserts zero orphaned_message_blobs rows');
 
 SELECT is(
   (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
@@ -274,6 +288,30 @@ SELECT is(
   (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
   0::BIGINT,
   'envelope with non-array rcptTo delivers zero rows');
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
+    'empty1', jsonb_build_object('emailId', '88204', 'envelope', '{"rcptTo":[]}'::JSONB)
+  ))->'notCreated'->'empty1'->>'type')),
+  'invalidProperties',
+  'envelope with empty rcptTo fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope with empty rcptTo delivers zero rows');
+
+SELECT is(
+  (SELECT (jmap_email_submission_set(99101, 88101, jsonb_build_object(
+    'empty2', jsonb_build_object('emailId', '88204', 'envelope', '{"rcptTo":[{"email":"   "}]}'::JSONB)
+  ))->'notCreated'->'empty2'->>'type')),
+  'invalidProperties',
+  'envelope with whitespace-only rcptTo fails closed with invalidProperties');
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-4@a05.test>' AND mailbox_id IN (99102, 99105)),
+  0::BIGINT,
+  'envelope with whitespace-only rcptTo delivers zero rows');
 
 -- ── 6c. Duplicate to_addrs entries are deduplicated case-insensitively ──────
 INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
@@ -300,6 +338,37 @@ SELECT is(
   (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-5@a05.test>' AND mailbox_id = 99102),
   1::BIGINT,
   'duplicate case-insensitive to_addrs delivers exactly one row to Alice');
+
+-- ── 6d. Whitespace-padded draft email is trimmed when matched ───────────────
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name,
+    to_addrs, cc_addrs, bcc_addrs, thread_id, raw_ref, received_at)
+VALUES (88206, 99101, get_tag_id('Drafts', 99101), '<a05-sub-6@a05.test>', 'Sub padded',
+    'sender@a05.test', 'Sender',
+    '[{"name":"Alice Pad","email":"  alice@a05.test  "}]'::JSONB,
+    '[]'::JSONB, '[]'::JSONB,
+    'thr-a05-sub-6', 'blobs/a05-sub-6', '2024-06-15T12:50:00Z'::TIMESTAMPTZ);
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+VALUES (88206, '2024-06-15T12:50:00Z'::TIMESTAMPTZ, get_tag_id('Drafts', 99101), 'test', TRUE);
+
+SELECT jmap_email_submission_set(99101, 88101, jsonb_build_object(
+  's6', jsonb_build_object(
+    'emailId', '88206',
+    'envelope', jsonb_build_object(
+      'mailFrom', jsonb_build_object('email', 'sender@a05.test'),
+      'rcptTo', jsonb_build_array(jsonb_build_object('email', 'alice@a05.test'))
+    )
+  )
+));
+
+SELECT is(
+  (SELECT count(*) FROM messages WHERE message_id = '<a05-sub-6@a05.test>' AND mailbox_id = 99102),
+  1::BIGINT,
+  'whitespace-padded draft email matched against explicit envelope delivers to Alice');
+
+SELECT is(
+  (SELECT to_addrs FROM messages WHERE message_id = '<a05-sub-6@a05.test>' AND mailbox_id = 99102),
+  '[{"name":"Alice Pad","email":"alice@a05.test"}]'::JSONB,
+  'whitespace-padded draft email is trimmed while preserving display name');
 
 -- ── 7. directory_visible_users + gal_search (disabled, mailbox-less, source/visibility, anti-oracle) ─
 SELECT ok(

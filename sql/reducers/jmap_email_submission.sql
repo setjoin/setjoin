@@ -75,6 +75,30 @@ BEGIN
         CONTINUE;
       END IF;
 
+      -- Validate explicit non-null envelope BEFORE any authorization side effect
+      -- or draft/blob mutation (draftSessionId, raw_ref swap, orphaned blob, or
+      -- encrypted body-nulling UPDATE). Absent/null envelope falls through.
+      IF (v_sub ? 'envelope') AND jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'null' THEN
+        IF jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'object'
+           OR jsonb_typeof(v_sub->'envelope'->'rcptTo') IS DISTINCT FROM 'array' THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+            jsonb_build_object('type', 'invalidProperties',
+              'description', 'envelope must be an object with a rcptTo array'));
+          CONTINUE;
+        ELSIF NOT EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
+          WHERE jsonb_typeof(rcpt) = 'object'
+            AND jsonb_typeof(rcpt->'email') = 'string'
+            AND btrim(rcpt->>'email') <> ''
+        ) THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+            jsonb_build_object('type', 'invalidProperties',
+              'description', 'envelope.rcptTo must contain at least one recipient email'));
+          CONTINUE;
+        END IF;
+      END IF;
+
       -- Shared-draft collaboration is opt-in per submission. Once a client
       -- supplies any lease field it must supply the complete tuple; the
       -- authorization reducer locks and terminalizes the session in this same
@@ -150,44 +174,46 @@ BEGIN
           WHERE id = v_email_id AND mailbox_id = p_mailbox_id AND received_at = v_msg.received_at;
       END IF;
 
-      -- Recipients: explicit envelope wins (partitioned against message headers
-      -- so Bcc recipients never leak into To/Cc). Only absent or null envelope
-      -- falls through to draft headers; malformed non-null envelopes fail closed.
+      -- Recipients: explicit envelope wins (validated pre-mutation above and
+      -- partitioned against message headers so Bcc never leaks into To/Cc).
+      -- Only absent or null envelope falls through to draft headers.
       IF NOT (v_sub ? 'envelope') OR jsonb_typeof(v_sub->'envelope') = 'null' THEN
         v_to_addrs := v_msg.to_addrs;
         v_cc_addrs := v_msg.cc_addrs;
         v_bcc_addrs := v_msg.bcc_addrs;
-      ELSIF jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'object'
-         OR jsonb_typeof(v_sub->'envelope'->'rcptTo') IS DISTINCT FROM 'array' THEN
-        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
-          jsonb_build_object('type', 'invalidProperties',
-            'description', 'envelope must be an object with a rcptTo array'));
-        CONTINUE;
       ELSE
-        SELECT COALESCE(jsonb_agg(t.elem ORDER BY t.ord), '[]'::JSONB)
+        SELECT COALESCE(jsonb_agg(jsonb_set(t.elem, '{email}', to_jsonb(btrim(t.elem->>'email'))) ORDER BY t.ord), '[]'::JSONB)
         INTO v_to_addrs
         FROM (
           SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.to_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
-          WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
             AND EXISTS (
               SELECT 1
               FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
-              WHERE lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
+              WHERE jsonb_typeof(rcpt) = 'object'
+                AND jsonb_typeof(rcpt->'email') = 'string'
+                AND lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
             )
           ORDER BY lower(btrim(elem->>'email')), ord
         ) t;
 
-        SELECT COALESCE(jsonb_agg(c.elem ORDER BY c.ord), '[]'::JSONB)
+        SELECT COALESCE(jsonb_agg(jsonb_set(c.elem, '{email}', to_jsonb(btrim(c.elem->>'email'))) ORDER BY c.ord), '[]'::JSONB)
         INTO v_cc_addrs
         FROM (
           SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.cc_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
-          WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
             AND EXISTS (
               SELECT 1
               FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
-              WHERE lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
+              WHERE jsonb_typeof(rcpt) = 'object'
+                AND jsonb_typeof(rcpt->'email') = 'string'
+                AND lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
             )
             AND NOT EXISTS (
               SELECT 1
@@ -197,12 +223,14 @@ BEGIN
           ORDER BY lower(btrim(elem->>'email')), ord
         ) c;
 
-        SELECT COALESCE(jsonb_agg(b.elem ORDER BY b.ord), '[]'::JSONB)
+        SELECT COALESCE(jsonb_agg(jsonb_set(b.elem, '{email}', to_jsonb(btrim(b.elem->>'email'))) ORDER BY b.ord), '[]'::JSONB)
         INTO v_bcc_addrs
         FROM (
           SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') WITH ORDINALITY AS a(elem, ord)
-          WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
+          WHERE jsonb_typeof(elem) = 'object'
+            AND jsonb_typeof(elem->'email') = 'string'
+            AND btrim(elem->>'email') <> ''
             AND NOT EXISTS (
               SELECT 1
               FROM jsonb_array_elements(v_to_addrs) AS t
@@ -300,7 +328,8 @@ BEGIN
                ma.content_id, ma.disposition, ma.size_bytes
         FROM message_attachments ma, messages ms
         WHERE ma.message_id = v_email_id AND ma.received_at = v_msg.received_at
-          AND ms.id = v_sent_id;
+          AND ms.id = v_sent_id AND ms.mailbox_id = p_mailbox_id
+          AND ms.received_at = now();
       END IF;
 
       -- RFC 8621 §7 onSuccessUpdateEmail: when present, keep the draft and apply
