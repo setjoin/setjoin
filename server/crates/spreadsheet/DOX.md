@@ -424,15 +424,20 @@ active caller-stack cycles; self-contained cycles keep only the boolean cycle
 flag and depth-truncated expansions are never cached. Expansion work is
 bounded by a hard budget that is shared across the entire graph build with
 range-edge materialization; every formula-index entry inspected and every
-inserted dependency edge is charged, and a hard edge-count cap fails closed
-with `Error::LimitExceeded` before overlapping whole-column/whole-row ranges
-can allocate unbounded memory. The formula index is maintained in both row and
-column order and each range walks the dimension with the smaller coordinate
-span, so off-column whole-column/whole-row ranges do not scan unrelated formula
-rows. Shared DAG-style defined names expand linearly instead of exponentially
-during graph build and grid-edit seed collection.
-Reverse maps track single-cell dependencies, range containment and case-folded
-name use.
+inserted dependency edge is charged, and hard edge-count and cumulative
+reverse-index caps fail closed with `Error::LimitExceeded` before overlapping
+whole-column/whole-row ranges or many range references can allocate unbounded
+memory or reach sorting. Case-folded defined-name identifiers are interned to
+compact IDs under a dedicated byte ceiling, and per-node name sets are folded
+directly into the reverse index instead of being retained on graph nodes. The
+formula index is maintained in both row and column order and each range walks
+the dimension with the smaller coordinate span, so off-column whole-column/
+whole-row ranges do not scan unrelated formula rows. Shared DAG-style defined
+names expand linearly instead of exponentially during graph build and
+grid-edit seed collection. Reverse maps track single-cell dependencies, range
+containment and case-folded name use; incremental dirty-selection range scans
+are comparison-budgeted and fall back to a full recalculation when the budget
+is exceeded.
 Mutations add dirty seeds: `set_cell_value`,
 `set_formula`, `clear_cell`, changed/removed defined names, destination cells
 of `copy_cells`, copied formula cells of `copy_sheet`, and translated formula
@@ -620,8 +625,10 @@ name-cache bytes and combined formula/name depth, and malformed-arity cycle
 propagation. Safety tests assert refusal and unchanged
 originals, overlapping whole-column dependency-graph edge/budget limits,
 off-column wide-range graph builds, atomic rollback of grid edits after graph
-budget exhaustion, and bounded defined-name alias chains over text-heavy
-ranges. The independent `openpyxl` read of saved output is a
+budget exhaustion, bounded defined-name alias chains over text-heavy ranges,
+long undefined-identifier name graphs with reverse-index/dirty-scan fallback
+bounds, and capped range-expansion reverse indexes. The independent `openpyxl`
+read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.
 

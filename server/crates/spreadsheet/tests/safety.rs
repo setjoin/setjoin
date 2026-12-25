@@ -934,3 +934,112 @@ fn defined_name_alias_chain_over_text_range_is_bounded_by_cache_bytes() {
         "small alias chain still evaluates"
     );
 }
+
+#[test]
+fn chained_defined_names_with_long_undefined_identifiers_fail_closed() {
+    let mut workbook = Workbook::with_sheet_name("LongNameRefs").expect("workbook");
+    let mut identifiers = Vec::new();
+    for index in 0..(20 * 29) {
+        let suffix = format!("{index:05}");
+        let identifier = format!("X{}{}", suffix, "z".repeat(255 - 1 - suffix.len()));
+        assert_eq!(identifier.len(), 255);
+        identifiers.push(identifier);
+    }
+    let mut previous: Option<String> = None;
+    for level in 0..20usize {
+        let start = level * 29;
+        let mut parts: Vec<String> = identifiers[start..start + 29].to_vec();
+        if let Some(previous) = &previous {
+            parts.push(previous.clone());
+        }
+        let formula = parts.join("+");
+        assert!(formula.len() <= 8192);
+        let name = format!("Chain{level}");
+        workbook
+            .set_defined_name(&name, &formula)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        previous = Some(name);
+    }
+    for row in 1..=8_000u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), "=Chain19")
+            .unwrap_or_else(|error| panic!("B{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("long chained name graph must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("dependency graph"),
+        "expected dependency-graph budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded name graph build should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed name graph build must not mutate workbook state"
+    );
+}
+
+#[test]
+fn defined_name_range_expansion_reverse_index_is_capped() {
+    let mut workbook = Workbook::with_sheet_name("RangeReverseCap").expect("workbook");
+    let mut ranges = Vec::new();
+    for (first, second) in [("A", "B"), ("C", "D"), ("E", "F"), ("G", "H")] {
+        for index in 0..200u32 {
+            let row = index * 2 + 1;
+            ranges.push(format!("{first}{row}:{second}{row}"));
+        }
+    }
+    let formula = format!("SUM({})", ranges.join(","));
+    assert!(formula.len() <= 8192, "{}", formula.len());
+    workbook
+        .set_defined_name("R", &formula)
+        .expect("range expansion name");
+    for row in 1..=1_300u32 {
+        workbook
+            .set_formula(0, a1(&format!("J{row}")), "=IF(TRUE, 1, R)")
+            .unwrap_or_else(|error| panic!("J{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
+    let mut incremental = workbook.clone();
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("reverse range expansion must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("reverse index"),
+        "expected reverse-index cap, got {error}"
+    );
+    let incremental_error = incremental
+        .recalculate_incremental()
+        .expect_err("incremental reverse range expansion must fail closed");
+    assert!(
+        matches!(incremental_error, Error::LimitExceeded(_)),
+        "{incremental_error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded reverse-index build should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed reverse-index build must not mutate workbook state"
+    );
+    assert_eq!(
+        incremental
+            .to_bytes()
+            .expect("serialize incremental after failed recalc"),
+        before,
+        "failed incremental reverse-index build must not mutate workbook state"
+    );
+}

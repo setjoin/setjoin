@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::eval::{
     evaluate_to_cell_value_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
     Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
-    MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, RECALC_EVAL_WORK_BUDGET,
+    MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
@@ -264,11 +264,19 @@ const COLLECT_WORK_BUDGET: usize = 10_000_000;
 /// Hard cap on dependency edges materialized in one graph build. It fails
 /// closed before overlapping whole-column/whole-row ranges can exhaust memory.
 const MAX_GRAPH_EDGES: usize = 1_000_000;
+/// Hard cumulative cap on reverse-index entries (`cell_rev`, `range_rev` and
+/// `name_dependents`) materialized in one graph build. It fails closed before
+/// millions of range entries can make incremental dirty scans quadratic.
+const MAX_REVERSE_INDEX_ENTRIES: usize = MAX_GRAPH_EDGES;
+/// Maximum region comparisons performed by one incremental dirty-selection
+/// pass. Exceeding it falls back to a full recalculation instead of letting
+/// dirty-cell range scans run unbounded.
+const DIRTY_SCAN_BUDGET: usize = COLLECT_WORK_BUDGET;
 
 #[derive(Clone, Default)]
 struct NameExpansion {
     regions: BTreeSet<Region>,
-    used_names: BTreeSet<String>,
+    used_names: BTreeSet<u32>,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
     max_depth: usize,
@@ -278,11 +286,50 @@ struct NameExpansion {
 #[derive(Default)]
 struct Collected {
     regions: BTreeSet<Region>,
-    used_names: BTreeSet<String>,
+    used_names: BTreeSet<u32>,
     max_depth: usize,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
     depth_exceeded: bool,
+}
+
+/// Interns case-folded defined-name identifiers to compact IDs so per-node
+/// dependency sets and memoized expansions never retain cloned strings.
+#[derive(Default)]
+struct NameInterner {
+    ids: BTreeMap<String, u32>,
+    bytes: usize,
+}
+
+impl NameInterner {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn intern(&mut self, name: &str, collector: &mut Collector) -> Result<u32> {
+        if let Some(id) = self.ids.get(name) {
+            return Ok(*id);
+        }
+        let next_bytes = self.bytes.saturating_add(name.len());
+        if next_bytes > MAX_NAME_CACHE_BYTES {
+            return Err(Error::LimitExceeded(format!(
+                "dependency graph name interner exceeded {MAX_NAME_CACHE_BYTES} bytes"
+            )));
+        }
+        let id = u32::try_from(self.ids.len()).map_err(|_| {
+            Error::LimitExceeded(
+                "dependency graph name interner exceeded identifier capacity".to_owned(),
+            )
+        })?;
+        collector.charge(name.len().max(1))?;
+        self.bytes = next_bytes;
+        self.ids.insert(name.to_owned(), id);
+        Ok(id)
+    }
+
+    fn get(&self, name: &str) -> Option<u32> {
+        self.ids.get(name).copied()
+    }
 }
 
 impl Collected {
@@ -333,8 +380,9 @@ impl Collector {
 struct ExpansionContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
-    expansions: &'a mut BTreeMap<(usize, String), Rc<NameExpansion>>,
-    name_stack: Vec<String>,
+    expansions: &'a mut BTreeMap<(usize, u32), Rc<NameExpansion>>,
+    interner: &'a mut NameInterner,
+    name_stack: Vec<u32>,
     collector: &'a mut Collector,
 }
 
@@ -366,10 +414,20 @@ fn insert_graph_edge(
     Ok(())
 }
 
+fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Result<()> {
+    if *entries >= MAX_REVERSE_INDEX_ENTRIES {
+        return Err(Error::LimitExceeded(format!(
+            "dependency graph reverse index exceeded {MAX_REVERSE_INDEX_ENTRIES} entries"
+        )));
+    }
+    collector.charge(1)?;
+    *entries = entries.saturating_add(1);
+    Ok(())
+}
+
 struct GraphNode {
     key: (usize, CellAddr),
     expression: Option<Expr>,
-    used_names: BTreeSet<String>,
     name_cycle: bool,
     invalid: bool,
 }
@@ -377,11 +435,12 @@ struct GraphNode {
 struct DependencyGraph {
     nodes: Vec<GraphNode>,
     names: ParsedNames,
-    expansions: BTreeMap<(usize, String), Rc<NameExpansion>>,
+    expansions: BTreeMap<(usize, u32), Rc<NameExpansion>>,
+    interner: NameInterner,
     node_by_cell: BTreeMap<(usize, CellAddr), usize>,
     cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
     range_rev: BTreeMap<usize, Vec<(Region, usize)>>,
-    name_dependents: BTreeMap<String, Vec<usize>>,
+    name_dependents: BTreeMap<u32, Vec<usize>>,
     forward: Vec<Vec<usize>>,
     dependents: Vec<Vec<usize>>,
 }
@@ -485,12 +544,13 @@ impl ExpansionContext<'_> {
     ) -> Result<()> {
         let folded = name.to_lowercase();
         self.collector.charge(1)?;
-        output.used_names.insert(folded.clone());
+        let name_id = self.interner.intern(&folded, self.collector)?;
+        output.used_names.insert(name_id);
         let names = self.names;
         let Some(definition) = names.get(&folded) else {
             return Ok(());
         };
-        if let Some(stack_index) = self.name_stack.iter().position(|entry| entry == &folded) {
+        if let Some(stack_index) = self.name_stack.iter().position(|entry| *entry == name_id) {
             output.record_cycle(stack_index);
             return Ok(());
         }
@@ -501,12 +561,12 @@ impl ExpansionContext<'_> {
             output.depth_exceeded = true;
             return Ok(());
         }
-        let key = (context_sheet, folded.clone());
+        let key = (context_sheet, name_id);
         let expansion = if let Some(cached) = self.expansions.get(&key) {
             Rc::clone(cached)
         } else {
             let stack_base = self.name_stack.len();
-            self.name_stack.push(folded.clone());
+            self.name_stack.push(name_id);
             let mut collected = Collected::default();
             let program_base = depth + 1;
             self.collect_expression(program, context_sheet, program_base, &mut collected)?;
@@ -560,7 +620,7 @@ impl ExpansionContext<'_> {
         output.regions.extend(expansion.regions.iter().copied());
         output
             .used_names
-            .extend(expansion.used_names.iter().cloned());
+            .extend(expansion.used_names.iter().copied());
         Ok(())
     }
 }
@@ -568,6 +628,13 @@ impl ExpansionContext<'_> {
 fn dedupe<T: Ord>(values: &mut Vec<T>) {
     values.sort();
     values.dedup();
+}
+
+enum DirtyNodes {
+    Selected(BTreeSet<usize>),
+    /// Selection exceeded its bounded scan budget (or uses a full mode); the
+    /// caller recalculates every formula node without mutating workbook state.
+    All,
 }
 
 impl DependencyGraph {
@@ -594,7 +661,6 @@ impl DependencyGraph {
                         .formula
                         .as_deref()
                         .and_then(|text| parse_formula(text).ok()),
-                    used_names: BTreeSet::new(),
                     name_cycle: false,
                     invalid: false,
                 });
@@ -613,124 +679,129 @@ impl DependencyGraph {
             }
         }
 
-        let mut expansions: BTreeMap<(usize, String), Rc<NameExpansion>> = BTreeMap::new();
-        let mut regions_per_node: Vec<Vec<Region>> = Vec::with_capacity(nodes.len());
+        let node_count = nodes.len();
+        let mut expansions: BTreeMap<(usize, u32), Rc<NameExpansion>> = BTreeMap::new();
+        let mut interner = NameInterner::new();
         let mut collector = Collector::new();
+        let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
+        let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
+        let mut name_dependents: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut forward_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
+        let mut dependent_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
+        let mut edge_count = 0usize;
+        let mut reverse_entries = 0usize;
         {
             let mut context = ExpansionContext {
                 workbook,
                 names: &names,
                 expansions: &mut expansions,
+                interner: &mut interner,
                 name_stack: Vec::new(),
                 collector: &mut collector,
             };
-            for node in &mut nodes {
+            for (node_id, node) in nodes.iter_mut().enumerate() {
+                let key = node.key;
                 let mut collected = Collected::default();
-                if let Some(expression) = &node.expression {
+                if let Some(expression) = node.expression.as_ref() {
                     context.name_stack.clear();
-                    context.collect_expression(expression, node.key.0, 0, &mut collected)?;
+                    context.collect_expression(expression, key.0, 0, &mut collected)?;
                 }
-                node.used_names = collected.used_names;
                 node.name_cycle = collected.name_cycle;
                 node.invalid = collected.depth_exceeded;
-                regions_per_node.push(collected.regions.into_iter().collect());
-            }
-        }
-
-        let node_count = nodes.len();
-        let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
-        let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
-        let mut name_dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        let mut forward_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
-        let mut dependent_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
-        let mut edge_count = 0usize;
-
-        for (node_id, regions) in regions_per_node.into_iter().enumerate() {
-            for region in regions {
-                if let Some(address) = region.single_cell() {
-                    let key = (region.sheet, address);
-                    cell_rev.entry(key).or_default().push(node_id);
-                    if let Some(dep_id) = node_by_cell.get(&key) {
-                        collector.charge(1)?;
-                        insert_graph_edge(
-                            node_id,
-                            *dep_id,
-                            &mut forward_sets,
-                            &mut dependent_sets,
-                            &mut edge_count,
-                            &mut collector,
-                        )?;
-                    }
-                } else {
-                    range_rev
-                        .entry(region.sheet)
-                        .or_default()
-                        .push((region, node_id));
-                    if let Some(index) = formula_index.get(&region.sheet) {
-                        let row_span = u64::from(region.row_end) - u64::from(region.row_start);
-                        let column_span =
-                            u64::from(region.column_end) - u64::from(region.column_start);
-                        if column_span <= row_span {
-                            // Narrow column-filtered ranges such as `A:A` walk the
-                            // column index so formulas in other columns cost nothing.
-                            for (column, rows) in index
-                                .by_column
-                                .range(region.column_start..=region.column_end)
-                            {
-                                collector.charge(1)?;
-                                for row in rows.range(region.row_start..=region.row_end) {
-                                    collector.charge(1)?;
-                                    let Ok(address) = CellAddr::new(*row, *column) else {
-                                        continue;
-                                    };
-                                    if let Some(dep_id) = node_by_cell.get(&(region.sheet, address))
-                                    {
-                                        insert_graph_edge(
-                                            node_id,
-                                            *dep_id,
-                                            &mut forward_sets,
-                                            &mut dependent_sets,
-                                            &mut edge_count,
-                                            &mut collector,
-                                        )?;
+                let Collected {
+                    regions,
+                    used_names,
+                    ..
+                } = collected;
+                for region in regions {
+                    if let Some(address) = region.single_cell() {
+                        let key = (region.sheet, address);
+                        charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
+                        cell_rev.entry(key).or_default().push(node_id);
+                        if let Some(dep_id) = node_by_cell.get(&key) {
+                            context.collector.charge(1)?;
+                            insert_graph_edge(
+                                node_id,
+                                *dep_id,
+                                &mut forward_sets,
+                                &mut dependent_sets,
+                                &mut edge_count,
+                                &mut *context.collector,
+                            )?;
+                        }
+                    } else {
+                        charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
+                        range_rev
+                            .entry(region.sheet)
+                            .or_default()
+                            .push((region, node_id));
+                        if let Some(index) = formula_index.get(&region.sheet) {
+                            let row_span = u64::from(region.row_end) - u64::from(region.row_start);
+                            let column_span =
+                                u64::from(region.column_end) - u64::from(region.column_start);
+                            if column_span <= row_span {
+                                // Narrow column-filtered ranges such as `A:A` walk the
+                                // column index so formulas in other columns cost nothing.
+                                for (column, rows) in index
+                                    .by_column
+                                    .range(region.column_start..=region.column_end)
+                                {
+                                    context.collector.charge(1)?;
+                                    for row in rows.range(region.row_start..=region.row_end) {
+                                        context.collector.charge(1)?;
+                                        let Ok(address) = CellAddr::new(*row, *column) else {
+                                            continue;
+                                        };
+                                        if let Some(dep_id) =
+                                            node_by_cell.get(&(region.sheet, address))
+                                        {
+                                            insert_graph_edge(
+                                                node_id,
+                                                *dep_id,
+                                                &mut forward_sets,
+                                                &mut dependent_sets,
+                                                &mut edge_count,
+                                                &mut *context.collector,
+                                            )?;
+                                        }
                                     }
                                 }
-                            }
-                        } else {
-                            // Wide column spans with few rows (`1:1`) walk the
-                            // row index instead.
-                            for (row, columns) in
-                                index.by_row.range(region.row_start..=region.row_end)
-                            {
-                                collector.charge(1)?;
-                                for column in columns.range(region.column_start..=region.column_end)
+                            } else {
+                                // Wide column spans with few rows (`1:1`) walk the
+                                // row index instead.
+                                for (row, columns) in
+                                    index.by_row.range(region.row_start..=region.row_end)
                                 {
-                                    collector.charge(1)?;
-                                    let Ok(address) = CellAddr::new(*row, *column) else {
-                                        continue;
-                                    };
-                                    if let Some(dep_id) = node_by_cell.get(&(region.sheet, address))
+                                    context.collector.charge(1)?;
+                                    for column in
+                                        columns.range(region.column_start..=region.column_end)
                                     {
-                                        insert_graph_edge(
-                                            node_id,
-                                            *dep_id,
-                                            &mut forward_sets,
-                                            &mut dependent_sets,
-                                            &mut edge_count,
-                                            &mut collector,
-                                        )?;
+                                        context.collector.charge(1)?;
+                                        let Ok(address) = CellAddr::new(*row, *column) else {
+                                            continue;
+                                        };
+                                        if let Some(dep_id) =
+                                            node_by_cell.get(&(region.sheet, address))
+                                        {
+                                            insert_graph_edge(
+                                                node_id,
+                                                *dep_id,
+                                                &mut forward_sets,
+                                                &mut dependent_sets,
+                                                &mut edge_count,
+                                                &mut *context.collector,
+                                            )?;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
-            for name in &nodes[node_id].used_names {
-                name_dependents
-                    .entry(name.clone())
-                    .or_default()
-                    .push(node_id);
+                for name_id in used_names {
+                    charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
+                    name_dependents.entry(name_id).or_default().push(node_id);
+                }
             }
         }
         for ids in cell_rev.values_mut() {
@@ -774,6 +845,7 @@ impl DependencyGraph {
             nodes,
             names,
             expansions,
+            interner,
             node_by_cell,
             cell_rev,
             range_rev,
@@ -783,9 +855,9 @@ impl DependencyGraph {
         })
     }
 
-    fn dirty_nodes(&self, state: &CalcState, full: bool) -> BTreeSet<usize> {
+    fn dirty_nodes(&self, state: &CalcState, full: bool) -> DirtyNodes {
         if full || !state.has_calculated || state.dirty_all {
-            return (0..self.nodes.len()).collect();
+            return DirtyNodes::All;
         }
         let mut dirty = BTreeSet::new();
         let mut queue = VecDeque::new();
@@ -794,27 +866,48 @@ impl DependencyGraph {
                 queue.push_back(id);
             }
         }
-        for (sheet_index, address) in &state.dirty_cells {
-            if let Some(id) = self.node_by_cell.get(&(*sheet_index, *address)) {
-                seed(*id, &mut dirty, &mut queue);
-            }
-            if let Some(ids) = self.cell_rev.get(&(*sheet_index, *address)) {
-                for id in ids {
+        let mut range_scan_work = 0usize;
+        let mut cells = state.dirty_cells.iter().peekable();
+        while let Some(entry) = cells.peek() {
+            let (sheet_index, _) = **entry;
+            let mut addresses = Vec::new();
+            while let Some(entry) = cells.peek() {
+                let (sheet, address) = **entry;
+                if sheet != sheet_index {
+                    break;
+                }
+                cells.next();
+                addresses.push(address);
+                if let Some(id) = self.node_by_cell.get(&(sheet_index, address)) {
                     seed(*id, &mut dirty, &mut queue);
                 }
-            }
-            if let Some(ranges) = self.range_rev.get(sheet_index) {
-                for (region, id) in ranges {
-                    if region.contains(*address) {
+                if let Some(ids) = self.cell_rev.get(&(sheet_index, address)) {
+                    for id in ids {
                         seed(*id, &mut dirty, &mut queue);
+                    }
+                }
+            }
+            if let Some(ranges) = self.range_rev.get(&sheet_index) {
+                let comparisons = ranges.len().saturating_mul(addresses.len());
+                range_scan_work = range_scan_work.saturating_add(comparisons);
+                if range_scan_work > DIRTY_SCAN_BUDGET {
+                    return DirtyNodes::All;
+                }
+                for address in &addresses {
+                    for (region, id) in ranges {
+                        if region.contains(*address) {
+                            seed(*id, &mut dirty, &mut queue);
+                        }
                     }
                 }
             }
         }
         for name in &state.dirty_names {
-            if let Some(ids) = self.name_dependents.get(name) {
-                for id in ids {
-                    seed(*id, &mut dirty, &mut queue);
+            if let Some(name_id) = self.interner.get(name) {
+                if let Some(ids) = self.name_dependents.get(&name_id) {
+                    for id in ids {
+                        seed(*id, &mut dirty, &mut queue);
+                    }
                 }
             }
         }
@@ -825,7 +918,7 @@ impl DependencyGraph {
                 }
             }
         }
-        dirty
+        DirtyNodes::Selected(dirty)
     }
 
     /// Nodes that full-graph Kahn ordering cannot process: cycle members and
@@ -907,11 +1000,13 @@ impl DependencyGraph {
         let mut affected = BTreeSet::new();
         let names = &self.names;
         let expansions = &mut self.expansions;
+        let interner = &mut self.interner;
         let mut collector = Collector::new();
         let mut context = ExpansionContext {
             workbook,
             names,
             expansions,
+            interner,
             name_stack: Vec::new(),
             collector: &mut collector,
         };
@@ -987,8 +1082,11 @@ fn recalculate_with_limits(
 ) -> Result<RecalcReport> {
     let graph = DependencyGraph::build(workbook)?;
     let full = matches!(mode, RecalcMode::Full);
-    let dirty = graph.dirty_nodes(&workbook.calc, full);
     let total_formulas = graph.nodes.len();
+    let dirty = match graph.dirty_nodes(&workbook.calc, full) {
+        DirtyNodes::Selected(dirty) => dirty,
+        DirtyNodes::All => (0..total_formulas).collect(),
+    };
     let blocked = graph.cycle_blocked_nodes();
     let active_dirty: BTreeSet<usize> = dirty
         .iter()
