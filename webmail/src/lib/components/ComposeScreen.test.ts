@@ -61,6 +61,8 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		}),
 		emailGet: vi.fn(async () => []),
 		galSearch: vi.fn(async () => []),
+		contactQuery: vi.fn(async () => ({ ids: [] })),
+		contactGet: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
 		emailSubmissionCancel: vi.fn(async () => ({})),
 		assistComplete: vi.fn(async () => ''),
@@ -1388,7 +1390,8 @@ describe('ComposeScreen', () => {
 				expect(emailSubmissionSetMock).toHaveBeenCalledOnce();
 				const [create, submittedAccount] = emailSubmissionSetMock.mock.calls[0];
 				expect(submittedAccount).toBe(account);
-				expect(create['sub-1']).toMatchObject({ emailId: 'stage-1', envelope: { mailFrom: { email: sender } } });
+				expect(create['sub-1']).toMatchObject({ emailId: 'stage-1' });
+				expect(create['sub-1']).not.toHaveProperty('envelope');
 			}
 
 			it.each(['alias', 'on behalf'])('describes the actual %s sender before sending', async (mode) => {
@@ -1446,8 +1449,9 @@ describe('ComposeScreen', () => {
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
 				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'sales@example.test' }]);
 				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({
-					emailId: 'stage-1', envelope: { mailFrom: { email: 'sales@example.test' } },
+					emailId: 'stage-1',
 				});
+				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).not.toHaveProperty('envelope');
 				receipt.resolve({ kind: 'online', response: { accountId: '9200', created: { 'sub-1': { id: 'accepted' } } } });
 				await advance();
 				expect(screen.getByRole('button', { name: /^Undo$/ })).toBeVisible();
@@ -1462,8 +1466,9 @@ describe('ComposeScreen', () => {
 					from: [{ email: member.email }], subject: 'Personal message', to: [{ email: 'new@example.test' }],
 				});
 				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({
-					emailId: 'stage-2', envelope: { mailFrom: { email: member.email }, rcptTo: [{ email: 'new@example.test' }] },
+					emailId: 'stage-2',
 				});
+				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).not.toHaveProperty('envelope');
 			});
 
 			it('never saves or cleans an existing personal draft in the shared mailbox', async () => {
@@ -2143,6 +2148,33 @@ describe('ComposeScreen', () => {
 			const x = await screen.findByLabelText('Remove dave@x.test from suggestions');
 			await fireEvent.click(x);
 			expect(suggestRecipients('dave')).toHaveLength(0);
+		});
+
+		it('shows source/visibility badges in autocomplete and isolates Bcc in pre-send summary', async () => {
+			recordSend('ext@vendor.test', 'External Alex', 'external');
+			openCompose({ to: 'to@example.test', cc: 'cc@example.test', bcc: 'hidden@vendor.test' });
+			render(ComposeScreen);
+			const confirm = screen.getByTestId('recipient-confirmation');
+			const toSection = confirm.querySelector('[data-recipient-section="to"]');
+			const ccSection = confirm.querySelector('[data-recipient-section="cc"]');
+			const bccSection = confirm.querySelector('[data-recipient-section="bcc"]');
+			expect(toSection).not.toBeNull();
+			expect(ccSection).not.toBeNull();
+			expect(bccSection).not.toBeNull();
+			expect(toSection?.textContent).toContain('to@example.test');
+			expect(ccSection?.textContent).toContain('cc@example.test');
+			expect(bccSection?.textContent).toContain('hidden@vendor.test');
+			expect(toSection?.textContent).not.toContain('hidden@vendor.test');
+			expect(ccSection?.textContent).not.toContain('hidden@vendor.test');
+
+			const toInput = screen.getByPlaceholderText(
+				'alice@example.com, bob@example.com'
+			) as HTMLInputElement;
+			await fireEvent.input(toInput, { target: { value: 'ext' } });
+			const item = await screen.findByText('External Alex');
+			const option = item.closest('[data-source]');
+			expect(option?.getAttribute('data-source')).toBe('external');
+			expect(option?.getAttribute('data-visibility')).toBe('local');
 		});
 	});
 

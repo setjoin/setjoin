@@ -4,7 +4,8 @@ import {
 	recordSend,
 	getSendCount,
 	suggestRecipients,
-	removeRecipient
+	removeRecipient,
+	requiresDirectoryValidation
 } from './contactRanking';
 import { user } from '$lib/stores/auth';
 
@@ -131,5 +132,25 @@ describe('auto-complete cache', () => {
 		expect(localStorage.getItem('setjoin-contact-frequencies')).toBeNull();
 		expect(getSendCount('legacy@x.test')).toBe(0);
 		expect(suggestRecipients('legacy')).toHaveLength(0);
+	});
+
+	it('persists valid source metadata, ignores tampered sources, and flags legacy local-domain entries', () => {
+		recordSend('dir@corp.test', 'Dir Alex', 'directory');
+		recordSend('dir@corp.test'); // reinforcement keeps source
+		recordSend('ext@vendor.test', 'Ext Alex', 'external');
+		recordSend('loc@personal.test', 'Local Alex', 'local');
+		recordSend('tampered@vendor.test', 'Tampered', 'org' as never);
+
+		expect(suggestRecipients('dir@corp.test')[0]).toMatchObject({ email: 'dir@corp.test', source: 'directory' });
+		expect(suggestRecipients('ext@vendor.test')[0]).toMatchObject({ email: 'ext@vendor.test', source: 'external' });
+		expect(suggestRecipients('loc@personal.test')[0]).toMatchObject({ email: 'loc@personal.test', source: 'local' });
+		expect(suggestRecipients('tampered@vendor.test')[0].source).toBeUndefined();
+
+		const localDomains = ['corp.test'];
+		expect(requiresDirectoryValidation({ email: 'dir@corp.test', source: 'directory' }, localDomains)).toBe(true);
+		expect(requiresDirectoryValidation({ email: 'legacy@corp.test' }, localDomains)).toBe(true);
+		expect(requiresDirectoryValidation({ email: 'legacy@vendor.test' }, localDomains)).toBe(false);
+		expect(requiresDirectoryValidation({ email: 'ext@vendor.test', source: 'external' }, localDomains)).toBe(false);
+		expect(requiresDirectoryValidation({ email: 'loc@corp.test', source: 'local' }, localDomains)).toBe(false);
 	});
 });

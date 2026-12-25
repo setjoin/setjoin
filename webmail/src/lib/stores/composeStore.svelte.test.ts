@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import type { Mailbox } from '$lib/types/jmap';
 import { ComposeStore, MAX_ATTACH_BYTES, INLINE_IMAGE_TYPES, SubmissionMarkerError, type EditorHandle } from './composeStore.svelte';
-import { galSearch, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
+import { galSearch, contactQuery, contactGet, JmapMethodError, loadSession, sha256Hex, putBlob, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { assertQueueInput } from '$lib/offline/personalQueueRecords';
 import { mailDraftOpen, mailDraftReplace } from '$lib/mail/mailDraft';
@@ -14,7 +14,8 @@ import { recordSend, removeRecipient, suggestRecipients } from '$lib/utils/conta
 // mock both so the transitions are controllable. Other client exports the store
 // touches stay inert stubs.
 let login = 1;
-vi.mock('$lib/offline/personalSession', () => ({
+vi.mock('$lib/offline/personalSession', async (original) => ({
+	...await original<typeof import('$lib/offline/personalSession')>(),
 	captureMailLogin: () => {
 		const ticket = login;
 		return () => ticket === login;
@@ -25,6 +26,8 @@ const guarded = { onlineOnly: true, current: expect.any(Function) };
 vi.mock('$lib/jmap/client', async (original) => ({
 	...await original<typeof import('$lib/jmap/client')>(),
 	galSearch: vi.fn(async () => []),
+	contactQuery: vi.fn(async () => ({ ids: [] })),
+	contactGet: vi.fn(async () => []),
 	loadSession: vi.fn(async () => ({})),
 	sha256Hex: vi.fn(async () => 'sha-default'),
 	putBlob: vi.fn(async () => undefined),
@@ -46,7 +49,8 @@ vi.mock('$lib/stores/contactGroups', async () => {
 	return { contactGroups: writable([]), expandGroup: vi.fn() };
 });
 
-vi.mock('$lib/utils/contactRanking', () => ({
+vi.mock('$lib/utils/contactRanking', async (original) => ({
+	...await original<typeof import('$lib/utils/contactRanking')>(),
 	suggestRecipients: vi.fn(() => []),
 	removeRecipient: vi.fn(),
 	recordSend: vi.fn(),
@@ -418,7 +422,8 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 	it('picks group, cache, and GAL options by their flat dropdown index', async () => {
 		const c = new ComposeStore();
 		c.groupSuggestions = [{ id: 'g1', name: 'Team' }] as never;
-		c.cacheSuggestions = [{ name: 'Cached', email: 'cached@x.test' }] as never;
+		c.personalResults = [{ displayName: 'Personal', email: 'personal@x.test' }] as never;
+		c.cacheSuggestions = [{ name: 'Cached', email: 'cached@external.test', source: 'external' }] as never;
 		c.galResults = [{ displayName: 'Directory', email: 'dir@x.test' }] as never;
 		vi.mocked(expandGroup).mockResolvedValue([{ name: 'Group User', email: 'group@x.test' }] as never);
 
@@ -427,9 +432,12 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.to).toBe('Group User <group@x.test>');
 		c.galShow = true;
 		await c.pickAt(1);
-		expect(c.to).toContain('Cached <cached@x.test>');
+		expect(c.to).toContain('Personal <personal@x.test>');
 		c.galShow = true;
 		await c.pickAt(2);
+		expect(c.to).toContain('Cached <cached@external.test>');
+		c.galShow = true;
+		await c.pickAt(3);
 		expect(c.to).toContain('Directory <dir@x.test>');
 		await c.pickAt(99);
 	});
@@ -554,39 +562,174 @@ describe('ComposeStore.mentionRecipient (@-mention in the body)', () => {
 });
 
 describe('ComposeStore.buildSubmission (slice 2b)', () => {
-	it('builds the envelope + scheduled-send + tag-on-send + S/MIME intents', () => {
+	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', () => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
 		c.to = 'a@x.test, b@y.test';
-		c.scheduledAt = '2030-01-01T09:00';
+		c.cc = 'c@x.test';
+		c.bcc = 'b@secret.test';
+		c.scheduledAt = '2024-06-15T09:00';
 		c.sendTags = ['tag1', 'tag2'];
 		c.smimeSign = true;
 		c.smimeEncrypt = true;
 
+		const msg = c.buildMsg(null, 'fallback@corp.test');
+		expect(msg.from).toEqual([{ email: 'me@corp.test' }]);
+		expect(msg.to).toEqual([{ email: 'a@x.test' }, { email: 'b@y.test' }]);
+		expect(msg.cc).toEqual([{ email: 'c@x.test' }]);
+		expect(msg.bcc).toEqual([{ email: 'b@secret.test' }]);
+
 		const sub = c.buildSubmission('E9', 'fallback@corp.test', 'custom', 42);
 
 		expect(sub.emailId).toBe('E9');
-		expect(sub.envelope).toEqual({
-			mailFrom: { email: 'me@corp.test' },
-			rcptTo: [{ email: 'a@x.test' }, { email: 'b@y.test' }],
-		});
+		expect(sub.envelope).toBeUndefined();
 		expect(sub.onSendUndoWindowSeconds).toBe(42);
-		expect(sub.sendAt).toBe(new Date('2030-01-01T09:00').toISOString());
+		expect(sub.sendAt).toBe(new Date('2024-06-15T09:00').toISOString());
 		expect(sub.onSuccessUpdateEmail).toEqual({ '#E9': { 'keywords/$tag1': true, 'keywords/$tag2': true } });
 		expect(sub.signSMIME).toBe(true);
 		expect(sub.encryptSMIME).toBe(true);
 	});
 
-	it('omits sendAt for scheduleMode=now, and the tag/S-MIME fields when unset; falls back to userEmail', () => {
+	it('omits sendAt for scheduleMode=now, and the tag/S-MIME/envelope fields when unset; buildMsg falls back to userEmail', () => {
 		const c = new ComposeStore();
 		c.to = 'a@x.test';
-		c.scheduledAt = '2030-01-01T09:00'; // ignored because scheduleMode is 'now'
+		c.scheduledAt = '2024-06-15T09:00'; // ignored because scheduleMode is 'now'
+		const msg = c.buildMsg(null, 'fallback@corp.test');
+		expect(msg.from).toEqual([{ email: 'fallback@corp.test' }]);
 		const sub = c.buildSubmission('E1', 'fallback@corp.test', 'now', 30);
-		expect((sub.envelope as { mailFrom: { email: string } }).mailFrom.email).toBe('fallback@corp.test');
+		expect(sub.envelope).toBeUndefined();
 		expect(sub.sendAt).toBeUndefined();
 		expect(sub.onSuccessUpdateEmail).toBeUndefined();
 		expect(sub.signSMIME).toBeUndefined();
 		expect(sub.encryptSMIME).toBeUndefined();
+	});
+});
+
+describe('ComposeStore A05 recipient resolution & disambiguation', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.mocked(galSearch).mockReset().mockResolvedValue([]);
+		vi.mocked(contactQuery).mockReset().mockResolvedValue({ ids: [] });
+		vi.mocked(contactGet).mockReset().mockResolvedValue([]);
+		vi.mocked(suggestRecipients).mockReset().mockReturnValue([]);
+		contactGroups.set([]);
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('A05-01: disambiguates same-name C1 (local), D1 (directory/org), G1 (group/members), and E1 (external/never org)', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		contactGroups.set([{ id: 'g1', name: 'Alex', memberCount: 3 }]);
+		vi.mocked(contactQuery).mockResolvedValueOnce({ ids: ['c1'] });
+		vi.mocked(contactGet).mockResolvedValueOnce([
+			{ id: 'c1', displayName: 'Alex', emails: [{ type: 'work', address: 'c1@personal.test' }] },
+		]);
+		vi.mocked(suggestRecipients).mockReturnValue([
+			{ email: 'e1@external.test', name: 'Alex', count: 2, source: 'external' },
+		]);
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' },
+		]);
+
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10);
+		expect(contactGet).toHaveBeenCalledWith(['c1']);
+		expect(galSearch).toHaveBeenCalledWith('alex', 10);
+
+		expect(c.groupSuggestions).toHaveLength(1);
+		expect(c.personalResults).toHaveLength(1);
+		expect(c.cacheSuggestions).toHaveLength(1);
+		expect(c.galResults).toHaveLength(1);
+		expect(c.suggestionCount()).toBe(4);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[0])).toBe('external');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).toBe('local');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).not.toBe('org');
+
+		c.galTarget = 'to';
+		c.pickPersonalContact(c.personalResults[0]);
+		c.galTarget = 'cc';
+		c.pickContact(c.galResults[0]);
+		c.galTarget = 'bcc';
+		c.pickCacheSuggestion(c.cacheSuggestions[0]);
+
+		const snapshot = c.confirmationSnapshot();
+		expect(snapshot.to).toEqual([
+			{ displayName: 'Alex', email: 'c1@personal.test', source: 'local', visibility: 'local' },
+		]);
+		expect(snapshot.cc).toEqual([
+			{ displayName: 'Alex', email: 'd1@corp.test', source: 'directory', visibility: 'org' },
+		]);
+		expect(snapshot.bcc).toEqual([
+			{ displayName: 'Alex', email: 'e1@external.test', source: 'external', visibility: 'local' },
+		]);
+	});
+
+	it('A05-02: rejects stale disabled D1 (sourced & legacy local-domain) while preserving external E1', async () => {
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		const disabledSourced = { email: 'd1-disabled@corp.test', name: 'Alex', count: 5, source: 'directory' as const };
+		const disabledLegacy = { email: 'd1-legacy@corp.test', name: 'Alex', count: 4 };
+		const externalLegacy = { email: 'e1@vendor.test', name: 'Alex', count: 1 };
+		vi.mocked(suggestRecipients).mockReturnValue([disabledSourced, disabledLegacy, externalLegacy]);
+		vi.mocked(galSearch).mockResolvedValueOnce([]);
+
+		c.onGalInput('to', 'alex');
+		// Before fresh GAL completes, unvalidated directory & legacy local-domain entries stay hidden.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['e1@vendor.test']);
+
+		await vi.advanceTimersByTimeAsync(200);
+		// Fresh GAL returned [] -> disabled D1 entries remain withheld, E1 remains selectable.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['e1@vendor.test']);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[0])).toBe('external');
+		expect(c.cacheSuggestionVisibility(c.cacheSuggestions[0])).toBe('local');
+
+		// Direct selection of unvalidated directory / legacy local-domain entries is refused.
+		c.pickCacheSuggestion(disabledSourced);
+		c.pickCacheSuggestion(disabledLegacy);
+		expect(c.to).toBe('');
+
+		// External E1 remains selectable.
+		c.pickCacheSuggestion(externalLegacy);
+		expect(c.to).toBe('Alex <e1@vendor.test>');
+	});
+
+	it('A05-04: preserves distinct to/cc/bcc on emailSet and omits envelope on emailSubmissionSet', async () => {
+		vi.useRealTimers();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'new-msg' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 'sub-ok' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		c.to = 'to@corp.test';
+		c.cc = 'cc@corp.test';
+		c.bcc = 'bcc@vendor.test';
+
+		await expect(c.createAndSubmit(null, 'me@corp.test', 'now', 30)).resolves.toEqual({
+			emailId: 'new-msg',
+			held: false,
+		});
+		const emailPayload = vi.mocked(emailSet).mock.calls.at(-1)?.[0]?.['email-1'] as Record<string, unknown>;
+		expect(emailPayload.from).toEqual([{ email: 'me@corp.test' }]);
+		expect(emailPayload.to).toEqual([{ email: 'to@corp.test' }]);
+		expect(emailPayload.cc).toEqual([{ email: 'cc@corp.test' }]);
+		expect(emailPayload.bcc).toEqual([{ email: 'bcc@vendor.test' }]);
+
+		const subPayload = vi.mocked(emailSubmissionSet).mock.calls.at(-1)?.[0]?.['sub-1'] as Record<string, unknown>;
+		expect(subPayload.emailId).toBe('new-msg');
+		expect('envelope' in subPayload).toBe(false);
 	});
 });
 

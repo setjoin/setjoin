@@ -11,6 +11,7 @@ import {
 } from '$lib/jmap/client';
 import type { DuplicateCluster } from '$lib/jmap/client';
 import type { AddressBook, ContactCard } from '$lib/types/jmap';
+import { removeRecipient } from '$lib/utils/contactRanking';
 
 export const addressBooks = writable<AddressBook[]>([]);
 export const contacts = writable<ContactCard[]>([]);
@@ -127,26 +128,74 @@ export async function createContact(contactData: Partial<ContactCard>): Promise<
 	return id;
 }
 
+function contactEmails(card: Partial<ContactCard> | undefined): string[] {
+	if (!card) return [];
+	const seen = new Set<string>();
+	const add = (raw?: string) => {
+		const norm = raw?.trim().toLowerCase();
+		if (norm) seen.add(norm);
+	};
+	add(card.email);
+	if (Array.isArray(card.emails)) {
+		for (const entry of card.emails) add(entry?.address);
+	}
+	return [...seen];
+}
+
+function contactDisplayLabel(card: Partial<ContactCard> | undefined): string {
+	if (!card) return '';
+	const explicit = card.displayName?.trim();
+	if (explicit) return explicit;
+	return [card.firstName, card.lastName].filter(Boolean).join(' ').trim();
+}
+
 export async function updateContact(id: string, contactData: Partial<ContactCard>): Promise<void> {
+	const owner = ownerRevision;
+	const previous = get(contacts).find((card) => card.id === id);
+	const oldEmails = contactEmails(previous);
+	const oldName = contactDisplayLabel(previous);
 	const result = await contactSet(null, { [id]: contactData }, null);
 	checkRejection(result.notUpdated, id);
 	const updated = result.updated;
-	if (includesId(updated, id)) return;
-	if (updated && !Array.isArray(updated) && Object.hasOwn(updated, id)) {
-		const item = updated[id];
-		if (item === null || (typeof item === 'object' && !Array.isArray(item))) return;
+	const confirmed =
+		includesId(updated, id) ||
+		(updated && !Array.isArray(updated) && Object.hasOwn(updated, id) &&
+			(updated[id] === null || (typeof updated[id] === 'object' && !Array.isArray(updated[id]))));
+	if (!confirmed) {
+		throw new Error('The server did not confirm the edit. Please try again.');
 	}
-	throw new Error('The server did not confirm the edit. Please try again.');
+	if (owner !== ownerRevision || oldEmails.length === 0) return;
+	const hasEmailPatch = contactData.email !== undefined || contactData.emails !== undefined;
+	const nextEmails = hasEmailPatch ? new Set(contactEmails(contactData)) : null;
+	const hasNamePatch =
+		contactData.displayName !== undefined ||
+		contactData.firstName !== undefined ||
+		contactData.lastName !== undefined;
+	const nextName = hasNamePatch
+		? contactDisplayLabel({
+				displayName: contactData.displayName !== undefined ? contactData.displayName : previous?.displayName,
+				firstName: contactData.firstName !== undefined ? contactData.firstName : previous?.firstName,
+				lastName: contactData.lastName !== undefined ? contactData.lastName : previous?.lastName
+			})
+		: oldName;
+	const renamed = hasNamePatch && nextName !== oldName;
+	for (const email of oldEmails) {
+		if (renamed || (nextEmails !== null && !nextEmails.has(email))) {
+			removeRecipient(email);
+		}
+	}
 }
 
 export async function deleteContact(id: string): Promise<void> {
 	const owner = ownerRevision;
+	const deletedEmails = contactEmails(get(contacts).find((card) => card.id === id));
 	const result = await contactSet(null, null, [id]);
 	checkRejection(result.notDestroyed, id);
 	if (!includesId(result.destroyed, id)) {
 		throw new Error('Deletion was not confirmed. Check your contacts before retrying.');
 	}
 	if (owner !== ownerRevision) return;
+	for (const email of deletedEmails) removeRecipient(email);
 	contactsLoadSeq++;
 	contacts.update((list) => list.filter((card) => card.id !== id));
 	clearDuplicates();

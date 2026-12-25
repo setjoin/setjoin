@@ -5,11 +5,19 @@ const STORAGE_KEY_PREFIX = 'setjoin-contact-frequencies';
 // residue account scoping removes. Never read; evicted by purgeContactFrequencies.
 const LEGACY_STORAGE_KEY = 'setjoin-contact-frequencies';
 
+/** Origin recorded alongside a cached autocomplete recipient. */
+export type RecipientCacheSource = 'local' | 'directory' | 'external';
+
 // An entry is either the legacy bare count (number), the {count, name} shape, or
-// the bounded-retention {count, name, at} shape. load() tolerates all three so a
-// pre-existing store keeps working; anything it cannot interpret is dropped
-// rather than surfaced (attacker-controlled storage must not poison the cache).
-type Entry = number | { count: number; name?: string; at?: number };
+// the bounded-retention {count, name, at, source?} shape. load() tolerates all
+// three so a pre-existing store keeps working; anything it cannot interpret is
+// dropped rather than surfaced (attacker-controlled storage must not poison the
+// cache).
+type Entry = number | { count: number; name?: string; at?: number; source?: RecipientCacheSource };
+
+function isValidSource(value: unknown): value is RecipientCacheSource {
+  return value === 'local' || value === 'directory' || value === 'external';
+}
 
 // Bounded retention (UTIL-CACHE-ATTACKER-POISON hardening): attacker-chosen
 // display names must not persist indefinitely. Entries carry the instant they
@@ -129,27 +137,68 @@ function entryName(e: Entry | undefined): string {
   return e.name || '';
 }
 
+function entrySource(e: Entry | undefined): RecipientCacheSource | undefined {
+  if (e === undefined || typeof e === 'number') return undefined;
+  return isValidSource(e.source) ? e.source : undefined;
+}
+
 function normalizeEmail(email: string): string {
   return email.toLowerCase().trim();
 }
 
 /**
- * Record a send to the given email address. Increments the local frequency counter
- * and remembers the latest non-empty display name (used by the auto-complete cache).
- * Call this after every successful EmailSubmission.
+ * Return the lowercased domain portion of an email address, or '' if malformed.
  */
-export function recordSend(email: string, name?: string): void {
+export function emailDomain(email: string): string {
+  const norm = normalizeEmail(email);
+  const at = norm.lastIndexOf('@');
+  if (at <= 0 || at === norm.length - 1) return '';
+  return norm.slice(at + 1);
+}
+
+/**
+ * True when a cached recipient must be re-validated against fresh GAL results
+ * before surfacing or allowing selection: explicit `source === 'directory'`
+ * entries and legacy un-sourced entries whose domain matches a known local org
+ * domain. External entries (and un-sourced entries on non-local domains)
+ * remain selectable without being promoted to `org` visibility.
+ */
+export function requiresDirectoryValidation(
+  entry: Pick<RecipientSuggestion, 'email' | 'source'>,
+  localDomains: Iterable<string>
+): boolean {
+  if (entry.source === 'directory') return true;
+  if (entry.source === 'local' || entry.source === 'external') return false;
+  const domain = emailDomain(entry.email);
+  if (!domain) return false;
+  for (const d of localDomains) {
+    if (d.toLowerCase().trim() === domain) return true;
+  }
+  return false;
+}
+
+/**
+ * Record a send to the given email address. Increments the local frequency counter
+ * and remembers the latest non-empty display name and validated source (used by
+ * the auto-complete cache). Call this after every successful EmailSubmission.
+ */
+export function recordSend(email: string, name?: string, source?: RecipientCacheSource): void {
   const norm = normalizeEmail(email);
   if (!norm) return;
   const map = load();
   const prev = map[norm];
   const count = entryCount(prev) + 1;
   const resolvedName = (name && name.trim()) || entryName(prev);
+  const resolvedSource = (isValidSource(source) ? source : undefined) ?? entrySource(prev);
   // `at` restamps bounded retention on every reinforcement: a label survives
   // only while the user keeps sending to the address that learned it.
-  map[norm] = resolvedName
-    ? { count, name: resolvedName, at: nowMs() }
-    : { count, at: nowMs() };
+  const next: { count: number; name?: string; source?: RecipientCacheSource; at: number } = {
+    count,
+    at: nowMs()
+  };
+  if (resolvedName) next.name = resolvedName;
+  if (resolvedSource) next.source = resolvedSource;
+  map[norm] = next;
   save(map);
 }
 
@@ -180,6 +229,7 @@ export interface RecipientSuggestion {
   email: string;
   name: string;
   count: number;
+  source?: RecipientCacheSource;
 }
 
 /**
@@ -191,7 +241,16 @@ export function suggestRecipients(query: string, limit = 5): RecipientSuggestion
   const q = query.toLowerCase().trim();
   const map = load();
   return Object.entries(map)
-    .map(([email, v]) => ({ email, name: entryName(v), count: entryCount(v) }))
+    .map(([email, v]) => {
+      const source = entrySource(v);
+      const suggestion: RecipientSuggestion = {
+        email,
+        name: entryName(v),
+        count: entryCount(v)
+      };
+      if (source) suggestion.source = source;
+      return suggestion;
+    })
     .filter((s) => !q || s.email.toLowerCase().includes(q) || s.name.toLowerCase().includes(q))
     .sort((a, b) => b.count - a.count || a.email.localeCompare(b.email))
     .slice(0, limit);
