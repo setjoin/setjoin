@@ -130,6 +130,14 @@ pub enum SqlAuditPosture {
     ReducerWritesCoreAudit,
 }
 
+impl SqlAuditPosture {
+    /// Whether the contract must execute a reducer that writes core audit
+    /// inside the same transaction.
+    pub const fn writes_core_audit(self) -> bool {
+        matches!(self, Self::ReducerWritesCoreAudit)
+    }
+}
+
 /// Static compile-time SQL contract verified against disposable PostgreSQL 17.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SqlContract {
