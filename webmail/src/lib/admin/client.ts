@@ -2,7 +2,7 @@
 import { httpRequest, typedFetch } from "$lib/http";
 import { adminEdgeClient, toEdgeProblemError, type components } from "$lib/edge/client";
 import type { EffectiveCapabilitiesPayload } from "$lib/types/jmap";
-import { problemDetail } from "$lib/errors";
+import { problemDetail, translateWithFallback } from "$lib/errors";
 import type { Recipient } from "$lib/types/delivery";
 import { adminFetch } from "./transport";
 import { mailJson, mailResponse, mailboxBlob, requireRows, validId, verifyReceipt, type MailRequest } from "./mailReceipts";
@@ -1502,10 +1502,31 @@ export async function adminLDAPSetConfig(
   });
 }
 
+// The Rust LDAP dry run reports its three public failure classes as 500s.
+// Translate exact known classifications locally. All other 5xx details stay private.
+async function ldapTestConnectionError(res: Response): Promise<string> {
+  const mediaType = res.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  if (res.status !== 500 || mediaType !== "application/problem+json") {
+    return problemDetail(res);
+  }
+  const body = await res.json().catch(() => null);
+  if (body?.status !== 500) return problemDetail(res);
+  switch (body.detail) {
+    case "Could not reach the directory server. Check the host, port, and network path.":
+      return translateWithFallback("admin.ldap.error.network", "Could not reach the directory server. Check the host, port, and network path.");
+    case "Bind failed. Check the bind DN and password.":
+      return translateWithFallback("admin.ldap.error.bind_auth", "Bind failed. Check the bind DN and password.");
+    case "Directory search failed. Check the base DN and user filter.":
+      return translateWithFallback("admin.ldap.error.search", "Directory search failed. Check the base DN and user filter.");
+    default:
+      return problemDetail(res);
+  }
+}
+
 export async function adminLDAPTestConnection(): Promise<{ checked: number }> {
   const res = await adminFetch("/admin/ldap/test-connection", {
     method: "POST",
-    onError: problemDetail,
+    onError: ldapTestConnectionError,
   });
   return (await res.json()) as { checked: number };
 }

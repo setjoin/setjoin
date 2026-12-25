@@ -55,7 +55,7 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
 const REQUIRED_GETS: Record<string, string[]> = {
   "/admin/updates": [
     "/api/admin/updates/summary",
-    "/api/admin/updates/devices?limit=50",
+    "/api/admin/updates/devices?limit=50&offset=0",
   ],
   "/admin/dmarc": [
     "/api/admin/dmarc/live",

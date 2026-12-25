@@ -120,6 +120,14 @@ function inspect(root, date, runs, duplicates) {
 	}
 }
 
+function duplicateEvidence(runs) {
+	return {
+		ids: repeated(runs.map((r) => r.id)),
+		artifacts: repeated(runs.map((r) => r.artifact_id)),
+		digests: repeated(runs.map((r) => r.zip_sha256)),
+	};
+}
+
 function audit(through, index) {
 	const end = instant(through + 'T00:00:00Z');
 	// Every date used as a ten-character prefix must have a four-digit year.
@@ -129,11 +137,7 @@ function audit(through, index) {
 		run.event === 'schedule' && run.head_branch === 'main' &&
 		run.path === '.github/workflows/browser-complete.yml' && run.run_attempt === 1
 	);
-	const duplicates = {
-		ids: repeated(runs.map((r) => r.id)),
-		artifacts: repeated(runs.map((r) => r.artifact_id)),
-		digests: repeated(runs.map((r) => r.zip_sha256)),
-	};
+	const duplicates = duplicateEvidence(runs);
 	const nights = [];
 	let streak = 0;
 	for (let offset = NIGHTS - 1; offset >= 0; offset--) {
@@ -145,12 +149,67 @@ function audit(through, index) {
 	return { through, status: streak === NIGHTS ? 'administrator-review-required' : 'hold', streak, nights };
 }
 
+// Git branch refs prohibit specific ASCII characters, not Unicode whitespace.
+// Keep the offline checker independent of a Git executable or checkout.
+function validBranch(name) {
+	if (typeof name !== 'string' || !name.isWellFormed() || name === 'HEAD' ||
+		name.startsWith('-') || name.endsWith('.') || name.includes('..') || name.includes('@{')) return false;
+	for (const ch of name) {
+		if (ch <= ' ' || ch === '\x7f' || '~^:?*[\\'.includes(ch)) return false;
+	}
+	return name.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
+function auditCandidate(revision, index) {
+	if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('invalid revision');
+	const batch = JSON.parse(fs.readFileSync(index, 'utf8'));
+	if (!Array.isArray(batch) || batch.length !== 3) throw new Error('expected three runs');
+	const branch = batch[0]?.head_branch;
+	if (!validBranch(branch)) throw new Error('invalid branch');
+
+	// The trusted index contains the complete batch, including failures. Never
+	// filter for success or sort away an out-of-order or overlapping dispatch.
+	let previousNumber = 0;
+	let previousEnd = -Infinity;
+	for (const run of batch) {
+		if (run.event !== 'workflow_dispatch' || run.path !== '.github/workflows/browser-complete.yml' ||
+			run.head_sha !== revision || run.head_branch !== branch || run.run_attempt !== 1 ||
+			!Number.isSafeInteger(run.run_number) || run.run_number <= previousNumber) {
+			throw new Error('invalid candidate run');
+		}
+		// A queued run can lack timestamps. A cancellation may be instantaneous.
+		// Bound ordering without inventing a duration in inspect()'s hold report.
+		const success = run.status === 'completed' && run.conclusion === 'success';
+		const created = instant(run.created_at);
+		const started = !success && run.run_started_at == null ? created : instant(run.run_started_at);
+		const ended = !success && run.updated_at == null ? started : instant(run.updated_at);
+		if (!(created >= previousEnd && started >= created && (success ? ended > started : ended >= started))) {
+			throw new Error('invalid candidate timing');
+		}
+		previousNumber = run.run_number;
+		previousEnd = ended;
+	}
+
+	const duplicates = duplicateEvidence(batch);
+	const runs = batch.map((run) => ({
+		runNumber: run.run_number,
+		...inspect(path.dirname(index), run.created_at.slice(0, 10), [run], duplicates),
+	}));
+	return {
+		mode: 'candidate', revision, branch,
+		status: runs.every((run) => !run.reason) ? 'administrator-review-required' : 'hold',
+		runs,
+	};
+}
+
 try {
-	if (process.argv.length !== 4) throw new Error('missing arguments');
-	const summary = audit(process.argv[2], process.argv[3]);
+	const [mode, arg, index] = process.argv.slice(2);
+	const candidate = mode === '--candidate';
+	if (process.argv.length !== (candidate ? 5 : 4)) throw new Error('missing arguments');
+	const summary = candidate ? auditCandidate(arg, index) : audit(mode, arg);
 	console.log(JSON.stringify(summary, null, 2));
 	if (summary.status === 'hold') process.exitCode = 1;
 } catch {
-	console.error('Expected a UTC end date (YYYY-MM-DD) and a valid local runs.json index.');
+	console.error('Expected a UTC end date (YYYY-MM-DD) and a valid local runs.json index, or --candidate <40-char-sha> <runs.json>.');
 	process.exitCode = 2;
 }

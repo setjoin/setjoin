@@ -44,7 +44,7 @@ Follow the known source path and relevant owner sections; search for unknown ent
 - Agent governance, harness context/feedback, planning pipeline, skill maintenance, and subagent workflow: `agents/subagent-workflow.md` (cold prompt-heuristic ledger: `agents/harness-ledger.md`)
 - [First Core GA wave owners](agents/PROGRAM_STATUS.md#first-core-ga), [W6 evidence](verification/2026-12-20-first-core-ga-w6.md) and [decisions](README.md#decisions), including both ARCH-012 records and migrated issue numbers
 - [Server build profiles](../.github/CI-RUNNERS.md#first-core-ga-server-builds) and [cross-architecture evidence](compliance/XINCHUANG.md#6-ci-pipeline)
-- [Verification commands](guides/VERIFICATION_COMMANDS.md) and [nightly browser evidence](DOX.md#nightly-browser-evidence)
+- [Verification commands](guides/VERIFICATION_COMMANDS.md) and [nightly and candidate browser evidence](DOX.md#nightly-browser-evidence)
 - [Execution and cleanup](guides/TASK_EXECUTION_AND_CLEANUP.md), [WSL checks](guides/TASK_EXECUTION_AND_CLEANUP.md#local-wsl-checks) and [local review preflight](guides/TASK_EXECUTION_AND_CLEANUP.md#prepare-a-review-brief)
 
 Protocol work must read the matching `ref/protocols/*.md` and raw RFC before code changes. Do not rely on model memory for normative protocol behavior.

@@ -1122,6 +1122,8 @@ and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
 ### Admin console (`src/routes/admin/`)
 
+The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
+
 [Exchange assessments](#exchange-replacement-assessment) and
 [mailbox transfers](#mailbox-transfers-and-folders) share a synchronous
 [session guard](src/routes/admin/(mail)/mailScope.ts). Actor changes,
@@ -1924,6 +1926,8 @@ Visual parity: check at 360/768/1024/1440px widths, light + dark theme, EN + 中
 ## 7. Child DOX Index
 
 - `DESIGN.md` — the **design contract** for this area: ratifies the M0–M9 decisions (flat-over-glass, indigo-only accent `#4A50D0`, the 4px grid, IBM Plex Sans plus system-first CJK and physically sharded self-hosted Noto fallback, the dot+colour+icon status convention, the AA `--text-caption` rule, the documented inline-style exceptions, and the token-only contract extended to spacing). The "why" behind `src/lib/theme/`.
+- [Browser evidence](e2e/DOX.md#same-revision-candidate-review) separates repeatability on one candidate from scheduled stability.
+- [Office history verification](e2e/DOX.md#live-stack-gated-specs) covers cross-editor lock exclusion and recovery.
 - [Browser checks](e2e/DOX.md) cover [All Mail](e2e/DOX.md#all-mail-924), [inbox navigation and drafts](e2e/DOX.md#inbox-and-draft-checks-902), [team actions](e2e/DOX.md#team-actions-901), [continuation documents](e2e/DOX.md#continuation-document), [calendar import receipts](e2e/DOX.md#calendar-import-receipts), [migration receipts](e2e/DOX.md#migration-receipts), [assessment and mailbox operations](e2e/DOX.md#assessment-and-mailbox-operations), isolated user sessions, [recipient downloads and two-client read synchronization](e2e/DOX.md#recipient-mail-and-read-synchronization), the admin route catalog, [personal and admin rule previews](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), approval workflows, live worker phases, [source discovery, first attempts and report counts](e2e/DOX.md#stack), [stack cleanup and self-tests](e2e/DOX.md#local-stack-checks), [static asset failure diagnostics](e2e/DOX.md#fail-closed-browser-guard--eslint-rules), [single-attempt onboarding](e2e/DOX.md#first-boot-onboarding), [matrix timing](e2e/DOX.md#ci-posture--graduation-criteria), [offline nightly review](e2e/DOX.md#offline-nightly-review), [service-worker warm reloads](e2e/DOX.md#the-rules-that-keep-the-suite-deterministic), and gated evidence.
 - [UI primitives](src/lib/components/ui/DOX.md) define keyboard regions, focus behavior, [input descriptions](src/lib/components/ui/DOX.md#forms) and dialog contrast during entry. Mail rows keep their independent controls inside the gridcell.
 - `src/lib/components/ui/AGENTS.md` — the setjoin UI primitive library (`src/lib/components/ui/`): Button, IconButton, Input, Select, Checkbox, Switch, Radio, Textarea, Tag, Badge, Avatar, Card, Tabs, SidebarItem, Menu, Tooltip, Resizer, SplitPane, Dialog, ConfirmDestructive, Toast/toast service, Spinner, ListSkeleton, Progress, EmptyState, Pagination, DateTimePicker, Table, Slider, plus helper modules (avatarHash, tag colors, table sort, pagination math, splitMath, datetime utils, tooltipPosition, toasts service). Token-only styling, scoped styles, Vitest tests.

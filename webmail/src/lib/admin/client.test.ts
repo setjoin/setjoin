@@ -7,6 +7,7 @@ import {
   adminRetentionUpdate,
   adminRetentionPrune,
   adminHealth,
+  adminLDAPTestConnection,
   adminSystemVersion,
   adminOfficeGet,
   adminOfficeConfigureProvider,
@@ -101,6 +102,43 @@ describe("admin client", () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  // #797. Public ConnClass responses from the Rust LDAP dry-run oracle.
+  describe("LDAP test connection", () => {
+    const network = "Could not reach the directory server. Check the host, port, and network path.";
+    function respond(body: string, status = 500, type = "application/problem+json; charset=utf-8") {
+      const response = new Response(body, { status, headers: { "Content-Type": type } });
+      vi.mocked(fetch).mockResolvedValueOnce(response);
+    }
+
+    it.each([
+      network,
+      "Bind failed. Check the bind DN and password.",
+      "Directory search failed. Check the base DN and user filter.",
+    ])("recognizes the public class %s", async (detail) => {
+      respond(JSON.stringify({ status: 500, detail, title: "internal diagnostics" }));
+      await expect(adminLDAPTestConnection()).rejects.toMatchObject({ message: detail });
+    });
+
+    it.each([
+      [500, JSON.stringify({ status: 500, detail: network + " internal diagnostics" })],
+      [500, JSON.stringify({ status: 500, title: network })],
+      [500, JSON.stringify({ status: 400, detail: network })],
+      [500, JSON.stringify({ status: 500, detail: [network] })],
+      [503, JSON.stringify({ status: 500, detail: network })],
+      [500, "not json"],
+    ] as const)("keeps an unrecognized %i response private (%s)", async (status, body) => {
+      respond(body, status);
+      await expect(adminLDAPTestConnection()).rejects.toMatchObject({ message: "Request failed" });
+    });
+
+    it("ignores a proxy body but keeps the existing 4xx handling", async () => {
+      respond(JSON.stringify({ status: 500, detail: network }), 500, "text/html");
+      await expect(adminLDAPTestConnection()).rejects.toMatchObject({ message: "Request failed" });
+      respond(JSON.stringify({ status: 400, detail: "Invalid filter" }), 400);
+      await expect(adminLDAPTestConnection()).rejects.toMatchObject({ message: "Invalid filter" });
+    });
   });
 
   it("keeps unrelated configuration callers compatible while retention opts into 204 receipts", async () => {

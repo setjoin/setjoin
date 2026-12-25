@@ -98,7 +98,7 @@ Webmail browser CI uses a two-tier posture:
 
 Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
 
-1. `>= 7` consecutive green nightly runs on `main`;
+1. Seven consecutive qualifying nights on `main` or [three consecutive full dispatches on one revision](#same-revision-candidate-review), all on their first attempt.
 2. Zero retry-flakes across all 6 phases (enforced by `check-complete-browser-evidence.mjs`);
 3. Total wall-clock runtime within the GitHub-hosted runner budget (`<= 35` minutes);
 4. Explicit human repository-administrator approval and GitHub ruleset update (`#707`).
@@ -171,7 +171,7 @@ to the same run. Keep the source-bound verdict from that revision.
   traces, credentials and screenshots. Keep the archive private.
 
 Only the first attempt of the scheduled `browser-complete.yml` workflow
-on Setjoin's `main` can count. The budget applies to the entire workflow,
+on Setjoin's `main` can count toward the nightly streak. The budget applies to the entire workflow,
 from `run_started_at` to the completed attempt's `updated_at`. The
 matrix time in `timing.json` is a separate value. A gap, ambiguous night,
 failed run, missing or mismatched report, retry or overrun resets the
@@ -189,6 +189,42 @@ Exit 0 means seven qualifying nights are ready for administrator review.
 The [dated W0 record](../../docs/verification/2026-12-20-browser-complete-w0.md)
 shows a week with a broken streak. The [local checks](#local-stack-checks)
 exercise the positive and negative cases before browser discovery.
+
+### Same-revision candidate review
+
+For [#707](https://github.com/setjoin/setjoin/issues/707), either a verified
+scheduled week or a batch of three consecutive full manual dispatches can
+go to a human administrator. The second route measures repeatability of a
+single revision. It contributes **zero nights** to the separate scheduled
+series. Keep the nightly trigger and continue collecting that evidence.
+
+Before starting a batch, record the candidate branch, full SHA and start
+time. Dispatch the existing hosted workflow on that branch once at a time.
+Wait for completion before starting the next run. Stop on any failure,
+retry, incomplete artifact, overrun or revision change. Preserve the failed
+attempt. A corrected revision starts its own batch. Never re-run a failed
+job for credit. A branch change after the batch requires fresh evidence for
+the new revision.
+
+From GitHub, export the **entire** batch in creation order, including
+unsuccessful runs. Check the workflow history for intervening runs on the
+candidate and account for gaps in workflow run numbers, which are shared
+across branches. Preserve the original numeric `run_number` as well as the
+index fields and verified files above. The offline tool cannot detect an
+omission from a hand-picked export. Use a trusted index and retain the links
+for independent verification.
+
+```sh
+npm run --silent test:e2e:nightlies -- --candidate "$FULL_SHA" /private/archive/candidate.json
+```
+
+The batch must contain exactly three distinct first attempts of
+`workflow_dispatch` for one branch and revision. Each must pass the same
+six-phase evidence checks and entire-workflow budget as a scheduled night.
+The output has `mode: candidate` and a list of runs, never a nightly streak.
+Only exit 0 permits administrator review. Record the human decision in
+[#707](https://github.com/setjoin/setjoin/issues/707) before any trigger
+or ruleset change. The checker cannot grant promotion.
 
 ## Project routing — tags, not skips
 
@@ -353,7 +389,7 @@ the product APIs.
 
 1. **Await the network ACK for persistence.** Optimistic UI renders before the write commits; `page.reload()` aborts in-flight POSTs and silently loses the mutation. Capture `page.waitForResponse(...Email/set|Task/set|your call...)` BEFORE the triggering click, await it after, then reload. Never `networkidle`, never `waitForTimeout` as synchronization.
 2. **Dedicated users for destructive arranges.** Quota/toggle/pref mutations use a NON-alice account (send-quota uses bob) and restore in `afterEach` — alice is the shared protagonist and parallel specs read her state.
-3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three).
+3. **Tear down through the product API, strictly.** Raw SQL teardown fights product invariants (primary-mailbox trigger, FK webs). Capture created ids from the create ACK response and `request.delete(...)` in `afterEach`, asserting 204 — a broken delete path is a product bug the spec must surface (admin-crud found three). In the provisioning journey, keep the administrator signed in. Use an empty second browser context with its own error guard for the new user. Verify both current identities and close the new user context before deleting the account.
 4. **psql for arrange/assert, not teardown.** `helpers.psql(sql)` hits the live DB synchronously — great for seeding preconditions and asserting persisted rows (remember: JMAP destroy is trash-first, then tombstone via `deleted_at`; count live rows with `deleted_at IS NULL`).
 5. **Run-generated data is hygiene-cleaned per run** (`global.setup.ts` deletes `E2E %`/`e2e-%`/`dbg-%`-named reminders/events/tasks/tags/contacts, cleans `reminders`, `calendar_events`, `tasks`, user `tags`, `contacts`, `rules`, `rule_applications`, `user_sender_list`, `booking_pages`, and `email_templates` owned by `e2e-w0`..`e2e-w3`, resets only `@test.local` login events, immediately restores one deterministic success + failure per seeded test user, and removes only the Alice→Bob/Admin delegation rows owned by this suite). Reminders are removed before their source events so an interrupted prior run cannot leave a fixed overlay over the next run; login-history assertions must retain their seeded failure evidence; delegation reset likewise makes an interrupted grant/revoke journey rerunnable. Name artifacts with those prefixes + `Date.now()`.
 6. **Toasts pause on hover.** Playwright's cursor rests where it last clicked; a toast under it never auto-dismisses (and interrupts clicks through it). `page.mouse.move(0, 0)` before waiting a toast out.
@@ -494,6 +530,14 @@ gate over the ordinary local stack. It exercises OFF and mixed flag states,
 web/electron choice projection, viewer denial, WOPI CheckFileInfo/GetFile/lock
 conflict/save/idempotent replay, a stale-base Drive branch, signed History
 pagination/tamper rejection, and provider ready/draining/removed transitions.
+With two independent editors on the same file, the V013 save contract
+rejects a write while the other editor holds a live lock (409 BZ325).
+The test checks the original head, version count and zero receipts, then
+releases the competing lock. The primary save and its replay must produce
+one new version and one receipt. After the primary unlocks, the second
+editor locks its original base again. Its stale save must branch without
+moving the accepted head. Recheck both version and receipt totals.
+
 The same journey proves that removal fences active WOPI launches while Drive
 bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;
