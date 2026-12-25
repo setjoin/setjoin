@@ -220,22 +220,27 @@ instead of silent fallbacks.
   rewrites the slide's `slideLayout` relationship, materializes missing
   target-layout content placeholders as structured empty `p:sp` placeholder
   shapes, and preserves every existing slide shape byte-for-byte (user text,
-  local formatting and local geometry overrides). A preserved explicit chrome
-  placeholder (`dt`/`ftr`/`sldNum`/`hdr`) whose raw `idx` collides with a
-  target-layout content placeholder is rebound to the layout's matching chrome
-  placeholder when one exists, or unbound to an ordinary text shape with
-  explicit geometry otherwise, so the materialized content placeholder is the
-  only shape bound to that raw `idx` and both reopen and resolve cleanly. A
-  slide binding only counts as present when its effective `idx` matches and
-  either its
+  local formatting and local geometry overrides). A slide binding only counts
+  as present when its effective `idx` matches and either its
   omitted type inherits the layout role or its explicit type stays in the
   layout placeholder's family, so a slide `dt idx=2` never suppresses
-  materializing a layout `obj idx=2`; an explicit incompatible content family
-  at the same `idx` (for example slide `body idx=0` against layout
-  `title idx=0`) fails closed as `InvalidEdit` instead of committing a
-  duplicate. It never creates a
-  `p:pic` or whole-page image; non-text layout placeholders are skipped, and
-  shapes absent from the new layout are preserved rather than deleted.
+  materializing a layout `obj idx=2`. Any content placeholder whose effective
+  `idx` (including an omitted `idx` defaulting to `0`) collides with an
+  incompatible target-layout placeholder kind fails closed as `InvalidEdit`
+  (`placeholder-kind-mismatch`), matching `inheritance_engine()`. A chrome
+  placeholder (`dt`/`ftr`/`sldNum`/`hdr`) whose `idx` collides with an
+  incompatible layout placeholder or is absent from the target layout is
+  rebound to the layout's matching chrome placeholder when one exists and is
+  unoccupied, or unbound to an ordinary text shape with explicit geometry from
+  the previous layout (falling back to slide bounds). A content placeholder
+  whose effective `idx` is absent from the target layout is unbound to an
+  ordinary text shape with explicit geometry from the previous layout (falling
+  back to slide bounds), preserving its text, runs and local formatting. Before
+  commit, the candidate parts are validated with the same inheritance
+  extraction used on reopen, so a failed reapply is atomic and leaves every
+  part unchanged. It never creates a `p:pic` or whole-page image; non-text
+  layout placeholders are skipped, and non-placeholder shapes or unbound former
+  placeholders absent from the new layout are preserved rather than deleted.
 
 The engine and layout diagnostics are pure and deterministic. The package
 bridge is narrow and honest: it edits/reads the listed DrawingML/PresentationML

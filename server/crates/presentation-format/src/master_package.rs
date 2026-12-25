@@ -1346,7 +1346,7 @@ fn slide_binding_matches(
     }
 }
 
-enum ChromeRewrite {
+enum PlaceholderRewrite {
     RebindIndex(u32),
     Unbind { geometry: Geometry },
 }
@@ -1491,6 +1491,30 @@ fn placeholder_geometry_for_kind(
         .and_then(|placeholder| placeholder.geometry))
 }
 
+fn placeholder_geometry_for_binding(
+    entries: &Entries,
+    part: Option<&str>,
+    idx: u32,
+    kind: PlaceholderKind,
+) -> Result<Option<Geometry>, EditError> {
+    let Some(part) = part else {
+        return Ok(None);
+    };
+    if !entries.contains_key(part) {
+        return Ok(None);
+    }
+    let xml = part_text(entries, part)
+        .map_err(integrity_reason)?
+        .to_owned();
+    let shapes = parse_placeholder_shapes(&xml, part)?;
+    Ok(shapes
+        .into_iter()
+        .find(|placeholder| {
+            placeholder.idx == idx && placeholder_kinds_compatible(placeholder.kind, kind)
+        })
+        .and_then(|placeholder| placeholder.geometry))
+}
+
 /// Reapply a layout to one slide purely through standard OOXML parts:
 ///
 /// * the slide's `slideLayout` relationship target is rewritten to the chosen
@@ -1499,10 +1523,21 @@ fn placeholder_geometry_for_kind(
 ///   slide are materialized as empty structured `p:sp` placeholder shapes;
 /// * existing slide shapes are preserved byte-for-byte, keeping user text,
 ///   local formatting/geometry overrides and compatible placeholder bindings;
-///   an explicit chrome placeholder whose raw `idx` collides with a target
-///   layout content placeholder is rebound to the layout's matching chrome
-///   placeholder when one exists, or unbound to an ordinary text shape with
-///   explicit geometry otherwise;
+/// * a slide content placeholder whose effective `idx` collides with an
+///   incompatible target-layout placeholder kind fails closed as
+///   `placeholder-kind-mismatch` (matching `inheritance_engine()`), including
+///   omitted-`idx` content bindings;
+/// * a slide content placeholder whose effective `idx` is absent from the
+///   target layout is unbound to an ordinary text shape with explicit geometry
+///   resolved from the previous layout (falling back to slide bounds),
+///   preserving text, runs and local formatting;
+/// * a chrome placeholder whose `idx` collides or is absent is rebound to an
+///   unclaimed matching target chrome placeholder when one exists, or unbound
+///   to an ordinary text shape with explicit geometry resolved from the
+///   previous layout (falling back to slide bounds);
+/// * the candidate parts are validated with the same inheritance extraction
+///   used on reopen before commit, so a failed reapply leaves every part
+///   unchanged;
 /// * no image or `p:pic` shape is ever created (whole-page image fallback is
 ///   impossible through this path).
 pub(crate) fn reapply_layout(
@@ -1545,28 +1580,52 @@ pub(crate) fn reapply_layout(
         .map(|rel| rel.resolved);
     let state = parse_state(entries).map_err(integrity_reason)?;
     let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
-    let mut chrome_rewrites: BTreeMap<u32, ChromeRewrite> = BTreeMap::new();
+    let mut rewrites: BTreeMap<u32, PlaceholderRewrite> = BTreeMap::new();
     let mut claimed_chrome_targets: BTreeSet<u32> = BTreeSet::new();
     for shape in &parsed.shapes {
         let Some(binding) = shape.placeholder else {
             continue;
         };
-        let Some(binding_kind) = binding.kind else {
-            continue;
-        };
-        if binding_kind.is_content() || chrome_rewrites.contains_key(&shape.id) {
-            continue;
-        }
         let binding_idx = binding.idx.unwrap_or(0);
         let seeds_at_idx: Vec<PlaceholderKind> = seeds
             .iter()
             .filter(|seed| seed.idx.unwrap_or(0) == binding_idx)
             .map(|seed| seed.effective_kind())
             .collect();
-        if seeds_at_idx.is_empty()
-            || seeds_at_idx
-                .iter()
-                .any(|kind| placeholder_kinds_compatible(binding_kind, *kind))
+        let Some(binding_kind) = binding.kind else {
+            // An omitted slide `type` inherits the matched layout placeholder
+            // role at this `idx`. When no such target placeholder exists there
+            // is nothing to inherit; OOXML defaults `type` to `obj`, so unbound
+            // it as an ordinary text shape instead of leaving an orphaned
+            // binding that fails extraction on reopen.
+            if seeds_at_idx.is_empty() {
+                let geometry = placeholder_geometry_for_binding(
+                    entries,
+                    previous_layout_part.as_deref(),
+                    binding_idx,
+                    PlaceholderKind::Object,
+                )?
+                .unwrap_or(slide_bounds);
+                rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
+            }
+            continue;
+        };
+        if binding_kind.is_content() {
+            if seeds_at_idx.is_empty() {
+                let geometry = placeholder_geometry_for_binding(
+                    entries,
+                    previous_layout_part.as_deref(),
+                    binding_idx,
+                    binding_kind,
+                )?
+                .unwrap_or(slide_bounds);
+                rewrites.insert(shape.id, PlaceholderRewrite::Unbind { geometry });
+            }
+            continue;
+        }
+        if seeds_at_idx
+            .iter()
+            .any(|kind| placeholder_kinds_compatible(binding_kind, *kind))
         {
             continue;
         }
@@ -1586,7 +1645,7 @@ pub(crate) fn reapply_layout(
         let rewrite = match chrome_target {
             Some(target_idx) => {
                 claimed_chrome_targets.insert(target_idx);
-                ChromeRewrite::RebindIndex(target_idx)
+                PlaceholderRewrite::RebindIndex(target_idx)
             }
             None => {
                 let geometry = placeholder_geometry_for_kind(
@@ -1595,10 +1654,10 @@ pub(crate) fn reapply_layout(
                     binding_kind,
                 )?
                 .unwrap_or(slide_bounds);
-                ChromeRewrite::Unbind { geometry }
+                PlaceholderRewrite::Unbind { geometry }
             }
         };
-        chrome_rewrites.insert(shape.id, rewrite);
+        rewrites.insert(shape.id, rewrite);
     }
     let mut next_id = parsed
         .shapes
@@ -1622,12 +1681,6 @@ pub(crate) fn reapply_layout(
             }
             let binding_kind = binding.kind?;
             if !binding_kind.is_content() || placeholder_kinds_compatible(binding_kind, kind) {
-                return None;
-            }
-            // Preserve historical behavior for omitted-idx content bindings
-            // when another compatible shape already satisfies a content seed;
-            // explicit-idx and chrome collisions still fail closed.
-            if kind.is_content() && present && binding.idx.is_none() {
                 return None;
             }
             Some(binding_kind)
@@ -1657,12 +1710,12 @@ pub(crate) fn reapply_layout(
         ));
     }
     let mut updated_slide = slide_xml.clone();
-    for (shape_id, rewrite) in chrome_rewrites {
+    for (shape_id, rewrite) in rewrites {
         updated_slide = match rewrite {
-            ChromeRewrite::RebindIndex(new_idx) => {
+            PlaceholderRewrite::RebindIndex(new_idx) => {
                 rewrite_shape_placeholder_idx(&slide.part, &updated_slide, shape_id, new_idx)?
             }
-            ChromeRewrite::Unbind { geometry } => {
+            PlaceholderRewrite::Unbind { geometry } => {
                 unbind_shape_placeholder(&slide.part, &updated_slide, shape_id, geometry)?
             }
         };
@@ -1683,14 +1736,20 @@ pub(crate) fn reapply_layout(
     let desired_target = relative_part_target(&slide.part, target_layout_part)?;
     let updated_rels = rewrite_slide_layout_relationship(&rels_xml, &rels_part, &desired_target)?;
 
-    let changed = updated_slide != slide_xml || updated_rels.is_some();
-    if updated_slide != slide_xml {
-        entries.insert(slide.part.clone(), updated_slide.into_bytes());
+    let slide_changed = updated_slide != slide_xml;
+    if !slide_changed && updated_rels.is_none() {
+        return Ok(false);
+    }
+    let mut candidate = entries.clone();
+    if slide_changed {
+        candidate.insert(slide.part.clone(), updated_slide.into_bytes());
     }
     if let Some(updated_rels) = updated_rels {
-        entries.insert(rels_part, updated_rels.into_bytes());
+        candidate.insert(rels_part, updated_rels.into_bytes());
     }
-    Ok(changed)
+    extract_engine(&candidate)?;
+    *entries = candidate;
+    Ok(true)
 }
 
 fn rewrite_slide_layout_relationship(
