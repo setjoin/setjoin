@@ -132,5 +132,5 @@ pub use transition::{
 };
 pub use transition_render::{
     clamp_progress, evaluate_transition_frame, evaluate_transition_keyframes, NormalizedRect,
-    SlideLayerFrame, TransitionFrameDescriptor,
+    SlideLayerFrame, TransitionFrameDescriptor, TransitionPatternParam,
 };

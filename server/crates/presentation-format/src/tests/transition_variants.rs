@@ -14,7 +14,7 @@ use crate::{
     FocusTarget, NormalizedRect, ObjectId, OrdinalDirection, RevealDirection, SlideId,
     SlideTransition, SlideshowController, SlideshowDeck, SlideshowSlide, SoundAction,
     SplitDirection, TransitionEffect, TransitionLayerKind, TransitionOrientation,
-    TransitionPlaybackMode, TransitionSpeed, TransitionTimeline,
+    TransitionPatternParam, TransitionPlaybackMode, TransitionSpeed, TransitionTimeline,
 };
 
 const CANARY: &str = "SECRET-CANARY-NOTES-D06";
@@ -256,30 +256,71 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
                 assert!(alt_xml.contains("<p:fade/>"));
             }
 
-            // Reopen inside a real PPTX package -> preserved verbatim as Unknown
-            // with mc and p14 namespace hints and intact timing metadata.
-            let reopened = editable(deck_with_transition_xml("ppt/slides/slide1.xml", &alt_xml));
+            // Reopen inside a real PPTX package -> canonical p14:reveal
+            // AlternateContent parses back into structured Reveal so direction,
+            // thruBlk, timing and sound remain editable and playable.
+            let mut reopened =
+                editable(deck_with_transition_xml("ppt/slides/slide1.xml", &alt_xml));
             let parsed = reopened
                 .slide_transition(SlideId(256))
                 .expect("read")
                 .expect("present");
-            assert!(parsed.is_unknown());
-            assert_eq!(parsed.to_xml().expect("verbatim"), alt_xml);
+            assert!(!parsed.is_unknown());
+            assert_eq!(parsed, reveal);
+            assert_eq!(parsed.effect, TransitionEffect::Reveal { dir, thru_blk });
             assert_eq!(parsed.speed, Some(TransitionSpeed::Slow));
             assert_eq!(parsed.duration_ms, Some(900));
             assert!(!parsed.advance_on_click);
             assert_eq!(parsed.advance_after_ms, Some(2_000));
             assert_eq!(parsed.sound, SoundAction::StopPreviousSound);
-            match parsed.effect {
-                TransitionEffect::Unknown {
-                    namespace_hints, ..
-                } => {
-                    assert!(namespace_hints.iter().any(|h| h == MC_NS));
-                    assert!(namespace_hints.iter().any(|h| h == P14_NS));
-                }
-                other => panic!("expected Unknown verbatim wrapper, got {other:?}"),
-            }
+
+            // Structured editing succeeds (not blocked as Unknown).
+            let flipped = reveal.clone().with_advance_on_click(true);
+            reopened
+                .set_slide_transition(SlideId(256), flipped.clone())
+                .expect("edit canonical alternate-content reveal");
+            let reopened2 = editable(reopened.to_bytes().expect("save"));
+            assert_eq!(
+                reopened2.slide_transition(SlideId(256)).expect("read2"),
+                Some(flipped)
+            );
         }
+    }
+
+    // Non-canonical AlternateContent (extra attrs, 1 branch, mismatched
+    // Requires, non-reveal choice, non-fade fallback, or mismatched fallback
+    // fields) must still stay preserved verbatim as Unknown.
+    let non_canonical = [
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\" foo=\"1\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p15\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback foo=\"1\"><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p:circle/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:circle/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"r\" thruBlk=\"1\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+    ];
+    for raw in non_canonical {
+        let reopened = editable(deck_with_transition_xml("ppt/slides/slide1.xml", &raw));
+        let parsed = reopened
+            .slide_transition(SlideId(256))
+            .expect("read")
+            .expect("present");
+        assert!(parsed.is_unknown(), "expected Unknown for {raw}");
+        assert_eq!(parsed.to_xml().expect("verbatim"), raw);
     }
 
     // Non-p14 transitions match `to_xml()` directly.
@@ -496,9 +537,15 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
     let [f_s, f_m, f_e] =
         evaluate_transition_keyframes(&TransitionEffect::Fade { thru_blk: false });
     assert_approx(f_s.outgoing.opacity, 1.0, "fade smooth start out");
-    assert_approx(f_m.outgoing.opacity, 0.5, "fade smooth mid out");
+    assert_approx(f_s.incoming.opacity, 0.0, "fade smooth start in");
+    assert!(f_s.outgoing.visible && !f_s.incoming.visible);
+    // Source-over compositing keeps outgoing fully opaque underneath at midpoint
+    // so there is zero backdrop darkening (0.5 * in + 0.5 * out).
+    assert_approx(f_m.outgoing.opacity, 1.0, "fade smooth mid out");
     assert_approx(f_m.incoming.opacity, 0.5, "fade smooth mid in");
+    assert!(f_m.outgoing.visible && f_m.incoming.visible);
     assert_approx(f_e.incoming.opacity, 1.0, "fade smooth end in");
+    assert!(!f_e.outgoing.visible && f_e.incoming.visible);
     assert_eq!(f_m.black_backdrop_opacity, 0.0);
 
     let [fb_s, fb_m, fb_e] =
@@ -579,7 +626,7 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
         assert!(q3.incoming.offset_x != 0.0);
     }
 
-    // 7. Patterned & radial effects + Unknown safe fallback.
+    // 7. Patterned & radial effects + direction/orientation discriminators + Unknown fallback.
     for effect in [
         TransitionEffect::Dissolve,
         TransitionEffect::Blinds {
@@ -610,15 +657,98 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
         assert_approx(mid.incoming.opacity, 0.5, "pattern mid opacity");
     }
 
+    assert_eq!(
+        evaluate_transition_frame(&TransitionEffect::Dissolve, 0.5).pattern_param,
+        None
+    );
+    for (h, v) in [
+        (
+            TransitionEffect::Blinds {
+                orient: TransitionOrientation::Horizontal,
+            },
+            TransitionEffect::Blinds {
+                orient: TransitionOrientation::Vertical,
+            },
+        ),
+        (
+            TransitionEffect::Checker {
+                orient: TransitionOrientation::Horizontal,
+            },
+            TransitionEffect::Checker {
+                orient: TransitionOrientation::Vertical,
+            },
+        ),
+        (
+            TransitionEffect::Comb {
+                orient: TransitionOrientation::Horizontal,
+            },
+            TransitionEffect::Comb {
+                orient: TransitionOrientation::Vertical,
+            },
+        ),
+        (
+            TransitionEffect::RandomBar {
+                orient: TransitionOrientation::Horizontal,
+            },
+            TransitionEffect::RandomBar {
+                orient: TransitionOrientation::Vertical,
+            },
+        ),
+    ] {
+        let fh = evaluate_transition_frame(&h, 0.5);
+        let fv = evaluate_transition_frame(&v, 0.5);
+        assert_ne!(fh, fv, "expected distinct descriptors for {h:?} vs {v:?}");
+        assert_eq!(
+            fh.pattern_param,
+            Some(TransitionPatternParam::Orientation(
+                TransitionOrientation::Horizontal
+            ))
+        );
+        assert_eq!(
+            fv.pattern_param,
+            Some(TransitionPatternParam::Orientation(
+                TransitionOrientation::Vertical
+            ))
+        );
+    }
+
+    let strip_frames: Vec<_> = OrdinalDirection::ALL
+        .iter()
+        .map(|&dir| evaluate_transition_frame(&TransitionEffect::Strips { dir }, 0.5))
+        .collect();
+    for (i, a) in strip_frames.iter().enumerate() {
+        assert_eq!(
+            a.pattern_param,
+            Some(TransitionPatternParam::Corner(OrdinalDirection::ALL[i]))
+        );
+        for (j, b) in strip_frames.iter().enumerate() {
+            if i != j {
+                assert_ne!(a, b);
+            }
+        }
+    }
+    let wheel3 = evaluate_transition_frame(&TransitionEffect::Wheel { spokes: 3 }, 0.5);
+    let wheel6 = evaluate_transition_frame(&TransitionEffect::Wheel { spokes: 6 }, 0.5);
+    assert_ne!(wheel3, wheel6);
+    assert_eq!(
+        wheel3.pattern_param,
+        Some(TransitionPatternParam::WheelSpokes(3))
+    );
+    assert_eq!(
+        wheel6.pattern_param,
+        Some(TransitionPatternParam::WheelSpokes(6))
+    );
+
     let unknown = TransitionEffect::Unknown {
         raw_xml: "<p:transition/>".to_owned(),
         namespace_hints: Vec::new(),
     };
     let u_mid = evaluate_transition_frame(&unknown, 0.5);
     assert_eq!(u_mid.effect_label, "unknown");
-    assert_approx(u_mid.outgoing.opacity, 0.5, "unknown fallback out");
+    assert_approx(u_mid.outgoing.opacity, 1.0, "unknown fallback out");
     assert_approx(u_mid.incoming.opacity, 0.5, "unknown fallback in");
     assert!(!u_mid.uses_pattern_mask);
+    assert_eq!(u_mid.pattern_param, None);
 }
 
 #[test]
@@ -687,4 +817,14 @@ fn timeline_and_controller_expose_read_only_frame_descriptors_without_notes_leak
     assert_approx(end_frame.progress, 1.0, "ctrl end progress");
     assert_approx(end_frame.incoming.opacity, 1.0, "ctrl end in");
     assert_approx(end_frame.black_backdrop_opacity, 0.0, "ctrl end blk");
+
+    // Cancelling an active transition returns timeline to Idle ->
+    // `current_transition_frame()` MUST return `None` (never stale t=0.0).
+    let _ = ctrl.exit_fullscreen().expect("exit");
+    assert!(ctrl.current_transition_frame().is_none());
+    let _ = ctrl.enter_fullscreen().expect("re-enter");
+    let _ = ctrl.tick(Duration::from_millis(500));
+    assert!(ctrl.current_transition_frame().is_some());
+    let _ = ctrl.cancel_transition().expect("cancel transition");
+    assert!(ctrl.current_transition_frame().is_none());
 }

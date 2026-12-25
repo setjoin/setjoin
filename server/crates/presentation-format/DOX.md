@@ -332,13 +332,17 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   confirm zero omissions. `SlideTransition::to_alternate_content_xml()` emits
   `<mc:AlternateContent>` with `<mc:Choice Requires="p14">` and a
   `<p:fade/>` `<mc:Fallback>` (preserving `thruBlk`, speed, advance settings
-  and sound) for `p14:reveal`; reopening preserves it verbatim as `Unknown`.
+  and sound) for `p14:reveal`; reopening a canonical matching wrapper parses
+  it back into structured `TransitionEffect::Reveal`, while non-canonical or
+  unknown `<mc:AlternateContent>` blocks remain preserved verbatim as `Unknown`.
 - **Deterministic keyframes (`src/transition_render.rs`).**
   `evaluate_transition_frame(effect, t)` and
   `evaluate_transition_keyframes(effect)` (`[0.0, 0.5, 1.0]`) produce a pure,
   `NaN`/range-clamped `TransitionFrameDescriptor` (`outgoing`, `incoming`,
-  `black_backdrop_opacity`, `uses_pattern_mask`, tagged
-  `TransitionLayerKind::SlideTransition`). Occlusion invariants hold across
+  `black_backdrop_opacity`, `uses_pattern_mask`, `pattern_param`, tagged
+  `TransitionLayerKind::SlideTransition`). Smooth `Fade` uses source-over
+  compositing (`outgoing.opacity == 1.0`, `incoming.opacity == t`) to avoid
+  midpoint darkening. Occlusion invariants hold across
   every direction: `Cover` moves incoming over stationary outgoing
   (`incoming.z_index > outgoing.z_index`); `Uncover` (`p:pull`) moves
   outgoing off revealing stationary incoming
@@ -349,10 +353,13 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `Cut(thru_blk=true)` and `Reveal(thru_blk=true)` hit
   `black_backdrop_opacity == 1.0` with both slides hidden at `t = 0.5`.
   `TransitionTimeline::frame_descriptor` and
-  `SlideshowController::current_transition_frame` expose read-only descriptors
+  `SlideshowController::current_transition_frame` (returns `None` when not
+  presenting or `Idle`) expose read-only descriptors
   without mutating state or leaking `SpeakerNotes` into `AudienceFrame`.
-  Patterned/radial effects mark `uses_pattern_mask = true` (no fake
-  single-rect claim); `Unknown` falls back safely to a neutral cross-fade
+  Patterned/radial effects mark `uses_pattern_mask = true` and populate
+  `pattern_param` (`TransitionPatternParam::Orientation`, `Corner`, or
+  `WheelSpokes`) so distinct variants remain distinguishable without claiming
+  single-rect geometry; `Unknown` falls back safely to a neutral cross-fade
   without touching stored OOXML.
 - **Unverified / out of scope (D06).** Visual parity against PowerPoint LTSC
   2024 rendered frames, exact motion easing/drift curves, multi-region mask

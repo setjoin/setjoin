@@ -1442,18 +1442,76 @@ fn validate_alternate_content_branches<'a, 'input>(
     Ok(primary_transition)
 }
 
+fn try_parse_canonical_reveal_alternate_content(
+    node: Node<'_, '_>,
+    xml: &str,
+    part: &str,
+) -> Option<SlideTransition> {
+    if !is_only_known_attrs(node, &[]) {
+        return None;
+    }
+    let kids = element_children(node);
+    if kids.len() != 2 {
+        return None;
+    }
+    let (choice, fallback) = (kids[0], kids[1]);
+    if !is_el(choice, MC_NS, "Choice")
+        || !is_only_known_attrs(choice, &[("Requires", None)])
+        || choice.attribute("Requires") != Some("p14")
+    {
+        return None;
+    }
+    if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
+        return None;
+    }
+    let choice_trans = element_children(choice)[0];
+    let fallback_trans = element_children(fallback)[0];
+
+    let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
+    let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {
+        return None;
+    };
+
+    let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
+    let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
+        return None;
+    };
+    if fb_thru != thru_blk
+        || parsed_fallback.speed != parsed_choice.speed
+        || parsed_fallback.duration_ms.is_some()
+        || parsed_fallback.advance_on_click != parsed_choice.advance_on_click
+        || parsed_fallback.advance_after_ms != parsed_choice.advance_after_ms
+        || parsed_fallback.sound != parsed_choice.sound
+    {
+        return None;
+    }
+
+    Some(parsed_choice)
+}
+
 /// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
 ///
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
-/// Preserves the entire `<mc:AlternateContent>...</mc:AlternateContent>` XML
-/// verbatim as [`TransitionEffect::Unknown`].
+///
+/// When the block is a canonical `<mc:Choice Requires="p14">` wrapper around
+/// `<p14:reveal>` paired with a matching `<p:fade/>` fallback (matching
+/// `thruBlk`, speed, advance settings and sound, as emitted by
+/// [`SlideTransition::to_alternate_content_xml`]), parses it into the
+/// structured [`TransitionEffect::Reveal`] so direction and black-frame
+/// parameters remain editable and playable. All other `<mc:AlternateContent>`
+/// blocks (including mismatched fallbacks or unknown effects) are preserved
+/// **verbatim** as [`TransitionEffect::Unknown`].
 pub(crate) fn parse_alternate_content_transition(
     node: Node<'_, '_>,
     xml: &str,
     part: &str,
 ) -> Result<SlideTransition, ReadOnlyReason> {
     let primary_transition = validate_alternate_content_branches(node, part)?;
+
+    if let Some(reveal) = try_parse_canonical_reveal_alternate_content(node, xml, part) {
+        return Ok(reveal);
+    }
 
     let raw_xml = xml
         .get(node.range())

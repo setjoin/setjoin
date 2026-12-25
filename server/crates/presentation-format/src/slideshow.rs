@@ -1552,11 +1552,18 @@ impl SlideshowController {
     }
 
     /// Read-only transition compositing descriptor for the active slide at the
-    /// current timeline progress. Returns `None` while idle.
+    /// current timeline progress. Returns `None` while not presenting or when
+    /// the timeline is [`TransitionPlaybackStatus::Idle`] (e.g. after
+    /// [`Self::cancel_transition`]).
     ///
     /// Pure helper: never mutates session state and cannot carry speaker notes.
     pub fn current_transition_frame(&self) -> Option<TransitionFrameDescriptor> {
-        if !self.is_presenting() {
+        if !self.is_presenting()
+            || matches!(
+                self.transition_timeline.status,
+                TransitionPlaybackStatus::Idle
+            )
+        {
             return None;
         }
         let current = self.current?;

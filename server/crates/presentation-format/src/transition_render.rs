@@ -15,8 +15,8 @@
 
 use crate::slideshow::TransitionLayerKind;
 use crate::transition::{
-    CardinalDirection, EightDirection, RevealDirection, SplitDirection, TransitionEffect,
-    TransitionOrientation,
+    CardinalDirection, EightDirection, OrdinalDirection, RevealDirection, SplitDirection,
+    TransitionEffect, TransitionOrientation,
 };
 
 /// Gentle horizontal drift fraction (8% of slide width) for `p14:reveal`.
@@ -96,6 +96,16 @@ impl SlideLayerFrame {
     }
 }
 
+/// Direction, corner, or spoke discriminator for patterned/radial mask
+/// effects (`uses_pattern_mask == true`) so distinct variants within the same
+/// family yield distinct, reproducible [`TransitionFrameDescriptor`] values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransitionPatternParam {
+    Orientation(TransitionOrientation),
+    Corner(OrdinalDirection),
+    WheelSpokes(u8),
+}
+
 /// Deterministic compositing descriptor for a slide transition at normalized
 /// progress `t ∈ [0.0, 1.0]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -116,6 +126,9 @@ pub struct TransitionFrameDescriptor {
     /// `wheel`) whose full visual mask decomposes into sub-regions beyond a
     /// single rectangle.
     pub uses_pattern_mask: bool,
+    /// Optional direction/orientation/spoke parameter for patterned and radial
+    /// mask effects; `None` for non-parameterized or non-patterned effects.
+    pub pattern_param: Option<TransitionPatternParam>,
 }
 
 /// Clamp arbitrary progress values into `[0.0, 1.0]`.
@@ -172,7 +185,10 @@ const fn reveal_sign(dir: RevealDirection) -> f64 {
 }
 
 fn cross_fade_layers(t: f64) -> (SlideLayerFrame, SlideLayerFrame, f64) {
-    let outgoing = SlideLayerFrame::stationary(t < 1.0, 1.0 - t, 0);
+    // Source-over compositing: keep outgoing fully opaque underneath while
+    // ramping incoming opacity from 0.0 -> 1.0 so there is zero backdrop
+    // darkening at midpoint (t * incoming + (1 - t) * outgoing).
+    let outgoing = SlideLayerFrame::stationary(t < 1.0, 1.0, 0);
     let incoming = SlideLayerFrame::stationary(t > 0.0, t, 1);
     (outgoing, incoming, 0.0)
 }
@@ -335,6 +351,7 @@ pub fn evaluate_transition_frame(
 ) -> TransitionFrameDescriptor {
     let t = clamp_progress(raw_t);
     let mut uses_pattern_mask = false;
+    let mut pattern_param = None;
 
     let (outgoing, incoming, black_backdrop_opacity) = match effect {
         TransitionEffect::None => (
@@ -498,6 +515,19 @@ pub fn evaluate_transition_frame(
         | TransitionEffect::Plus
         | TransitionEffect::Wheel { .. } => {
             uses_pattern_mask = true;
+            pattern_param = match effect {
+                TransitionEffect::Blinds { orient }
+                | TransitionEffect::Checker { orient }
+                | TransitionEffect::Comb { orient }
+                | TransitionEffect::RandomBar { orient } => {
+                    Some(TransitionPatternParam::Orientation(*orient))
+                }
+                TransitionEffect::Strips { dir } => Some(TransitionPatternParam::Corner(*dir)),
+                TransitionEffect::Wheel { spokes } => {
+                    Some(TransitionPatternParam::WheelSpokes(*spokes))
+                }
+                _ => None,
+            };
             let outgoing = SlideLayerFrame::stationary(t < 1.0, 1.0, 0);
             let incoming = SlideLayerFrame::stationary(t > 0.0, t, 1);
             (outgoing, incoming, 0.0)
@@ -513,6 +543,7 @@ pub fn evaluate_transition_frame(
         incoming,
         black_backdrop_opacity,
         uses_pattern_mask,
+        pattern_param,
     }
 }
 
