@@ -11,9 +11,9 @@ use crate::{
     FocusTarget, ObjectId, OpenOutcome, OrdinalDirection, OutputLayout, ReadOnlyCode,
     RevealDirection, SlideId, SlideTransition, SlideshowController, SlideshowDeck, SlideshowError,
     SlideshowSlide, SoundAction, SplitDirection, TransitionAudioCue, TransitionCancelReason,
-    TransitionEffect, TransitionError, TransitionEvent, TransitionLayerKind,
-    TransitionOrientation, TransitionPlaybackMode, TransitionPlaybackStatus, TransitionSpeed,
-    TransitionTimeline, DEFAULT_WHEEL_SPOKES, MAX_ADVANCE_AFTER_MS, MAX_TRANSITION_DURATION_MS,
+    TransitionEffect, TransitionError, TransitionEvent, TransitionLayerKind, TransitionOrientation,
+    TransitionPlaybackMode, TransitionPlaybackStatus, TransitionSpeed, TransitionTimeline,
+    DEFAULT_WHEEL_SPOKES, MAX_ADVANCE_AFTER_MS, MAX_TRANSITION_DURATION_MS,
 };
 
 const CANARY: &str = "SECRET-CANARY-NOTES-D05";
@@ -181,10 +181,7 @@ fn all_transition_effects_and_variants_round_trip() {
             reopened.slide_transition(SlideId(256)).expect("reopen"),
             Some(transition.clone())
         );
-        assert_eq!(
-            reopened.snapshot().slides[0].transition,
-            Some(transition)
-        );
+        assert_eq!(reopened.snapshot().slides[0].transition, Some(transition));
     }
     assert!(expected_labels.contains(&"none"));
     assert!(expected_labels.contains(&"reveal"));
@@ -371,7 +368,8 @@ fn transition_validation_rejects_invalid_values_and_formats_errors() {
         Err(TransitionError::InvalidUnknownXml(_))
     ));
 
-    let bad_root_xml = "<p:other xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>";
+    let bad_root_xml =
+        "<p:other xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>";
     assert!(matches!(
         splice_slide_transition(bad_root_xml, &SlideTransition::none(), false),
         Err(TransitionError::InvalidUnknownXml(_))
@@ -534,11 +532,8 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
 
     // Explicit replace_slide_transition works, and undo restores verbatim XML.
     let mut doc2 = reopened;
-    doc2.replace_slide_transition(
-        SlideId(256),
-        SlideTransition::new(TransitionEffect::Circle),
-    )
-    .expect("explicit replace");
+    doc2.replace_slide_transition(SlideId(256), SlideTransition::new(TransitionEffect::Circle))
+        .expect("explicit replace");
     assert_eq!(
         doc2.slide_transition(SlideId(256)).expect("read"),
         Some(SlideTransition::new(TransitionEffect::Circle))
@@ -586,9 +581,13 @@ fn unknown_morph_and_alternate_content_are_preserved_verbatim() {
         false
     )
     .is_err());
-    assert!(remove_slide_transition(&slide_xml(&alt_reopened, "ppt/slides/slide1.xml"), false).is_err());
+    assert!(
+        remove_slide_transition(&slide_xml(&alt_reopened, "ppt/slides/slide1.xml"), false).is_err()
+    );
     assert!(matches!(
-        alt_doc.apply_transition_to_all(SlideTransition::new(TransitionEffect::Fade { thru_blk: false })),
+        alt_doc.apply_transition_to_all(SlideTransition::new(TransitionEffect::Fade {
+            thru_blk: false
+        })),
         Err(EditError::InvalidEdit(_))
     ));
     // Re-applying the exact same verbatim self-contained Unknown succeeds cleanly
@@ -683,9 +682,7 @@ fn unknown_attributes_invalid_values_and_extensions_preserve_verbatim() {
     }
 
     // Parse defaults on minimal known OOXML elements.
-    let defaults_xml = format!(
-        "<p:transition xmlns:p14=\"{P14_NS}\"><p14:reveal/></p:transition>"
-    );
+    let defaults_xml = format!("<p:transition xmlns:p14=\"{P14_NS}\"><p14:reveal/></p:transition>");
     let doc = editable(deck_with_transition_xml(
         "ppt/slides/slide1.xml",
         &defaults_xml,
@@ -709,21 +706,27 @@ fn unknown_attributes_invalid_values_and_extensions_preserve_verbatim() {
         "<p:transition/><p:transition/>",
         "",
     );
-    assert!(matches!(open(dup), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide)));
+    assert!(
+        matches!(open(dup), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide))
+    );
 
     let empty_alt = deck_with_transition_xml(
         "ppt/slides/slide1.xml",
         &format!("<mc:AlternateContent xmlns:mc=\"{MC_NS}\"/>"),
         "",
     );
-    assert!(matches!(open(empty_alt), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide)));
+    assert!(
+        matches!(open(empty_alt), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide))
+    );
 
     let bad_branch = deck_with_transition_xml(
         "ppt/slides/slide1.xml",
         &format!("<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Other/></mc:AlternateContent>"),
         "",
     );
-    assert!(matches!(open(bad_branch), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide)));
+    assert!(
+        matches!(open(bad_branch), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide))
+    );
 
     let dup_alt = deck_with_transition_xml(
         "ppt/slides/slide1.xml",
@@ -732,7 +735,9 @@ fn unknown_attributes_invalid_values_and_extensions_preserve_verbatim() {
         ),
         "",
     );
-    assert!(matches!(open(dup_alt), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide)));
+    assert!(
+        matches!(open(dup_alt), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide))
+    );
 }
 
 #[test]
@@ -758,12 +763,27 @@ fn preview_and_actual_playback_share_exact_state_machine_and_ordering() {
     let t2 = SlideTransition::new(TransitionEffect::Cut { thru_blk: true });
 
     let deck = SlideshowDeck::new(vec![
-        SlideshowSlide::new(SlideId(256), false, vec!["S0".into()], format!("{CANARY}-0"))
-            .with_transition(t0.clone()),
-        SlideshowSlide::new(SlideId(257), false, vec!["S1".into()], format!("{CANARY}-1"))
-            .with_transition(t1.clone()),
-        SlideshowSlide::new(SlideId(258), false, vec!["S2".into()], format!("{CANARY}-2"))
-            .with_transition(t2),
+        SlideshowSlide::new(
+            SlideId(256),
+            false,
+            vec!["S0".into()],
+            format!("{CANARY}-0"),
+        )
+        .with_transition(t0.clone()),
+        SlideshowSlide::new(
+            SlideId(257),
+            false,
+            vec!["S1".into()],
+            format!("{CANARY}-1"),
+        )
+        .with_transition(t1.clone()),
+        SlideshowSlide::new(
+            SlideId(258),
+            false,
+            vec!["S2".into()],
+            format!("{CANARY}-2"),
+        )
+        .with_transition(t2),
     ]);
 
     let mut controller = SlideshowController::new(deck, FocusTarget::new("launcher"));
@@ -985,17 +1005,21 @@ fn cancel_jump_exit_and_repeat_leave_zero_residual_state_and_preserve_privacy() 
     assert!(controller.transition_state().active_sound.is_some());
     let cancelled = controller.cancel_transition().expect("cancel transition");
     assert!(cancelled.transition_state.is_clean());
-    assert!(cancelled.transition_events.contains(&TransitionEvent::SoundStopped {
-        slide_id: Some(SlideId(256)),
-        reason: TransitionCancelReason::ExplicitCancel,
-    }));
+    assert!(cancelled
+        .transition_events
+        .contains(&TransitionEvent::SoundStopped {
+            slide_id: Some(SlideId(256)),
+            reason: TransitionCancelReason::ExplicitCancel,
+        }));
 
     // Repeat playback starts clean; exit leaves zero residual state.
     let _ = controller.exit_fullscreen().expect("exit");
     assert!(controller.transition_state().is_clean());
     let _ = controller.enter_fullscreen().expect("re-enter");
     assert!(controller.transition_state().active_sound.is_some());
-    let _ = controller.manual_click().expect("cancel active transition by click");
+    let _ = controller
+        .manual_click()
+        .expect("cancel active transition by click");
     let advance = controller.manual_click().expect("advance after completion");
     assert_eq!(advance.current_slide, Some(1));
     assert!(controller.transition_state().active_sound.is_none());
@@ -1097,7 +1121,9 @@ fn timeline_and_parser_edge_cases_cover_defaults_and_rejections() {
         "",
     );
     assert_eq!(
-        editable(empty_snd).slide_transition(SlideId(256)).expect("read"),
+        editable(empty_snd)
+            .slide_transition(SlideId(256))
+            .expect("read"),
         Some(SlideTransition::none())
     );
 
@@ -1213,7 +1239,9 @@ fn timeline_and_parser_edge_cases_cover_defaults_and_rejections() {
         ),
         "",
     );
-    assert!(matches!(open(alt_mixed), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide)));
+    assert!(
+        matches!(open(alt_mixed), OpenOutcome::ReadOnly(ro) if ro.has_code(ReadOnlyCode::UnsupportedSlide))
+    );
 
     // Multiple non-sndAc children and mixed text inside p:transition preserve verbatim.
     for raw in [
@@ -1255,7 +1283,10 @@ fn timeline_and_parser_edge_cases_cover_defaults_and_rejections() {
         "",
     )]);
     let mut idle_ctrl = SlideshowController::new(deck, FocusTarget::new("f"));
-    assert_eq!(idle_ctrl.manual_click().err(), Some(SlideshowError::NotPresenting));
+    assert_eq!(
+        idle_ctrl.manual_click().err(),
+        Some(SlideshowError::NotPresenting)
+    );
     assert_eq!(
         idle_ctrl.cancel_transition().err(),
         Some(SlideshowError::NotPresenting)
@@ -1324,8 +1355,14 @@ fn d05_review_regressions_timing_cancel_strips_raw_xml_and_unknown_metadata() {
         FocusTarget::new("f"),
     );
     let _ = c_frac.enter_fullscreen().expect("enter");
-    assert_eq!(c_frac.tick(Duration::from_micros(600)).current_slide, Some(0));
-    assert_eq!(c_frac.tick(Duration::from_micros(600)).current_slide, Some(1));
+    assert_eq!(
+        c_frac.tick(Duration::from_micros(600)).current_slide,
+        Some(0)
+    );
+    assert_eq!(
+        c_frac.tick(Duration::from_micros(600)).current_slide,
+        Some(1)
+    );
 
     // Loop termination for consecutive `duration=0, advTm=Some(0)` slides.
     let zero_adv = SlideTransition::none().with_advance_after_ms(0);
@@ -1333,8 +1370,7 @@ fn d05_review_regressions_timing_cancel_strips_raw_xml_and_unknown_metadata() {
         SlideshowDeck::new(vec![
             SlideshowSlide::new(SlideId(1), false, vec!["0".into()], "")
                 .with_transition(zero_adv.clone()),
-            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], "")
-                .with_transition(zero_adv),
+            SlideshowSlide::new(SlideId(2), false, vec!["1".into()], "").with_transition(zero_adv),
             SlideshowSlide::new(SlideId(3), false, vec!["2".into()], ""),
         ]),
         FocusTarget::new("f"),

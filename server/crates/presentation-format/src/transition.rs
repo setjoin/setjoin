@@ -827,9 +827,7 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             };
             Some(TransitionEffect::Reveal { dir, thru_blk })
         }
-        (PM_NS, "dissolve") => {
-            is_only_known_attrs(node, &[]).then_some(TransitionEffect::Dissolve)
-        }
+        (PM_NS, "dissolve") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Dissolve),
         (PM_NS, "blinds") => {
             if !is_only_known_attrs(node, &[("dir", None)]) {
                 return None;
@@ -958,7 +956,16 @@ fn parse_sound_action(node: Node<'_, '_>) -> Option<SoundAction> {
     None
 }
 
-fn parse_transition_metadata(node: Node<'_, '_>) -> (Option<TransitionSpeed>, Option<u32>, bool, Option<u32>, SoundAction, bool) {
+fn parse_transition_metadata(
+    node: Node<'_, '_>,
+) -> (
+    Option<TransitionSpeed>,
+    Option<u32>,
+    bool,
+    Option<u32>,
+    SoundAction,
+    bool,
+) {
     let mut is_unknown = false;
     if !is_only_known_attrs(
         node,
@@ -994,7 +1001,11 @@ fn parse_transition_metadata(node: Node<'_, '_>) -> (Option<TransitionSpeed>, Op
     };
     let advance_after_ms = match node.attribute("advTm") {
         None => None,
-        Some(raw) => match raw.parse::<u32>().ok().filter(|v| *v <= MAX_ADVANCE_AFTER_MS) {
+        Some(raw) => match raw
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v <= MAX_ADVANCE_AFTER_MS)
+        {
             Some(val) => Some(val),
             None => {
                 is_unknown = true;
@@ -1359,9 +1370,9 @@ pub(crate) fn splice_slide_transition(
     let root_slice = xml
         .get(root.range())
         .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld range vanished".to_owned()))?;
-    let close_offset = root_slice.rfind("</").ok_or_else(|| {
-        TransitionError::InvalidUnknownXml("p:sld has no closing tag".to_owned())
-    })?;
+    let close_offset = root_slice
+        .rfind("</")
+        .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld has no closing tag".to_owned()))?;
     let insert_at = root.range().start + close_offset;
     splice(xml, insert_at, insert_at, &markup).ok_or_else(|| {
         TransitionError::InvalidUnknownXml("could not insert transition element".to_owned())
