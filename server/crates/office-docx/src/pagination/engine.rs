@@ -511,9 +511,13 @@ struct SectionGeometry {
 }
 
 fn default_line_metrics(table: &FontMetricsTable, config: &LayoutConfig) -> (i32, i32, i64) {
+    let configured_fallback = config
+        .fallback_font
+        .as_deref()
+        .filter(|name| table.contains(name));
     let metrics = table
         .get(&config.default_latin_font)
-        .or_else(|| table.get(&config.default_east_asian_font))
+        .or_else(|| configured_fallback.and_then(|name| table.get(name)))
         .unwrap_or_else(|| table.builtin_fallback(false));
     let size_half_points = config.default_font_size_half_points;
     let ascent = scale_units(metrics.ascent, size_half_points, metrics.units_per_em);
@@ -741,39 +745,75 @@ fn build_paragraph_lines(
     Ok(lines)
 }
 
-/// Whether the lines `lines[start..end]` of one paragraph can be placed on
-/// subsequent pages without any page holding a single-line fragment.
-fn paragraph_remainder_is_feasible(
-    lines: &[LineBox],
-    start: usize,
-    end: usize,
-    body_height: i64,
-) -> bool {
-    let count = end.saturating_sub(start);
-    if count < 2 {
-        return false;
-    }
-    let mut reachable = vec![false; count + 1];
-    reachable[0] = true;
-    for offset in 0..count {
-        if !reachable[offset] {
-            continue;
+/// Per-section suffix feasibility for widow/orphan control.
+///
+/// `suffix_feasible[index]` is true when the remaining lines of the paragraph
+/// containing `index` can be split across pages so every fragment has at least
+/// two lines and fits `body_height`. Each paragraph is processed once with a
+/// forward sliding window for the furthest fitting fragment from every start
+/// plus a backward reachability scan, giving `O(P)` time and memory across a
+/// paragraph. Line heights are at least one twip after `apply_line_spacing`,
+/// so the sliding window advances monotonically.
+fn precompute_suffix_feasibility(lines: &[LineBox], body_height: i64) -> Vec<bool> {
+    let mut suffix_feasible = vec![false; lines.len()];
+    let mut block_start = 0usize;
+    while block_start < lines.len() {
+        let paragraph_index = lines[block_start].paragraph_index;
+        let mut block_end = block_start + 1;
+        while block_end < lines.len() && lines[block_end].paragraph_index == paragraph_index {
+            block_end += 1;
         }
-        let mut used = 0i64;
-        for index in offset..count {
-            used = used.saturating_add(i64::from(lines[start + index].height_twips));
-            if used > body_height {
-                break;
+        let count = block_end - block_start;
+        if count >= 2 {
+            // `max_end[offset]` is the exclusive end of the furthest fragment
+            // starting at `offset` whose summed height fits `body_height`.
+            let mut max_end = vec![0usize; count];
+            let mut right = 0usize;
+            let mut used = 0i64;
+            for left in 0..count {
+                if right < left {
+                    right = left;
+                    used = 0;
+                }
+                while right < count {
+                    let next =
+                        used.saturating_add(i64::from(lines[block_start + right].height_twips));
+                    if next > body_height {
+                        break;
+                    }
+                    used = next;
+                    right += 1;
+                }
+                max_end[left] = right;
+                if right > left {
+                    used = used.saturating_sub(i64::from(lines[block_start + left].height_twips));
+                }
             }
-            if index + 1 - offset >= 2 {
-                reachable[index + 1] = true;
+            // Position `count` is the reachable end of the paragraph.
+            // `next_true[offset]` is the smallest reachable position at or
+            // after `offset`, so a feasible fragment exists exactly when that
+            // position is within `max_end[offset]`.
+            let mut next_true = vec![usize::MAX; count + 2];
+            next_true[count] = count;
+            for offset in (0..count).rev() {
+                let reachable = offset + 2 <= count && {
+                    let candidate = next_true[offset + 2];
+                    candidate != usize::MAX && candidate <= max_end[offset]
+                };
+                suffix_feasible[block_start + offset] = reachable;
+                next_true[offset] = if reachable {
+                    offset
+                } else {
+                    next_true[offset + 1]
+                };
             }
         }
+        block_start = block_end;
     }
-    reachable[count]
+    suffix_feasible
 }
 
-fn break_allowed(lines: &[LineBox], cursor: usize, index: usize, body_height: i64) -> bool {
+fn break_allowed(lines: &[LineBox], suffix_feasible: &[bool], cursor: usize, index: usize) -> bool {
     let previous = &lines[index];
     let next = &lines[index + 1];
     if !next.is_first_in_paragraph {
@@ -784,21 +824,13 @@ fn break_allowed(lines: &[LineBox], cursor: usize, index: usize, body_height: i6
             // Count the fragment of this paragraph already placed on the
             // current page; cumulative paragraph line count would miss a
             // single-line continuation fragment.
-            let mut fragment_start = index;
-            while fragment_start > cursor
-                && lines[fragment_start - 1].paragraph_index == previous.paragraph_index
-            {
-                fragment_start -= 1;
-            }
+            let fragment_start = cursor.max(index.saturating_sub(previous.line_index));
             let lines_on_page = index + 1 - fragment_start;
             let lines_after = next.paragraph_line_count.saturating_sub(next.line_index);
             if lines_on_page < 2 || lines_after < 2 {
                 return false;
             }
-            let paragraph_end = (index + 1..lines.len())
-                .find(|&candidate| lines[candidate].paragraph_index != previous.paragraph_index)
-                .unwrap_or(lines.len());
-            if !paragraph_remainder_is_feasible(lines, index + 1, paragraph_end, body_height) {
+            if !suffix_feasible[index + 1] {
                 return false;
             }
         }
@@ -810,10 +842,14 @@ fn break_allowed(lines: &[LineBox], cursor: usize, index: usize, body_height: i6
     !previous.keep_with_next
 }
 
-fn select_page_end(lines: &[LineBox], cursor: usize, body_height: i64) -> usize {
+fn select_page_end(
+    lines: &[LineBox],
+    suffix_feasible: &[bool],
+    cursor: usize,
+    body_height: i64,
+) -> usize {
     let total = lines.len();
     let mut used = 0i64;
-    let mut best_legal: Option<usize> = None;
     let mut max_fitting = cursor;
     for index in cursor..total {
         if index > cursor {
@@ -837,18 +873,19 @@ fn select_page_end(lines: &[LineBox], cursor: usize, body_height: i64) -> usize 
         }
         used += height;
         max_fitting = index + 1;
-        let next = index + 1;
-        if next == total {
-            return total;
-        }
-        if break_allowed(lines, cursor, index, body_height) {
-            best_legal = Some(next);
+    }
+    if max_fitting == total {
+        return total;
+    }
+    if max_fitting <= cursor {
+        return (cursor + 1).min(total);
+    }
+    for end in (cursor + 1..=max_fitting).rev() {
+        if break_allowed(lines, suffix_feasible, cursor, end - 1) {
+            return end;
         }
     }
-    if let Some(end) = best_legal {
-        return end;
-    }
-    max_fitting.max(cursor + 1).min(total)
+    max_fitting
 }
 
 fn validate_section(
@@ -1013,6 +1050,7 @@ pub(crate) fn layout_document(
 
         let body_top = i64::from(geometry.body_rect.y_twips);
         let body_height = i64::from(geometry.body_rect.height_twips);
+        let suffix_feasible = precompute_suffix_feasibility(&section_lines, body_height);
         let mut cursor = 0usize;
         let mut section_ordinal: u32 = 0;
         loop {
@@ -1022,7 +1060,7 @@ pub(crate) fn layout_document(
             let (end, start_cause) = if section_lines.is_empty() {
                 (0usize, section_start_cause(section_index))
             } else {
-                let end = select_page_end(&section_lines, cursor, body_height);
+                let end = select_page_end(&section_lines, &suffix_feasible, cursor, body_height);
                 let cause = if cursor == 0 {
                     section_start_cause(section_index)
                 } else if section_lines[cursor].is_first_in_paragraph
@@ -1443,5 +1481,105 @@ mod tests {
         assert_eq!(rect.y_twips, 720);
         assert_eq!(rect.width_twips, 11906 - 2880);
         assert_eq!(rect.height_twips, 720);
+    }
+
+    #[test]
+    fn precomputed_suffix_feasibility_matches_dp_semantics() {
+        fn reference_feasibility(
+            lines: &[LineBox],
+            start: usize,
+            end: usize,
+            body_height: i64,
+        ) -> bool {
+            let count = end.saturating_sub(start);
+            if count < 2 {
+                return false;
+            }
+            let mut reachable = vec![false; count + 1];
+            reachable[0] = true;
+            for offset in 0..count {
+                if !reachable[offset] {
+                    continue;
+                }
+                let mut used = 0i64;
+                for index in offset..count {
+                    used = used.saturating_add(i64::from(lines[start + index].height_twips));
+                    if used > body_height {
+                        break;
+                    }
+                    if index + 1 - offset >= 2 {
+                        reachable[index + 1] = true;
+                    }
+                }
+            }
+            reachable[count]
+        }
+
+        fn line(
+            paragraph_index: usize,
+            line_index: usize,
+            line_count: usize,
+            height_twips: i32,
+        ) -> LineBox {
+            LineBox {
+                paragraph_index,
+                line_index,
+                text: String::new(),
+                width_twips: 0,
+                x_twips: 0,
+                ascent_twips: 0,
+                height_twips,
+                is_first_in_paragraph: line_index == 0,
+                is_last_in_paragraph: line_index + 1 == line_count,
+                paragraph_line_count: line_count,
+                keep_with_next: false,
+                keep_lines_together: false,
+                widow_orphan_control: true,
+                page_break_before: false,
+                spacing_before_twips: 0,
+                spacing_after_twips: 0,
+            }
+        }
+
+        let patterns: &[&[i32]] = &[
+            &[300, 300, 300, 300, 300, 500],
+            &[100, 100, 100, 100, 100],
+            &[1, 1, 1, 1, 1, 1, 1],
+            &[250, 50, 400, 100, 350, 75],
+            &[600, 600],
+        ];
+        for pattern in patterns {
+            let lines: Vec<LineBox> = pattern
+                .iter()
+                .enumerate()
+                .map(|(index, &height)| line(0, index, pattern.len(), height))
+                .collect();
+            for body_height in 1..=1200i64 {
+                let suffix = precompute_suffix_feasibility(&lines, body_height);
+                for (start, &actual) in suffix.iter().enumerate() {
+                    assert_eq!(
+                        actual,
+                        reference_feasibility(&lines, start, lines.len(), body_height),
+                        "pattern {pattern:?} start {start} body_height {body_height}"
+                    );
+                }
+            }
+        }
+
+        let mut lines: Vec<LineBox> = [300, 300, 300, 300]
+            .into_iter()
+            .enumerate()
+            .map(|(index, height)| line(0, index, 4, height))
+            .collect();
+        lines.extend(
+            [400, 400, 400]
+                .into_iter()
+                .enumerate()
+                .map(|(index, height)| line(1, index, 3, height)),
+        );
+        assert_eq!(
+            precompute_suffix_feasibility(&lines, 800),
+            vec![true, false, true, false, false, true, false]
+        );
     }
 }

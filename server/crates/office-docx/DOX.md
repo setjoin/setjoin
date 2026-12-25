@@ -199,9 +199,11 @@ line allowed; non-positive line width is `InvalidParagraph`), `LineSpacing`
 `keep_with_next`, `keep_lines_together`, `widow_orphan_control` (default true),
 `page_break_before` and `kinsoku`. Natural line height is the maximum scaled
 ascent+descent+gap over the line's glyphs; empty/hard-broken lines use the
-configured default line metrics. Spacing before a paragraph is suppressed at
-page top and spacing after is dropped at page bottom; between two paragraphs
-on one page both previous after and current before apply.
+configured default Latin line metrics, including `LayoutConfig::fallback_font`
+when the default Latin family is absent from the table. Spacing before a
+paragraph is suppressed at page top and spacing after is dropped at page
+bottom; between two paragraphs on one page both previous after and current
+before apply.
 
 **Pagination invariants.** Break opportunities are legal unless: an internal
 break violates `keep_lines_together`; an internal break violates widow/orphan
@@ -315,8 +317,10 @@ through a saved copy. The proptest admission guard lists this crate.
 `tests/pagination_b02.rs` covers Kinsoku closing/opening boundary cases and
 per-paragraph disabling, CJK/Latin mixed wraps and oversized word breaks,
 line/paragraph spacing, indents and alignment geometry, widow/orphan,
-keep-lines-together and keep-with-next behavior, missing-font diagnostics and
-identical pagination without substituted page breaks, loaded metric tables,
+keep-lines-together and keep-with-next behavior, exact widow/orphan boundary
+splits and linear-time large `ExactTwips(1)` paragraphs, missing-font
+diagnostics and identical pagination without substituted page breaks, loaded
+metric tables,
 multi-section orientation/margin/header/footer/page-number switches with
 distinct first/even/odd bindings and body/footer geometry, header/footer
 default fallback with distinct flags off and blank absent first/even

@@ -9,6 +9,8 @@
 
 mod support;
 
+use std::time::{Duration, Instant};
+
 use setjoin_office_docx::pagination::{
     is_east_asian_wide, kinsoku_forbids_line_end, kinsoku_forbids_line_start, Alignment,
     FontMetricsTable, FontSlot, HeaderFooterBinding, HeaderFooterContent, HeaderFooterVariant,
@@ -487,6 +489,90 @@ fn widow_orphan_control_avoids_single_line_continuation_fragments() {
             "no page may hold a single-line continuation fragment"
         );
     }
+}
+
+#[test]
+fn large_exact_twips_paragraph_lays_out_in_linear_time_on_one_page() {
+    let table = metrics();
+    let cfg = config();
+    // A4 body height is 13958 twips. 13,957 soft breaks produce 13,958 blank
+    // lines at ExactTwips(1), exactly fitting one page. The former per-break
+    // O(P^2) DP made this quadratic/cubic CPU work.
+    let newlines = 13_957usize;
+    let expected_lines = newlines + 1;
+    let mut document = LayoutDocument::new(Section::a4());
+    document.append_paragraph(
+        mixed_paragraph(&"\n".repeat(newlines)).with_line_spacing(LineSpacing::ExactTwips(1)),
+    );
+    let started = Instant::now();
+    let layout = document
+        .layout(&table, &cfg)
+        .expect("large exact-spacing paragraph layouts");
+    let elapsed = started.elapsed();
+    assert_eq!(layout.page_count(), 1);
+    assert_eq!(layout.pages[0].lines.len(), expected_lines);
+    assert_eq!(layout.paragraphs.len(), 1);
+    assert_eq!(layout.paragraphs[0].line_count, expected_lines);
+    assert_eq!(layout.paragraphs[0].first_page_index, 0);
+    assert_eq!(layout.paragraphs[0].last_page_index, 0);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "large ExactTwips(1) layout took {elapsed:?}, expected well under 1s"
+    );
+    eprintln!("large ExactTwips(1) paragraph ({expected_lines} lines) laid out in {elapsed:?}");
+}
+
+#[test]
+fn widow_orphan_exact_boundary_splits_preserve_feasibility() {
+    let table = metrics();
+    let cfg = config();
+    // Each line is ExactTwips(100) and the body holds exactly `capacity`
+    // lines. Splits follow the greedy latest legal break under the exact
+    // widow/orphan suffix feasibility rule; only an unpartitionable remainder
+    // (capacity 2 with odd count) may fall back to a single line.
+    let cases: &[(usize, usize, &[usize])] = &[
+        (3, 2, &[2, 1]),
+        (4, 2, &[2, 2]),
+        (5, 2, &[2, 2, 1]),
+        (6, 2, &[2, 2, 2]),
+        (7, 2, &[2, 2, 2, 1]),
+        (3, 3, &[3]),
+        (4, 3, &[2, 2]),
+        (5, 3, &[3, 2]),
+        (6, 3, &[3, 3]),
+        (7, 3, &[3, 2, 2]),
+        (3, 4, &[3]),
+        (4, 4, &[4]),
+        (5, 4, &[3, 2]),
+        (6, 4, &[4, 2]),
+        (7, 4, &[4, 3]),
+    ];
+    for &(count, capacity, expected) in cases {
+        let mut document = LayoutDocument::new(simple_section(2000, (capacity * 100) as i32));
+        let text = (0..count)
+            .map(|line| format!("l{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        document.append_paragraph(
+            mixed_paragraph(&text).with_line_spacing(LineSpacing::ExactTwips(100)),
+        );
+        let layout = document
+            .layout(&table, &cfg)
+            .unwrap_or_else(|error| panic!("count {count} capacity {capacity}: {error}"));
+        let splits: Vec<usize> = layout.pages.iter().map(|page| page.lines.len()).collect();
+        assert_eq!(
+            splits, expected,
+            "count {count} capacity {capacity} split mismatch"
+        );
+        assert_eq!(splits.iter().sum::<usize>(), count);
+        if !(capacity == 2 && count % 2 == 1) {
+            assert!(
+                splits.iter().all(|&lines| lines >= 2),
+                "unexpected single-line fragment for count {count} capacity {capacity}: {splits:?}"
+            );
+        }
+    }
+    assert_eq!(cases[3].2, &[2, 2, 2]);
 }
 
 fn option_lines(layout: &setjoin_office_docx::pagination::Layout, page: usize) -> Vec<String> {
