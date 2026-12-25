@@ -3768,3 +3768,281 @@ fn move_accept_relocates_strictly_inner_collapsed_comment_but_not_outer_boundary
         document
     );
 }
+
+#[test]
+fn accept_all_relocates_same_and_cross_paragraph_move_comment_anchors() {
+    // Same-paragraph move with wholly-contained and nested comments, plus
+    // a cross-paragraph move with wholly-contained, reply, strictly interior
+    // collapsed, partial-overlap, and outer-boundary collapsed comments.
+    let mut document = ReviewDocument::from_paragraphs(["aa bb cc", "aX0Yb", "dest"]).expect("doc");
+
+    // Paragraph 0: comment on "aa" (0..2) and nested on "a" (0..1).
+    document
+        .add_comment(bob(1, "2026-12-23T09:00:00Z"), "same-para whole", 0, 0, 2)
+        .expect("p0 whole");
+    document
+        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "same-para inner", 0, 0, 1)
+        .expect("p0 inner");
+
+    // Paragraph 1: inner collapsed comment between X and Y.
+    document
+        .add_comment(alice(3, "2026-12-23T09:02:00Z"), "inner collapsed", 1, 2, 3)
+        .expect("inner collapsed");
+    document
+        .track_deletion(1, 2, 3, alice(4, "2026-12-23T09:03:00Z"))
+        .expect("delete 0");
+    document.accept_revision(4).expect("collapse inner");
+    // Paragraph 1 is now "aXYb".
+
+    // Outer-boundary collapsed comment strictly before X (on "a" at 0..1).
+    document
+        .add_comment(bob(5, "2026-12-23T09:04:00Z"), "outer collapsed", 1, 0, 1)
+        .expect("outer collapsed");
+    document
+        .track_deletion(1, 0, 1, bob(6, "2026-12-23T09:05:00Z"))
+        .expect("delete a");
+    document.accept_revision(6).expect("collapse outer");
+    // Paragraph 1 is now "XYb".
+
+    // Wholly-contained comment on "XY" (0..2) with a reply.
+    document
+        .add_comment(alice(7, "2026-12-23T09:06:00Z"), "cross whole", 1, 0, 2)
+        .expect("cross whole");
+    document
+        .reply_to_comment(7, bob(8, "2026-12-23T09:07:00Z"), "reply to cross")
+        .expect("reply");
+    // Partial overlap extending past the right boundary of "XY" ("Yb", 1..3).
+    document
+        .add_comment(bob(9, "2026-12-23T09:08:00Z"), "right partial", 1, 1, 3)
+        .expect("right partial");
+
+    // Partial overlap on left boundary of a second source? Add one on "dest" -> keep simple:
+    // paragraph 1 has "XYb"; move "XY" (0..2) -> paragraph 2 offset 4 ("dest").
+    // Add left partial on paragraph 0: " bb" starts at 2, so comment 1..3 overlaps "aa" right edge.
+    document
+        .add_comment(bob(10, "2026-12-23T09:09:00Z"), "p0 right partial", 0, 1, 3)
+        .expect("p0 partial");
+
+    // Move "aa" within paragraph 0 to end (8).
+    document
+        .track_move(0, 0, 2, 0, 8, alice(20, "2026-12-23T09:10:00Z"))
+        .expect("same-para move");
+    // Move "XY" from paragraph 1 (0..2) to paragraph 2 end (4).
+    document
+        .track_move(1, 0, 2, 2, 4, bob(21, "2026-12-23T09:11:00Z"))
+        .expect("cross-para move");
+
+    let outcome = document.accept_all();
+    assert_eq!(outcome.applied(), &[20, 21]);
+    assert_eq!(document.revision_count(), 0);
+    assert_eq!(document.raw_text(), " bb ccaa\nb\ndestXY");
+
+    // Same-paragraph move relocated wholly-contained and nested comments.
+    assert_eq!(
+        document.comment_anchor(1).expect("p0 whole"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 6,
+            end: 8
+        }
+    );
+    assert_eq!(
+        document.comment_anchor_text(1).expect("p0 whole text"),
+        "aa"
+    );
+    assert_eq!(
+        document.comment_anchor(2).expect("p0 inner"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 6,
+            end: 7
+        }
+    );
+    assert_eq!(document.comment_anchor_text(2).expect("p0 inner text"), "a");
+    // Partial overlap on paragraph 0 stayed on the unmoved space.
+    assert_eq!(
+        document.comment_anchor(10).expect("p0 partial"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 1
+        }
+    );
+    assert_eq!(
+        document.comment_anchor_text(10).expect("p0 partial text"),
+        " "
+    );
+
+    // Cross-paragraph move relocated whole comment, reply, and inner collapsed.
+    assert_eq!(
+        document.comment_anchor(7).expect("cross whole"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 4,
+            end: 6
+        }
+    );
+    assert_eq!(
+        document.comment_anchor_text(7).expect("cross whole text"),
+        "XY"
+    );
+    assert_eq!(document.comment_anchor_text(8).expect("reply text"), "XY");
+    assert_eq!(
+        document.comment_anchor(3).expect("inner collapsed"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 5,
+            end: 5
+        }
+    );
+    // Outer-boundary collapsed comment and right partial stayed in paragraph 1.
+    assert_eq!(
+        document.comment_anchor(5).expect("outer stayed"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 0,
+            end: 0
+        }
+    );
+    assert_eq!(
+        document.comment_anchor(9).expect("right partial stayed"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 0,
+            end: 1
+        }
+    );
+    assert_eq!(
+        document.comment_anchor_text(9).expect("right partial text"),
+        "b"
+    );
+
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse"),
+        document
+    );
+}
+
+#[test]
+fn accept_by_author_relocates_move_comment_anchors_for_author_only() {
+    let mut document = ReviewDocument::from_paragraphs(["aa bb", "cc dd", "end"]).expect("doc");
+    document
+        .add_comment(bob(1, "2026-12-23T09:00:00Z"), "on aa", 0, 0, 2)
+        .expect("comment aa");
+    document
+        .add_comment(alice(2, "2026-12-23T09:01:00Z"), "on cc", 1, 0, 2)
+        .expect("comment cc");
+    document
+        .track_move(0, 0, 2, 2, 3, alice(10, "2026-12-23T09:02:00Z"))
+        .expect("alice move aa");
+    document
+        .track_move(1, 0, 2, 1, 5, bob(11, "2026-12-23T09:03:00Z"))
+        .expect("bob move cc");
+
+    let outcome = document
+        .accept_by_author(&Author::new("Alice").expect("alice"))
+        .expect("accept Alice");
+    assert_eq!(outcome.applied(), &[10]);
+    assert!(document.revision(10).is_none());
+    assert!(document.revision(11).is_some());
+
+    // Alice's moved comment followed "aa" to paragraph 2.
+    assert_eq!(
+        document.comment_anchor(1).expect("aa moved"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 3,
+            end: 5
+        }
+    );
+    assert_eq!(document.comment_anchor_text(1).expect("aa text"), "aa");
+    // Bob's pending move and its comment stayed at paragraph 1 source.
+    assert_eq!(
+        document.comment_anchor(2).expect("cc still at source"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 0,
+            end: 2
+        }
+    );
+    assert_eq!(document.comment_anchor_text(2).expect("cc text"), "cc");
+
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse");
+    assert_eq!(reparsed, document);
+}
+
+#[test]
+fn unaccepted_move_with_inner_comment_markers_roundtrips_ooxml() {
+    let mut document = ReviewDocument::from_paragraphs(["aX0YZb", "dest"]).expect("doc");
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "inner collapsed", 0, 2, 3)
+        .expect("inner collapsed");
+    document
+        .track_deletion(0, 2, 3, alice(2, "2026-12-23T09:01:00Z"))
+        .expect("delete 0");
+    document.accept_revision(2).expect("collapse inner");
+    // Paragraph 0 is now "aXYZb"; comment 3 spans "Y" (2..3) strictly inside "XYZ" (1..4).
+    document
+        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "inner span", 0, 2, 3)
+        .expect("inner span");
+    document
+        .reply_to_comment(3, alice(4, "2026-12-23T09:03:00Z"), "inner reply")
+        .expect("inner reply");
+    document
+        .track_move(0, 1, 4, 1, 4, alice(5, "2026-12-23T09:04:00Z"))
+        .expect("move XYZ");
+
+    let fragments = document.to_ooxml_fragments().expect("serialize unaccepted");
+    let move_from_start = fragments
+        .document_xml
+        .find("<w:moveFrom ")
+        .expect("moveFrom start");
+    let move_from_end = fragments.document_xml[move_from_start..]
+        .find("</w:moveFrom>")
+        .expect("moveFrom end")
+        + move_from_start;
+    let move_from_xml = &fragments.document_xml[move_from_start..move_from_end];
+    assert!(
+        move_from_xml.contains("<w:commentRangeStart w:id=\"1\"/>")
+            && move_from_xml.contains("<w:commentRangeEnd w:id=\"1\"/>"),
+        "expected inner collapsed comment markers inside w:moveFrom: {move_from_xml}"
+    );
+    assert!(
+        move_from_xml.contains("<w:commentRangeStart w:id=\"3\"/>")
+            && move_from_xml.contains("<w:commentRangeEnd w:id=\"3\"/>")
+            && move_from_xml.contains("<w:commentReference w:id=\"4\"/>"),
+        "expected inner span comment markers and reply reference inside w:moveFrom: {move_from_xml}"
+    );
+
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse unaccepted");
+    assert_eq!(reparsed, document);
+    assert_eq!(
+        reparsed.to_ooxml_fragments().expect("reserialize"),
+        fragments
+    );
+
+    // Accepting the reparsed document relocates both inner comments.
+    let mut accepted = reparsed;
+    accepted.accept_all();
+    assert_eq!(accepted.raw_text(), "ab\ndestXYZ");
+    assert_eq!(
+        accepted.comment_anchor(1).expect("inner collapsed moved"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 5,
+            end: 5
+        }
+    );
+    assert_eq!(
+        accepted.comment_anchor(3).expect("inner span moved"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 5,
+            end: 6
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(3).expect("span text"), "Y");
+    assert_eq!(accepted.comment_anchor_text(4).expect("reply text"), "Y");
+}

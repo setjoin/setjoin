@@ -1569,6 +1569,17 @@ impl ReviewDocument {
     /// revision annotations left. Comment markers are preserved.
     pub fn accept_all(&mut self) -> ApplyOutcome {
         let applied: Vec<RevisionId> = self.revisions.keys().copied().collect();
+        // Relocate wholly-contained comment anchors for pending moves before
+        // stripping deleted tokens; moves are mutually disjoint per validate().
+        let move_ids: Vec<RevisionId> = self
+            .revisions
+            .iter()
+            .filter(|(_, revision)| revision.kind() == RevisionKind::Move)
+            .map(|(id, _)| *id)
+            .collect();
+        for move_id in move_ids {
+            relocate_move_comment_anchors(&mut self.paragraphs, move_id);
+        }
         for paragraph in &mut self.paragraphs {
             paragraph.ppr_change = None;
             let mut tokens = Vec::with_capacity(paragraph.tokens.len());

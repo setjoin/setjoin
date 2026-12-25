@@ -2233,3 +2233,173 @@ fn move_accept_relocates_comment_anchor_and_format_run_enforces_bijection() {
         Err(ReviewError::InvalidFormatting(_))
     ));
 }
+
+#[test]
+fn accept_all_and_accept_by_author_relocate_move_comment_anchors_and_unaccepted_roundtrip() {
+    // Unaccepted move with inner comment markers inside w:moveFrom round-trips.
+    let mut doc = ReviewDocument::from_paragraphs(["abXYZcd", "ef gh", "dest"]).expect("document");
+    // Paragraph 0: wholly-contained comment on "XYZ" (2..5) + left partial "bX" (1..3).
+    doc.add_comment(
+        attribution(1, "Bob", "2026-12-23T09:00:00Z"),
+        "whole",
+        0,
+        2,
+        5,
+    )
+    .expect("whole");
+    doc.add_comment(
+        attribution(2, "Bob", "2026-12-23T09:01:00Z"),
+        "left partial",
+        0,
+        1,
+        3,
+    )
+    .expect("left partial");
+    // Outer-boundary collapsed comment on "a" (0..1) collapsed before move.
+    doc.add_comment(
+        attribution(3, "Bob", "2026-12-23T09:02:00Z"),
+        "outer",
+        0,
+        0,
+        1,
+    )
+    .expect("outer");
+    doc.track_deletion(0, 0, 1, attribution(4, "Bob", "2026-12-23T09:03:00Z"))
+        .expect("delete a");
+    doc.accept_revision(4).expect("collapse outer");
+    // Paragraph 0 is now "bXYZcd" (XYZ is 1..4).
+    doc.add_comment(
+        attribution(5, "Alice", "2026-12-23T09:04:00Z"),
+        "inner Y",
+        0,
+        2,
+        3,
+    )
+    .expect("inner Y");
+    // Paragraph 1: wholly-contained comment on "ef" (0..2) for same-paragraph move.
+    doc.add_comment(
+        attribution(6, "Alice", "2026-12-23T09:05:00Z"),
+        "same para",
+        1,
+        0,
+        2,
+    )
+    .expect("same para");
+    doc.track_move(
+        0,
+        1,
+        4,
+        2,
+        4,
+        attribution(10, "Alice", "2026-12-23T09:06:00Z"),
+    )
+    .expect("cross-para move");
+    doc.track_move(
+        1,
+        0,
+        2,
+        1,
+        5,
+        attribution(11, "Bob", "2026-12-23T09:07:00Z"),
+    )
+    .expect("same-para move");
+
+    let unaccepted_fragments = doc.to_ooxml_fragments().expect("serialize unaccepted");
+    let move_from_start = unaccepted_fragments
+        .document_xml
+        .find("<w:moveFrom w:id=\"10\"")
+        .expect("moveFrom 10");
+    let move_from_end = unaccepted_fragments.document_xml[move_from_start..]
+        .find("</w:moveFrom>")
+        .expect("moveFrom end")
+        + move_from_start;
+    let move_from_xml = &unaccepted_fragments.document_xml[move_from_start..move_from_end];
+    assert!(move_from_xml.contains("<w:commentRangeStart w:id=\"5\"/>"));
+    assert!(move_from_xml.contains("<w:commentRangeEnd w:id=\"5\"/>"));
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&unaccepted_fragments).expect("reparse unaccepted"),
+        doc
+    );
+
+    // accept_by_author relocates Alice's cross-para move comments, leaves Bob's alone.
+    let mut by_author = doc.clone();
+    by_author
+        .accept_by_author(&Author::new("Alice").expect("alice"))
+        .expect("accept Alice");
+    assert_eq!(
+        by_author.comment_anchor(1).expect("whole moved"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 4,
+            end: 7
+        }
+    );
+    assert_eq!(
+        by_author.comment_anchor(5).expect("inner Y moved"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 5,
+            end: 6
+        }
+    );
+    assert_eq!(
+        by_author.comment_anchor(6).expect("bob move pending"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 0,
+            end: 2
+        }
+    );
+
+    // accept_all relocates both moves' wholly-contained comments and leaves
+    // partial overlap and outer-boundary collapsed anchors untouched.
+    let mut accepted_all = doc;
+    let outcome = accepted_all.accept_all();
+    assert_eq!(outcome.applied(), &[10, 11]);
+    assert_eq!(accepted_all.raw_text(), "bcd\n ghef\ndestXYZ");
+    assert_eq!(
+        accepted_all.comment_anchor(1).expect("whole moved"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 4,
+            end: 7
+        }
+    );
+    assert_eq!(
+        accepted_all.comment_anchor(5).expect("inner Y moved"),
+        CommentAnchor {
+            paragraph: 2,
+            start: 5,
+            end: 6
+        }
+    );
+    assert_eq!(
+        accepted_all.comment_anchor(6).expect("same para moved"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 3,
+            end: 5
+        }
+    );
+    assert_eq!(
+        accepted_all.comment_anchor(2).expect("left partial stayed"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 1
+        }
+    );
+    assert_eq!(
+        accepted_all.comment_anchor(3).expect("outer stayed"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 0
+        }
+    );
+    let accepted_fragments = accepted_all.to_ooxml_fragments().expect("serialize all");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&accepted_fragments).expect("reparse all"),
+        accepted_all
+    );
+}

@@ -71,9 +71,13 @@
 //! * Move revisions pair `w:moveFrom`/`w:moveTo` with matching
 //!   `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` markers by
 //!   `w:name`; `w:moveFrom` uses `w:t` (not `w:delText`, which belongs only to
-//!   `w:del`); accepting keeps the destination and removes the source,
-//!   rejecting keeps the source and removes the destination. Unpaired ranges
-//!   fail closed.
+//!   `w:del`); accepting (via [`ReviewDocument::accept_revision`],
+//!   [`ReviewDocument::accept_by_author`], or [`ReviewDocument::accept_all`])
+//!   keeps the destination, removes the source, and relocates wholly-contained
+//!   comment anchors (including strictly interior collapsed anchors) onto the
+//!   destination while leaving partial overlaps and outer-boundary collapsed
+//!   anchors on the source; rejecting keeps the source and removes the
+//!   destination. Unpaired ranges fail closed.
 
 mod error;
 mod model;
