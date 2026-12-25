@@ -782,6 +782,23 @@ impl DocBuilder {
             )));
         }
         let local = child.tag_name().name();
+        if move_state.open.is_some()
+            && active.move_depth == 0
+            && !matches!(
+                local,
+                "moveFrom"
+                    | "moveTo"
+                    | "moveFromRangeStart"
+                    | "moveToRangeStart"
+                    | "moveFromRangeEnd"
+                    | "moveToRangeEnd"
+            )
+        {
+            return Err(malformed(
+                "document",
+                format!("w:{local} is not allowed inside a move range outside w:moveFrom/w:moveTo"),
+            ));
+        }
         match local {
             "ins" | "del" => {
                 if active.move_depth > 0 {
@@ -1095,6 +1112,7 @@ impl DocBuilder {
                             offset: *char_count,
                             order,
                         });
+                        self.last_char_token = None;
                     }
                     other => {
                         return Err(ReviewError::UnsupportedElement(format!("w:r/w:{other}")));
@@ -1123,6 +1141,7 @@ impl DocBuilder {
                 } else {
                     Token::CommentEnd(id)
                 });
+                self.last_char_token = None;
             }
             "moveFromRangeStart" | "moveToRangeStart" => {
                 if active.depth > 0 || active.move_depth > 0 {

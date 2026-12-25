@@ -790,13 +790,23 @@ impl ReviewDocument {
                     count: self.paragraphs.len(),
                 });
             };
-            let insert_index = boundary_token_index(&destination.tokens, destination_index).ok_or(
-                ReviewError::PositionOutOfRange {
+            let mut insert_index = boundary_token_index(&destination.tokens, destination_index)
+                .ok_or(ReviewError::PositionOutOfRange {
                     paragraph: destination_paragraph,
                     index: destination_index,
                     count: destination_char_count,
-                },
-            )?;
+                })?;
+            // Inserting moved content at a position anchored by a comment range
+            // start must stay outside that comment's range so accepting the
+            // move cannot expand an unrelated comment anchor.
+            while insert_index > 0
+                && matches!(
+                    destination.tokens.get(insert_index - 1),
+                    Some(Token::CommentStart(_))
+                )
+            {
+                insert_index -= 1;
+            }
             let destination_tokens: Vec<Token> = moved
                 .into_iter()
                 .map(|(ch, properties)| Token::Char {
@@ -1983,7 +1993,16 @@ impl ReviewDocument {
                     && right_kind == RevisionKind::FormatChange;
                 let left_contains = left_first <= right_first && right_last <= left_last;
                 let right_contains = right_first <= left_first && left_last <= right_last;
-                if involves_move || both_format || (!left_contains && !right_contains) {
+                let both_text = matches!(left_kind, RevisionKind::Insert | RevisionKind::Delete)
+                    && matches!(right_kind, RevisionKind::Insert | RevisionKind::Delete);
+                let cross_author_text = both_text
+                    && self.revisions.get(&left_id).map(Revision::author)
+                        != self.revisions.get(&right_id).map(Revision::author);
+                if involves_move
+                    || both_format
+                    || cross_author_text
+                    || (!left_contains && !right_contains)
+                {
                     return Err(ReviewError::OverlappingRevisions {
                         first: left_id.min(right_id),
                         second: left_id.max(right_id),

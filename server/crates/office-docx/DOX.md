@@ -184,7 +184,10 @@ or any runtime.
   Inserting strictly inside another author's revision is rejected atomically
   with `ReviewError::OverlappingRevisions` and leaves the document unchanged;
   newly inserted text is never annotated with another author's insertion or
-  deletion revisions.
+  deletion revisions. Cross-author nested text revisions, including a deletion
+  covering or nested with another author's pending insertion, are rejected
+  atomically so accepting or rejecting one author's change can never orphan
+  another author's pending revision.
 - Formatting changes store the current canonical inner `w:rPr`/`w:pPr`
   property XML on the target run range or paragraph and the previous snapshot
   in the revision. Accepting keeps the current formatting and removes the
@@ -192,10 +195,13 @@ or any runtime.
   changes require uniform properties over one contiguous run; paragraph-level
   changes target one paragraph. Malformed `w:rPrChange`/`w:pPrChange` markup,
   invalid snapshots, mixed properties and overlapping formatting changes fail
-  closed. A logical run format revision split across comment markers or
-  nested `w:ins`/`w:del` boundaries emits a fresh unique deterministic auxiliary
-  `w:id` on each continuation run and re-merges the segments on parse so
-  accept/reject still targets one logical revision. Formatting property
+  closed. A logical run format revision split across nested `w:ins`/`w:del`
+  boundaries emits a fresh unique deterministic auxiliary `w:id` on each
+  continuation run and re-merges the segments on parse so accept/reject still
+  targets one logical revision. Comment start/end/reference markers break
+  continuation tracking, so distinct formatting revisions separated by a
+  comment marker keep separate ids and independent accept/reject operations.
+  Formatting property
   snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
   (including a pre-parse input byte check) instead of recursing or amplifying
   memory without bound; run properties are shared across character tokens and
@@ -212,11 +218,18 @@ or any runtime.
   duplicate revision ids, attribution mismatches and source/destination text
   mismatches fail closed (`ReviewError::UnpairedMoveRange`,
   `DuplicateMoveRangeId`, `MoveAttributionMismatch`, `MoveTextMismatch`).
+  Moving content to a destination position adjacent to a comment range start
+  places the moved text before that comment marker, keeping unrelated comment
+  anchors stable. Ordinary runs, `w:ins`/`w:del` and stray content between
+  move range markers outside `w:moveFrom`/`w:moveTo` fail closed as
+  `ReviewError::MalformedDocument`.
 - Accept/reject work per revision, per author, and for all revisions,
   producing clean final text with no orphaned revision metadata or markers.
   Author isolation is strict: rejecting author A's revision preserves author
   B's disjoint revisions. A nested revision whose entire text disappears is
-  removed transparently and reported in `ApplyOutcome::cascade_removed`.
+  removed transparently and reported in `ApplyOutcome::cascade_removed`;
+  cross-author nested text revisions are rejected so cascades cannot discard
+  another author's pending decision.
 - `to_ooxml_fragments` / `from_ooxml_fragments` serialize and strictly parse
   canonical `<w:body>`, `<w:comments>` and `<w15:commentsEx>` fragments with
   escaped text and attributes; `from_ooxml_with_extended` accepts the third

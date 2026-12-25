@@ -700,7 +700,7 @@ fn ooxml_fragments_escape_xml_and_roundtrip_nested_revisions_and_multiline_comme
             1,
             inserted.0,
             inserted.1,
-            attribution(4, "审阅者 & Co", "2026-12-23T09:03:00Z"),
+            attribution(4, "A & B <\"'>", "2026-12-23T09:03:00Z"),
         )
         .expect("delete inserted text");
     document
