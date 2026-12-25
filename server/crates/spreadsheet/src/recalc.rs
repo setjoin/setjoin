@@ -272,6 +272,10 @@ const MAX_REVERSE_INDEX_ENTRIES: usize = MAX_GRAPH_EDGES;
 /// pass. Exceeding it falls back to a full recalculation instead of letting
 /// dirty-cell range scans run unbounded.
 const DIRTY_SCAN_BUDGET: usize = COLLECT_WORK_BUDGET;
+/// Hard cumulative budget for cached formula results retained by one
+/// recalculation run, covering clean-cache seeding, the evaluation overlay and
+/// the pending assignments. Exceeding it fails closed before any cache commits.
+const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 struct NameExpansion {
@@ -1060,11 +1064,14 @@ impl DependencyGraph {
             let mut collected = Collected::default();
             context.name_stack.clear();
             context.collect_name(name, edited_sheet, 0, &mut collected)?;
-            if collected
-                .regions
-                .iter()
-                .any(|region| region.intersects_grid_edit(edited_sheet, edit))
-            {
+            if collected.regions.iter().any(|region| {
+                region.sheet == edited_sheet
+                    && if edit.is_rows() {
+                        region.row_end >= edit.at()
+                    } else {
+                        region.column_end >= edit.at()
+                    }
+            }) {
                 affected.insert(name.clone());
             }
         }
@@ -1102,6 +1109,7 @@ struct RecalcEvalLimits {
     node_value_elements: usize,
     total_work: usize,
     total_value_elements: usize,
+    total_cache_bytes: usize,
 }
 
 impl RecalcEvalLimits {
@@ -1110,7 +1118,28 @@ impl RecalcEvalLimits {
         node_value_elements: MAX_EVAL_VALUE_ELEMENTS,
         total_work: RECALC_EVAL_WORK_BUDGET,
         total_value_elements: MAX_EVAL_VALUE_ELEMENTS,
+        total_cache_bytes: RECALC_CACHE_BYTES_BUDGET,
     };
+}
+
+fn cell_value_payload_bytes(value: &CellValue) -> usize {
+    std::mem::size_of::<CellValue>().saturating_add(match value {
+        CellValue::Text(s) | CellValue::Error(s) => s.len(),
+        _ => 0,
+    })
+}
+
+fn charge_cache_bytes(used: &mut usize, add: usize, limit: usize) -> Result<()> {
+    let next = used
+        .checked_add(add)
+        .filter(|n| *n <= limit)
+        .ok_or_else(|| {
+            Error::LimitExceeded(format!(
+                "recalculation exceeded {limit}-byte cached result budget"
+            ))
+        })?;
+    *used = next;
+    Ok(())
 }
 
 /// Recalculate formulas on `workbook`.
@@ -1145,8 +1174,15 @@ fn recalculate_with_limits(
         .copied()
         .filter(|id| !blocked.contains(id))
         .collect();
+    let has_active_dirty_consumer = |id: usize| {
+        graph
+            .dependents
+            .get(id)
+            .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+    };
 
     let mut overlay: ResultOverlay = BTreeMap::new();
+    let mut total_cache_bytes = 0usize;
     // Only a workbook that has completed a valid calculation may reuse cached
     // formula results as inputs, and only for clean (non-dirty) nodes during
     // incremental work. Imported `<v>` caches start with `has_calculated ==
@@ -1156,6 +1192,9 @@ fn recalculate_with_limits(
             if dirty.contains(&id) {
                 continue;
             }
+            if !has_active_dirty_consumer(id) {
+                continue;
+            }
             let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
                 continue;
             };
@@ -1163,6 +1202,11 @@ fn recalculate_with_limits(
                 continue;
             }
             if let Some(cached) = &cell.cached {
+                charge_cache_bytes(
+                    &mut total_cache_bytes,
+                    cell_value_payload_bytes(cached),
+                    limits.total_cache_bytes,
+                )?;
                 overlay.insert(node.key, cached.clone());
             }
         }
@@ -1196,8 +1240,13 @@ fn recalculate_with_limits(
         let (result, is_cycle) = if node.name_cycle {
             (CellValue::Error("#VALUE!".to_owned()), true)
         } else if let Some(expression) = &node.expression {
-            let mut node_budget =
-                EvalBudget::with_value_limit(limits.node_work, limits.node_value_elements);
+            let remaining_work = limits.total_work.saturating_sub(total_work);
+            let remaining_elements = limits
+                .total_value_elements
+                .saturating_sub(total_value_elements);
+            let node_work_limit = limits.node_work.min(remaining_work);
+            let node_element_limit = limits.node_value_elements.min(remaining_elements);
+            let mut node_budget = EvalBudget::with_value_limit(node_work_limit, node_element_limit);
             let result = evaluate_to_cell_value_with_budget(
                 expression,
                 node.key.0,
@@ -1222,10 +1271,9 @@ fn recalculate_with_limits(
                     "recalculation cell evaluation exhausted the {reason}"
                 )));
             }
-            let node_work = limits.node_work.saturating_sub(node_budget.remaining());
-            let node_value_elements = limits
-                .node_value_elements
-                .saturating_sub(node_budget.remaining_value_elements());
+            let node_work = node_work_limit.saturating_sub(node_budget.remaining());
+            let node_value_elements =
+                node_element_limit.saturating_sub(node_budget.remaining_value_elements());
             total_work = total_work.saturating_add(node_work);
             total_value_elements = total_value_elements.saturating_add(node_value_elements);
             if total_work > limits.total_work || total_value_elements > limits.total_value_elements
@@ -1242,7 +1290,20 @@ fn recalculate_with_limits(
         if is_cycle {
             cycle_keys.insert(node.key);
         }
-        overlay.insert(node.key, result.clone());
+        let payload_bytes = cell_value_payload_bytes(&result);
+        charge_cache_bytes(
+            &mut total_cache_bytes,
+            payload_bytes,
+            limits.total_cache_bytes,
+        )?;
+        if has_active_dirty_consumer(id) {
+            charge_cache_bytes(
+                &mut total_cache_bytes,
+                payload_bytes,
+                limits.total_cache_bytes,
+            )?;
+            overlay.insert(node.key, result.clone());
+        }
         assignments.push((node.key, result));
         evaluated.insert(id);
         if let Some(consumers) = graph.dependents.get(id) {
@@ -1267,7 +1328,11 @@ fn recalculate_with_limits(
         let key = graph.nodes[*id].key;
         let result = CellValue::Error("#VALUE!".to_owned());
         cycle_keys.insert(key);
-        overlay.insert(key, result.clone());
+        charge_cache_bytes(
+            &mut total_cache_bytes,
+            cell_value_payload_bytes(&result),
+            limits.total_cache_bytes,
+        )?;
         assignments.push((key, result));
     }
 
@@ -1282,6 +1347,7 @@ fn recalculate_with_limits(
 
     let recalculated = assignments.len();
     let dirty_count = dirty.len();
+    drop(overlay);
     for ((sheet_index, address), result) in assignments {
         let Some(sheet) = workbook.sheets.get_mut(sheet_index) else {
             continue;
@@ -1419,6 +1485,7 @@ mod tests {
             node_value_elements: 1_000,
             total_work: 10,
             total_value_elements: 1_000,
+            total_cache_bytes: RECALC_CACHE_BYTES_BUDGET,
         };
         let error = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
             .expect_err("overall recalculation budget must fail closed");
@@ -1462,6 +1529,7 @@ mod tests {
             node_value_elements: 1_000,
             total_work: 1_000,
             total_value_elements: 1_000,
+            total_cache_bytes: RECALC_CACHE_BYTES_BUDGET,
         };
         let error = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
             .expect_err("per-cell budget exhaustion must fail recalculation closed");
@@ -1495,5 +1563,135 @@ mod tests {
                 .and_then(|cell| cell.cached.clone()),
             Some(CellValue::Number(2.0))
         );
+    }
+
+    #[test]
+    fn cached_result_byte_budget_fails_closed_on_full_recalculation() {
+        let mut workbook = Workbook::with_sheet_name("CacheBudgetFull").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("Z1"), CellValue::Number(1.0))
+            .expect("Z1");
+        workbook
+            .set_formula(0, addr("A1"), "=\"abcdefghij\"")
+            .expect("A1");
+        workbook
+            .set_formula(0, addr("B1"), "=A1&\"klmnop\"")
+            .expect("B1");
+        let report = recalculate(&mut workbook, RecalcMode::Full).expect("initial recalc");
+        assert_eq!(report.recalculated, 2);
+        let before_bytes = workbook.to_bytes().expect("serialize before");
+        let a1_before = workbook
+            .cell(0, addr("A1"))
+            .and_then(|cell| cell.cached.clone());
+        let b1_before = workbook
+            .cell(0, addr("B1"))
+            .and_then(|cell| cell.cached.clone());
+        assert_eq!(a1_before, Some(CellValue::Text("abcdefghij".to_owned())));
+        assert_eq!(
+            b1_before,
+            Some(CellValue::Text("abcdefghijklmnop".to_owned()))
+        );
+        assert!(workbook.calc.has_calculated);
+        assert!(!workbook.drop_caches_on_save);
+
+        let limits = RecalcEvalLimits {
+            total_cache_bytes: 1,
+            ..RecalcEvalLimits::DEFAULT
+        };
+        let error = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
+            .expect_err("cached result budget must fail full recalculation closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("cached result budget"),
+            "{error}"
+        );
+        assert_eq!(
+            workbook.to_bytes().expect("serialize after failed recalc"),
+            before_bytes,
+            "failed cache-budget recalculation must not mutate workbook state"
+        );
+        assert_eq!(
+            workbook
+                .cell(0, addr("A1"))
+                .and_then(|cell| cell.cached.clone()),
+            a1_before
+        );
+        assert_eq!(
+            workbook
+                .cell(0, addr("B1"))
+                .and_then(|cell| cell.cached.clone()),
+            b1_before
+        );
+        assert!(workbook.calc.has_calculated);
+        assert!(workbook.calc.dirty_cells.is_empty());
+        assert!(workbook.calc.dirty_names.is_empty());
+        assert!(!workbook.calc.dirty_all);
+        assert!(!workbook.drop_caches_on_save);
+    }
+
+    #[test]
+    fn cached_result_byte_budget_fails_closed_during_incremental_clean_cache_seeding() {
+        let mut workbook = Workbook::with_sheet_name("CacheBudgetIncremental").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("Z1"), CellValue::Number(1.0))
+            .expect("Z1");
+        workbook
+            .set_formula(0, addr("A1"), "=\"abcdefghij\"")
+            .expect("A1");
+        workbook.set_formula(0, addr("B1"), "=A1&Z1").expect("B1");
+        let report = recalculate(&mut workbook, RecalcMode::Full).expect("initial recalc");
+        assert_eq!(report.recalculated, 2);
+        workbook
+            .set_cell_value(0, addr("Z1"), CellValue::Number(2.0))
+            .expect("edit Z1");
+        let before_bytes = workbook.to_bytes().expect("serialize before");
+        let a1_before = workbook
+            .cell(0, addr("A1"))
+            .and_then(|cell| cell.cached.clone());
+        let b1_before = workbook
+            .cell(0, addr("B1"))
+            .and_then(|cell| cell.cached.clone());
+        assert_eq!(a1_before, Some(CellValue::Text("abcdefghij".to_owned())));
+        assert_eq!(b1_before, Some(CellValue::Text("abcdefghij1".to_owned())));
+        let dirty_before = workbook.calc.dirty_cells.clone();
+        assert!(dirty_before.contains(&(0, addr("Z1"))));
+        assert!(workbook.calc.has_calculated);
+        assert!(workbook.drop_caches_on_save);
+
+        let limits = RecalcEvalLimits {
+            total_cache_bytes: 1,
+            ..RecalcEvalLimits::DEFAULT
+        };
+        let error = recalculate_with_limits(&mut workbook, RecalcMode::Incremental, limits)
+            .expect_err("clean-cache seeding must respect the cached result budget");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("cached result budget"),
+            "{error}"
+        );
+        assert_eq!(
+            workbook
+                .to_bytes()
+                .expect("serialize after failed incremental recalc"),
+            before_bytes,
+            "failed incremental cache-budget recalculation must not mutate workbook state"
+        );
+        assert_eq!(
+            workbook
+                .cell(0, addr("A1"))
+                .and_then(|cell| cell.cached.clone()),
+            a1_before
+        );
+        assert_eq!(
+            workbook
+                .cell(0, addr("B1"))
+                .and_then(|cell| cell.cached.clone()),
+            b1_before
+        );
+        assert!(workbook.calc.has_calculated);
+        assert_eq!(workbook.calc.dirty_cells, dirty_before);
+        assert!(workbook.calc.dirty_names.is_empty());
+        assert!(!workbook.calc.dirty_all);
+        assert!(workbook.drop_caches_on_save);
     }
 }

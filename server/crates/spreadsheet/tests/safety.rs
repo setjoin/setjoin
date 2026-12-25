@@ -1096,3 +1096,65 @@ fn defined_name_range_expansion_reverse_index_is_capped() {
         "failed incremental reverse-index build must not mutate workbook state"
     );
 }
+
+#[test]
+fn cached_result_text_budget_fails_closed_atomically() {
+    let mut workbook = Workbook::with_sheet_name("CachedResultBudget").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Text("x".to_owned()))
+        .expect("A1");
+    for row in 2..=15u32 {
+        let formula = format!("=A{}&A{}", row - 1, row - 1);
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), &formula)
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    // A15 holds 16,384 chars. A chain makes every intermediate result an
+    // active overlay value charged twice (assignment + overlay); ~2,042 chain
+    // nodes push the cumulative payload bytes past the 64 MiB budget while
+    // staying well under the overall work budget.
+    workbook.set_formula(0, a1("B1"), "=A15").expect("B1");
+    for row in 2..=2_200u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), &format!("=B{}", row - 1))
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("default cached result budget must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        error.to_string().contains("cached result budget"),
+        "expected cached result budget failure, got {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "cached result budget should fail fast without OOM, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed cache-budget recalculation must not mutate workbook state"
+    );
+    for row in 2..=15u32 {
+        assert!(
+            workbook
+                .cell(0, a1(&format!("A{row}")))
+                .and_then(|cell| cell.cached.clone())
+                .is_none(),
+            "formula cache A{row} must stay untouched after failure"
+        );
+    }
+    for row in 1..=2_200u32 {
+        assert!(
+            workbook
+                .cell(0, a1(&format!("B{row}")))
+                .and_then(|cell| cell.cached.clone())
+                .is_none(),
+            "formula cache B{row} must stay untouched after failure"
+        );
+    }
+}
