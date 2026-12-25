@@ -497,7 +497,6 @@ impl MergeMapping {
             },
         }
 
-        let mut snapshot: BTreeMap<String, String> = BTreeMap::new();
         for field in &self.fields {
             let Some(column_index) = table.header_index(&field.column) else {
                 diagnostics.retain(
@@ -507,28 +506,21 @@ impl MergeMapping {
                         column: Some(field.column.clone()),
                     },
                 );
-                snapshot.insert(field.placeholder.clone(), String::new());
                 continue;
             };
             let cell = row.cells.get(column_index);
             let blocked = cell.is_some_and(cell_blocks_value);
-            let value = cell.and_then(Cell::display_text);
-            match value.as_deref().filter(|text| !text.trim().is_empty()) {
-                Some(text) => {
-                    snapshot.insert(field.placeholder.clone(), text.to_string());
-                }
-                None => {
-                    if field.required && !blocked {
-                        diagnostics.retain(
-                            field.placeholder.len().saturating_add(field.column.len()),
-                            || RowDiagnostic::MissingRequiredValue {
-                                field: field.placeholder.clone(),
-                                column: field.column.clone(),
-                            },
-                        );
-                    }
-                    snapshot.insert(field.placeholder.clone(), String::new());
-                }
+            let has_value = cell
+                .and_then(cell_display_str)
+                .is_some_and(|text| !text.trim().is_empty());
+            if !has_value && field.required && !blocked {
+                diagnostics.retain(
+                    field.placeholder.len().saturating_add(field.column.len()),
+                    || RowDiagnostic::MissingRequiredValue {
+                        field: field.placeholder.clone(),
+                        column: field.column.clone(),
+                    },
+                );
             }
         }
 
@@ -569,25 +561,61 @@ impl MergeMapping {
                 }],
             };
         };
-        let Some(rendered_len) = rendered_length(&self.parts, &snapshot) else {
-            return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
-        };
-        let Some(row_bytes) = row_output_bytes(rendered_len, &recipient, &snapshot) else {
-            return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
-        };
-        if row_bytes > MAX_RENDERED_ROW_BYTES {
-            return output_budget_blocked(row.row_index, row_bytes, MAX_RENDERED_ROW_BYTES);
-        }
-        let next_batch_bytes = output_budget.used_bytes.checked_add(row_bytes);
-        let Some(next_batch_bytes) = next_batch_bytes else {
-            return output_budget_blocked(row.row_index, usize::MAX, MAX_BATCH_RENDERED_BYTES);
-        };
-        if next_batch_bytes > MAX_BATCH_RENDERED_BYTES {
-            return output_budget_blocked(
+        let mut next_batch_bytes =
+            match check_output_budget(row.row_index, output_budget.used_bytes, recipient.len()) {
+                Ok(next) => next,
+                Err(blocked) => return blocked,
+            };
+        let mut snapshot_and_recipient_bytes = recipient.len();
+        for field in &self.fields {
+            let value = field_display_value(table, row, field);
+            let Some(next_row_bytes) = snapshot_and_recipient_bytes
+                .checked_add(field.placeholder.len())
+                .and_then(|bytes| bytes.checked_add(value.len()))
+            else {
+                return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
+            };
+            next_batch_bytes = match check_output_budget(
                 row.row_index,
-                next_batch_bytes,
-                MAX_BATCH_RENDERED_BYTES,
+                output_budget.used_bytes,
+                next_row_bytes,
+            ) {
+                Ok(next) => next,
+                Err(blocked) => return blocked,
+            };
+            snapshot_and_recipient_bytes = next_row_bytes;
+        }
+        let mut snapshot_refs: BTreeMap<&str, &str> = BTreeMap::new();
+        for field in &self.fields {
+            snapshot_refs.insert(
+                field.placeholder.as_str(),
+                field_display_value(table, row, field),
             );
+        }
+        let mut rendered_len = 0usize;
+        for part in &self.parts {
+            let part_len = match part {
+                TemplatePart::Literal(text) => text.len(),
+                TemplatePart::Placeholder(placeholder) => snapshot_refs
+                    .get(placeholder.as_str())
+                    .map_or(0, |value| value.len()),
+            };
+            let Some(next_rendered_len) = rendered_len.checked_add(part_len) else {
+                return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
+            };
+            let Some(next_row_bytes) = snapshot_and_recipient_bytes.checked_add(next_rendered_len)
+            else {
+                return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
+            };
+            next_batch_bytes = match check_output_budget(
+                row.row_index,
+                output_budget.used_bytes,
+                next_row_bytes,
+            ) {
+                Ok(next) => next,
+                Err(blocked) => return blocked,
+            };
+            rendered_len = next_rendered_len;
         }
         output_budget.used_bytes = next_batch_bytes;
         let mut rendered = String::with_capacity(rendered_len);
@@ -595,12 +623,16 @@ impl MergeMapping {
             match part {
                 TemplatePart::Literal(text) => rendered.push_str(text),
                 TemplatePart::Placeholder(placeholder) => {
-                    if let Some(value) = snapshot.get(placeholder) {
+                    if let Some(value) = snapshot_refs.get(placeholder.as_str()) {
                         rendered.push_str(value);
                     }
                 }
             }
         }
+        let snapshot: BTreeMap<String, String> = snapshot_refs
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
         PreviewOutcome::Preview(RecipientPreview {
             row_index: row.row_index,
             data_version: table.version.clone(),
@@ -643,30 +675,58 @@ fn cell_blocks_value(cell: &Cell) -> bool {
     cell.formula.is_blocking() || matches!(cell.value, CellValue::Error(_))
 }
 
-fn rendered_length(parts: &[TemplatePart], snapshot: &BTreeMap<String, String>) -> Option<usize> {
-    let mut length = 0usize;
-    for part in parts {
-        let part_len = match part {
-            TemplatePart::Literal(text) => text.len(),
-            TemplatePart::Placeholder(placeholder) => {
-                snapshot.get(placeholder).map_or(0, String::len)
-            }
-        };
-        length = length.checked_add(part_len)?;
+fn cell_display_str(cell: &Cell) -> Option<&str> {
+    if matches!(
+        cell.formula,
+        FormulaStatus::UnconfirmedFormula { .. } | FormulaStatus::FormulaError { .. }
+    ) {
+        return None;
     }
-    Some(length)
+    match &cell.value {
+        CellValue::Text(text) => Some(text.as_str()),
+        CellValue::Number { raw } => Some(raw.as_str()),
+        CellValue::Boolean(value) => Some(if *value { "TRUE" } else { "FALSE" }),
+        CellValue::Date { iso, .. } => Some(iso.as_str()),
+        CellValue::Error(_) | CellValue::Empty => None,
+    }
 }
 
-fn row_output_bytes(
-    rendered_len: usize,
-    recipient: &str,
-    snapshot: &BTreeMap<String, String>,
-) -> Option<usize> {
-    let mut bytes = rendered_len.checked_add(recipient.len())?;
-    for (key, value) in snapshot {
-        bytes = bytes.checked_add(key.len())?.checked_add(value.len())?;
+fn field_display_value<'a>(table: &DataTable, row: &'a DataRow, field: &FieldMapping) -> &'a str {
+    table
+        .header_index(&field.column)
+        .and_then(|column_index| row.cells.get(column_index))
+        .and_then(cell_display_str)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("")
+}
+
+fn check_output_budget(
+    row: usize,
+    used_bytes: usize,
+    row_bytes: usize,
+) -> Result<usize, PreviewOutcome> {
+    if row_bytes > MAX_RENDERED_ROW_BYTES {
+        return Err(output_budget_blocked(
+            row,
+            row_bytes,
+            MAX_RENDERED_ROW_BYTES,
+        ));
     }
-    Some(bytes)
+    let Some(next_batch_bytes) = used_bytes.checked_add(row_bytes) else {
+        return Err(output_budget_blocked(
+            row,
+            usize::MAX,
+            MAX_BATCH_RENDERED_BYTES,
+        ));
+    };
+    if next_batch_bytes > MAX_BATCH_RENDERED_BYTES {
+        return Err(output_budget_blocked(
+            row,
+            next_batch_bytes,
+            MAX_BATCH_RENDERED_BYTES,
+        ));
+    }
+    Ok(next_batch_bytes)
 }
 
 fn output_budget_blocked(row: usize, bytes: usize, limit: usize) -> PreviewOutcome {

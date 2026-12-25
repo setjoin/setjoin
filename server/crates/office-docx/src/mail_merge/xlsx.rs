@@ -1419,7 +1419,10 @@ fn apply_formula_ranges(
                     }
                     std::collections::btree_map::Entry::Occupied(mut entry) => {
                         let cell = entry.get_mut();
-                        if !matches!(cell.formula, FormulaStatus::Literal) {
+                        if !matches!(
+                            cell.formula,
+                            FormulaStatus::Literal | FormulaStatus::ConfirmedValue { .. }
+                        ) {
                             continue;
                         }
                         match &cell.value {

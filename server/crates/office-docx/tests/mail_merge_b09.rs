@@ -2818,3 +2818,218 @@ fn xlsx_rejects_duplicate_f_v_and_is_children_inside_cell() {
         assert_eq!(error.code(), "invalid_xlsx");
     }
 }
+
+#[test]
+fn preview_output_budget_blocks_distinct_placeholder_snapshot_amplification_before_allocation() {
+    // 32,768 distinct placeholders mapped to one 32 KiB cell would clone
+    // ~1 GiB into `snapshot` if values were cloned before checking the output
+    // budget. Even with a tiny template, the per-row budget must fail closed
+    // before allocating snapshot clones.
+    let payload = "X".repeat(32 * 1024);
+    let table = DataTable {
+        format: DataSourceFormat::Csv,
+        version: DataVersion::from_bytes(b"snapshot-amplified-output"),
+        encoding: SourceEncoding::Utf8,
+        sheet: None,
+        headers: vec!["email".to_string(), "payload".to_string()],
+        rows: vec![DataRow {
+            row_index: 2,
+            cells: vec![
+                Cell::literal_text("alice@example.com"),
+                Cell::literal_text(payload),
+            ],
+        }],
+    };
+    let mut fields = Vec::with_capacity(32_769);
+    fields.push(FieldMapping::new("email", "email", true));
+    for index in 0..32_768 {
+        fields.push(FieldMapping::new(format!("f{index}"), "payload", true));
+    }
+    let mapping = MergeMapping::new("{{email}}", "email", fields).expect("valid snapshot mapping");
+
+    let record_outcome = mapping.preview_record(&table, &table.rows[0]);
+    assert!(
+        matches!(
+            &record_outcome,
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.len() == 1
+                    && matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 512 * 1024
+                    )
+        ),
+        "single-row snapshot amplification must fail closed with OutputBudgetExceeded: {record_outcome:?}"
+    );
+    let batch_outcomes = mapping.preview_batch(&table);
+    assert_eq!(batch_outcomes.len(), 1);
+    assert!(
+        matches!(
+            &batch_outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.len() == 1
+                    && matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 512 * 1024
+                    )
+        ),
+        "batch preview must apply the same per-row snapshot budget: {batch_outcomes:?}"
+    );
+    assert!(mapping.render_valid_records(&table).is_empty());
+
+    // Batch snapshot budget: 70 rows each under the 512 KiB per-row limit
+    // (~480 KiB snapshot with a tiny rendered template) cumulatively exceed
+    // the 32 MiB batch budget; later rows must block.
+    let batch_payload = "Y".repeat(30 * 1024);
+    let rows = (0..70)
+        .map(|index| DataRow {
+            row_index: index + 2,
+            cells: vec![
+                Cell::literal_text(format!("user{index}@example.com")),
+                Cell::literal_text(batch_payload.clone()),
+            ],
+        })
+        .collect();
+    let batch_table = DataTable {
+        format: DataSourceFormat::Csv,
+        version: DataVersion::from_bytes(b"snapshot-batch-budget"),
+        encoding: SourceEncoding::Utf8,
+        sheet: None,
+        headers: vec!["email".to_string(), "payload".to_string()],
+        rows,
+    };
+    let mut batch_fields = Vec::with_capacity(17);
+    batch_fields.push(FieldMapping::new("email", "email", true));
+    for index in 0..16 {
+        batch_fields.push(FieldMapping::new(format!("p{index}"), "payload", true));
+    }
+    let batch_mapping =
+        MergeMapping::new("{{email}}", "email", batch_fields).expect("valid batch mapping");
+    let outcomes = batch_mapping.preview_batch(&batch_table);
+    assert_eq!(outcomes.len(), 70);
+    let mut previews = 0usize;
+    let mut blocked = 0usize;
+    let mut total_bytes = 0usize;
+    for outcome in &outcomes {
+        match outcome {
+            PreviewOutcome::Preview(preview) => {
+                previews += 1;
+                total_bytes += preview.recipient.len() + preview.rendered.len();
+                for (key, value) in &preview.fields {
+                    total_bytes += key.len() + value.len();
+                }
+            }
+            PreviewOutcome::Blocked { row, diagnostics } => {
+                blocked += 1;
+                assert_eq!(diagnostics.len(), 1);
+                assert!(
+                    matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 32 * 1024 * 1024
+                    ),
+                    "row {row} must be blocked by the batch snapshot budget: {diagnostics:?}"
+                );
+            }
+        }
+    }
+    assert!(previews > 0, "rows within the batch budget still preview");
+    assert!(blocked > 0, "rows past the batch budget must block");
+    assert!(total_bytes <= 32 * 1024 * 1024);
+    assert_eq!(blocked, 70 - previews);
+}
+
+#[test]
+fn xlsx_formula_range_demotes_confirmed_formula_cells_to_unconfirmed() {
+    for kind in ["array", "shared"] {
+        let si = if kind == "shared" { " si=\"0\"" } else { "" };
+        let rows = [
+            row_xml(
+                1,
+                &[
+                    inline_cell("A1", "email"),
+                    inline_cell("B1", "amount"),
+                    inline_cell("C1", "outside"),
+                ],
+            ),
+            row_xml(
+                2,
+                &[
+                    inline_cell("A2", "alice@example.com"),
+                    format!(
+                        "<c r=\"B2\"><f t=\"{kind}\" ref=\"B2:B3\"{si}>SUM(1,2)</f><v>3</v></c>"
+                    ),
+                    "<c r=\"C2\"><f>4+5</f><v>9</v></c>".to_string(),
+                ],
+            ),
+            row_xml(
+                3,
+                &[
+                    inline_cell("A3", "bob@example.com"),
+                    "<c r=\"B3\"><f>1+2</f><v>3</v></c>".to_string(),
+                    "<c r=\"C3\"><f>6+7</f><v>13</v></c>".to_string(),
+                ],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, None);
+        let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect("parse formula range covering a confirmed formula cell");
+
+        assert!(
+            matches!(
+                &table.rows[0].cells[2].formula,
+                FormulaStatus::ConfirmedValue { formula, value }
+                    if formula == "4+5" && value == "9"
+            ),
+            "{kind}: formula cell outside range must stay confirmed"
+        );
+        assert!(
+            matches!(
+                &table.rows[1].cells[2].formula,
+                FormulaStatus::ConfirmedValue { formula, value }
+                    if formula == "6+7" && value == "13"
+            ),
+            "{kind}: formula cell outside range on covered row must stay confirmed"
+        );
+        assert!(
+            matches!(
+                &table.rows[1].cells[1].formula,
+                FormulaStatus::UnconfirmedFormula { formula, reason }
+                    if formula == "SUM(1,2)" && reason.contains("formula range")
+            ),
+            "{kind}: confirmed formula cell inside range must be demoted to UnconfirmedFormula, got {:?}",
+            table.rows[1].cells[1].formula
+        );
+        assert_eq!(table.rows[1].cells[1].value, CellValue::Empty);
+
+        let mapping = MergeMapping::new(
+            "{{email}} {{amount}}",
+            "email",
+            vec![
+                FieldMapping::new("email", "email", true),
+                FieldMapping::new("amount", "amount", true),
+            ],
+        )
+        .expect("valid mapping");
+        let outcomes = mapping.preview_batch(&table);
+        assert!(matches!(
+            &outcomes[0],
+            PreviewOutcome::Blocked { row: 2, .. }
+        ));
+        assert!(
+            matches!(
+                &outcomes[1],
+                PreviewOutcome::Blocked { row: 3, diagnostics }
+                    if diagnostics.iter().any(|diagnostic| matches!(
+                        diagnostic,
+                        RowDiagnostic::UnconfirmedFormula { column, .. } if column == "amount"
+                    ))
+            ),
+            "{kind}: covered row must be blocked as UnconfirmedFormula, got {:?}",
+            outcomes[1]
+        );
+        assert!(mapping.render_valid_records(&table).is_empty());
+    }
+}
