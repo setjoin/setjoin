@@ -1046,7 +1046,9 @@ fn recalculate_with_limits(
         let (result, is_cycle) = if node.name_cycle {
             (CellValue::Error("#VALUE!".to_owned()), true)
         } else if node.invalid {
-            (CellValue::Error("#VALUE!".to_owned()), false)
+            return Err(Error::LimitExceeded(
+                "recalculation formula or defined-name depth limit exceeded".to_owned(),
+            ));
         } else if let Some(expression) = &node.expression {
             let mut node_budget =
                 EvalBudget::with_value_limit(limits.node_work, limits.node_value_elements);
@@ -1058,6 +1060,22 @@ fn recalculate_with_limits(
                 &overlay,
                 &mut node_budget,
             );
+            if node_budget.exhausted() {
+                let reason = if node_budget.remaining_name_cache_bytes() == 0 {
+                    "defined-name cache byte budget"
+                } else if node_budget.remaining_value_elements() == 0 {
+                    "materialized value element budget"
+                } else if node_budget.remaining() == 0 {
+                    "work budget"
+                } else if node_budget.is_truncated() {
+                    "formula depth limit"
+                } else {
+                    "evaluation budget"
+                };
+                return Err(Error::LimitExceeded(format!(
+                    "recalculation cell evaluation exhausted the {reason}"
+                )));
+            }
             let node_work = limits.node_work.saturating_sub(node_budget.remaining());
             let node_value_elements = limits
                 .node_value_elements
@@ -1279,7 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn per_cell_eval_budget_truncation_does_not_starve_siblings() {
+    fn per_cell_eval_budget_truncation_fails_closed_without_mutating_state() {
         let mut workbook = Workbook::with_sheet_name("PerCellBudget").expect("workbook");
         for row in 1..=10u32 {
             let address = CellAddr::new(row, 26).expect("Z address");
@@ -1291,6 +1309,7 @@ mod tests {
             .set_formula(0, addr("A1"), "=SUM(Z1:Z10)")
             .expect("A1");
         workbook.set_formula(0, addr("A2"), "=1+1").expect("A2");
+        let dirty_before = workbook.calc.dirty_cells.clone();
 
         let limits = RecalcEvalLimits {
             node_work: 20,
@@ -1298,15 +1317,31 @@ mod tests {
             total_work: 1_000,
             total_value_elements: 1_000,
         };
-        let report = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
-            .expect("sibling must still evaluate");
+        let error = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
+            .expect_err("per-cell budget exhaustion must fail recalculation closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(!workbook.calc.has_calculated);
+        assert_eq!(workbook.calc.dirty_cells, dirty_before);
+        assert!(workbook.calc.dirty_names.is_empty());
+        assert!(!workbook.calc.dirty_all);
+        assert!(workbook.drop_caches_on_save);
+        assert!(workbook
+            .cell(0, addr("A1"))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+        assert!(workbook
+            .cell(0, addr("A2"))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+
+        let report = recalculate(&mut workbook, RecalcMode::Full).expect("default recalc");
         assert_eq!(report.total_formulas, 2);
         assert_eq!(report.recalculated, 2);
         assert_eq!(
             workbook
                 .cell(0, addr("A1"))
                 .and_then(|cell| cell.cached.clone()),
-            Some(CellValue::Error("#VALUE!".to_owned()))
+            Some(CellValue::Number(55.0))
         );
         assert_eq!(
             workbook

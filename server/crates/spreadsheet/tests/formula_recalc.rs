@@ -1955,41 +1955,39 @@ fn deep_distinct_defined_name_chain_reports_depth_exceeded_without_stack_overflo
     workbook.delete_rows(0, 1, 1).expect("name-only row delete");
 
     workbook.set_formula(0, a1("A1"), "=N_0").expect("A1");
-    assert_eq!(
-        workbook
-            .evaluate_cell(0, a1("A1"))
-            .expect("evaluate deep chain"),
-        CellValue::Error("#VALUE!".to_owned())
-    );
-    let report = workbook
+    let error = workbook
+        .evaluate_cell(0, a1("A1"))
+        .expect_err("depth-truncated evaluation must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    let error = workbook
         .recalculate_incremental()
-        .expect("incremental deep chain recalc");
-    assert_eq!(report.total_formulas, 1);
-    assert_eq!(report.recalculated, 1);
-    assert!(!report.has_cycles());
-    cached_error(&workbook, 0, "A1", "#VALUE!");
+        .expect_err("incremental deep chain recalc must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A1").is_none());
 
     workbook
         .set_formula(0, a1("A1"), "=N_0+1")
         .expect("A1 formula edit");
-    let report = workbook
+    let error = workbook
         .recalculate_incremental()
-        .expect("incremental deep chain recalc after edit");
-    assert_eq!(report.total_formulas, 1);
-    assert_eq!(report.recalculated, 1);
-    cached_error(&workbook, 0, "A1", "#VALUE!");
+        .expect_err("incremental deep chain recalc after edit must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A1").is_none());
 
-    let report = workbook.recalculate().expect("full deep chain recalc");
-    assert_eq!(report.total_formulas, 1);
-    assert_eq!(report.recalculated, 1);
-    assert!(!report.has_cycles());
-    cached_error(&workbook, 0, "A1", "#VALUE!");
+    let error = workbook
+        .recalculate()
+        .expect_err("full deep chain recalc must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A1").is_none());
 
     // A grid edit with formulas present rebuilds the graph and name seeds.
     workbook.insert_rows(0, 1, 1).expect("formula row insert");
     workbook.delete_rows(0, 1, 1).expect("formula row delete");
-    workbook.recalculate().expect("recalc after grid edits");
-    cached_error(&workbook, 0, "A1", "#VALUE!");
+    let error = workbook
+        .recalculate()
+        .expect_err("recalc after grid edits must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A1").is_none());
 }
 
 #[test]
@@ -2072,12 +2070,19 @@ fn truncated_defined_names_are_not_masked_by_error_handling_functions() {
             .set_formula(0, a1(address), formula)
             .unwrap_or_else(|error| panic!("set formula {address}: {error}"));
     }
-    let report = workbook.recalculate().expect("truncated name recalc");
-    assert_eq!(report.total_formulas, formulas.len());
-    assert_eq!(report.recalculated, formulas.len());
-    assert!(!report.has_cycles());
+    let error = workbook
+        .recalculate()
+        .expect_err("truncated name recalc must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
     for (address, _) in formulas {
-        cached_error(&workbook, 0, address, "#VALUE!");
+        assert!(
+            cached(&workbook, 0, address).is_none(),
+            "{address} must not be cached after a truncated recalculation"
+        );
+        let error = workbook
+            .evaluate_cell(0, a1(address))
+            .expect_err("truncated evaluation must fail closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
     }
 }
 
@@ -2089,7 +2094,10 @@ fn deep_caller_expansion_does_not_poison_shallow_defined_name() {
             .set_cell_value(0, a1("B1"), CellValue::Number(10.0))
             .expect("B1");
         workbook.set_defined_name("MyName", "B1+1").expect("MyName");
-        let deep_formula = format!("={}MyName", "-".repeat(255));
+        workbook
+            .set_defined_name("DeepName", "MyName")
+            .expect("DeepName");
+        let deep_formula = format!("={}DeepName", "-".repeat(254));
         workbook
             .set_formula(0, a1(deep), &deep_formula)
             .expect("deep formula");
@@ -2097,9 +2105,18 @@ fn deep_caller_expansion_does_not_poison_shallow_defined_name() {
             .set_formula(0, a1(shallow), "=MyName")
             .expect("shallow formula");
 
-        let report = workbook.recalculate().expect("full recalc");
+        let error = workbook
+            .recalculate()
+            .expect_err("combined formula and name depth must fail closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(cached(&workbook, 0, deep).is_none());
+        assert!(cached(&workbook, 0, shallow).is_none());
+
+        // Removing the deep formula must recover the shallow name without a
+        // stale or poisoned cache from the failed run.
+        workbook.clear_cell(0, a1(deep)).expect("clear deep cell");
+        let report = workbook.recalculate().expect("recalc after deep removal");
         assert!(!report.has_cycles());
-        cached_error(&workbook, 0, deep, "#VALUE!");
         cached_number(&workbook, 0, shallow, 11.0);
 
         // The B1 -> shallow dependency edge must survive the deep expansion.
@@ -2231,10 +2248,11 @@ fn wide_sum_range_arguments_are_bounded_by_materialized_value_cap() {
         .set_formula(0, a1("A101"), &format!("=SUM({arguments})"))
         .expect("wide formula");
     let started = Instant::now();
-    let report = workbook.recalculate().expect("wide SUM recalc");
-    assert_eq!(report.total_formulas, 1);
-    assert_eq!(report.recalculated, 1);
-    cached_error(&workbook, 0, "A101", "#VALUE!");
+    let error = workbook
+        .recalculate()
+        .expect_err("wide SUM recalc must fail closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A101").is_none());
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "wide SUM must fail closed quickly, took {:?}",
@@ -2243,27 +2261,25 @@ fn wide_sum_range_arguments_are_bounded_by_materialized_value_cap() {
 }
 
 #[test]
-fn budget_exhausted_cell_does_not_starve_independent_siblings_or_poison_caches() {
+fn budget_exhausted_cell_fails_closed_without_poisoning_siblings() {
     let build = || {
         let mut workbook = Workbook::with_sheet_name("PerCellBudget").expect("workbook");
         workbook
-            .set_cell_value(0, a1("Z1"), CellValue::Text("x".repeat(16_000)))
+            .set_cell_value(0, a1("Z1"), CellValue::Text("x".repeat(30_000)))
             .expect("Z1");
-        let heavy = format!("{}Z1{}", "UPPER(".repeat(150), ")".repeat(150));
+        let heavy = format!("{}Z1{}", "UPPER(".repeat(100), ")".repeat(100));
         workbook.set_formula(0, a1("A1"), &heavy).expect("A1");
         workbook.set_formula(0, a1("A2"), "=1+1").expect("A2");
         workbook
     };
 
     let mut workbook = build();
-    let report = workbook
+    let error = workbook
         .recalculate()
-        .expect("one heavy cell must not poison its sibling");
-    assert_eq!(report.total_formulas, 2);
-    assert_eq!(report.recalculated, 2);
-    assert!(!report.has_cycles());
-    cached_error(&workbook, 0, "A1", "#VALUE!");
-    cached_number(&workbook, 0, "A2", 2.0);
+        .expect_err("one heavy cell must fail recalculation closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(cached(&workbook, 0, "A1").is_none());
+    assert!(cached(&workbook, 0, "A2").is_none());
 
     workbook.clear_cell(0, a1("A1")).expect("clear A1");
     let report = workbook
@@ -2273,18 +2289,129 @@ fn budget_exhausted_cell_does_not_starve_independent_siblings_or_poison_caches()
     cached_number(&workbook, 0, "A2", 2.0);
 
     let mut full = build();
-    full.recalculate().expect("full recalc");
+    full.recalculate()
+        .expect_err("full recalc with the heavy cell must fail closed");
     let mut incremental = build();
     incremental
         .recalculate_incremental()
-        .expect("incremental recalc");
-    for calculated in [&full, &incremental] {
-        cached_error(calculated, 0, "A1", "#VALUE!");
-        cached_number(calculated, 0, "A2", 2.0);
+        .expect_err("incremental recalc with the heavy cell must fail closed");
+    for failed in [&full, &incremental] {
+        assert!(cached(failed, 0, "A1").is_none());
+        assert!(cached(failed, 0, "A2").is_none());
     }
+}
+
+#[test]
+fn defined_name_cache_byte_exhaustion_fails_recalculation_closed() {
+    let mut workbook = Workbook::with_sheet_name("NameCacheFailClosed").expect("workbook");
+    let text = "中".repeat(30_000);
+    for row in 1..=12u32 {
+        workbook
+            .set_cell_value(0, a1(&format!("A{row}")), CellValue::Text(text.clone()))
+            .expect("set text cell");
+    }
+    workbook
+        .set_defined_name("HeavyBase", "A1:A12")
+        .expect("heavy base name");
+    for level in 1..=8 {
+        let previous = if level == 1 {
+            "HeavyBase".to_owned()
+        } else {
+            format!("HeavyAlias{}", level - 1)
+        };
+        workbook
+            .set_defined_name(&format!("HeavyAlias{level}"), &previous)
+            .unwrap_or_else(|error| panic!("HeavyAlias{level}: {error}"));
+    }
+    workbook
+        .set_formula(0, a1("B1"), "=IFERROR(SUM(HeavyAlias8),42)")
+        .expect("B1");
+    workbook
+        .set_formula(0, a1("B2"), "=IFERROR(B1,42)")
+        .expect("B2");
+    workbook.set_formula(0, a1("B3"), "=1+1").expect("B3");
+
+    let error = workbook
+        .recalculate()
+        .expect_err("name cache byte exhaustion must fail recalculation closed");
+    match &error {
+        Error::LimitExceeded(message) => {
+            assert!(message.contains("cache byte"), "{message}");
+        }
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    for address in ["B1", "B2", "B3"] {
+        assert!(
+            cached(&workbook, 0, address).is_none(),
+            "{address} must not be cached after cache-byte truncation"
+        );
+    }
+    let error = workbook
+        .evaluate_cell(0, a1("B2"))
+        .expect_err("cross-cell IFERROR must not mask cache-byte truncation");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+}
+
+#[test]
+fn combined_formula_and_defined_name_depth_fails_recalculation_closed() {
+    let mut workbook = Workbook::with_sheet_name("CombinedDepthFailClosed").expect("workbook");
+    let nested = format!("{}1", "-".repeat(150));
+    workbook
+        .set_defined_name("DeepName", &nested)
+        .expect("DeepName");
+    let deep_formula = format!("={}DeepName", "-".repeat(150));
+    workbook
+        .set_formula(0, a1("A1"), &deep_formula)
+        .expect("A1");
+    workbook
+        .set_formula(0, a1("A2"), "=IFERROR(A1,42)")
+        .expect("A2");
+    workbook
+        .set_formula(0, a1("A3"), "=IFERROR(DeepName,42)")
+        .expect("A3");
+
+    let error = workbook
+        .recalculate()
+        .expect_err("combined formula and name depth must fail recalculation closed");
+    match &error {
+        Error::LimitExceeded(message) => assert!(message.contains("depth"), "{message}"),
+        other => panic!("expected LimitExceeded, got {other:?}"),
+    }
+    for address in ["A1", "A2", "A3"] {
+        assert!(
+            cached(&workbook, 0, address).is_none(),
+            "{address} must not be cached after depth truncation"
+        );
+    }
+    let error = workbook
+        .evaluate_cell(0, a1("A2"))
+        .expect_err("cross-cell IFERROR must not mask depth truncation");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+}
+
+#[test]
+fn malformed_arity_cycle_calls_propagate_cycle_errors() {
+    let mut workbook = Workbook::with_sheet_name("MalformedArityCycle").expect("workbook");
+    workbook.set_formula(0, a1("A1"), "=B1+1").expect("A1");
+    workbook
+        .set_formula(0, a1("B1"), "=IFERROR(ISERROR(A1,1),10)")
+        .expect("B1");
+
+    let report = workbook.recalculate().expect("cycle recalc");
+    assert!(report.has_cycles());
     assert_eq!(
-        cached(&full, 0, "A2"),
-        cached(&incremental, 0, "A2"),
-        "full and incremental must agree on the independent sibling"
+        report.cycle_cells,
+        vec![
+            CellLocation {
+                sheet_index: 0,
+                address: a1("A1"),
+            },
+            CellLocation {
+                sheet_index: 0,
+                address: a1("B1"),
+            },
+        ]
     );
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+    cached_error(&workbook, 0, "B1", "#VALUE!");
 }

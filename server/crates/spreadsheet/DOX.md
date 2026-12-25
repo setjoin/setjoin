@@ -305,22 +305,23 @@ by dependency extraction), while qualified references keep their sheet target.
 Defined-name recursion is detected internally (never recursing without bound)
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
 reports the affected cells. Defined-name evaluation is memoized per caller
-sheet and runs under a bounded work budget for each formula cell; a single
-cell that exceeds its own budget yields `#VALUE!` without starving unrelated
-formula cells. Each recalculation run also enforces an overall work and
-materialized-value-element budget across all evaluated cells: if that overall
-budget is exhausted the run fails closed with `Error::LimitExceeded` before
-committing any `Cell.cached` result or clearing dirty/calculation state, rather
-than caching partial `#VALUE!` results as clean. Per-cell budgets also cap
-materialized value elements across range cells and cached name ranges, and
-defined-name cache insertions additionally charge exact text/error payload
-bytes plus per-element overhead against a dedicated cache-byte cap
-(`MAX_NAME_CACHE_BYTES`), so alias chains over text-heavy ranges fail closed
-rather than retaining unbounded clones. String literals and text transforms
-charge work proportional to their length.
-Exceeding a budget or depth bound yields `#VALUE!` and fails closed rather than
-being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or `COUNTA`; unbounded
-CPU or memory work is refused.
+sheet and runs under a bounded work budget for each formula cell. Each
+recalculation run enforces per-cell work, materialized-value-element and
+defined-name cache-byte budgets plus overall work and element budgets across all
+evaluated cells; budget or combined formula/defined-name depth exhaustion
+returns `Error::LimitExceeded` before committing any `Cell.cached` result or
+clearing dirty/calculation state, rather than caching a bogus `#VALUE!` that a
+downstream `IFERROR` could mask. Per-cell budgets also cap materialized value
+elements across range cells and cached name ranges, and defined-name cache
+insertions additionally charge exact text/error payload bytes plus per-element
+overhead against a dedicated cache-byte cap (`MAX_NAME_CACHE_BYTES`), so alias
+chains over text-heavy ranges fail closed rather than retaining unbounded
+clones. String literals and text transforms charge work proportional to their
+length. Within one evaluation, exceeding a budget or depth bound yields
+`#VALUE!` rather than being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK`
+or `COUNTA`; malformed-arity calls to those special-cased error-handling
+functions still evaluate their provided arguments in order for the same
+cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
@@ -330,7 +331,9 @@ level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
 because dynamic arrays, spill and implicit intersection are outside the
 profile. Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
-the selected/failed arguments as needed.
+the selected/failed arguments as needed, while malformed-arity calls to those
+six functions still evaluate their provided arguments so cycle or missing-cell
+errors are not masked by the arity error.
 
 - Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
   1/0, and text to a trimmed finite decimal/exponent number (including an
@@ -463,10 +466,11 @@ same cycle-error state as full recalculation and save/reopen. Breaking a cycle
 seeds the changed cell/name and the same topological run recomputes the
 recovered chain. Each recalculation overwrites `Cell.cached` with the real
 result and retains computed caches on the next save. Evaluation gives every
-cell its own bounded budget and tracks the overall run budget; overall budget
-exhaustion returns `Error::LimitExceeded` without mutating caches, dirty seeds
-or flags, so one heavy cell cannot starve independent formulas into permanent
-clean `#VALUE!` caches.
+cell its own bounded budget and tracks the overall run budget; per-cell or
+overall budget exhaustion and combined formula/defined-name depth truncation
+return `Error::LimitExceeded` without mutating caches, dirty seeds or flags, so
+a heavy cell cannot leave permanent clean `#VALUE!` caches that downstream
+`IFERROR` formulas could mask.
 
 ## Values, dates and formats
 
@@ -591,8 +595,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 109 unit tests (including 11 proptest properties),
-25 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 17 `safety` = 181
+crate). The current suite is 114 unit tests (including 11 proptest properties),
+29 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 17 `safety` = 190
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -611,8 +615,9 @@ row/column deletion with `#REF!`, whole-row/whole-column deletion cache
 invalidation, copy-paste offsets, defined-name updates, deterministic
 single/cross-sheet/named cycles and incremental/full parity for downstream
 cycle dependents, deep non-cyclic defined-name chains bounded by expansion
-depth, fail-closed budget/depth truncation, and per-cell budget isolation from
-independent sibling formulas. Safety tests assert refusal and unchanged
+depth, fail-closed budget/depth truncation for work, materialized elements,
+name-cache bytes and combined formula/name depth, and malformed-arity cycle
+propagation. Safety tests assert refusal and unchanged
 originals, overlapping whole-column dependency-graph edge/budget limits,
 off-column wide-range graph builds, atomic rollback of grid edits after graph
 budget exhaustion, and bounded defined-name alias chains over text-heavy

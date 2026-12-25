@@ -895,30 +895,42 @@ fn defined_name_alias_chain_over_text_range_is_bounded_by_cache_bytes() {
         .set_formula(0, a1("B2"), "=SUM(SmallAlias)")
         .expect("small formula");
 
+    let before = workbook.to_bytes().expect("serialize before failed recalc");
     let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("text-heavy alias chain must fail recalculation closed");
+    assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded name cache should fail fast, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed cache-byte recalculation must not mutate workbook state"
+    );
+    for address in ["B1", "B2"] {
+        assert!(workbook
+            .cell(0, a1(address))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+    }
+
+    workbook
+        .clear_cell(0, a1("B1"))
+        .expect("clear heavy formula");
     let report = workbook
         .recalculate()
-        .expect("recalculate bounded defined-name aliases");
-    assert_eq!(report.total_formulas, 2);
-    assert_eq!(report.recalculated, 2);
-    assert!(!report.has_cycles());
-    assert_eq!(
-        workbook
-            .cell(0, a1("B1"))
-            .and_then(|cell| cell.cached.clone()),
-        Some(CellValue::Error("#VALUE!".to_owned())),
-        "text-heavy alias chain must fail closed instead of retaining full clones"
-    );
+        .expect("small alias chain still evaluates after clearing heavy formula");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
     assert_eq!(
         workbook
             .cell(0, a1("B2"))
             .and_then(|cell| cell.cached.clone()),
         Some(CellValue::Number(0.0)),
         "small alias chain still evaluates"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "bounded name cache should fail fast, took {:?}",
-        started.elapsed()
     );
 }

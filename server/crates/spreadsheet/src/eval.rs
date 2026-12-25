@@ -28,8 +28,8 @@ use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
 /// and cached defined-name values visited) and for each formula cell evaluated
-/// during a recalculation run, so one pathological cell cannot starve its
-/// siblings.
+/// during a recalculation run, so one pathological cell cannot consume the
+/// whole run's allowance before recalculation fails closed.
 pub(crate) const EVAL_WORK_BUDGET: usize = 4_000_000;
 /// Work budget shared by every formula evaluated in one recalculation run.
 /// Exceeding it fails the recalculation closed instead of caching partial
@@ -900,6 +900,7 @@ pub(crate) struct EvalBudget {
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
+    truncated: bool,
 }
 
 impl EvalBudget {
@@ -917,6 +918,7 @@ impl EvalBudget {
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
+            truncated: false,
         }
     }
 
@@ -926,6 +928,25 @@ impl EvalBudget {
 
     pub(crate) fn remaining_value_elements(&self) -> usize {
         self.value_elements_remaining
+    }
+
+    pub(crate) fn remaining_name_cache_bytes(&self) -> usize {
+        self.name_cache_bytes_remaining
+    }
+
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0
+            || self.value_elements_remaining == 0
+            || self.name_cache_bytes_remaining == 0
+            || self.is_truncated()
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
 
     fn charge(&mut self, units: usize) -> bool {
@@ -989,6 +1010,7 @@ impl EvalContext<'_> {
         let allowed = self.budget.charge(units);
         if !allowed {
             self.truncated = true;
+            self.budget.mark_truncated();
         }
         allowed
     }
@@ -1001,6 +1023,7 @@ impl EvalContext<'_> {
         let allowed = self.budget.charge_value_elements(elements);
         if !allowed {
             self.truncated = true;
+            self.budget.mark_truncated();
         }
         allowed
     }
@@ -1009,6 +1032,7 @@ impl EvalContext<'_> {
         let allowed = self.budget.charge_name_cache_bytes(bytes);
         if !allowed {
             self.truncated = true;
+            self.budget.mark_truncated();
         }
         allowed
     }
@@ -1061,6 +1085,7 @@ fn evaluate_expr(
     }
     if depth > MAX_FORMULA_DEPTH {
         ctx.truncated = true;
+        ctx.budget.mark_truncated();
         return Value::error(ERR_VALUE);
     }
     if !ctx.charge(1) {
@@ -1403,7 +1428,7 @@ fn evaluate_call(
     match upper.as_str() {
         "IF" => {
             if args.len() != 2 && args.len() != 3 {
-                return Value::error(ERR_VALUE);
+                return malformed_arity_error(args, sheet_index, ctx, depth);
             }
             let Some(condition) = args.first() else {
                 return Value::error(ERR_VALUE);
@@ -1434,7 +1459,7 @@ fn evaluate_call(
         }
         "IFERROR" | "IFNA" => {
             if args.len() != 2 {
-                return Value::error(ERR_VALUE);
+                return malformed_arity_error(args, sheet_index, ctx, depth);
             }
             let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
                 return Value::error(ERR_VALUE);
@@ -1461,7 +1486,7 @@ fn evaluate_call(
         }
         "ISERROR" | "ISNA" => {
             if args.len() != 1 {
-                return Value::error(ERR_VALUE);
+                return malformed_arity_error(args, sheet_index, ctx, depth);
             }
             let Some(argument) = args.first() else {
                 return Value::error(ERR_VALUE);
@@ -1490,7 +1515,7 @@ fn evaluate_call(
         }
         "ISBLANK" => {
             if args.len() != 1 {
-                return Value::error(ERR_VALUE);
+                return malformed_arity_error(args, sheet_index, ctx, depth);
             }
             let Some(argument) = args.first() else {
                 return Value::error(ERR_VALUE);
@@ -1526,6 +1551,30 @@ fn evaluate_call(
         evaluated.push(value);
     }
     evaluate_function(&upper, evaluated, ctx)
+}
+
+/// Arguments of a malformed-arity call are still evaluated in order so a
+/// cycle or missing formula-cell result cannot be hidden behind the arity
+/// error and masked by an outer error handler.
+fn malformed_arity_error(
+    args: &[Expr],
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    for argument in args {
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        if contains_cycle_error(&value) {
+            return Value::error(ERR_CYCLE);
+        }
+    }
+    Value::error(ERR_VALUE)
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
@@ -2588,6 +2637,12 @@ mod tests {
             "IFERROR(ABS(Loop,1),10)",
             "IFERROR(SUM(1/0,Loop),10)",
             "IFERROR(CONCAT(Loop,\"x\"),10)",
+            "IFERROR(ISERROR(Loop,1),10)",
+            "IFERROR(IF(Loop),10)",
+            "IFERROR(IFERROR(Loop),10)",
+            "IFERROR(IFNA(Loop),10)",
+            "IFERROR(ISNA(Loop,1),10)",
+            "IFERROR(ISBLANK(Loop,1),10)",
         ] {
             assert_eq!(
                 evaluate_formula_text(formula, 0, &workbook, &definitions),
@@ -2815,6 +2870,9 @@ mod tests {
             CellValue::Error("#VALUE!".to_owned())
         );
         assert_eq!(capped.name_cache_bytes_remaining, 0);
+        assert_eq!(capped.remaining_name_cache_bytes(), 0);
+        assert!(capped.is_truncated());
+        assert!(capped.exhausted());
 
         let mut enough = EvalBudget::with_limits(100_000, 1_000, 100_000);
         assert_eq!(
@@ -2828,6 +2886,33 @@ mod tests {
             ),
             CellValue::Number(0.0)
         );
+        assert!(!enough.exhausted());
+    }
+
+    #[test]
+    fn combined_formula_and_name_depth_marks_budget_truncated() {
+        let workbook = workbook();
+        let definitions = vec![("DepthName".to_owned(), format!("{}1", "-".repeat(150)))];
+        let names = parse_defined_name_expressions(&definitions);
+        let overlay = ResultOverlay::new();
+        let formula = parse_formula(&format!("={}DepthName", "-".repeat(150))).expect("formula");
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert!(budget.is_truncated());
+        assert!(budget.exhausted());
+        assert!(budget.remaining() > 0);
+        assert!(budget.remaining_value_elements() > 0);
+        assert!(budget.remaining_name_cache_bytes() > 0);
     }
 
     #[test]
