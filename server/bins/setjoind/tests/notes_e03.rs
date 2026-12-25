@@ -5,6 +5,7 @@
 //! containers so it executes cleanly in parallel nextest shards.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response};
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
@@ -14,6 +15,7 @@ use setjoin_conformance::{fixture, harness::Db};
 use setjoin_http_adapters::{notes::NotesRoute, Body, ClientIdentity, Intercept, RequestContext};
 use setjoin_pg::{AdminWorkerPool, AppPool, CommandOutcome, Rejection};
 use std::net::Ipv4Addr;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -195,6 +197,78 @@ async fn set_entitlement(owner: &tokio_postgres::Client, user_id: i64, enabled: 
         .expect("set notes entitlement");
 }
 
+async fn cleanup_notes_e03(
+    owner: &tokio_postgres::Client,
+    alice: &fixture::Account,
+    bob: &fixture::Account,
+    original_toggle: bool,
+    original_audit_level: &str,
+) -> Vec<String> {
+    let mut errors = Vec::new();
+    if let Err(err) = owner
+        .execute(
+            "INSERT INTO feature_toggles(key, enabled) VALUES('feature.notes', $1) \
+             ON CONFLICT(key) DO UPDATE SET enabled = $1",
+            &[&original_toggle],
+        )
+        .await
+    {
+        errors.push(format!("restore feature.notes: {err}"));
+    }
+    if let Err(err) = owner
+        .execute(
+            "UPDATE audit_policy SET level = $1 WHERE id = 1",
+            &[&original_audit_level],
+        )
+        .await
+    {
+        errors.push(format!("restore audit_policy: {err}"));
+    }
+    for (label, acct) in [("alice", alice), ("bob", bob)] {
+        let uid = acct.user;
+        // Delete append-only audit rows before notes_purge_user so notebook_id matches
+        // any row linked to notebooks owned by this fixture user.
+        if let Err(err) = owner
+            .batch_execute(&format!(
+                "BEGIN; SET LOCAL session_replication_role = replica; \
+                 DELETE FROM notes_audit_log WHERE actor_user_id = {uid} \
+                   OR notebook_id IN (SELECT id FROM notes_notebooks WHERE owner_user_id = {uid}); \
+                 DELETE FROM admin_audit_log WHERE user_id = {uid}; \
+                 COMMIT;"
+            ))
+            .await
+        {
+            let _ = owner.batch_execute("ROLLBACK").await;
+            errors.push(format!("audit cleanup({label}): {err}"));
+        }
+        if let Err(err) = owner.execute("SELECT notes_purge_user($1)", &[&uid]).await {
+            errors.push(format!("notes_purge_user({label}): {err}"));
+        }
+        if let Err(err) = owner
+            .execute(
+                "DELETE FROM notes_operation_receipts WHERE owner_user_id = $1",
+                &[&uid],
+            )
+            .await
+        {
+            errors.push(format!("notes_operation_receipts({label}): {err}"));
+        }
+        if let Err(err) = owner
+            .execute(
+                "DELETE FROM user_app_entitlements WHERE user_id = $1 AND app = 'notes'",
+                &[&uid],
+            )
+            .await
+        {
+            errors.push(format!("user_app_entitlements({label}): {err}"));
+        }
+        if let Err(err) = fixture::remove(owner, acct).await {
+            errors.push(format!("fixture::remove({label}): {err}"));
+        }
+    }
+    errors
+}
+
 #[tokio::test]
 async fn notes_e03_http_and_domain_end_to_end() {
     let Some(db) = Db::for_case("notes_e03") else {
@@ -215,16 +289,35 @@ async fn notes_e03_http_and_domain_end_to_end() {
         tx_factory: tx_factory.clone(),
     };
 
+    let original_toggle: bool = owner
+        .query_one(
+            "SELECT enabled FROM public.feature_toggles WHERE key = 'feature.notes'",
+            &[],
+        )
+        .await
+        .expect("query feature.notes toggle")
+        .get(0);
+    let original_audit_level: String = owner
+        .query_one("SELECT level FROM audit_policy WHERE id = 1", &[])
+        .await
+        .expect("audit policy query")
+        .get(0);
+
     let alice = fixture::account(&owner, "notes-e03-alice")
         .await
         .expect("alice fixture");
-    let bob = fixture::account(&owner, "notes-e03-bob")
-        .await
-        .expect("bob fixture");
+    let bob = match fixture::account(&owner, "notes-e03-bob").await {
+        Ok(acct) => acct,
+        Err(err) => {
+            let _ = fixture::remove(&owner, &alice).await;
+            panic!("bob fixture: {err}");
+        }
+    };
     let alice_tok = sign_jwt(alice.user);
     let bob_tok = sign_jwt(bob.user);
 
-    // 1. Intercept trait metadata checks.
+    let result = AssertUnwindSafe(async {
+        // 1. Intercept trait metadata checks.
     assert!(route.requires_session(&build_req(
         Method::GET,
         "/api/notes/notebooks",
@@ -285,8 +378,11 @@ async fn notes_e03_http_and_domain_end_to_end() {
     .await;
     assert_eq!(status, 401);
 
-    // 3. Feature flag OFF (default) -> 404 notes_not_found.
-    set_toggle(&owner, false).await;
+    // 3. Feature flag must be seeded default OFF -> 404 notes_not_found.
+    assert!(
+        !original_toggle,
+        "feature.notes must be seeded default OFF"
+    );
     let (status, body) = call_json(
         &route,
         Method::GET,
@@ -300,11 +396,6 @@ async fn notes_e03_http_and_domain_end_to_end() {
     assert_eq!(body["code"], "notes_not_found");
 
     // 4. Feature flag ON, missing entitlement -> 403 + app_blocked audit (under full policy).
-    let original_audit_level: String = owner
-        .query_one("SELECT level FROM audit_policy WHERE id = 1", &[])
-        .await
-        .expect("audit policy query")
-        .get(0);
     owner
         .execute("UPDATE audit_policy SET level = 'full' WHERE id = 1", &[])
         .await
@@ -927,9 +1018,13 @@ async fn notes_e03_http_and_domain_end_to_end() {
     assert_eq!(status, 200);
     assert_eq!(moved["outcome"], "moved");
     assert_eq!(moved["sectionId"], sec2_id);
+    let sec1_ver_after = moved["sourceTreeVersion"]
+        .as_i64()
+        .expect("sourceTreeVersion");
+    assert_eq!(sec1_ver_after, sec1_ver + 1);
 
-    // Moving p1 under its own child p2 -> 400 invalid move.
-    let (status, _) = call_json(
+    // Moving p1 under its own child p2 -> 400 notes_invalid_move.
+    let (status, cycle_body) = call_json(
         &route,
         Method::POST,
         &format!("/api/notes/{p1_id}/move"),
@@ -937,11 +1032,13 @@ async fn notes_e03_http_and_domain_end_to_end() {
         Some(&op_key(52)),
         Some(&json!({
             "targetSectionId": sec1_id,
-            "targetParentPageId": p2_id
+            "targetParentPageId": p2_id,
+            "expectedTreeVersion": sec1_ver_after
         })),
     )
     .await;
     assert_eq!(status, 400);
+    assert_eq!(cycle_body["code"], "notes_invalid_move");
 
     // Bad UUIDs on move -> 400.
     let (status, _) = call_json(
@@ -1567,4 +1664,28 @@ async fn notes_e03_http_and_domain_end_to_end() {
     )
     .await
     .is_err());
+    })
+    .catch_unwind()
+    .await;
+
+    let cleanup_errors =
+        cleanup_notes_e03(&owner, &alice, &bob, original_toggle, &original_audit_level).await;
+    match result {
+        Ok(()) => {
+            assert!(
+                cleanup_errors.is_empty(),
+                "notes_e03 cleanup errors: {}",
+                cleanup_errors.join("; ")
+            );
+        }
+        Err(panic) => {
+            if !cleanup_errors.is_empty() {
+                eprintln!(
+                    "notes_e03 cleanup errors during unwind: {}",
+                    cleanup_errors.join("; ")
+                );
+            }
+            std::panic::resume_unwind(panic);
+        }
+    }
 }
