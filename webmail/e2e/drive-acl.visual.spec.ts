@@ -120,10 +120,21 @@ test.describe('Drive ACL visual and interaction matrix @user',()=>{
 			localStorage.setItem('sj-theme','dark');
 		});
 		page = await reloadAfterServiceWorkerControl(page);
-		await openAccess(page,spaceName,'Strategy',fileName,'属性和权限');
+		// The neutral heading exists before the access request finishes. Check
+		// Bob's final direct grant instead of racing the loading placeholder.
+		const [access] = await Promise.all([
+			page.waitForResponse((res) => res.request().method() === 'GET' &&
+				new URL(res.url()).pathname === `/api/drive/nodes/${fileId}/access`),
+			openAccess(page,spaceName,'Strategy',fileName,'属性和权限'),
+		]);
+		expect(access.status()).toBe(200);
+		expect(await access.json()).toMatchObject({
+			nodeId: String(fileId), canManage: false, traverseOnly: true,
+			capabilities: ['traverse'], sources: [{ capability: 'traverse', sourceKind: 'direct' }],
+		});
 		const requestOnly=page.getByRole('dialog',{ name:'属性和权限' });
 		await expect(requestOnly).toHaveAttribute('aria-modal','true');
-		await expect(requestOnly.getByText('有效访问权限')).toBeVisible();
+		await expect(requestOnly.getByText('你的权限：穿越路径 (直接授权)', { exact: true })).toBeVisible();
 		await expect(requestOnly.getByRole('button',{ name:'添加人员' })).toHaveCount(0);
 		await expect(requestOnly.getByRole('button',{ name:'申请访问权限' })).toBeVisible();
 		await expect(page.locator('html')).toHaveAttribute('data-theme','dark');

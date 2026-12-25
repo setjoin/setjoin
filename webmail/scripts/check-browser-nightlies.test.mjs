@@ -421,7 +421,9 @@ test('candidate cannot select around missing, reordered, mixed or rerun workflow
 		{ event: 'schedule' }, { run_attempt: 2 }, { head_sha: 'b'.repeat(40) },
 		{ head_branch: 'main' }, { path: '.github/workflows/other.yml' },
 		{ run_number: 10 }, { run_number: 22 }, { run_number: 13.5 }, { run_number: undefined },
-		{ created_at: 'invalid' }, { created_at: '2026-12-01T04:34:59Z', run_started_at: '2026-12-01T04:34:59Z' },
+		{ created_at: 'invalid' }, { run_started_at: null }, { updated_at: '2026-12-02T04:00:00Z' },
+		{ status: 'queued', conclusion: null, run_started_at: null, updated_at: 'invalid' },
+		{ created_at: '2026-12-01T04:34:59Z', run_started_at: '2026-12-01T04:34:59Z' },
 	]) reject(patch);
 	assert.equal(review('b'.repeat(40)).status, 2);
 	assert.equal(review('a'.repeat(8)).status, 2);
@@ -429,6 +431,19 @@ test('candidate cannot select around missing, reordered, mixed or rerun workflow
 	assert.equal(review().status, 2);
 	runs.splice(2);
 	assert.equal(review().status, 2);
+});
+
+test('unfinished or instantly cancelled dispatches produce a structured hold without a duration', (t) => {
+	const { runs, review } = candidate(t);
+	Object.assign(runs[0], { status: 'queued', conclusion: null, run_started_at: null, updated_at: null });
+	Object.assign(runs[1], { status: 'in_progress', conclusion: null, updated_at: runs[1].run_started_at });
+	Object.assign(runs[2], { conclusion: 'cancelled', updated_at: runs[2].run_started_at });
+	const result = review();
+	assert.equal(result.status, 1, result.stderr);
+	const summary = JSON.parse(result.stdout);
+	assert.equal(summary.status, 'hold');
+	assert.deepEqual(summary.runs.map((run) => run.reason), ['unsuccessful', 'unsuccessful', 'unsuccessful']);
+	assert.ok(summary.runs.every((run) => run.workflowSeconds === undefined));
 });
 
 test('a candidate batch holds on failure, overrun, duplicated or altered evidence and retries', (t) => {

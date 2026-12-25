@@ -166,10 +166,13 @@ function auditCandidate(revision, index) {
 			!Number.isSafeInteger(run.run_number) || run.run_number <= previousNumber) {
 			throw new Error('invalid candidate run');
 		}
+		// A queued run can lack timestamps. A cancellation may be instantaneous.
+		// Bound ordering without inventing a duration in inspect()'s hold report.
+		const success = run.status === 'completed' && run.conclusion === 'success';
 		const created = instant(run.created_at);
-		const started = instant(run.run_started_at);
-		const ended = instant(run.updated_at);
-		if (!(created >= previousEnd && started >= created && ended > started)) {
+		const started = !success && run.run_started_at == null ? created : instant(run.run_started_at);
+		const ended = !success && run.updated_at == null ? started : instant(run.updated_at);
+		if (!(created >= previousEnd && started >= created && (success ? ended > started : ended >= started))) {
 			throw new Error('invalid candidate timing');
 		}
 		previousNumber = run.run_number;
