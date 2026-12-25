@@ -161,8 +161,10 @@ or any runtime.
   namespace `http://schemas.microsoft.com/office/word/2012/wordml`) carries
   `<w15:commentEx w15:paraId="..." [w15:paraIdParent="..."] [w15:done="1"|"0"]/>`
   (`w15:done` defaults to `0`). ParaIds are non-zero 31-bit values in
-  `0x00000001..=0x7FFFFFFF` derived from comment ids; ids outside that range
-  fail closed at serialization.
+  `0x00000001..=0x7FFFFFFF` assigned sequentially in sorted comment-id order,
+  decoupled from the raw `w:comment/@w:id`; ids `0` and above `0x7FFFFFFF`
+  round-trip, and serialization fails closed only if the comment count exceeds
+  `0x7FFFFFFF`.
   Non-standard `w:parent`/`w:resolved` attributes on `w:comment` are rejected
   fail-closed (`ReviewError::NonStandardCommentAttribute`). Every comment
   including threaded replies emits a `w:commentReference` run anchored after
@@ -195,7 +197,9 @@ or any runtime.
   `w:id` on each continuation run and re-merges the segments on parse so
   accept/reject still targets one logical revision. Formatting property
   snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
-  instead of recursing or amplifying memory without bound.
+  (including a pre-parse input byte check) instead of recursing or amplifying
+  memory without bound; run properties are shared across character tokens and
+  document fragments enforce a cumulative inline character token cap.
 - Move revisions preserve source and destination ranges and moved text, with
   distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
   `w:moveTo` elements and their range markers. Accepting keeps the destination
@@ -230,8 +234,10 @@ sequence, `w15:commentsEx` threading/resolved round trips and fail-closed
 round-trip/accept/reject and malformed snapshot rejection, and move
 round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
 Regression coverage pins split `w:rPrChange` round trips with unique ids,
-31-bit `w14:paraId` bounds, property nesting/size caps, `w:moveFrom` `w:t`
-text, and threaded reply `w:commentReference` round trips.
+31-bit `w14:paraId` round trips for comment ids `0` and `u32::MAX`, property
+nesting/size caps, shared large run properties, the document token cap, linear
+chained-reply parse/serialize, `w:moveFrom` `w:t` text, and threaded reply
+`w:commentReference` round trips.
 Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
 fragments and runtime/UI wiring remain **NOT** covered or verified.
 

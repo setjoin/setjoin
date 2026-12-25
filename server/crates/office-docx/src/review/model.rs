@@ -1,6 +1,7 @@
 //! Pure in-memory dual-author review model.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::error::ReviewError;
 use super::types::{
@@ -16,7 +17,7 @@ pub(super) enum Token {
         insertions: BTreeSet<RevisionId>,
         deletions: BTreeSet<RevisionId>,
         formats: BTreeSet<RevisionId>,
-        properties: String,
+        properties: Arc<str>,
     },
     CommentStart(CommentId),
     CommentEnd(CommentId),
@@ -92,6 +93,7 @@ impl ReviewDocument {
         S: AsRef<str>,
     {
         let mut parsed = Vec::new();
+        let empty_properties: Arc<str> = Arc::from("");
         for text in paragraphs {
             let text = text.as_ref();
             validate_text(text)?;
@@ -102,7 +104,7 @@ impl ReviewDocument {
                     insertions: BTreeSet::new(),
                     deletions: BTreeSet::new(),
                     formats: BTreeSet::new(),
-                    properties: String::new(),
+                    properties: Arc::clone(&empty_properties),
                 })
                 .collect();
             parsed.push(Paragraph {
@@ -290,11 +292,11 @@ impl ReviewDocument {
         let mut insert_at: Option<usize> = None;
         let mut previous_ins: Option<BTreeSet<RevisionId>> = None;
         let mut previous_del: Option<BTreeSet<RevisionId>> = None;
-        let mut previous_props: Option<String> = None;
+        let mut previous_props: Option<Arc<str>> = None;
         let mut previous_formats: Option<BTreeSet<RevisionId>> = None;
         let mut next_ins: Option<BTreeSet<RevisionId>> = None;
         let mut next_del: Option<BTreeSet<RevisionId>> = None;
-        let mut next_props: Option<String> = None;
+        let mut next_props: Option<Arc<str>> = None;
         let mut next_formats: Option<BTreeSet<RevisionId>> = None;
         for (token_index, token) in tokens.iter().enumerate() {
             if let Token::Char {
@@ -309,13 +311,13 @@ impl ReviewDocument {
                     insert_at = Some(token_index);
                     next_ins = Some(insertions.clone());
                     next_del = Some(deletions.clone());
-                    next_props = Some(properties.clone());
+                    next_props = Some(Arc::clone(properties));
                     next_formats = Some(formats.clone());
                     break;
                 }
                 previous_ins = Some(insertions.clone());
                 previous_del = Some(deletions.clone());
-                previous_props = Some(properties.clone());
+                previous_props = Some(Arc::clone(properties));
                 previous_formats = Some(formats.clone());
                 char_count += 1;
             }
@@ -373,7 +375,9 @@ impl ReviewDocument {
                 });
             }
         }
-        let inherited_properties = previous_props.or(next_props).unwrap_or_default();
+        let inherited_properties = previous_props
+            .or(next_props)
+            .unwrap_or_else(|| Arc::from(""));
         let mut insertions = inherited_insertions;
         let deletions = inherited_deletions;
         insertions.insert(id);
@@ -384,7 +388,7 @@ impl ReviewDocument {
                 insertions: insertions.clone(),
                 deletions: deletions.clone(),
                 formats: inherited_formats.clone(),
-                properties: inherited_properties.clone(),
+                properties: Arc::clone(&inherited_properties),
             })
             .collect();
         let Some(insert_index) = insert_at else {
@@ -506,7 +510,8 @@ impl ReviewDocument {
         if self.revisions.contains_key(&id) {
             return Err(ReviewError::DuplicateRevisionId(id));
         }
-        let new_properties = super::ooxml::normalize_run_properties(new_properties_xml)?;
+        let new_properties: Arc<str> =
+            Arc::from(super::ooxml::normalize_run_properties(new_properties_xml)?);
         let paragraph_count = self.paragraphs.len();
         let target =
             self.paragraphs
@@ -537,7 +542,7 @@ impl ReviewDocument {
         }
         let mut char_index = 0usize;
         let mut selected = Vec::new();
-        let mut previous_properties: Option<String> = None;
+        let mut previous_properties: Option<Arc<str>> = None;
         for (token_index, token) in target.tokens.iter().enumerate() {
             if let Token::Char {
                 formats,
@@ -553,13 +558,13 @@ impl ReviewDocument {
                         });
                     }
                     match &previous_properties {
-                        Some(previous) if previous != properties => {
+                        Some(previous) if previous.as_ref() != properties.as_ref() => {
                             return Err(ReviewError::InvalidFormatting(
                                 "run formatting change requires uniform properties across the range"
                                     .to_string(),
                             ));
                         }
-                        None => previous_properties = Some(properties.clone()),
+                        None => previous_properties = Some(Arc::clone(properties)),
                         Some(_) => {}
                     }
                     selected.push(token_index);
@@ -581,12 +586,14 @@ impl ReviewDocument {
                 ..
             }) = target.tokens.get_mut(token_index)
             {
-                *properties = new_properties.clone();
+                *properties = Arc::clone(&new_properties);
                 formats.insert(id);
             }
         }
-        self.revisions
-            .insert(id, Revision::new_format_run(attribution, previous));
+        self.revisions.insert(
+            id,
+            Revision::new_format_run(attribution, previous.to_string()),
+        );
         Ok(())
     }
 
@@ -758,7 +765,7 @@ impl ReviewDocument {
                             second: existing.max(id),
                         });
                     }
-                    moved.push((*ch, properties.clone()));
+                    moved.push((*ch, Arc::clone(properties)));
                 }
                 char_index += 1;
             }
@@ -1053,7 +1060,7 @@ impl ReviewDocument {
         for token in &target.tokens {
             if let Token::Char { properties, .. } = token {
                 if index == char_index {
-                    return Ok(properties);
+                    return Ok(properties.as_ref());
                 }
                 index += 1;
             }
@@ -1357,11 +1364,13 @@ impl ReviewDocument {
         let kind = revision.kind();
         if kind == RevisionKind::FormatChange {
             let previous_run = match revision.detail() {
-                RevisionDetail::FormatRun { previous } => Some(previous.clone()),
+                RevisionDetail::FormatRun { previous } => Some(Arc::<str>::from(previous.as_str())),
                 _ => None,
             };
             let previous_paragraph = match revision.detail() {
-                RevisionDetail::FormatParagraph { previous } => Some(previous.clone()),
+                RevisionDetail::FormatParagraph { previous } => {
+                    Some(Arc::<str>::from(previous.as_str()))
+                }
                 _ => None,
             };
             for paragraph in &mut self.paragraphs {
@@ -1372,7 +1381,7 @@ impl ReviewDocument {
                         }
                         Decision::Reject => {
                             if let Some(previous) = &previous_paragraph {
-                                paragraph.ppr = previous.clone();
+                                paragraph.ppr = previous.to_string();
                             }
                             paragraph.ppr_change = None;
                         }
@@ -1387,7 +1396,7 @@ impl ReviewDocument {
                     {
                         if formats.remove(&revision_id) && decision == Decision::Reject {
                             if let Some(previous) = &previous_run {
-                                *properties = previous.clone();
+                                *properties = Arc::clone(previous);
                             }
                         }
                     }
@@ -1568,12 +1577,12 @@ impl ReviewDocument {
     /// revision annotations left. Comment markers are preserved.
     pub fn reject_all(&mut self) -> ApplyOutcome {
         let applied: Vec<RevisionId> = self.revisions.keys().copied().collect();
-        let mut run_previous: BTreeMap<RevisionId, String> = BTreeMap::new();
+        let mut run_previous: BTreeMap<RevisionId, Arc<str>> = BTreeMap::new();
         let mut paragraph_previous: BTreeMap<RevisionId, String> = BTreeMap::new();
         for (id, revision) in &self.revisions {
             match revision.detail() {
                 RevisionDetail::FormatRun { previous } => {
-                    run_previous.insert(*id, previous.clone());
+                    run_previous.insert(*id, Arc::from(previous.as_str()));
                 }
                 RevisionDetail::FormatParagraph { previous } => {
                     paragraph_previous.insert(*id, previous.clone());
@@ -1599,7 +1608,7 @@ impl ReviewDocument {
                     } => {
                         if let Some(format_id) = formats.iter().next() {
                             if let Some(previous) = run_previous.get(format_id) {
-                                properties = previous.clone();
+                                properties = Arc::clone(previous);
                             }
                         }
                         if insertions.is_empty() {
@@ -1656,6 +1665,7 @@ impl ReviewDocument {
     }
 
     pub(super) fn validate(&self) -> Result<(), ReviewError> {
+        let mut comment_roots: HashMap<u32, u32> = HashMap::new();
         for (&id, comment) in &self.comments {
             if comment.id() != id {
                 return Err(ReviewError::MalformedComments(
@@ -1663,32 +1673,7 @@ impl ReviewDocument {
                 ));
             }
             validate_comment_body(&comment.body)?;
-            if let Some(parent) = comment.parent {
-                if parent == id {
-                    return Err(ReviewError::CommentCycle(id));
-                }
-                if !self.comments.contains_key(&parent) {
-                    return Err(ReviewError::UnknownCommentParent {
-                        comment_id: id,
-                        parent_id: parent,
-                    });
-                }
-                let mut visited = BTreeSet::new();
-                visited.insert(id);
-                let mut cursor = Some(parent);
-                while let Some(parent_id) = cursor {
-                    if !visited.insert(parent_id) {
-                        return Err(ReviewError::CommentCycle(id));
-                    }
-                    let Some(parent_comment) = self.comments.get(&parent_id) else {
-                        return Err(ReviewError::UnknownCommentParent {
-                            comment_id: id,
-                            parent_id,
-                        });
-                    };
-                    cursor = parent_comment.parent;
-                }
-            }
+            resolve_comment_root(&self.comments, id, &mut comment_roots)?;
         }
         let mut move_names: BTreeSet<String> = BTreeSet::new();
         for (&id, revision) in &self.revisions {
@@ -2008,6 +1993,45 @@ impl ReviewDocument {
         }
         Ok(())
     }
+}
+
+fn resolve_comment_root(
+    comments: &BTreeMap<u32, Comment>,
+    comment_id: u32,
+    cache: &mut HashMap<u32, u32>,
+) -> Result<u32, ReviewError> {
+    if let Some(&root) = cache.get(&comment_id) {
+        return Ok(root);
+    }
+    let mut path = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut cursor = comment_id;
+    let root = loop {
+        if let Some(&known) = cache.get(&cursor) {
+            break known;
+        }
+        if !visited.insert(cursor) {
+            return Err(ReviewError::CommentCycle(comment_id));
+        }
+        let Some(current) = comments.get(&cursor) else {
+            return Err(ReviewError::UnknownCommentParent {
+                comment_id,
+                parent_id: cursor,
+            });
+        };
+        match current.parent {
+            None => break cursor,
+            Some(parent) => {
+                path.push(cursor);
+                cursor = parent;
+            }
+        }
+    };
+    for node in path {
+        cache.insert(node, root);
+    }
+    cache.insert(comment_id, root);
+    Ok(root)
 }
 
 fn update_revision_track(

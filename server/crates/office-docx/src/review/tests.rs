@@ -1645,13 +1645,13 @@ fn canonical_roundtrip_pins_wrapper_order_and_attributes() {
     assert_eq!(
         fragments.comments_xml,
         format!(
-            "<w:comments xmlns:w=\"{WML_NS}\" xmlns:w14=\"{W14}\"><w:comment w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:02:00Z\"><w:p w14:paraId=\"00000003\"><w:r><w:t xml:space=\"preserve\">note</w:t></w:r></w:p></w:comment><w:comment w:id=\"4\" w:author=\"Bob\" w:date=\"2026-12-23T09:03:00Z\"><w:p w14:paraId=\"00000004\"><w:r><w:t xml:space=\"preserve\">reply</w:t></w:r></w:p></w:comment></w:comments>"
+            "<w:comments xmlns:w=\"{WML_NS}\" xmlns:w14=\"{W14}\"><w:comment w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:02:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t xml:space=\"preserve\">note</w:t></w:r></w:p></w:comment><w:comment w:id=\"4\" w:author=\"Bob\" w:date=\"2026-12-23T09:03:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t xml:space=\"preserve\">reply</w:t></w:r></w:p></w:comment></w:comments>"
         )
     );
     assert_eq!(
         fragments.comments_extended_xml,
         format!(
-            "<w15:commentsEx xmlns:w15=\"{W15}\"><w15:commentEx w15:paraId=\"00000003\" w15:done=\"1\"/><w15:commentEx w15:paraId=\"00000004\" w15:paraIdParent=\"00000003\" w15:done=\"1\"/></w15:commentsEx>"
+            "<w15:commentsEx xmlns:w15=\"{W15}\"><w15:commentEx w15:paraId=\"00000001\" w15:done=\"1\"/><w15:commentEx w15:paraId=\"00000002\" w15:paraIdParent=\"00000001\" w15:done=\"1\"/></w15:commentsEx>"
         )
     );
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
@@ -2469,29 +2469,68 @@ fn format_run_split_across_insert_and_delete_roundtrips_with_unique_ids() {
 
 #[test]
 fn comment_para_ids_are_nonzero_31_bit_and_parser_rejects_invalid_values() {
-    for (id, expected) in [
-        (1u32, "00000001"),
-        (42u32, "0000002A"),
-        (0x7FFF_FFFFu32, "7FFFFFFF"),
-    ] {
+    for id in [0u32, 1, 42, 0x7FFF_FFFF, u32::MAX] {
         let mut document = ReviewDocument::from_text("a").expect("document");
         document
             .add_comment(alice(id, "2026-12-23T09:00:00Z"), "note", 0, 0, 1)
             .expect("comment");
         let fragments = document.to_ooxml_fragments().expect("serialize");
-        assert!(fragments
-            .comments_xml
-            .contains(&format!("w14:paraId=\"{expected}\"")));
+        assert!(fragments.comments_xml.contains("w14:paraId=\"00000001\""));
         assert!(fragments
             .comments_extended_xml
-            .contains(&format!("w15:paraId=\"{expected}\"")));
-        let numeric = u32::from_str_radix(expected, 16).expect("hex");
-        assert!((1..=0x7FFF_FFFF).contains(&numeric));
+            .contains("w15:paraId=\"00000001\""));
         assert_eq!(
             ReviewDocument::from_ooxml_fragments(&fragments).expect("parse"),
             document
         );
+        assert_eq!(
+            document.to_ooxml_fragments().expect("reserialize"),
+            fragments
+        );
     }
+
+    // Sequential paraIds follow sorted comment ids and decouple from raw ids.
+    let mut document = ReviewDocument::from_text("abcdef").expect("document");
+    document
+        .add_comment(alice(0, "2026-12-23T09:00:00Z"), "root", 0, 0, 3)
+        .expect("root");
+    document
+        .reply_to_comment(0, bob(u32::MAX, "2026-12-23T09:01:00Z"), "reply")
+        .expect("reply");
+    document
+        .add_comment(alice(7, "2026-12-23T09:02:00Z"), "other", 0, 4, 6)
+        .expect("other");
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert!(fragments.comments_xml.contains("<w:comment w:id=\"0\""));
+    assert!(fragments
+        .comments_xml
+        .contains("<w:comment w:id=\"4294967295\""));
+    for expected in ["00000001", "00000002", "00000003"] {
+        assert!(
+            fragments
+                .comments_xml
+                .contains(&format!("w14:paraId=\"{expected}\"")),
+            "missing paraId {expected}"
+        );
+        assert!(
+            fragments
+                .comments_extended_xml
+                .contains(&format!("w15:paraId=\"{expected}\"")),
+            "missing commentsEx paraId {expected}"
+        );
+    }
+    assert!(fragments
+        .comments_extended_xml
+        .contains("w15:paraIdParent=\"00000001\""));
+    for value in fragments.comments_xml.split("w14:paraId=\"").skip(1) {
+        let hex = value.split('"').next().expect("paraId value");
+        let numeric = u32::from_str_radix(hex, 16).expect("hex");
+        assert!((1..=0x7FFF_FFFF).contains(&numeric));
+    }
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("parse edge ids"),
+        document
+    );
 
     let markers = "<w:p><w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r></w:p>";
     for bad in ["00000000", "80000000", "C07A00A4", "FFFFFFFF"] {
@@ -2505,18 +2544,6 @@ fn comment_para_ids_are_nonzero_31_bit_and_parser_rejects_invalid_values() {
             ),
             "paraId {bad} must be rejected"
         );
-    }
-    // Comment ids outside 1..=0x7FFF_FFFF cannot be encoded into a valid
-    // 31-bit paraId and fail closed at serialization time.
-    for id in [0u32, 0x8000_0000u32] {
-        let mut document = ReviewDocument::from_text("a").expect("document");
-        document
-            .add_comment(alice(id, "2026-12-23T09:00:00Z"), "note", 0, 0, 1)
-            .expect("comment");
-        assert!(matches!(
-            document.to_ooxml_fragments(),
-            Err(ReviewError::InvalidCommentParaId(_))
-        ));
     }
 }
 
@@ -2683,4 +2710,94 @@ fn move_auxiliary_ids_skip_comment_ids_and_advance_monotonically() {
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
+}
+
+#[test]
+fn large_run_properties_are_shared_and_document_token_cap_fails_closed() {
+    let filler = "A".repeat(32 * 1024);
+    let text = "B".repeat(32 * 1024);
+    let xml = format!(
+        "<w:p><w:r><w:rPr><w:x w:val=\"{filler}\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>"
+    );
+    let started = std::time::Instant::now();
+    let document = parse(&xml, "").expect("large run parses");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "large run property parsing took {elapsed:?}"
+    );
+    assert_eq!(document.raw_paragraph_text(0).expect("text"), text);
+    let mut properties = document.paragraphs[0]
+        .tokens
+        .iter()
+        .filter_map(|token| match token {
+            super::model::Token::Char { properties, .. } => Some(properties),
+            _ => None,
+        });
+    let first = properties.next().expect("first char token");
+    assert!(!first.is_empty());
+    for property in properties {
+        assert!(
+            std::sync::Arc::ptr_eq(first, property),
+            "run properties must be shared across character tokens"
+        );
+    }
+
+    let oversized_property = format!(
+        "<w:x w:val=\"{}\"/>",
+        "A".repeat(super::ooxml::MAX_PROPERTY_XML_BYTES)
+    );
+    assert!(matches!(
+        super::ooxml::normalize_run_properties(&oversized_property),
+        Err(ReviewError::InvalidFormatting(_))
+    ));
+    let huge_text = "C".repeat(super::ooxml::MAX_DOCUMENT_TOKENS + 1);
+    let too_big = format!("<w:p><w:r><w:t xml:space=\"preserve\">{huge_text}</w:t></w:r></w:p>");
+    assert!(matches!(
+        parse(&too_big, ""),
+        Err(ReviewError::MalformedDocument(_))
+    ));
+}
+
+#[test]
+fn chained_comment_replies_parse_and_serialize_linearly() {
+    const REPLY_COUNT: u32 = 1000;
+    let mut comments = String::from(
+        "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>root</w:t></w:r></w:p></w:comment>",
+    );
+    let mut extended = String::from("<w15:commentEx w15:paraId=\"00000001\" w15:done=\"0\"/>");
+    let mut body = String::from(
+        "<w:p><w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>",
+    );
+    for id in 2..=REPLY_COUNT {
+        let parent = id - 1;
+        comments.push_str(&format!(
+            "<w:comment w:id=\"{id}\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"{id:08X}\"><w:r><w:t>reply {id}</w:t></w:r></w:p></w:comment>"
+        ));
+        extended.push_str(&format!(
+            "<w15:commentEx w15:paraId=\"{id:08X}\" w15:paraIdParent=\"{parent:08X}\" w15:done=\"0\"/>"
+        ));
+        body.push_str(&format!("<w:r><w:commentReference w:id=\"{id}\"/></w:r>"));
+    }
+    body.push_str("</w:p>");
+    let document_xml = format!("{DOC_OPEN}{body}</w:body>");
+    let comments_xml = format!("{COMMENTS_OPEN}{comments}</w:comments>");
+    let extended_xml = format!("{COMMENTS_EX_OPEN}{extended}</w15:commentsEx>");
+
+    let started = std::time::Instant::now();
+    let parsed =
+        ReviewDocument::from_ooxml_with_extended(&document_xml, &comments_xml, &extended_xml)
+            .expect("chained replies parse");
+    let fragments = parsed
+        .to_ooxml_fragments()
+        .expect("chained replies serialize");
+    let reparsed =
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("chained replies reparse");
+    let elapsed = started.elapsed();
+    assert_eq!(parsed.comment_count(), REPLY_COUNT as usize);
+    assert_eq!(reparsed, parsed);
+    assert!(
+        elapsed < std::time::Duration::from_secs(1),
+        "chained reply round trip took {elapsed:?}"
+    );
 }

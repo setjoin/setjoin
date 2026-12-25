@@ -3,7 +3,8 @@
 //! (`w:ins`, `w:del`, `w:rPrChange`/`w:pPrChange`, and `w:moveFrom`/`w:moveTo`
 //! with paired range markers).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use roxmltree::{Document as XmlDocument, Node, ParsingOptions};
 
@@ -30,6 +31,10 @@ pub(super) const MAX_PROPERTY_NESTING_DEPTH: usize = 32;
 /// Maximum serialized byte length of a canonical formatting property
 /// snapshot.
 pub(super) const MAX_PROPERTY_XML_BYTES: usize = 64 * 1024;
+
+/// Maximum cumulative number of inline character tokens accepted in one
+/// document fragment. Bounds parser memory independently of XML node count.
+pub(super) const MAX_DOCUMENT_TOKENS: usize = 1_000_000;
 
 /// Largest valid `[MS-DOCX]` comment paragraph id (`w14:paraId`), which must
 /// be non-zero and use at most 31 bits.
@@ -573,6 +578,11 @@ fn parse_properties_node(
 }
 
 fn normalize_properties(kind: PropertyKind, inner_xml: &str) -> Result<String, ReviewError> {
+    if inner_xml.len() > MAX_PROPERTY_XML_BYTES {
+        return Err(ReviewError::InvalidFormatting(format!(
+            "formatting property XML exceeds the maximum size of {MAX_PROPERTY_XML_BYTES} bytes"
+        )));
+    }
     let mut xml = String::new();
     xml.push_str("<w:");
     xml.push_str(kind.wrapper());
@@ -679,6 +689,8 @@ struct DocBuilder {
     markers: Vec<MarkerEvent>,
     references: Vec<ReferenceEvent>,
     order: usize,
+    total_tokens: usize,
+    last_char_token: Option<(usize, usize)>,
     used_annotation_ids: BTreeSet<u32>,
     move_range_start_ids: BTreeSet<u32>,
     completed_move_ranges: Vec<CompletedMoveRange>,
@@ -947,7 +959,13 @@ impl DocBuilder {
                     } = change;
                     self.register_annotation_id(id)?;
                     let logical_id = if let Some(existing_id) = self.continuation_format_revision(
-                        tokens, active, &run_props, &author, &timestamp, &previous,
+                        paragraph_index,
+                        tokens,
+                        active,
+                        &run_props,
+                        &author,
+                        &timestamp,
+                        &previous,
                     ) {
                         existing_id
                     } else {
@@ -996,13 +1014,25 @@ impl DocBuilder {
                             .chain(active.move_sources.iter())
                             .copied()
                             .collect();
+                        let incoming_chars = text.chars().count();
+                        if self.total_tokens.saturating_add(incoming_chars) > MAX_DOCUMENT_TOKENS {
+                            return Err(malformed(
+                                "document",
+                                format!(
+                                    "document exceeds the maximum of {MAX_DOCUMENT_TOKENS} inline character tokens"
+                                ),
+                            ));
+                        }
+                        self.total_tokens = self.total_tokens.saturating_add(incoming_chars);
+                        let properties: Arc<str> = Arc::from(run_props);
                         for ch in text.chars() {
+                            self.last_char_token = Some((paragraph_index, tokens.len()));
                             tokens.push(Token::Char {
                                 ch,
                                 insertions: insertions.clone(),
                                 deletions: deletions.clone(),
                                 formats: run_formats.clone(),
-                                properties: run_props.clone(),
+                                properties: Arc::clone(&properties),
                             });
                             *char_count += 1;
                         }
@@ -1165,8 +1195,10 @@ impl DocBuilder {
     /// Two genuinely distinct adjacent revisions have neither a marker token
     /// between them nor a changed enclosing revision set, so they stay
     /// separate.
+    #[allow(clippy::too_many_arguments)]
     fn continuation_format_revision(
         &self,
+        paragraph_index: usize,
         tokens: &[Token],
         active: &ActiveRevisions,
         run_props: &str,
@@ -1174,9 +1206,10 @@ impl DocBuilder {
         timestamp: &TimestampUtc,
         previous: &str,
     ) -> Option<u32> {
-        let last_char_position = tokens
-            .iter()
-            .rposition(|token| matches!(token, Token::Char { .. }))?;
+        let (last_paragraph, last_char_position) = self.last_char_token?;
+        if last_paragraph != paragraph_index {
+            return None;
+        }
         let Token::Char {
             formats,
             properties,
@@ -1201,7 +1234,7 @@ impl DocBuilder {
         {
             return None;
         }
-        if properties != run_props || formats.len() != 1 {
+        if properties.as_ref() != run_props || formats.len() != 1 {
             return None;
         }
         let format_id = *formats.iter().next()?;
@@ -1766,6 +1799,42 @@ fn parse_comments_extended(xml: &str, parsed: &mut ParsedComments) -> Result<(),
     Ok(())
 }
 
+fn resolve_comment_thread_root(
+    comments: &BTreeMap<u32, Comment>,
+    comment_id: u32,
+    cache: &mut HashMap<u32, u32>,
+) -> Result<u32, ReviewError> {
+    if let Some(&root) = cache.get(&comment_id) {
+        return Ok(root);
+    }
+    let mut path = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut cursor = comment_id;
+    let root = loop {
+        if let Some(&known) = cache.get(&cursor) {
+            break known;
+        }
+        if !visited.insert(cursor) {
+            return Err(ReviewError::CommentCycle(comment_id));
+        }
+        let Some(current) = comments.get(&cursor) else {
+            return Err(ReviewError::UnknownCommentReference(cursor));
+        };
+        match current.parent {
+            None => break cursor,
+            Some(parent) => {
+                path.push(cursor);
+                cursor = parent;
+            }
+        }
+    };
+    for node in path {
+        cache.insert(node, root);
+    }
+    cache.insert(comment_id, root);
+    Ok(root)
+}
+
 fn validate_reference_events(
     comments: &BTreeMap<u32, Comment>,
     markers: &[MarkerEvent],
@@ -1781,6 +1850,14 @@ fn validate_reference_events(
             .or_default()
             .push(reference);
     }
+    let mut end_by_root: HashMap<u32, &MarkerEvent> = HashMap::new();
+    for marker in markers {
+        if marker.start {
+            continue;
+        }
+        end_by_root.entry(marker.comment_id).or_insert(marker);
+    }
+    let mut roots: HashMap<u32, u32> = HashMap::new();
     for &id in comments.keys() {
         let Some(references) = by_id.get(&id) else {
             return Err(ReviewError::MissingCommentReference(id));
@@ -1791,24 +1868,9 @@ fn validate_reference_events(
         let Some(reference) = references.first() else {
             return Err(ReviewError::MissingCommentReference(id));
         };
-        let mut root = id;
-        let mut visited = BTreeSet::new();
-        visited.insert(id);
-        loop {
-            let Some(current) = comments.get(&root) else {
-                return Err(ReviewError::UnknownCommentReference(root));
-            };
-            let Some(parent) = current.parent else {
-                break;
-            };
-            if !visited.insert(parent) {
-                return Err(ReviewError::CommentCycle(id));
-            }
-            root = parent;
-        }
-        let end = markers
-            .iter()
-            .find(|marker| marker.comment_id == root && !marker.start)
+        let root = resolve_comment_thread_root(comments, id, &mut roots)?;
+        let end = end_by_root
+            .get(&root)
             .ok_or(ReviewError::MissingCommentRangeEnd(root))?;
         if reference.paragraph != end.paragraph
             || reference.offset != end.offset
@@ -2018,23 +2080,48 @@ fn emit_comment_end(out: &mut String, id: u32, reply_ids: &[u32]) {
     }
 }
 
-fn thread_reply_ids(comments: &BTreeMap<u32, Comment>, root: u32) -> Vec<u32> {
-    let mut replies = Vec::new();
-    for (&id, comment) in comments {
-        if id == root {
-            continue;
+fn comment_thread_root_cached(
+    comments: &BTreeMap<u32, Comment>,
+    comment_id: u32,
+    cache: &mut HashMap<u32, Option<u32>>,
+) -> Option<u32> {
+    if let Some(&cached) = cache.get(&comment_id) {
+        return cached;
+    }
+    let mut path = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut cursor = comment_id;
+    let root = loop {
+        if let Some(&cached) = cache.get(&cursor) {
+            break cached;
         }
-        let mut cursor = comment.parent_id();
-        let mut visited = BTreeSet::new();
-        while let Some(parent) = cursor {
-            if !visited.insert(parent) {
-                break;
+        if !visited.insert(cursor) {
+            break None;
+        }
+        path.push(cursor);
+        let Some(comment) = comments.get(&cursor) else {
+            break None;
+        };
+        match comment.parent_id() {
+            Some(parent) => cursor = parent,
+            None => break Some(cursor),
+        }
+    };
+    for node in path {
+        cache.insert(node, root);
+    }
+    cache.insert(comment_id, root);
+    root
+}
+
+fn replies_by_thread_root(comments: &BTreeMap<u32, Comment>) -> BTreeMap<u32, Vec<u32>> {
+    let mut cache: HashMap<u32, Option<u32>> = HashMap::new();
+    let mut replies: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &id in comments.keys() {
+        if let Some(root) = comment_thread_root_cached(comments, id, &mut cache) {
+            if root != id {
+                replies.entry(root).or_default().push(id);
             }
-            if parent == root {
-                replies.push(id);
-                break;
-            }
-            cursor = comments.get(&parent).and_then(Comment::parent_id);
         }
     }
     replies
@@ -2069,7 +2156,7 @@ struct SpanContext<'a> {
     nodes: &'a [RevNode],
     revisions: &'a BTreeMap<u32, Revision>,
     move_aux: &'a BTreeMap<u32, MoveAux>,
-    comments: &'a BTreeMap<u32, Comment>,
+    replies: &'a BTreeMap<u32, Vec<u32>>,
 }
 
 impl SpanContext<'_> {
@@ -2217,7 +2304,7 @@ impl SpanContext<'_> {
                         });
                     }
                     let first_formats = formats.clone();
-                    let first_properties = properties.clone();
+                    let first_properties = Arc::clone(properties);
                     let format_change = if let Some(&format_id) = first_formats.iter().next() {
                         let revision = self
                             .revisions
@@ -2244,7 +2331,9 @@ impl SpanContext<'_> {
                                 formats,
                                 properties,
                                 ..
-                            }) if *formats == first_formats && *properties == first_properties => {
+                            }) if *formats == first_formats
+                                && properties.as_ref() == first_properties.as_ref() =>
+                            {
                                 text.push(*ch);
                                 index += 1;
                             }
@@ -2256,15 +2345,21 @@ impl SpanContext<'_> {
                             "expected text token while serializing".to_string(),
                         ));
                     }
-                    emit_run(out, &text, active_deleted, &first_properties, format_change);
+                    emit_run(
+                        out,
+                        &text,
+                        active_deleted,
+                        first_properties.as_ref(),
+                        format_change,
+                    );
                 }
                 Token::CommentStart(id) => {
                     emit_comment_start(out, *id);
                     index += 1;
                 }
                 Token::CommentEnd(id) => {
-                    let reply_ids = thread_reply_ids(self.comments, *id);
-                    emit_comment_end(out, *id, &reply_ids);
+                    let reply_ids = self.replies.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    emit_comment_end(out, *id, reply_ids);
                     index += 1;
                 }
             }
@@ -2282,6 +2377,7 @@ fn serialize_paragraph(
     document: &ReviewDocument,
     paragraph: &Paragraph,
     move_aux: &BTreeMap<u32, MoveAux>,
+    replies: &BTreeMap<u32, Vec<u32>>,
     used_ids: &mut AuxIdAllocator,
     out: &mut String,
 ) -> Result<(), ReviewError> {
@@ -2408,7 +2504,7 @@ fn serialize_paragraph(
         nodes: &nodes,
         revisions: &document.revisions,
         move_aux,
-        comments: &document.comments,
+        replies,
     };
     let mut emitted_format_ids = BTreeSet::new();
     context.emit(
@@ -2471,23 +2567,52 @@ pub(super) fn serialize_document(document: &ReviewDocument) -> Result<String, Re
     out.push_str("<w:body xmlns:w=\"");
     out.push_str(WML_NS);
     out.push_str("\">");
+    let replies = replies_by_thread_root(&document.comments);
     for paragraph in &document.paragraphs {
-        serialize_paragraph(document, paragraph, &move_aux, &mut allocator, &mut out)?;
+        serialize_paragraph(
+            document,
+            paragraph,
+            &move_aux,
+            &replies,
+            &mut allocator,
+            &mut out,
+        )?;
     }
     out.push_str("</w:body>");
     Ok(out)
 }
 
-fn comment_para_id(comment_id: u32) -> Result<String, ReviewError> {
-    if comment_id == 0 || comment_id > MAX_COMMENT_PARA_ID {
-        return Err(ReviewError::InvalidCommentParaId(format!(
-            "{comment_id:08X}"
-        )));
+fn comment_para_ids(
+    comments: &BTreeMap<u32, Comment>,
+) -> Result<BTreeMap<u32, String>, ReviewError> {
+    if comments.len() > MAX_COMMENT_PARA_ID as usize {
+        return Err(ReviewError::InvalidCommentParaId(
+            "comment paraId space exhausted".to_string(),
+        ));
     }
-    Ok(format!("{comment_id:08X}"))
+    let mut para_ids = BTreeMap::new();
+    for (index, comment) in comments.values().enumerate() {
+        let para_id = u32::try_from(index + 1).map_err(|_| {
+            ReviewError::InvalidCommentParaId("comment paraId space exhausted".to_string())
+        })?;
+        para_ids.insert(comment.id(), format!("{para_id:08X}"));
+    }
+    Ok(para_ids)
+}
+
+fn para_id_for(para_ids: &BTreeMap<u32, String>, comment_id: u32) -> Result<&str, ReviewError> {
+    para_ids
+        .get(&comment_id)
+        .map(String::as_str)
+        .ok_or_else(|| {
+            ReviewError::MalformedComments(format!(
+                "missing paraId assignment for comment {comment_id}"
+            ))
+        })
 }
 
 pub(super) fn serialize_comments(document: &ReviewDocument) -> Result<String, ReviewError> {
+    let para_ids = comment_para_ids(&document.comments)?;
     let mut out = String::new();
     out.push_str("<w:comments xmlns:w=\"");
     out.push_str(WML_NS);
@@ -2502,13 +2627,13 @@ pub(super) fn serialize_comments(document: &ReviewDocument) -> Result<String, Re
         out.push_str("\" w:date=\"");
         escape_attribute(&mut out, comment.timestamp_utc().as_str());
         out.push_str("\">");
-        let para_id = comment_para_id(comment.id())?;
+        let para_id = para_id_for(&para_ids, comment.id())?;
         let lines: Vec<&str> = comment.body().split('\n').collect();
         let last_index = lines.len().saturating_sub(1);
         for (index, line) in lines.iter().enumerate() {
             if index == last_index {
                 out.push_str("<w:p w14:paraId=\"");
-                out.push_str(&para_id);
+                out.push_str(para_id);
                 out.push_str("\">");
             } else {
                 out.push_str("<w:p>");
@@ -2526,17 +2651,18 @@ pub(super) fn serialize_comments(document: &ReviewDocument) -> Result<String, Re
 pub(super) fn serialize_comments_extended(
     document: &ReviewDocument,
 ) -> Result<String, ReviewError> {
+    let para_ids = comment_para_ids(&document.comments)?;
     let mut out = String::new();
     out.push_str("<w15:commentsEx xmlns:w15=\"");
     out.push_str(W15_NS);
     out.push_str("\">");
     for comment in document.comments.values() {
         out.push_str("<w15:commentEx w15:paraId=\"");
-        out.push_str(&comment_para_id(comment.id())?);
+        out.push_str(para_id_for(&para_ids, comment.id())?);
         out.push('"');
         if let Some(parent) = comment.parent_id() {
             out.push_str(" w15:paraIdParent=\"");
-            out.push_str(&comment_para_id(parent)?);
+            out.push_str(para_id_for(&para_ids, parent)?);
             out.push('"');
         }
         out.push_str(" w15:done=\"");

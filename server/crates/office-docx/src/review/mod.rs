@@ -52,8 +52,10 @@
 //!   `http://schemas.microsoft.com/office/word/2012/wordml`) carries
 //!   `w15:commentEx` entries with `w15:paraId`, optional `w15:paraIdParent`,
 //!   and optional `w15:done="1"|"0"` (defaulting to `0`). ParaIds are non-zero
-//!   31-bit values in `0x00000001..=0x7FFFFFFF`; comment ids outside
-//!   `1..=0x7FFFFFFF` fail closed at serialization, and parsing rejects zero,
+//!   31-bit values in `0x00000001..=0x7FFFFFFF` assigned sequentially to
+//!   comments in sorted comment-id order, so any `u32` comment id (including
+//!   `0` and values above `0x7FFFFFFF`) round-trips; serialization fails closed
+//!   only if the comment count exceeds `0x7FFFFFFF`, and parsing rejects zero,
 //!   high-bit or malformed paraIds. Non-standard `w:parent`/`w:resolved`
 //!   attributes on `w:comment` are rejected, and `commentsEx` paraIds, parents
 //!   and done values are validated fail-closed.
