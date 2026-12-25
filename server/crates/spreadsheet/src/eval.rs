@@ -762,6 +762,9 @@ impl Value {
     }
 
     fn scalar(self) -> std::result::Result<Self, String> {
+        if contains_cycle_error(&self) {
+            return Err(ERR_CYCLE.to_owned());
+        }
         match self {
             Self::Error(literal) => Err(literal),
             Self::Range(_) => Err(ERR_VALUE.to_owned()),
@@ -1122,12 +1125,22 @@ fn evaluate_expr(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            if let Some(literal) = left.error_literal() {
-                return Value::Error(literal.to_owned());
+            if contains_cycle_error(&left) {
+                return Value::error(ERR_CYCLE);
             }
+            // A non-cycle left error still evaluates the right operand so a
+            // cycle or uncomputed formula cell there cannot be skipped and
+            // masked by IFERROR; otherwise the left error propagates first.
+            let left_error = left.error_literal().map(str::to_owned);
             let right = evaluate_expr(right, sheet_index, ctx, depth + 1);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&right) {
+                return Value::error(ERR_CYCLE);
+            }
+            if let Some(literal) = left_error {
+                return Value::Error(literal);
             }
             if let Some(literal) = right.error_literal() {
                 return Value::Error(literal.to_owned());
@@ -1430,7 +1443,7 @@ fn evaluate_call(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            if value.error_literal() == Some(ERR_CYCLE) {
+            if contains_cycle_error(&value) {
                 return Value::error(ERR_CYCLE);
             }
             let should_fallback = match value.error_literal() {
@@ -1457,8 +1470,12 @@ fn evaluate_call(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            if value.error_literal() == Some(ERR_CYCLE) {
+            if contains_cycle_error(&value) {
                 return Value::error(ERR_CYCLE);
+            }
+            let value = value.dereference();
+            if matches!(value, Value::Range(_)) {
+                return Value::error(ERR_VALUE);
             }
             return match value.error_literal() {
                 Some(literal) => {
@@ -1482,7 +1499,7 @@ fn evaluate_call(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            if value.error_literal() == Some(ERR_CYCLE) {
+            if contains_cycle_error(&value) {
                 return Value::error(ERR_CYCLE);
             }
             let value = value.dereference();
@@ -1495,7 +1512,6 @@ fn evaluate_call(
         _ => {}
     }
     let mut evaluated = Vec::with_capacity(args.len());
-    let mut saw_cycle = false;
     for argument in args {
         if ctx.truncated {
             return Value::error(ERR_VALUE);
@@ -1505,12 +1521,9 @@ fn evaluate_call(
             return Value::error(ERR_VALUE);
         }
         if contains_cycle_error(&value) {
-            saw_cycle = true;
+            return Value::error(ERR_CYCLE);
         }
         evaluated.push(value);
-    }
-    if saw_cycle {
-        return Value::error(ERR_CYCLE);
     }
     evaluate_function(&upper, evaluated, ctx)
 }
@@ -2582,6 +2595,136 @@ mod tests {
                 "{formula}"
             );
         }
+    }
+
+    #[test]
+    fn range_cycle_errors_are_not_masked_as_boolean_false_or_iferror_fallbacks() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=B1+1") {
+            panic!("B1: {error}");
+        }
+        let definitions = vec![
+            ("Bad".to_owned(), "ISERROR(B1:B2)".to_owned()),
+            ("Loop".to_owned(), "Loop".to_owned()),
+        ];
+        for formula in [
+            "ISERROR(B1:B2)",
+            "ISNA(B1:B2)",
+            "IFERROR(ISERROR(B1:B2),42)",
+            "IFERROR(ISNA(B1:B2),42)",
+            "IFERROR(Bad,42)",
+            "IFERROR(ISBLANK(B1:B2),42)",
+            "IFERROR((B1:B2)+1,42)",
+            "IFERROR(-(B1:B2),42)",
+            "IFERROR(IF(TRUE,B1:B2,1),42)",
+            "IFERROR((B1:B2)+(1/0),42)",
+            "IFERROR(B1:B2,42)",
+            "IFERROR((1/0)+Loop,10)",
+            "IFERROR((1/0)+B1,10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_cell_range_arguments_keep_scalar_error_semantics() {
+        let mut workbook = workbook();
+        for (address, value) in [
+            ("B1", CellValue::Error("#DIV/0!".to_owned())),
+            ("B2", CellValue::Error("#N/A".to_owned())),
+            ("C1", CellValue::Number(1.0)),
+            ("C2", CellValue::Number(2.0)),
+        ] {
+            if let Err(error) = workbook.set_cell_value(0, addr(address), value) {
+                panic!("set {address}: {error}");
+            }
+        }
+        for formula in [
+            "ISERROR(B1:B2)",
+            "ISNA(B1:B2)",
+            "ISERROR(C1:C2)",
+            "ISNA(C1:C2)",
+            "ISBLANK(B1:B2)",
+        ] {
+            assert_eq!(
+                eval(&workbook, 0, formula),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+        for (formula, expected) in [
+            ("ISERROR(B1)", CellValue::Boolean(true)),
+            ("ISNA(B1)", CellValue::Boolean(false)),
+            ("ISNA(B2)", CellValue::Boolean(true)),
+            ("ISERROR(1/0)", CellValue::Boolean(true)),
+        ] {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn non_cycle_binary_error_short_circuit_still_checks_the_right_operand() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=1+1") {
+            panic!("B1: {error}");
+        }
+        let definitions = vec![
+            ("A".to_owned(), "(1/0)+B".to_owned()),
+            ("B".to_owned(), "IFERROR(A,10)".to_owned()),
+            ("Loop".to_owned(), "Loop".to_owned()),
+        ];
+        for formula in [
+            "IFERROR((1/0)+Loop,10)",
+            "IFERROR((1/0)+B1,10)",
+            "IFERROR((1/0)+(B1:B2),10)",
+            "A",
+            "B",
+            "IFERROR(A,10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+        assert_eq!(
+            evaluate_formula_text("IFERROR((1/0)+1,10)", 0, &workbook, &definitions),
+            CellValue::Number(10.0)
+        );
+    }
+
+    #[test]
+    fn cyclic_sum_dag_short_circuits_without_exhausting_the_work_budget() {
+        let mut definitions = vec![("N_0".to_owned(), "N_0".to_owned())];
+        for level in 1..=25 {
+            let previous = format!("N_{}", level - 1);
+            definitions.push((format!("N_{level}"), format!("SUM({previous},{previous})")));
+        }
+        let workbook = workbook();
+        let names = parse_defined_name_expressions(&definitions);
+        let overlay = ResultOverlay::new();
+        let formula = parse_formula("N_25").expect("N_25 formula");
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert!(
+            budget.remaining > EVAL_WORK_BUDGET / 2,
+            "cyclic SUM DAG must short-circuit instead of expanding exponentially; remaining {}",
+            budget.remaining
+        );
     }
 
     #[test]

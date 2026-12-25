@@ -2182,6 +2182,40 @@ fn cyclic_dag_names_memoize_linearly_and_report_cycles() {
 }
 
 #[test]
+fn cyclic_sum_dag_names_short_circuit_without_exponential_work() {
+    let mut workbook = Workbook::with_sheet_name("CyclicSumDag").expect("workbook");
+    workbook.set_defined_name("N_0", "N_0").expect("N_0");
+    for level in 1..=25 {
+        let previous = format!("N_{}", level - 1);
+        workbook
+            .set_defined_name(
+                &format!("N_{level}"),
+                &format!("SUM({previous},{previous})"),
+            )
+            .unwrap_or_else(|error| panic!("N_{level}: {error}"));
+    }
+    workbook.set_formula(0, a1("A1"), "=N_25").expect("A1");
+    let started = Instant::now();
+    let report = workbook.recalculate().expect("full cyclic SUM DAG recalc");
+    assert_eq!(report.total_formulas, 1);
+    assert_eq!(report.recalculated, 1);
+    assert!(report.has_cycles());
+    assert_eq!(
+        report.cycle_cells,
+        vec![CellLocation {
+            sheet_index: 0,
+            address: a1("A1"),
+        }]
+    );
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cyclic SUM DAG names must short-circuit linearly, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
 fn wide_sum_range_arguments_are_bounded_by_materialized_value_cap() {
     let mut workbook = Workbook::with_sheet_name("WideRangeCap").expect("workbook");
     for row in 1..=100u32 {
