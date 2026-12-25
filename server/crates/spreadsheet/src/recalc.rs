@@ -1387,16 +1387,53 @@ fn charge_scan(scan_work: &mut usize, units: usize) -> Result<()> {
     Ok(())
 }
 
+/// True when `start` transitively depends on `target` via static or dynamic
+/// ghost-cell edges.
+fn depends_on(
+    start: usize,
+    target: usize,
+    static_forward: &[Vec<usize>],
+    dyn_forward: &[BTreeSet<usize>],
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    queue.push_back(start);
+    visited.insert(start);
+    while let Some(node) = queue.pop_front() {
+        if let Some(deps) = static_forward.get(node) {
+            for &dep in deps {
+                if dep == target {
+                    return true;
+                }
+                if visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+        if let Some(deps) = dyn_forward.get(node) {
+            for &dep in deps {
+                if dep == target {
+                    return true;
+                }
+                if visited.insert(dep) {
+                    queue.push_back(dep);
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Record dynamic `consumer -> anchor` edges for every formula referencing a
 /// spilled ghost cell directly or through a range. Returns true when at least
 /// one new dynamic edge was added.
 fn discover_ghost_edges(
     graph: &DependencyGraph,
     ghost_to_anchor: &BTreeMap<(usize, CellAddr), CellAddr>,
+    skip_anchors: Option<&BTreeSet<usize>>,
     dyn_forward: &mut [BTreeSet<usize>],
     dyn_dependents: &mut [BTreeSet<usize>],
     scan_work: &mut usize,
-    mut on_new_edge: impl FnMut(usize, usize),
 ) -> Result<bool> {
     let mut added = false;
     for ((sheet_index, ghost_addr), anchor_addr) in ghost_to_anchor {
@@ -1404,6 +1441,9 @@ fn discover_ghost_edges(
         let Some(&anchor_id) = graph.node_by_cell.get(&(*sheet_index, *anchor_addr)) else {
             continue;
         };
+        if skip_anchors.is_some_and(|dirty| dirty.contains(&anchor_id)) {
+            continue;
+        }
         let mut record = |consumer_id: usize| {
             let already_static = graph
                 .forward
@@ -1412,7 +1452,6 @@ fn discover_ghost_edges(
             if !already_static && dyn_forward[consumer_id].insert(anchor_id) {
                 dyn_dependents[anchor_id].insert(consumer_id);
                 added = true;
-                on_new_edge(consumer_id, anchor_id);
             }
         };
         if let Some(ids) = graph.cell_rev.get(&(*sheet_index, *ghost_addr)) {
@@ -1475,16 +1514,16 @@ fn recalculate_with_limits(
     let mut total_work = 0usize;
     let mut total_value_elements = 0usize;
 
-    // Seed dynamic edges from prior valid spills on incremental runs so
-    // clean ghost-cell dependency ordering is respected on wave 0.
+    // Seed dynamic edges ONLY from clean, untouched live spills on incremental
+    // runs so dirty or removed anchors never inject stale cycle edges.
     if workbook.calc.has_calculated && !full && !is_full_selection {
         discover_ghost_edges(
             &graph,
             &workbook.calc.spill.ghost_to_anchor,
+            Some(&base_dirty),
             &mut dyn_forward,
             &mut dyn_dependents,
             &mut scan_work,
-            |_, _| {},
         )?;
     }
 
@@ -1650,6 +1689,7 @@ fn recalculate_with_limits(
                     &graph.names,
                     &overlay,
                     &next_spill.ranges,
+                    &next_spill.blocked,
                     &mut node_budget,
                 );
                 if node_budget.exhausted() {
@@ -1730,16 +1770,39 @@ fn recalculate_with_limits(
                                     &next_spill.ranges,
                                 ) {
                                     // Deterministic workbook-order overlap resolution:
-                                    // if this anchor precedes an overlapping live spill,
-                                    // evict the later anchor and re-run so incremental,
-                                    // full, and reopen runs always agree.
+                                    // only evict later-order overlapping spills when
+                                    // (a) no non-overlap blocker or earlier live spill
+                                    //     already blocks this anchor, and
+                                    // (b) this anchor does not transitively depend on
+                                    //     the overlapping live spill.
                                     if diag.kind == SpillBlockerKind::Overlap {
                                         if let Some(candidate_range) =
                                             SpillRange::new(sheet_index, anchor, rows, cols)
                                         {
+                                            let empty_live = BTreeMap::new();
+                                            let has_non_overlap_blocker = check_spill_obstruction(
+                                                sheet_index,
+                                                sheet,
+                                                anchor,
+                                                rows,
+                                                cols,
+                                                merges,
+                                                &empty_live,
+                                            )
+                                            .is_some();
                                             let current_key = (sheet_index, anchor);
-                                            let later_overlaps: Vec<(usize, CellAddr, SpillRange)> =
-                                                next_spill
+                                            let has_earlier_overlap = next_spill.ranges.iter().any(
+                                                |((other_sheet, other_anchor), r)| {
+                                                    (*other_sheet, *other_anchor) < current_key
+                                                        && candidate_range.overlaps(r)
+                                                },
+                                            );
+                                            if !has_non_overlap_blocker && !has_earlier_overlap {
+                                                let later_overlaps: Vec<(
+                                                    usize,
+                                                    CellAddr,
+                                                    SpillRange,
+                                                )> = next_spill
                                                     .ranges
                                                     .iter()
                                                     .filter(|((other_sheet, other_anchor), r)| {
@@ -1748,35 +1811,53 @@ fn recalculate_with_limits(
                                                     })
                                                     .map(|((os, oa), r)| (*os, *oa, r.clone()))
                                                     .collect();
-                                            for (os, oa, other_range) in later_overlaps {
-                                                if !forced_overlap_losers.contains_key(&(os, oa)) {
-                                                    let r_lo =
-                                                        other_range.anchor.row().max(anchor.row());
-                                                    let c_lo = other_range
-                                                        .anchor
-                                                        .column()
-                                                        .max(anchor.column());
-                                                    let blocker_coord = CellAddr::new(r_lo, c_lo)
-                                                        .unwrap_or(other_range.anchor);
-                                                    let loser_diag = SpillDiagnostic {
-                                                        anchor: CellLocation {
-                                                            sheet_index: os,
-                                                            address: oa,
-                                                        },
-                                                        kind: SpillBlockerKind::Overlap,
-                                                        target_rows: other_range.rows,
-                                                        target_cols: other_range.cols,
-                                                        blockers: vec![blocker_coord],
-                                                        message: format!(
-                                                            "spill from {} ({}:{}) overlaps another spill range at {}",
-                                                            oa.to_a1(),
-                                                            oa.to_a1(),
-                                                            other_range.end.to_a1(),
-                                                            blocker_coord.to_a1()
-                                                        ),
-                                                    };
-                                                    new_overlap_evictions
-                                                        .push(((os, oa), loser_diag));
+                                                for (os, oa, other_range) in later_overlaps {
+                                                    let depends_on_loser = graph
+                                                        .node_by_cell
+                                                        .get(&(os, oa))
+                                                        .is_some_and(|&loser_id| {
+                                                            depends_on(
+                                                                id,
+                                                                loser_id,
+                                                                &graph.forward,
+                                                                &dyn_forward,
+                                                            )
+                                                        });
+                                                    if !depends_on_loser
+                                                        && !forced_overlap_losers
+                                                            .contains_key(&(os, oa))
+                                                    {
+                                                        let r_lo = other_range
+                                                            .anchor
+                                                            .row()
+                                                            .max(anchor.row());
+                                                        let c_lo = other_range
+                                                            .anchor
+                                                            .column()
+                                                            .max(anchor.column());
+                                                        let blocker_coord =
+                                                            CellAddr::new(r_lo, c_lo)
+                                                                .unwrap_or(other_range.anchor);
+                                                        let loser_diag = SpillDiagnostic {
+                                                            anchor: CellLocation {
+                                                                sheet_index: os,
+                                                                address: oa,
+                                                            },
+                                                            kind: SpillBlockerKind::Overlap,
+                                                            target_rows: other_range.rows,
+                                                            target_cols: other_range.cols,
+                                                            blockers: vec![blocker_coord],
+                                                            message: format!(
+                                                                "spill from {} ({}:{}) overlaps another spill range at {}",
+                                                                oa.to_a1(),
+                                                                oa.to_a1(),
+                                                                other_range.end.to_a1(),
+                                                                blocker_coord.to_a1()
+                                                            ),
+                                                        };
+                                                        new_overlap_evictions
+                                                            .push(((os, oa), loser_diag));
+                                                    }
                                                 }
                                             }
                                         }
@@ -1902,20 +1983,41 @@ fn recalculate_with_limits(
             }
         }
 
-        // Discover dynamic ghost-cell dependency edges across BOTH full and
-        // incremental runs so ghost consumers evaluate strictly after their
-        // spill anchors and ghost cycles are caught deterministically.
-        if discover_ghost_edges(
+        // Rebuild dynamic ghost-cell dependency edges FRESH from this wave's
+        // live `SpillState` so provisional/evicted edges never accumulate or
+        // cause false cycles across waves. Preserve edges owned by anchors
+        // that were cycle-blocked in this wave (and thus not re-evaluated),
+        // preventing 2-wave oscillation on true ghost cycles like `A1={1,B1}`.
+        let mut next_dyn_forward: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+        let mut next_dyn_dependents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); total_formulas];
+        discover_ghost_edges(
             &graph,
             &next_spill.ghost_to_anchor,
-            &mut dyn_forward,
-            &mut dyn_dependents,
+            None,
+            &mut next_dyn_forward,
+            &mut next_dyn_dependents,
             &mut scan_work,
-            |consumer_id, anchor_id| {
-                extra_dirty.insert(consumer_id);
-                extra_dirty.insert(anchor_id);
-            },
-        )? {
+        )?;
+        for (consumer_id, deps) in dyn_forward.iter().enumerate() {
+            for &anchor_id in deps {
+                if blocked.contains(&anchor_id) && next_dyn_forward[consumer_id].insert(anchor_id) {
+                    next_dyn_dependents[anchor_id].insert(consumer_id);
+                }
+            }
+        }
+        if next_dyn_forward != dyn_forward {
+            for node_id in 0..total_formulas {
+                if next_dyn_forward[node_id] != dyn_forward[node_id] {
+                    extra_dirty.insert(node_id);
+                    for &dep in
+                        next_dyn_forward[node_id].symmetric_difference(&dyn_forward[node_id])
+                    {
+                        extra_dirty.insert(dep);
+                    }
+                }
+            }
+            dyn_forward = next_dyn_forward;
+            dyn_dependents = next_dyn_dependents;
             discovered_new_edge = true;
         }
 

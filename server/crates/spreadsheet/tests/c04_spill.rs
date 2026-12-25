@@ -1199,4 +1199,206 @@ fn imported_array_follower_cache_cells_do_not_self_block() {
         wb2.effective_value(0, a1("B1")),
         Some(&CellValue::Number(50.0))
     );
+
+    // Overlapping imported t="array" ranges are refused fail-closed.
+    let overlapping_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<sheetData>\
+<row r=\"1\"><c r=\"A1\"><f t=\"array\" ref=\"A1:B2\">{1,2;3,4}</f><v>1</v></c></row>\
+<row r=\"2\"><c r=\"B2\"><f t=\"array\" ref=\"B2:C3\">{5,6;7,8}</f><v>5</v></c></row>\
+</sheetData></worksheet>";
+    let bytes3 = replace_zip_entry(
+        &base_bytes,
+        "xl/worksheets/sheet1.xml",
+        overlapping_xml.as_bytes(),
+    );
+    let err = Workbook::from_bytes(&bytes3).expect_err("overlapping imported array refs");
+    assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+}
+
+#[test]
+fn v2_dynamic_edges_safe_overlap_eviction_edge_scalars_and_strict_spill_ref() {
+    // 1. Dynamic edges rebuilt fresh per wave (Astra repro).
+    let mut astra_edge = Workbook::with_sheet_name("AE").expect("wb");
+    astra_edge
+        .set_formula(0, a1("B1"), "=Z3+{1;2}")
+        .expect("B1");
+    astra_edge
+        .set_formula(0, a1("A2"), "=C2+{1,2}")
+        .expect("A2");
+    astra_edge.set_formula(0, a1("C2"), "=B2+1").expect("C2");
+    astra_edge
+        .set_cell_value(0, a1("Z3"), CellValue::Number(0.0))
+        .expect("Z3");
+    let rep = astra_edge.recalculate().expect("recalc AE");
+    assert!(!rep.has_cycles());
+    assert_eq!(
+        astra_edge.spill_range(0, a1("B1")).map(|r| r.end),
+        Some(a1("B2"))
+    );
+    assert_eq!(
+        astra_edge.effective_value(0, a1("C2")),
+        Some(&CellValue::Number(3.0))
+    );
+    assert_eq!(
+        astra_edge.effective_value(0, a1("A2")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+
+    // 2. Dynamic edges NOT seeded from dirty/removed anchor (Neon repro).
+    let mut neon_edge = Workbook::with_sheet_name("NE").expect("wb");
+    neon_edge.set_formula(0, a1("A1"), "={1,2}").expect("A1");
+    neon_edge.set_formula(0, a1("C1"), "=B1+10").expect("C1");
+    neon_edge.set_formula(0, a1("Z9"), "=1+1").expect("Z9");
+    neon_edge.recalculate().expect("initial NE");
+    neon_edge
+        .set_formula(0, a1("A1"), "=C1+5")
+        .expect("edit A1");
+    let rep = neon_edge.recalculate_incremental().expect("inc NE");
+    assert!(!rep.has_cycles());
+    assert_eq!(
+        neon_edge.effective_value(0, a1("C1")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        neon_edge.effective_value(0, a1("A1")),
+        Some(&CellValue::Number(15.0))
+    );
+
+    // 3. Safe overlap eviction (Astra): D1:D2, A3:B3, expand B2:C2 -> B2:D3.
+    let mut ov_astra = Workbook::with_sheet_name("OA").expect("wb");
+    ov_astra.set_formula(0, a1("D1"), "={1;2}").expect("D1:D2");
+    ov_astra.set_formula(0, a1("A3"), "={3,4}").expect("A3:B3");
+    ov_astra.set_formula(0, a1("B2"), "={5,6}").expect("B2:C2");
+    ov_astra.recalculate().expect("initial OA");
+    ov_astra
+        .set_formula(0, a1("B2"), "={5,6,7;8,9,10}")
+        .expect("expand B2");
+    ov_astra.recalculate_incremental().expect("inc OA");
+    let mut ov_astra_full = ov_astra.clone();
+    ov_astra_full.recalculate().expect("full OA");
+    assert_eq!(
+        ov_astra.spill_range(0, a1("A3")).map(|r| r.end),
+        Some(a1("B3"))
+    );
+    assert_eq!(
+        ov_astra_full.spill_range(0, a1("A3")).map(|r| r.end),
+        Some(a1("B3"))
+    );
+    assert_eq!(
+        ov_astra.effective_value(0, a1("B2")),
+        ov_astra_full.effective_value(0, a1("B2"))
+    );
+
+    // 4. Safe overlap eviction (Neon 1): I1={1;2}, H2=1, G3={1,2,3,4,5}, expand H2.
+    let mut ov_n1 = Workbook::with_sheet_name("ON1").expect("wb");
+    ov_n1.set_formula(0, a1("I1"), "={1;2}").expect("I1");
+    ov_n1.set_formula(0, a1("H2"), "=1").expect("H2");
+    ov_n1.set_formula(0, a1("G3"), "={1,2,3,4,5}").expect("G3");
+    ov_n1.recalculate().expect("initial ON1");
+    ov_n1
+        .set_formula(0, a1("H2"), "={1,2,3,4;5,6,7,8}")
+        .expect("expand H2");
+    ov_n1.recalculate_incremental().expect("inc ON1");
+    let mut ov_n1_full = ov_n1.clone();
+    ov_n1_full.recalculate().expect("full ON1");
+    let mut ov_n1_reopen = Workbook::from_bytes(&ov_n1.to_bytes().expect("save")).expect("reopen");
+    ov_n1_reopen.recalculate().expect("reopen ON1");
+    for (label, cand) in [
+        ("inc", &ov_n1),
+        ("full", &ov_n1_full),
+        ("reopen", &ov_n1_reopen),
+    ] {
+        assert_eq!(
+            cand.spill_range(0, a1("G3")).map(|r| r.end),
+            Some(a1("K3")),
+            "{label}: G3:K3 stays live"
+        );
+        assert_eq!(
+            cand.effective_value(0, a1("H2")),
+            Some(&CellValue::Error("#SPILL!".to_owned())),
+            "{label}: H2 blocked"
+        );
+    }
+
+    // 5. Safe overlap eviction (Neon 2): C1=B2+{1;2}, B2={10,20;30,40}.
+    let mut ov_n2 = Workbook::with_sheet_name("ON2").expect("wb");
+    ov_n2.set_formula(0, a1("C1"), "=B2+{1;2}").expect("C1");
+    ov_n2
+        .set_formula(0, a1("B2"), "={10,20;30,40}")
+        .expect("B2");
+    ov_n2.recalculate().expect("recalc ON2");
+    assert_eq!(
+        ov_n2.spill_range(0, a1("B2")).map(|r| r.end),
+        Some(a1("C3"))
+    );
+    assert_eq!(
+        ov_n2.effective_value(0, a1("C1")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+
+    // 6. Edge-cell intermediate arrays & IFERROR/ISERROR around boundary overflow.
+    let mut edge = Workbook::with_sheet_name("Edge").expect("wb");
+    edge.set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    edge.set_cell_value(0, a1("A2"), CellValue::Number(2.0))
+        .expect("A2");
+    edge.set_cell_value(0, a1("B1"), CellValue::Number(2.0))
+        .expect("B1");
+    edge.set_formula(0, a1("XFD1"), "=SUM(A1:B1*2)")
+        .expect("XFD1");
+    edge.set_formula(0, a1("XFD2"), "=SUM({1,2}+{3,4})")
+        .expect("XFD2");
+    edge.set_formula(0, a1("A1048576"), "=SUM(A1:A2*10)")
+        .expect("A1048576");
+    edge.set_formula(0, a1("B1048576"), "=SUM(A1:A2+1)")
+        .expect("B1048576");
+    edge.set_formula(0, a1("D2"), "=IFERROR(A:A+1, 42)")
+        .expect("IFERROR boundary");
+    edge.set_formula(0, a1("E2"), "=ISERROR(A:A+1)")
+        .expect("ISERROR boundary");
+    edge.set_formula(0, a1("F2"), "=A:A+1")
+        .expect("direct boundary");
+    // 7. Non-spilling scalar error referenced with `#` returns `#REF!`.
+    edge.set_formula(0, a1("H1"), "=1/0")
+        .expect("H1 scalar error");
+    edge.set_formula(0, a1("I1"), "=H1#")
+        .expect("I1 spill ref to scalar error");
+    edge.recalculate().expect("recalc Edge");
+    assert_eq!(
+        edge.effective_value(0, a1("XFD1")),
+        Some(&CellValue::Number(6.0))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("XFD2")),
+        Some(&CellValue::Number(10.0))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("A1048576")),
+        Some(&CellValue::Number(30.0))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("B1048576")),
+        Some(&CellValue::Number(5.0))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("D2")),
+        Some(&CellValue::Number(42.0))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("E2")),
+        Some(&CellValue::Boolean(true))
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("F2")),
+        Some(&CellValue::Error("#SPILL!".to_owned()))
+    );
+    assert_eq!(
+        edge.spill_diagnostic(0, a1("F2")).map(|d| d.kind),
+        Some(SpillBlockerKind::Boundary)
+    );
+    assert_eq!(
+        edge.effective_value(0, a1("I1")),
+        Some(&CellValue::Error("#REF!".to_owned()))
+    );
 }

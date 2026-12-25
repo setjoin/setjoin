@@ -795,10 +795,11 @@ Run the same crate commands listed under Verification.
   (cells carrying their own `<f>` formula or lying outside any imported `ref`
   remain blockers). Reopening and recalculating reproduces identical live spill
   ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
-  cells referenced with `#` return `#REF!` (blocked formula anchors propagate
-  `#SPILL!`). External/3D/structured dynamic array formulas, `shared`/
-  `dataTable` formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref`
-  on non-array formulas and non-anchor `ref` ranges return `Error::Unsupported`.
+  cells referenced with `#` return `#REF!` (only genuinely blocked spill
+  anchors propagate `#SPILL!`). External/3D/structured dynamic array formulas,
+  overlapping imported `t="array" ref="..."` ranges, `shared`/`dataTable`
+  formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
+  formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
 ## Unverified and next owners
 

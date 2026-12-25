@@ -23,7 +23,7 @@ use crate::formula::{
 };
 use crate::model::Workbook;
 use crate::recalc::CellLocation;
-use crate::spill::{SpillRange, MAX_SPILL_CELLS};
+use crate::spill::{SpillDiagnostic, SpillRange, MAX_SPILL_CELLS};
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
@@ -1165,8 +1165,11 @@ struct EvalContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
-    /// Active live spill ranges for resolving `A1#` references.
+    /// Active live spill ranges for resolving `A1#` references and range reads.
     spill_ranges: &'a BTreeMap<(usize, CellAddr), SpillRange>,
+    /// Active blocked spill diagnostics so `A1#` propagates `#SPILL!` only
+    /// from genuinely blocked spill anchors (non-spilling errors yield `#REF!`).
+    blocked_spills: &'a BTreeMap<(usize, CellAddr), SpillDiagnostic>,
     /// Cell currently being evaluated, used for implicit intersection (`@`).
     current_cell: Option<(usize, CellAddr)>,
     /// Set when an array/range operation overflows the worksheet boundary
@@ -1609,20 +1612,32 @@ fn evaluate_reference(
     let Some(sheet) = workbook.sheet(target_sheet) else {
         return Value::error(ERR_REF);
     };
-    // Collect overlapping live spill ranges on `target_sheet` so multi-cell
-    // aggregates (`SUM(A1:B2)`, `AVERAGE(A1:B2)`, `COUNTA(A1:B2)`, etc.) see
-    // spilled ghost cells alongside authored entries in row-major order.
-    let overlapping_spills: Vec<&SpillRange> = ctx
-        .spill_ranges
-        .values()
-        .filter(|range| {
-            range.sheet_index == target_sheet
-                && range.anchor.row() <= row_end
-                && range.end.row() >= row_start
-                && range.anchor.column() <= column_end
-                && range.end.column() >= column_start
-        })
-        .collect();
+    // Range-query only live spill ranges on `target_sheet` up to `row_end`
+    // and charge work per inspected range so repeated disjoint multi-cell
+    // range references cannot bypass `EVAL_WORK_BUDGET`.
+    let mut overlapping_spills: Vec<&SpillRange> = Vec::new();
+    if !ctx.spill_ranges.is_empty() {
+        if let (Ok(min_addr), Ok(max_addr)) = (
+            CellAddr::new(1, 1),
+            CellAddr::new(row_end, CellAddr::MAX_COLUMN),
+        ) {
+            for (_, range) in ctx
+                .spill_ranges
+                .range((target_sheet, min_addr)..=(target_sheet, max_addr))
+            {
+                if !ctx.charge(1) {
+                    return Value::error(ERR_VALUE);
+                }
+                if range.anchor.row() <= row_end
+                    && range.end.row() >= row_start
+                    && range.anchor.column() <= column_end
+                    && range.end.column() >= column_start
+                {
+                    overlapping_spills.push(range);
+                }
+            }
+        }
+    }
     let mut values = Vec::new();
     if overlapping_spills.is_empty() {
         for (row_index, row) in sheet.rows.range(row_start..=row_end) {
@@ -1748,13 +1763,13 @@ fn materialize_origin_dense(
 ) -> std::result::Result<(usize, usize, Vec<Value>), Value> {
     let rows_u32 = origin.row_end - origin.row_start + 1;
     let cols_u32 = origin.column_end - origin.column_start + 1;
-    if check_shape_boundary(rows_u32, cols_u32, ctx) {
-        return Err(Value::error(ERR_SPILL));
-    }
     let rows = rows_u32 as usize;
     let cols = cols_u32 as usize;
     let total = rows.saturating_mul(cols);
     if total > MAX_SPILL_CELLS {
+        if check_shape_boundary(rows_u32, cols_u32, ctx) {
+            return Err(Value::error(ERR_SPILL));
+        }
         return Err(Value::error(ERR_VALUE));
     }
     if !ctx.charge(total.max(1)) || !ctx.charge_range_elements(total) {
@@ -1866,15 +1881,15 @@ fn evaluate_binary_or_array(
     }
     let out_rows = lr.max(rr);
     let out_cols = lc.max(rc);
-    if check_shape_boundary(
-        u32::try_from(out_rows).unwrap_or(u32::MAX),
-        u32::try_from(out_cols).unwrap_or(u32::MAX),
-        ctx,
-    ) {
-        return Value::error(ERR_SPILL);
-    }
     let total = out_rows.saturating_mul(out_cols);
     if total > MAX_SPILL_CELLS {
+        if check_shape_boundary(
+            u32::try_from(out_rows).unwrap_or(u32::MAX),
+            u32::try_from(out_cols).unwrap_or(u32::MAX),
+            ctx,
+        ) {
+            return Value::error(ERR_SPILL);
+        }
         return Value::error(ERR_VALUE);
     }
     if !ctx.charge_range_elements(total) {
@@ -1997,16 +2012,11 @@ fn evaluate_spill_ref(
     if contains_cycle_error(&value) {
         return Value::error(ERR_CYCLE);
     }
-    let is_formula_anchor = ctx
-        .workbook
-        .cell(target_sheet, anchor)
-        .is_some_and(|cell| cell.formula.is_some());
-    if is_formula_anchor {
-        if let Value::Error(lit) = &value {
-            return Value::Error(lit.clone());
-        }
+    if ctx.blocked_spills.contains_key(&(target_sheet, anchor)) {
+        return Value::error(ERR_SPILL);
     }
-    // Excel returns `#REF!` when `#` is applied to a non-spilling cell.
+    // Excel returns `#REF!` when `#` is applied to any non-spilling cell
+    // (including literals, empty cells, and non-spill scalar error formulas).
     Value::error(ERR_REF)
 }
 
@@ -2979,11 +2989,13 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
     budget: &mut EvalBudget,
 ) -> CellValue {
     let empty_spills = BTreeMap::new();
+    let empty_blocked = BTreeMap::new();
     let mut ctx = EvalContext {
         workbook,
         names,
         overlay,
         spill_ranges: &empty_spills,
+        blocked_spills: &empty_blocked,
         current_cell: None,
         boundary_overflow: None,
         name_stack: Vec::new(),
@@ -3000,6 +3012,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
 }
 
 /// Evaluate a formula cell at `location` for dynamic-array spill execution.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_for_spill_with_budget(
     expr: &Expr,
     location: CellLocation,
@@ -3007,6 +3020,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
     names: &ParsedNames,
     overlay: &ResultOverlay,
     spill_ranges: &BTreeMap<(usize, CellAddr), SpillRange>,
+    blocked_spills: &BTreeMap<(usize, CellAddr), SpillDiagnostic>,
     budget: &mut EvalBudget,
 ) -> EvalOutput {
     let sheet_index = location.sheet_index;
@@ -3016,6 +3030,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
         names,
         overlay,
         spill_ranges,
+        blocked_spills,
         current_cell: Some((sheet_index, anchor)),
         boundary_overflow: None,
         name_stack: Vec::new(),
@@ -3026,7 +3041,9 @@ pub(crate) fn evaluate_for_spill_with_budget(
     };
     let value = evaluate_expr(expr, sheet_index, &mut ctx, 0);
     if let Some((rows, cols)) = ctx.boundary_overflow {
-        return EvalOutput::BoundaryOverflow { rows, cols };
+        if matches!(&value, Value::Error(lit) if lit == ERR_SPILL) {
+            return EvalOutput::BoundaryOverflow { rows, cols };
+        }
     }
     if ctx.truncated {
         return EvalOutput::Scalar(CellValue::Error(ERR_VALUE.to_owned()));

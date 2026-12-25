@@ -839,6 +839,41 @@ fn parse_sheet_data(
         }
         rows.insert(row_index, row);
     }
+    // Reject overlapping imported `t="array" ref="..."` ranges fail-closed so
+    // follower-cache clearing cannot silently drop authored values or conflict.
+    let imported_rects: Vec<(CellAddr, CellAddr)> = array_anchors
+        .iter()
+        .filter_map(|(anchor, end_opt)| end_opt.map(|end| (*anchor, end)))
+        .collect();
+    let mut inspection_work: usize = 0;
+    for i in 0..imported_rects.len() {
+        let (a_start, a_end) = imported_rects[i];
+        for &(b_start, b_end) in &imported_rects[i + 1..] {
+            inspection_work = inspection_work.saturating_add(1);
+            if inspection_work > limits.max_cells {
+                return Err(Error::LimitExceeded(format!(
+                    "{part}: array formula range validation exceeded {} work units",
+                    limits.max_cells
+                )));
+            }
+            if b_start.row() > a_end.row() {
+                break;
+            }
+            let overlaps = a_start.row() <= b_end.row()
+                && a_end.row() >= b_start.row()
+                && a_start.column() <= b_end.column()
+                && a_end.column() >= b_start.column();
+            if overlaps {
+                return Err(Error::Unsupported(format!(
+                    "{part}: overlapping array formula ranges {}:{} and {}:{} are not supported",
+                    a_start.to_a1(),
+                    a_end.to_a1(),
+                    b_start.to_a1(),
+                    b_end.to_a1()
+                )));
+            }
+        }
+    }
     // Follower cells inside an imported `t="array" ref="..."` range that carry
     // no formula of their own are Excel's cached display outputs for the array
     // formula, not user-authored blockers. Clear their literal values so
@@ -852,8 +887,22 @@ fn parse_sheet_data(
         }
         let mut empty_rows = Vec::new();
         for (&row_index, row) in rows.range_mut(anchor.row()..=end.row()) {
+            inspection_work = inspection_work.saturating_add(1);
+            if inspection_work > limits.max_cells {
+                return Err(Error::LimitExceeded(format!(
+                    "{part}: array formula follower cleanup exceeded {} work units",
+                    limits.max_cells
+                )));
+            }
             let mut to_remove = Vec::new();
             for (&column, cell) in row.cells.range_mut(anchor.column()..=end.column()) {
+                inspection_work = inspection_work.saturating_add(1);
+                if inspection_work > limits.max_cells {
+                    return Err(Error::LimitExceeded(format!(
+                        "{part}: array formula follower cleanup exceeded {} work units",
+                        limits.max_cells
+                    )));
+                }
                 if row_index == anchor.row() && column == anchor.column() {
                     continue;
                 }
