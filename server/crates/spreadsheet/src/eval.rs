@@ -39,6 +39,11 @@ pub(crate) const RECALC_EVAL_WORK_BUDGET: usize = 64_000_000;
 /// ranges and their clones) per budget, independent of work units so a small
 /// formula cannot pin gigabytes of heap while staying under the work budget.
 pub(crate) const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
+/// Hard cap on retained defined-name cache payload bytes (exact text/error
+/// bytes plus per-element overhead) per evaluation budget. Alias chains over
+/// text-heavy ranges must fail closed instead of cloning every payload again
+/// within the UTF-16 work budget.
+pub(crate) const MAX_NAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 const ERR_DIV0: &str = "#DIV/0!";
 const ERR_VALUE: &str = "#VALUE!";
@@ -891,6 +896,7 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 pub(crate) struct EvalBudget {
     remaining: usize,
     value_elements_remaining: usize,
+    name_cache_bytes_remaining: usize,
 }
 
 impl EvalBudget {
@@ -900,9 +906,14 @@ impl EvalBudget {
     }
 
     pub(crate) fn with_value_limit(limit: usize, value_limit: usize) -> Self {
+        Self::with_limits(limit, value_limit, MAX_NAME_CACHE_BYTES)
+    }
+
+    fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
             remaining: limit,
             value_elements_remaining: value_limit,
+            name_cache_bytes_remaining: cache_byte_limit,
         }
     }
 
@@ -936,6 +947,19 @@ impl EvalBudget {
             }
             None => {
                 self.value_elements_remaining = 0;
+                false
+            }
+        }
+    }
+
+    fn charge_name_cache_bytes(&mut self, bytes: usize) -> bool {
+        match self.name_cache_bytes_remaining.checked_sub(bytes) {
+            Some(remaining) => {
+                self.name_cache_bytes_remaining = remaining;
+                true
+            }
+            None => {
+                self.name_cache_bytes_remaining = 0;
                 false
             }
         }
@@ -977,6 +1001,14 @@ impl EvalContext<'_> {
         }
         allowed
     }
+
+    fn charge_name_cache_bytes(&mut self, bytes: usize) -> bool {
+        let allowed = self.budget.charge_name_cache_bytes(bytes);
+        if !allowed {
+            self.truncated = true;
+        }
+        allowed
+    }
 }
 
 fn value_work_units(value: &Value) -> usize {
@@ -996,6 +1028,21 @@ fn value_range_elements(value: &Value) -> usize {
         Value::Range(items) => items.len(),
         Value::Reference(inner) => value_range_elements(inner),
         _ => 0,
+    }
+}
+
+/// Retained bytes for one cached defined-name value: exact text/error payload
+/// bytes plus per-value overhead for every scalar, range item and wrapper.
+fn value_cache_bytes(value: &Value) -> usize {
+    let overhead = std::mem::size_of::<Value>();
+    match value {
+        Value::Text(text) => overhead.saturating_add(text.len()),
+        Value::Error(literal) => overhead.saturating_add(literal.len()),
+        Value::Range(items) => items.iter().fold(overhead, |total, item| {
+            total.saturating_add(value_cache_bytes(item))
+        }),
+        Value::Reference(inner) => overhead.saturating_add(value_cache_bytes(inner)),
+        Value::Empty | Value::Number(_) | Value::Bool(_) => overhead,
     }
 }
 
@@ -1217,9 +1264,12 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
     ctx.name_stack.pop();
     if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
-        // Cloning a range into the cache materializes another full copy, so
-        // charge its elements and refuse oversized entries fail-closed.
-        if ctx.charge_range_elements(value_range_elements(&value)) {
+        // Cloning a range or text-heavy value into the cache materializes
+        // another full copy, so charge its elements and exact payload bytes and
+        // refuse oversized entries fail-closed.
+        if ctx.charge_range_elements(value_range_elements(&value))
+            && ctx.charge_name_cache_bytes(value_cache_bytes(&value))
+        {
             ctx.name_cache.insert(key, value.clone());
         }
     }
@@ -1315,10 +1365,13 @@ fn read_cell_value(
         if let Some(result) = overlay.get(&(sheet_index, address)) {
             return Value::from_cell_value(result);
         }
-        if let Some(cached) = &cell.cached {
-            return Value::from_cell_value(cached);
-        }
-        return Value::Empty;
+        // Never fall back to `cell.cached`: an imported `<v>` is untrusted and
+        // must never become an evaluator input. Only the overlay (dirty results
+        // from this run or validated clean results pre-seeded by the
+        // recalculator after a prior calculation) may supply formula-cell
+        // values. The internal marker keeps the missing value fail-closed past
+        // error-handling functions and finalizes to `#VALUE!`.
+        return Value::error(ERR_CYCLE);
     }
     Value::from_cell_value(&cell.value)
 }
@@ -2579,6 +2632,105 @@ mod tests {
             CellValue::Error("#VALUE!".to_owned())
         );
         assert_eq!(cache_capped.value_elements_remaining, 0);
+    }
+
+    #[test]
+    fn defined_name_cache_charges_text_bytes_and_bounds_alias_chains() {
+        let mut workbook = Workbook::with_sheet_name("NameCacheBytes").expect("workbook");
+        let text = "é".repeat(200);
+        for row in 1..=2u32 {
+            workbook
+                .set_cell_value(0, addr(&format!("A{row}")), CellValue::Text(text.clone()))
+                .expect("set text cell");
+        }
+        let mut definitions = vec![("Base".to_owned(), "A1:A2".to_owned())];
+        for level in 1..=6 {
+            let previous = if level == 1 {
+                "Base".to_owned()
+            } else {
+                format!("Alias{}", level - 1)
+            };
+            definitions.push((format!("Alias{level}"), previous));
+        }
+        let names = parse_defined_name_expressions(&definitions);
+        let formula = parse_formula("SUM(Alias6)").expect("formula");
+        let overlay = ResultOverlay::new();
+
+        // One cached copy is roughly 2 * (Value overhead + 400 bytes); a cap of
+        // 1000 bytes admits the base range but refuses every alias copy, so the
+        // chain fails closed instead of cloning each text payload again.
+        let mut capped = EvalBudget::with_limits(100_000, 1_000, 1_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut capped,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(capped.name_cache_bytes_remaining, 0);
+
+        let mut enough = EvalBudget::with_limits(100_000, 1_000, 100_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut enough,
+            ),
+            CellValue::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn formula_cache_fallback_is_rejected_without_overlay() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_cell_value(0, addr("A1"), CellValue::Number(1.0)) {
+            panic!("A1: {error}");
+        }
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=A1+1") {
+            panic!("B1: {error}");
+        }
+        // Simulate an imported `<v>` file cache on the formula cell.
+        let row = workbook.sheets[0].rows.get_mut(&1).expect("row 1");
+        let cell = row.cells.get_mut(&2).expect("B1 cell");
+        cell.cached = Some(CellValue::Number(999.0));
+
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+        let read_b1 = parse_formula("=B1*10").expect("formula");
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &read_b1,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut EvalBudget::new(EVAL_WORK_BUDGET),
+            ),
+            CellValue::Error("#VALUE!".to_owned()),
+            "uncomputed formula cache must never be an evaluator input"
+        );
+
+        // A validated overlay result is still the only trusted formula input.
+        let mut with_overlay = ResultOverlay::new();
+        with_overlay.insert((0, addr("B1")), CellValue::Number(2.0));
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &read_b1,
+                0,
+                &workbook,
+                &names,
+                &with_overlay,
+                &mut EvalBudget::new(EVAL_WORK_BUDGET),
+            ),
+            CellValue::Number(20.0)
+        );
     }
 
     #[test]

@@ -313,7 +313,11 @@ budget is exhausted the run fails closed with `Error::LimitExceeded` before
 committing any `Cell.cached` result or clearing dirty/calculation state, rather
 than caching partial `#VALUE!` results as clean. Per-cell budgets also cap
 materialized value elements across range cells and cached name ranges, and
-string literals and text transforms charge work proportional to their length.
+defined-name cache insertions additionally charge exact text/error payload
+bytes plus per-element overhead against a dedicated cache-byte cap
+(`MAX_NAME_CACHE_BYTES`), so alias chains over text-heavy ranges fail closed
+rather than retaining unbounded clones. String literals and text transforms
+charge work proportional to their length.
 Exceeding a budget or depth bound yields `#VALUE!` and fails closed rather than
 being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or `COUNTA`; unbounded
 CPU or memory work is refused.
@@ -439,10 +443,15 @@ cannot fit after a grid edit the engine falls back to a full recalculation.
 
 `recalculate_incremental` propagates seeds forward through formula dependents
 and evaluates only the dirty closure in Kahn topological order; clean formula
-cells keep their previously computed results. A workbook that has not yet
-been calculated (including every workbook opened from XLSX) treats every
-formula as dirty on the first run, so stale file caches can never satisfy a
-dependency. `recalculate` always marks every formula cell dirty. Nodes that
+cells keep their previously computed results. Evaluation reads formula-cell
+values only from the run overlay: dirty results are inserted as they are
+computed and, only for a workbook with `has_calculated` set, clean non-dirty
+formula caches from the prior valid calculation are pre-seeded explicitly.
+`read_cell_value` never falls back to `Cell.cached`, so a missing overlay entry
+fails closed as `#VALUE!` instead of reading an imported `<v>`. A workbook that
+has not yet been calculated (including every workbook opened from XLSX) treats
+every formula as dirty on the first run, so stale file caches can never satisfy
+a dependency. `recalculate` always marks every formula cell dirty. Nodes that
 cannot be ordered (self-reference, multi-cell cycle, cross-sheet cycle,
 defined-name cycle) and their affected downstream nodes deterministically
 receive the native error `#VALUE!`; `RecalcReport::cycle_cells` lists them in
@@ -582,8 +591,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 107 unit tests (including 11 proptest properties),
-24 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 16 `safety` = 177
+crate). The current suite is 109 unit tests (including 11 proptest properties),
+25 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 17 `safety` = 181
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -594,7 +603,8 @@ functions, defined names, merges, column groups and row attributes, plus
 refusal/atomicity/overflow/no-clobber cases. `formula_recalc` covers operator
 precedence, absolute/relative/mixed/cross-sheet/named references, strict
 coercion and error propagation, single-cell aggregate reference semantics
-versus direct literals, deliberately stale/poisoned `<v>` caches,
+versus direct literals, deliberately stale/poisoned `<v>` caches, imported
+formula caches never used as evaluator inputs,
 incremental vs full vs save-reopen cell-by-cell comparison (formula text,
 value/type, cached result and error), cross-sheet row insertion and
 row/column deletion with `#REF!`, whole-row/whole-column deletion cache
@@ -604,8 +614,9 @@ cycle dependents, deep non-cyclic defined-name chains bounded by expansion
 depth, fail-closed budget/depth truncation, and per-cell budget isolation from
 independent sibling formulas. Safety tests assert refusal and unchanged
 originals, overlapping whole-column dependency-graph edge/budget limits,
-off-column wide-range graph builds, and atomic rollback of grid edits after
-graph budget exhaustion. The independent `openpyxl` read of saved output is a
+off-column wide-range graph builds, atomic rollback of grid edits after graph
+budget exhaustion, and bounded defined-name alias chains over text-heavy
+ranges. The independent `openpyxl` read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.
 

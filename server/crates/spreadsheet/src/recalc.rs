@@ -997,6 +997,26 @@ fn recalculate_with_limits(
         .collect();
 
     let mut overlay: ResultOverlay = BTreeMap::new();
+    // Only a workbook that has completed a valid calculation may reuse cached
+    // formula results as inputs, and only for clean (non-dirty) nodes during
+    // incremental work. Imported `<v>` caches start with `has_calculated ==
+    // false` and are never seeded into the overlay.
+    if workbook.calc.has_calculated && !full {
+        for (id, node) in graph.nodes.iter().enumerate() {
+            if dirty.contains(&id) {
+                continue;
+            }
+            let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
+                continue;
+            };
+            if cell.formula.is_none() {
+                continue;
+            }
+            if let Some(cached) = &cell.cached {
+                overlay.insert(node.key, cached.clone());
+            }
+        }
+    }
     let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
     let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
     let mut total_work = 0usize;

@@ -859,3 +859,66 @@ fn failed_grid_edits_leave_workbook_and_calc_state_unchanged() {
         Some(CellValue::Number(2.0))
     );
 }
+
+#[test]
+fn defined_name_alias_chain_over_text_range_is_bounded_by_cache_bytes() {
+    let mut workbook = Workbook::with_sheet_name("NameCacheBudget").expect("workbook");
+    let text = "中".repeat(30_000);
+    for row in 1..=12u32 {
+        workbook
+            .set_cell_value(0, a1(&format!("A{row}")), CellValue::Text(text.clone()))
+            .expect("set text cell");
+    }
+    workbook
+        .set_defined_name("HeavyBase", "A1:A12")
+        .expect("heavy base name");
+    for level in 1..=8 {
+        let previous = if level == 1 {
+            "HeavyBase".to_owned()
+        } else {
+            format!("HeavyAlias{}", level - 1)
+        };
+        workbook
+            .set_defined_name(&format!("HeavyAlias{level}"), &previous)
+            .unwrap_or_else(|error| panic!("HeavyAlias{level}: {error}"));
+    }
+    workbook
+        .set_defined_name("SmallBase", "A1:A2")
+        .expect("small base name");
+    workbook
+        .set_defined_name("SmallAlias", "SmallBase")
+        .expect("small alias name");
+    workbook
+        .set_formula(0, a1("B1"), "=SUM(HeavyAlias8)")
+        .expect("heavy formula");
+    workbook
+        .set_formula(0, a1("B2"), "=SUM(SmallAlias)")
+        .expect("small formula");
+
+    let started = Instant::now();
+    let report = workbook
+        .recalculate()
+        .expect("recalculate bounded defined-name aliases");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.recalculated, 2);
+    assert!(!report.has_cycles());
+    assert_eq!(
+        workbook
+            .cell(0, a1("B1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Error("#VALUE!".to_owned())),
+        "text-heavy alias chain must fail closed instead of retaining full clones"
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("B2"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(0.0)),
+        "small alias chain still evaluates"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "bounded name cache should fail fast, took {:?}",
+        started.elapsed()
+    );
+}

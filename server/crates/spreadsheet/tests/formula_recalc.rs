@@ -429,6 +429,65 @@ fn poisoned_xlsx_stale_caches_never_override_recalculation_results() {
 }
 
 #[test]
+fn imported_forged_formula_cache_is_never_an_evaluator_input() {
+    let mut workbook = Workbook::with_sheet_name("ForgedCache").expect("workbook");
+    workbook.set_formula(0, a1("B1"), "=1+1").expect("B1");
+    workbook.set_formula(0, a1("A1"), "=B1*10").expect("A1");
+    workbook.recalculate().expect("baseline recalc");
+    let bytes = workbook.to_bytes().expect("baseline bytes");
+    let poisoned = replace_part_text(&bytes, "xl/worksheets/sheet1.xml", |xml| {
+        xml.replace(
+            "<c r=\"B1\"><f>1+1</f><v>2</v></c>",
+            "<c r=\"B1\"><f>1+1</f><v>999</v></c>",
+        )
+        .replace(
+            "<c r=\"A1\"><f>B1*10</f><v>20</v></c>",
+            "<c r=\"A1\"><f>B1*10</f><v>7770</v></c>",
+        )
+    });
+    assert_ne!(poisoned, bytes, "poisoning must change the package");
+
+    let evaluate_reopened = Workbook::from_bytes(&poisoned).expect("reopen poisoned package");
+    assert_eq!(
+        cached(&evaluate_reopened, 0, "B1"),
+        Some(CellValue::Number(999.0))
+    );
+    assert_eq!(
+        cached(&evaluate_reopened, 0, "A1"),
+        Some(CellValue::Number(7770.0))
+    );
+    assert_eq!(
+        evaluate_reopened
+            .evaluate_cell(0, a1("A1"))
+            .expect("evaluate A1"),
+        CellValue::Number(20.0),
+        "evaluate_cell must recompute the dependency instead of reading forged <v>"
+    );
+    assert_eq!(
+        cached(&evaluate_reopened, 0, "B1"),
+        Some(CellValue::Number(999.0)),
+        "evaluate_cell must not mutate the stored imported cache"
+    );
+
+    let mut recalculated = Workbook::from_bytes(&poisoned).expect("reopen for full recalc");
+    let report = recalculated.recalculate().expect("full recalc");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.recalculated, 2);
+    cached_number(&recalculated, 0, "B1", 2.0);
+    cached_number(&recalculated, 0, "A1", 20.0);
+
+    let mut incremental = Workbook::from_bytes(&poisoned).expect("reopen for incremental recalc");
+    let report = incremental
+        .recalculate_incremental()
+        .expect("incremental recalc");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.dirty, 2);
+    assert_eq!(report.recalculated, 2);
+    cached_number(&incremental, 0, "B1", 2.0);
+    cached_number(&incremental, 0, "A1", 20.0);
+}
+
+#[test]
 fn monthly_report_insert_rows_compares_incremental_full_and_reopen() {
     let mut workbook = Workbook::with_sheet_name("Summary").expect("workbook");
     workbook.add_sheet("Data Set").expect("Data Set");
