@@ -10,13 +10,17 @@ use crate::model::{ro, PlaceholderKind, PlaceholderRef, ReadOnlyCode, ReadOnlyRe
 use crate::ooxml::{
     append_child_markup, child, children_named, element_children, element_label, find_unquoted_gt,
     has_non_whitespace_text, is_el, parse_xml, qname_of, splice, text_needs_preserve,
-    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, PM_NS, XML_NS,
+    xml_escape_attr, xml_escape_text, xml_valid_text, A_NS, MC_NS, PM_NS, XML_NS,
+};
+use crate::transition::{
+    parse_alternate_content_transition, parse_transition_element, SlideTransition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSlide {
     pub hidden: bool,
     pub shapes: Vec<ParsedShape>,
+    pub transition: Option<SlideTransition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +123,7 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
 
     let mut c_sld: Option<Node<'_, '_>> = None;
     let mut clr_map_ovr = 0usize;
+    let mut transition: Option<SlideTransition> = None;
     for candidate in element_children(root) {
         if is_el(candidate, PM_NS, "cSld") {
             if c_sld.replace(candidate).is_some() {
@@ -129,6 +134,16 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
             if clr_map_ovr > 1 {
                 return Err(slide_reason(format!("{part}: duplicate p:clrMapOvr")));
             }
+        } else if is_el(candidate, PM_NS, "transition") {
+            if transition.is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:transition")));
+            }
+            transition = Some(parse_transition_element(candidate, xml, part)?);
+        } else if is_el(candidate, MC_NS, "AlternateContent") {
+            if transition.is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:transition")));
+            }
+            transition = Some(parse_alternate_content_transition(candidate, xml, part)?);
         } else {
             return Err(slide_reason(format!(
                 "{part}: p:sld child {} is outside the slice",
@@ -174,7 +189,11 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
     let sp_tree = sp_tree.ok_or_else(|| slide_reason(format!("{part}: p:cSld has no p:spTree")))?;
 
     let shapes = parse_sp_tree(part, sp_tree)?;
-    Ok(ParsedSlide { hidden, shapes })
+    Ok(ParsedSlide {
+        hidden,
+        shapes,
+        transition,
+    })
 }
 
 fn parse_cnv_pr(

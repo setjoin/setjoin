@@ -13,6 +13,7 @@ use crate::ooxml::{
     parse_xml, part_text, P14_NS, PKG_REL_NS, PM_NS, R_NS, SECTION_EXT_URI,
 };
 use crate::slide::{self, ParsedShape};
+use crate::transition::SlideTransition;
 
 pub(crate) const PPTX_MAIN_CT: &str =
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml";
@@ -405,6 +406,7 @@ pub struct SlideSnapshot {
     pub part: String,
     pub hidden: bool,
     pub shapes: Vec<ShapeSnapshot>,
+    pub transition: Option<SlideTransition>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,6 +539,7 @@ pub(crate) struct SlideState {
     pub part: String,
     pub hidden: bool,
     pub shapes: Vec<ParsedShape>,
+    pub transition: Option<SlideTransition>,
     pub layout_target_raw: String,
 }
 
@@ -595,6 +598,7 @@ impl PresentationState {
                                 .collect(),
                         })
                         .collect(),
+                    transition: slide.transition.clone(),
                 })
                 .collect(),
             sections: self
@@ -1574,6 +1578,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             part,
             hidden: parsed.hidden,
             shapes: parsed.shapes,
+            transition: parsed.transition,
             layout_target_raw: layout_rel.target.clone(),
         });
     }

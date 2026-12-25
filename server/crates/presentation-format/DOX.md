@@ -12,12 +12,14 @@ migration, runtime, network or file-system dependency and is not wired into
 Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
 The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
 layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
-object model slice, and the D04 (#1034) pure slideshow controller and
-dual-screen privacy state machine are implemented and tested **inside this
-library only**. Native PowerPoint LTSC 2024 re-open, round-trip, playback,
-timing, media, typography, missing-font prompts, overflow prompts, layout
-reapplication, desktop/web UI wiring and real dual-monitor window-system
-acceptance remain **未验 / NOT RUN / UNVERIFIED** (out of scope here). The
+object model slice, the D04 (#1034) pure slideshow controller and
+dual-screen privacy state machine, and the D05 (#1104) slide transition,
+sound metadata, timing, unknown preservation and unified preview/playback
+timeline are implemented and tested **inside this library only**. Native
+PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
+typography, missing-font prompts, overflow prompts, layout reapplication,
+desktop/web UI wiring and real dual-monitor window-system acceptance remain
+**未验 / NOT RUN / UNVERIFIED** (out of scope here). The
 whole ticket is not complete and no deployment or rollout decision is made
 here.
 
@@ -40,9 +42,11 @@ Admitted package parts (everything else is `UnsupportedPart`):
 - `ppt/presProps.xml`, `ppt/viewProps.xml`, `ppt/tableStyles.xml`,
   `docProps/core.xml` and `docProps/app.xml`, all preserved verbatim.
 
-Slides may contain only `p:sp` text shapes (simple or rich paragraphs) plus a
-background and `clrMapOvr`. A `p:sp` may be an ordinary text box or bind to a
-layout placeholder through exactly one `p:ph` inside `p:nvSpPr/p:nvPr`. Only
+Slides may contain only `p:sp` text shapes (simple or rich paragraphs), a
+background, `clrMapOvr`, and at most one `p:transition` (or
+`mc:AlternateContent` whose branches wrap solely `p:transition`). A `p:sp` may
+be an ordinary text box or bind to a layout placeholder through exactly one
+`p:ph` inside `p:nvSpPr/p:nvPr`. Only
 text placeholder roles are admitted: `title`, `body`, `ctrTitle`, `subTitle`,
 `dt`, `ftr`, `sldNum`, `hdr` and `obj`; `p:ph` accepts only the validated
 `type`, `idx`, `orient`, `sz` and `hasCustomPrompt` attributes, and `p:nvPr`
@@ -57,7 +61,7 @@ of the general edit surface.
 
 No pictures, groups, tables, charts, SmartArt,
 media, OLE, comments, notes, thumbnail/printer settings, custom XML, macros,
-digital signatures, animations, transitions, unknown presentation children or
+digital signatures, animations (`p:timing`), unknown presentation children or
 unknown extension lists. External relationships, broken/unsupported
 relationships, non-UTF-8 XML, DTDs, comments/PIs and inconsistent slides or
 sections are read-only; inconsistent slides include multiple `p:sldId`
@@ -261,6 +265,53 @@ read-only in the PPTX slice and are supplied by the caller.
   only, never presenter view on that display); attaching or detaching the
   second display blanks the old and new destinations in order before
   rebinding.
+
+## Slide transitions, sound, timing and unknown preservation (#1104)
+
+`src/transition.rs` adds the pure D05 per-slide transition slice (`SlideTransition`,
+separate from object animations `p:timing`, which remain read-only, and from
+Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
+
+- **Supported profile.** `None`, `Fade` (`thruBlk`), `Push` (`l`/`r`/`u`/`d`),
+  `Wipe` (`l`/`r`/`u`/`d`), `Split` (`horz`/`vert`, `in`/`out`), `Cut`
+  (`thruBlk`), `Cover` (`p:cover`, 8-way), `Uncover` (`p:pull`, 8-way),
+  `Reveal` (`p14:reveal`, `l`/`r`, `thruBlk`), `Dissolve`, `Blinds`/`Checker`/
+  `Comb`/`RandomBar` (`horz`/`vert`), `Strips` (`lu`/`ru`/`ld`/`rd`), `Circle`,
+  `Diamond`, `Plus` and `Wheel` (`spokes` 1..=8, default 4). Speed (`spd`:
+  `slow`/`med`/`fast`, ECMA-376 default `fast`), explicit duration (`p14:dur`:
+  1..=600,000 ms), sound action metadata (`p:sndAc`: `None`,
+  `StopPreviousSound`/`<p:endSnd/>`, `StartSound`/`<p:stSnd>` with `rel_id`,
+  optional `name`, `loop_sound` — no binary `ppt/media/*` payload decoding),
+  and advance timing (`advClick` bool, `advTm`: 0..=86,400,000 ms).
+- **Unknown preservation.** Unknown `<p:transition>` effect elements (such as
+  `p159:morph`), `<mc:AlternateContent>` blocks wrapping `p:transition`,
+  extension namespaces (`p14`, `p15`, `p159`, custom), unknown attributes,
+  extension children or unrecognized values are preserved **verbatim** in
+  `TransitionEffect::Unknown { raw_xml, namespace_hints }` and are never
+  rewritten to `fade`. `set_slide_transition`, `clear_slide_transition` and
+  `apply_transition_to_all` refuse lossy overwrite/removal of `Unknown`
+  transitions atomically (no revision, no byte change); only the explicit
+  `replace_slide_transition` overrides one, and undo restores the verbatim
+  original XML. Non-transition `mc:AlternateContent` branches remain read-only.
+- **Undo/redo & apply-to-all.** `apply_transition_to_all` updates every slide
+  in one atomic revision (no-op when already equal). `duplicate_slide` copies
+  slide bytes verbatim including transitions.
+- **Unified preview/playback timeline.** `TransitionTimeline` in
+  `src/slideshow.rs` is shared identically by `TransitionTimeline::start_preview`
+  / `SlideshowController::preview_transition` and actual playback inside
+  `SlideshowController` (explicitly tagged `TransitionLayerKind::SlideTransition`,
+  never object animation). Trigger order is deterministic: cancel previous
+  transition -> stop previous sound -> `TransitionStarted` -> sound cue ->
+  `TransitionProgressed` -> `TransitionCompleted` -> `AutoAdvanceArmed` (if
+  `advTm` set) -> `AutoAdvanceTriggered`. Manual click cancels an active
+  transition and stops its sound without advancing past the current slide, and
+  advances when idle/completed only if `advClick` is true. Explicit cancel,
+  jump, slide switch, exit and repeat playback leave zero residual transition
+  or audio state and never leak `SpeakerNotes` into `AudienceFrame`.
+- **Unverified / out of scope.** Native PowerPoint LTSC 2024 playback, easing
+  curves, ±100 ms start-time accuracy, Morph rendering, `p:timing` object
+  animations, binary audio embedding/playback (`ppt/media/*`), and desktop/web
+  UI wiring remain **未验 / UNVERIFIED**.
 
 ## Verification
 

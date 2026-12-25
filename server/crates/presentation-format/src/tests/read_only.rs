@@ -234,7 +234,7 @@ fn pictures_tables_and_groups_are_outside_the_text_shape_slice() {
 }
 
 #[test]
-fn animations_transitions_and_extensions_are_read_only() {
+fn animations_and_extensions_are_read_only() {
     let mut timing = Fixture::standard();
     timing.replace(
         "ppt/slides/slide1.xml",
@@ -244,14 +244,24 @@ fn animations_transitions_and_extensions_are_read_only() {
     let read_only = assert_code(timing.bytes(), ReadOnlyCode::UnsupportedSlide);
     assert!(read_only.reasons()[0].detail.contains("p:timing"));
 
+    // D05 admits `<p:transition>` directly into the editable slide slice;
+    // `<p:timing>` (object animations) and non-transition AlternateContent
+    // remain read-only.
     let mut transition = Fixture::standard();
     transition.replace(
         "ppt/slides/slide1.xml",
         "</p:sld>",
         "<p:transition><p:fade/></p:transition></p:sld>",
     );
-    let read_only = assert_code(transition.bytes(), ReadOnlyCode::UnsupportedSlide);
-    assert!(read_only.reasons()[0].detail.contains("p:transition"));
+    assert!(open(transition.bytes()).is_editable());
+
+    let mut alt_timing = Fixture::standard();
+    alt_timing.replace(
+        "ppt/slides/slide1.xml",
+        "</p:sld>",
+        "<mc:AlternateContent xmlns:mc=\"http://schemas.openxmlformats.org/markup-compatibility/2006\"><mc:Fallback><p:timing><p:tnLst/></p:timing></mc:Fallback></mc:AlternateContent></p:sld>",
+    );
+    assert_code(alt_timing.bytes(), ReadOnlyCode::UnsupportedSlide);
 
     let mut extension = Fixture::standard();
     extension.replace(

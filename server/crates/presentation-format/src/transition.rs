@@ -1,0 +1,1409 @@
+//! D05 (#1104) slide transition model, strict validation, OOXML round-trip
+//! parsing/serialization, and verbatim unknown-effect preservation.
+//!
+//! Slide transitions are strictly separate from object-level animations
+//! (`p:timing`, which remains read-only in this crate) and from Morph
+//! (`p159:morph`, which is preserved verbatim as [`TransitionEffect::Unknown`]).
+//! Unknown `<p:transition>` elements, unknown attributes, extension children,
+//! and `<mc:AlternateContent>` blocks wrapping transitions are NEVER rewritten
+//! to `fade` or discarded on round-trip.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use roxmltree::Node;
+
+use crate::model::{ro, ReadOnlyCode, ReadOnlyReason};
+use crate::ooxml::{
+    element_children, element_label, has_non_whitespace_text, is_el, parse_xml, splice,
+    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, PM_NS, R_NS,
+};
+
+/// Upper bound on explicit transition duration (`p14:dur`, milliseconds).
+pub const MAX_TRANSITION_DURATION_MS: u32 = 600_000;
+/// Upper bound on auto-advance delay (`advTm`, milliseconds).
+pub const MAX_ADVANCE_AFTER_MS: u32 = 86_400_000;
+/// Default PowerPoint wheel spoke count when `spokes` is omitted.
+pub const DEFAULT_WHEEL_SPOKES: u8 = 4;
+
+/// Validation or XML error when authoring or splicing a slide transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionError {
+    InvalidDurationMs(u32),
+    InvalidAdvanceAfterMs(u32),
+    InvalidWheelSpokes(u8),
+    EmptySoundRelId,
+    InvalidSoundRelId(String),
+    InvalidSoundName(String),
+    EmptyUnknownXml,
+    InvalidUnknownXml(String),
+    UnknownOverwriteRefused,
+}
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidDurationMs(value) => write!(
+                formatter,
+                "transition duration {value}ms must be between 1 and {MAX_TRANSITION_DURATION_MS}"
+            ),
+            Self::InvalidAdvanceAfterMs(value) => write!(
+                formatter,
+                "transition auto-advance delay {value}ms must be at most {MAX_ADVANCE_AFTER_MS}"
+            ),
+            Self::InvalidWheelSpokes(value) => {
+                write!(formatter, "wheel spokes {value} must be between 1 and 8")
+            }
+            Self::EmptySoundRelId => {
+                formatter.write_str("start-sound relationship id must not be empty")
+            }
+            Self::InvalidSoundRelId(detail) => {
+                write!(formatter, "invalid start-sound relationship id: {detail}")
+            }
+            Self::InvalidSoundName(detail) => {
+                write!(formatter, "invalid start-sound name: {detail}")
+            }
+            Self::EmptyUnknownXml => {
+                formatter.write_str("unknown transition raw XML must not be empty")
+            }
+            Self::InvalidUnknownXml(detail) => {
+                write!(formatter, "invalid unknown transition XML: {detail}")
+            }
+            Self::UnknownOverwriteRefused => formatter.write_str(
+                "cannot overwrite unknown transition without explicit replace; original XML preserved verbatim",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransitionError {}
+
+/// OOXML `ST_TransitionSpeed` (`p:transition/@spd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransitionSpeed {
+    Slow,
+    Medium,
+    Fast,
+}
+
+impl TransitionSpeed {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Slow => "slow",
+            Self::Medium => "med",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "slow" => Some(Self::Slow),
+            "med" => Some(Self::Medium),
+            "fast" => Some(Self::Fast),
+            _ => None,
+        }
+    }
+
+    /// Deterministic default duration in milliseconds when `p14:dur` is absent.
+    /// These library values are for pure timeline playback; native PowerPoint
+    /// LTSC 2024 timing remains unverified.
+    pub const fn default_duration_ms(self) -> u32 {
+        match self {
+            Self::Slow => 1_000,
+            Self::Medium => 700,
+            Self::Fast => 500,
+        }
+    }
+}
+
+/// Cardinal side direction (`l`/`r`/`u`/`d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CardinalDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl CardinalDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "l",
+            Self::Right => "r",
+            Self::Up => "u",
+            Self::Down => "d",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "l" => Some(Self::Left),
+            "r" => Some(Self::Right),
+            "u" => Some(Self::Up),
+            "d" => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+/// Diagonal corner direction (`lu`/`ru`/`ld`/`rd`) for `p:strips`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrdinalDirection {
+    LeftUp,
+    RightUp,
+    LeftDown,
+    RightDown,
+}
+
+impl OrdinalDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LeftUp => "lu",
+            Self::RightUp => "ru",
+            Self::LeftDown => "ld",
+            Self::RightDown => "rd",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "lu" => Some(Self::LeftUp),
+            "ru" => Some(Self::RightUp),
+            "ld" => Some(Self::LeftDown),
+            "rd" => Some(Self::RightDown),
+            _ => None,
+        }
+    }
+}
+
+/// Eight-way direction (`l`/`r`/`u`/`d`/`lu`/`ru`/`ld`/`rd`) for `p:cover` and
+/// `p:pull` (Uncover).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EightDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+    LeftUp,
+    RightUp,
+    LeftDown,
+    RightDown,
+}
+
+impl EightDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "l",
+            Self::Right => "r",
+            Self::Up => "u",
+            Self::Down => "d",
+            Self::LeftUp => "lu",
+            Self::RightUp => "ru",
+            Self::LeftDown => "ld",
+            Self::RightDown => "rd",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "l" => Some(Self::Left),
+            "r" => Some(Self::Right),
+            "u" => Some(Self::Up),
+            "d" => Some(Self::Down),
+            "lu" => Some(Self::LeftUp),
+            "ru" => Some(Self::RightUp),
+            "ld" => Some(Self::LeftDown),
+            "rd" => Some(Self::RightDown),
+            _ => None,
+        }
+    }
+}
+
+/// Orientation (`horz`/`vert`) for `p:split`, `p:blinds`, `p:checker`,
+/// `p:comb` and `p:randomBar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TransitionOrientation {
+    Horizontal,
+    Vertical,
+}
+
+impl TransitionOrientation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horz",
+            Self::Vertical => "vert",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "horz" => Some(Self::Horizontal),
+            "vert" => Some(Self::Vertical),
+            _ => None,
+        }
+    }
+}
+
+/// In/out direction for `p:split`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SplitDirection {
+    In,
+    Out,
+}
+
+impl SplitDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::In => "in",
+            Self::Out => "out",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "in" => Some(Self::In),
+            "out" => Some(Self::Out),
+            _ => None,
+        }
+    }
+}
+
+/// Left/right direction for `p14:reveal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RevealDirection {
+    Left,
+    Right,
+}
+
+impl RevealDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "l",
+            Self::Right => "r",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "l" => Some(Self::Left),
+            "r" => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+/// Per-slide transition effect.
+///
+/// [`TransitionEffect::Unknown`] preserves unrecognized OOXML transition
+/// elements, `<mc:AlternateContent>` wrappers, extension namespaces (`p14`,
+/// `p159`, custom), and unknown attributes **verbatim** so they are never
+/// silently rewritten to `fade`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransitionEffect {
+    None,
+    Fade {
+        thru_blk: bool,
+    },
+    Push {
+        dir: CardinalDirection,
+    },
+    Wipe {
+        dir: CardinalDirection,
+    },
+    Split {
+        orient: TransitionOrientation,
+        dir: SplitDirection,
+    },
+    Cut {
+        thru_blk: bool,
+    },
+    Cover {
+        dir: EightDirection,
+    },
+    Uncover {
+        dir: EightDirection,
+    },
+    Reveal {
+        dir: RevealDirection,
+        thru_blk: bool,
+    },
+    Dissolve,
+    Blinds {
+        orient: TransitionOrientation,
+    },
+    Checker {
+        orient: TransitionOrientation,
+    },
+    Comb {
+        orient: TransitionOrientation,
+    },
+    Strips {
+        dir: OrdinalDirection,
+    },
+    RandomBar {
+        orient: TransitionOrientation,
+    },
+    Circle,
+    Diamond,
+    Plus,
+    Wheel {
+        spokes: u8,
+    },
+    Unknown {
+        raw_xml: String,
+        namespace_hints: Vec<String>,
+    },
+}
+
+impl TransitionEffect {
+    /// Stable human-readable label for timeline events and diagnostics.
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fade { .. } => "fade",
+            Self::Push { .. } => "push",
+            Self::Wipe { .. } => "wipe",
+            Self::Split { .. } => "split",
+            Self::Cut { .. } => "cut",
+            Self::Cover { .. } => "cover",
+            Self::Uncover { .. } => "uncover",
+            Self::Reveal { .. } => "reveal",
+            Self::Dissolve => "dissolve",
+            Self::Blinds { .. } => "blinds",
+            Self::Checker { .. } => "checker",
+            Self::Comb { .. } => "comb",
+            Self::Strips { .. } => "strips",
+            Self::RandomBar { .. } => "randomBar",
+            Self::Circle => "circle",
+            Self::Diamond => "diamond",
+            Self::Plus => "plus",
+            Self::Wheel { .. } => "wheel",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
+
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown { .. })
+    }
+
+    pub(crate) const fn uses_p14(&self) -> bool {
+        matches!(self, Self::Reveal { .. })
+    }
+}
+
+/// Sound action attached to a slide transition (`p:transition/p:sndAc`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SoundAction {
+    #[default]
+    None,
+    StopPreviousSound,
+    StartSound {
+        rel_id: String,
+        name: Option<String>,
+        loop_sound: bool,
+    },
+}
+
+impl SoundAction {
+    pub fn validate(&self) -> Result<(), TransitionError> {
+        match self {
+            Self::None | Self::StopPreviousSound => Ok(()),
+            Self::StartSound { rel_id, name, .. } => {
+                if rel_id.trim().is_empty() {
+                    return Err(TransitionError::EmptySoundRelId);
+                }
+                if !xml_valid_text(rel_id) {
+                    return Err(TransitionError::InvalidSoundRelId(
+                        "contains characters XML 1.0 cannot represent".to_owned(),
+                    ));
+                }
+                if let Some(name) = name {
+                    if !xml_valid_text(name) {
+                        return Err(TransitionError::InvalidSoundName(
+                            "contains characters XML 1.0 cannot represent".to_owned(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Complete per-slide transition configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlideTransition {
+    pub effect: TransitionEffect,
+    pub speed: Option<TransitionSpeed>,
+    pub duration_ms: Option<u32>,
+    pub sound: SoundAction,
+    pub advance_on_click: bool,
+    pub advance_after_ms: Option<u32>,
+}
+
+impl Default for SlideTransition {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl SlideTransition {
+    /// Explicit "no transition effect" configuration.
+    pub const fn none() -> Self {
+        Self {
+            effect: TransitionEffect::None,
+            speed: None,
+            duration_ms: None,
+            sound: SoundAction::None,
+            advance_on_click: true,
+            advance_after_ms: None,
+        }
+    }
+
+    pub const fn new(effect: TransitionEffect) -> Self {
+        Self {
+            effect,
+            speed: None,
+            duration_ms: None,
+            sound: SoundAction::None,
+            advance_on_click: true,
+            advance_after_ms: None,
+        }
+    }
+
+    pub const fn with_speed(mut self, speed: TransitionSpeed) -> Self {
+        self.speed = Some(speed);
+        self
+    }
+
+    pub const fn with_duration_ms(mut self, duration_ms: u32) -> Self {
+        self.duration_ms = Some(duration_ms);
+        self
+    }
+
+    pub fn with_sound(mut self, sound: SoundAction) -> Self {
+        self.sound = sound;
+        self
+    }
+
+    pub const fn with_advance_on_click(mut self, advance_on_click: bool) -> Self {
+        self.advance_on_click = advance_on_click;
+        self
+    }
+
+    pub const fn with_advance_after_ms(mut self, delay_ms: u32) -> Self {
+        self.advance_after_ms = Some(delay_ms);
+        self
+    }
+
+    pub const fn is_unknown(&self) -> bool {
+        self.effect.is_unknown()
+    }
+
+    /// Effective speed per ECMA-376 (`spd` defaults to `"fast"` when omitted).
+    pub const fn effective_speed(&self) -> TransitionSpeed {
+        match self.speed {
+            Some(speed) => speed,
+            None => TransitionSpeed::Fast,
+        }
+    }
+
+    /// Effective transition duration in milliseconds for timeline playback.
+    ///
+    /// `TransitionEffect::None` and `Cut` without an explicit `p14:dur` run
+    /// instantaneously (`0` ms). Other effects use `duration_ms` when set,
+    /// otherwise `effective_speed().default_duration_ms()`.
+    pub const fn effective_duration_ms(&self) -> u32 {
+        if let Some(duration) = self.duration_ms {
+            return duration;
+        }
+        match self.effect {
+            TransitionEffect::None | TransitionEffect::Cut { .. } => 0,
+            _ => self.effective_speed().default_duration_ms(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TransitionError> {
+        if let Some(duration) = self.duration_ms {
+            if duration == 0 || duration > MAX_TRANSITION_DURATION_MS {
+                return Err(TransitionError::InvalidDurationMs(duration));
+            }
+        }
+        if let Some(delay) = self.advance_after_ms {
+            if delay > MAX_ADVANCE_AFTER_MS {
+                return Err(TransitionError::InvalidAdvanceAfterMs(delay));
+            }
+        }
+        if let TransitionEffect::Wheel { spokes } = self.effect {
+            if !(1..=8).contains(&spokes) {
+                return Err(TransitionError::InvalidWheelSpokes(spokes));
+            }
+        }
+        if let TransitionEffect::Unknown { raw_xml, .. } = &self.effect {
+            return validate_unknown_raw_xml(raw_xml, None);
+        }
+        self.sound.validate()
+    }
+
+    /// Serialize to canonical OOXML markup.
+    ///
+    /// For [`TransitionEffect::Unknown`], returns `raw_xml` **verbatim** so no
+    /// attribute, namespace, child element or `<mc:AlternateContent>` block is
+    /// ever lost or rewritten to `fade`.
+    pub fn to_xml(&self) -> Result<String, TransitionError> {
+        self.validate()?;
+        self.to_xml_with_namespaces(false, false)
+    }
+
+    pub(crate) fn to_xml_with_namespaces(
+        &self,
+        slide_declares_p14: bool,
+        slide_declares_r: bool,
+    ) -> Result<String, TransitionError> {
+        if let TransitionEffect::Unknown { raw_xml, .. } = &self.effect {
+            return Ok(raw_xml.clone());
+        }
+
+        let needs_p14 = self.duration_ms.is_some() || self.effect.uses_p14();
+        let needs_r = matches!(self.sound, SoundAction::StartSound { .. });
+
+        let mut attrs = String::new();
+        if needs_p14 && !slide_declares_p14 {
+            attrs.push_str(&format!(" xmlns:p14=\"{P14_NS}\""));
+        }
+        if let Some(speed) = self.speed {
+            attrs.push_str(&format!(" spd=\"{}\"", speed.as_str()));
+        }
+        attrs.push_str(&format!(
+            " advClick=\"{}\"",
+            if self.advance_on_click { "1" } else { "0" }
+        ));
+        if let Some(delay) = self.advance_after_ms {
+            attrs.push_str(&format!(" advTm=\"{delay}\""));
+        }
+        if let Some(duration) = self.duration_ms {
+            attrs.push_str(&format!(" p14:dur=\"{duration}\""));
+        }
+
+        let mut children = String::new();
+        match &self.effect {
+            TransitionEffect::None => {}
+            TransitionEffect::Fade { thru_blk } => {
+                if *thru_blk {
+                    children.push_str("<p:fade thruBlk=\"1\"/>");
+                } else {
+                    children.push_str("<p:fade/>");
+                }
+            }
+            TransitionEffect::Push { dir } => {
+                children.push_str(&format!("<p:push dir=\"{}\"/>", dir.as_str()));
+            }
+            TransitionEffect::Wipe { dir } => {
+                children.push_str(&format!("<p:wipe dir=\"{}\"/>", dir.as_str()));
+            }
+            TransitionEffect::Split { orient, dir } => {
+                children.push_str(&format!(
+                    "<p:split orient=\"{}\" dir=\"{}\"/>",
+                    orient.as_str(),
+                    dir.as_str()
+                ));
+            }
+            TransitionEffect::Cut { thru_blk } => {
+                if *thru_blk {
+                    children.push_str("<p:cut thruBlk=\"1\"/>");
+                } else {
+                    children.push_str("<p:cut/>");
+                }
+            }
+            TransitionEffect::Cover { dir } => {
+                children.push_str(&format!("<p:cover dir=\"{}\"/>", dir.as_str()));
+            }
+            TransitionEffect::Uncover { dir } => {
+                children.push_str(&format!("<p:pull dir=\"{}\"/>", dir.as_str()));
+            }
+            TransitionEffect::Reveal { dir, thru_blk } => {
+                children.push_str(&format!(
+                    "<p14:reveal dir=\"{}\" thruBlk=\"{}\"/>",
+                    dir.as_str(),
+                    if *thru_blk { "1" } else { "0" }
+                ));
+            }
+            TransitionEffect::Dissolve => children.push_str("<p:dissolve/>"),
+            TransitionEffect::Blinds { orient } => {
+                children.push_str(&format!("<p:blinds dir=\"{}\"/>", orient.as_str()));
+            }
+            TransitionEffect::Checker { orient } => {
+                children.push_str(&format!("<p:checker dir=\"{}\"/>", orient.as_str()));
+            }
+            TransitionEffect::Comb { orient } => {
+                children.push_str(&format!("<p:comb dir=\"{}\"/>", orient.as_str()));
+            }
+            TransitionEffect::Strips { dir } => {
+                children.push_str(&format!("<p:strips dir=\"{}\"/>", dir.as_str()));
+            }
+            TransitionEffect::RandomBar { orient } => {
+                children.push_str(&format!("<p:randomBar dir=\"{}\"/>", orient.as_str()));
+            }
+            TransitionEffect::Circle => children.push_str("<p:circle/>"),
+            TransitionEffect::Diamond => children.push_str("<p:diamond/>"),
+            TransitionEffect::Plus => children.push_str("<p:plus/>"),
+            TransitionEffect::Wheel { spokes } => {
+                children.push_str(&format!("<p:wheel spokes=\"{spokes}\"/>"));
+            }
+            TransitionEffect::Unknown { .. } => unreachable!("handled above"),
+        }
+
+        match &self.sound {
+            SoundAction::None => {}
+            SoundAction::StopPreviousSound => {
+                children.push_str("<p:sndAc><p:endSnd/></p:sndAc>");
+            }
+            SoundAction::StartSound {
+                rel_id,
+                name,
+                loop_sound,
+            } => {
+                let loop_attr = if *loop_sound { " loop=\"1\"" } else { "" };
+                let r_ns_attr = if needs_r && !slide_declares_r {
+                    format!(" xmlns:r=\"{R_NS}\"")
+                } else {
+                    String::new()
+                };
+                let name_attr = match name {
+                    Some(name) => format!(" name=\"{}\"", xml_escape_attr(name)),
+                    None => String::new(),
+                };
+                children.push_str(&format!(
+                    "<p:sndAc><p:stSnd{loop_attr}><p:snd{r_ns_attr} r:embed=\"{}\"{name_attr}/></p:stSnd></p:sndAc>",
+                    xml_escape_attr(rel_id)
+                ));
+            }
+        }
+
+        if children.is_empty() {
+            Ok(format!("<p:transition{attrs}/>"))
+        } else {
+            Ok(format!("<p:transition{attrs}>{children}</p:transition>"))
+        }
+    }
+}
+
+fn parse_bool(raw: &str) -> Option<bool> {
+    match raw {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn collect_namespace_hints(node: Node<'_, '_>) -> Vec<String> {
+    let mut hints = BTreeSet::new();
+    for desc in node.descendants() {
+        if desc.is_element() {
+            if let Some(ns) = desc.tag_name().namespace() {
+                if ns != PM_NS {
+                    hints.insert(ns.to_owned());
+                }
+            }
+            for attr in desc.attributes() {
+                if let Some(ns) = attr.namespace() {
+                    if ns != "http://www.w3.org/2000/xmlns/" {
+                        hints.insert(ns.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    hints.into_iter().collect()
+}
+
+fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> bool {
+    for attr in node.attributes() {
+        if attr.name() == "xmlns" || attr.namespace() == Some("http://www.w3.org/2000/xmlns/") {
+            continue;
+        }
+        let found = allowed
+            .iter()
+            .any(|(name, ns)| attr.name() == *name && attr.namespace() == *ns);
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
+    if !element_children(node).is_empty() || has_non_whitespace_text(node) {
+        return None;
+    }
+    let ns = node.tag_name().namespace()?;
+    let local = node.tag_name().name();
+    match (ns, local) {
+        (PM_NS, "fade") => {
+            if !is_only_known_attrs(node, &[("thruBlk", None)]) {
+                return None;
+            }
+            let thru_blk = match node.attribute("thruBlk") {
+                None => false,
+                Some(raw) => parse_bool(raw)?,
+            };
+            Some(TransitionEffect::Fade { thru_blk })
+        }
+        (PM_NS, "cut") => {
+            if !is_only_known_attrs(node, &[("thruBlk", None)]) {
+                return None;
+            }
+            let thru_blk = match node.attribute("thruBlk") {
+                None => false,
+                Some(raw) => parse_bool(raw)?,
+            };
+            Some(TransitionEffect::Cut { thru_blk })
+        }
+        (PM_NS, "push") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                None => CardinalDirection::Left,
+                Some(raw) => CardinalDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Push { dir })
+        }
+        (PM_NS, "wipe") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                None => CardinalDirection::Left,
+                Some(raw) => CardinalDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Wipe { dir })
+        }
+        (PM_NS, "split") => {
+            if !is_only_known_attrs(node, &[("orient", None), ("dir", None)]) {
+                return None;
+            }
+            let orient = match node.attribute("orient") {
+                None => TransitionOrientation::Horizontal,
+                Some(raw) => TransitionOrientation::parse(raw)?,
+            };
+            let dir = match node.attribute("dir") {
+                None => SplitDirection::Out,
+                Some(raw) => SplitDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Split { orient, dir })
+        }
+        (PM_NS, "cover") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                None => EightDirection::Left,
+                Some(raw) => EightDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Cover { dir })
+        }
+        (PM_NS, "pull") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                None => EightDirection::Left,
+                Some(raw) => EightDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Uncover { dir })
+        }
+        (P14_NS, "reveal") => {
+            if !is_only_known_attrs(node, &[("dir", None), ("thruBlk", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                None => RevealDirection::Left,
+                Some(raw) => RevealDirection::parse(raw)?,
+            };
+            let thru_blk = match node.attribute("thruBlk") {
+                None => false,
+                Some(raw) => parse_bool(raw)?,
+            };
+            Some(TransitionEffect::Reveal { dir, thru_blk })
+        }
+        (PM_NS, "dissolve") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Dissolve),
+        (PM_NS, "blinds") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let orient = match node.attribute("dir") {
+                None => TransitionOrientation::Horizontal,
+                Some(raw) => TransitionOrientation::parse(raw)?,
+            };
+            Some(TransitionEffect::Blinds { orient })
+        }
+        (PM_NS, "checker") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let orient = match node.attribute("dir") {
+                None => TransitionOrientation::Horizontal,
+                Some(raw) => TransitionOrientation::parse(raw)?,
+            };
+            Some(TransitionEffect::Checker { orient })
+        }
+        (PM_NS, "comb") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let orient = match node.attribute("dir") {
+                None => TransitionOrientation::Horizontal,
+                Some(raw) => TransitionOrientation::parse(raw)?,
+            };
+            Some(TransitionEffect::Comb { orient })
+        }
+        (PM_NS, "strips") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let dir = match node.attribute("dir") {
+                // ECMA-376 Part 1 §19.5.79 (`CT_CornerDirectionTransition`): default is `lu`.
+                None => OrdinalDirection::LeftUp,
+                Some(raw) => OrdinalDirection::parse(raw)?,
+            };
+            Some(TransitionEffect::Strips { dir })
+        }
+        (PM_NS, "randomBar") => {
+            if !is_only_known_attrs(node, &[("dir", None)]) {
+                return None;
+            }
+            let orient = match node.attribute("dir") {
+                None => TransitionOrientation::Horizontal,
+                Some(raw) => TransitionOrientation::parse(raw)?,
+            };
+            Some(TransitionEffect::RandomBar { orient })
+        }
+        (PM_NS, "circle") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Circle),
+        (PM_NS, "diamond") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Diamond),
+        (PM_NS, "plus") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Plus),
+        (PM_NS, "wheel") => {
+            if !is_only_known_attrs(node, &[("spokes", None)]) {
+                return None;
+            }
+            let spokes = match node.attribute("spokes") {
+                None => DEFAULT_WHEEL_SPOKES,
+                Some(raw) => {
+                    let parsed = raw.parse::<u8>().ok()?;
+                    if !(1..=8).contains(&parsed) {
+                        return None;
+                    }
+                    parsed
+                }
+            };
+            Some(TransitionEffect::Wheel { spokes })
+        }
+        _ => None,
+    }
+}
+
+fn parse_sound_action(node: Node<'_, '_>) -> Option<SoundAction> {
+    if !is_only_known_attrs(node, &[]) || has_non_whitespace_text(node) {
+        return None;
+    }
+    let kids = element_children(node);
+    if kids.is_empty() {
+        return Some(SoundAction::None);
+    }
+    if kids.len() != 1 {
+        return None;
+    }
+    let child = kids[0];
+    if is_el(child, PM_NS, "endSnd") {
+        if !is_only_known_attrs(child, &[])
+            || !element_children(child).is_empty()
+            || has_non_whitespace_text(child)
+        {
+            return None;
+        }
+        return Some(SoundAction::StopPreviousSound);
+    }
+    if is_el(child, PM_NS, "stSnd") {
+        if !is_only_known_attrs(child, &[("loop", None)]) || has_non_whitespace_text(child) {
+            return None;
+        }
+        let loop_sound = match child.attribute("loop") {
+            None => false,
+            Some(raw) => parse_bool(raw)?,
+        };
+        let snd_kids = element_children(child);
+        if snd_kids.len() != 1 || !is_el(snd_kids[0], PM_NS, "snd") {
+            return None;
+        }
+        let snd = snd_kids[0];
+        if !is_only_known_attrs(snd, &[("embed", Some(R_NS)), ("name", None)])
+            || !element_children(snd).is_empty()
+            || has_non_whitespace_text(snd)
+        {
+            return None;
+        }
+        let rel_id = snd.attribute((R_NS, "embed"))?.to_owned();
+        if rel_id.trim().is_empty() {
+            return None;
+        }
+        let name = snd.attribute("name").map(str::to_owned);
+        return Some(SoundAction::StartSound {
+            rel_id,
+            name,
+            loop_sound,
+        });
+    }
+    None
+}
+
+fn parse_transition_metadata(
+    node: Node<'_, '_>,
+) -> (
+    Option<TransitionSpeed>,
+    Option<u32>,
+    bool,
+    Option<u32>,
+    SoundAction,
+    bool,
+) {
+    let mut is_unknown = false;
+    if !is_only_known_attrs(
+        node,
+        &[
+            ("spd", None),
+            ("advClick", None),
+            ("advTm", None),
+            ("dur", Some(P14_NS)),
+        ],
+    ) {
+        is_unknown = true;
+    }
+
+    let speed = match node.attribute("spd") {
+        None => None,
+        Some(raw) => match TransitionSpeed::parse(raw) {
+            Some(speed) => Some(speed),
+            None => {
+                is_unknown = true;
+                None
+            }
+        },
+    };
+    let advance_on_click = match node.attribute("advClick") {
+        None => true,
+        Some(raw) => match parse_bool(raw) {
+            Some(val) => val,
+            None => {
+                is_unknown = true;
+                true
+            }
+        },
+    };
+    let advance_after_ms = match node.attribute("advTm") {
+        None => None,
+        Some(raw) => match raw
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v <= MAX_ADVANCE_AFTER_MS)
+        {
+            Some(val) => Some(val),
+            None => {
+                is_unknown = true;
+                None
+            }
+        },
+    };
+    let duration_ms = match node.attribute((P14_NS, "dur")) {
+        None => None,
+        Some(raw) => match raw
+            .parse::<u32>()
+            .ok()
+            .filter(|v| *v > 0 && *v <= MAX_TRANSITION_DURATION_MS)
+        {
+            Some(val) => Some(val),
+            None => {
+                is_unknown = true;
+                None
+            }
+        },
+    };
+
+    let mut sound = SoundAction::None;
+    let mut saw_sound = false;
+    for child in element_children(node) {
+        if is_el(child, PM_NS, "sndAc") {
+            if saw_sound {
+                is_unknown = true;
+            } else {
+                saw_sound = true;
+                match parse_sound_action(child) {
+                    Some(parsed) => sound = parsed,
+                    None => is_unknown = true,
+                }
+            }
+        }
+    }
+
+    (
+        speed,
+        duration_ms,
+        advance_on_click,
+        advance_after_ms,
+        sound,
+        is_unknown,
+    )
+}
+
+/// Parse a direct `<p:transition>` element from a slide.
+///
+/// Any unknown effect element, unknown attribute, extra child element, or
+/// unrecognized option is preserved **verbatim** in
+/// [`TransitionEffect::Unknown`].
+pub(crate) fn parse_transition_element(
+    node: Node<'_, '_>,
+    xml: &str,
+    part: &str,
+) -> Result<SlideTransition, ReadOnlyReason> {
+    let raw_xml = xml
+        .get(node.range())
+        .ok_or_else(|| {
+            ro(
+                ReadOnlyCode::UnsupportedSlide,
+                format!("{part}: p:transition byte range vanished"),
+            )
+        })?
+        .to_owned();
+
+    let (speed, duration_ms, advance_on_click, advance_after_ms, sound, mut is_unknown) =
+        parse_transition_metadata(node);
+    if has_non_whitespace_text(node) {
+        is_unknown = true;
+    }
+
+    let mut effect: Option<TransitionEffect> = None;
+    for child in element_children(node) {
+        if is_el(child, PM_NS, "sndAc") {
+            continue;
+        }
+        if effect.is_some() {
+            is_unknown = true;
+            break;
+        }
+        match parse_effect(child) {
+            Some(parsed) => effect = Some(parsed),
+            None => {
+                is_unknown = true;
+                break;
+            }
+        }
+    }
+
+    let final_effect = if is_unknown {
+        TransitionEffect::Unknown {
+            raw_xml,
+            namespace_hints: collect_namespace_hints(node),
+        }
+    } else {
+        effect.unwrap_or(TransitionEffect::None)
+    };
+
+    Ok(SlideTransition {
+        effect: final_effect,
+        speed,
+        duration_ms,
+        sound,
+        advance_on_click,
+        advance_after_ms,
+    })
+}
+
+fn validate_alternate_content_branches<'a, 'input>(
+    node: Node<'a, 'input>,
+    part: &str,
+) -> Result<Option<Node<'a, 'input>>, ReadOnlyReason> {
+    let kids = element_children(node);
+    if kids.is_empty() || has_non_whitespace_text(node) {
+        return Err(ro(
+            ReadOnlyCode::UnsupportedSlide,
+            format!("{part}: mc:AlternateContent must contain transition branches"),
+        ));
+    }
+    let mut primary_transition: Option<Node<'a, 'input>> = None;
+    for branch in &kids {
+        if !(is_el(*branch, MC_NS, "Choice") || is_el(*branch, MC_NS, "Fallback")) {
+            return Err(ro(
+                ReadOnlyCode::UnsupportedSlide,
+                format!(
+                    "{part}: mc:AlternateContent child {} is outside the transition slice",
+                    element_label(*branch)
+                ),
+            ));
+        }
+        if has_non_whitespace_text(*branch) {
+            return Err(ro(
+                ReadOnlyCode::UnsupportedSlide,
+                format!("{part}: mc:AlternateContent branch contains mixed text"),
+            ));
+        }
+        let branch_kids = element_children(*branch);
+        if branch_kids.len() != 1 || !is_el(branch_kids[0], PM_NS, "transition") {
+            return Err(ro(
+                ReadOnlyCode::UnsupportedSlide,
+                format!("{part}: mc:AlternateContent branch must wrap exactly one p:transition"),
+            ));
+        }
+        if primary_transition.is_none() {
+            primary_transition = Some(branch_kids[0]);
+        }
+    }
+    Ok(primary_transition)
+}
+
+/// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
+///
+/// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
+/// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
+/// Preserves the entire `<mc:AlternateContent>...</mc:AlternateContent>` XML
+/// verbatim as [`TransitionEffect::Unknown`].
+pub(crate) fn parse_alternate_content_transition(
+    node: Node<'_, '_>,
+    xml: &str,
+    part: &str,
+) -> Result<SlideTransition, ReadOnlyReason> {
+    let primary_transition = validate_alternate_content_branches(node, part)?;
+
+    let raw_xml = xml
+        .get(node.range())
+        .ok_or_else(|| {
+            ro(
+                ReadOnlyCode::UnsupportedSlide,
+                format!("{part}: mc:AlternateContent byte range vanished"),
+            )
+        })?
+        .to_owned();
+
+    let (speed, duration_ms, advance_on_click, advance_after_ms, sound) = match primary_transition {
+        Some(trans) => {
+            let (speed, dur, adv_click, adv_tm, sound, _) = parse_transition_metadata(trans);
+            (speed, dur, adv_click, adv_tm, sound)
+        }
+        None => (None, None, true, None, SoundAction::None),
+    };
+
+    Ok(SlideTransition {
+        effect: TransitionEffect::Unknown {
+            raw_xml,
+            namespace_hints: collect_namespace_hints(node),
+        },
+        speed,
+        duration_ms,
+        sound,
+        advance_on_click,
+        advance_after_ms,
+    })
+}
+
+fn find_transition_node<'a, 'input>(root: Node<'a, 'input>) -> Option<Node<'a, 'input>> {
+    element_children(root)
+        .into_iter()
+        .find(|node| is_el(*node, PM_NS, "transition") || is_el(*node, MC_NS, "AlternateContent"))
+}
+
+fn root_declares_ns(root: Node<'_, '_>, prefix: &str, uri: &str) -> bool {
+    root.namespaces()
+        .any(|ns| ns.name() == Some(prefix) && ns.uri() == uri)
+}
+
+fn validate_transition_element_node(node: Node<'_, '_>) -> Result<(), TransitionError> {
+    if is_el(node, PM_NS, "transition") {
+        return Ok(());
+    }
+    if is_el(node, MC_NS, "AlternateContent") {
+        validate_alternate_content_branches(node, "transition")
+            .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+        return Ok(());
+    }
+    Err(TransitionError::InvalidUnknownXml(
+        "unknown transition root must be p:transition or mc:AlternateContent".to_owned(),
+    ))
+}
+
+fn validate_wrapped_unknown(raw_xml: &str, decls: &str) -> Result<(), TransitionError> {
+    let wrapped = format!("<_sj_wrap {decls}>{raw_xml}</_sj_wrap>");
+    let doc = parse_xml("transition", &wrapped)
+        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+    let wrapper = doc.root_element();
+    if has_non_whitespace_text(wrapper) {
+        return Err(TransitionError::InvalidUnknownXml(
+            "unknown transition XML must not contain stray text outside the element".to_owned(),
+        ));
+    }
+    let kids = element_children(wrapper);
+    if kids.len() != 1 {
+        return Err(TransitionError::InvalidUnknownXml(
+            "unknown transition XML must contain exactly one root element".to_owned(),
+        ));
+    }
+    validate_transition_element_node(kids[0])
+}
+
+fn validate_unknown_raw_xml(
+    raw_xml: &str,
+    enclosing_ns_decls: Option<&str>,
+) -> Result<(), TransitionError> {
+    if raw_xml.trim().is_empty() {
+        return Err(TransitionError::EmptyUnknownXml);
+    }
+    if let Some(decls) = enclosing_ns_decls {
+        return validate_wrapped_unknown(raw_xml, decls);
+    }
+    match parse_xml("transition", raw_xml) {
+        Ok(doc) => validate_transition_element_node(doc.root_element()),
+        Err(reason) if reason.detail.contains("unknown namespace prefix") => {
+            // Verbatim slices extracted from a slide may inherit xmlns:*
+            // declarations from the enclosing `<p:sld>`. Re-validate with
+            // standard PresentationML/compatibility prefixes bound.
+            let decls = format!(
+                "xmlns:p=\"{PM_NS}\" xmlns:r=\"{R_NS}\" xmlns:p14=\"{P14_NS}\" \
+                 xmlns:p15=\"{}\" xmlns:p159=\"{}\" xmlns:mc=\"{MC_NS}\"",
+                crate::ooxml::P15_NS,
+                crate::ooxml::P159_NS
+            );
+            validate_wrapped_unknown(raw_xml, &decls)
+        }
+        Err(reason) => Err(TransitionError::InvalidUnknownXml(reason.detail)),
+    }
+}
+
+fn root_ns_decls(root: Node<'_, '_>) -> String {
+    let mut out = String::new();
+    for ns in root.namespaces() {
+        let escaped = xml_escape_attr(ns.uri());
+        match ns.name() {
+            Some(prefix) => out.push_str(&format!(" xmlns:{prefix}=\"{escaped}\"")),
+            None => out.push_str(&format!(" xmlns=\"{escaped}\"")),
+        }
+    }
+    out
+}
+
+/// Set or replace a slide's transition XML. When `allow_overwrite_unknown` is
+/// `false`, attempting to replace an existing [`TransitionEffect::Unknown`]
+/// with anything other than its exact verbatim XML returns
+/// [`TransitionError::UnknownOverwriteRefused`].
+pub(crate) fn splice_slide_transition(
+    xml: &str,
+    transition: &SlideTransition,
+    allow_overwrite_unknown: bool,
+) -> Result<String, TransitionError> {
+    let doc = parse_xml("slide", xml)
+        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+    let root = doc.root_element();
+    if !is_el(root, PM_NS, "sld") {
+        return Err(TransitionError::InvalidUnknownXml(
+            "slide root is not p:sld".to_owned(),
+        ));
+    }
+    let ns_decls = root_ns_decls(root);
+    if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
+        validate_unknown_raw_xml(raw_xml, Some(&ns_decls))?;
+    } else {
+        transition.validate()?;
+    }
+
+    let existing = find_transition_node(root);
+    if let Some(node) = existing {
+        let existing_raw = xml.get(node.range()).ok_or_else(|| {
+            TransitionError::InvalidUnknownXml("existing transition range vanished".to_owned())
+        })?;
+        if let TransitionEffect::Unknown { raw_xml, .. } = &transition.effect {
+            if existing_raw == raw_xml.as_str() {
+                let parsed_existing = if is_el(node, MC_NS, "AlternateContent") {
+                    parse_alternate_content_transition(node, xml, "slide")
+                } else {
+                    parse_transition_element(node, xml, "slide")
+                };
+                if let Ok(parsed) = parsed_existing {
+                    if parsed.speed != transition.speed
+                        || parsed.duration_ms != transition.duration_ms
+                        || parsed.advance_on_click != transition.advance_on_click
+                        || parsed.advance_after_ms != transition.advance_after_ms
+                        || parsed.sound != transition.sound
+                    {
+                        return Err(TransitionError::InvalidUnknownXml(
+                            "cannot modify timing or sound fields on an unknown transition while leaving raw_xml unchanged"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                return Ok(xml.to_owned());
+            }
+        }
+        if !allow_overwrite_unknown {
+            let parsed_existing = if is_el(node, MC_NS, "AlternateContent") {
+                parse_alternate_content_transition(node, xml, "slide")
+            } else {
+                parse_transition_element(node, xml, "slide")
+            };
+            if let Ok(parsed) = parsed_existing {
+                if parsed.is_unknown() {
+                    return Err(TransitionError::UnknownOverwriteRefused);
+                }
+            }
+        }
+        let markup = transition.to_xml_with_namespaces(
+            root_declares_ns(root, "p14", P14_NS),
+            root_declares_ns(root, "r", R_NS),
+        )?;
+        if existing_raw == markup {
+            return Ok(xml.to_owned());
+        }
+        return splice(xml, node.range().start, node.range().end, &markup).ok_or_else(|| {
+            TransitionError::InvalidUnknownXml("could not splice transition element".to_owned())
+        });
+    }
+
+    let markup = transition.to_xml_with_namespaces(
+        root_declares_ns(root, "p14", P14_NS),
+        root_declares_ns(root, "r", R_NS),
+    )?;
+    let root_slice = xml
+        .get(root.range())
+        .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld range vanished".to_owned()))?;
+    let close_offset = root_slice
+        .rfind("</")
+        .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld has no closing tag".to_owned()))?;
+    let insert_at = root.range().start + close_offset;
+    splice(xml, insert_at, insert_at, &markup).ok_or_else(|| {
+        TransitionError::InvalidUnknownXml("could not insert transition element".to_owned())
+    })
+}
+
+/// Remove a known transition element from a slide. Refuses to remove an
+/// [`TransitionEffect::Unknown`] transition unless explicitly allowed.
+pub(crate) fn remove_slide_transition(
+    xml: &str,
+    allow_remove_unknown: bool,
+) -> Result<String, TransitionError> {
+    let doc = parse_xml("slide", xml)
+        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
+    let root = doc.root_element();
+    let Some(node) = find_transition_node(root) else {
+        return Ok(xml.to_owned());
+    };
+    if !allow_remove_unknown {
+        let parsed = if is_el(node, MC_NS, "AlternateContent") {
+            parse_alternate_content_transition(node, xml, "slide")
+        } else {
+            parse_transition_element(node, xml, "slide")
+        };
+        if let Ok(parsed) = parsed {
+            if parsed.is_unknown() {
+                return Err(TransitionError::UnknownOverwriteRefused);
+            }
+        }
+    }
+    splice(xml, node.range().start, node.range().end, "").ok_or_else(|| {
+        TransitionError::InvalidUnknownXml("could not remove transition element".to_owned())
+    })
+}
