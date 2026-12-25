@@ -389,6 +389,8 @@ const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 struct NameExpansion {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
+    used_tables: BTreeSet<String>,
+    uses_caller_cell: bool,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
     max_depth: usize,
@@ -400,6 +402,7 @@ struct Collected {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
+    uses_caller_cell: bool,
     max_depth: usize,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
@@ -725,6 +728,11 @@ impl ExpansionContext<'_> {
             Expr::Name(name) => self.collect_name(name, context_sheet, depth, output),
             Expr::StructuredRef(sref) => {
                 self.collector.charge(1)?;
+                if sref.table_name.is_none()
+                    || sref.specifier == crate::table::StructuredRefSpecifier::ThisRow
+                {
+                    output.uses_caller_cell = true;
+                }
                 if let Some(table_name) = &sref.table_name {
                     output.used_tables.insert(table_name.to_lowercase());
                 } else if let Some(cell) = self.caller_cell {
@@ -877,18 +885,20 @@ impl ExpansionContext<'_> {
             let expansion = Rc::new(NameExpansion {
                 regions: collected.regions,
                 used_names: collected.used_names,
+                used_tables: collected.used_tables,
+                uses_caller_cell: collected.uses_caller_cell,
                 name_cycle: collected.name_cycle,
                 min_cycle_stack,
                 max_depth: relative_max_depth,
                 depth_exceeded: combined_depth_exceeded,
             });
-            // Depth-truncated expansions stopped early and can differ across
-            // callers, so only depth-complete expansions are memoized.
+            // Depth-truncated expansions and caller-cell-dependent (`[@Col]`)
+            // expansions can differ across callers, so never memoize them.
             // Self-contained expansions go into the global cache;
             // caller-tainted cyclic expansions go into the local per-root
             // memo keyed by their exact active stack dependencies so diamond
             // cycles stay linear instead of re-expanding exponentially.
-            if !combined_depth_exceeded {
+            if !combined_depth_exceeded && !expansion.uses_caller_cell {
                 if caller_stack_tainted {
                     self.collector.charge(self.name_stack.len().max(1))?;
                     let stack_deps = self
@@ -922,17 +932,22 @@ impl ExpansionContext<'_> {
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
         output.name_cycle |= expansion.name_cycle;
+        output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
             .regions
             .len()
             .saturating_add(expansion.used_names.len())
+            .saturating_add(expansion.used_tables.len())
             .saturating_mul(2);
         self.collector.charge(merge_cost.max(1))?;
         output.regions.extend(expansion.regions.iter().copied());
         output
             .used_names
             .extend(expansion.used_names.iter().copied());
+        output
+            .used_tables
+            .extend(expansion.used_tables.iter().cloned());
         Ok(())
     }
 }

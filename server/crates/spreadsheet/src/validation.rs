@@ -11,6 +11,7 @@ use crate::address::CellAddr;
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 use crate::eval;
+use crate::formula::{shift_formula_references, translate_formula_references};
 use crate::grid::{shift_range_for_delete, shift_range_for_insert, GridEdit};
 use crate::model::Workbook;
 use crate::table::{format_range, parse_a1_range};
@@ -19,6 +20,59 @@ use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, MAIN_NS};
 
 /// Maximum data validation rules stored per worksheet.
 pub(crate) const MAX_VALIDATIONS_PER_SHEET: usize = 2_048;
+/// Maximum `sqref` rectangles allowed in one rule (prevents unbounded scans/clones).
+pub(crate) const MAX_SQREF_RANGES_PER_RULE: usize = 256;
+/// Maximum total `sqref` rectangles allowed across all rules on one worksheet.
+pub(crate) const MAX_SQREF_RANGES_PER_SHEET: usize = 8_192;
+
+/// Parse an ECMA-376 boolean XML attribute strictly.
+pub(crate) fn parse_xml_bool(value: &str, context: &str, attr: &str) -> Result<bool> {
+    match value.trim() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => Err(Error::Invalid(format!(
+            "{context}: invalid boolean {attr}={other:?}"
+        ))),
+    }
+}
+
+/// Shift relative references inside a rule formula from its anchor cell to `target`.
+pub(crate) fn shift_rule_formula_for_cell(
+    formula: &str,
+    anchor: CellAddr,
+    target: CellAddr,
+) -> String {
+    let row_off = i64::from(target.row()) - i64::from(anchor.row());
+    let col_off = i64::from(target.column()) - i64::from(anchor.column());
+    if row_off == 0 && col_off == 0 {
+        return formula.to_owned();
+    }
+    shift_formula_references(formula, row_off, col_off).unwrap_or_else(|_| formula.to_owned())
+}
+
+/// Translate references inside a rule formula for a structural grid edit.
+pub(crate) fn translate_rule_formula_for_grid_edit(
+    formula: &str,
+    sheet_name: &str,
+    edit: GridEdit,
+) -> String {
+    let has_leading_eq = formula.trim_start().starts_with('=');
+    let body = formula.trim().trim_start_matches('=');
+    // Keep inline quoted list strings (e.g. `"Open,Closed"`) untouched.
+    if body.starts_with('"') && body.ends_with('"') {
+        return formula.to_owned();
+    }
+    match translate_formula_references(body, Some(sheet_name), sheet_name, edit) {
+        Ok((translated, _)) => {
+            if has_leading_eq {
+                format!("={translated}")
+            } else {
+                translated
+            }
+        }
+        Err(_) => formula.to_owned(),
+    }
+}
 
 /// OOXML data validation constraint category.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +251,8 @@ pub struct DataValidationRule {
     pub error_title: Option<String>,
     /// Optional diagnostic message.
     pub error_message: Option<String>,
+    /// Whether error dialog is shown on invalid input (OOXML `showErrorMessage`).
+    pub show_error_message: bool,
 }
 
 impl DataValidationRule {
@@ -216,6 +272,11 @@ impl DataValidationRule {
             return Err(Error::Invalid(
                 "dataValidation must specify at least one sqref range".to_owned(),
             ));
+        }
+        if self.sqref.len() > MAX_SQREF_RANGES_PER_RULE {
+            return Err(Error::LimitExceeded(format!(
+                "dataValidation exceeds {MAX_SQREF_RANGES_PER_RULE} sqref ranges"
+            )));
         }
         for (start, end) in &self.sqref {
             if start.row() > end.row() || start.column() > end.column() {
@@ -471,14 +532,14 @@ fn check_single_rule(
             let Some(f1) = rule.formula1.as_deref() else {
                 return Ok(false);
             };
-            let mut probe = workbook.clone();
+            let raw = f1.trim().trim_start_matches('=');
+            let shifted = match rule.sqref.first() {
+                Some(&(anchor, _)) => shift_rule_formula_for_cell(raw, anchor, addr),
+                None => raw.to_owned(),
+            };
+            let mut probe = workbook.clone_without_undo();
             probe.set_cell_value_unchecked(sheet_index, addr, value.clone())?;
-            let result = eval::evaluate_formula_text(
-                &probe,
-                sheet_index,
-                Some(addr),
-                f1.trim().trim_start_matches('='),
-            )?;
+            let result = eval::evaluate_formula_text(&probe, sheet_index, Some(addr), &shifted)?;
             Ok(match result {
                 CellValue::Boolean(b) => b,
                 CellValue::Number(n) => n != 0.0,
@@ -552,10 +613,15 @@ pub(crate) fn validate_cell_input(
     }
 }
 
-/// Parse a space-separated OOXML `sqref` attribute into rectangles.
+/// Parse a space-separated OOXML `sqref` attribute into bounded rectangles.
 pub(crate) fn parse_sqref(text: &str, context: &str) -> Result<Vec<(CellAddr, CellAddr)>> {
     let mut ranges = Vec::new();
     for token in text.split_whitespace() {
+        if ranges.len() >= MAX_SQREF_RANGES_PER_RULE {
+            return Err(Error::LimitExceeded(format!(
+                "{context}: sqref exceeds {MAX_SQREF_RANGES_PER_RULE} ranges"
+            )));
+        }
         ranges.push(parse_a1_range(token, context)?);
     }
     if ranges.is_empty() {
@@ -585,6 +651,7 @@ pub(crate) fn parse_data_validations(
     part: &str,
 ) -> Result<Vec<DataValidationRule>> {
     let mut rules = Vec::new();
+    let mut total_sqref = 0usize;
     for child in container.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(MAIN_NS)
             || child.tag_name().name() != "dataValidation"
@@ -611,11 +678,25 @@ pub(crate) fn parse_data_validations(
             Some(v) => ValidationErrorStyle::from_xml(v)?,
             None => ValidationErrorStyle::Stop,
         };
-        let allow_blank = matches!(attr_value(child, "allowBlank"), Some("1" | "true") | None);
+        // Per ECMA-376 §18.3.1.32, omitted allowBlank defaults to false.
+        let allow_blank = match attr_value(child, "allowBlank") {
+            Some(v) => parse_xml_bool(v, part, "allowBlank")?,
+            None => false,
+        };
+        let show_error_message = match attr_value(child, "showErrorMessage") {
+            Some(v) => parse_xml_bool(v, part, "showErrorMessage")?,
+            None => false,
+        };
         let sqref_text = attr_value(child, "sqref").ok_or_else(|| {
             Error::Invalid(format!("{part}: dataValidation missing sqref attribute"))
         })?;
         let sqref = parse_sqref(sqref_text, part)?;
+        total_sqref = total_sqref.saturating_add(sqref.len());
+        if total_sqref > MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "{part}: dataValidations exceed {MAX_SQREF_RANGES_PER_SHEET} total sqref ranges"
+            )));
+        }
         let error_title = attr_value(child, "errorTitle").map(str::to_owned);
         let error_message = attr_value(child, "error").map(str::to_owned);
         let mut formula1 = None;
@@ -641,6 +722,7 @@ pub(crate) fn parse_data_validations(
             formula2,
             error_title,
             error_message,
+            show_error_message,
         };
         rule.validate()?;
         rules.push(rule);
@@ -656,11 +738,12 @@ pub(crate) fn serialize_data_validations(rules: &[DataValidationRule]) -> Option
     let mut out = format!("<dataValidations count=\"{}\">", rules.len());
     for rule in rules {
         out.push_str(&format!(
-            "<dataValidation type=\"{}\" errorStyle=\"{}\" operator=\"{}\" allowBlank=\"{}\" sqref=\"{}\"",
+            "<dataValidation type=\"{}\" errorStyle=\"{}\" operator=\"{}\" allowBlank=\"{}\" showErrorMessage=\"{}\" sqref=\"{}\"",
             rule.kind.as_xml(),
             rule.error_style.as_xml(),
             rule.operator.as_xml(),
             if rule.allow_blank { "1" } else { "0" },
+            if rule.show_error_message { "1" } else { "0" },
             escape_attr(&format_sqref(&rule.sqref))
         ));
         if let Some(title) = &rule.error_title {
@@ -749,15 +832,23 @@ pub(crate) fn apply_grid_edit_to_sqref(
     Ok(out)
 }
 
-/// Update validation rules on `sheet_index` for a grid edit.
+/// Update validation rules on `sheet_index` for a grid edit (translating both
+/// `sqref` ranges and formula references inside `formula1`/`formula2`).
 pub(crate) fn apply_grid_edit_to_validations(
     rules: &mut Vec<DataValidationRule>,
+    sheet_name: &str,
     edit: GridEdit,
 ) -> Result<()> {
     let mut keep = Vec::with_capacity(rules.len());
     for mut rule in std::mem::take(rules) {
         rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
         if !rule.sqref.is_empty() {
+            if let Some(f1) = &mut rule.formula1 {
+                *f1 = translate_rule_formula_for_grid_edit(f1, sheet_name, edit);
+            }
+            if let Some(f2) = &mut rule.formula2 {
+                *f2 = translate_rule_formula_for_grid_edit(f2, sheet_name, edit);
+            }
             keep.push(rule);
         }
     }
@@ -786,6 +877,7 @@ mod tests {
             formula2: Some("100".to_owned()),
             error_title: Some("Range".to_owned()),
             error_message: Some("Must be 1..100".to_owned()),
+            show_error_message: true,
         };
         let xml = serialize_data_validations(std::slice::from_ref(&rule)).expect("xml");
         let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{xml}</root>");
@@ -798,10 +890,10 @@ mod tests {
         assert_eq!(parsed, vec![rule]);
 
         let mut rules = parsed;
-        apply_grid_edit_to_validations(&mut rules, GridEdit::InsertRows { at: 3, count: 2 })
+        apply_grid_edit_to_validations(&mut rules, "S1", GridEdit::InsertRows { at: 3, count: 2 })
             .expect("insert");
         assert_eq!(rules[0].sqref, vec![(a1("B2"), a1("B7"))]);
-        apply_grid_edit_to_validations(&mut rules, GridEdit::DeleteRows { at: 2, count: 6 })
+        apply_grid_edit_to_validations(&mut rules, "S1", GridEdit::DeleteRows { at: 2, count: 6 })
             .expect("delete all");
         assert!(rules.is_empty());
     }

@@ -753,7 +753,30 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         }
     }
 
-    let styles_xml = workbook.styles.render()?;
+    // Register any non-empty conditional-formatting differential styles in `<dxfs>`
+    // without touching styles.xml when no CF styling is present.
+    let mut styles_with_dxfs: Option<crate::styles::StyleTable> = None;
+    let mut resolved_cf_by_sheet: Vec<Vec<ConditionalFormatRule>> =
+        Vec::with_capacity(workbook.conditional_formats.len());
+    for rules in &workbook.conditional_formats {
+        let mut out_rules = rules.clone();
+        for rule in &mut out_rules {
+            let has_style = rule.style.bold.is_some()
+                || rule.style.italic.is_some()
+                || rule.style.font_color.is_some()
+                || rule.style.fill_color.is_some()
+                || rule.style.number_format.is_some();
+            if has_style && rule.dxf_id.is_none() {
+                let st = styles_with_dxfs.get_or_insert_with(|| workbook.styles.clone());
+                rule.dxf_id = Some(st.register_dxf(&rule.style)?);
+            }
+        }
+        resolved_cf_by_sheet.push(out_rules);
+    }
+    let styles_xml = match &styles_with_dxfs {
+        Some(st) => st.render()?,
+        None => workbook.styles.render()?,
+    };
     let shared_xml = write_shared_strings(&shared, occurrences);
     let workbook_xml = write_workbook_xml(workbook)?;
     let workbook_rels = write_workbook_rels(workbook)?;
@@ -805,8 +828,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             .get(sheet_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let cf_rules = workbook
-            .conditional_formats
+        let cf_rules = resolved_cf_by_sheet
             .get(sheet_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);

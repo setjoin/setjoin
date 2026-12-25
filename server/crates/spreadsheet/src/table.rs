@@ -23,6 +23,8 @@ use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, parse_xml, MAI
 pub(crate) const MAX_TABLES: usize = 1_024;
 /// Maximum columns accepted in one structured table.
 pub(crate) const MAX_TABLE_COLUMNS: usize = 16_384;
+/// Maximum preserved bytes for `autoFilter` children or `tableStyleInfo`.
+const MAX_TABLE_EXTRA_XML_BYTES: usize = 64 * 1024;
 /// Maximum structured-reference bracket nesting / token length.
 const MAX_STRUCTURED_REF_CHARS: usize = 1_024;
 
@@ -81,17 +83,19 @@ impl TotalsRowFunction {
     }
 
     /// Built-in structured formula emitted for this totals function, if any.
+    /// Uses Excel `SUBTOTAL(10x, ...)` codes so hidden/filtered rows are excluded.
     pub(crate) fn structured_formula(self, table_name: &str, col_name: &str) -> Option<String> {
         let escaped = escape_column_name(col_name);
-        match self {
-            Self::Sum => Some(format!("SUM({table_name}[{escaped}])")),
-            Self::Average => Some(format!("AVERAGE({table_name}[{escaped}])")),
-            Self::Count => Some(format!("COUNTA({table_name}[{escaped}])")),
-            Self::CountNums => Some(format!("COUNT({table_name}[{escaped}])")),
-            Self::Min => Some(format!("MIN({table_name}[{escaped}])")),
-            Self::Max => Some(format!("MAX({table_name}[{escaped}])")),
-            Self::None | Self::Custom => None,
-        }
+        let code = match self {
+            Self::Average => 101,
+            Self::CountNums => 102,
+            Self::Count => 103,
+            Self::Max => 104,
+            Self::Min => 105,
+            Self::Sum => 109,
+            Self::None | Self::Custom => return None,
+        };
+        Some(format!("SUBTOTAL({code},{table_name}[{escaped}])"))
     }
 }
 
@@ -147,12 +151,29 @@ pub struct TableDef {
     pub totals_row_count: u32,
     /// Optional auto-filter rectangle (typically header + data rows).
     pub auto_filter_ref: Option<(CellAddr, CellAddr)>,
+    /// Preserved inner XML children inside `<autoFilter>` (e.g. `filterColumn`, `sortState`).
+    pub(crate) auto_filter_inner_xml: Option<String>,
+    /// Preserved `<tableStyleInfo .../>` element from OOXML.
+    pub(crate) table_style_info_xml: Option<String>,
     /// Column metadata in left-to-right order.
     pub columns: Vec<TableColumn>,
     /// Canonical package part path (`xl/tables/tableN.xml`).
     pub(crate) part: String,
     /// Worksheet relationship id referencing `part`.
     pub(crate) rel_id: String,
+}
+
+/// Allocate the smallest unused positive `u32` id (overflow-safe).
+pub(crate) fn allocate_next_u32_id(used: &BTreeSet<u32>, kind: &str) -> Result<u32> {
+    let mut candidate = 1u32;
+    loop {
+        if !used.contains(&candidate) {
+            return Ok(candidate);
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| Error::Conflict(format!("{kind} id space exhausted")))?;
+    }
 }
 
 impl TableDef {
@@ -822,6 +843,8 @@ pub(crate) fn parse_table_xml(
     };
 
     let mut auto_filter_ref = None;
+    let mut auto_filter_inner_xml = None;
+    let mut table_style_info_xml = None;
     let mut columns = Vec::new();
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(MAIN_NS) {
@@ -839,6 +862,25 @@ pub(crate) fn parse_table_xml(
                     Error::Invalid(format!("{part}: autoFilter missing ref attribute"))
                 })?;
                 auto_filter_ref = Some(parse_a1_range(af_ref, part)?);
+                let mut inner = String::new();
+                for sub in child.children().filter(Node::is_element) {
+                    if sub.tag_name().namespace() != Some(MAIN_NS) {
+                        return Err(Error::Unsupported(format!(
+                            "{part}: unsupported namespace in autoFilter <{}>",
+                            sub.tag_name().name()
+                        )));
+                    }
+                    let slice = &xml[sub.range()];
+                    if inner.len().saturating_add(slice.len()) > MAX_TABLE_EXTRA_XML_BYTES {
+                        return Err(Error::LimitExceeded(format!(
+                            "{part}: autoFilter children exceed {MAX_TABLE_EXTRA_XML_BYTES} bytes"
+                        )));
+                    }
+                    inner.push_str(slice);
+                }
+                if !inner.is_empty() {
+                    auto_filter_inner_xml = Some(inner);
+                }
             }
             "tableColumns" => {
                 if !columns.is_empty() {
@@ -892,7 +934,18 @@ pub(crate) fn parse_table_xml(
                 }
             }
             "tableStyleInfo" => {
-                // Visual theme hint preserved silently (no authoritative state).
+                if table_style_info_xml.is_some() {
+                    return Err(Error::Invalid(format!(
+                        "{part}: duplicate <tableStyleInfo>"
+                    )));
+                }
+                let raw_style = &xml[child.range()];
+                if raw_style.len() > MAX_TABLE_EXTRA_XML_BYTES {
+                    return Err(Error::LimitExceeded(format!(
+                        "{part}: tableStyleInfo exceeds {MAX_TABLE_EXTRA_XML_BYTES} bytes"
+                    )));
+                }
+                table_style_info_xml = Some(raw_style.to_owned());
             }
             other => {
                 return Err(Error::Unsupported(format!(
@@ -912,6 +965,8 @@ pub(crate) fn parse_table_xml(
         header_row_count,
         totals_row_count,
         auto_filter_ref,
+        auto_filter_inner_xml,
+        table_style_info_xml,
         columns,
         part: part.to_owned(),
         rel_id: rel_id.to_owned(),
@@ -934,10 +989,17 @@ pub(crate) fn serialize_table_xml(table: &TableDef) -> String {
         table.totals_row_count
     ));
     if let Some((af_start, af_end)) = table.auto_filter_ref {
-        out.push_str(&format!(
-            "<autoFilter ref=\"{}\"/>",
-            escape_attr(&format_range(af_start, af_end))
-        ));
+        if let Some(inner) = &table.auto_filter_inner_xml {
+            out.push_str(&format!(
+                "<autoFilter ref=\"{}\">{inner}</autoFilter>",
+                escape_attr(&format_range(af_start, af_end))
+            ));
+        } else {
+            out.push_str(&format!(
+                "<autoFilter ref=\"{}\"/>",
+                escape_attr(&format_range(af_start, af_end))
+            ));
+        }
     }
     out.push_str(&format!("<tableColumns count=\"{}\">", table.columns.len()));
     for column in &table.columns {
@@ -972,7 +1034,11 @@ pub(crate) fn serialize_table_xml(table: &TableDef) -> String {
             out.push_str("</tableColumn>");
         }
     }
-    out.push_str("</tableColumns></table>");
+    out.push_str("</tableColumns>");
+    if let Some(style_info) = &table.table_style_info_xml {
+        out.push_str(style_info);
+    }
+    out.push_str("</table>");
     out
 }
 
@@ -1168,21 +1234,25 @@ pub(crate) fn apply_grid_edit_to_tables(
                             ))
                         })?;
                     let insert_idx = (at - table.start.column()) as usize;
-                    let base_id = table.columns.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+                    let mut used_ids: BTreeSet<u32> = table.columns.iter().map(|c| c.id).collect();
                     let mut existing_names: BTreeSet<String> = table
                         .columns
                         .iter()
                         .map(|c| c.name.to_lowercase())
                         .collect();
                     let mut new_cols = Vec::with_capacity(count as usize);
-                    for next_id in base_id..base_id.saturating_add(count) {
+                    for _ in 0..count {
+                        let next_id = allocate_next_u32_id(&used_ids, "table column")?;
+                        used_ids.insert(next_id);
                         let mut suffix = next_id;
                         let name = loop {
                             let candidate = format!("Column{suffix}");
                             if existing_names.insert(candidate.to_lowercase()) {
                                 break candidate;
                             }
-                            suffix += 1;
+                            suffix = suffix.checked_add(1).ok_or_else(|| {
+                                Error::Conflict("table column name space exhausted".to_owned())
+                            })?;
                         };
                         new_cols.push(TableColumn::new(next_id, name));
                     }
@@ -1353,6 +1423,8 @@ mod tests {
             header_row_count: 1,
             totals_row_count: 1,
             auto_filter_ref: Some((a1("A1"), a1("C3"))),
+            auto_filter_inner_xml: None,
+            table_style_info_xml: None,
             columns: vec![
                 TableColumn::new(1, "Item"),
                 TableColumn::new(2, "Qty"),

@@ -709,6 +709,7 @@ fn parse_sheet(
     let mut data_validations: Vec<DataValidationRule> = Vec::new();
     let mut conditional_formats: Vec<ConditionalFormatRule> = Vec::new();
     let mut next_cf_id: u32 = 1;
+    let mut total_cf_sqref: usize = 0;
     let mut table_part_rel_ids: Vec<String> = Vec::new();
     for child in element_children(root) {
         require_main_element(child, part)?;
@@ -769,7 +770,13 @@ fn parse_sheet(
                 data_validations = parse_data_validations(child, part)?;
             }
             "conditionalFormatting" => {
-                let mut parsed = parse_conditional_formatting(child, part, &mut next_cf_id)?;
+                let mut parsed = parse_conditional_formatting(
+                    child,
+                    part,
+                    &mut next_cf_id,
+                    conditional_formats.len(),
+                    &mut total_cf_sqref,
+                )?;
                 conditional_formats.append(&mut parsed);
             }
             "tableParts" => {
@@ -1923,7 +1930,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     let mut total_cells: usize = 0;
     for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
         let xml = read_part_utf8(&entries, &raw.part)?;
-        let parsed = parse_sheet(
+        let mut parsed = parse_sheet(
             &raw.part,
             xml,
             &sheet_names,
@@ -1932,6 +1939,13 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        for rule in &mut parsed.conditional_formats {
+            if let Some(dxf_id) = rule.dxf_id {
+                if let Some(style) = styles.dxf(dxf_id) {
+                    rule.style = style.clone();
+                }
+            }
+        }
         for (addr, end_opt) in parsed.array_anchors {
             array_anchors.insert((sheet_index, addr), end_opt);
         }

@@ -224,6 +224,13 @@ impl Default for Workbook {
 }
 
 impl Workbook {
+    /// Clone workbook state without copying undo/redo history snapshots.
+    pub(crate) fn clone_without_undo(&self) -> Self {
+        let mut copy = Workbook::blank();
+        WorkbookSnapshot::capture(self).restore(&mut copy);
+        copy
+    }
+
     /// Create a workbook with one empty sheet named `Sheet1`.
     pub fn new() -> Self {
         Self::from_one_sheet("Sheet1").unwrap_or_else(|_| Self::blank())
@@ -716,13 +723,94 @@ impl Workbook {
             }
         }
         let insert_at = source + 1;
+        let cloned_dv = self
+            .data_validations
+            .get(source)
+            .cloned()
+            .unwrap_or_default();
+        let mut cloned_cf = self
+            .conditional_formats
+            .get(source)
+            .cloned()
+            .unwrap_or_default();
+        for rule in &mut cloned_cf {
+            match &mut rule.kind {
+                conditional_format::CfRuleKind::Expression { formula } => {
+                    if let Ok((rewritten, count)) =
+                        rewrite_sheet_references(formula, &source_name, &name)
+                    {
+                        if count > 0 {
+                            *formula = rewritten;
+                        }
+                    }
+                }
+                conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                    for formula in formulas {
+                        if let Ok((rewritten, count)) =
+                            rewrite_sheet_references(formula, &source_name, &name)
+                        {
+                            if count > 0 {
+                                *formula = rewritten;
+                            }
+                        }
+                    }
+                }
+                conditional_format::CfRuleKind::ContainsText { .. }
+                | conditional_format::CfRuleKind::NotContainsText { .. }
+                | conditional_format::CfRuleKind::BeginsWith { .. }
+                | conditional_format::CfRuleKind::EndsWith { .. } => {}
+            }
+        }
+        let mut cloned_dv = cloned_dv;
+        for rule in &mut cloned_dv {
+            if let Some(formula) = &mut rule.formula1 {
+                if let Ok((rewritten, count)) =
+                    rewrite_sheet_references(formula, &source_name, &name)
+                {
+                    if count > 0 {
+                        *formula = rewritten;
+                    }
+                }
+            }
+            if let Some(formula) = &mut rule.formula2 {
+                if let Ok((rewritten, count)) =
+                    rewrite_sheet_references(formula, &source_name, &name)
+                {
+                    if count > 0 {
+                        *formula = rewritten;
+                    }
+                }
+            }
+        }
         self.sheets.insert(insert_at, copy);
         self.ensure_sheet_rule_vecs();
-        self.data_validations.insert(insert_at, Vec::new());
-        self.conditional_formats.insert(insert_at, Vec::new());
+        self.data_validations.insert(insert_at, cloned_dv);
+        self.conditional_formats.insert(insert_at, cloned_cf);
         table::shift_table_sheet_indices(&mut self.tables, insert_at);
-        self.meta.defined_names =
+        let shifted_names =
             names::shift_defined_name_scopes(self.meta.defined_names.as_deref(), insert_at)?;
+        let mut name_entries = names::parse_defined_names(shifted_names.as_deref())?;
+        let source_locals: Vec<names::DefinedNameEntry> = name_entries
+            .iter()
+            .filter(|entry| entry.local_sheet_id == Some(source))
+            .cloned()
+            .collect();
+        for mut local in source_locals {
+            if let Ok((rewritten, count)) =
+                rewrite_sheet_references(&local.formula, &source_name, &name)
+            {
+                if count > 0 {
+                    local.formula = rewritten;
+                }
+            }
+            local.local_sheet_id = Some(insert_at);
+            local.attrs.retain(|(k, _)| k != "localSheetId");
+            local
+                .attrs
+                .push(("localSheetId".to_owned(), insert_at.to_string()));
+            name_entries.push(local);
+        }
+        self.meta.defined_names = names::serialize_defined_names(&name_entries);
         shift_dirty_sheet_indices(&mut self.calc, insert_at);
         let source_array_anchors: Vec<(CellAddr, Option<CellAddr>)> = self
             .calc
@@ -800,8 +888,45 @@ impl Workbook {
                 "cannot delete the last worksheet in a workbook".to_owned(),
             ));
         }
+        let deleted_name = self.sheets[index].name.clone();
+        // Fail closed before deleting if any remaining worksheet formula or
+        // remaining defined name still references the deleted sheet, keeping
+        // `to_bytes()` guaranteed valid after `delete_sheet()`.
+        for (sheet_idx, sheet) in self.sheets.iter().enumerate() {
+            if sheet_idx == index {
+                continue;
+            }
+            for (addr, cell) in sheet.cells() {
+                if let Some(formula) = &cell.formula {
+                    if let Ok(refs) = scan_sheet_references(formula) {
+                        if refs
+                            .iter()
+                            .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                        {
+                            return Err(Error::Conflict(format!(
+                                "cannot delete worksheet {deleted_name:?}: referenced by sheet {:?} cell {addr}",
+                                sheet.name
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         let (updated_names, removed_names) =
             names::remove_defined_name_scope(self.meta.defined_names.as_deref(), index)?;
+        for entry in names::parse_defined_names(updated_names.as_deref())? {
+            if let Ok(refs) = scan_sheet_references(&entry.formula) {
+                if refs
+                    .iter()
+                    .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                {
+                    return Err(Error::Conflict(format!(
+                        "cannot delete worksheet {deleted_name:?}: referenced by defined name {:?}",
+                        entry.name
+                    )));
+                }
+            }
+        }
         self.sheets.remove(index);
         self.ensure_sheet_rule_vecs_len(self.sheets.len() + 1);
         self.data_validations.remove(index);
@@ -952,11 +1077,13 @@ impl Workbook {
     fn apply_grid_edit(&mut self, sheet_index: usize, edit: GridEdit) -> Result<()> {
         self.ensure_sheet_index(sheet_index)?;
         edit.validate()?;
-        // Work on a clone so any refusal (unsupported reference shape, grid
-        // overflow, untranslatable layout fragment) leaves the model untouched.
-        let mut candidate = self.clone();
+        // Work on a clone (without duplicating undo history) so any refusal
+        // leaves the model and undo stacks untouched.
+        let mut candidate = self.clone_without_undo();
         candidate.apply_grid_edit_inner(sheet_index, edit)?;
+        let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
+        self.undo = saved_undo;
         Ok(())
     }
 
@@ -1175,7 +1302,7 @@ impl Workbook {
             self.calc.mark_table(&table_name);
         }
         if let Some(rules) = self.data_validations.get_mut(sheet_index) {
-            validation::apply_grid_edit_to_validations(rules, edit)?;
+            validation::apply_grid_edit_to_validations(rules, &edited_name, edit)?;
             for &(old_data_end, col_start, col_end, count) in &expansion_bands {
                 expand_sqref_for_table_row(
                     rules.iter_mut().map(|r| &mut r.sqref),
@@ -1187,7 +1314,7 @@ impl Workbook {
             }
         }
         if let Some(rules) = self.conditional_formats.get_mut(sheet_index) {
-            conditional_format::apply_grid_edit_to_cf(rules, edit)?;
+            conditional_format::apply_grid_edit_to_cf(rules, &edited_name, edit)?;
             for &(old_data_end, col_start, col_end, count) in &expansion_bands {
                 expand_sqref_for_table_row(
                     rules.iter_mut().map(|r| &mut r.sqref),
@@ -1233,20 +1360,14 @@ impl Workbook {
                 )
             })
             .collect();
-        for ((_, name), formula) in &before_map {
-            let key = before_map
-                .iter()
-                .find(|((_, n), f)| n == name && *f == formula)
-                .map(|(k, _)| k);
-            if let Some(key) = key {
-                if after_map.get(key) != Some(formula) {
-                    self.calc.mark_name(name);
-                }
+        for (key, formula) in &before_map {
+            if after_map.get(key) != Some(formula) {
+                self.calc.mark_name(&key.1);
             }
         }
-        for (_, name) in after_map.keys() {
-            if !before_map.iter().any(|((_, n), _)| n == name) {
-                self.calc.mark_name(name);
+        for key in after_map.keys() {
+            if !before_map.contains_key(key) {
+                self.calc.mark_name(&key.1);
             }
         }
         let affected = recalc::grid_edit_affected_seeds(self, sheet_index, edit)?;
@@ -1509,6 +1630,7 @@ impl Workbook {
         let clean = self.calc.has_calculated
             && self.calc.dirty_cells.is_empty()
             && self.calc.dirty_names.is_empty()
+            && self.calc.dirty_tables.is_empty()
             && !self.calc.dirty_all;
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
@@ -1535,7 +1657,7 @@ impl Workbook {
         if !has_formulas {
             return Ok(CellValue::Empty);
         }
-        let mut clone = self.clone();
+        let mut clone = self.clone_without_undo();
         recalc::recalculate(&mut clone, RecalcMode::Full)?;
         if let Some(ghost) = clone.calc.spill.ghost_values.get(&(sheet_index, addr)) {
             return Ok(ghost.clone());
@@ -1867,7 +1989,8 @@ impl Workbook {
             }
             columns.push(TableColumn::new((offset + 1) as u32, col_name));
         }
-        let id = self.tables.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        let used_ids: std::collections::BTreeSet<u32> = self.tables.iter().map(|t| t.id).collect();
+        let id = table::allocate_next_u32_id(&used_ids, "table")?;
         let mut next_part = 1u32;
         let used_parts: std::collections::BTreeSet<&str> =
             self.tables.iter().map(|t| t.part.as_str()).collect();
@@ -1908,6 +2031,8 @@ impl Workbook {
             header_row_count,
             totals_row_count,
             auto_filter_ref,
+            auto_filter_inner_xml: None,
+            table_style_info_xml: None,
             columns,
             part,
             rel_id,
@@ -2063,6 +2188,19 @@ impl Workbook {
             let old_data_end = self.tables[pos].end.row();
             let col_start = self.tables[pos].start.column();
             let col_end = self.tables[pos].end.column();
+            // Refuse to absorb/overwrite already-occupied cells beneath a
+            // table without a totals row (protects standalone summary formulas
+            // from turning into accidental self-references).
+            for col in col_start..=col_end {
+                let target = CellAddr::new(next_row, col)?;
+                if let Some(existing) = self.cell(sheet_index, target) {
+                    if existing.formula.is_some() || !existing.value.is_empty() {
+                        return Err(Error::Conflict(format!(
+                            "cannot expand table {table_name:?} into occupied cell {target}"
+                        )));
+                    }
+                }
+            }
             let new_end = CellAddr::new(next_row, col_end)?;
             let mut candidate = self.tables.clone();
             candidate[pos].end = new_end;
@@ -2119,6 +2257,16 @@ impl Workbook {
             }
             if let Some(Some(formula)) = calc_formulas.get(offset) {
                 self.set_formula(sheet_index, addr, formula)?;
+            } else {
+                // Route empty/omitted cells through validation so `allow_blank = false`
+                // with `Stop` blocks appending an incomplete row atomically.
+                let check = self.validate_cell_input(sheet_index, addr, &CellValue::Empty)?;
+                if let ValidationResult::Rejected(diag) = check {
+                    return Err(Error::Conflict(format!(
+                        "table {table_name:?} row {new_row} cell {addr}: {}",
+                        diag.message
+                    )));
+                }
             }
         }
         self.drop_caches_on_save = true;
@@ -2261,6 +2409,7 @@ impl Workbook {
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         let snapshot = WorkbookSnapshot::capture(self);
+        let saved_undo = self.undo.clone();
         match operation(self) {
             Ok(value) => {
                 self.undo.push_checkpoint(label.to_owned(), snapshot);
@@ -2268,6 +2417,7 @@ impl Workbook {
             }
             Err(error) => {
                 snapshot.restore(self);
+                self.undo = saved_undo;
                 Err(error)
             }
         }
@@ -2384,7 +2534,7 @@ impl Workbook {
                 }
             }
         }
-        let mut candidate = self.clone();
+        let mut candidate = self.clone_without_undo();
         let mut dirty: Vec<CellAddr> = Vec::new();
         // Clear destination cells whose corresponding source cell is blank,
         // walking only rows/cells that actually exist in the destination.
@@ -2476,7 +2626,9 @@ impl Workbook {
         }
         candidate.drop_caches_on_save = true;
         candidate.full_calc_on_load = true;
+        let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
+        self.undo = saved_undo;
         Ok(())
     }
 

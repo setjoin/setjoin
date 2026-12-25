@@ -27,11 +27,13 @@
 //! - cell formats preserved by style index; append-only settable formats cover
 //!   number formats, bold/italic/underline font attributes, font name/size/colour,
 //!   solid RGB fills, horizontal/vertical alignment and wrap text;
-//! - workbook-scoped defined names, preserved verbatim except that grid edits
-//!   translate their explicitly sheet-qualified references and the explicit
-//!   name API rewrites the fragment; unqualified (sheet-relative) defined-name
-//!   references refuse grid edits and resolve against the calling sheet during
-//!   evaluation; sheet-scoped names remain outside the profile;
+//! - workbook-scoped and worksheet-scoped (`localSheetId`) defined names;
+//!   grid edits translate qualified references and sheet-scoped unqualified
+//!   references, while workbook-scoped unqualified references refuse grid edits;
+//! - structured tables (`xl/tables/tableN.xml`), structured references
+//!   (`Table1[Col]`, `[@Col]`, `[#Headers]`, `[#Data]`, `[#Totals]`, `[#All]`),
+//!   data validations, conditional formatting rules (with `<dxfs>` styles),
+//!   and bounded atomic undo/redo snapshots;
 //! - layout elements (`sheetPr`, `sheetViews`, `sheetFormatPr`, `cols`,
 //!   `mergeCells`, `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`)
 //!   and row attributes, preserved verbatim except that grid edits translate
@@ -39,11 +41,11 @@
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!
-//! VBA/macros, external links, charts/drawings/pictures/OLE/controls, tables,
-//! pivot tables, comments, conditional formatting, data validation, autofilters,
-//! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external/
-//! structured formula references, shared/array formulas, ISO `t="d"` cells,
-//! the 1904 date system and sheet-scoped defined names are refused.
+//! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
+//! pivot tables, comments, worksheet-level autofilters outside tables,
+//! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
+//! formula references, shared/dataTable formulas, ISO `t="d"` cells and the
+//! 1904 date system are refused.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or

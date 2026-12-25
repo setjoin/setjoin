@@ -2282,6 +2282,55 @@ fn evaluate_call(
             }
             return fallback.scalar().unwrap_or_else(Value::Error);
         }
+        "SUBTOTAL" => {
+            if args.len() < 2 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let code_val = evaluate_expr(&args[0], sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&code_val) {
+                return Value::error(ERR_CYCLE);
+            }
+            let code = match code_val.coerce_number() {
+                Ok(n) if n.is_finite() && n.fract() == 0.0 => n as i64,
+                Ok(_) => return Value::error(ERR_VALUE),
+                Err(lit) => return Value::Error(lit),
+            };
+            let (exclude_hidden, base_fn) = match code {
+                1 => (false, "AVERAGE"),
+                2 => (false, "COUNT"),
+                3 => (false, "COUNTA"),
+                4 => (false, "MAX"),
+                5 => (false, "MIN"),
+                9 => (false, "SUM"),
+                101 => (true, "AVERAGE"),
+                102 => (true, "COUNT"),
+                103 => (true, "COUNTA"),
+                104 => (true, "MAX"),
+                105 => (true, "MIN"),
+                109 => (true, "SUM"),
+                _ => return Value::error(ERR_VALUE),
+            };
+            let mut filtered_args = Vec::with_capacity(args.len() - 1);
+            for arg in &args[1..] {
+                let evaluated = evaluate_expr(arg, sheet_index, ctx, depth + 1);
+                if ctx.truncated {
+                    return Value::error(ERR_VALUE);
+                }
+                if contains_cycle_error(&evaluated) {
+                    return Value::error(ERR_CYCLE);
+                }
+                let val = if exclude_hidden {
+                    filter_hidden_rows_from_value(evaluated, ctx.workbook)
+                } else {
+                    evaluated
+                };
+                filtered_args.push(val);
+            }
+            return evaluate_function(base_fn, filtered_args, ctx);
+        }
         "ISERROR" | "ISNA" => {
             if args.len() != 1 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
@@ -3182,11 +3231,75 @@ pub(crate) fn parse_defined_name_expressions(
     parsed
 }
 
-/// Build an overlay seeded with currently cached/effective values of formula
-/// cells so validation/conditional-formatting predicates observe current values.
+/// True when a preserved `<row ...>` start tag marks the row as hidden.
+fn row_is_hidden(open: &str) -> bool {
+    let lower = open.to_ascii_lowercase();
+    lower.contains("hidden=\"1\"")
+        || lower.contains("hidden=\"true\"")
+        || lower.contains("hidden='1'")
+        || lower.contains("hidden='true'")
+}
+
+/// Remove values originating on hidden rows for `SUBTOTAL(10x, ...)`.
+fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
+    match value {
+        Value::RangeRef { items, origin } => {
+            let Some(sheet) = workbook.sheet(origin.sheet) else {
+                return Value::RangeRef { items, origin };
+            };
+            let row_count = origin.row_end.saturating_sub(origin.row_start) + 1;
+            let col_count = origin.column_end.saturating_sub(origin.column_start) + 1;
+            let dense_len = (row_count as usize).saturating_mul(col_count as usize);
+            if items.len() == dense_len {
+                let cols = col_count as usize;
+                let mut kept = Vec::with_capacity(items.len());
+                for (idx, item) in items.into_iter().enumerate() {
+                    let row_num = origin.row_start + (idx / cols) as u32;
+                    let hidden = sheet
+                        .rows
+                        .get(&row_num)
+                        .is_some_and(|r| row_is_hidden(&r.open));
+                    if !hidden {
+                        kept.push(item);
+                    }
+                }
+                return Value::Range(kept);
+            }
+            // Sparse range: walk matching row/cell coordinates in exact order.
+            let mut kept = Vec::with_capacity(items.len());
+            let mut iter = items.into_iter();
+            for (_row_num, row) in sheet.rows.range(origin.row_start..=origin.row_end) {
+                let hidden = row_is_hidden(&row.open);
+                for _ in row.cells.range(origin.column_start..=origin.column_end) {
+                    if let Some(item) = iter.next() {
+                        if !hidden {
+                            kept.push(item);
+                        }
+                    }
+                }
+            }
+            // Preserve any remaining spilled items appended after authored cells.
+            kept.extend(iter);
+            Value::Range(kept)
+        }
+        other => other,
+    }
+}
+
+/// True when `workbook` has valid, up-to-date calculated caches and spill state.
+fn is_clean_calc_state(workbook: &Workbook) -> bool {
+    workbook.calc.has_calculated
+        && workbook.calc.dirty_cells.is_empty()
+        && workbook.calc.dirty_names.is_empty()
+        && workbook.calc.dirty_tables.is_empty()
+        && !workbook.calc.dirty_all
+}
+
+/// Build an overlay seeded with valid calculated caches AND live spilled ghost
+/// values. Only called after ensuring `is_clean_calc_state(workbook)`.
 fn build_effective_overlay(workbook: &Workbook) -> ResultOverlay {
     let mut overlay = ResultOverlay::new();
-    if workbook.calc.has_calculated {
+    if is_clean_calc_state(workbook) {
         for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
             for (addr, cell) in sheet.cells() {
                 if cell.formula.is_some() {
@@ -3196,8 +3309,30 @@ fn build_effective_overlay(workbook: &Workbook) -> ResultOverlay {
                 }
             }
         }
+        for (&key, value) in &workbook.calc.spill.ghost_values {
+            overlay.insert(key, value.clone());
+        }
     }
     overlay
+}
+
+/// Ensure a clean workbook view for CF/DV evaluation without trusting stale `<v>` caches.
+pub(crate) fn fresh_eval_workbook(
+    workbook: &Workbook,
+) -> crate::error::Result<std::borrow::Cow<'_, Workbook>> {
+    if is_clean_calc_state(workbook) {
+        return Ok(std::borrow::Cow::Borrowed(workbook));
+    }
+    let has_formulas = workbook
+        .sheets
+        .iter()
+        .any(|sheet| sheet.cells().any(|(_, c)| c.formula.is_some()));
+    if !has_formulas {
+        return Ok(std::borrow::Cow::Borrowed(workbook));
+    }
+    let mut clone = workbook.clone_without_undo();
+    crate::recalc::recalculate(&mut clone, crate::recalc::RecalcMode::Full)?;
+    Ok(std::borrow::Cow::Owned(clone))
 }
 
 /// Evaluate a standalone formula/expression against a workbook (used by data
@@ -3212,26 +3347,26 @@ pub(crate) fn evaluate_formula_text(
         Ok(expr) => expr,
         Err(_) => return Ok(CellValue::Error(ERR_VALUE.to_owned())),
     };
+    let effective = fresh_eval_workbook(workbook)?;
+    let wb = effective.as_ref();
     let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(workbook.meta.defined_names.as_deref())?
+        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
             .into_iter()
             .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
             .collect();
     let names = parse_defined_name_expressions(&defs);
-    let overlay = build_effective_overlay(workbook);
-    let empty_spills = BTreeMap::new();
-    let empty_blocked = BTreeMap::new();
+    let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
         MAX_EVAL_VALUE_ELEMENTS,
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
-        workbook,
+        workbook: wb,
         names: &names,
         overlay: &overlay,
-        spill_ranges: &empty_spills,
-        blocked_spills: &empty_blocked,
+        spill_ranges: &wb.calc.spill.ranges,
+        blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),
         boundary_overflow: None,
         name_stack: Vec::new(),
@@ -3261,26 +3396,26 @@ pub(crate) fn evaluate_list_source(
         Ok(expr) => expr,
         Err(_) => return Ok(Vec::new()),
     };
+    let effective = fresh_eval_workbook(workbook)?;
+    let wb = effective.as_ref();
     let defs: Vec<(Option<usize>, String, String)> =
-        crate::names::parse_defined_names(workbook.meta.defined_names.as_deref())?
+        crate::names::parse_defined_names(wb.meta.defined_names.as_deref())?
             .into_iter()
             .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
             .collect();
     let names = parse_defined_name_expressions(&defs);
-    let overlay = build_effective_overlay(workbook);
-    let empty_spills = BTreeMap::new();
-    let empty_blocked = BTreeMap::new();
+    let overlay = build_effective_overlay(wb);
     let mut budget = EvalBudget::with_limits(
         EVAL_WORK_BUDGET,
         MAX_EVAL_VALUE_ELEMENTS,
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
-        workbook,
+        workbook: wb,
         names: &names,
         overlay: &overlay,
-        spill_ranges: &empty_spills,
-        blocked_spills: &empty_blocked,
+        spill_ranges: &wb.calc.spill.ranges,
+        blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),
         boundary_overflow: None,
         name_stack: Vec::new(),
@@ -3296,13 +3431,13 @@ pub(crate) fn evaluate_list_source(
         ));
     }
     let mut items = Vec::new();
-    let push_scalar = |v: Value, out: &mut Vec<String>| match v {
-        Value::Empty => {}
-        Value::Text(s) => out.push(s),
-        Value::Number(n) => out.push(format_number(n)),
-        Value::Bool(b) => out.push(if b { "TRUE" } else { "FALSE" }.to_owned()),
-        Value::Error(e) => out.push(e),
-        Value::Reference(_) | Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } => {}
+    let push_scalar = |v: Value, out: &mut Vec<String>| match finalize_value(v) {
+        CellValue::Empty => {}
+        CellValue::Text(s) => out.push(s),
+        CellValue::Number(n) => out.push(format_number(n)),
+        CellValue::Date(d) => out.push(format_number(d.serial())),
+        CellValue::Boolean(b) => out.push(if b { "TRUE" } else { "FALSE" }.to_owned()),
+        CellValue::Error(e) => out.push(e),
     };
     match value {
         Value::Range(values) | Value::RangeRef { items: values, .. } => {

@@ -12,7 +12,10 @@ use crate::error::{Error, Result};
 use crate::eval;
 use crate::format::{CellFormat, Rgb};
 use crate::model::Workbook;
-use crate::validation::{apply_grid_edit_to_sqref, format_sqref, parse_sqref};
+use crate::validation::{
+    apply_grid_edit_to_sqref, format_sqref, parse_sqref, shift_rule_formula_for_cell,
+    translate_rule_formula_for_grid_edit, MAX_SQREF_RANGES_PER_RULE, MAX_SQREF_RANGES_PER_SHEET,
+};
 use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, MAIN_NS};
 
@@ -171,6 +174,11 @@ impl ConditionalFormatRule {
                 "conditionalFormatting must specify at least one sqref range".to_owned(),
             ));
         }
+        if self.sqref.len() > MAX_SQREF_RANGES_PER_RULE {
+            return Err(Error::LimitExceeded(format!(
+                "conditionalFormatting exceeds {MAX_SQREF_RANGES_PER_RULE} sqref ranges"
+            )));
+        }
         for (start, end) in &self.sqref {
             if start.row() > end.row() || start.column() > end.column() {
                 return Err(Error::Invalid(
@@ -327,12 +335,12 @@ fn cell_matches_rule(
             })
         }
         CfRuleKind::Expression { formula } => {
-            let result = eval::evaluate_formula_text(
-                workbook,
-                sheet_index,
-                Some(addr),
-                formula.trim().trim_start_matches('='),
-            )?;
+            let raw = formula.trim().trim_start_matches('=');
+            let shifted = match rule.sqref.first() {
+                Some(&(anchor, _)) => shift_rule_formula_for_cell(raw, anchor, addr),
+                None => raw.to_owned(),
+            };
+            let result = eval::evaluate_formula_text(workbook, sheet_index, Some(addr), &shifted)?;
             Ok(match result {
                 CellValue::Boolean(b) => b,
                 CellValue::Number(n) => n != 0.0,
@@ -376,12 +384,14 @@ pub(crate) fn evaluate_conditional_formatting(
         return Ok(effective);
     }
     matching.sort_by_key(|rule| (rule.priority, rule.id));
-    let value = workbook
+    let effective_wb = eval::fresh_eval_workbook(workbook)?;
+    let wb = effective_wb.as_ref();
+    let value = wb
         .effective_value(sheet_index, addr)
         .cloned()
         .unwrap_or(CellValue::Empty);
     for rule in matching {
-        if cell_matches_rule(workbook, sheet_index, addr, &value, rule)? {
+        if cell_matches_rule(wb, sheet_index, addr, &value, rule)? {
             effective.resolved_style.merge_lower_priority(&rule.style);
             effective.matched_rules.push(AppliedCfRule {
                 rule_id: rule.id,
@@ -398,11 +408,14 @@ pub(crate) fn evaluate_conditional_formatting(
     Ok(effective)
 }
 
-/// Parse one `<conditionalFormatting sqref="...">` element.
+/// Parse one `<conditionalFormatting sqref="...">` element, enforcing cumulative
+/// per-sheet rule and `sqref` rectangle bounds.
 pub(crate) fn parse_conditional_formatting(
     container: Node<'_, '_>,
     part: &str,
     next_id: &mut u32,
+    existing_rules: usize,
+    total_sqref: &mut usize,
 ) -> Result<Vec<ConditionalFormatRule>> {
     let sqref_text = attr_value(container, "sqref")
         .ok_or_else(|| Error::Invalid(format!("{part}: conditionalFormatting missing sqref")))?;
@@ -413,6 +426,17 @@ pub(crate) fn parse_conditional_formatting(
             return Err(Error::Unsupported(format!(
                 "{part}: unsupported conditionalFormatting child <{}>",
                 child.tag_name().name()
+            )));
+        }
+        if existing_rules.saturating_add(rules.len()) >= MAX_CF_RULES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "{part}: exceeds {MAX_CF_RULES_PER_SHEET} conditional formatting rules"
+            )));
+        }
+        *total_sqref = total_sqref.saturating_add(sqref.len());
+        if *total_sqref > MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "{part}: conditionalFormatting exceeds {MAX_SQREF_RANGES_PER_SHEET} total sqref ranges"
             )));
         }
         let kind_attr = attr_value(child, "type")
@@ -559,15 +583,31 @@ pub(crate) fn serialize_conditional_formatting(rules: &[ConditionalFormatRule]) 
     out
 }
 
-/// Update conditional formatting rules for a structural grid edit.
+/// Update conditional formatting rules for a structural grid edit (translating
+/// both `sqref` ranges and rule formulas).
 pub(crate) fn apply_grid_edit_to_cf(
     rules: &mut Vec<ConditionalFormatRule>,
+    sheet_name: &str,
     edit: crate::grid::GridEdit,
 ) -> Result<()> {
     let mut keep = Vec::with_capacity(rules.len());
     for mut rule in std::mem::take(rules) {
         rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
         if !rule.sqref.is_empty() {
+            match &mut rule.kind {
+                CfRuleKind::Expression { formula } => {
+                    *formula = translate_rule_formula_for_grid_edit(formula, sheet_name, edit);
+                }
+                CfRuleKind::CellIs { formulas, .. } => {
+                    for f in formulas.iter_mut() {
+                        *f = translate_rule_formula_for_grid_edit(f, sheet_name, edit);
+                    }
+                }
+                CfRuleKind::ContainsText { .. }
+                | CfRuleKind::NotContainsText { .. }
+                | CfRuleKind::BeginsWith { .. }
+                | CfRuleKind::EndsWith { .. } => {}
+            }
             keep.push(rule);
         }
     }
@@ -604,11 +644,13 @@ mod tests {
         let doc = parse_xml(&wrapped, "test").expect("parse");
         let node = doc.root_element().first_element_child().expect("cf");
         let mut next_id = 1;
-        let parsed = parse_conditional_formatting(node, "test", &mut next_id).expect("rules");
+        let mut total_sqref = 0usize;
+        let parsed = parse_conditional_formatting(node, "test", &mut next_id, 0, &mut total_sqref)
+            .expect("rules");
         assert_eq!(parsed, vec![rule]);
 
         let mut rules = parsed;
-        apply_grid_edit_to_cf(&mut rules, GridEdit::InsertRows { at: 3, count: 1 })
+        apply_grid_edit_to_cf(&mut rules, "S1", GridEdit::InsertRows { at: 3, count: 1 })
             .expect("insert");
         assert_eq!(rules[0].sqref, vec![(a1("C2"), a1("C6"))]);
     }
