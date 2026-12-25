@@ -13,12 +13,31 @@ use flate2::read::ZlibDecoder;
 use setjoin_office_docx::mail_merge::{Cell, DataRow};
 use setjoin_office_docx::review::{Attribution, ReviewDocument};
 use setjoin_office_docx::{
-    apply_user_draft_edit, generate_batch, parse_csv, retry_failed_rows, BatchConfigError,
-    BatchError, BatchGenerationConfig, BatchOutputLimits, BatchRowError, BatchRowStatus,
-    CsvOptions, Document, DraftUserEdit, FieldMapping, MailMergeAttachment,
-    MailMergeAttachmentSpec, MailMergeDraft, MailMergeTemplate, MarkupOptions, MergeMapping,
-    PdfMarkupMode, RowDiagnostic, SourceEncoding,
+    apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, parse_csv,
+    retry_failed_rows, BatchConfigError, BatchError, BatchGenerationConfig, BatchOutputLimits,
+    BatchRowError, BatchRowStatus, CsvOptions, Document, DraftUserEdit, FieldMapping,
+    MailMergeAttachment, MailMergeAttachmentSpec, MailMergeDraft, MailMergeTemplate, MarkupOptions,
+    MergeMapping, PdfMarkupMode, RowDiagnostic, SourceEncoding,
 };
+
+fn cfg_for(
+    subject_template: impl Into<String>,
+    body_mapping: MergeMapping,
+    table: &setjoin_office_docx::DataTable,
+) -> BatchGenerationConfig {
+    let mut cfg = BatchGenerationConfig::new(subject_template, body_mapping);
+    cfg.expected_source_content_sha256 = compute_data_table_content_sha256(table);
+    cfg
+}
+
+fn pin_table(
+    cfg: &BatchGenerationConfig,
+    table: &setjoin_office_docx::DataTable,
+) -> BatchGenerationConfig {
+    let mut pinned = cfg.clone();
+    pinned.expected_source_content_sha256 = compute_data_table_content_sha256(table);
+    pinned
+}
 
 fn make_docx_from_body(body_xml: &str) -> Vec<u8> {
     support::package_with_body(body_xml)
@@ -115,8 +134,11 @@ fn one_row_generates_one_independent_docx_cleancopy_pdf_and_draft_with_binding()
     let schedule_bytes = b"Synthetic schedule v1 (2024-06-15)".to_vec();
     let cover_bytes = b"Synthetic cover v1".to_vec();
 
-    let mut config =
-        BatchGenerationConfig::new("Invoice {{invoice}} for {{name}}", sample_body_mapping());
+    let mut config = cfg_for(
+        "Invoice {{invoice}} for {{name}}",
+        sample_body_mapping(),
+        &table,
+    );
     config.expected_template_sha256 = Some(template.template_sha256().to_string());
     config.expected_data_source_sha256 = Some(table.version.as_str().to_string());
     config.common_attachments.push(
@@ -263,7 +285,7 @@ fn review_template_cleancopy_pdf_and_docx_never_leak_revisions_or_comments() {
     let template = MailMergeTemplate::from_review_document(&review).expect("review template");
     let csv = b"email,Name,Invoice,Date\nalice@example.com,Alice,INV-900,2024-06-15\n";
     let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let config = BatchGenerationConfig::new("Notice {{invoice}}", sample_body_mapping());
+    let config = cfg_for("Notice {{invoice}}", sample_body_mapping(), &table);
 
     let batch = generate_batch(&template, &table, &config, &BTreeMap::new()).expect("batch");
     assert_eq!(batch.generated_count(), 1);
@@ -309,7 +331,7 @@ fn review_template_cleancopy_pdf_and_docx_never_leak_revisions_or_comments() {
     }
 
     // Requesting WithMarkup MUST fail closed.
-    let mut markup_cfg = BatchGenerationConfig::new("Notice {{invoice}}", sample_body_mapping());
+    let mut markup_cfg = cfg_for("Notice {{invoice}}", sample_body_mapping(), &table);
     markup_cfg.pdf_options.markup_mode = PdfMarkupMode::WithMarkup(MarkupOptions::all());
     let err = generate_batch(&template, &table, &markup_cfg, &BTreeMap::new()).unwrap_err();
     assert_eq!(
@@ -325,7 +347,7 @@ fn drift_mismatches_and_bad_rows_fail_closed() {
     let table = sample_csv_table();
 
     // Template version drift.
-    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     cfg.expected_template_sha256 = Some("0".repeat(64));
     assert!(matches!(
         generate_batch(&template, &table, &cfg, &BTreeMap::new()),
@@ -333,7 +355,7 @@ fn drift_mismatches_and_bad_rows_fail_closed() {
     ));
 
     // Data source version drift.
-    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     cfg.expected_data_source_sha256 = Some("f".repeat(64));
     assert!(matches!(
         generate_batch(&template, &table, &cfg, &BTreeMap::new()),
@@ -349,7 +371,7 @@ good@example.com,Dup,INV-4,2024-06-15,ok\n\
 badatt@example.com,BadAtt,INV-5,2024-06-15,missing_key\n";
     let bad_table =
         parse_csv(bad_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &bad_table);
     cfg.attachment_column = Some("Attachment".to_string());
     cfg.attachment_catalog.insert(
         "ok".to_string(),
@@ -391,8 +413,11 @@ badatt@example.com,BadAtt,INV-5,2024-06-15,missing_key\n";
     let one_csv = b"email,Name,Invoice,Date\na@example.com,Alice,INV-1,2024-06-15\n";
     let one_table =
         parse_csv(one_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let cfg_missing =
-        BatchGenerationConfig::new("Subj {{unknown_subj_field}}", sample_body_mapping());
+    let cfg_missing = cfg_for(
+        "Subj {{unknown_subj_field}}",
+        sample_body_mapping(),
+        &one_table,
+    );
     let missing_batch =
         generate_batch(&tpl_extra, &one_table, &cfg_missing, &BTreeMap::new()).expect("batch");
     assert_eq!(missing_batch.failed_count(), 1);
@@ -411,7 +436,7 @@ badatt@example.com,BadAtt,INV-5,2024-06-15,missing_key\n";
     let nl_csv = b"email,Name,Invoice,Date\na@example.com,\"Alice\nInjected\",INV-1,2024-06-15\n";
     let nl_table =
         parse_csv(nl_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let nl_cfg = BatchGenerationConfig::new("Hi {{name}}", sample_body_mapping());
+    let nl_cfg = cfg_for("Hi {{name}}", sample_body_mapping(), &nl_table);
     let nl_batch = generate_batch(&template, &nl_table, &nl_cfg, &BTreeMap::new()).expect("batch");
     assert_eq!(nl_batch.failed_count(), 1);
     assert!(matches!(
@@ -430,7 +455,7 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
     let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
 
     let ok_bytes = b"OK attachment".to_vec();
-    let mut cfg = BatchGenerationConfig::new("Invoice {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Invoice {{invoice}}", sample_body_mapping(), &table);
     cfg.attachment_column = Some("Attachment".to_string());
     cfg.attachment_catalog.insert(
         "ok".to_string(),
@@ -710,7 +735,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
         r#"    <w:p><w:r><w:t xml:space="preserve">Hi {{</w:t></w:r><w:r><w:t xml:space="preserve">name}}!</w:t></w:r></w:p>"#,
     );
     let tpl_uniform = MailMergeTemplate::from_docx_bytes(&cross_uniform).expect("uniform tpl");
-    let cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     let ok = generate_batch(&tpl_uniform, &table, &cfg, &BTreeMap::new()).expect("ok");
     assert_eq!(ok.generated_count(), 2);
     let doc = Document::open(&ok.rows[0].item.as_ref().unwrap().docx.bytes).expect("reopen");
@@ -732,8 +757,13 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
     let inject_csv = b"email,Name,Invoice,Date\na@example.com,{{invoice}},INV-77,2024-06-15\n";
     let inject_table =
         parse_csv(inject_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let inject_res =
-        generate_batch(&tpl_uniform, &inject_table, &cfg, &BTreeMap::new()).expect("ok");
+    let inject_res = generate_batch(
+        &tpl_uniform,
+        &inject_table,
+        &pin_table(&cfg, &inject_table),
+        &BTreeMap::new(),
+    )
+    .expect("ok");
     assert_eq!(
         inject_res.rows[0].item.as_ref().unwrap().draft.body_text,
         "Hello {{invoice}}, invoice INV-77 dated 2024-06-15 is ready."
@@ -746,7 +776,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
     );
 
     // Row count limit.
-    let mut row_limit_cfg = BatchGenerationConfig::new("Subj", sample_body_mapping());
+    let mut row_limit_cfg = cfg_for("Subj", sample_body_mapping(), &table);
     row_limit_cfg.limits = BatchOutputLimits {
         max_rows: 1,
         ..BatchOutputLimits::default()
@@ -757,7 +787,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
     ));
 
     // Per-row byte limit.
-    let mut per_row_cfg = BatchGenerationConfig::new("Subj", sample_body_mapping());
+    let mut per_row_cfg = cfg_for("Subj", sample_body_mapping(), &table);
     per_row_cfg.limits.max_artifact_bytes_per_row = 100;
     let per_row_res =
         generate_batch(&tpl_uniform, &table, &per_row_cfg, &BTreeMap::new()).expect("batch");
@@ -772,7 +802,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
         + ok.rows[0].item.as_ref().unwrap().pdf.bytes.len()
         + ok.rows[0].item.as_ref().unwrap().draft.subject.len()
         + ok.rows[0].item.as_ref().unwrap().draft.body_text.len();
-    let mut total_cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut total_cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     total_cfg.limits.max_total_batch_bytes = row0_size;
     let total_res =
         generate_batch(&tpl_uniform, &table, &total_cfg, &BTreeMap::new()).expect("batch");
@@ -784,7 +814,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
     ));
 
     // Duplicate attachment filename and missing attachment column and attachment limit.
-    let mut dup_att_cfg = BatchGenerationConfig::new("Subj", sample_body_mapping());
+    let mut dup_att_cfg = cfg_for("Subj", sample_body_mapping(), &table);
     dup_att_cfg
         .common_attachments
         .push(MailMergeAttachmentSpec::from_bytes(
@@ -807,7 +837,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
         [BatchRowError::InvalidAttachment { .. }]
     ));
 
-    let mut missing_col_cfg = BatchGenerationConfig::new("Subj", sample_body_mapping());
+    let mut missing_col_cfg = cfg_for("Subj", sample_body_mapping(), &table);
     missing_col_cfg.attachment_column = Some("NoSuchCol".to_string());
     let missing_col_res =
         generate_batch(&tpl_uniform, &table, &missing_col_cfg, &BTreeMap::new()).expect("batch");
@@ -816,7 +846,7 @@ fn output_budgets_cross_run_placeholders_and_attachment_edge_cases() {
         [BatchRowError::InvalidAttachment { .. }]
     ));
 
-    let mut max_att_cfg = BatchGenerationConfig::new("Subj", sample_body_mapping());
+    let mut max_att_cfg = cfg_for("Subj", sample_body_mapping(), &table);
     max_att_cfg
         .common_attachments
         .push(MailMergeAttachmentSpec::from_bytes(
@@ -884,7 +914,7 @@ alice@example.com,Alice,INV-1,2024-06-15,\"a, ,b\"\n\
 bob@example.com,Bob,INV-2,2024-06-15,dup\n";
     let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
 
-    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     cfg.common_attachments
         .push(MailMergeAttachmentSpec::from_bytes(
             "shared.txt",
@@ -931,10 +961,20 @@ bob@example.com,Bob,INV-2,2024-06-15,dup\n";
         Err(BatchError::RowBindingMismatch { .. })
     ));
 
-    // SkippedUserModified without item stays SkippedUserModified when all rows match.
-    let mut skipped_prev = batch.clone();
-    skipped_prev.rows[0].status = BatchRowStatus::SkippedUserModified;
-    skipped_prev.rows[0].item = None;
+    // SkippedUserModified without item but WITH existing artifact_digests entry fails closed.
+    let mut skipped_contradictory = batch.clone();
+    skipped_contradictory.rows[0].status = BatchRowStatus::SkippedUserModified;
+    skipped_contradictory.rows[0].item = None;
+    assert!(matches!(
+        retry_failed_rows(&skipped_contradictory, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // SkippedUserModified without item AND without artifact_digests entry stays skipped.
+    let mut skipped_prev = skipped_contradictory;
+    skipped_prev
+        .artifact_digests
+        .remove(&skipped_prev.rows[0].row_index);
     let retried = retry_failed_rows(&skipped_prev, &template, &table, &cfg).expect("retry");
     assert_eq!(retried.rows[0].status, BatchRowStatus::SkippedUserModified);
     assert!(retried.rows[0].item.is_none());
@@ -949,7 +989,13 @@ bob@example.com,Bob,INV-2,2024-06-15,dup\n";
 alice@example.com,\"Line1\r\nLine2\rLine3\",INV-1,2024-06-15,a\n";
     let crlf_table =
         parse_csv(crlf_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("crlf csv");
-    let r_batch = generate_batch(&r_tpl, &crlf_table, &cfg, &BTreeMap::new()).expect("r batch");
+    let r_batch = generate_batch(
+        &r_tpl,
+        &crlf_table,
+        &pin_table(&cfg, &crlf_table),
+        &BTreeMap::new(),
+    )
+    .expect("r batch");
     assert_eq!(r_batch.generated_count(), 1);
     let reopened = Document::open(&r_batch.rows[0].item.as_ref().unwrap().docx.bytes).expect("doc");
     assert_eq!(
@@ -961,7 +1007,7 @@ alice@example.com,\"Line1\r\nLine2\rLine3\",INV-1,2024-06-15,a\n";
 #[test]
 fn split_opening_brace_runs_cover_all_four_shapes() {
     let table = sample_csv_table();
-    let cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
 
     // (1) Uniform runs: "Hi {" + "{name}}!"
     let s1 = make_docx_from_body(
@@ -1019,7 +1065,7 @@ fn repeated_placeholder_amplification_fails_closed_before_allocation() {
     // Subject template amplification exceeding per-row byte budget.
     let repeated_subject = "{{name}}".repeat(32);
     let tpl = MailMergeTemplate::from_docx_bytes(&sample_template_docx()).expect("tpl");
-    let mut subj_cfg = BatchGenerationConfig::new(repeated_subject, sample_body_mapping());
+    let mut subj_cfg = cfg_for(repeated_subject, sample_body_mapping(), &table);
     subj_cfg.limits.max_artifact_bytes_per_row = 64 * 1024;
     let subj_res = generate_batch(&tpl, &table, &subj_cfg, &BTreeMap::new()).expect("batch");
     assert_eq!(subj_res.failed_count(), 1);
@@ -1029,7 +1075,7 @@ fn repeated_placeholder_amplification_fails_closed_before_allocation() {
     ));
 
     // Preview body alone exceeding per-row byte budget short-circuits before DOCX/PDF.
-    let mut body_cfg = BatchGenerationConfig::new("Ok", sample_body_mapping());
+    let mut body_cfg = cfg_for("Ok", sample_body_mapping(), &table);
     body_cfg.limits.max_artifact_bytes_per_row = 1024;
     let body_res = generate_batch(&tpl, &table, &body_cfg, &BTreeMap::new()).expect("batch");
     assert_eq!(body_res.failed_count(), 1);
@@ -1044,7 +1090,7 @@ fn repeated_placeholder_amplification_fails_closed_before_allocation() {
         r#"    <w:p><w:r><w:t xml:space="preserve">{repeated_para}</w:t></w:r></w:p>"#
     ));
     let big_tpl = MailMergeTemplate::from_docx_bytes(&big_docx).expect("big docx tpl");
-    let big_cfg = BatchGenerationConfig::new("Ok", sample_body_mapping());
+    let big_cfg = cfg_for("Ok", sample_body_mapping(), &table);
     let big_res = generate_batch(&big_tpl, &table, &big_cfg, &BTreeMap::new()).expect("batch");
     assert_eq!(big_res.failed_count(), 1);
     assert!(matches!(
@@ -1071,7 +1117,7 @@ fn v3_retry_and_existing_draft_binding_hardening() {
 alice@example.com,Alice,INV-1,2024-06-15,ok\n\
 bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
     let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
-    let mut cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
     cfg.attachment_column = Some("Attachment".to_string());
     cfg.attachment_catalog.insert(
         "ok".to_string(),
@@ -1204,5 +1250,77 @@ bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
     assert!(matches!(
         generate_batch(&template, &table, &tight_att_cfg, &ex),
         Err(BatchError::OutputBudgetExceeded { .. })
+    ));
+}
+
+#[test]
+fn v4_source_content_draft_tamper_and_config_binding_hardening() {
+    let tpl_bytes = sample_template_docx();
+    let template = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
+    let csv = b"email,Name,Invoice,Date,Attachment\n\
+alice@example.com,Alice,INV-1,2024-06-15,ok\n\
+bob@example.com,Bob,INV-2,2024-06-15,missing_ref\n";
+    let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
+    let mut cfg = cfg_for("Subj {{invoice}}", sample_body_mapping(), &table);
+    cfg.attachment_column = Some("Attachment".to_string());
+    cfg.attachment_catalog.insert(
+        "ok".to_string(),
+        MailMergeAttachmentSpec::from_bytes("ok.txt", "text/plain", b"ok".to_vec()),
+    );
+
+    // P1 #1: mutated cell BEFORE initial generate_batch under unchanged table.version fails closed.
+    let mut mutated_table = table.clone();
+    mutated_table.rows[0].cells[1] = Cell::literal_text("Mallory");
+    assert_eq!(mutated_table.version, table.version);
+    assert!(matches!(
+        generate_batch(&template, &mutated_table, &cfg, &BTreeMap::new()),
+        Err(BatchError::DataSourceVersionDrift { .. })
+    ));
+
+    let batch = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("batch");
+    let mut edited = batch.rows[0].item.as_ref().unwrap().draft.clone();
+    apply_user_draft_edit(
+        &mut edited,
+        DraftUserEdit {
+            subject: Some("Alice Manual Subject".to_string()),
+            body_text: None,
+            attachments: None,
+        },
+    )
+    .expect("edit");
+    assert!(edited.user_modified);
+    assert_eq!(edited.draft_version, 2);
+
+    // P1 #2: clearing user_modified = false on a v2 draft stays protected (draft_version > 1 AND hash).
+    let mut cleared_flag = edited.clone();
+    cleared_flag.user_modified = false;
+    assert!(cleared_flag.is_protected_from_overwrite());
+    // Even if someone recomputes content_sha256 after clearing user_modified, draft_version > 1 protects it.
+    cleared_flag.content_sha256 = cleared_flag.compute_content_sha256();
+    assert!(cleared_flag.is_protected_from_overwrite());
+    // And clearing user_modified without recomputing content_sha256 fails hash even if draft_version is reset to 1.
+    let mut reset_v1_stale_hash = edited.clone();
+    reset_v1_stale_hash.user_modified = false;
+    reset_v1_stale_hash.draft_version = 1;
+    assert!(reset_v1_stale_hash.is_protected_from_overwrite());
+
+    // P1 #3: cross-batch protected draft with different config_sha256 rejected in BOTH
+    // generate_batch (existing_drafts) and retry_failed_rows (verify_item_binding).
+    let mut wrong_cfg_draft = edited.clone();
+    wrong_cfg_draft.config_sha256 = "0".repeat(64);
+    wrong_cfg_draft.content_sha256 = wrong_cfg_draft.compute_content_sha256();
+
+    let mut ex = BTreeMap::new();
+    ex.insert(wrong_cfg_draft.row_index, wrong_cfg_draft.clone());
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &ex),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    let mut bad_retry_batch = batch.clone();
+    bad_retry_batch.rows[0].item.as_mut().unwrap().draft = wrong_cfg_draft;
+    assert!(matches!(
+        retry_failed_rows(&bad_retry_batch, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
     ));
 }

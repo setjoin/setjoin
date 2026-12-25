@@ -219,11 +219,15 @@ pub struct MailMergeDraft {
     pub template_sha256: String,
     /// SHA-256 version of the source CSV/XLSX table.
     pub data_source_sha256: String,
+    /// SHA-256 manifest digest of the batch configuration that created this
+    /// draft (immutable across user edits).
+    pub config_sha256: String,
     /// 1-based source row index from the data table.
     pub row_index: usize,
     /// Monotonically incremented draft version (starts at `1`).
     pub draft_version: u32,
-    /// Deterministic integrity hash over draft identity and editable contents.
+    /// Deterministic integrity hash over draft identity, version, modification
+    /// flag, config digest, and editable contents.
     pub content_sha256: String,
     /// True once a user has edited this draft via [`apply_user_draft_edit`].
     pub user_modified: bool,
@@ -231,7 +235,8 @@ pub struct MailMergeDraft {
 
 impl MailMergeDraft {
     /// Compute the deterministic length-prefixed SHA-256 digest covering all
-    /// bound identity fields and editable draft content.
+    /// bound identity fields, `config_sha256`, `draft_version`,
+    /// `user_modified`, and editable draft content.
     pub fn compute_content_sha256(&self) -> String {
         let mut buf = Vec::new();
         push_lp_str(&mut buf, &self.recipient_email);
@@ -239,7 +244,10 @@ impl MailMergeDraft {
         push_lp_str(&mut buf, &self.body_text);
         push_lp_str(&mut buf, &self.template_sha256);
         push_lp_str(&mut buf, &self.data_source_sha256);
+        push_lp_str(&mut buf, &self.config_sha256);
         buf.extend_from_slice(&(self.row_index as u64).to_be_bytes());
+        buf.extend_from_slice(&self.draft_version.to_be_bytes());
+        buf.push(u8::from(self.user_modified));
         buf.extend_from_slice(&(self.attachments.len() as u64).to_be_bytes());
         for attachment in &self.attachments {
             push_lp_str(&mut buf, &attachment.filename);
@@ -250,11 +258,14 @@ impl MailMergeDraft {
         sha256_hex(&buf)
     }
 
-    /// True if this draft was edited by a user **or** its content hash no
-    /// longer matches [`Self::compute_content_sha256`], preventing any silent
-    /// overwrite by subsequent merge runs or retries.
+    /// True if this draft was edited by a user, has `draft_version > 1`,
+    /// **or** its content hash no longer matches
+    /// [`Self::compute_content_sha256`], preventing any silent overwrite by
+    /// subsequent merge runs or retries (even if `user_modified` was cleared).
     pub fn is_protected_from_overwrite(&self) -> bool {
-        self.user_modified || self.content_sha256 != self.compute_content_sha256()
+        self.user_modified
+            || self.draft_version > 1
+            || self.content_sha256 != self.compute_content_sha256()
     }
 
     /// Verify strict binding against expected template, data source, and row.
@@ -699,6 +710,10 @@ pub struct BatchGenerationConfig {
     /// Optional pinned data-source SHA-256. Any mismatch fails closed with
     /// [`BatchError::DataSourceVersionDrift`].
     pub expected_data_source_sha256: Option<String>,
+    /// Required pinned digest of the parsed [`DataTable`] schema and cell
+    /// values (computed via [`compute_data_table_content_sha256`]). Prevents
+    /// post-parse cell mutation under an unchanged `table.version`.
+    pub expected_source_content_sha256: String,
     /// Email draft subject template supporting `{{placeholder}}` syntax.
     pub subject_template: String,
     /// Shared B09 mapping supplying recipient email, field definitions, and
@@ -725,6 +740,7 @@ impl BatchGenerationConfig {
         Self {
             expected_template_sha256: None,
             expected_data_source_sha256: None,
+            expected_source_content_sha256: String::new(),
             subject_template: subject_template.into(),
             body_mapping,
             pdf_options: PdfExportOptions::default(),
@@ -751,6 +767,12 @@ pub fn generate_batch(
 ) -> Result<MailMergeBatchResult, BatchError> {
     let subject_parts = validate_batch_inputs(template, table, config)?;
     let source_content_sha256 = compute_source_content_sha256(table);
+    if config.expected_source_content_sha256 != source_content_sha256 {
+        return Err(BatchError::DataSourceVersionDrift {
+            expected: config.expected_source_content_sha256.clone(),
+            actual: source_content_sha256,
+        });
+    }
     let config_sha256 = compute_config_sha256(template, config);
     let previews = config.body_mapping.preview_batch(table);
     let mut rows = Vec::with_capacity(table.rows.len());
@@ -784,6 +806,15 @@ pub fn generate_batch(
                         "existing draft data_source_sha256 mismatch: expected {}, got {}",
                         table.version.as_str(),
                         existing.data_source_sha256
+                    ),
+                });
+            }
+            if existing.config_sha256 != config_sha256 {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft config_sha256 mismatch: expected {config_sha256}, got {}",
+                        existing.config_sha256
                     ),
                 });
             }
@@ -835,6 +866,7 @@ pub fn generate_batch(
             template,
             table,
             config,
+            &config_sha256,
             &subject_parts,
             row,
             preview_outcome,
@@ -963,6 +995,15 @@ pub fn retry_failed_rows(
                 detail: "succeeded row is missing generated item".to_string(),
             });
         }
+        if prev.status == BatchRowStatus::SkippedUserModified
+            && prev.item.is_none()
+            && previous.artifact_digests.contains_key(&prev.row_index)
+        {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: prev.row_index,
+                detail: "skipped user-modified row with no item must not carry an artifact manifest digest".to_string(),
+            });
+        }
         let preview = preview_by_row
             .get(&prev.row_index)
             .copied()
@@ -990,6 +1031,7 @@ pub fn retry_failed_rows(
                 item,
                 &template.template_sha256,
                 table.version.as_str(),
+                &config_sha256,
                 prev.row_index,
                 table,
                 row,
@@ -1078,6 +1120,7 @@ pub fn retry_failed_rows(
                     template,
                     table,
                     config,
+                    &config_sha256,
                     &subject_parts,
                     row,
                     preview_outcome,
@@ -1152,6 +1195,7 @@ fn generate_single_row(
     template: &MailMergeTemplate,
     table: &DataTable,
     config: &BatchGenerationConfig,
+    config_sha256: &str,
     subject_parts: &[TemplatePart],
     row: &crate::mail_merge::DataRow,
     preview_outcome: PreviewOutcome,
@@ -1335,6 +1379,7 @@ fn generate_single_row(
         attachments,
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        config_sha256: config_sha256.to_string(),
         row_index: row.row_index,
         draft_version: 1,
         content_sha256: String::new(),
@@ -1692,6 +1737,7 @@ fn verify_item_binding(
     item: &GeneratedRecipientItem,
     expected_template_sha256: &str,
     expected_data_source_sha256: &str,
+    expected_config_sha256: &str,
     expected_row_index: usize,
     table: &DataTable,
     row: &crate::mail_merge::DataRow,
@@ -1791,6 +1837,15 @@ fn verify_item_binding(
         expected_data_source_sha256,
         expected_row_index,
     )?;
+    if item.draft.config_sha256 != expected_config_sha256 {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "preserved draft config_sha256 mismatch: expected {expected_config_sha256}, got {}",
+                item.draft.config_sha256
+            ),
+        });
+    }
     if !item.draft.is_protected_from_overwrite() {
         let expected_subject =
             render_single_pass(subject_parts, &preview.fields, item.draft.subject.len()).map_err(
@@ -1831,6 +1886,16 @@ fn verify_item_binding(
         }
     }
     Ok(())
+}
+
+/// Compute the deterministic SHA-256 content digest over a parsed
+/// [`DataTable`]'s metadata, headers, and every row's typed cell values and
+/// formula statuses. Callers pass this as
+/// [`BatchGenerationConfig::expected_source_content_sha256`] so post-parse cell
+/// mutation under an unchanged `table.version` fails closed on initial
+/// generation as well as retry.
+pub fn compute_data_table_content_sha256(table: &DataTable) -> String {
+    compute_source_content_sha256(table)
 }
 
 fn compute_source_content_sha256(table: &DataTable) -> String {
@@ -2396,6 +2461,7 @@ mod tests {
             attachments: vec![att.clone()],
             template_sha256: sha256_hex(b"tpl"),
             data_source_sha256: sha256_hex(b"data"),
+            config_sha256: sha256_hex(b"cfg"),
             row_index: 2,
             draft_version: 1,
             content_sha256: String::new(),
@@ -2500,6 +2566,7 @@ mod tests {
             attachments: Vec::new(),
             template_sha256: sha256_hex(b"t"),
             data_source_sha256: sha256_hex(b"d"),
+            config_sha256: sha256_hex(b"c"),
             row_index: 2,
             draft_version: 1,
             content_sha256: String::new(),
@@ -2607,6 +2674,7 @@ mod tests {
             &tpl,
             &table,
             &cfg,
+            "cfg",
             &subj_parts,
             &table.rows[0],
             previews[0].clone(),
@@ -2623,6 +2691,7 @@ mod tests {
             &tpl,
             &table,
             &cfg,
+            "cfg",
             &subj_parts,
             &table.rows[0],
             previews[0].clone(),
@@ -2638,6 +2707,7 @@ mod tests {
             &tpl,
             &table,
             &cfg,
+            "cfg",
             &subj_parts,
             &table.rows[0],
             previews[0].clone(),

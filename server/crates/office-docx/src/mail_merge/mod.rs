@@ -35,10 +35,11 @@ use std::fmt;
 
 pub use csv::{parse_csv, CsvOptions};
 pub use generate::{
-    apply_user_draft_edit, generate_batch, retry_failed_rows, BatchConfigError, BatchError,
-    BatchGenerationConfig, BatchOutputLimits, BatchRowError, BatchRowResult, BatchRowStatus,
-    DraftUserEdit, GeneratedArtifact, GeneratedRecipientItem, MailMergeAttachment,
-    MailMergeAttachmentSpec, MailMergeBatchResult, MailMergeDraft, MailMergeTemplate,
+    apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, retry_failed_rows,
+    BatchConfigError, BatchError, BatchGenerationConfig, BatchOutputLimits, BatchRowError,
+    BatchRowResult, BatchRowStatus, DraftUserEdit, GeneratedArtifact, GeneratedRecipientItem,
+    MailMergeAttachment, MailMergeAttachmentSpec, MailMergeBatchResult, MailMergeDraft,
+    MailMergeTemplate,
 };
 pub use preview::{FieldMapping, MergeMapping, PreviewOutcome, RecipientPreview, RowDiagnostic};
 pub use xlsx::{parse_xlsx, FormulaPolicy, XlsxOptions};

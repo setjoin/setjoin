@@ -685,17 +685,22 @@ refusal.
   `retry_failed_rows` (requiring exact `template_sha256`, `data_source_sha256`,
   `source_content_sha256`, `config_sha256` including PDF export options, exact
   row-set equality with zero absent/orphan rows, non-contradictory `Failed`
-  rows without items/digests, unblocked previews for preserved rows, per-row
-  email/artifact/manifest/attachment-count/unmodified subject-and-body checks,
-  and preserved-item output budgets; re-running only `Failed` rows while
+  and `SkippedUserModified` rows, unblocked previews for preserved rows, per-row
+  email/artifact/manifest/config/attachment-count/unmodified subject-and-body
+  checks, and preserved-item output budgets; re-running only `Failed` rows while
   preserving succeeded rows identically without duplicates), and
-  `apply_user_draft_edit` plus `content_sha256` tamper protection
-  (`SkippedUserModified`, verifying row/template/source/recipient binding on
-  `existing_drafts` in `generate_batch`). Placeholder
-  substitution pre-computes exact expanded lengths against per-row/batch and
-  8 MiB document XML caps before allocation, coalesces run-level template parts
-  to catch split opening `{{` braces across runs, and normalizes `\r\n`/`\r`
-  to `\n` for review templates. Review document templates accept/strip all
+  `apply_user_draft_edit` plus `draft_version` / `user_modified` /
+  `content_sha256` tamper protection (`SkippedUserModified`, verifying
+  row/template/source/config/recipient binding on `existing_drafts` in
+  `generate_batch`). `BatchGenerationConfig::expected_source_content_sha256`
+  (via `compute_data_table_content_sha256`) pins in-memory table contents on
+  initial `generate_batch` as well. B09's bounded `preview_batch`
+  (`MAX_RENDERED_ROW_BYTES = 512 KiB/row`) runs before B10's per-row/cumulative
+  DOCX/PDF artifact budget checks; B10's `render_single_pass` pre-computes
+  subject/DOCX/Review expanded lengths with `checked_add` against per-row,
+  remaining-batch, and 8 MiB document XML caps before allocating, coalesces
+  run-level template parts to catch split opening `{{` braces across runs, and
+  normalizes `\r\n`/`\r` to `\n` for review templates. Review document templates accept/strip all
   revisions, comments, authors, and timestamps before DOCX and `CleanCopy` PDF
   emission. Native Microsoft Word,
   Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and

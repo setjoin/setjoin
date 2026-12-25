@@ -144,13 +144,13 @@ pub use export_pdf::{
     PdfHyperlink, PdfMarkupMode, PdfPageSelection,
 };
 pub use mail_merge::{
-    apply_user_draft_edit, generate_batch, parse_csv, parse_xlsx, retry_failed_rows,
-    BatchConfigError, BatchError, BatchGenerationConfig, BatchOutputLimits, BatchRowError,
-    BatchRowResult, BatchRowStatus, CsvOptions, DataSourceFormat, DataTable, DataVersion,
-    DraftUserEdit, FieldMapping, FormulaPolicy, FormulaStatus, GeneratedArtifact,
-    GeneratedRecipientItem, MailMergeAttachment, MailMergeAttachmentSpec, MailMergeBatchResult,
-    MailMergeDraft, MailMergeError, MailMergeTemplate, MergeMapping, PreviewOutcome,
-    RecipientPreview, RowDiagnostic, SourceEncoding, XlsxOptions,
+    apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, parse_csv,
+    parse_xlsx, retry_failed_rows, BatchConfigError, BatchError, BatchGenerationConfig,
+    BatchOutputLimits, BatchRowError, BatchRowResult, BatchRowStatus, CsvOptions, DataSourceFormat,
+    DataTable, DataVersion, DraftUserEdit, FieldMapping, FormulaPolicy, FormulaStatus,
+    GeneratedArtifact, GeneratedRecipientItem, MailMergeAttachment, MailMergeAttachmentSpec,
+    MailMergeBatchResult, MailMergeDraft, MailMergeError, MailMergeTemplate, MergeMapping,
+    PreviewOutcome, RecipientPreview, RowDiagnostic, SourceEncoding, XlsxOptions,
 };
 pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
 
