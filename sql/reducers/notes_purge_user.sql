@@ -19,6 +19,19 @@ BEGIN
   IF p_user_id IS NULL THEN
     RETURN;
   END IF;
+  -- Clear the paired conflict metadata before the FK's ON DELETE SET NULL can
+  -- null only conflict_of_page_id and trip notes_pages_conflict_pair_check.
+  UPDATE public.notes_pages p
+     SET conflict_of_page_id = NULL,
+         conflict_base_revision = NULL
+   WHERE p.conflict_of_page_id IN (
+           SELECT x.id FROM public.notes_pages x
+            WHERE x.owner_user_id = p_user_id
+               OR x.notebook_id IN (
+                    SELECT n.id FROM public.notes_notebooks n
+                     WHERE n.owner_user_id = p_user_id
+                  )
+         );
   DELETE FROM public.notes_pages p
    WHERE p.owner_user_id = p_user_id
       OR p.notebook_id IN (

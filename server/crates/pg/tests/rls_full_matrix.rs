@@ -438,7 +438,7 @@ INSERT INTO mail_work_outbox (id, event_id, consumer_kind, dedupe_key, payload) 
 "#;
 
 /// Ordered topologically by FK dependencies so every parent row is seeded before children.
-/// Exact 1:1 coverage with all 194 scoped tables (61 mailbox_scoped + 128 user_scoped) in
+/// Exact 1:1 coverage with all 194 scoped tables (61 mailbox_scoped + 133 user_scoped) in
 /// `config/table-ownership-manifest.json` is strictly asserted at runtime!
 const PROBES: &[TableProbe] = &[
     // --- 1. Root identity & mailbox tables ---
@@ -2817,7 +2817,7 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 61, "expected 61 mailbox_scoped tables");
-    assert_eq!(user_count, 128, "expected 128 user_scoped tables");
+    assert_eq!(user_count, 133, "expected 133 user_scoped tables");
     assert_eq!(manifest_scoped.len(), 194, "expected 194 scoped tables");
 
     // 2. Assert exact 1:1 coverage between manifest's 194 scoped tables and PROBES.

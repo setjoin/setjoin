@@ -30,9 +30,10 @@ BEGIN
 
     -- Notes is fail-closed: an explicit enabled user_app_entitlements row is
     -- required (no default-allow), the feature toggle row must exist and be
-    -- enabled, and Guest accounts never receive Notes.
+    -- enabled, the user must be enabled, and Guest accounts never receive Notes.
     IF p_app = 'notes' THEN
-        RETURN NOT is_guest_account(p_user_id)
+        RETURN EXISTS (SELECT 1 FROM users u WHERE u.id = p_user_id AND u.enabled)
+            AND NOT is_guest_account(p_user_id)
             AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.notes'), FALSE)
             AND COALESCE((SELECT enabled FROM user_app_entitlements
                            WHERE user_id = p_user_id AND app = 'notes'), FALSE);

@@ -626,6 +626,36 @@ BEGIN
   END IF;
 END $$;
 
+-- V012 (#999): preserve worker ownership of the Notes SECURITY DEFINER scope
+-- helpers + audit append helper after the broad function grant above.
+DO $notes_ownership$
+DECLARE
+  v_had_create boolean := false;
+  v_sig        text;
+BEGIN
+  IF to_regprocedure('public.notes_account_active(bigint)') IS NOT NULL THEN
+    SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
+    IF NOT v_had_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    FOREACH v_sig IN ARRAY ARRAY[
+      'public.notes_account_active(bigint)',
+      'public.notes_notebook_role(bigint,uuid)',
+      'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)'
+    ] LOOP
+      IF to_regprocedure(v_sig) IS NOT NULL THEN
+        EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_sig);
+      END IF;
+    END LOOP;
+    IF NOT v_had_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+END;
+$notes_ownership$;
+
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies
 -- and worker-only table/sequence ACLs. The blanket GRANT above re-widens them whenever
 -- this script runs after V292, so the worker-only posture is restated here (idempotent).

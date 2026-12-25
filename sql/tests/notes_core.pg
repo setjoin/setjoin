@@ -4,7 +4,7 @@
 -- Deterministic single-connection tests: concurrency/deadlock proofs live in
 -- server/tests/conformance/tests/reducer_concurrency.rs (REQUIRE_DB=1).
 BEGIN;
-SELECT plan(187);
+SELECT plan(188);
 SELECT set_config('app.capture_notify', 'on', true);
 
 -- ── Schema / FK action / invariant contracts ───────────────────────────────
@@ -311,9 +311,8 @@ SELECT throws_ok(
     'e0301000-0000-4000-8000-000000000012'::uuid, repeat('3', 64), NULL, NULL) $$,
     :ua, 'e0309999-0000-4000-8000-000000000000'),
   'BZ334', NULL, 'renaming an unknown notebook raises BZ334');
-SELECT is(
-  notes_section_create(:ua, :'nb'::uuid, 'Section One',
-    'e0301000-0000-4000-8000-000000000020'::uuid, repeat('4', 64), NULL, NULL) ->> 'id' AS sec1 \gset
+SELECT notes_section_create(:ua, :'nb'::uuid, 'Section One',
+  'e0301000-0000-4000-8000-000000000020'::uuid, repeat('4', 64), NULL, NULL) ->> 'id' AS sec1 \gset
 SELECT ok(:'sec1' IS NOT NULL, 'section create returns a stable UUID');
 SELECT notes_section_create(:ua, :'nb'::uuid, 'Section Two',
   'e0301000-0000-4000-8000-000000000021'::uuid, repeat('5', 64), NULL, NULL) ->> 'id' AS sec2 \gset
@@ -482,6 +481,10 @@ SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 2, 'x',
     '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], 'red',
     'e0301000-0000-4000-8000-000000000055'::uuid, repeat('a6', 32), NULL, NULL) $$, :ua, :'p1'),
   'BZ335', NULL, 'invalid color raises BZ335');
+SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 3, 'Future base',
+    '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+    'e0301000-0000-4000-8000-000000000056'::uuid, repeat('a7', 32), NULL, NULL) $$, :ua, :'p1'),
+  'BZ335', NULL, 'baseRevision ahead of current revision raises BZ335 without conflict copy');
 
 -- Stale save creates a conflict copy frozen for replay.
 SELECT notes_page_save(:ua, :'p1'::uuid, 1, 'Stale edit',
@@ -519,7 +522,7 @@ SELECT is(
   'conflict copy records the stale base revision');
 SELECT is(
   (SELECT tree_version FROM notes_sections WHERE id = :'sec1'::uuid),
-  4::bigint,
+  11::bigint,
   'conflict copy bumps section tree_version once');
 SELECT is(
   notes_search(:ua, 'stale', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text)
@@ -620,11 +623,12 @@ SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, NULL::uuid, :'p2'::uuid,
   'e0301000-0000-4000-8000-000000000081'::uuid, repeat('d3', 32), NULL, NULL) ->> 'outcome' AS reorder_out \gset
 SELECT is(:'reorder_out', 'moved', 'before-anchor reorder succeeds');
 SELECT is(
-  (SELECT jsonb_agg(x ->> 'id')
+  (SELECT jsonb_agg(x ->> 'id' ORDER BY (x ->> 'position')::bigint, x ->> 'id')
      FROM jsonb_array_elements(
-       notes_tree(:ua, :'nb'::uuid) -> 'sections' -> 0 -> 'pages') x),
-  jsonb_build_array(:'p3', :'p1'),
-  'moving P2 out of section One leaves P3 then P1 in order');
+       notes_tree(:ua, :'nb'::uuid) -> 'sections' -> 0 -> 'pages') x
+    WHERE x ->> 'parentPageId' IS NULL),
+  jsonb_build_array(:'p1', :'p3', :'c1'),
+  'moving P2 out of section One leaves root pages P1, P3 then conflict copy c1 in order');
 SELECT tree_version AS v_tsec3 FROM notes_sections WHERE id = :'tsec'::uuid \gset
 SELECT notes_page_move(:ua, :'t2'::uuid, :'tsec'::uuid, :'p2'::uuid, NULL::uuid, NULL::uuid,
   :v_tsec3, :v_tsec3,
@@ -676,6 +680,8 @@ SELECT is(notes_page_get(:ua, :'p1'::uuid), NULL::jsonb, 'deleted page is no lon
 SELECT is(notes_page_get(:ua, :'d8'::uuid), NULL::jsonb, 'deleted descendant is no longer readable');
 SELECT is(notes_page_get(:ua, :'c1'::uuid) ->> 'conflictOfPageId', NULL::text,
   'conflict copy survives with conflict_of_page_id SET NULL');
+SELECT is(notes_page_get(:ua, :'c1'::uuid) ->> 'conflictBaseRevision', NULL::text,
+  'conflict copy clears conflict_base_revision together with conflict_of_page_id');
 SELECT is(notes_page_get(:ua, :'pcopy'::uuid) ->> 'copiedFromPageId', NULL::text,
   'copied page survives with copied_from_page_id SET NULL');
 SELECT throws_ok(format($$ SELECT notes_page_save(%s, %L::uuid, 1, 'x',

@@ -36,7 +36,7 @@ repository generator; edit the reducer files and regenerate V012 rather than
 patching generated SQL. The same transaction performs data mutation,
 `tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
 `pg_notify('notes_changed', payload)`; receipts make idempotent replays return
-the first committed result and reject digest reuse with BZ339.
+the first committed response shape and reject digest reuse with BZ339.
 
 Account deletion hooks: `rust_admin_user_delete` and `scim_delete_user`
 `PERFORM notes_purge_user(...)` before deleting the user row; the worker-only
@@ -95,7 +95,7 @@ all 15 operations.
   (unit + proptest; no database required).
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
-- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (187
+- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (188
   assertions), `sql/tests/rls_notes.pg` (52 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).

@@ -191,6 +191,22 @@ fn collection_id_from_path(raw_path: &str) -> Option<String> {
     segments.get(4).cloned()
 }
 
+/// Resolve the source/target tree versions for a move request. `expectedTreeVersion`
+/// is the single-tree shorthand only for same-section moves; a cross-section move
+/// must name the target tree version explicitly instead of falling back to the
+/// source or shorthand version.
+fn resolve_move_versions(body: &MovePageBody, same_section: bool) -> Option<(i64, i64)> {
+    let expected_source = body
+        .expected_source_tree_version
+        .or(body.expected_tree_version)?;
+    let expected_target = match body.expected_target_tree_version {
+        Some(value) => value,
+        None if same_section => body.expected_tree_version?,
+        None => return None,
+    };
+    Some((expected_source, expected_target))
+}
+
 fn uuid_bytes(canonical: &str) -> Option<[u8; 16]> {
     let hex: String = canonical.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
@@ -408,7 +424,6 @@ fn failure_response(
             id,
             None,
         ),
-        "42501" => notes_problem(403, "forbidden", "notes_forbidden", path, c, id, None),
         _ => notes_problem(500, "request failed", "", path, c, id, None),
     }
 }
@@ -645,8 +660,18 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
             };
             match setjoin_notes::app_entitled(&factory, &user).await {
                 Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    return not_entitled(&r, &c, &factory, &auth, &path_text).await
+                Ok(false) => return not_entitled(&r, &c, &factory, &auth, &path_text).await,
+                Err(_) => {
+                    return problem(
+                        503,
+                        "service unavailable",
+                        None,
+                        None,
+                        &path_text,
+                        &c,
+                        id,
+                        None,
+                    )
                 }
             }
             let request_header = setjoin_http_wire::input::header_text(&r, "x-request-id");
@@ -925,7 +950,7 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                             None,
                         );
                     };
-                    let Some(section) = page_id_from_path(r.uri().path())
+                    let Some(section) = collection_id_from_path(r.uri().path())
                     /* page_create */
                     else {
                         return notes_problem(
@@ -1169,15 +1194,35 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         Ok(body) => body,
                         Err(error) => return read_failure(error, &path_text, &c, id),
                     };
-                    let expected_source = body
-                        .expected_source_tree_version
-                        .or(body.expected_tree_version);
-                    let expected_target = body
-                        .expected_target_tree_version
-                        .or(body.expected_tree_version)
-                        .or(expected_source);
-                    let (Some(expected_source), Some(expected_target)) =
-                        (expected_source, expected_target)
+                    let same_section = if body.expected_target_tree_version.is_some()
+                        || body.expected_tree_version.is_none()
+                    {
+                        false
+                    } else {
+                        match setjoin_notes::page_get(&factory, &user, &page).await {
+                            Ok(Some(value)) => {
+                                let target =
+                                    setjoin_contracts::ids::parse_uuid(&body.target_section_id);
+                                target.is_some()
+                                    && value.get("sectionId").and_then(Value::as_str)
+                                        == target.as_deref()
+                            }
+                            Ok(None) => {
+                                return notes_problem(
+                                    404,
+                                    "not found",
+                                    "notes_not_found",
+                                    &path_text,
+                                    &c,
+                                    id,
+                                    None,
+                                )
+                            }
+                            Err(error) => return failure_response(&error, &path_text, &c, id),
+                        }
+                    };
+                    let Some((expected_source, expected_target)) =
+                        resolve_move_versions(&body, same_section)
                     else {
                         return notes_problem(
                             400,
@@ -1367,6 +1412,166 @@ mod tests {
     }
 
     #[test]
+    fn create_page_route_extracts_the_section_id_and_covers_every_route_shape() {
+        let page = "00000000-0000-4000-8000-000000000001";
+        let notebook = "00000000-0000-4000-8000-000000000002";
+        let section = "00000000-0000-4000-8000-000000000003";
+
+        let cases = [
+            (
+                "/api/notes/notebooks",
+                MethodKind::Get,
+                Action::ListNotebooks,
+            ),
+            (
+                "/api/notes/notebooks",
+                MethodKind::Post,
+                Action::CreateNotebook,
+            ),
+            ("/api/notes/search", MethodKind::Get, Action::Search),
+            (
+                "/api/notes/sections/11111111-1111-4111-8111-111111111111/pages",
+                MethodKind::Post,
+                Action::CreatePage,
+            ),
+            (
+                "/api/notes/00000000-0000-4000-8000-000000000001",
+                MethodKind::Get,
+                Action::GetPage,
+            ),
+            (
+                "/api/notes/00000000-0000-4000-8000-000000000001",
+                MethodKind::Patch,
+                Action::SavePage,
+            ),
+            (
+                "/api/notes/00000000-0000-4000-8000-000000000001",
+                MethodKind::Delete,
+                Action::DeletePage,
+            ),
+            (
+                "/api/notes/00000000-0000-4000-8000-000000000001/move",
+                MethodKind::Post,
+                Action::MovePage,
+            ),
+            (
+                "/api/notes/00000000-0000-4000-8000-000000000001/copy",
+                MethodKind::Post,
+                Action::CopyPage,
+            ),
+        ];
+        for (path, method, action) in cases {
+            assert_eq!(classify(path, method), Some(action), "{path}");
+        }
+
+        let create_path = format!("/api/notes/sections/{section}/pages");
+        assert_eq!(
+            classify(&create_path, MethodKind::Post),
+            Some(Action::CreatePage)
+        );
+        assert_eq!(
+            collection_id_from_path(&create_path).as_deref(),
+            Some(section)
+        );
+
+        let notebook_id_cases = [
+            (
+                format!("/api/notes/notebooks/{notebook}"),
+                MethodKind::Patch,
+                Action::RenameNotebook,
+            ),
+            (
+                format!("/api/notes/notebooks/{notebook}"),
+                MethodKind::Delete,
+                Action::DeleteNotebook,
+            ),
+            (
+                format!("/api/notes/notebooks/{notebook}/sections"),
+                MethodKind::Post,
+                Action::CreateSection,
+            ),
+            (
+                format!("/api/notes/notebooks/{notebook}/tree"),
+                MethodKind::Get,
+                Action::Tree,
+            ),
+        ];
+        for (path, method, action) in notebook_id_cases {
+            assert_eq!(classify(&path, method), Some(action), "{path}");
+            assert_eq!(
+                collection_id_from_path(&path).as_deref(),
+                Some(notebook),
+                "{path}"
+            );
+        }
+
+        let section_id_cases = [
+            (
+                format!("/api/notes/sections/{section}"),
+                MethodKind::Patch,
+                Action::RenameSection,
+            ),
+            (
+                format!("/api/notes/sections/{section}"),
+                MethodKind::Delete,
+                Action::DeleteSection,
+            ),
+        ];
+        for (path, method, action) in section_id_cases {
+            assert_eq!(classify(&path, method), Some(action), "{path}");
+            assert_eq!(
+                collection_id_from_path(&path).as_deref(),
+                Some(section),
+                "{path}"
+            );
+        }
+
+        for (path, method) in [
+            (format!("/api/notes/{page}"), MethodKind::Get),
+            (format!("/api/notes/{page}"), MethodKind::Patch),
+            (format!("/api/notes/{page}"), MethodKind::Delete),
+            (format!("/api/notes/{page}/move"), MethodKind::Post),
+            (format!("/api/notes/{page}/copy"), MethodKind::Post),
+        ] {
+            assert_eq!(page_id_from_path(&path).as_deref(), Some(page), "{path}");
+            assert!(classify(&path, method).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn move_expectations_require_an_explicit_target_version_across_sections() {
+        let body = |target, source, tree| MovePageBody {
+            target_section_id: "00000000-0000-4000-8000-000000000002".into(),
+            target_parent_page_id: None,
+            before_page_id: None,
+            after_page_id: None,
+            expected_tree_version: tree,
+            expected_source_tree_version: source,
+            expected_target_tree_version: target,
+        };
+        assert_eq!(
+            resolve_move_versions(&body(Some(9), Some(1), Some(2)), false),
+            Some((1, 9))
+        );
+        assert_eq!(
+            resolve_move_versions(&body(None, Some(1), Some(2)), false),
+            None
+        );
+        assert_eq!(
+            resolve_move_versions(&body(None, Some(1), None), false),
+            None
+        );
+        assert_eq!(
+            resolve_move_versions(&body(None, None, Some(2)), true),
+            Some((2, 2))
+        );
+        assert_eq!(
+            resolve_move_versions(&body(None, Some(1), None), true),
+            None
+        );
+    }
+
+    #[test]
     fn uuid_bytes_round_trips_the_operation_id() {
         let canonical = "91000100-0000-4000-8000-000000000001";
         let bytes = uuid_bytes(canonical).expect("valid uuid");
@@ -1433,5 +1638,29 @@ mod tests {
         };
         let response = failure_response(&failure, "/notes/x", &c, "test-request".into());
         assert_eq!(response.status().as_u16(), 500);
+    }
+
+    #[test]
+    fn privilege_errors_map_to_internal_error_not_forbidden() {
+        let failure = StatementFailure {
+            sqlstate: Some("42501".into()),
+            message: "permission denied".into(),
+            hint: None,
+        };
+        let c = RequestContext {
+            identity: crate::ClientIdentity {
+                client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                proto: "https",
+            },
+        };
+        let response = failure_response(&failure, "/notes/x", &c, "test-request".into());
+        assert_eq!(response.status().as_u16(), 500);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
     }
 }

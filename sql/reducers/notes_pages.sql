@@ -98,6 +98,8 @@ BEGIN
     SELECT p.id FROM public.notes_pages p
      WHERE p.id = ANY(ARRAY[p_parent_page_id, p_before_page_id, p_after_page_id])
        AND p.id IS NOT NULL
+       AND p.section_id = p_section_id
+       AND p.notebook_id = v_notebook_id
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
      ORDER BY p.id
      FOR UPDATE
@@ -321,6 +323,11 @@ BEGIN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_base_revision > v_cur.revision THEN
+    RAISE EXCEPTION 'notes base revision is ahead of current revision'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
 
   IF v_cur.title = v_title
@@ -744,6 +751,15 @@ BEGIN
     SELECT p.id FROM public.notes_pages p
      WHERE p.id = ANY(v_lock_ids)
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+       AND (
+         (p.id = ANY(v_desc_ids)
+          AND p.section_id = v_source_section
+          AND p.notebook_id = v_source_nb)
+         OR (p.id = ANY(ARRAY[p_target_parent_page_id, p_before_page_id, p_after_page_id])
+             AND p.id IS NOT NULL
+             AND p.section_id = v_target_section
+             AND p.notebook_id = v_target_nb)
+       )
      ORDER BY p.id
      FOR UPDATE
   LOOP
@@ -1032,6 +1048,14 @@ BEGIN
      WHERE p.id = ANY(ARRAY[p_page_id, p_target_parent_page_id])
        AND p.id IS NOT NULL
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+       AND (
+         (p.id = p_page_id
+          AND p.section_id = v_source_section
+          AND p.notebook_id = v_source_nb)
+         OR (p.id = p_target_parent_page_id
+             AND p.section_id = v_target_section
+             AND p.notebook_id = v_target_nb)
+       )
      ORDER BY p.id
      FOR UPDATE
   LOOP
@@ -1275,12 +1299,23 @@ BEGIN
   FOR v_lock_id IN
     SELECT p.id FROM public.notes_pages p
      WHERE p.id = ANY(v_desc_ids)
+       AND p.section_id = v_source_section
+       AND p.notebook_id = v_source_nb
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
      ORDER BY p.id
      FOR UPDATE
   LOOP
     NULL;
   END LOOP;
+
+  -- Clear both conflict metadata columns together before the FK can null only
+  -- conflict_of_page_id (notes_pages_conflict_pair_check).
+  UPDATE public.notes_pages p
+     SET conflict_of_page_id = NULL,
+         conflict_base_revision = NULL
+   WHERE p.conflict_of_page_id = ANY(v_desc_ids)
+     AND p.notebook_id = v_source_nb
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
 
   DELETE FROM public.notes_pages p
    WHERE p.id = ANY(v_desc_ids)

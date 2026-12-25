@@ -12,8 +12,14 @@ SECURITY INVOKER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
+  v_guc   BIGINT;
   v_items jsonb;
 BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
   SELECT COALESCE(jsonb_agg(jsonb_build_object(
     'id', n.id,
     'title', n.title,

@@ -1,6 +1,9 @@
 -- notes_receipts.sql — idempotency receipt replay helper for Notes operations.
 -- Receipts store only a request digest (SHA-256 hex) and identifiers/versions:
 -- never title, content, search_text, categories, color or mail source.
+-- Replay rebuilds each operation's first-response JSON shape from those
+-- columns (plus the current display title / copy source / conflict base while
+-- the referenced row is visible) instead of dropping null or derived keys.
 -- audit: EXEMPT receipt lookup is a read helper; write reducers audit separately.
 
 CREATE OR REPLACE FUNCTION public.notes_receipt_replay(
@@ -16,6 +19,9 @@ AS $$
 DECLARE
   v_row public.notes_operation_receipts%ROWTYPE;
   v_out jsonb;
+  v_title text;
+  v_copied_from uuid;
+  v_conflict_base bigint;
 BEGIN
   IF p_operation_id IS NULL THEN
     RAISE EXCEPTION 'notes operation id is required'
@@ -40,22 +46,176 @@ BEGIN
       USING ERRCODE = 'BZ339',
             HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
   END IF;
-  v_out := jsonb_strip_nulls(jsonb_build_object(
-    'outcome', v_row.result_outcome,
-    'pageId', v_row.result_page_id,
-    'revision', v_row.result_revision,
-    'currentRevision', v_row.result_current_revision,
-    'conflictCopyId', v_row.result_conflict_page_id,
-    'conflictCopyRevision', v_row.result_conflict_revision,
-    'sourceTreeVersion', v_row.result_source_tree_version,
-    'targetTreeVersion', v_row.result_target_tree_version,
-    'parentPageId', v_row.result_parent_page_id,
-    'position', v_row.result_position,
-    'notebookId', v_row.result_notebook_id,
-    'sectionId', v_row.result_section_id,
-    'deletedCount', v_row.result_deleted_count,
-    'id', COALESCE(v_row.result_page_id, v_row.result_section_id, v_row.result_notebook_id)
-  ));
+
+  IF v_row.operation_kind IN ('notebook_create', 'notebook_rename') THEN
+    SELECT n.title INTO v_title
+      FROM public.notes_notebooks n
+     WHERE n.id = v_row.result_notebook_id
+       AND n.owner_user_id = p_owner_user_id;
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_notebook_id,
+      'notebookId', v_row.result_notebook_id,
+      'title', COALESCE(v_title, ''),
+      'kind', 'standard'
+    );
+  ELSIF v_row.operation_kind = 'notebook_delete' THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_notebook_id,
+      'notebookId', v_row.result_notebook_id
+    );
+  ELSIF v_row.operation_kind IN ('section_create', 'section_rename') THEN
+    SELECT s.title INTO v_title
+      FROM public.notes_sections s
+      JOIN public.notes_notebooks n ON n.id = s.notebook_id
+     WHERE s.id = v_row.result_section_id
+       AND n.owner_user_id = p_owner_user_id;
+    IF v_row.operation_kind = 'section_create' THEN
+      v_out := jsonb_build_object(
+        'outcome', v_row.result_outcome,
+        'id', v_row.result_section_id,
+        'sectionId', v_row.result_section_id,
+        'notebookId', v_row.result_notebook_id,
+        'title', COALESCE(v_title, ''),
+        'position', v_row.result_position,
+        'isDefault', false,
+        'treeVersion', 0
+      );
+    ELSE
+      v_out := jsonb_build_object(
+        'outcome', v_row.result_outcome,
+        'id', v_row.result_section_id,
+        'sectionId', v_row.result_section_id,
+        'notebookId', v_row.result_notebook_id,
+        'title', COALESCE(v_title, '')
+      );
+    END IF;
+  ELSIF v_row.operation_kind = 'section_delete' THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_section_id,
+      'sectionId', v_row.result_section_id,
+      'notebookId', v_row.result_notebook_id
+    );
+  ELSIF v_row.operation_kind IN ('page_create', 'quick_page_create') THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_page_id,
+      'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'parentPageId', v_row.result_parent_page_id,
+      'position', v_row.result_position,
+      'revision', v_row.result_revision,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version
+    );
+  ELSIF v_row.operation_kind = 'page_save' THEN
+    IF v_row.result_outcome = 'conflict_copy' THEN
+      SELECT p.conflict_base_revision INTO v_conflict_base
+        FROM public.notes_pages p
+       WHERE p.id = v_row.result_conflict_page_id
+         AND p.owner_user_id = p_owner_user_id;
+      v_out := jsonb_build_object(
+        'outcome', v_row.result_outcome,
+        'pageId', v_row.result_page_id,
+        'currentRevision', v_row.result_current_revision,
+        'conflictCopyId', v_row.result_conflict_page_id,
+        'conflictCopyRevision', v_row.result_conflict_revision,
+        'conflictOfPageId', v_row.result_page_id,
+        'revision', v_row.result_revision,
+        'updatedAt', public.notes_iso_utc(v_row.created_at),
+        'sectionId', v_row.result_section_id,
+        'notebookId', v_row.result_notebook_id,
+        'parentPageId', v_row.result_parent_page_id,
+        'position', v_row.result_position,
+        'sourceTreeVersion', v_row.result_source_tree_version,
+        'targetTreeVersion', v_row.result_target_tree_version
+      ) || CASE WHEN v_conflict_base IS NOT NULL
+                THEN jsonb_build_object('conflictBaseRevision', v_conflict_base)
+                ELSE '{}'::jsonb END;
+    ELSE
+      v_out := jsonb_build_object(
+        'outcome', v_row.result_outcome,
+        'pageId', v_row.result_page_id,
+        'revision', v_row.result_revision,
+        'updatedAt', CASE WHEN v_row.result_outcome = 'saved'
+                          THEN public.notes_iso_utc(v_row.created_at)
+                          ELSE COALESCE(
+                            (SELECT public.notes_iso_utc(p.updated_at)
+                               FROM public.notes_pages p
+                              WHERE p.id = v_row.result_page_id
+                                AND p.owner_user_id = p_owner_user_id),
+                            public.notes_iso_utc(v_row.created_at))
+                     END,
+        'sourceTreeVersion', v_row.result_source_tree_version,
+        'targetTreeVersion', v_row.result_target_tree_version,
+        'sectionId', v_row.result_section_id,
+        'notebookId', v_row.result_notebook_id,
+        'parentPageId', v_row.result_parent_page_id,
+        'position', v_row.result_position
+      );
+    END IF;
+  ELSIF v_row.operation_kind = 'page_move' THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'pageId', v_row.result_page_id,
+      'revision', v_row.result_revision,
+      'sectionId', v_row.result_section_id,
+      'notebookId', v_row.result_notebook_id,
+      'parentPageId', v_row.result_parent_page_id,
+      'position', v_row.result_position,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version
+    );
+  ELSIF v_row.operation_kind = 'page_copy' THEN
+    SELECT p.copied_from_page_id INTO v_copied_from
+      FROM public.notes_pages p
+     WHERE p.id = v_row.result_page_id
+       AND p.owner_user_id = p_owner_user_id;
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_page_id,
+      'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'parentPageId', v_row.result_parent_page_id,
+      'position', v_row.result_position,
+      'revision', v_row.result_revision,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version
+    ) || CASE WHEN v_copied_from IS NOT NULL
+              THEN jsonb_build_object('copiedFromPageId', v_copied_from)
+              ELSE '{}'::jsonb END;
+  ELSIF v_row.operation_kind = 'page_delete' THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'deletedCount', v_row.result_deleted_count,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version
+    );
+  ELSE
+    v_out := jsonb_strip_nulls(jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'pageId', v_row.result_page_id,
+      'revision', v_row.result_revision,
+      'currentRevision', v_row.result_current_revision,
+      'conflictCopyId', v_row.result_conflict_page_id,
+      'conflictCopyRevision', v_row.result_conflict_revision,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version,
+      'parentPageId', v_row.result_parent_page_id,
+      'position', v_row.result_position,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'deletedCount', v_row.result_deleted_count,
+      'id', COALESCE(v_row.result_page_id, v_row.result_section_id, v_row.result_notebook_id)
+    ));
+  END IF;
   RETURN v_out;
 END;
 $$;
