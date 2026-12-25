@@ -15,6 +15,7 @@ Use targeted search for old material rather than keeping a catalog of every hist
 - Enforced rules live in `standards/` and are mandatory.
 - Raw RFC text under `ref/rfcs/` or `ref/rfc/` is normative when protocol behavior is disputed.
 - Operator procedures live in `guides/`; compliance claims live in `compliance/`; audit history lives in `audit/`.
+- Root domain glossary is [CONTEXT.md](../CONTEXT.md); do not create a duplicate GLOSSARY.md.
 
 ## Find the right document
 
