@@ -601,14 +601,14 @@ SELECT is(
 SELECT is(
   notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
     NULL::bigint, NULL::bigint,
-    'e0301000-0000-4000-8000-000000000084'::uuid, repeat('c10', 32), NULL, NULL,
+    'e0301000-0000-4000-8000-000000000084'::uuid, repeat('e1', 32), NULL, NULL,
     :v_tsecb) ->> 'outcome',
   'unchanged',
   'same-section expectedTreeVersion shorthand resolves inside the reducer');
 SELECT throws_ok(
   format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
     NULL::bigint, NULL::bigint,
-    'e0301000-0000-4000-8000-000000000085'::uuid, repeat('c11', 32), NULL, NULL, %s) $$,
+    'e0301000-0000-4000-8000-000000000085'::uuid, repeat('e2', 32), NULL, NULL, %s) $$,
     :ua, :'p1', :'tsec', :v_sec1b),
   'BZ335', NULL, 'cross-section move with only expectedTreeVersion shorthand raises BZ335');
 SELECT is(

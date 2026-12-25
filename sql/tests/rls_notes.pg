@@ -196,18 +196,20 @@ SELECT throws_ok(
   '42501',
   NULL,
   'notes RLS denial: app receipt DELETE is denied (no DELETE grant/policy)');
+WITH u AS (
+  UPDATE notes_pages SET title = 'hijacked'
+   WHERE id = :'apage'::uuid RETURNING 1
+)
 SELECT is(
-  (WITH u AS (
-     UPDATE notes_pages SET title = 'hijacked'
-      WHERE id = :'apage'::uuid RETURNING 1)
-   SELECT count(*) FROM u),
+  (SELECT count(*) FROM u),
   0::bigint,
   'notes RLS denial: foreign UPDATE affects zero pages');
+WITH d AS (
+  DELETE FROM notes_pages
+   WHERE id = :'apage'::uuid RETURNING 1
+)
 SELECT is(
-  (WITH d AS (
-     DELETE FROM notes_pages
-      WHERE id = :'apage'::uuid RETURNING 1)
-   SELECT count(*) FROM d),
+  (SELECT count(*) FROM d),
   0::bigint,
   'notes RLS denial: foreign DELETE affects zero pages');
 SELECT is(
