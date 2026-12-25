@@ -2,9 +2,11 @@
 //! merged V011 rule-audit metadata migration.
 //!
 //! These tests exercise the production `input::*` and `authority::*` APIs and
-//! pin exact SQL contract fragments in `sql/reducers/` and `sql/dbschema/`.
-//! End-to-end delivery, vacation, replay and audit execution runs against
-//! PostgreSQL 17 in `bins/setjoind/tests/rules_offline.rs` and pgTAP.
+//! pin exact SQL/contract fragments in `sql/reducers/`, `sql/dbschema/` and
+//! `protocols/smtp/`. DB-free route and audit-expectation checks live in
+//! `bins/setjoind/tests/rules_offline.rs`; live HTTP/preview/audit coverage
+//! runs through `rules_oracle`, and PostgreSQL 17 delivery, vacation, replay
+//! and audit execution is tested by pgTAP.
 
 use setjoin_edge_contract::generated::{RuleAction, RuleConditionProgram, RunOn};
 use setjoin_rules::authority::{lookup_failed, Authority, DeniedOperation, MAIL_CONSOLE, PIPELINE};
@@ -116,6 +118,28 @@ fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn balanced_brace_block(text: &str, open_at: usize) -> &str {
+    assert_eq!(
+        text.as_bytes().get(open_at),
+        Some(&b'{'),
+        "balanced block must start at an opening brace"
+    );
+    let mut depth = 0usize;
+    for (offset, byte) in text[open_at..].bytes().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &text[open_at..=open_at + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unbalanced brace block");
 }
 
 fn dollar_quoted_body(rest: &str, name: &str) -> String {
@@ -545,22 +569,33 @@ fn offline_delivery_path_is_worker_gated_and_enabled_without_clients() {
     let effective_at = smtp_lib
         .find("fn effective(&self) -> Effective")
         .expect("SMTP effective()");
-    let flags_at = smtp_lib[effective_at..]
-        .find("let Some(flags) = &self.flags else")
-        .expect("SMTP flags branch")
-        + effective_at;
-    let effective_end = smtp_lib[flags_at..]
+    let effective_rest = &smtp_lib[effective_at..];
+    const ELSE_MARKER: &str = "let Some(flags) = &self.flags else {";
+    let else_open = effective_rest
+        .find(ELSE_MARKER)
+        .map(|offset| offset + ELSE_MARKER.len() - 1)
+        .expect("SMTP flags let-else");
+    let else_block = balanced_brace_block(effective_rest, else_open);
+    assert!(
+        else_block.contains("features: self.features.clone(),"),
+        "the no-flags fallback must use configured delivery features"
+    );
+    assert!(
+        !else_block.contains("rules: true") && !else_block.contains("vacation: true"),
+        "the no-flags fallback must not hardcode production rules/vacation features"
+    );
+    let flags_rest = &effective_rest[else_open + else_block.len()..];
+    let effective_end = flags_rest
         .find("\n    pub fn ")
-        .map(|offset| flags_at + offset)
         .expect("SMTP effective() end");
-    let branch = &smtp_lib[flags_at..effective_end];
+    let branch = &flags_rest[..effective_end];
     assert!(
         branch.contains("rules: true,"),
-        "production SMTP flags must keep rules enabled"
+        "production SMTP flags branch must keep rules enabled"
     );
     assert!(
         branch.contains("vacation: true,"),
-        "production SMTP flags must keep vacation enabled"
+        "production SMTP flags branch must keep vacation enabled"
     );
     assert!(
         branch.contains("journaling: on(\"feature.journaling\")"),
