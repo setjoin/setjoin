@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 #[test]
 fn every_registration_has_one_listener_and_owner() {
-    use App::{Chat, Drive, Meet};
+    use App::{Chat, Drive, Meet, Notes};
     use Scope::{Auth, DirectAuth, Endpoint, Nested, Outer, Root};
     use Target::{LocalRust, RustAuth};
     let mut routes = edge_routes().collect::<Vec<_>>();
@@ -49,6 +49,7 @@ fn every_registration_has_one_listener_and_owner() {
         (22, Root, LocalRust, 2),
         (22, Outer, LocalRust, 23),
         (22, Endpoint, LocalRust, 46),
+        (23, Nested(Notes), LocalRust, 15),
     ] {
         let before = routes.len();
         routes.retain(|r| (r.family, r.scope, r.target) != (family, scope, target));

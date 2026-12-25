@@ -1433,3 +1433,864 @@ async fn drive_concurrent_file_version_writes_create_conflict_siblings() {
 
     settle(run, cleanup).expect("drive_concurrent_file_version_writes_create_conflict_siblings");
 }
+
+// -----------------------------------------------------------------------------
+// (f) Notes domain concurrency / deadlock proofs (E03 / V012, #999)
+//     C-01 stale save conflict copy, C-02 same-key idempotent replay,
+//     C-03 concurrent tree moves, C-04 concurrent create ordering,
+//     C-07 save vs delete serialization. Uses independent connections with a
+//     Barrier + tokio::join! and asserts no PostgreSQL 40P01 deadlock.
+// -----------------------------------------------------------------------------
+
+fn notes_uuid(user: i64, suffix: u32) -> String {
+    format!("{:08x}-0000-4000-8000-{suffix:012x}", user as u32)
+}
+
+async fn notes_owner_session(db: &Db) -> Result<Client, BoxError> {
+    let owner = db.connect().await?;
+    owner
+        .execute(
+            "SELECT pg_advisory_lock(hashtext('setjoin_notes_concurrency_v1'))",
+            &[],
+        )
+        .await?;
+    Ok(owner)
+}
+
+async fn notes_setup_owner(owner: &Client, acct: &Account) -> Result<(), BoxError> {
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes'",
+            &[],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES ($1, 'notes', true) \
+             ON CONFLICT (user_id, app) DO UPDATE SET enabled = true",
+            &[&acct.user],
+        )
+        .await?;
+    Ok(())
+}
+
+async fn notes_seed(
+    owner: &Client,
+    acct: &Account,
+    suffix: u32,
+    with_page: bool,
+) -> Result<(String, String, Option<String>), BoxError> {
+    let notebook = notes_uuid(acct.user, suffix);
+    let section = notes_uuid(acct.user, suffix + 1);
+    owner
+        .query_typed(
+            "INSERT INTO notes_notebooks (id, owner_user_id, kind, title) \
+             VALUES ($1::text::uuid, $2::bigint, 'standard', 'Race Notebook')",
+            &[(&notebook, Type::TEXT), (&acct.user, Type::INT8)],
+        )
+        .await?;
+    owner
+        .query_typed(
+            "INSERT INTO notes_sections (id, notebook_id, title, position, is_default) \
+             VALUES ($1::text::uuid, $2::text::uuid, 'Race Section', 0, false)",
+            &[(&section, Type::TEXT), (&notebook, Type::TEXT)],
+        )
+        .await?;
+    let page = if with_page {
+        let page = notes_uuid(acct.user, suffix + 2);
+        owner
+            .query_typed(
+                "INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, \
+                    parent_page_id, position, title, content, content_schema_version, \
+                    search_text, revision, categories) \
+                 VALUES ($1::text::uuid, $2::bigint, $3::text::uuid, $4::text::uuid, \
+                    NULL, 1024, 'Race Page', \
+                    '{\"type\":\"doc\",\"content\":[]}'::text::jsonb, 1, '', 1, ARRAY[]::text[])",
+                &[
+                    (&page, Type::TEXT),
+                    (&acct.user, Type::INT8),
+                    (&notebook, Type::TEXT),
+                    (&section, Type::TEXT),
+                ],
+            )
+            .await?;
+        Some(page)
+    } else {
+        None
+    };
+    Ok((notebook, section, page))
+}
+
+async fn notes_racer_client(db: &Db, user: i64) -> Result<Client, BoxError> {
+    let client = db.connect().await?;
+    let user_text = user.to_string();
+    client
+        .query_typed(
+            "SELECT set_config('app.current_user_id', $1, false)",
+            &[(&user_text, Type::TEXT)],
+        )
+        .await?;
+    Ok(client)
+}
+
+async fn notes_parse_row(rows: Vec<tokio_postgres::Row>) -> Result<Value, BoxError> {
+    let raw: String = rows
+        .into_iter()
+        .next()
+        .ok_or("missing notes reducer row")?
+        .get(0);
+    Ok(serde_json::from_str(&raw)?)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn notes_call_save(
+    client: &Client,
+    user: i64,
+    page: &str,
+    base: i64,
+    title: &str,
+    content: &str,
+    categories: &Vec<String>,
+    color: Option<&str>,
+    operation: &str,
+    digest: &str,
+) -> Result<Value, BoxError> {
+    let color_owned: Option<String> = color.map(str::to_owned);
+    let request: Option<String> = None;
+    let ip: Option<String> = None;
+    let rows = client
+        .query_typed(
+            "SELECT notes_page_save($1::bigint,$2::text::uuid,$3::bigint,$4::text,$5::text::jsonb,\
+             $6::text[],$7::text,$8::text::uuid,$9::text,$10::text,$11::text::inet)::text",
+            &[
+                (&user, Type::INT8),
+                (&page, Type::TEXT),
+                (&base, Type::INT8),
+                (&title, Type::TEXT),
+                (&content, Type::TEXT),
+                (categories, Type::TEXT_ARRAY),
+                (&color_owned, Type::TEXT),
+                (&operation, Type::TEXT),
+                (&digest, Type::TEXT),
+                (&request, Type::TEXT),
+                (&ip, Type::TEXT),
+            ],
+        )
+        .await?;
+    notes_parse_row(rows).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn notes_call_move(
+    client: &Client,
+    user: i64,
+    page: &str,
+    target_section: &str,
+    target_parent: Option<&str>,
+    before: Option<&str>,
+    after: Option<&str>,
+    expected_source: i64,
+    expected_target: i64,
+    operation: &str,
+    digest: &str,
+) -> Result<Value, BoxError> {
+    let parent_owned: Option<String> = target_parent.map(str::to_owned);
+    let before_owned: Option<String> = before.map(str::to_owned);
+    let after_owned: Option<String> = after.map(str::to_owned);
+    let request: Option<String> = None;
+    let ip: Option<String> = None;
+    let rows = client
+        .query_typed(
+            "SELECT notes_page_move($1::bigint,$2::text::uuid,$3::text::uuid,$4::text::uuid,\
+             $5::text::uuid,$6::text::uuid,$7::bigint,$8::bigint,$9::text::uuid,$10::text,\
+             $11::text,$12::text::inet)::text",
+            &[
+                (&user, Type::INT8),
+                (&page, Type::TEXT),
+                (&target_section, Type::TEXT),
+                (&parent_owned, Type::TEXT),
+                (&before_owned, Type::TEXT),
+                (&after_owned, Type::TEXT),
+                (&expected_source, Type::INT8),
+                (&expected_target, Type::INT8),
+                (&operation, Type::TEXT),
+                (&digest, Type::TEXT),
+                (&request, Type::TEXT),
+                (&ip, Type::TEXT),
+            ],
+        )
+        .await?;
+    notes_parse_row(rows).await
+}
+
+async fn notes_call_create(
+    client: &Client,
+    user: i64,
+    section: &str,
+    title: &str,
+    operation: &str,
+    digest: &str,
+) -> Result<Value, BoxError> {
+    let parent: Option<String> = None;
+    let before: Option<String> = None;
+    let after: Option<String> = None;
+    let request: Option<String> = None;
+    let ip: Option<String> = None;
+    let content = "{\"type\":\"doc\",\"content\":[]}";
+    let rows = client
+        .query_typed(
+            "SELECT notes_page_create($1::bigint,$2::text::uuid,$3::text,$4::text::jsonb,\
+             $5::text::uuid,$6::text::uuid,$7::text::uuid,$8::text::uuid,$9::text,$10::text,\
+             $11::text::inet)::text",
+            &[
+                (&user, Type::INT8),
+                (&section, Type::TEXT),
+                (&title, Type::TEXT),
+                (&content, Type::TEXT),
+                (&parent, Type::TEXT),
+                (&before, Type::TEXT),
+                (&after, Type::TEXT),
+                (&operation, Type::TEXT),
+                (&digest, Type::TEXT),
+                (&request, Type::TEXT),
+                (&ip, Type::TEXT),
+            ],
+        )
+        .await?;
+    notes_parse_row(rows).await
+}
+
+async fn notes_call_delete(
+    client: &Client,
+    user: i64,
+    page: &str,
+    operation: &str,
+    digest: &str,
+) -> Result<Value, BoxError> {
+    let request: Option<String> = None;
+    let ip: Option<String> = None;
+    let rows = client
+        .query_typed(
+            "SELECT notes_page_delete($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,\
+             $5::text,$6::text::inet)::text",
+            &[
+                (&user, Type::INT8),
+                (&page, Type::TEXT),
+                (&operation, Type::TEXT),
+                (&digest, Type::TEXT),
+                (&request, Type::TEXT),
+                (&ip, Type::TEXT),
+            ],
+        )
+        .await?;
+    notes_parse_row(rows).await
+}
+
+fn notes_error_code(err: &BoxError) -> Option<String> {
+    let pg = err.downcast_ref::<tokio_postgres::Error>()?;
+    pg_sqlstate(pg)
+}
+
+fn notes_assert_error_not_deadlock(err: &BoxError, ctx: &str) {
+    if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
+        assert_no_pg_deadlock(pg, ctx);
+    }
+}
+
+async fn notes_cleanup(owner: &Client, acct: &Account) -> Result<(), BoxError> {
+    let mut outcome: Result<(), BoxError> = Ok(());
+    let step = owner
+        .execute("SELECT notes_purge_user($1)", &[&acct.user])
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
+    outcome = settle(outcome, step);
+    let step = owner
+        .execute(
+            "DELETE FROM user_app_entitlements WHERE user_id = $1 AND app = 'notes'",
+            &[&acct.user],
+        )
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
+    outcome = settle(outcome, step);
+    let step = owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = false WHERE key = 'feature.notes'",
+            &[],
+        )
+        .await
+        .map(|_| ())
+        .map_err(Into::into);
+    outcome = settle(outcome, step);
+    let step = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role = replica; \
+             DELETE FROM notes_audit_log WHERE actor_user_id = {}; COMMIT;",
+            acct.user
+        ))
+        .await
+        .map_err(Into::into);
+    settle(outcome, step)
+}
+
+#[tokio::test]
+async fn notes_concurrent_stale_saves_create_exactly_one_conflict_copy() {
+    let Some(db) = Db::for_case("race-notes-c01-conflict-copy") else {
+        return;
+    };
+    let owner = match notes_owner_session(&db).await {
+        Ok(owner) => owner,
+        Err(err) => panic!("owner connect failed: {err}"),
+    };
+    let acct = fixture::account(&owner, "race-notes-c01")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner, &acct).await?;
+        let (_notebook, section, page) = notes_seed(&owner, &acct, 0x10, true).await?;
+        let page = page.ok_or("missing seeded page")?;
+        let barrier = Arc::new(Barrier::new(2));
+        let content = "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"head\"}]}]}";
+        let racer = |idx: u8| {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let page = page.clone();
+            let user = acct.user;
+            let content = content.to_owned();
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let categories: Vec<String> = Vec::new();
+                let operation = notes_uuid(user, 0x100 + u32::from(idx));
+                let digest = if idx == 0 {
+                    "a".repeat(64)
+                } else {
+                    "b".repeat(64)
+                };
+                let title = format!("Race Save {idx}");
+                let outcome = notes_call_save(
+                    &client,
+                    user,
+                    &page,
+                    1,
+                    &title,
+                    &content,
+                    &categories,
+                    None,
+                    &operation,
+                    &digest,
+                )
+                .await;
+                match outcome {
+                    Ok(value) => Ok::<(u8, Value), BoxError>((idx, value)),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-01");
+                        Err(err)
+                    }
+                }
+            }
+        };
+        let (r0, r1) = tokio::join!(racer(0), racer(1));
+        let outcomes = vec![r0?, r1?];
+        let saved = outcomes
+            .iter()
+            .filter(|(_, value)| value["outcome"] == "saved")
+            .count();
+        let conflicts = outcomes
+            .iter()
+            .filter(|(_, value)| value["outcome"] == "conflict_copy")
+            .count();
+        assert_eq!(saved, 1, "exactly one save wins: {outcomes:?}");
+        assert_eq!(
+            conflicts, 1,
+            "exactly one stale save creates a conflict copy: {outcomes:?}"
+        );
+
+        let (revision, conflict_of): (i64, Option<String>) = {
+            let row = owner
+                .query_one(
+                    "SELECT revision, conflict_of_page_id::text FROM notes_pages WHERE id = $1::text::uuid",
+                    &[&page],
+                )
+                .await?;
+            (row.get(0), row.get(1))
+        };
+        assert_eq!(revision, 2, "head page advanced exactly once");
+        assert_eq!(conflict_of, None, "head page is not a conflict copy");
+        let conflict_row = owner
+            .query_one(
+                "SELECT count(*)::bigint, \
+                        count(*) FILTER (WHERE conflict_of_page_id = $2::text::uuid \
+                                           AND conflict_base_revision = 1 AND revision = 1)::bigint \
+                   FROM notes_pages WHERE section_id = $1::text::uuid",
+                &[&section, &page],
+            )
+            .await?;
+        let total: i64 = conflict_row.get(0);
+        let conflict_copies: i64 = conflict_row.get(1);
+        assert_eq!(total, 2, "head + one conflict copy in the section");
+        assert_eq!(
+            conflict_copies, 1,
+            "conflict copy points at head/base revision 1"
+        );
+        let tree_version: i64 = owner
+            .query_one(
+                "SELECT tree_version FROM notes_sections WHERE id = $1::text::uuid",
+                &[&section],
+            )
+            .await?
+            .get(0);
+        assert_eq!(tree_version, 1, "conflict copy bumps section tree_version once");
+        let audit_rows: i64 = owner
+            .query_one(
+                "SELECT count(*)::bigint FROM notes_audit_log \
+                 WHERE actor_user_id = $1 AND action IN ('page.save','page.conflict_copy')",
+                &[&acct.user],
+            )
+            .await?
+            .get(0);
+        assert_eq!(audit_rows, 2, "one page.save + one page.conflict_copy audit row");
+        Ok::<(), BoxError>(())
+    }
+    .await;
+    let mut cleanup = notes_cleanup(&owner, &acct).await;
+    cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup).expect("notes_concurrent_stale_saves_create_exactly_one_conflict_copy");
+}
+
+#[tokio::test]
+async fn notes_concurrent_same_idempotency_key_replays_one_commit() {
+    let Some(db) = Db::for_case("race-notes-c02-idempotent") else {
+        return;
+    };
+    let owner = match notes_owner_session(&db).await {
+        Ok(owner) => owner,
+        Err(err) => panic!("owner connect failed: {err}"),
+    };
+    let acct = fixture::account(&owner, "race-notes-c02")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner, &acct).await?;
+        let (_notebook, section, page) = notes_seed(&owner, &acct, 0x20, true).await?;
+        let page = page.ok_or("missing seeded page")?;
+        let barrier = Arc::new(Barrier::new(2));
+        let operation = notes_uuid(acct.user, 0x200);
+        let digest = "c".repeat(64);
+        let content = "{\"type\":\"doc\",\"content\":[]}";
+        let racer = || {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let page = page.clone();
+            let operation = operation.clone();
+            let digest = digest.clone();
+            let user = acct.user;
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let categories: Vec<String> = Vec::new();
+                let outcome = notes_call_save(
+                    &client,
+                    user,
+                    &page,
+                    1,
+                    "Idempotent Race",
+                    content,
+                    &categories,
+                    None,
+                    &operation,
+                    &digest,
+                )
+                .await;
+                match outcome {
+                    Ok(value) => Ok::<Value, BoxError>(value),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-02");
+                        Err(err)
+                    }
+                }
+            }
+        };
+        let (r0, r1) = tokio::join!(racer(), racer());
+        let v0 = r0?;
+        let v1 = r1?;
+        assert_eq!(v0["outcome"], "saved", "{v0:?}");
+        assert_eq!(v1["outcome"], "saved", "{v1:?}");
+        assert_eq!(
+            v0["revision"],
+            serde_json::json!(2),
+            "replay returns original revision: {v0:?}"
+        );
+        assert_eq!(
+            v1["revision"],
+            serde_json::json!(2),
+            "replay returns original revision: {v1:?}"
+        );
+        assert_eq!(v0["pageId"], v1["pageId"]);
+        let row = owner
+            .query_one(
+                "SELECT (SELECT revision FROM notes_pages WHERE id = $1::text::uuid)::bigint, \
+                        (SELECT count(*) FROM notes_pages WHERE section_id = $2::text::uuid)::bigint, \
+                        (SELECT count(*) FROM notes_operation_receipts \
+                          WHERE owner_user_id = $3 AND operation_id = $4::text::uuid)::bigint, \
+                        (SELECT count(*) FROM notes_audit_log \
+                          WHERE actor_user_id = $3 AND action = 'page.save')::bigint",
+                &[&page, &section, &acct.user, &operation],
+            )
+            .await?;
+        assert_eq!(row.get::<_, i64>(0), 2, "single revision bump");
+        assert_eq!(row.get::<_, i64>(1), 1, "no duplicate/conflict page");
+        assert_eq!(row.get::<_, i64>(2), 1, "single receipt row");
+        assert_eq!(row.get::<_, i64>(3), 1, "single page.save audit row");
+        let tree_version: i64 = owner
+            .query_one(
+                "SELECT tree_version FROM notes_sections WHERE id = $1::text::uuid",
+                &[&section],
+            )
+            .await?
+            .get(0);
+        assert_eq!(tree_version, 0, "idempotent replay never bumps tree_version");
+        Ok::<(), BoxError>(())
+    }
+    .await;
+    let mut cleanup = notes_cleanup(&owner, &acct).await;
+    cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup).expect("notes_concurrent_same_idempotency_key_replays_one_commit");
+}
+
+#[tokio::test]
+async fn notes_concurrent_moves_serialize_without_deadlock_or_duplicate_positions() {
+    let Some(db) = Db::for_case("race-notes-c03-moves") else {
+        return;
+    };
+    let owner = match notes_owner_session(&db).await {
+        Ok(owner) => owner,
+        Err(err) => panic!("owner connect failed: {err}"),
+    };
+    let acct = fixture::account(&owner, "race-notes-c03")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner, &acct).await?;
+        let (notebook, section, page_a) = notes_seed(&owner, &acct, 0x30, true).await?;
+        let page_a = page_a.ok_or("missing seeded page")?;
+        let page_b = notes_uuid(acct.user, 0x33);
+        owner
+            .query_typed(
+                "INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, \
+                    parent_page_id, position, title, content, content_schema_version, \
+                    search_text, revision, categories) \
+                 VALUES ($1::text::uuid, $2::bigint, $3::text::uuid, $4::text::uuid, \
+                    NULL, 2048, 'Race Page B', \
+                    '{\"type\":\"doc\",\"content\":[]}'::text::jsonb, 1, '', 1, ARRAY[]::text[])",
+                &[
+                    (&page_b, Type::TEXT),
+                    (&acct.user, Type::INT8),
+                    (&notebook, Type::TEXT),
+                    (&section, Type::TEXT),
+                ],
+            )
+            .await?;
+        let barrier = Arc::new(Barrier::new(2));
+        // Both racers produce the same final order (B before A) but use
+        // different move primitives and the same initial expectedTreeVersion=0.
+        let racer = |idx: u8| {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let section = section.clone();
+            let page_a = page_a.clone();
+            let page_b = page_b.clone();
+            let user = acct.user;
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let operation = notes_uuid(user, 0x300 + u32::from(idx));
+                let digest = if idx == 0 {
+                    "d".repeat(64)
+                } else {
+                    "e".repeat(64)
+                };
+                let outcome = if idx == 0 {
+                    notes_call_move(
+                        &client,
+                        user,
+                        &page_b,
+                        &section,
+                        None,
+                        Some(&page_a),
+                        None,
+                        0,
+                        0,
+                        &operation,
+                        &digest,
+                    )
+                    .await
+                } else {
+                    notes_call_move(
+                        &client,
+                        user,
+                        &page_a,
+                        &section,
+                        None,
+                        None,
+                        Some(&page_b),
+                        0,
+                        0,
+                        &operation,
+                        &digest,
+                    )
+                    .await
+                };
+                match outcome {
+                    Ok(value) => Ok::<Result<Value, String>, BoxError>(Ok(value)),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-03");
+                        match notes_error_code(&err) {
+                            Some(code) => Ok(Err(code)),
+                            None => Err(err),
+                        }
+                    }
+                }
+            }
+        };
+        let (r0, r1) = tokio::join!(racer(0), racer(1));
+        let o0 = r0?;
+        let o1 = r1?;
+        let mut moved = 0usize;
+        let mut conflicts = 0usize;
+        for outcome in [&o0, &o1] {
+            match outcome {
+                Ok(value) => {
+                    if value["outcome"] == "moved" {
+                        moved += 1;
+                    }
+                }
+                Err(code) => {
+                    if code == "BZ338" {
+                        conflicts += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(moved, 1, "exactly one move wins: {o0:?} {o1:?}");
+        assert_eq!(
+            conflicts, 1,
+            "the loser receives retryable BZ338 tree conflict: {o0:?} {o1:?}"
+        );
+        let rows = owner
+            .query(
+                "SELECT id::text, position FROM notes_pages WHERE section_id = $1::text::uuid \
+                  ORDER BY position, id",
+                &[&section],
+            )
+            .await?;
+        assert_eq!(rows.len(), 2);
+        let first: String = rows[0].get(0);
+        let second: String = rows[1].get(0);
+        assert_eq!(first, page_b, "B ends before A");
+        assert_eq!(second, page_a);
+        let pos_a: i64 = rows[1].get(1);
+        let pos_b: i64 = rows[0].get(1);
+        assert!(
+            pos_b < pos_a && pos_b >= 0,
+            "positions remain ordered and unique"
+        );
+        let tree_version: i64 = owner
+            .query_one(
+                "SELECT tree_version FROM notes_sections WHERE id = $1::text::uuid",
+                &[&section],
+            )
+            .await?
+            .get(0);
+        assert_eq!(tree_version, 1, "only the winning move bumps tree_version");
+        Ok::<(), BoxError>(())
+    }
+    .await;
+    let mut cleanup = notes_cleanup(&owner, &acct).await;
+    cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup)
+        .expect("notes_concurrent_moves_serialize_without_deadlock_or_duplicate_positions");
+}
+
+#[tokio::test]
+async fn notes_concurrent_page_creates_keep_unique_positions() {
+    let Some(db) = Db::for_case("race-notes-c04-create") else {
+        return;
+    };
+    let owner = match notes_owner_session(&db).await {
+        Ok(owner) => owner,
+        Err(err) => panic!("owner connect failed: {err}"),
+    };
+    let acct = fixture::account(&owner, "race-notes-c04")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner, &acct).await?;
+        let (_notebook, section, _page) = notes_seed(&owner, &acct, 0x40, false).await?;
+        let barrier = Arc::new(Barrier::new(2));
+        let racer = |idx: u8| {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let section = section.clone();
+            let user = acct.user;
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let operation = notes_uuid(user, 0x400 + u32::from(idx));
+                let digest = if idx == 0 {
+                    "f".repeat(64)
+                } else {
+                    "1".repeat(64)
+                };
+                let title = format!("Race Create {idx}");
+                let outcome =
+                    notes_call_create(&client, user, &section, &title, &operation, &digest).await;
+                match outcome {
+                    Ok(value) => Ok::<Value, BoxError>(value),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-04");
+                        Err(err)
+                    }
+                }
+            }
+        };
+        let (r0, r1) = tokio::join!(racer(0), racer(1));
+        let v0 = r0?;
+        let v1 = r1?;
+        assert_eq!(v0["outcome"], "created", "{v0:?}");
+        assert_eq!(v1["outcome"], "created", "{v1:?}");
+        let rows = owner
+            .query(
+                "SELECT position FROM notes_pages WHERE section_id = $1::text::uuid \
+                  ORDER BY position",
+                &[&section],
+            )
+            .await?;
+        assert_eq!(rows.len(), 2, "both concurrent creates committed");
+        let p0: i64 = rows[0].get(0);
+        let p1: i64 = rows[1].get(0);
+        assert!(
+            p0 < p1,
+            "concurrent creates received distinct ordered positions: {p0}, {p1}"
+        );
+        let tree_version: i64 = owner
+            .query_one(
+                "SELECT tree_version FROM notes_sections WHERE id = $1::text::uuid",
+                &[&section],
+            )
+            .await?
+            .get(0);
+        assert_eq!(tree_version, 2, "each create bumps tree_version once");
+        Ok::<(), BoxError>(())
+    }
+    .await;
+    let mut cleanup = notes_cleanup(&owner, &acct).await;
+    cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup).expect("notes_concurrent_page_creates_keep_unique_positions");
+}
+
+#[tokio::test]
+async fn notes_concurrent_save_and_delete_serialize_without_orphans() {
+    let Some(db) = Db::for_case("race-notes-c07-save-delete") else {
+        return;
+    };
+    let owner = match notes_owner_session(&db).await {
+        Ok(owner) => owner,
+        Err(err) => panic!("owner connect failed: {err}"),
+    };
+    let acct = fixture::account(&owner, "race-notes-c07")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner, &acct).await?;
+        let (_notebook, section, page) = notes_seed(&owner, &acct, 0x50, true).await?;
+        let page = page.ok_or("missing seeded page")?;
+        let barrier = Arc::new(Barrier::new(2));
+        let saver = {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let page = page.clone();
+            let user = acct.user;
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let categories: Vec<String> = Vec::new();
+                let operation = notes_uuid(user, 0x500);
+                let outcome = notes_call_save(
+                    &client,
+                    user,
+                    &page,
+                    1,
+                    "Concurrent Save",
+                    "{\"type\":\"doc\",\"content\":[]}",
+                    &categories,
+                    None,
+                    &operation,
+                    &"2".repeat(64),
+                )
+                .await;
+                match outcome {
+                    Ok(value) => Ok::<Result<Value, String>, BoxError>(Ok(value)),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-07 saver");
+                        match notes_error_code(&err) {
+                            Some(code) => Ok(Err(code)),
+                            None => Err(err),
+                        }
+                    }
+                }
+            }
+        };
+        let deleter = {
+            let db = &db;
+            let barrier = Arc::clone(&barrier);
+            let page = page.clone();
+            let user = acct.user;
+            async move {
+                let client = notes_racer_client(db, user).await?;
+                barrier.wait().await;
+                let operation = notes_uuid(user, 0x501);
+                let outcome =
+                    notes_call_delete(&client, user, &page, &operation, &"3".repeat(64)).await;
+                match outcome {
+                    Ok(value) => Ok::<Value, BoxError>(value),
+                    Err(err) => {
+                        notes_assert_error_not_deadlock(&err, "notes C-07 deleter");
+                        Err(err)
+                    }
+                }
+            }
+        };
+        let (save_result, delete_result) = tokio::join!(saver, deleter);
+        let save = save_result?;
+        let delete = delete_result?;
+        assert_eq!(delete["outcome"], "deleted", "{delete:?}");
+        match save {
+            Ok(value) => assert_eq!(value["outcome"], "saved", "{value:?}"),
+            Err(code) => assert_eq!(code, "BZ334", "save after successful delete returns BZ334"),
+        }
+        let remaining: i64 = owner
+            .query_one(
+                "SELECT count(*)::bigint FROM notes_pages WHERE section_id = $1::text::uuid",
+                &[&section],
+            )
+            .await?
+            .get(0);
+        assert_eq!(remaining, 0, "no orphan page or conflict copy remains");
+        let audit_delete: i64 = owner
+            .query_one(
+                "SELECT count(*)::bigint FROM notes_audit_log \
+                 WHERE actor_user_id = $1 AND action = 'page.delete'",
+                &[&acct.user],
+            )
+            .await?
+            .get(0);
+        assert_eq!(audit_delete, 1, "delete audit committed");
+        Ok::<(), BoxError>(())
+    }
+    .await;
+    let mut cleanup = notes_cleanup(&owner, &acct).await;
+    cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup).expect("notes_concurrent_save_and_delete_serialize_without_orphans");
+}

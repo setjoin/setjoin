@@ -92,8 +92,8 @@ async fn generated(
     Ok(value.clone())
 }
 const REQUEST_ID: &str = "admin-user-api";
-const APPS: [&str; 7] = [
-    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet",
+const APPS: [&str; 8] = [
+    "mail", "calendar", "contacts", "tasks", "chat", "drive", "meet", "notes",
 ];
 
 /// Match the public status and problem payload, including endpoint-specific extensions.
@@ -159,7 +159,7 @@ fn refusal(action: &str, label: &str, path: &str) -> Option<Value> {
                 422,
                 "validation-failed",
                 "Validation Failed",
-                "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet",
+                "unknown app; must be one of mail, calendar, contacts, tasks, chat, drive, meet, notes",
             );
             v["invalid-params"] = json!([{"field":"app","message":"unknown app"}]);
             Some(v)

@@ -828,6 +828,12 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
     };
+    let notes = crate::notes::NotesRoute {
+        exec: exec.clone(),
+        keys: keys.clone(),
+        issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
+    };
     let mut table = table
         .with(agent)
         .with(event_source)
@@ -877,7 +883,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(drive_native)
         .with(drive_core)
         .with(drive)
-        .with(meet);
+        .with(meet)
+        .with(notes);
     table = table.with(caldav);
     let mut catchall = crate::catchall::CatchallRoute::new()
         .with_terminal_auth(

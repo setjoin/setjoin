@@ -42,6 +42,7 @@ VALID_DOMAIN_CRATES: tuple[str, ...] = (
     "mail-security",
     "mailboxes",
     "meet",
+    "notes",
     "office",
     "platform",
     "recording",
@@ -91,6 +92,8 @@ BASE_SCOPE_TOKENS: set[str] = {
     "drive_runtime_has_node_capability",
     "drive_runtime_has_space_capability",
     "chat_is_member",
+    "notes_notebook_role",
+    "notes_account_active",
     "current_setting",
 }
 

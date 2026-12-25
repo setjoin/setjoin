@@ -10,7 +10,7 @@ contracts, they do not become a second source of business authority.
 - The [typed catalog](../../server/crates/schema/src/feature_registry.rs)
   owns the switch keys, categories, defaults and compiled digest. Platform
   re-exports the same catalog. The latest versioned snapshot is
-  [V334](../../server/crates/domains/platform/testdata/toggle/registry-v334.json).
+  [V335](../../server/crates/domains/platform/testdata/toggle/registry-v335.json).
 - SQL observe mode permits inspection and audited cleanup of unknown keys.
   Enforce requires a matching digest and no unknown keys. Its write guard
   rejects unknown keys. Returning to observe permits cleanup during drift.

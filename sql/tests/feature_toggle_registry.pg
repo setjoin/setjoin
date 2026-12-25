@@ -7,8 +7,8 @@ SELECT set_config('app.capture_notify', 'on', false);
 SELECT is((SELECT mode FROM feature_toggle_registry_state WHERE singleton),
   'observe', 'registry starts in observe mode');
 SELECT is((SELECT registry_digest FROM feature_toggle_registry_state WHERE singleton),
-  '7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',
-  'installed digest is the current compiled registry (V334 projection)');
+  'ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe',
+  'installed digest is the current compiled registry (V335 projection)');
 SELECT is(feature_registry_classify('feature.imap'), 'known', 'compiled key classifies known');
 SELECT is(feature_registry_classify('feature.agent_access'), 'known',
   'V311 classifies feature.agent_access as known');
@@ -34,7 +34,7 @@ SELECT lives_ok($$SELECT feature_toggle_set('legacy.example',true,1,'127.0.0.1',
 -- V275__feature_toggle_registry_projection.sql rotated the compiled digest
 -- (feature-registry-gen over the current key set); pass the CURRENT digest so
 -- this assertion exercises V183's unknown-rows arm (BZ262), not digest skew.
-SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',1,'127.0.0.1','cutover blocked')$$,
+SELECT throws_ok($$SELECT feature_toggle_registry_mode_set('enforce','ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe',1,'127.0.0.1','cutover blocked')$$,
   'BZ262', NULL, 'unknown rows block observe to enforce');
 SELECT lives_ok($$SELECT feature_toggle_delete_unknown('legacy.example',1,'127.0.0.1','clean drift')$$,
   'unknown cleanup succeeds in observe');
@@ -45,7 +45,7 @@ SELECT throws_ok($$SELECT feature_toggle_delete_unknown('feature.imap',1,'127.0.
 
 -- V275 rotated the installed digest (see above); cutover needs the compiled
 -- digest that matches the installed projection state.
-SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','7a95f54230a74dc2b344ef090679deabbec1e798c9e94a59b0a5d96ffa457cc1',1,'127.0.0.1','registry is clean')$$,
+SELECT lives_ok($$SELECT feature_toggle_registry_mode_set('enforce','ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe',1,'127.0.0.1','registry is clean')$$,
   'clean matching registry enters enforce');
 SELECT throws_ok($$INSERT INTO feature_toggles(key,enabled) VALUES('legacy.direct',true)$$,
   'BZ262', NULL, 'legacy direct unknown DML is fenced in enforce');

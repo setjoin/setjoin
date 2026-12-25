@@ -1,0 +1,380 @@
+-- pgTAP: rls_notes.pg — Notes domain FORCE RLS denial + allow proofs (#999).
+-- Runs as the constrained setjoin_app role for authorization assertions and
+-- switches GUCs between Tenant A (owner), Tenant B (foreign active user),
+-- Tenant C (disabled user) and Tenant D (active, no explicit Notes entitlement).
+-- All fixture mutations run inside BEGIN..ROLLBACK.
+BEGIN;
+SELECT plan(54);
+
+-- ── Static posture / helper metadata (superuser connection) ────────────────
+SELECT is(
+  (SELECT count(*) FROM pg_class
+    WHERE relnamespace = 'public'::regnamespace
+      AND relname IN ('notes_notebooks','notes_sections','notes_pages','notes_operation_receipts','notes_audit_log')
+      AND relrowsecurity AND relforcerowsecurity),
+  5::bigint,
+  'precondition: all five Notes tables have ENABLE + FORCE ROW LEVEL SECURITY');
+SELECT is(
+  (SELECT count(*) FROM pg_proc
+    WHERE oid IN ('public.notes_account_active(bigint)'::regprocedure,
+                  'public.notes_notebook_role(bigint,uuid)'::regprocedure)
+      AND proowner = 'setjoin_worker'::regrole
+      AND prosecdef AND provolatile = 's'
+      AND proconfig @> ARRAY['search_path=pg_catalog, public']
+      AND NOT has_function_privilege('public', oid, 'EXECUTE')
+      AND has_function_privilege('setjoin_app', oid, 'EXECUTE')),
+  2::bigint,
+  'both ARCH-018 Notes scope helpers are worker-owned STABLE definers with pinned search_path');
+SELECT is(
+  (SELECT count(*) FROM pg_proc
+    WHERE oid = 'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)'::regprocedure
+      AND proowner = 'setjoin_worker'::regrole AND prosecdef
+      AND proconfig @> ARRAY['search_path=pg_catalog, public']
+      AND NOT has_function_privilege('public', oid, 'EXECUTE')
+      AND has_function_privilege('setjoin_app', oid, 'EXECUTE')),
+  1::bigint,
+  'notes_audit_write is a worker-owned SECURITY DEFINER helper executable by setjoin_app');
+SELECT is(
+  (SELECT prosecdef FROM pg_proc WHERE oid = 'public.notes_search(bigint,text,uuid,uuid,text,integer,text)'::regprocedure),
+  false,
+  'notes_search is SECURITY INVOKER (prosecdef = false)');
+SELECT is(
+  (SELECT count(*) FROM pg_policy WHERE polrelid = 'public.notes_audit_log'::regclass),
+  0::bigint,
+  'precondition: notes_audit_log has zero RLS policies (deny-all)');
+SELECT is(
+  has_table_privilege('setjoin_app', 'public.notes_audit_log', 'SELECT,INSERT,UPDATE,DELETE'),
+  false,
+  'precondition: setjoin_app has no direct table privileges on notes_audit_log');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_audit_log'::regclass AND contype = 'f'),
+  0::bigint,
+  'precondition: notes_audit_log has no foreign keys (audit outlives subjects)');
+
+-- ── Fixtures: users/entitlements + Tenant B rows ────────────────────────────
+SELECT mk_account('notesRlsA') AS mba \gset
+SELECT user_id AS ua FROM mailboxes WHERE id = :mba \gset
+SELECT mk_account('notesRlsB') AS mbb \gset
+SELECT user_id AS ub FROM mailboxes WHERE id = :mbb \gset
+SELECT mk_account('notesRlsC') AS mbc \gset
+SELECT user_id AS uc FROM mailboxes WHERE id = :mbc \gset
+SELECT mk_account('notesRlsD') AS mbd \gset
+SELECT user_id AS ud FROM mailboxes WHERE id = :mbd \gset
+
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES
+  (:ua, 'notes', true), (:ub, 'notes', true), (:uc, 'notes', true)
+  ON CONFLICT (user_id, app) DO UPDATE SET enabled = true;
+INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
+VALUES ('e0300000-0000-4000-8000-0000000000c4'::uuid, :uc, 'standard', 'C own notebook');
+INSERT INTO notes_sections (id, notebook_id, title, position, is_default)
+VALUES ('e0300000-0000-4000-8000-0000000000c5'::uuid,
+        'e0300000-0000-4000-8000-0000000000c4'::uuid, 'C section', 0, false);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0300000-0000-4000-8000-0000000000c6'::uuid, :uc,
+        'e0300000-0000-4000-8000-0000000000c4'::uuid,
+        'e0300000-0000-4000-8000-0000000000c5'::uuid, NULL, 0,
+        'C private title', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+UPDATE users SET enabled = false WHERE id = :uc;
+
+INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
+VALUES ('e0300000-0000-4000-8000-0000000000b1'::uuid, :ub, 'standard', 'B private notebook');
+INSERT INTO notes_sections (id, notebook_id, title, position, is_default)
+VALUES ('e0300000-0000-4000-8000-0000000000b2'::uuid,
+        'e0300000-0000-4000-8000-0000000000b1'::uuid, 'B section', 0, false);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0300000-0000-4000-8000-0000000000b3'::uuid, :ub,
+        'e0300000-0000-4000-8000-0000000000b1'::uuid,
+        'e0300000-0000-4000-8000-0000000000b2'::uuid, NULL, 0,
+        'B secret title', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+INSERT INTO notes_operation_receipts (owner_user_id, operation_id, operation_kind,
+                                      request_digest, result_outcome, result_page_id,
+                                      result_revision, result_current_revision)
+VALUES (:ub, 'e0300000-0000-4000-8000-0000000000b4'::uuid, 'page_save',
+        repeat('b', 64), 'saved', 'e0300000-0000-4000-8000-0000000000b3'::uuid, 1, 1);
+INSERT INTO notes_audit_log (notebook_id, actor_user_id, action, target_type, target_id, outcome)
+VALUES ('e0300000-0000-4000-8000-0000000000b1'::uuid, :ub, 'notebook.create',
+        'notebook', 'e0300000-0000-4000-8000-0000000000b1'::uuid, 'success');
+
+-- ── Legitimate owner flows as setjoin_app (ALLOW-FLOW proofs) ───────────────
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT set_config('app.capture_notify', 'on', true);
+
+SELECT notes_notebook_create(:ua, 'A notebook',
+  'e0300000-0000-4000-8000-0000000000a1'::uuid, repeat('1', 64)) ->> 'id' AS anb \gset
+SELECT ok(
+  :'anb' IS NOT NULL,
+  'notes RLS allow: owner creates notebook as setjoin_app');
+SELECT notes_section_create(:ua, :'anb'::uuid, 'A section',
+  'e0300000-0000-4000-8000-0000000000a2'::uuid, repeat('2', 64), NULL, NULL) ->> 'id' AS asec \gset
+SELECT ok(
+  :'asec' IS NOT NULL,
+  'notes RLS allow: owner creates section as setjoin_app');
+SELECT notes_page_create(:ua, :'asec'::uuid, 'A page',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"hello A"}]}]}'::jsonb,
+  NULL::uuid, NULL::uuid, NULL::uuid,
+  'e0300000-0000-4000-8000-0000000000a4'::uuid, repeat('3', 64), NULL, NULL) ->> 'id' AS apage \gset
+SELECT ok(
+  :'apage' IS NOT NULL,
+  'notes RLS allow: owner creates and reads page as setjoin_app');
+SELECT is(
+  notes_page_get(:ua, :'apage'::uuid) ->> 'title',
+  'A page',
+  'notes RLS allow: owner reads page detail under FORCE RLS');
+SELECT is(
+  (SELECT count(*) FROM notes_operation_receipts
+    WHERE owner_user_id = :ua
+      AND operation_id = 'e0300000-0000-4000-8000-0000000000a4'::uuid),
+  1::bigint,
+  'notes RLS allow: owner writes and reads receipt as setjoin_app');
+SELECT is(
+  (SELECT count(*) FROM notes_pages
+    WHERE owner_user_id = :ua
+      AND notes_notebook_role(:ua, notebook_id) = 'owner'),
+  1::bigint,
+  'notes RLS allow: owner reads own page through FORCE RLS policy');
+SELECT is(
+  (notes_search(:ua, 'hello', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text))
+    -> 'items' -> 0 ->> 'pageId',
+  :'apage',
+  'notes RLS allow: notes_search returns owner hit');
+
+-- ── Cross-tenant denial as Tenant B (setjoin_app GUC=B) ─────────────────────
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT is(
+  (SELECT count(*) FROM notes_notebooks WHERE id = :'anb'::uuid),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero notebooks');
+SELECT is(
+  (SELECT count(*) FROM notes_sections WHERE id = :'asec'::uuid),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero sections');
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE id = :'apage'::uuid),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero pages');
+SELECT is(
+  (SELECT count(*) FROM notes_operation_receipts WHERE owner_user_id = :ua),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero receipts');
+SELECT throws_ok(
+  $$ SELECT count(*) FROM notes_audit_log $$,
+  '42501',
+  NULL,
+  'notes RLS denial: app cannot read or write audit log');
+SELECT throws_ok(
+  format($$ INSERT INTO notes_pages (owner_user_id, notebook_id, section_id, position, title, content)
+            VALUES (%s, %L::uuid, %L::uuid, 9000, 'forged',
+                    '{"type":"doc","content":[]}'::jsonb) $$, :ub, :'anb', :'asec'),
+  '42501',
+  NULL,
+  'notes RLS denial: foreign INSERT into notes_pages is rejected by WITH CHECK');
+SELECT throws_ok(
+  format($$ INSERT INTO notes_notebooks (owner_user_id, kind, title)
+            VALUES (%s, 'standard', 'forged notebook') $$, :ua),
+  '42501',
+  NULL,
+  'notes RLS denial: foreign INSERT into notes_notebooks fails account/owner check');
+SELECT throws_ok(
+  format($$ INSERT INTO notes_sections (notebook_id, title, position)
+            VALUES (%L::uuid, 'forged section', 99) $$, :'anb'),
+  '42501',
+  NULL,
+  'notes RLS denial: foreign INSERT into notes_sections is rejected');
+SELECT throws_ok(
+  format($$ UPDATE notes_operation_receipts SET result_outcome = 'saved'
+             WHERE owner_user_id = %s $$, :ua),
+  '42501',
+  NULL,
+  'notes RLS denial: app receipt UPDATE is denied (no UPDATE grant/policy)');
+SELECT throws_ok(
+  format($$ DELETE FROM notes_operation_receipts WHERE owner_user_id = %s $$, :ua),
+  '42501',
+  NULL,
+  'notes RLS denial: app receipt DELETE is denied (no DELETE grant/policy)');
+WITH u AS (
+  UPDATE notes_pages SET title = 'hijacked'
+   WHERE id = :'apage'::uuid RETURNING 1
+)
+SELECT is(
+  (SELECT count(*) FROM u),
+  0::bigint,
+  'notes RLS denial: foreign UPDATE affects zero pages');
+WITH d AS (
+  DELETE FROM notes_pages
+   WHERE id = :'apage'::uuid RETURNING 1
+)
+SELECT is(
+  (SELECT count(*) FROM d),
+  0::bigint,
+  'notes RLS denial: foreign DELETE affects zero pages');
+SELECT is(
+  notes_tree(:ub, :'anb'::uuid),
+  NULL::jsonb,
+  'notes RLS denial: foreign tree lookup returns NULL (404 no-oracle)');
+SELECT is(
+  notes_page_get(:ub, :'apage'::uuid),
+  NULL::jsonb,
+  'notes RLS denial: foreign page detail returns NULL (404 no-oracle)');
+SELECT is(
+  notes_search(:ub, 'hello', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items',
+  '[]'::jsonb,
+  'notes RLS denial: foreign search returns empty items');
+SELECT throws_ok(
+  format($$ SELECT notes_page_get(%s, %L::uuid) $$, :ua, :'apage'),
+  '42501',
+  NULL,
+  'notes RLS denial: GUC/argument user mismatch is rejected');
+
+-- ── Disabled user fails closed ──────────────────────────────────────────────
+SELECT set_config('app.current_user_id', :uc::text, true);
+SELECT is(
+  notes_account_active(:uc),
+  NULL::text,
+  'notes RLS denial: disabled user has no active Notes account');
+SELECT is(
+  notes_notebook_role(:uc, 'e0300000-0000-4000-8000-0000000000c4'::uuid),
+  NULL::text,
+  'notes RLS denial: disabled user has no notebook role even on own row');
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE owner_user_id = :uc),
+  0::bigint,
+  'notes RLS denial: disabled user sees no own pages');
+SELECT throws_ok(
+  format($$ SELECT notes_notebook_create(%s, 'disabled', 'e0300000-0000-4000-8000-0000000000c1'::uuid, repeat('c', 64)) $$, :uc),
+  'BZ334',
+  NULL,
+  'notes RLS denial: disabled user write fails closed with BZ334 no-oracle');
+
+-- ── Quick container protection + hidden visibility ──────────────────────────
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT is(
+  (SELECT count(*) FROM notes_quick_notes_ensure(:ua)),
+  1::bigint,
+  'notes RLS allow: owner can ensure the quick notes container');
+SELECT is(
+  (SELECT count(*) FROM notes_notebooks WHERE owner_user_id = :ua AND kind = 'quick_notes'),
+  1::bigint,
+  'notes RLS allow: ensure creates exactly one quick notebook');
+SELECT is(
+  (notes_notebooks_list(:ua) -> 'notebooks') @> '[{"kind":"quick_notes"}]'::jsonb,
+  false,
+  'notes RLS allow: quick notebook is hidden from GET /notebooks projection');
+SELECT throws_ok(
+  format($$ SELECT notes_notebook_delete(%s,
+        (SELECT id FROM notes_notebooks WHERE owner_user_id = %s AND kind = 'quick_notes'),
+        'e0300000-0000-4000-8000-0000000000c2'::uuid, repeat('d', 64)) $$, :ua, :ua),
+  'BZ342',
+  NULL,
+  'notes RLS allow: quick notebook delete is rejected with BZ342');
+SELECT throws_ok(
+  format($$ SELECT notes_section_delete(%s,
+        (SELECT id FROM notes_sections WHERE is_default LIMIT 1),
+        'e0300000-0000-4000-8000-0000000000c3'::uuid, repeat('e', 64)) $$, :ua),
+  'BZ342',
+  NULL,
+  'notes RLS allow: quick default section delete is rejected with BZ342');
+SELECT throws_ok(
+  format($$ UPDATE notes_notebooks SET title = 'renamed quick'
+      WHERE owner_user_id = %s AND kind = 'quick_notes' $$, :ua),
+  'BZ342',
+  NULL,
+  'notes RLS allow: direct quick notebook rename trigger rejects with BZ342');
+SELECT throws_ok(
+  format($$ UPDATE notes_sections SET title = 'renamed default'
+      WHERE is_default $$),
+  'BZ342',
+  NULL,
+  'notes RLS allow: direct quick default section rename trigger rejects with BZ342');
+
+-- ── ON DELETE SET NULL on a referenced original keeps the conflict copy ─────
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0300000-0000-4000-8000-0000000000e1'::uuid, :ua, :'anb'::uuid, :'asec'::uuid, NULL,
+        5120, 'Original to delete', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision,
+                         conflict_of_page_id, conflict_base_revision)
+VALUES ('e0300000-0000-4000-8000-0000000000e2'::uuid, :ua, :'anb'::uuid, :'asec'::uuid, NULL,
+        6144, 'Surviving conflict copy', '{"type":"doc","content":[]}'::jsonb, 1, '', 1,
+        'e0300000-0000-4000-8000-0000000000e1'::uuid, 1);
+DELETE FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e1'::uuid;
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e2'::uuid),
+  1::bigint,
+  'notes RLS allow: conflict copy survives ON DELETE SET NULL when original is deleted');
+SELECT is(
+  (SELECT (conflict_of_page_id IS NULL AND conflict_base_revision IS NULL)
+     FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e2'::uuid),
+  true,
+  'notes RLS allow: deleting original clears conflict_of_page_id and conflict_base_revision together');
+
+-- ── Feature OFF / missing entitlement fail closed (superuser + helper) ──────
+RESET ROLE;
+UPDATE feature_toggles SET enabled = false WHERE key = 'feature.notes';
+SELECT is(
+  notes_account_active(:ua),
+  NULL::text,
+  'notes RLS denial: feature.notes OFF makes notes_account_active NULL even for entitled owner');
+SELECT is(
+  check_user_app_entitlement(:ua, 'notes'),
+  false,
+  'notes RLS denial: check_user_app_entitlement is false while feature.notes is OFF even for entitled owner');
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+SELECT is(
+  notes_account_active(:ud),
+  NULL::text,
+  'notes RLS denial: missing explicit notes entitlement row fails closed');
+SELECT is(
+  check_user_app_entitlement(:ud, 'notes'),
+  false,
+  'notes RLS denial: check_user_app_entitlement never default-allows missing notes row');
+
+-- ── Audit writer actor binding + worker-only execute boundaries ─────────────
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT throws_ok(
+  format($$ SELECT notes_audit_write(%s, NULL::uuid, 'notebook.create', 'notebook',
+                                      NULL::uuid, NULL, NULL, 'success', NULL::inet) $$, :ub),
+  '42501',
+  NULL,
+  'notes RLS denial: notes_audit_write rejects a forged actor');
+SELECT ok(
+  notes_audit_write(:ua, :'anb'::uuid, 'notebook.create', 'notebook',
+                    :'anb'::uuid, 'rls-test',
+                    'e0300000-0000-4000-8000-0000000000a6'::uuid,
+                    'success', '127.0.0.1'::inet) > 0,
+  'notes RLS allow: same-transaction notes_audit_write appends metadata row');
+SELECT throws_ok(
+  format($$ SELECT notes_purge_user(%s) $$, :ua),
+  '42501',
+  NULL,
+  'notes RLS denial: setjoin_app cannot execute notes_purge_user');
+SELECT throws_ok(
+  $$ SELECT notes_prune_operation_receipts(10) $$,
+  '42501',
+  NULL,
+  'notes RLS denial: setjoin_app cannot execute notes_prune_operation_receipts');
+
+-- ── Audit log is immutable even for the owner connection ────────────────────
+RESET ROLE;
+SELECT throws_ok(
+  $$ UPDATE notes_audit_log SET outcome = 'tampered' $$,
+  '42501',
+  NULL,
+  'notes RLS denial: notes_audit_log UPDATE is rejected by immutable trigger');
+SELECT throws_ok(
+  $$ DELETE FROM notes_audit_log $$,
+  '42501',
+  NULL,
+  'notes RLS denial: notes_audit_log DELETE is rejected by immutable trigger');
+SELECT ok(
+  (SELECT count(*) FROM notes_audit_log WHERE actor_user_id IN (:ua, :ub)) >= 2,
+  'notes RLS allow: superuser audit projection sees metadata rows after helper write');
+
+SELECT * FROM finish();
+ROLLBACK;

@@ -1,0 +1,345 @@
+//! Static typed SQL contract catalog for `setjoin-notes` (E03 / #999).
+//! Every statement is listed here; domain code never formats SQL.
+use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope, Type};
+
+const JSON_TEXT: &[ColumnSpec] = &[ColumnSpec::unnamed(Type::TEXT)];
+const JSON_OPTIONAL: &[ColumnSpec] = &[ColumnSpec::unnamed(Type::TEXT)];
+
+/// `feature.notes` runtime gate; missing row fails closed to false.
+pub const FEATURE_ENABLED: SqlContract = SqlContract {
+    id: "notes.feature_enabled",
+    domain: "notes",
+    sql: "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
+    params: &[Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::AuthPreScope,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+/// Fail-closed Notes app entitlement (explicit row + enabled toggle required).
+pub const APP_ENTITLED: SqlContract = SqlContract {
+    id: "notes.app_entitled",
+    domain: "notes",
+    sql: "SELECT check_user_app_entitlement($1::bigint,'notes')",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const NOTEBOOKS_LIST: SqlContract = SqlContract {
+    id: "notes.notebooks_list",
+    domain: "notes",
+    sql: "SELECT notes_notebooks_list($1::bigint)::text",
+    params: &[Type::INT8],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const TREE: SqlContract = SqlContract {
+    id: "notes.tree",
+    domain: "notes",
+    sql: "SELECT notes_tree($1::bigint,$2::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT],
+    columns: JSON_OPTIONAL,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_GET: SqlContract = SqlContract {
+    id: "notes.page_get",
+    domain: "notes",
+    sql: "SELECT notes_page_get($1::bigint,$2::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT],
+    columns: JSON_OPTIONAL,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SEARCH: SqlContract = SqlContract {
+    id: "notes.search",
+    domain: "notes",
+    sql: "SELECT notes_search($1::bigint,$2::text,$3::text::uuid,$4::text::uuid,$5::text,$6::integer,$7::text)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT4,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const NOTEBOOK_CREATE: SqlContract = SqlContract {
+    id: "notes.notebook_create",
+    domain: "notes",
+    sql: "SELECT notes_notebook_create($1::bigint,$2::text,$3::text::uuid,$4::text,$5::text,$6::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const NOTEBOOK_RENAME: SqlContract = SqlContract {
+    id: "notes.notebook_rename",
+    domain: "notes",
+    sql: "SELECT notes_notebook_rename($1::bigint,$2::text::uuid,$3::text,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const NOTEBOOK_DELETE: SqlContract = SqlContract {
+    id: "notes.notebook_delete",
+    domain: "notes",
+    sql: "SELECT notes_notebook_delete($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::text,$6::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SECTION_CREATE: SqlContract = SqlContract {
+    id: "notes.section_create",
+    domain: "notes",
+    sql: "SELECT notes_section_create($1::bigint,$2::text::uuid,$3::text,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SECTION_RENAME: SqlContract = SqlContract {
+    id: "notes.section_rename",
+    domain: "notes",
+    sql: "SELECT notes_section_rename($1::bigint,$2::text::uuid,$3::text,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SECTION_DELETE: SqlContract = SqlContract {
+    id: "notes.section_delete",
+    domain: "notes",
+    sql: "SELECT notes_section_delete($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::text,$6::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_CREATE: SqlContract = SqlContract {
+    id: "notes.page_create",
+    domain: "notes",
+    sql: "SELECT notes_page_create($1::bigint,$2::text::uuid,$3::text,$4::text::jsonb,$5::text::uuid,$6::text::uuid,$7::text::uuid,$8::text::uuid,$9::text,$10::text,$11::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const QUICK_PAGE_CREATE: SqlContract = SqlContract {
+    id: "notes.quick_page_create",
+    domain: "notes",
+    sql: "SELECT notes_quick_page_create($1::bigint,$2::text,$3::text::jsonb,$4::text[],$5::text,$6::text::uuid,$7::text,$8::text,$9::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_SAVE: SqlContract = SqlContract {
+    id: "notes.page_save",
+    domain: "notes",
+    sql: "SELECT notes_page_save($1::bigint,$2::text::uuid,$3::bigint,$4::text,$5::text::jsonb,$6::text[],$7::text,$8::text::uuid,$9::text,$10::text,$11::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_MOVE: SqlContract = SqlContract {
+    id: "notes.page_move",
+    domain: "notes",
+    sql: "SELECT notes_page_move($1::bigint,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5::text::uuid,$6::text::uuid,$7::bigint,$8::bigint,$9::text::uuid,$10::text,$11::text,$12::text::inet,$13::bigint)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_COPY: SqlContract = SqlContract {
+    id: "notes.page_copy",
+    domain: "notes",
+    sql: "SELECT notes_page_copy($1::bigint,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5::text,$6::text::uuid,$7::text,$8::text,$9::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_DELETE: SqlContract = SqlContract {
+    id: "notes.page_delete",
+    domain: "notes",
+    sql: "SELECT notes_page_delete($1::bigint,$2::text::uuid,$3::text::uuid,$4::text,$5::text,$6::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const SQL_CONTRACTS: &[SqlContract] = &[
+    FEATURE_ENABLED,
+    APP_ENTITLED,
+    NOTEBOOKS_LIST,
+    TREE,
+    PAGE_GET,
+    SEARCH,
+    NOTEBOOK_CREATE,
+    NOTEBOOK_RENAME,
+    NOTEBOOK_DELETE,
+    SECTION_CREATE,
+    SECTION_RENAME,
+    SECTION_DELETE,
+    PAGE_CREATE,
+    QUICK_PAGE_CREATE,
+    PAGE_SAVE,
+    PAGE_MOVE,
+    PAGE_COPY,
+    PAGE_DELETE,
+];

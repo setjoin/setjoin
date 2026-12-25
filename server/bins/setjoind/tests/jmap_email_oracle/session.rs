@@ -123,6 +123,16 @@ impl Step<'_> {
                 .and_then(|r| r["enabled"].as_bool());
             apps[name] = json!(flag(switch, true) && grant.unwrap_or(true));
         }
+        // Notes is fail-closed: both the toggle and explicit entitlement row
+        // must be present and enabled.
+        apps["notes"] = json!(
+            flag("feature.notes", false)
+                && grants
+                    .iter()
+                    .find(|r| r["user_id"] == f.user && r["app"] == "notes")
+                    .and_then(|r| r["enabled"].as_bool())
+                    .unwrap_or(false)
+        );
         // None of these accounts has personal requests or pending assignments.
         // Administrator permissions alone do not grant access to the inbox.
         apps["approvals"] = json!(false);

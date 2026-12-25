@@ -1,10 +1,10 @@
-//! Live PostgreSQL 189-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
+//! Live PostgreSQL 194-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
 //! for Wave 1.8e (#546e, completing Wave 1 #536).
 //!
 //! Reads `config/table-ownership-manifest.json` directly from the repository root at
 //! runtime, asserts zero pending RLS cutover tables and zero pending legacy cross-domain
 //! writes, verifies `relrowsecurity AND relforcerowsecurity` on every single scoped table
-//! (61 `mailbox_scoped` + 128 `user_scoped` = 189 tables), asserts exact 1:1 probe
+//! (61 `mailbox_scoped` + 133 `user_scoped` = 194 tables), asserts exact 1:1 probe
 //! coverage with zero uncovered manifest tables, and proves under real `setjoin_app`
 //! (`rolsuper = false`, `rolbypassrls = false`) with strictly divergent tenant IDs
 //! (`user_id != mailbox_id`, `DATABASE_SECURITY.md:169-171`):
@@ -326,7 +326,7 @@ impl<'a> JsonParser<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 189-table RLS probe specification
+// 194-table RLS probe specification
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,7 +374,7 @@ struct TableProbe {
 // H1 = 'a1...' (64 hex chars), H2 = 'b2...' (64 hex chars)
 // UUIDs: 91000100-0000-4000-8000-0000000000XX
 
-/// Non-scoped parent fixture rows required by foreign keys of the 189 scoped tables.
+/// Non-scoped parent fixture rows required by foreign keys of the 194 scoped tables.
 const NON_SCOPED_PARENT_SETUP_BEFORE_USERS: &str = r#"
 INSERT INTO domains (id, name) VALUES (900001, 'rls-matrix-546e.test') ON CONFLICT (id) DO NOTHING;
 INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES
@@ -438,7 +438,7 @@ INSERT INTO mail_work_outbox (id, event_id, consumer_kind, dedupe_key, payload) 
 "#;
 
 /// Ordered topologically by FK dependencies so every parent row is seeded before children.
-/// Exact 1:1 coverage with all 189 scoped tables (61 mailbox_scoped + 128 user_scoped) in
+/// Exact 1:1 coverage with all 194 scoped tables (61 mailbox_scoped + 133 user_scoped) in
 /// `config/table-ownership-manifest.json` is strictly asserted at runtime!
 const PROBES: &[TableProbe] = &[
     // --- 1. Root identity & mailbox tables ---
@@ -2152,6 +2152,52 @@ const PROBES: &[TableProbe] = &[
         update_set: "hidden = hidden",
         insert_a_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, false)",
     },
+    // --- Notes domain (V012 / #999): five user_scoped FORCE RLS tables ---
+    TableProbe {
+        table: "notes_notebooks",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.notes'; DELETE FROM public.user_app_entitlements WHERE user_id = 910001 AND app = 'notes'; INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (910001, 'notes', true); INSERT INTO public.notes_notebooks (id, owner_user_id, kind, title) VALUES ('91000100-0000-4000-8000-000000000101'::uuid, 910001, 'standard', 'RLS Notes Notebook A')",
+        where_a: "id = '91000100-0000-4000-8000-000000000101'::uuid",
+        update_set: "title = title",
+        insert_a_sql: "INSERT INTO public.notes_notebooks (id, owner_user_id, kind, title) VALUES ('91000100-0000-4000-8000-000000000111'::uuid, 910001, 'standard', 'ins notebook')",
+    },
+    TableProbe {
+        table: "notes_sections",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_sections (id, notebook_id, title, position, is_default) VALUES ('91000100-0000-4000-8000-000000000102'::uuid, '91000100-0000-4000-8000-000000000101'::uuid, 'RLS Notes Section A', 0, false)",
+        where_a: "id = '91000100-0000-4000-8000-000000000102'::uuid",
+        update_set: "title = title",
+        insert_a_sql: "INSERT INTO public.notes_sections (id, notebook_id, title, position) VALUES ('91000100-0000-4000-8000-000000000112'::uuid, '91000100-0000-4000-8000-000000000101'::uuid, 'ins section', 1)",
+    },
+    TableProbe {
+        table: "notes_pages",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id, position, title, content, content_schema_version, search_text, revision, categories) VALUES ('91000100-0000-4000-8000-000000000103'::uuid, 910001, '91000100-0000-4000-8000-000000000101'::uuid, '91000100-0000-4000-8000-000000000102'::uuid, NULL, 0, 'RLS Notes Page A', '{\"type\":\"doc\",\"content\":[]}'::jsonb, 1, '', 1, ARRAY[]::text[])",
+        where_a: "id = '91000100-0000-4000-8000-000000000103'::uuid",
+        update_set: "title = title",
+        insert_a_sql: "INSERT INTO public.notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id, position, title, content, content_schema_version, search_text, revision, categories) VALUES ('91000100-0000-4000-8000-000000000113'::uuid, 910001, '91000100-0000-4000-8000-000000000101'::uuid, '91000100-0000-4000-8000-000000000102'::uuid, NULL, 1024, 'ins page', '{\"type\":\"doc\",\"content\":[]}'::jsonb, 1, '', 1, ARRAY[]::text[])",
+    },
+    TableProbe {
+        table: "notes_operation_receipts",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_operation_receipts (owner_user_id, operation_id, operation_kind, request_digest, result_outcome, result_page_id, result_revision, result_current_revision) VALUES (910001, '91000100-0000-4000-8000-000000000201'::uuid, 'page_save', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'saved', '91000100-0000-4000-8000-000000000103'::uuid, 1, 1)",
+        where_a: "owner_user_id = 910001 AND operation_id = '91000100-0000-4000-8000-000000000201'::uuid",
+        update_set: "result_outcome = result_outcome",
+        insert_a_sql: "INSERT INTO public.notes_operation_receipts (owner_user_id, operation_id, operation_kind, request_digest, result_outcome) VALUES (910001, '91000100-0000-4000-8000-000000000211'::uuid, 'page_delete', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'deleted')",
+    },
+    TableProbe {
+        table: "notes_audit_log",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::DefaultDeny,
+        seed_sql: "INSERT INTO public.notes_audit_log (notebook_id, actor_user_id, action, target_type, target_id, outcome) VALUES ('91000100-0000-4000-8000-000000000101'::uuid, 910001, 'notebook.create', 'notebook', '91000100-0000-4000-8000-000000000101'::uuid, 'success')",
+        where_a: "actor_user_id = 910001 AND action = 'notebook.create'",
+        update_set: "outcome = outcome",
+        insert_a_sql: "INSERT INTO public.notes_audit_log (notebook_id, actor_user_id, action, target_type, target_id, outcome) VALUES ('91000100-0000-4000-8000-000000000101'::uuid, 910001, 'notebook.create', 'notebook', '91000100-0000-4000-8000-000000000101'::uuid, 'success')",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2446,11 +2492,39 @@ async fn rollback_tx(app: &Client) {
 
 async fn select_count(client: &Client, table: &str, where_clause: &str) -> i64 {
     let sql = format!("SELECT count(*) FROM public.{table} WHERE {where_clause}");
+    match client.query_one(&sql, &[]).await {
+        Ok(row) => row.get(0),
+        // Default-deny tables revoke direct table privileges; permission denied is
+        // a stronger denial than zero visible rows.
+        Err(e) if e.code().map(|c| c.code()) == Some("42501") => 0,
+        Err(e) => panic!("SELECT failed on {table}: {e}"),
+    }
+}
+
+async fn select_count_in_tx(client: &Client, table: &str, where_clause: &str) -> i64 {
     client
-        .query_one(&sql, &[])
+        .batch_execute("SAVEPOINT sp_sel")
         .await
-        .unwrap_or_else(|e| panic!("SELECT failed on {table}: {e}"))
-        .get(0)
+        .expect("SAVEPOINT sp_sel");
+    let sql = format!("SELECT count(*) FROM public.{table} WHERE {where_clause}");
+    let count = match client.query_one(&sql, &[]).await {
+        Ok(row) => row.get(0),
+        // Default-deny tables revoke direct table privileges; roll back to the
+        // savepoint so subsequent probes inside the same transaction can run.
+        Err(e) if e.code().map(|c| c.code()) == Some("42501") => {
+            client
+                .batch_execute("ROLLBACK TO SAVEPOINT sp_sel")
+                .await
+                .expect("ROLLBACK TO SAVEPOINT sp_sel");
+            0
+        }
+        Err(e) => panic!("SELECT failed on {table}: {e}"),
+    };
+    client
+        .batch_execute("RELEASE SAVEPOINT sp_sel")
+        .await
+        .expect("RELEASE SAVEPOINT sp_sel");
+    count
 }
 
 async fn assert_update_denied(app: &Client, probe: &TableProbe, ctx: &str) {
@@ -2623,6 +2697,7 @@ async fn cleanup_fixtures(owner: &Client) {
                  DELETE FROM public.mailbox_audit_log WHERE mailbox_id IN (920001, 920002); \
                  DELETE FROM public.drive_audit_log WHERE space_id = 930100; \
                  DELETE FROM public.agent_audit_log WHERE user_id IN (910001, 910002); \
+                 DELETE FROM public.notes_audit_log WHERE actor_user_id IN (910001, 910002); \
                  COMMIT;",
             )
             .await
@@ -2635,6 +2710,7 @@ async fn cleanup_fixtures(owner: &Client) {
             "mailbox_audit_log"
                 | "drive_audit_log"
                 | "agent_audit_log"
+                | "notes_audit_log"
                 // V340 needs the lifecycle row while each alias is removed.
                 // The ordered parent cleanup below deletes it after the aliases.
                 | "mailbox_lifecycle"
@@ -2663,6 +2739,8 @@ async fn cleanup_fixtures(owner: &Client) {
         "DELETE FROM public.mailbox_address_claims WHERE mailbox_id IN (920001, 920002)",
         "DELETE FROM public.mailbox_lifecycle WHERE mailbox_id IN (920001, 920002)",
         "DELETE FROM public.mailboxes WHERE id IN (920001, 920002)",
+        "DELETE FROM public.user_app_entitlements WHERE user_id IN (910001, 910002, 910003, 910004) AND app = 'notes'",
+        "UPDATE public.feature_toggles SET enabled = false WHERE key = 'feature.notes'",
         "DELETE FROM public.users WHERE id IN (910001, 910002, 910003, 910004)",
         "DELETE FROM public.identity_sources WHERE id = 900040",
         "DELETE FROM public.rule_templates WHERE id = 900080",
@@ -2684,11 +2762,11 @@ async fn cleanup_fixtures(owner: &Client) {
 }
 
 // ---------------------------------------------------------------------------
-// Manifest verification + 189-table live `setjoin_app` proof test
+// Manifest verification + 194-table live `setjoin_app` proof test
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
+async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
     assert_ne!(
         USER_A, MAILBOX_A,
         "Tenant A user_id must diverge from mailbox_id"
@@ -2765,10 +2843,10 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 61, "expected 61 mailbox_scoped tables");
-    assert_eq!(user_count, 128, "expected 128 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 189, "expected 189 scoped tables");
+    assert_eq!(user_count, 133, "expected 133 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 194, "expected 194 scoped tables");
 
-    // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
+    // 2. Assert exact 1:1 coverage between manifest's 194 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
     for p in PROBES {
         assert!(
@@ -2791,12 +2869,12 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 189);
+    assert_eq!(PROBES.len(), 194);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
         skip_or_fail(
-            "rls_full_matrix_189_scoped_tables_under_setjoin_app",
+            "rls_full_matrix_194_scoped_tables_under_setjoin_app",
             "no-dsn",
         );
         return;
@@ -2805,7 +2883,7 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
                 &format!("owner-connect-failed: {e}"),
             );
             return;
@@ -2841,7 +2919,7 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
                 &format!("app-connect-failed: {e}"),
             );
             return;
@@ -2853,7 +2931,7 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_189_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
                 &format!("app-unset-connect-failed: {e}"),
             );
             return;
@@ -2889,8 +2967,8 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
     assert!(!rolsuper, "setjoin_app must have rolsuper = false");
     assert!(!rolbypassrls, "setjoin_app must have rolbypassrls = false");
 
-    // 5. Verify `pg_class` has ALL 189 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
-    //    and zero USING(true)/WITH CHECK(true) policies across all 189 tables.
+    // 5. Verify `pg_class` has ALL 194 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
+    //    and zero USING(true)/WITH CHECK(true) policies across all 194 tables.
     let scoped_names: Vec<String> = manifest_scoped.keys().cloned().collect();
     let rls_rows = owner
         .query(
@@ -2904,8 +2982,8 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        189,
-        "all 189 scoped tables must exist in pg_class"
+        194,
+        "all 194 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -2938,13 +3016,13 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
         .collect();
     assert!(
         open_pols.is_empty(),
-        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 189 scoped tables; found: {open_pols:?}"
+        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 194 scoped tables; found: {open_pols:?}"
     );
 
-    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 189 tables.
+    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 194 tables.
     cleanup_fixtures(&owner).await;
 
-    let matrix_result = std::panic::AssertUnwindSafe(run_live_189_matrix(&owner, &app, &app_unset));
+    let matrix_result = std::panic::AssertUnwindSafe(run_live_194_matrix(&owner, &app, &app_unset));
     let outcome = futures_util::FutureExt::catch_unwind(matrix_result).await;
 
     // 7. Roll back any open transactions on `app` / `app_unset` before owner teardown so held
@@ -2958,14 +3036,14 @@ async fn rls_full_matrix_189_scoped_tables_under_setjoin_app() {
     }
 }
 
-async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
+async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
         .batch_execute(NON_SCOPED_PARENT_SETUP_BEFORE_USERS)
         .await
         .expect("seed non-scoped parents before users");
 
-    // Seed all 189 scoped tables in topological FK order, inserting mid-graph non-scoped parents
+    // Seed all 194 scoped tables in topological FK order, inserting mid-graph non-scoped parents
     // right after `mailboxes` and `mail_thread_work_events`.
     for probe in PROBES {
         owner
@@ -2991,7 +3069,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         }
     }
 
-    // Probe every single one of the 189 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
+    // Probe every single one of the 194 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
     for probe in PROBES {
         // Precondition: owner sees Tenant A's seeded row.
@@ -3005,7 +3083,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (1) Cross-tenant Tenant B (USER_B, MAILBOX_B): SELECT, UPDATE, DELETE, INSERT.
         set_scope(app, Some(USER_B), Some(MAILBOX_B)).await;
         if probe.guc_mode != GucMode::UserAuthSelectOwnerWrite {
-            let sel_b = select_count(app, probe.table, probe.where_a).await;
+            let sel_b = select_count_in_tx(app, probe.table, probe.where_a).await;
             assert_eq!(
                 sel_b, 0,
                 "[{}] Tenant B cross-tenant SELECT must return 0 rows, got {sel_b}",
@@ -3022,7 +3100,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
             GucMode::MailboxOnly => {
                 // (USER_A, MAILBOX_B): matching user_id must NOT unlock mailbox_scoped table!
                 set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
-                let sel_swapped = select_count(app, probe.table, probe.where_a).await;
+                let sel_swapped = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_swapped, 0,
                     "[{}] swapped GUC (USER_A, MAILBOX_B) must deny SELECT on mailbox-keyed table",
@@ -3041,7 +3119,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
                 // (USER_B, MAILBOX_A): proves app.current_mailbox_id is the active GUC.
                 set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
-                let sel_mb = select_count(app, probe.table, probe.where_a).await;
+                let sel_mb = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_mb, 1,
                     "[{}] (USER_B, MAILBOX_A) must see Tenant A row via app.current_mailbox_id",
@@ -3051,7 +3129,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
                 if matches!(probe.table, "rules_retro_sweeps" | "rule_applications") {
                     set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
-                    assert_eq!(select_count(app, probe.table, probe.where_a).await, 1);
+                    assert_eq!(select_count_in_tx(app, probe.table, probe.where_a).await, 1);
                     assert_update_denied(app, probe, "own mailbox").await;
                     assert_delete_denied(app, probe, "own mailbox").await;
                     assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, "own mailbox")
@@ -3071,7 +3149,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
             GucMode::UserOnly => {
                 // (USER_B, MAILBOX_A): matching mailbox_id must NOT unlock user-keyed table!
                 set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
-                let sel_swapped = select_count(app, probe.table, probe.where_a).await;
+                let sel_swapped = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_swapped, 0,
                     "[{}] swapped GUC (USER_B, MAILBOX_A) must deny SELECT on user-keyed table",
@@ -3095,7 +3173,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                     USER_A
                 };
                 set_scope(app, Some(owner_u), Some(MAILBOX_B)).await;
-                let sel_u = select_count(app, probe.table, probe.where_a).await;
+                let sel_u = select_count_in_tx(app, probe.table, probe.where_a).await;
                 assert_eq!(
                     sel_u, 1,
                     "[{}] ({owner_u}, MAILBOX_B) must see Tenant A row via app.current_user_id",
@@ -3126,7 +3204,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                     ("swapped (USER_B, MAILBOX_A)", USER_B, MAILBOX_A),
                 ] {
                     set_scope(app, Some(u), Some(m)).await;
-                    let sel = select_count(app, probe.table, probe.where_a).await;
+                    let sel = select_count_in_tx(app, probe.table, probe.where_a).await;
                     assert_eq!(sel, 0, "[{}] {label} must deny SELECT", probe.table);
                     assert_update_denied(app, probe, label).await;
                     assert_delete_denied(app, probe, label).await;
@@ -3136,7 +3214,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // Matching BOTH GUCs unlocks Tenant A SELECT.
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] (USER_A, MAILBOX_A) must see Tenant A row",
                     probe.table
@@ -3159,7 +3237,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 }
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] Tenant A must see own row",
                     probe.table
@@ -3170,7 +3248,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // Even Tenant A is denied on default-deny tables (zero policies for setjoin_app).
                 set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     0,
                     "[{}] default-deny table must hide row even from Tenant A",
                     probe.table
@@ -3191,7 +3269,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // user (`USER_B`) can SELECT Tenant A's meeting, while writes remain strictly owner-only.
                 set_scope(app, Some(USER_B), Some(MAILBOX_B)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     1,
                     "[{}] authenticated Tenant B must see org-visible row (V134:63)",
                     probe.table
@@ -3212,7 +3290,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                 // (None, MAILBOX_A): mailbox_id alone must NOT satisfy current_user_id IS NOT NULL!
                 set_scope(app, None, Some(MAILBOX_A)).await;
                 assert_eq!(
-                    select_count(app, probe.table, probe.where_a).await,
+                    select_count_in_tx(app, probe.table, probe.where_a).await,
                     0,
                     "[{}] (None, MAILBOX_A) must deny SELECT when app.current_user_id is unset",
                     probe.table
@@ -3224,7 +3302,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (3a) Truly-unset GUCs (NULL on fresh connection `app_unset` that NEVER ran `set_config`).
         app_unset.batch_execute("BEGIN").await.expect("BEGIN unset");
         assert_eq!(
-            select_count(app_unset, probe.table, probe.where_a).await,
+            select_count_in_tx(app_unset, probe.table, probe.where_a).await,
             0,
             "[{}] truly-unset (NULL) GUCs must return 0 rows",
             probe.table
@@ -3243,7 +3321,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         // (3b) Empty-string GUCs ('') on `app` also fail closed.
         set_empty_scope(app).await;
         assert_eq!(
-            select_count(app, probe.table, probe.where_a).await,
+            select_count_in_tx(app, probe.table, probe.where_a).await,
             0,
             "[{}] empty ('') GUCs must return 0 rows",
             probe.table
@@ -3263,9 +3341,9 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 189, "must verify all 189 scoped tables");
+    assert_eq!(verified_count, 194, "must verify all 194 scoped tables");
 
-    // Verify `app_unset` still has truly NULL GUCs after all 189 table probes.
+    // Verify `app_unset` still has truly NULL GUCs after all 194 table probes.
     let still_unset: bool = app_unset
         .query_one(
             "SELECT current_setting('app.current_user_id', true) IS NULL \
@@ -3277,7 +3355,7 @@ async fn run_live_189_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         .get(0);
     assert!(
         still_unset,
-        "app_unset connection must still have NULL GUCs after probing all 189 tables"
+        "app_unset connection must still have NULL GUCs after probing all 194 tables"
     );
 
     // (6) `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` anti-oracle proof (ARCH-018:51).
