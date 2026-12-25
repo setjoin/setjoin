@@ -813,6 +813,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
 
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
     let mut master_color_maps: BTreeMap<MasterId, ColorMap> = BTreeMap::new();
+    let mut layout_color_maps: BTreeMap<LayoutId, ColorMap> = BTreeMap::new();
     let mut layout_drafts: Vec<SlideLayout> = Vec::new();
     let mut chrome_rekeys: Vec<ChromeRekey> = Vec::new();
     let mut synthetic_ids_by_layout: BTreeMap<LayoutId, BTreeSet<u32>> = BTreeMap::new();
@@ -902,6 +903,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .copied()
             .unwrap_or_default()
             .with_override(root);
+        layout_color_maps.insert(LayoutId(id), color_map);
         let background = parse_background(root, &color_map)?;
         let mut layout = SlideLayout::new(LayoutId(id), name, MasterId(master_id));
         if let Some(background) = background {
@@ -1177,10 +1179,14 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
         let slide_doc = parse_xml(&slide_state.part, xml).map_err(integrity_reason)?;
         let slide_root = slide_doc.root_element();
-        let color_map = engine
-            .layout(layout_key)
-            .and_then(|layout| master_color_maps.get(&layout.master))
+        let color_map = layout_color_maps
+            .get(&layout_key)
             .copied()
+            .or_else(|| {
+                engine
+                    .layout(layout_key)
+                    .and_then(|layout| master_color_maps.get(&layout.master).copied())
+            })
             .unwrap_or_default()
             .with_override(slide_root);
         let background = parse_background(slide_root, &color_map)?;

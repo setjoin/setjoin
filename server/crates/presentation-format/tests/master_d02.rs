@@ -5779,3 +5779,90 @@ fn extract_engine_honors_reversed_master_clr_map_and_clr_map_ovr() {
         .expect("slide title override resolves");
     assert_eq!(ovr_title.color.to_rgb(), RgbColor::BLACK); // dk1
 }
+
+#[test]
+fn extract_engine_slide_inherits_layout_clr_map_ovr_unless_overridden() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>",
+        "<p:clrMap bg1=\"dk1\" tx1=\"lt1\" bg2=\"dk2\" tx2=\"lt2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>",
+        1,
+    );
+    let layout_ovr = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
+        "<p:clrMapOvr><a:overrideClrMapping bg1=\"lt2\" tx1=\"dk2\" bg2=\"lt1\" tx2=\"dk1\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/></p:clrMapOvr>",
+        1,
+    );
+    let slide_base = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<a:srgbClr val=\"FF0000\"/>",
+        "<a:schemeClr val=\"tx1\"/>",
+        1,
+    );
+    assert!(slide_base.contains("<a:schemeClr val=\"tx1\"/>"));
+    assert!(slide_base.contains("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"));
+
+    let deck_base = fixture::with_part(
+        &fixture::with_part(&base, fixture::MASTER_PART, &master),
+        fixture::LAYOUT1_PART,
+        &layout_ovr,
+    );
+
+    // 1. Slide omits <p:clrMapOvr> completely: inherits layout override (tx1 -> dk2 = #1F2937).
+    let slide_omitted =
+        slide_base.replacen("<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>", "", 1);
+    assert!(!slide_omitted.contains("clrMapOvr"));
+    let omitted_doc = editable_document(fixture::with_part(
+        &deck_base,
+        fixture::SLIDE_PART,
+        &slide_omitted,
+    ));
+    let omitted_engine = omitted_doc
+        .inheritance_engine()
+        .expect("slide without clrMapOvr extracts");
+    let omitted_title = omitted_engine
+        .resolve_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title resolves");
+    assert_eq!(
+        omitted_title.color.to_rgb(),
+        RgbColor::new(0x1F, 0x29, 0x37)
+    ); // dk2
+
+    // 2. Slide carries <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>:
+    // still inherits layout override (tx1 -> dk2 = #1F2937).
+    let master_ref_doc = editable_document(fixture::with_part(
+        &deck_base,
+        fixture::SLIDE_PART,
+        &slide_base,
+    ));
+    let master_ref_engine = master_ref_doc
+        .inheritance_engine()
+        .expect("slide with masterClrMapping extracts");
+    let master_ref_title = master_ref_engine
+        .resolve_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title resolves");
+    assert_eq!(
+        master_ref_title.color.to_rgb(),
+        RgbColor::new(0x1F, 0x29, 0x37) // dk2
+    );
+
+    // 3. Slide carries its own <a:overrideClrMapping/>: overrides layout (tx1 -> accent2 = #DC2626).
+    let slide_ovr = slide_base.replacen(
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
+        "<p:clrMapOvr><a:overrideClrMapping bg1=\"lt1\" tx1=\"accent2\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/></p:clrMapOvr>",
+        1,
+    );
+    let ovr_doc = editable_document(fixture::with_part(
+        &deck_base,
+        fixture::SLIDE_PART,
+        &slide_ovr,
+    ));
+    let ovr_engine = ovr_doc
+        .inheritance_engine()
+        .expect("slide with overrideClrMapping extracts");
+    let ovr_title = ovr_engine
+        .resolve_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title resolves");
+    assert_eq!(ovr_title.color.to_rgb(), RgbColor::new(0xDC, 0x26, 0x26)); // accent2
+}
