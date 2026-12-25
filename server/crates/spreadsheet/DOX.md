@@ -801,6 +801,70 @@ Run the same crate commands listed under Verification.
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
+## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
+
+C05 adds pure workbook-level table, scope, validation, formatting-priority and
+undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
+
+- **Structured tables (`src/table.rs`):** `TableDef`, `TableColumn`,
+  `TotalsRowFunction` (`none`, `sum`, `average`, `count`, `countNums`, `min`,
+  `max`, `custom`), `StructuredRef`/`StructuredRefSpecifier`, and canonical
+  OOXML round-trip for `xl/tables/tableN.xml` (plus worksheet `<tableParts>`,
+  `xl/worksheets/_rels/sheetN.xml.rels`, and `[Content_Types].xml` overrides).
+  Supports `Table1[Col]`, `Table1[[#Headers],[Col]]`, `Table1[[#Data],[Col]]`,
+  `Table1[[#Totals],[Col]]`, `Table1[[#All],[Col1]:[Col2]]`, `Table1[#All]`,
+  `Table1[#Headers]`, `Table1[#Data]`, `Table1[#Totals]`, and unqualified
+  `[@Col]`, including dependency tracking and dynamic incremental
+  recalculation. `append_table_row` and `insert_rows` inside or directly
+  beneath the data region expand the table range, auto-filter range, totals
+  row position, and calculated column formulas cleanly; deleting data rows
+  shrinks the table, deleting the header alone fails closed (`Error::Conflict`),
+  and deleting the entire table removes it cleanly (references evaluate to
+  `#REF!`). External workbook references (`[Book.xlsx]Sheet1!A1`), R1C1-style
+  `R[1]C[1]`, malformed/overlapping/duplicate tables, and external table
+  relationships are rejected (`Error::Unsupported` / `Error::Invalid`).
+- **Scoped defined names (`src/names.rs`):** supports worksheet-scoped
+  (`localSheetId: Some(usize)`) alongside workbook-scoped (`None`) names
+  without collision (`ScopedDefinedName`, `all_defined_names`,
+  `sheet_defined_names`, `defined_name_in_scope`, `resolve_defined_name`,
+  `set_scoped_defined_name`, `remove_scoped_defined_name`). Lookup precedence
+  is caller worksheet local scope first, then workbook scope. `insert_sheet`,
+  `copy_sheet`, `move_sheet`, `delete_sheet`, grid edits, `copy_cells`, and
+  XLSX save/reopen preserve and update `localSheetId` accurately; out-of-range
+  or non-integer `localSheetId` values fail closed as `Error::Invalid`.
+- **Data validation (`src/validation.rs`):** `Whole`, `Decimal`, `List`
+  (inline comma-separated or cell/range/name/table source), `Date`,
+  `TextLength`, `CustomFormula`, and `None` rules with `Stop`, `Warning`, and
+  `Information` styles (`add_data_validation`, `validate_cell_input`,
+  `set_cell_value_validated`). `Stop` rejects invalid writes without mutating
+  the cell; `Warning`/`Information` write and return structured diagnostics.
+  Rules round-trip via `<dataValidations>` and translate `sqref` on grid edits.
+- **Conditional formatting (`src/conditional_format.rs`):** `CellIs`,
+  `Expression`, `ContainsText`, `NotContainsText`, `BeginsWith`, and
+  `EndsWith` rules evaluated in ascending `(priority, id)` order with
+  `stop_if_true` halt and highest-priority-wins facet merging
+  (`evaluate_conditional_formatting`). Rules round-trip via
+  `<conditionalFormatting>` and translate `sqref` on grid edits.
+- **Atomic Undo/Redo (`src/undo.rs`):** bounded snapshot history
+  (`MAX_UNDO_DEPTH = 64`) exposed via `save_undo_point`,
+  `with_undo_transaction` (automatic rollback on `Err`), `undo`, `redo`,
+  `can_undo`, `can_redo`, `undo_depth`, `redo_depth`, and `clear_undo_history`.
+  Snapshots revert/reapply cells, styles, tables, validations, conditional
+  formats, scoped names, and calculation state atomically.
+
+**Unverified native Excel LTSC 2024 items for C05:**
+
+- Native Excel LTSC 2024 reopen and visual styling of generated
+  `xl/tables/tableN.xml`, `<autoFilter>`, `<dataValidations>`,
+  `<conditionalFormatting>` (differential `<dxfs>` styling beyond in-memory
+  `CfStyle` facets), and `localSheetId` defined names.
+- Excel's `SUBTOTAL(109, ...)` vs direct `SUM(Table[Col])` totals semantics
+  when auto-filter rows are hidden by a user in Excel UI.
+- Real Excel table auto-expansion on direct cell typing directly below a table
+  without a totals row (this engine expands deterministically on
+  `insert_rows` / `append_table_row` only so standalone summary formulas below
+  a table never accidentally self-reference).
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's

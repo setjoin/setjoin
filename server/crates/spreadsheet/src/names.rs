@@ -1,8 +1,6 @@
-//! Workbook-scoped defined names: decoding the preserved `<definedNames>`
-//! fragment, validating and updating names, and serializing it back.
-//!
-//! Sheet-scoped names (`localSheetId`) remain outside the supported profile and
-//! are refused by the reader and by this module.
+//! Workbook-scoped and worksheet-scoped defined names: decoding the preserved
+//! `<definedNames>` fragment, validating and updating names, preserving
+//! `localSheetId` across sheet edits, and serializing it back (C05, #1077).
 
 use roxmltree::Node;
 
@@ -27,11 +25,32 @@ pub struct DefinedName {
     pub formula: String,
 }
 
+/// Public read view of a workbook- or worksheet-scoped defined name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedDefinedName {
+    /// Name as authored (lookups are case-insensitive).
+    pub name: String,
+    /// Formula text without a leading `=`.
+    pub formula: String,
+    /// Zero-based owning worksheet index, or `None` for workbook scope.
+    pub local_sheet_id: Option<usize>,
+}
+
 impl From<DefinedNameEntry> for DefinedName {
     fn from(entry: DefinedNameEntry) -> Self {
         Self {
             name: entry.name,
             formula: entry.formula,
+        }
+    }
+}
+
+impl From<DefinedNameEntry> for ScopedDefinedName {
+    fn from(entry: DefinedNameEntry) -> Self {
+        Self {
+            name: entry.name,
+            formula: entry.formula,
+            local_sheet_id: entry.local_sheet_id,
         }
     }
 }
@@ -42,6 +61,7 @@ impl From<DefinedNameEntry> for DefinedName {
 pub(crate) struct DefinedNameEntry {
     pub(crate) name: String,
     pub(crate) formula: String,
+    pub(crate) local_sheet_id: Option<usize>,
     pub(crate) attrs: Vec<(String, String)>,
 }
 
@@ -98,11 +118,12 @@ pub(crate) fn parse_defined_names(raw: Option<&str>) -> Result<Vec<DefinedNameEn
                 entry.tag_name().name()
             )));
         }
-        if attr_value(entry, "localSheetId").is_some() {
-            return Err(Error::Unsupported(
-                "sheet-scoped defined names are not supported".to_owned(),
-            ));
-        }
+        let local_sheet_id = match attr_value(entry, "localSheetId") {
+            Some(raw_id) => Some(raw_id.trim().parse::<usize>().map_err(|_| {
+                Error::Invalid(format!("definedName has invalid localSheetId {raw_id:?}"))
+            })?),
+            None => None,
+        };
         let mut attrs = Vec::new();
         let mut name: Option<String> = None;
         for attribute in entry.attributes() {
@@ -129,6 +150,7 @@ pub(crate) fn parse_defined_names(raw: Option<&str>) -> Result<Vec<DefinedNameEn
         entries.push(DefinedNameEntry {
             name,
             formula,
+            local_sheet_id,
             attrs,
         });
     }
@@ -145,12 +167,26 @@ pub(crate) fn serialize_defined_names(entries: &[DefinedNameEntry]) -> Option<St
     for entry in entries {
         out.push_str("<definedName");
         let mut wrote_name = false;
+        let mut wrote_scope = false;
         for (name, value) in &entry.attrs {
             if name == "name" {
                 if wrote_name {
                     continue;
                 }
                 wrote_name = true;
+            }
+            if name == "localSheetId" {
+                if wrote_scope {
+                    continue;
+                }
+                let Some(scope) = entry.local_sheet_id else {
+                    continue;
+                };
+                wrote_scope = true;
+                out.push_str(" localSheetId=\"");
+                out.push_str(&scope.to_string());
+                out.push('"');
+                continue;
             }
             out.push(' ');
             out.push_str(name);
@@ -163,12 +199,117 @@ pub(crate) fn serialize_defined_names(entries: &[DefinedNameEntry]) -> Option<St
             out.push_str(&escape_attr(&entry.name));
             out.push('"');
         }
+        if !wrote_scope {
+            if let Some(scope) = entry.local_sheet_id {
+                out.push_str(" localSheetId=\"");
+                out.push_str(&scope.to_string());
+                out.push('"');
+            }
+        }
         out.push('>');
         out.push_str(&escape_text(&entry.formula));
         out.push_str("</definedName>");
     }
     out.push_str("</definedNames>");
     Some(out)
+}
+
+/// Update `localSheetId` attributes when inserting a sheet at `inserted_at`.
+pub(crate) fn shift_defined_name_scopes(
+    raw: Option<&str>,
+    inserted_at: usize,
+) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut entries = parse_defined_names(Some(raw))?;
+    let mut changed = false;
+    for entry in &mut entries {
+        if let Some(scope) = entry.local_sheet_id.as_mut() {
+            if *scope >= inserted_at {
+                *scope += 1;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Ok(serialize_defined_names(&entries))
+    } else {
+        Ok(Some(raw.to_owned()))
+    }
+}
+
+/// Remap `localSheetId` attributes after `move_sheet(from, to)`.
+pub(crate) fn remap_defined_name_scopes_for_move(
+    raw: Option<&str>,
+    from: usize,
+    to: usize,
+) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if from == to {
+        return Ok(Some(raw.to_owned()));
+    }
+    let mut entries = parse_defined_names(Some(raw))?;
+    let mut changed = false;
+    for entry in &mut entries {
+        if let Some(scope) = entry.local_sheet_id.as_mut() {
+            let s = *scope;
+            let mapped = if s == from {
+                to
+            } else if from < s && s <= to {
+                s - 1
+            } else if to <= s && s < from {
+                s + 1
+            } else {
+                s
+            };
+            if mapped != s {
+                *scope = mapped;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Ok(serialize_defined_names(&entries))
+    } else {
+        Ok(Some(raw.to_owned()))
+    }
+}
+
+/// Drop names scoped to `deleted_sheet` and decrement higher `localSheetId` values.
+/// Returns the updated fragment and the list of removed `(scope, name)` entries.
+pub(crate) fn remove_defined_name_scope(
+    raw: Option<&str>,
+    deleted_sheet: usize,
+) -> Result<(Option<String>, Vec<String>)> {
+    let Some(raw) = raw else {
+        return Ok((None, Vec::new()));
+    };
+    let entries = parse_defined_names(Some(raw))?;
+    let mut kept = Vec::with_capacity(entries.len());
+    let mut removed = Vec::new();
+    let mut changed = false;
+    for mut entry in entries {
+        match entry.local_sheet_id {
+            Some(scope) if scope == deleted_sheet => {
+                removed.push(entry.name.to_lowercase());
+                changed = true;
+            }
+            Some(scope) if scope > deleted_sheet => {
+                entry.local_sheet_id = Some(scope - 1);
+                changed = true;
+                kept.push(entry);
+            }
+            _ => kept.push(entry),
+        }
+    }
+    if changed {
+        Ok((serialize_defined_names(&kept), removed))
+    } else {
+        Ok((Some(raw.to_owned()), removed))
+    }
 }
 
 /// Validate a workbook-scoped defined name against Excel's naming rules.
@@ -274,9 +415,25 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_sheet_scoped_malformed_and_namespaced_names() {
+    fn parse_accepts_sheet_scoped_and_rejects_malformed_names() {
+        let scoped = parse_defined_names(Some(
+            "<definedNames><definedName name=\"Rate\" localSheetId=\"1\">First!A1</definedName></definedNames>",
+        ))
+        .expect("sheet-scoped name");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].local_sheet_id, Some(1));
+        let round_tripped = serialize_defined_names(&scoped).expect("xml");
+        assert!(
+            round_tripped.contains("localSheetId=\"1\""),
+            "{round_tripped}"
+        );
+        assert_eq!(
+            parse_defined_names(Some(&round_tripped)).expect("reparse"),
+            scoped
+        );
+
         for raw in [
-            "<definedNames><definedName name=\"x\" localSheetId=\"0\">First!A1</definedName></definedNames>",
+            "<definedNames><definedName name=\"x\" localSheetId=\"abc\">First!A1</definedName></definedNames>",
             "<definedNames><other/></definedNames>",
             "<wrong/>",
             "<definedNames><definedName>A1</definedName></definedNames>",
@@ -363,6 +520,7 @@ mod tests {
             DefinedNameEntry {
                 name: "Dup".to_owned(),
                 formula: "A1".to_owned(),
+                local_sheet_id: None,
                 attrs: vec![
                     ("name".to_owned(), "Dup".to_owned()),
                     ("name".to_owned(), "Shadow".to_owned()),
@@ -371,13 +529,17 @@ mod tests {
             DefinedNameEntry {
                 name: "Synth".to_owned(),
                 formula: "B2".to_owned(),
+                local_sheet_id: Some(0),
                 attrs: vec![("hidden".to_owned(), "1".to_owned())],
             },
         ];
         let xml = serialize_defined_names(&entries).expect("serialized");
         assert!(xml.contains("name=\"Dup\""), "{xml}");
         assert!(!xml.contains("Shadow"), "{xml}");
-        assert!(xml.contains("hidden=\"1\" name=\"Synth\""), "{xml}");
+        assert!(
+            xml.contains("hidden=\"1\" name=\"Synth\" localSheetId=\"0\""),
+            "{xml}"
+        );
 
         // XML-unsafe control characters are rejected in both names and formulas.
         let sheets = vec!["Sheet1".to_owned()];

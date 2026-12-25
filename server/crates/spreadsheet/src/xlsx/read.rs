@@ -7,13 +7,14 @@ use roxmltree::Node;
 use zip::ZipArchive;
 
 use super::{
-    is_canonical_worksheet_part, is_theme_part, resolve_target, APP_PART, CONTENT_TYPES_PART,
-    CONTENT_TYPE_WORKBOOK, CORE_PART, REL_TYPE_CORE_PROPERTIES, REL_TYPE_EXTENDED_PROPERTIES,
-    REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS, REL_TYPE_STYLES, REL_TYPE_THEME,
-    REL_TYPE_WORKSHEET, ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART,
-    WORKBOOK_RELS_PART,
+    is_canonical_worksheet_part, is_table_part, is_theme_part, resolve_target, sheet_rels_part,
+    APP_PART, CONTENT_TYPES_PART, CONTENT_TYPE_WORKBOOK, CORE_PART, REL_TYPE_CORE_PROPERTIES,
+    REL_TYPE_EXTENDED_PROPERTIES, REL_TYPE_OFFICE_DOCUMENT, REL_TYPE_SHARED_STRINGS,
+    REL_TYPE_STYLES, REL_TYPE_TABLE, REL_TYPE_THEME, REL_TYPE_WORKSHEET, ROOT_RELS_PART,
+    SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 use crate::formula::{normalize_formula, scan_sheet_references, sheet_names_equal};
@@ -22,6 +23,8 @@ use crate::model::{
     Cell, ExtraPart, Row, Sheet, SheetLayout, Workbook, WorkbookMeta, MAX_FORMULA_CHARS,
 };
 use crate::styles::StyleTable;
+use crate::table::{parse_table_xml, validate_tables, TableDef};
+use crate::validation::{parse_data_validations, DataValidationRule};
 use crate::value::{is_supported_error, validate_text, CellValue};
 use crate::xml::{
     attr_value, has_relationship_attr, leaf_text, parse_xml, rel_id, remove_attr, start_tag_slice,
@@ -611,6 +614,74 @@ fn validate_cols(node: Node<'_, '_>, styles: &StyleTable, context: &str) -> Resu
     Ok(())
 }
 
+struct ParsedSheet {
+    rows: BTreeMap<u32, Row>,
+    layout: SheetLayout,
+    array_anchors: ArrayAnchorMap,
+    data_validations: Vec<DataValidationRule>,
+    conditional_formats: Vec<ConditionalFormatRule>,
+    table_part_rel_ids: Vec<String>,
+}
+
+fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
+    let document = parse_xml(xml, part)?;
+    let root = document.root_element();
+    if root.tag_name().name() != "Relationships" || root.tag_name().namespace() != Some(REL_NS) {
+        return Err(Error::Invalid(format!(
+            "{part}: root must be a package Relationships element"
+        )));
+    }
+    let mut tables = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+    for child in element_children(root) {
+        if child.tag_name().namespace() != Some(REL_NS) || child.tag_name().name() != "Relationship"
+        {
+            return Err(Error::Unsupported(format!(
+                "{part}: unexpected relationship child <{}>",
+                child.tag_name().name()
+            )));
+        }
+        let id = attr_value(child, "Id")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Id")))?
+            .to_owned();
+        if !seen_ids.insert(id.clone()) {
+            return Err(Error::Invalid(format!(
+                "{part}: duplicate relationship id {id:?}"
+            )));
+        }
+        let rel_type = attr_value(child, "Type")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Type")))?;
+        let target = attr_value(child, "Target")
+            .ok_or_else(|| Error::Invalid(format!("{part}: Relationship without Target")))?;
+        if let Some(mode) = attr_value(child, "TargetMode") {
+            if mode != "Internal" {
+                return Err(Error::Unsupported(format!(
+                    "{part}: external worksheet relationship {id:?} is not supported"
+                )));
+            }
+        }
+        if rel_type != REL_TYPE_TABLE {
+            return Err(Error::Unsupported(format!(
+                "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
+            )));
+        }
+        let resolved = resolve_target("xl/worksheets", target)?;
+        if !is_table_part(&resolved) {
+            return Err(Error::Unsupported(format!(
+                "{part}: non-canonical table part {resolved:?} is not supported"
+            )));
+        }
+        if !seen_targets.insert(resolved.clone()) {
+            return Err(Error::Invalid(format!(
+                "{part}: table part {resolved:?} is referenced twice"
+            )));
+        }
+        tables.insert(id, resolved);
+    }
+    Ok(tables)
+}
+
 fn parse_sheet(
     part: &str,
     xml: &str,
@@ -619,7 +690,7 @@ fn parse_sheet(
     styles: &StyleTable,
     limits: &Limits,
     total_cells: &mut usize,
-) -> Result<(BTreeMap<u32, Row>, SheetLayout, ArrayAnchorMap)> {
+) -> Result<ParsedSheet> {
     let document = parse_xml(xml, part)?;
     let root = document.root_element();
     if root.tag_name().name() != "worksheet" || root.tag_name().namespace() != Some(MAIN_NS) {
@@ -635,6 +706,10 @@ fn parse_sheet(
     };
     let mut sheet_data: Option<Node<'_, '_>> = None;
     let mut seen_layout: BTreeSet<&str> = BTreeSet::new();
+    let mut data_validations: Vec<DataValidationRule> = Vec::new();
+    let mut conditional_formats: Vec<ConditionalFormatRule> = Vec::new();
+    let mut next_cf_id: u32 = 1;
+    let mut table_part_rel_ids: Vec<String> = Vec::new();
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
@@ -687,6 +762,33 @@ fn parse_sheet(
                     .after_data
                     .push((name.to_owned(), raw_of(xml, child)));
             }
+            "dataValidations" => {
+                if !seen_layout.insert(name) {
+                    return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
+                }
+                data_validations = parse_data_validations(child, part)?;
+            }
+            "conditionalFormatting" => {
+                let mut parsed = parse_conditional_formatting(child, part, &mut next_cf_id)?;
+                conditional_formats.append(&mut parsed);
+            }
+            "tableParts" => {
+                if !seen_layout.insert(name) {
+                    return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
+                }
+                for tp in element_children(child) {
+                    require_main_element(tp, part)?;
+                    if tp.tag_name().name() != "tablePart" {
+                        return Err(Error::Unsupported(format!(
+                            "{part}: unexpected tableParts child <{}>",
+                            tp.tag_name().name()
+                        )));
+                    }
+                    let rid = rel_id(tp)
+                        .ok_or_else(|| Error::Invalid(format!("{part}: tablePart missing r:id")))?;
+                    table_part_rel_ids.push(rid.to_owned());
+                }
+            }
             "printOptions" | "pageMargins" | "pageSetup" | "headerFooter" => {
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
@@ -724,7 +826,14 @@ fn parse_sheet(
         limits,
         total_cells,
     )?;
-    Ok((rows, layout, array_anchors))
+    Ok(ParsedSheet {
+        rows,
+        layout,
+        array_anchors,
+        data_validations,
+        conditional_formats,
+        table_part_rel_ids,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1514,10 +1623,12 @@ fn parse_workbook_xml(
                             entry.tag_name().name()
                         )));
                     }
-                    if attr_value(entry, "localSheetId").is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{WORKBOOK_PART}: sheet-scoped defined names are not supported"
-                        )));
+                    if let Some(raw_scope) = attr_value(entry, "localSheetId") {
+                        raw_scope.trim().parse::<usize>().map_err(|_| {
+                            Error::Invalid(format!(
+                                "{WORKBOOK_PART}: invalid definedName localSheetId {raw_scope:?}"
+                            ))
+                        })?;
                     }
                 }
                 meta.defined_names = Some(raw_of(xml, child));
@@ -1730,8 +1841,20 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     ]
     .into_iter()
     .collect();
+    let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
+        if let Some(rels_path) = sheet_rels_part(&sheet.part) {
+            if entries.contains_key(&rels_path) {
+                let rels_xml = read_part_utf8(&entries, &rels_path)?;
+                let table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
+                expected.insert(rels_path);
+                for table_path in table_rels.values() {
+                    expected.insert(table_path.clone());
+                }
+                sheet_table_rels.insert(sheet.part.clone(), table_rels);
+            }
+        }
     }
     if let Some((_, path)) = &workbook_rels.styles {
         expected.insert(path.clone());
@@ -1794,10 +1917,13 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     let sheet_names: Vec<String> = raw_sheets.iter().map(|sheet| sheet.name.clone()).collect();
     let mut sheets: Vec<Sheet> = Vec::new();
     let mut array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>> = BTreeMap::new();
+    let mut tables: Vec<TableDef> = Vec::new();
+    let mut data_validations: Vec<Vec<DataValidationRule>> = Vec::new();
+    let mut conditional_formats: Vec<Vec<ConditionalFormatRule>> = Vec::new();
     let mut total_cells: usize = 0;
     for (sheet_index, raw) in raw_sheets.into_iter().enumerate() {
         let xml = read_part_utf8(&entries, &raw.part)?;
-        let (rows, layout, sheet_arrays) = parse_sheet(
+        let parsed = parse_sheet(
             &raw.part,
             xml,
             &sheet_names,
@@ -1806,17 +1932,68 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
-        for (addr, end_opt) in sheet_arrays {
+        for (addr, end_opt) in parsed.array_anchors {
             array_anchors.insert((sheet_index, addr), end_opt);
         }
+        let table_rels = sheet_table_rels.get(&raw.part);
+        let mut used_table_rids: BTreeSet<&str> = BTreeSet::new();
+        for rid in &parsed.table_part_rel_ids {
+            let rel_map = table_rels.ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: tablePart {rid:?} has no worksheet relationships part",
+                    raw.part
+                ))
+            })?;
+            let table_path = rel_map.get(rid).ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{}: tablePart references missing relationship {rid:?}",
+                    raw.part
+                ))
+            })?;
+            if !used_table_rids.insert(rid.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "{}: duplicate tablePart relationship {rid:?}",
+                    raw.part
+                )));
+            }
+            let table_xml = read_part_utf8(&entries, table_path)?;
+            tables.push(parse_table_xml(table_xml, table_path, sheet_index, rid)?);
+        }
+        if let Some(rel_map) = table_rels {
+            for rid in rel_map.keys() {
+                if !used_table_rids.contains(rid.as_str()) {
+                    return Err(Error::Unsupported(format!(
+                        "{}: unreferenced table relationship {rid:?}",
+                        raw.part
+                    )));
+                }
+            }
+        }
+        data_validations.push(parsed.data_validations);
+        conditional_formats.push(parsed.conditional_formats);
         sheets.push(Sheet {
             name: raw.name,
             sheet_id: raw.sheet_id,
             rel_id: raw.rel_id,
             part: raw.part,
-            rows,
-            layout,
+            rows: parsed.rows,
+            layout: parsed.layout,
         });
+    }
+    validate_tables(&tables, sheets.len())?;
+    // Validate that every sheet-scoped defined name references an existing sheet.
+    if let Some(raw_names) = meta.defined_names.as_deref() {
+        for entry in crate::names::parse_defined_names(Some(raw_names))? {
+            if let Some(scope) = entry.local_sheet_id {
+                if scope >= sheets.len() {
+                    return Err(Error::Invalid(format!(
+                        "{WORKBOOK_PART}: definedName {:?} localSheetId {scope} is outside 0..{}",
+                        entry.name,
+                        sheets.len()
+                    )));
+                }
+            }
+        }
     }
 
     let mut extras: Vec<ExtraPart> = Vec::new();
@@ -1870,6 +2047,10 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             array_anchors,
             ..Default::default()
         },
+        tables,
+        data_validations,
+        conditional_formats,
+        undo: crate::undo::UndoHistory::default(),
     })
 }
 
@@ -2026,7 +2207,7 @@ mod tests {
             limits,
             &mut total_cells,
         )
-        .map(|(rows, layout, _)| (rows, layout))
+        .map(|parsed| (parsed.rows, parsed.layout))
     }
 
     fn parse_sheet_xml(xml: &str) -> Result<(BTreeMap<u32, Row>, SheetLayout)> {
@@ -3520,8 +3701,8 @@ mod tests {
                 format!("{WORKBOOK_PART}: definedNames child <foo> is not supported"),
             ),
             (
-                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><definedName name=\"x\" localSheetId=\"0\">First!$A$1</definedName></definedNames>"),
-                format!("{WORKBOOK_PART}: sheet-scoped defined names are not supported"),
+                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><definedNames><definedName name=\"x\" localSheetId=\"abc\">First!$A$1</definedName></definedNames>"),
+                format!("{WORKBOOK_PART}: invalid definedName localSheetId \"abc\""),
             ),
             (
                 workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr/><calcPr/>"),

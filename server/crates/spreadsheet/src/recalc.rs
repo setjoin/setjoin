@@ -29,6 +29,7 @@ use crate::spill::{
     check_spill_obstruction, parse_merge_ranges, remap_array_anchors_for_move, shift_array_anchors,
     SpillBlockerKind, SpillDiagnostic, SpillRange, SpillState,
 };
+use crate::table::resolve_structured_ref;
 use crate::value::CellValue;
 
 /// A cell location in the workbook (sheet index plus address).
@@ -76,6 +77,8 @@ pub(crate) struct CalcState {
     pub(crate) dirty_cells: BTreeSet<(usize, CellAddr)>,
     /// Case-folded defined names changed since the last calculation.
     pub(crate) dirty_names: BTreeSet<String>,
+    /// Case-folded structured table names changed/resized/removed since last calculation.
+    pub(crate) dirty_tables: BTreeSet<String>,
     /// Conservative full-recalculation request (for example when pending dirty
     /// seeds cannot be shifted safely by a grid edit).
     pub(crate) dirty_all: bool,
@@ -93,6 +96,10 @@ impl CalcState {
 
     pub(crate) fn mark_name(&mut self, name: &str) {
         self.dirty_names.insert(name.to_lowercase());
+    }
+
+    pub(crate) fn mark_table(&mut self, name: &str) {
+        self.dirty_tables.insert(name.to_lowercase());
     }
 }
 
@@ -136,6 +143,38 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
     state.dirty_cells = updated;
     remap_array_anchors_for_move(&mut state.array_anchors, from, to);
     state.spill.remap_sheet_indices_for_move(from, to);
+}
+
+/// Remove pending dirty state for `deleted_sheet` and decrement higher sheet indices.
+pub(crate) fn remove_dirty_sheet_index(state: &mut CalcState, deleted_sheet: usize) {
+    let old = std::mem::take(&mut state.dirty_cells);
+    let mut updated = BTreeSet::new();
+    for (sheet_index, address) in old {
+        if sheet_index == deleted_sheet {
+            continue;
+        }
+        let shifted = if sheet_index > deleted_sheet {
+            sheet_index - 1
+        } else {
+            sheet_index
+        };
+        updated.insert((shifted, address));
+    }
+    state.dirty_cells = updated;
+    let old_anchors = std::mem::take(&mut state.array_anchors);
+    for ((sheet_index, address), end) in old_anchors {
+        if sheet_index == deleted_sheet {
+            continue;
+        }
+        let shifted = if sheet_index > deleted_sheet {
+            sheet_index - 1
+        } else {
+            sheet_index
+        };
+        state.array_anchors.insert((shifted, address), end);
+    }
+    state.spill.clear_all();
+    state.dirty_all = true;
 }
 
 fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Option<CellAddr> {
@@ -360,6 +399,7 @@ struct NameExpansion {
 struct Collected {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
+    used_tables: BTreeSet<String>,
     max_depth: usize,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
@@ -472,6 +512,17 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
                     collector.charge(sheet.len())?;
                 }
             }
+            Expr::StructuredRef(sref) => {
+                if let Some(name) = &sref.table_name {
+                    collector.charge(name.len())?;
+                }
+                if let Some(col) = &sref.start_column {
+                    collector.charge(col.len())?;
+                }
+                if let Some(col) = &sref.end_column {
+                    collector.charge(col.len())?;
+                }
+            }
             Expr::Call { name, args } => {
                 collector.charge(name.len())?;
                 for argument in args {
@@ -513,6 +564,7 @@ struct ExpansionContext<'a> {
     local_tainted_cache: BTreeMap<(usize, u32), LocalTaintedExpansion>,
     interner: &'a mut NameInterner,
     name_stack: Vec<u32>,
+    caller_cell: Option<CellAddr>,
     collector: &'a mut Collector,
 }
 
@@ -571,6 +623,7 @@ struct DependencyGraph {
     cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>>,
     range_rev: BTreeMap<usize, Vec<(Region, usize)>>,
     name_dependents: BTreeMap<u32, Vec<usize>>,
+    table_dependents: BTreeMap<String, Vec<usize>>,
     forward: Vec<Vec<usize>>,
     dependents: Vec<Vec<usize>>,
 }
@@ -670,6 +723,36 @@ impl ExpansionContext<'_> {
                 Ok(())
             }
             Expr::Name(name) => self.collect_name(name, context_sheet, depth, output),
+            Expr::StructuredRef(sref) => {
+                self.collector.charge(1)?;
+                if let Some(table_name) = &sref.table_name {
+                    output.used_tables.insert(table_name.to_lowercase());
+                } else if let Some(cell) = self.caller_cell {
+                    if let Some(table) = self
+                        .workbook
+                        .tables
+                        .iter()
+                        .find(|t| t.sheet_index == context_sheet && t.contains(cell))
+                    {
+                        output.used_tables.insert(table.name.to_lowercase());
+                    }
+                }
+                if let Ok((target_sheet, start, end)) = resolve_structured_ref(
+                    sref,
+                    &self.workbook.tables,
+                    context_sheet,
+                    self.caller_cell,
+                ) {
+                    output.regions.insert(Region {
+                        sheet: target_sheet,
+                        row_start: start.row(),
+                        row_end: end.row(),
+                        column_start: start.column(),
+                        column_end: end.column(),
+                    });
+                }
+                Ok(())
+            }
             Expr::Unary { operand, .. }
             | Expr::Percent(operand)
             | Expr::ImplicitIntersect(operand) => {
@@ -703,7 +786,10 @@ impl ExpansionContext<'_> {
         let name_id = self.interner.intern(&folded, self.collector)?;
         output.used_names.insert(name_id);
         let names = self.names;
-        let Some(definition) = names.get(&folded) else {
+        let Some(definition) = names
+            .get(&(Some(context_sheet), folded.clone()))
+            .or_else(|| names.get(&(None, folded)))
+        else {
             return Ok(());
         };
         if let Some(stack_index) = self.name_stack.iter().position(|entry| *entry == name_id) {
@@ -870,9 +956,9 @@ impl DependencyGraph {
         // before a large collection of wide formulas can exhaust memory.
         let mut collector = Collector::new();
         let entries = parse_defined_names(workbook.meta.defined_names.as_deref())?;
-        let definitions: Vec<(String, String)> = entries
+        let definitions: Vec<(Option<usize>, String, String)> = entries
             .into_iter()
-            .map(|entry| (entry.name, entry.formula))
+            .map(|entry| (entry.local_sheet_id, entry.name, entry.formula))
             .collect();
         let names = parse_defined_name_expressions(&definitions);
 
@@ -913,6 +999,7 @@ impl DependencyGraph {
         let mut cell_rev: BTreeMap<(usize, CellAddr), Vec<usize>> = BTreeMap::new();
         let mut range_rev: BTreeMap<usize, Vec<(Region, usize)>> = BTreeMap::new();
         let mut name_dependents: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut table_dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut forward_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
         let mut dependent_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
         let mut edge_count = 0usize;
@@ -925,6 +1012,7 @@ impl DependencyGraph {
                 local_tainted_cache: BTreeMap::new(),
                 interner: &mut interner,
                 name_stack: Vec::new(),
+                caller_cell: None,
                 collector: &mut collector,
             };
             for (node_id, node) in nodes.iter_mut().enumerate() {
@@ -938,6 +1026,7 @@ impl DependencyGraph {
                     if let Ok(expression) = parse_formula(text) {
                         charge_expression_ast(&expression, &mut *context.collector)?;
                         context.name_stack.clear();
+                        context.caller_cell = Some(key.1);
                         context.collect_expression(&expression, key.0, 0, &mut collected)?;
                         node.expression = Some(expression);
                     }
@@ -947,6 +1036,7 @@ impl DependencyGraph {
                 let Collected {
                     regions,
                     used_names,
+                    used_tables,
                     ..
                 } = collected;
                 for region in regions {
@@ -1038,6 +1128,13 @@ impl DependencyGraph {
                     charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
                     name_dependents.entry(name_id).or_default().push(node_id);
                 }
+                for table_name in used_tables {
+                    charge_reverse_entry(&mut reverse_entries, &mut *context.collector)?;
+                    table_dependents
+                        .entry(table_name)
+                        .or_default()
+                        .push(node_id);
+                }
             }
         }
         for ids in cell_rev.values_mut() {
@@ -1068,6 +1165,9 @@ impl DependencyGraph {
         for ids in name_dependents.values_mut() {
             dedupe(ids);
         }
+        for ids in table_dependents.values_mut() {
+            dedupe(ids);
+        }
         let forward: Vec<Vec<usize>> = forward_sets
             .into_iter()
             .map(|set| set.into_iter().collect())
@@ -1086,6 +1186,7 @@ impl DependencyGraph {
             cell_rev,
             range_rev,
             name_dependents,
+            table_dependents,
             forward,
             dependents,
         })
@@ -1149,6 +1250,13 @@ impl DependencyGraph {
                     for id in ids {
                         seed(*id, &mut dirty, &mut queue);
                     }
+                }
+            }
+        }
+        for table_name in &state.dirty_tables {
+            if let Some(ids) = self.table_dependents.get(table_name) {
+                for id in ids {
+                    seed(*id, &mut dirty, &mut queue);
                 }
             }
         }
@@ -1290,15 +1398,17 @@ impl DependencyGraph {
             local_tainted_cache: BTreeMap::new(),
             interner,
             name_stack: Vec::new(),
+            caller_cell: None,
             collector: &mut collector,
         };
-        for (name, definition) in names {
+        for ((scope, name), definition) in names {
             if definition.is_none() {
                 continue;
             }
+            let context_sheet = scope.unwrap_or(edited_sheet);
             let mut collected = Collected::default();
             context.name_stack.clear();
-            context.collect_name(name, edited_sheet, 0, &mut collected)?;
+            context.collect_name(name, context_sheet, 0, &mut collected)?;
             if collected.regions.iter().any(|region| {
                 region.sheet == edited_sheet
                     && if edit.is_rows() {
@@ -2141,6 +2251,7 @@ fn recalculate_with_limits(
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
     workbook.calc.dirty_names.clear();
+    workbook.calc.dirty_tables.clear();
     workbook.calc.dirty_all = false;
     workbook.drop_caches_on_save = false;
 

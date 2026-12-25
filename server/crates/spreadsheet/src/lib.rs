@@ -77,6 +77,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod conditional_format;
 mod date;
 mod error;
 mod eval;
@@ -90,6 +91,9 @@ pub mod print_pdf;
 mod recalc;
 mod spill;
 mod styles;
+mod table;
+mod undo;
+mod validation;
 mod value;
 mod xlsx;
 mod xml;
@@ -98,6 +102,9 @@ mod xml;
 mod proptest_test;
 
 pub use address::CellAddr;
+pub use conditional_format::{
+    AppliedCfRule, CfOperator, CfRuleKind, CfStyle, ConditionalFormatRule, EffectiveFormat,
+};
 pub use date::ExcelDate;
 pub use error::{Error, Result};
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
@@ -107,7 +114,12 @@ pub use formula::{
 };
 pub use limits::Limits;
 pub use model::{validate_sheet_name, Cell, Sheet, Workbook, DEFAULT_DATE_FORMAT};
-pub use names::{validate_defined_name, DefinedName};
+pub use names::{validate_defined_name, DefinedName, ScopedDefinedName};
 pub use recalc::{CellLocation, RecalcReport};
 pub use spill::{SpillBlockerKind, SpillDiagnostic, SpillRange};
+pub use table::{StructuredRef, StructuredRefSpecifier, TableColumn, TableDef, TotalsRowFunction};
+pub use validation::{
+    DataValidationRule, ValidationDiagnostic, ValidationErrorStyle, ValidationOperator,
+    ValidationResult, ValidationType,
+};
 pub use value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
