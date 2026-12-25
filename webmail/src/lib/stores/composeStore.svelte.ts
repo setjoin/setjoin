@@ -55,7 +55,7 @@ import {
 	recordSend,
 	requiresDirectoryValidation,
 	cardPrimaryEmail,
-	collectCardEmailSet,
+	collectCardPrimaryEmailSet,
 	collectLocalOrgDomains,
 	extractCardEmails,
 	emailDomain,
@@ -598,7 +598,7 @@ export class ComposeStore {
 		return collectLocalOrgDomains(
 			[...this.localDomains, ...this.#observedOrgDomains],
 			[this.fromEmail],
-			this.galResults
+			this.galResults.filter((card) => card.source !== 'local')
 		);
 	}
 
@@ -737,6 +737,17 @@ export class ComposeStore {
 		}, 200);
 	}
 
+	#dismissGalDropdown() {
+		if (this.#galTimer) {
+			clearTimeout(this.#galTimer);
+			this.#galTimer = null;
+		}
+		this.#galSeq += 1;
+		this.galShow = false;
+		this.galQuery = '';
+		this.galActive = -1;
+	}
+
 	// Recompute the instant (non-GAL) suggestion lists for the current query.
 	// Unvalidated directory entries (and legacy un-sourced entries on known local
 	// org domains) are withheld until a fresh galSearch confirms them.
@@ -746,8 +757,10 @@ export class ComposeStore {
 			? get(contactGroups).filter((g) => g.name.toLowerCase().includes(lower))
 			: [];
 		const localDomains = this.#localOrgDomains();
-		const activeGalEmails = collectCardEmailSet(this.galValidated ? this.galResults : []);
-		const activePersonalEmails = collectCardEmailSet(this.personalResults);
+		const activeGalEmails = collectCardPrimaryEmailSet(
+			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
+		);
+		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
 		const raw = suggestRecipients(q, 5);
 		this.cacheSuggestions = raw.filter((s) => {
 			const norm = s.email.toLowerCase().trim();
@@ -826,18 +839,14 @@ export class ComposeStore {
 		else this.#appendRecipientTo(target, display);
 		this.#recordRecipientSource(norm, s.source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		this.#dismissGalDropdown();
 	}
 
 	// "Send to group" (Outlook behavior): expand the group and append every member.
 	async pickGroup(g: ContactGroup) {
 		const target = this.galTarget;
 		const owner = this.#ownerToken;
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
 			if (this.#closed || owner !== this.#ownerToken) return;
@@ -892,7 +901,12 @@ export class ComposeStore {
 
 	pickContact(c: ContactCard) {
 		const source = c.source === 'local' ? 'local' : 'directory';
-		const visibility = source === 'directory' ? 'org' : 'local';
+		const visibility =
+			c.visibility === 'local' || c.visibility === 'org'
+				? c.visibility
+				: source === 'directory'
+					? 'org'
+					: 'local';
 		if (source === 'directory') {
 			const addr = this.contactPrimaryEmail(c);
 			if (!addr || !this.#isValidatedDirectoryEmail(addr)) return;
@@ -911,9 +925,7 @@ export class ComposeStore {
 		const norm = addr.toLowerCase().trim();
 		this.#recordRecipientSource(norm, source);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: name || addr, source, visibility });
-		this.galShow = false;
-		this.galQuery = '';
-		this.galActive = -1;
+		this.#dismissGalDropdown();
 	}
 
 	async fetchMailTips() {

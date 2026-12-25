@@ -991,6 +991,47 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory');
 		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined);
 	});
+
+	it('filters local GAL cards from #localOrgDomains, dedupes cache only by primary email, honors card.visibility, and cancels pending GAL on pick', async () => {
+		vi.useFakeTimers();
+		const c = new ComposeStore();
+		c.fromEmail = 'me@corp.test';
+		// (1) local card inside galResults does NOT add third-party.test to #localOrgDomains
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{ id: 'd1', displayName: 'Alex Dir', email: 'primary@corp.test', addresses: [{ email: 'primary@corp.test', type: 'primary', isPrimary: true }, { email: 'alias@corp.test', type: 'alias', isPrimary: false }], source: 'directory', visibility: 'local' },
+			{ id: 'l1', displayName: 'Local', email: 'local@third-party.test', source: 'local', visibility: 'local' },
+		]);
+		vi.mocked(suggestRecipients).mockReturnValue([
+			{ email: 'alias@corp.test', name: 'Alex Alias', count: 2, source: 'directory' },
+			{ email: 'unsourced@third-party.test', name: 'Third Party', count: 1 },
+		]);
+		c.onGalInput('to', 'alex');
+		await vi.advanceTimersByTimeAsync(200);
+		// (2) secondary alias@corp.test is NOT suppressed because cardPrimaryEmail is primary@corp.test,
+		// and (1) unsourced@third-party.test is NOT promoted to directory/org.
+		expect(c.cacheSuggestions.map((s) => s.email)).toEqual(['alias@corp.test', 'unsourced@third-party.test']);
+		expect(c.cacheSuggestionSource(c.cacheSuggestions[1])).toBe('external');
+
+		// (3) card.visibility='local' is honored on pickContact.
+		c.pickContact(c.galResults[0]);
+		expect(c.confirmationSnapshot().to[0]).toMatchObject({
+			email: 'primary@corp.test',
+			source: 'directory',
+			visibility: 'local',
+		});
+
+		// (4) picking a cache suggestion cancels pending galTimer / bumps galSeq so dropdown does not reopen.
+		const lateGal = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		vi.mocked(galSearch).mockReturnValueOnce(lateGal.promise);
+		c.onGalInput('cc', 'third');
+		c.pickCacheSuggestion({ email: 'unsourced@third-party.test', name: 'Third Party', count: 1, source: 'external' });
+		expect(c.galShow).toBe(false);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledTimes(1); // timer was cancelled
+		lateGal.resolve([{ id: 'ghost', displayName: 'Ghost', email: 'ghost@corp.test' }]);
+		await Promise.resolve();
+		expect(c.galShow).toBe(false);
+	});
 });
 
 describe('ComposeStore.createAndSubmit orchestration', () => {

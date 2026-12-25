@@ -262,6 +262,16 @@ export function collectCardEmailSet(cards: CardEmailSource[]): Set<string> {
   return emails;
 }
 
+/** Build a normalized lowercased set of only the primary email displayed per card. */
+export function collectCardPrimaryEmailSet(cards: CardEmailSource[]): Set<string> {
+  const emails = new Set<string>();
+  for (const card of cards) {
+    const primary = cardPrimaryEmail(card).toLowerCase().trim();
+    if (primary) emails.add(primary);
+  }
+  return emails;
+}
+
 /**
  * True when a cached recipient must be re-validated against fresh GAL results
  * before surfacing or allowing selection: explicit `source === 'directory'`

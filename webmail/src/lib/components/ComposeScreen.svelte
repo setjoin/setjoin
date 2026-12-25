@@ -1692,7 +1692,7 @@
 								{#each compose.galResults as c, ri (c)}
 									{@const idx = compose.groupSuggestions.length + compose.personalResults.length + compose.cacheSuggestions.length + ri}
 									{@const src = c.source === 'local' ? 'local' : 'directory'}
-									{@const vis = src === 'directory' ? 'org' : 'local'}
+									{@const vis = c.visibility === 'local' || c.visibility === 'org' ? c.visibility : src === 'directory' ? 'org' : 'local'}
 									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} data-source={src} data-visibility={vis} onclick={() => compose.pickContact(c)}>
 										<span class="gal-item-row">
 											<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
