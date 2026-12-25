@@ -11,6 +11,13 @@ use std::fmt;
 
 use super::{Bounds, ObjectMeta};
 
+/// Maximum number of cells allocated for one editable table grid.
+///
+/// Dimensions whose product exceeds this cap are refused with
+/// [`TableError::GridTooLarge`] before any grid allocation, so hostile inputs
+/// such as `1 × usize::MAX` cannot reach `vec!` capacity-overflow.
+pub const MAX_TABLE_CELLS: usize = 100_000;
+
 /// One grid position of an [`EditableTable`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableCell {
@@ -158,7 +165,10 @@ impl fmt::Display for TableError {
             Self::EmptyGrid => {
                 formatter.write_str("table grid must have at least one row and column")
             }
-            Self::GridTooLarge => formatter.write_str("table grid dimensions overflow"),
+            Self::GridTooLarge => write!(
+                formatter,
+                "table grid exceeds the limit of {MAX_TABLE_CELLS} cells or overflows"
+            ),
             Self::GridLengthMismatch { expected, actual } => write!(
                 formatter,
                 "table grid needs {expected} cells, found {actual}"
@@ -231,6 +241,20 @@ pub struct EditableTable {
 }
 
 impl EditableTable {
+    fn grid_len(rows: usize, cols: usize) -> Result<usize, TableError> {
+        if rows == 0 || cols == 0 {
+            return Err(TableError::EmptyGrid);
+        }
+        if rows > MAX_TABLE_CELLS || cols > MAX_TABLE_CELLS {
+            return Err(TableError::GridTooLarge);
+        }
+        let count = rows.checked_mul(cols).ok_or(TableError::GridTooLarge)?;
+        if count > MAX_TABLE_CELLS {
+            return Err(TableError::GridTooLarge);
+        }
+        Ok(count)
+    }
+
     /// Create an empty `rows × cols` table. Zero dimensions are refused.
     pub fn new(
         meta: ObjectMeta,
@@ -238,10 +262,7 @@ impl EditableTable {
         rows: usize,
         cols: usize,
     ) -> Result<Self, TableError> {
-        if rows == 0 || cols == 0 {
-            return Err(TableError::EmptyGrid);
-        }
-        let count = rows.checked_mul(cols).ok_or(TableError::GridTooLarge)?;
+        let count = Self::grid_len(rows, cols)?;
         Ok(Self {
             meta,
             bounds,
@@ -252,12 +273,7 @@ impl EditableTable {
     }
 
     fn expected_len(&self) -> Result<usize, TableError> {
-        if self.rows == 0 || self.cols == 0 {
-            return Err(TableError::EmptyGrid);
-        }
-        self.rows
-            .checked_mul(self.cols)
-            .ok_or(TableError::GridTooLarge)
+        Self::grid_len(self.rows, self.cols)
     }
 
     fn index_of(&self, row: usize, col: usize) -> Result<usize, TableError> {

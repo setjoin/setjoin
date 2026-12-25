@@ -158,8 +158,10 @@ non-empty formula text). `copy_selection_to_slide` and
 preserve hierarchy, metadata and relative orders, remap internal connector
 anchors and detach endpoints outside the selection to absolute free points
 with diagnostics; the source registry is never mutated. Editable tables
-validate merged-span coverage and support merge/split/text edits; charts
-support category/series add/update/rename/remove validation; formulas stay
+validate merged-span coverage and support merge/split/text edits; grids whose
+dimensions or cell product exceed `MAX_TABLE_CELLS` (100,000) are refused with
+`TableError::GridTooLarge` before allocating the cell vector; charts support
+category/series add/update/rename/remove validation; formulas stay
 structured text with display mode and optional cached preview (never
 rasterized); unsupported embedded objects remain present and report
 `DegradationDiagnostic { editable: false, ... }`.

@@ -1518,3 +1518,28 @@ fn bounded_operation_sequence_keeps_invariants() {
     target.validate().expect("target valid at end");
     assert_eq!(target.len(), 8 * 4);
 }
+
+#[test]
+fn table_grid_cap_rejects_oversized_dimensions_before_allocation() {
+    let meta = ObjectMeta::new(ObjectId(2), "Oversized Table");
+    let table_bounds = bounds(0, 0, 300, 300);
+    for (rows, cols) in [
+        (1, usize::MAX),
+        (usize::MAX, 1),
+        (usize::MAX, usize::MAX),
+        (MAX_TABLE_CELLS + 1, 1),
+        (1, MAX_TABLE_CELLS + 1),
+        (MAX_TABLE_CELLS, 2),
+    ] {
+        assert_eq!(
+            EditableTable::new(meta.clone(), table_bounds, rows, cols)
+                .expect_err("oversized grid must be rejected"),
+            TableError::GridTooLarge,
+            "{rows} x {cols} grid must return GridTooLarge"
+        );
+    }
+    let table =
+        EditableTable::new(meta, table_bounds, 10, 10).expect("bounded table still constructs");
+    table.validate().expect("bounded table validates");
+    assert_eq!(table.cells.len(), 100);
+}

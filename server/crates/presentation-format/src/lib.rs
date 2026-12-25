@@ -100,5 +100,5 @@ pub use objects::{
     EditableTable, FormulaDisplayMode, FormulaError, FormulaSyntax, GeometryError, GroupObject,
     GroupTransform, ObjectError, ObjectMeta, ObjectRegistry, Point, RemoveReport, ShapeFill,
     ShapeGeometry, ShapeObject, SlideObject, TableCell, TableError, TableRange, UngroupReport,
-    UnsupportedEmbedded, CONNECTOR_SITE_COUNT, FIRST_OBJECT_ID, MAX_GROUP_DEPTH,
+    UnsupportedEmbedded, CONNECTOR_SITE_COUNT, FIRST_OBJECT_ID, MAX_GROUP_DEPTH, MAX_TABLE_CELLS,
 };

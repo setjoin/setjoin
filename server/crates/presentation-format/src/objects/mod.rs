@@ -25,7 +25,7 @@ pub use copy::{
     copy_selection_to_slide, duplicate_slide_objects, CopyDetachDiagnostic, CopyReport,
 };
 pub use formula::{EditableFormula, FormulaDisplayMode, FormulaError, FormulaSyntax};
-pub use table::{EditableTable, TableCell, TableError, TableRange};
+pub use table::{EditableTable, TableCell, TableError, TableRange, MAX_TABLE_CELLS};
 
 /// Lowest object id minted by [`ObjectRegistry`]. PowerPoint reserves id `1`
 /// for the slide's root group, matching the crate's existing text shapes.
