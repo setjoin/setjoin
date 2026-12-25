@@ -670,10 +670,26 @@ refusal.
   **NOT RUN** (separately approved isolation required).
 - B09 (#1026): native Microsoft Word/Excel LTSC 2024 comparative verification
   of mail-merge templates/workbooks is **UNVERIFIED / NOT RUN**; downstream UI
-  wiring and B10-B12 delivery/version wiring remain open on `#1026`. This
+  wiring and B11-B12 delivery/version wiring remain open on `#1026`. This
   slice is library-only: no UI, no outbound mail sending, no SMTP/network, no
   database/auth/Drive/runtime integration, and no change outside
   `server/crates/office-docx/`.
+- B10 (#1131): `src/mail_merge/generate.rs` and `tests/mail_merge_b10.rs`
+  add pure-library per-recipient generation (one row -> one independent,
+  reopenable `.docx` + one `PdfMarkupMode::CleanCopy` `%PDF-1.5` + one
+  protected editable `MailMergeDraft` bound to `(template_sha256,
+  data_source_sha256, row_index, attachment_digests)`), fail-closed mismatch
+  and drift refusal (`expected_template_sha256`/`expected_data_source_sha256`,
+  bad/mismatched email, missing merge field, invalid attachment digest/ref,
+  non-`CleanCopy` PDF request, bounded output budgets), surgical
+  `retry_failed_rows` (re-running only `Failed` rows while preserving
+  succeeded rows identically without duplicates), and `apply_user_draft_edit`
+  plus `content_sha256` tamper protection (`SkippedUserModified`). Review
+  document templates accept/strip all revisions, comments, authors, and
+  timestamps before DOCX and `CleanCopy` PDF emission. Native Microsoft Word,
+  Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and
+  B11/B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
+  SMTP/network, DB, or runtime wiring is included.
 - B08 (#1072): native Microsoft Word LTSC 2024 + host PDF reader visual
   comparison (page count, fonts, clickable links, selection order, CleanCopy vs
   WithMarkup parity) is **UNVERIFIED / NOT RUN**. Without external crates or
