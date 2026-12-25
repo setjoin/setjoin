@@ -19,7 +19,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)
 - [Device selection](DOX.md#device-selection) covers registry actions, policy ownership, pending approvals, recovery and the separate device smoke test.
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
-- [Live-stack gated specs](DOX.md#live-stack-gated-specs)
+- [Live-stack gated specs](DOX.md#live-stack-gated-specs) include Office lock handoff, replay and stale-branch evidence.
 - [Local repeat-runs](DOX.md#local-repeat-runs)
 - **Windows PR functional gate**: run `npm run test:e2e:pr:functional` for platform-independent `@admin`/a11y browser checks (avoids Ubuntu-font screenshot diffs in `@visual` snapshots on Windows).
 # First-boot onboarding

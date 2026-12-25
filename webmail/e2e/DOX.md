@@ -530,6 +530,14 @@ gate over the ordinary local stack. It exercises OFF and mixed flag states,
 web/electron choice projection, viewer denial, WOPI CheckFileInfo/GetFile/lock
 conflict/save/idempotent replay, a stale-base Drive branch, signed History
 pagination/tamper rejection, and provider ready/draining/removed transitions.
+With two independent editors on the same file, the V013 save contract
+rejects a write while the other editor holds a live lock (409 BZ325).
+The test checks the original head, version count and zero receipts, then
+releases the competing lock. The primary save and its replay must produce
+one new version and one receipt. After the primary unlocks, the second
+editor locks its original base again. Its stale save must branch without
+moving the accepted head. Recheck both version and receipt totals.
+
 The same journey proves that removal fences active WOPI launches while Drive
 bytes, versions, and History remain available, then restores every feature OFF.
 It uses a test-only proof-disabled provider solely inside the disposable DB;
