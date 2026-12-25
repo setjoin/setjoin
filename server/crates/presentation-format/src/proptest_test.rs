@@ -354,6 +354,8 @@ proptest! {
             FocusTarget::new("proptest-launcher"),
         );
         let mut sticky_conflicts: BTreeSet<DisplayId> = BTreeSet::new();
+        let mut oracle_confirmed_presenter: Option<DisplayId> = None;
+        let mut oracle_audience_displays: BTreeSet<DisplayId> = BTreeSet::new();
         for operation in ops {
             let was_presenting = controller.is_presenting();
             let is_display_event = matches!(
@@ -364,12 +366,14 @@ proptest! {
                     | SlideshowOp::Reconnect { .. }
             );
             let is_confirm = matches!(operation, SlideshowOp::Confirm { .. });
+            let is_enter = matches!(operation, SlideshowOp::Enter);
             let attached_before = controller.display_topology().attached_displays();
             let primary_before = controller.display_topology().primary_display();
             let mut attach_display = None;
             let mut conflicting_attach = false;
             let mut detach_target = None;
             let mut swap_target = None;
+            let mut confirm_target = None;
             match &operation {
                 SlideshowOp::Attach { display, primary }
                 | SlideshowOp::Reconnect { display, primary } => {
@@ -386,6 +390,9 @@ proptest! {
                 }
                 SlideshowOp::Swap { display } => {
                     swap_target = Some(DisplayId(u64::from(*display)));
+                }
+                SlideshowOp::Confirm { display } => {
+                    confirm_target = Some(DisplayId(u64::from(*display)));
                 }
                 _ => {}
             }
@@ -453,6 +460,58 @@ proptest! {
             }
             if is_confirm {
                 sticky_conflicts.clear();
+                if let Some(target) = confirm_target {
+                    oracle_confirmed_presenter = Some(target);
+                    oracle_audience_displays.remove(&target);
+                    for display in controller.display_topology().attached_displays() {
+                        if display != target {
+                            oracle_audience_displays.insert(display);
+                        }
+                    }
+                }
+            }
+
+            let now_presenting = controller.is_presenting();
+            if is_enter && now_presenting {
+                oracle_audience_displays.clear();
+                oracle_confirmed_presenter = match &transition.layout {
+                    OutputLayout::DualScreen { presenter, .. } => Some(presenter.id()),
+                    OutputLayout::SingleScreenAudienceOnly { audience } => Some(audience.id()),
+                    OutputLayout::Shielded {
+                        reason: ShieldReason::PrimaryDisplaySwapped,
+                    } => None,
+                    OutputLayout::Shielded { .. } => {
+                        controller.display_topology().primary_display()
+                    }
+                    OutputLayout::Inactive => None,
+                };
+            } else if was_presenting && !now_presenting {
+                oracle_confirmed_presenter = None;
+                oracle_audience_displays.clear();
+            } else if now_presenting {
+                if let OutputLayout::SingleScreenAudienceOnly { audience } = &transition.layout {
+                    if oracle_confirmed_presenter.is_none() {
+                        oracle_confirmed_presenter = Some(audience.id());
+                    }
+                    prop_assert_eq!(
+                        oracle_confirmed_presenter,
+                        Some(audience.id()),
+                        "single-screen output must stay on the confirmed primary display"
+                    );
+                }
+            }
+
+            if let OutputLayout::DualScreen { presenter, audience } = &transition.layout {
+                prop_assert_eq!(
+                    oracle_confirmed_presenter,
+                    Some(presenter.id()),
+                    "dual-screen presenter must be the confirmed presenter display"
+                );
+                prop_assert!(
+                    !oracle_audience_displays.contains(&presenter.id()),
+                    "former audience display must not become the presenter without confirmation"
+                );
+                prop_assert_ne!(presenter.id(), audience.id());
             }
 
             for frame in &transition.audience_frames {
@@ -486,6 +545,16 @@ proptest! {
                         }
                     }
                     for frame in &transition.presenter_frames {
+                        let destination = frame.destination().id();
+                        prop_assert_eq!(
+                            oracle_confirmed_presenter,
+                            Some(destination),
+                            "unconfirmed presenter display received a presenter frame"
+                        );
+                        prop_assert!(
+                            !oracle_audience_displays.contains(&destination),
+                            "former audience display received a presenter frame without confirmation"
+                        );
                         prop_assert_eq!(frame.destination().id(), presenter.id());
                         let presenter_debug = format!("{frame:?}");
                         prop_assert!(presenter_debug.contains(SLIDESHOW_CANARY));
@@ -509,6 +578,10 @@ proptest! {
                         .iter()
                         .all(|frame| frame.is_blank()));
                 }
+            }
+
+            if let OutputLayout::DualScreen { audience, .. } = &transition.layout {
+                oracle_audience_displays.insert(audience.id());
             }
 
             if is_display_event && was_presenting {

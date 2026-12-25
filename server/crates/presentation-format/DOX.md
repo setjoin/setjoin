@@ -187,7 +187,14 @@ read-only in the PPTX slice and are supplied by the caller.
   unrelated valid events until the conflicting display is detached or the
   primary is explicitly reassigned. Any `PrimaryDisplaySwapped` shields every
   display and suppresses all presenter frames — a former audience display is
-  never automatically promoted to the presenter surface; only an explicit
+  never automatically promoted to the presenter surface. The same sticky
+  confirmation shield applies when a different display becomes primary
+  mid-session after a primary detach/reconnect (including after a full
+  detach/reconnect cycle) or when a previously bound non-primary audience
+  display reconnects as primary; the confirmed presenter and seen-audience
+  sets are session-scoped, reset on clean exit, and the pre-present
+  dual-screen topology on fullscreen entry is the initial confirmed
+  presenter. Only an explicit
   `SlideshowController::confirm_presenter_display(display)` call (while
   presenting, with an attached display) confirms/reassigns the private
   presenter display, rebinds it and resumes presenter output, refusing an
@@ -225,7 +232,10 @@ command/display-event sequences assert that the synthetic canary speaker notes
   events blank audience output first and shield every retained display, that
   every attach/reconnect retains its display with conflicting primaries kept
   sticky, that any `PrimaryDisplaySwapped` emits no presenter frame to any
-  display until explicit confirmation, that slide frames never target the
+  display until explicit confirmation, that an independent oracle tracks the
+  confirmed presenter and previously bound non-primary audience displays so no
+  former audience display or unconfirmed replacement primary receives a
+  presenter frame without an intervening confirmation, that slide frames never target the
   presenter display, and that single-screen/shielded output never carries a
   presenter frame. `src/tests/slideshow.rs` covers fullscreen enter/exit,
   hidden-skip next/previous, bounds-checked jump, keyboard mapping, focus

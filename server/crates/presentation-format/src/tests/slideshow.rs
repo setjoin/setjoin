@@ -1557,3 +1557,187 @@ fn exit_from_shielded_topology_blanks_every_attached_display() {
     assert!(exited.presenter_frames.is_empty());
     assert_no_canary(&exited.audience_frames);
 }
+
+#[test]
+fn p1_detach_all_reconnect_reversed_enumeration_requires_confirmation() {
+    let mut controller = new_controller();
+    let enter = enter_dual(&mut controller);
+    assert_eq!(enter.presenter_frames.len(), 1);
+    assert_eq!(
+        enter.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+
+    let detached_p = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert_eq!(
+        detached_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::MissingPrimary,
+        }
+    );
+    assert!(detached_p.presenter_frames.is_empty());
+    assert_no_canary(&detached_p.audience_frames);
+
+    let detached_a = controller.handle_display_event(DisplayEvent::DisplayDetached { display: A });
+    assert_eq!(
+        detached_a.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::NoDisplays,
+        }
+    );
+    assert!(detached_a.presenter_frames.is_empty());
+    assert_no_canary(&detached_a.audience_frames);
+
+    // Reversed enumeration: former audience A reconnects as primary before P.
+    // A must never become the presenter surface automatically.
+    let reconnect_a = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: A,
+        primary: true,
+    });
+    assert_eq!(
+        reconnect_a.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(reconnect_a.presenter_frames.is_empty());
+    assert!(reconnect_a
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&reconnect_a.audience_frames);
+
+    let reconnect_p = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        reconnect_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(reconnect_p.presenter_frames.is_empty());
+    assert!(reconnect_p
+        .audience_frames
+        .iter()
+        .all(AudienceFrame::is_blank));
+    assert_eq!(controller.display_topology().primary_display(), Some(A));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&reconnect_p.audience_frames);
+
+    // Navigation and timer updates stay shielded until explicit confirmation.
+    let next = controller.next_slide().expect("next while unconfirmed");
+    assert!(next.is_empty());
+    let tick = controller.tick(Duration::from_secs(1));
+    assert!(tick.presenter_frames.is_empty());
+    assert!(tick.audience_frames.is_empty());
+
+    let confirmed = controller
+        .confirm_presenter_display(P)
+        .expect("confirm P as presenter");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::DualScreen {
+            presenter: PresenterDisplay::new(P),
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert_eq!(confirmed.presenter_frames.len(), 1);
+    assert_eq!(
+        confirmed.presenter_frames[0].destination(),
+        PresenterDisplay::new(P)
+    );
+    assert!(!controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&confirmed.audience_frames);
+}
+
+#[test]
+fn p1_primary_detach_unconfirmed_replacement_requires_confirmation() {
+    for event in [
+        DisplayEvent::DisplayAttached {
+            display: B,
+            primary: true,
+        },
+        DisplayEvent::DisplayReconnected {
+            display: B,
+            primary: true,
+        },
+    ] {
+        let mut controller = new_controller();
+        let enter = enter_dual(&mut controller);
+        assert_eq!(
+            enter.presenter_frames[0].destination(),
+            PresenterDisplay::new(P)
+        );
+
+        let detached =
+            controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+        assert_eq!(
+            detached.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::MissingPrimary,
+            }
+        );
+        assert!(detached.presenter_frames.is_empty());
+        assert_no_canary(&detached.audience_frames);
+
+        // With P detached, an unconfirmed replacement primary B must be
+        // shielded rather than promoted to the presenter surface.
+        let replacement = controller.handle_display_event(event);
+        assert_eq!(
+            replacement.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::PrimaryDisplaySwapped,
+            }
+        );
+        assert!(replacement.presenter_frames.is_empty());
+        assert!(replacement
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        let destinations: Vec<DisplayId> = replacement
+            .audience_frames
+            .iter()
+            .map(|frame| frame.destination().id())
+            .collect();
+        assert!(destinations.contains(&A));
+        assert!(destinations.contains(&B));
+        assert!(controller.display_topology().is_attached(B));
+        assert_eq!(controller.display_topology().primary_display(), Some(B));
+        assert!(controller
+            .display_topology()
+            .is_presenter_confirmation_required());
+        assert_no_canary(&replacement.audience_frames);
+
+        let next = controller.next_slide().expect("next while unconfirmed");
+        assert!(next.is_empty());
+        let tick = controller.tick(Duration::from_secs(1));
+        assert!(tick.presenter_frames.is_empty());
+        assert!(tick.audience_frames.is_empty());
+
+        let confirmed = controller
+            .confirm_presenter_display(B)
+            .expect("confirm B as presenter");
+        assert_eq!(
+            confirmed.layout,
+            OutputLayout::DualScreen {
+                presenter: PresenterDisplay::new(B),
+                audience: AudienceDisplay::new(A),
+            }
+        );
+        assert_eq!(confirmed.presenter_frames.len(), 1);
+        assert_eq!(
+            confirmed.presenter_frames[0].destination(),
+            PresenterDisplay::new(B)
+        );
+        assert_no_canary(&confirmed.audience_frames);
+    }
+}

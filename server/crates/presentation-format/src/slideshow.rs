@@ -29,7 +29,13 @@
 //! shields every display and suppresses all presenter frames until an explicit
 //! [`SlideshowController::confirm_presenter_display`] confirms the private
 //! display; a former audience display never becomes a presenter surface
-//! automatically.
+//! automatically. The same sticky confirmation shield applies when a different
+//! display becomes primary mid-session after a primary detach/reconnect, or
+//! when a previously bound non-primary audience display reconnects as primary,
+//! even if every display was detached in between. The confirmed presenter and
+//! seen-audience sets are session-scoped and reset on a clean exit; the
+//! pre-present dual-screen topology on fullscreen entry is the initial
+//! confirmed presenter.
 //!
 //! A single attached primary display falls back to audience-only rendering
 //! ([`OutputLayout::SingleScreenAudienceOnly`]): the controller never emits a
@@ -352,6 +358,9 @@ pub struct DisplayTopology {
     ambiguous_event: bool,
     conflicting_primaries: BTreeSet<DisplayId>,
     presenter_confirmation_required: bool,
+    session_active: bool,
+    confirmed_presenter: Option<DisplayId>,
+    seen_audience_displays: BTreeSet<DisplayId>,
 }
 
 impl DisplayTopology {
@@ -402,9 +411,13 @@ impl DisplayTopology {
                             false
                         } else {
                             self.primary = Some(display);
+                            self.check_mid_session_primary(display);
                             true
                         }
                     } else {
+                        if self.session_active {
+                            self.seen_audience_displays.insert(display);
+                        }
                         true
                     }
                 }
@@ -438,6 +451,51 @@ impl DisplayTopology {
         valid
     }
 
+    fn begin_session(&mut self) {
+        self.session_active = true;
+        self.seen_audience_displays.clear();
+        self.confirmed_presenter = if self.presenter_confirmation_required {
+            None
+        } else {
+            self.primary
+        };
+        let primary = self.primary;
+        for display in &self.displays {
+            if Some(*display) != primary {
+                self.seen_audience_displays.insert(*display);
+            }
+        }
+    }
+
+    fn end_session(&mut self) {
+        self.session_active = false;
+        self.confirmed_presenter = None;
+        self.seen_audience_displays.clear();
+    }
+
+    fn check_mid_session_primary(&mut self, display: DisplayId) {
+        if !self.session_active {
+            return;
+        }
+        if self.seen_audience_displays.contains(&display) {
+            // A display that was ever a non-primary audience surface must never
+            // be promoted to the presenter surface without explicit consent.
+            self.presenter_confirmation_required = true;
+        } else if let Some(confirmed) = self.confirmed_presenter {
+            if confirmed != display {
+                // A different display replaced the confirmed presenter after a
+                // detach/reconnect. Stay shielded until confirmation.
+                self.presenter_confirmation_required = true;
+            }
+        } else if !self.seen_audience_displays.is_empty() {
+            self.presenter_confirmation_required = true;
+        } else {
+            // Entering with no topology yet and attaching the first primary
+            // display is the initial single-screen fallback, not a replacement.
+            self.confirmed_presenter = Some(display);
+        }
+    }
+
     fn confirm_presenter(&mut self, display: DisplayId) -> bool {
         if !self.displays.contains(&display) {
             return false;
@@ -446,6 +504,15 @@ impl DisplayTopology {
         self.ambiguous_event = false;
         self.conflicting_primaries.clear();
         self.presenter_confirmation_required = false;
+        self.confirmed_presenter = Some(display);
+        self.seen_audience_displays.remove(&display);
+        let others: Vec<DisplayId> = self
+            .displays
+            .iter()
+            .copied()
+            .filter(|id| *id != display)
+            .collect();
+        self.seen_audience_displays.extend(others);
         true
     }
 
@@ -919,6 +986,7 @@ impl SlideshowController {
         self.last_restored_focus = None;
         self.bound_audience = None;
         self.session_serial = self.session_serial.saturating_add(1);
+        self.topology.begin_session();
 
         let layout = self.topology.layout();
         let mut audience_frames = Vec::new();
@@ -1205,6 +1273,7 @@ impl SlideshowController {
         self.phase = SlideshowPhase::Idle;
         self.current = None;
         self.timer.stop();
+        self.topology.end_session();
         let restored = self.captured_focus.take();
         self.last_restored_focus = restored.clone();
         Ok(self.make_transition(audience_frames, Vec::new(), restored, Some(reason)))
