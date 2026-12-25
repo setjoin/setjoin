@@ -252,7 +252,8 @@ the model, source file or existing destinations.
   application is asked to recalculate. Rewritten formula cells lose their
   in-memory `cached` value. The engine never evaluates the new references.
 - **Atomicity:** the edit runs on a clone after argument validation; any
-  refusal or overflow returns `Err` and leaves the model, the source file and
+  refusal, overflow or dependency-graph budget exhaustion returns `Err` and
+  leaves the model, pending dirty seeds/calculation state, the source file and
   existing destinations untouched. `save_new` remains no-clobber.
 - **Not covered by translation:** `sheetViews` selections/active cells are
   preserved verbatim (view hints, not data), row/column outline grouping
@@ -304,12 +305,18 @@ by dependency extraction), while qualified references keep their sheet target.
 Defined-name recursion is detected internally (never recursing without bound)
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
 reports the affected cells. Defined-name evaluation is memoized per caller
-sheet and runs under a hard per-evaluation/per-recalculation work budget;
-the budget also caps materialized value elements across range cells and cached
-name ranges, and string literals and text transforms charge work proportional
-to their length. Exceeding a budget or depth bound yields `#VALUE!` and fails
-closed rather than being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or
-`COUNTA`; unbounded CPU or memory work is refused.
+sheet and runs under a bounded work budget for each formula cell; a single
+cell that exceeds its own budget yields `#VALUE!` without starving unrelated
+formula cells. Each recalculation run also enforces an overall work and
+materialized-value-element budget across all evaluated cells: if that overall
+budget is exhausted the run fails closed with `Error::LimitExceeded` before
+committing any `Cell.cached` result or clearing dirty/calculation state, rather
+than caching partial `#VALUE!` results as clean. Per-cell budgets also cap
+materialized value elements across range cells and cached name ranges, and
+string literals and text transforms charge work proportional to their length.
+Exceeding a budget or depth bound yields `#VALUE!` and fails closed rather than
+being masked by `IFERROR`, `ISERROR`, `ISNA`, `ISBLANK` or `COUNTA`; unbounded
+CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
@@ -408,10 +415,15 @@ sheet context. Each defined name's resolved regions and referenced names are
 memoized once per caller sheet when its expansion is depth-complete and free of
 active caller-stack cycles; self-contained cycles keep only the boolean cycle
 flag and depth-truncated expansions are never cached. Expansion work is
-bounded by a hard budget whose exhaustion returns a deterministic
-`LimitExceeded` error rather than hanging; shared DAG-style defined names
-therefore expand linearly instead of exponentially during graph build and
-grid-edit seed collection.
+bounded by a hard budget that is shared across the entire graph build with
+range-edge materialization; every formula-index entry inspected and every
+inserted dependency edge is charged, and a hard edge-count cap fails closed
+with `Error::LimitExceeded` before overlapping whole-column/whole-row ranges
+can allocate unbounded memory. The formula index is maintained in both row and
+column order and each range walks the dimension with the smaller coordinate
+span, so off-column whole-column/whole-row ranges do not scan unrelated formula
+rows. Shared DAG-style defined names expand linearly instead of exponentially
+during graph build and grid-edit seed collection.
 Reverse maps track single-cell dependencies, range containment and case-folded
 name use.
 Mutations add dirty seeds: `set_cell_value`,
@@ -441,7 +453,11 @@ edit that reaches a formula downstream of a clean cycle member produces the
 same cycle-error state as full recalculation and save/reopen. Breaking a cycle
 seeds the changed cell/name and the same topological run recomputes the
 recovered chain. Each recalculation overwrites `Cell.cached` with the real
-result and retains computed caches on the next save.
+result and retains computed caches on the next save. Evaluation gives every
+cell its own bounded budget and tracks the overall run budget; overall budget
+exhaustion returns `Error::LimitExceeded` without mutating caches, dirty seeds
+or flags, so one heavy cell cannot starve independent formulas into permanent
+clean `#VALUE!` caches.
 
 ## Values, dates and formats
 
@@ -566,8 +582,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 102 unit tests (including 11 proptest properties),
-20 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 13 `safety` = 165
+crate). The current suite is 107 unit tests (including 11 proptest properties),
+24 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 16 `safety` = 177
 passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
@@ -585,8 +601,11 @@ row/column deletion with `#REF!`, whole-row/whole-column deletion cache
 invalidation, copy-paste offsets, defined-name updates, deterministic
 single/cross-sheet/named cycles and incremental/full parity for downstream
 cycle dependents, deep non-cyclic defined-name chains bounded by expansion
-depth, and fail-closed budget/depth truncation. Safety tests assert refusal and
-unchanged originals. The independent `openpyxl` read of saved output is a
+depth, fail-closed budget/depth truncation, and per-cell budget isolation from
+independent sibling formulas. Safety tests assert refusal and unchanged
+originals, overlapping whole-column dependency-graph edge/budget limits,
+off-column wide-range graph builds, and atomic rollback of grid edits after
+graph budget exhaustion. The independent `openpyxl` read of saved output is a
 workstream evidence step, not a checked-in test; it does not establish native
 Excel reopen.
 

@@ -54,7 +54,11 @@
 //! deterministically to the native Excel error `#VALUE!` and are listed in
 //! `RecalcReport::cycle_cells`; the non-native `#CYCLE!` literal is never
 //! accepted, cached or written to OOXML. Defined-name evaluation and
-//! dependency expansion are memoized per caller sheet under hard work budgets.
+//! dependency expansion are memoized per caller sheet under hard work budgets;
+//! graph edge materialization shares the budget with a hard edge cap and uses
+//! row/column formula indexes, and recalculation bounds each cell separately
+//! plus the overall run, failing closed with `Error::LimitExceeded` without
+//! committing partial caches when a budget is exhausted.
 //! Editing a literal value or formula, or inserting/deleting rows or columns,
 //! discards every cached formula result on save and sets `fullCalcOnLoad`;
 //! sheet copies clear only rewritten formulas' caches and also request

@@ -2148,3 +2148,50 @@ fn wide_sum_range_arguments_are_bounded_by_materialized_value_cap() {
         started.elapsed()
     );
 }
+
+#[test]
+fn budget_exhausted_cell_does_not_starve_independent_siblings_or_poison_caches() {
+    let build = || {
+        let mut workbook = Workbook::with_sheet_name("PerCellBudget").expect("workbook");
+        workbook
+            .set_cell_value(0, a1("Z1"), CellValue::Text("x".repeat(16_000)))
+            .expect("Z1");
+        let heavy = format!("{}Z1{}", "UPPER(".repeat(150), ")".repeat(150));
+        workbook.set_formula(0, a1("A1"), &heavy).expect("A1");
+        workbook.set_formula(0, a1("A2"), "=1+1").expect("A2");
+        workbook
+    };
+
+    let mut workbook = build();
+    let report = workbook
+        .recalculate()
+        .expect("one heavy cell must not poison its sibling");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(report.recalculated, 2);
+    assert!(!report.has_cycles());
+    cached_error(&workbook, 0, "A1", "#VALUE!");
+    cached_number(&workbook, 0, "A2", 2.0);
+
+    workbook.clear_cell(0, a1("A1")).expect("clear A1");
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental recalc after deleting the heavy cell");
+    assert_eq!(report.total_formulas, 1);
+    cached_number(&workbook, 0, "A2", 2.0);
+
+    let mut full = build();
+    full.recalculate().expect("full recalc");
+    let mut incremental = build();
+    incremental
+        .recalculate_incremental()
+        .expect("incremental recalc");
+    for calculated in [&full, &incremental] {
+        cached_error(calculated, 0, "A1", "#VALUE!");
+        cached_number(calculated, 0, "A2", 2.0);
+    }
+    assert_eq!(
+        cached(&full, 0, "A2"),
+        cached(&incremental, 0, "A2"),
+        "full and incremental must agree on the independent sibling"
+    );
+}

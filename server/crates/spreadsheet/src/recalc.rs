@@ -19,8 +19,8 @@ use crate::address::CellAddr;
 use crate::error::{Error, Result};
 use crate::eval::{
     evaluate_to_cell_value_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
-    Expr, ParsedNames, RefShape, Reference, ResultOverlay, MAX_FORMULA_DEPTH,
-    RECALC_EVAL_WORK_BUDGET,
+    Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
+    MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
@@ -257,9 +257,13 @@ impl Region {
     }
 }
 
-/// Hard dependency-expansion work budget for one graph build or grid-edit
-/// seed pass (formula/name AST nodes plus merged region/name sets).
+/// Hard work budget shared by one graph build or grid-edit seed pass: AST and
+/// name expansion, every formula-index entry inspected while materializing
+/// range edges, and every inserted dependency edge.
 const COLLECT_WORK_BUDGET: usize = 10_000_000;
+/// Hard cap on dependency edges materialized in one graph build. It fails
+/// closed before overlapping whole-column/whole-row ranges can exhaust memory.
+const MAX_GRAPH_EDGES: usize = 1_000_000;
 
 #[derive(Clone, Default)]
 struct NameExpansion {
@@ -319,7 +323,7 @@ impl Collector {
         self.work = self.work.saturating_add(units.max(1));
         if self.work > self.budget {
             return Err(Error::LimitExceeded(format!(
-                "defined-name dependency expansion exceeded {COLLECT_WORK_BUDGET} work units"
+                "dependency graph exceeded {COLLECT_WORK_BUDGET} work units"
             )));
         }
         Ok(())
@@ -331,7 +335,35 @@ struct ExpansionContext<'a> {
     names: &'a ParsedNames,
     expansions: &'a mut BTreeMap<(usize, String), Rc<NameExpansion>>,
     name_stack: Vec<String>,
-    collector: Collector,
+    collector: &'a mut Collector,
+}
+
+#[derive(Default)]
+struct FormulaIndex {
+    by_row: BTreeMap<u32, BTreeSet<u32>>,
+    by_column: BTreeMap<u32, BTreeSet<u32>>,
+}
+
+fn insert_graph_edge(
+    node_id: usize,
+    dependency_id: usize,
+    forward_sets: &mut [BTreeSet<usize>],
+    dependent_sets: &mut [BTreeSet<usize>],
+    edge_count: &mut usize,
+    collector: &mut Collector,
+) -> Result<()> {
+    if !forward_sets[node_id].insert(dependency_id) {
+        return Ok(());
+    }
+    if *edge_count >= MAX_GRAPH_EDGES {
+        return Err(Error::LimitExceeded(format!(
+            "dependency graph exceeded {MAX_GRAPH_EDGES} edges"
+        )));
+    }
+    *edge_count = edge_count.saturating_add(1);
+    collector.charge(2)?;
+    dependent_sets[dependency_id].insert(node_id);
+    Ok(())
 }
 
 struct GraphNode {
@@ -549,7 +581,7 @@ impl DependencyGraph {
 
         let mut nodes = Vec::new();
         let mut node_by_cell = BTreeMap::new();
-        let mut formula_index: BTreeMap<usize, BTreeMap<u32, BTreeSet<u32>>> = BTreeMap::new();
+        let mut formula_index: BTreeMap<usize, FormulaIndex> = BTreeMap::new();
         for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
             for (address, cell) in sheet.cells() {
                 if cell.formula.is_none() {
@@ -567,24 +599,30 @@ impl DependencyGraph {
                     invalid: false,
                 });
                 node_by_cell.insert((sheet_index, address), id);
-                formula_index
-                    .entry(sheet_index)
-                    .or_default()
+                let index = formula_index.entry(sheet_index).or_default();
+                index
+                    .by_row
                     .entry(address.row())
                     .or_default()
                     .insert(address.column());
+                index
+                    .by_column
+                    .entry(address.column())
+                    .or_default()
+                    .insert(address.row());
             }
         }
 
         let mut expansions: BTreeMap<(usize, String), Rc<NameExpansion>> = BTreeMap::new();
         let mut regions_per_node: Vec<Vec<Region>> = Vec::with_capacity(nodes.len());
+        let mut collector = Collector::new();
         {
             let mut context = ExpansionContext {
                 workbook,
                 names: &names,
                 expansions: &mut expansions,
                 name_stack: Vec::new(),
-                collector: Collector::new(),
+                collector: &mut collector,
             };
             for node in &mut nodes {
                 let mut collected = Collected::default();
@@ -605,6 +643,7 @@ impl DependencyGraph {
         let mut name_dependents: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut forward_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
         let mut dependent_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); node_count];
+        let mut edge_count = 0usize;
 
         for (node_id, regions) in regions_per_node.into_iter().enumerate() {
             for region in regions {
@@ -612,23 +651,75 @@ impl DependencyGraph {
                     let key = (region.sheet, address);
                     cell_rev.entry(key).or_default().push(node_id);
                     if let Some(dep_id) = node_by_cell.get(&key) {
-                        forward_sets[node_id].insert(*dep_id);
-                        dependent_sets[*dep_id].insert(node_id);
+                        collector.charge(1)?;
+                        insert_graph_edge(
+                            node_id,
+                            *dep_id,
+                            &mut forward_sets,
+                            &mut dependent_sets,
+                            &mut edge_count,
+                            &mut collector,
+                        )?;
                     }
                 } else {
                     range_rev
                         .entry(region.sheet)
                         .or_default()
                         .push((region, node_id));
-                    if let Some(rows) = formula_index.get(&region.sheet) {
-                        for (row, columns) in rows.range(region.row_start..=region.row_end) {
-                            for column in columns.range(region.column_start..=region.column_end) {
-                                let Some(address) = CellAddr::new(*row, *column).ok() else {
-                                    continue;
-                                };
-                                if let Some(dep_id) = node_by_cell.get(&(region.sheet, address)) {
-                                    forward_sets[node_id].insert(*dep_id);
-                                    dependent_sets[*dep_id].insert(node_id);
+                    if let Some(index) = formula_index.get(&region.sheet) {
+                        let row_span = u64::from(region.row_end) - u64::from(region.row_start);
+                        let column_span =
+                            u64::from(region.column_end) - u64::from(region.column_start);
+                        if column_span <= row_span {
+                            // Narrow column-filtered ranges such as `A:A` walk the
+                            // column index so formulas in other columns cost nothing.
+                            for (column, rows) in index
+                                .by_column
+                                .range(region.column_start..=region.column_end)
+                            {
+                                collector.charge(1)?;
+                                for row in rows.range(region.row_start..=region.row_end) {
+                                    collector.charge(1)?;
+                                    let Ok(address) = CellAddr::new(*row, *column) else {
+                                        continue;
+                                    };
+                                    if let Some(dep_id) = node_by_cell.get(&(region.sheet, address))
+                                    {
+                                        insert_graph_edge(
+                                            node_id,
+                                            *dep_id,
+                                            &mut forward_sets,
+                                            &mut dependent_sets,
+                                            &mut edge_count,
+                                            &mut collector,
+                                        )?;
+                                    }
+                                }
+                            }
+                        } else {
+                            // Wide column spans with few rows (`1:1`) walk the
+                            // row index instead.
+                            for (row, columns) in
+                                index.by_row.range(region.row_start..=region.row_end)
+                            {
+                                collector.charge(1)?;
+                                for column in columns.range(region.column_start..=region.column_end)
+                                {
+                                    collector.charge(1)?;
+                                    let Ok(address) = CellAddr::new(*row, *column) else {
+                                        continue;
+                                    };
+                                    if let Some(dep_id) = node_by_cell.get(&(region.sheet, address))
+                                    {
+                                        insert_graph_edge(
+                                            node_id,
+                                            *dep_id,
+                                            &mut forward_sets,
+                                            &mut dependent_sets,
+                                            &mut edge_count,
+                                            &mut collector,
+                                        )?;
+                                    }
                                 }
                             }
                         }
@@ -816,12 +907,13 @@ impl DependencyGraph {
         let mut affected = BTreeSet::new();
         let names = &self.names;
         let expansions = &mut self.expansions;
+        let mut collector = Collector::new();
         let mut context = ExpansionContext {
             workbook,
             names,
             expansions,
             name_stack: Vec::new(),
-            collector: Collector::new(),
+            collector: &mut collector,
         };
         for (name, definition) in names {
             if definition.is_none() {
@@ -866,8 +958,33 @@ pub(crate) fn grid_edit_affected_seeds(
     Ok(GridEditSeeds { cells, names })
 }
 
+#[derive(Clone, Copy)]
+struct RecalcEvalLimits {
+    node_work: usize,
+    node_value_elements: usize,
+    total_work: usize,
+    total_value_elements: usize,
+}
+
+impl RecalcEvalLimits {
+    const DEFAULT: Self = Self {
+        node_work: EVAL_WORK_BUDGET,
+        node_value_elements: MAX_EVAL_VALUE_ELEMENTS,
+        total_work: RECALC_EVAL_WORK_BUDGET,
+        total_value_elements: MAX_EVAL_VALUE_ELEMENTS,
+    };
+}
+
 /// Recalculate formulas on `workbook`.
 pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<RecalcReport> {
+    recalculate_with_limits(workbook, mode, RecalcEvalLimits::DEFAULT)
+}
+
+fn recalculate_with_limits(
+    workbook: &mut Workbook,
+    mode: RecalcMode,
+    limits: RecalcEvalLimits,
+) -> Result<RecalcReport> {
     let graph = DependencyGraph::build(workbook)?;
     let full = matches!(mode, RecalcMode::Full);
     let dirty = graph.dirty_nodes(&workbook.calc, full);
@@ -882,7 +999,8 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
     let mut overlay: ResultOverlay = BTreeMap::new();
     let mut assignments: Vec<((usize, CellAddr), CellValue)> = Vec::with_capacity(dirty.len());
     let mut cycle_keys: BTreeSet<(usize, CellAddr)> = BTreeSet::new();
-    let mut eval_budget = EvalBudget::new(RECALC_EVAL_WORK_BUDGET);
+    let mut total_work = 0usize;
+    let mut total_value_elements = 0usize;
 
     let mut indegree: BTreeMap<usize, usize> = BTreeMap::new();
     for id in &active_dirty {
@@ -910,17 +1028,30 @@ pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<R
         } else if node.invalid {
             (CellValue::Error("#VALUE!".to_owned()), false)
         } else if let Some(expression) = &node.expression {
-            (
-                evaluate_to_cell_value_with_budget(
-                    expression,
-                    node.key.0,
-                    workbook,
-                    &graph.names,
-                    &overlay,
-                    &mut eval_budget,
-                ),
-                false,
-            )
+            let mut node_budget =
+                EvalBudget::with_value_limit(limits.node_work, limits.node_value_elements);
+            let result = evaluate_to_cell_value_with_budget(
+                expression,
+                node.key.0,
+                workbook,
+                &graph.names,
+                &overlay,
+                &mut node_budget,
+            );
+            let node_work = limits.node_work.saturating_sub(node_budget.remaining());
+            let node_value_elements = limits
+                .node_value_elements
+                .saturating_sub(node_budget.remaining_value_elements());
+            total_work = total_work.saturating_add(node_work);
+            total_value_elements = total_value_elements.saturating_add(node_value_elements);
+            if total_work > limits.total_work || total_value_elements > limits.total_value_elements
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "recalculation exceeded {} work units or {} materialized value elements",
+                    limits.total_work, limits.total_value_elements
+                )));
+            }
+            (result, false)
         } else {
             (CellValue::Error("#VALUE!".to_owned()), false)
         };
@@ -1076,5 +1207,92 @@ mod tests {
             }],
         };
         assert!(cyclic.has_cycles());
+    }
+
+    #[test]
+    fn recalculation_budget_exhaustion_fails_closed_without_mutating_state() {
+        let mut workbook = Workbook::with_sheet_name("RecalcBudget").expect("workbook");
+        workbook
+            .set_cell_value(0, addr("Z1"), CellValue::Number(1.0))
+            .expect("Z1");
+        workbook
+            .set_cell_value(0, addr("Z2"), CellValue::Number(2.0))
+            .expect("Z2");
+        workbook
+            .set_cell_value(0, addr("Z3"), CellValue::Number(3.0))
+            .expect("Z3");
+        workbook
+            .set_cell_value(0, addr("Z4"), CellValue::Number(4.0))
+            .expect("Z4");
+        workbook
+            .set_formula(0, addr("A1"), "=SUM(Z1:Z4)")
+            .expect("A1");
+        workbook.set_formula(0, addr("A2"), "=1+1").expect("A2");
+        let dirty_before = workbook.calc.dirty_cells.clone();
+
+        let limits = RecalcEvalLimits {
+            node_work: 1_000,
+            node_value_elements: 1_000,
+            total_work: 10,
+            total_value_elements: 1_000,
+        };
+        let error = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
+            .expect_err("overall recalculation budget must fail closed");
+        assert!(matches!(error, Error::LimitExceeded(_)), "{error:?}");
+        assert!(!workbook.calc.has_calculated);
+        assert_eq!(workbook.calc.dirty_cells, dirty_before);
+        assert!(workbook.calc.dirty_names.is_empty());
+        assert!(!workbook.calc.dirty_all);
+        assert!(workbook.drop_caches_on_save);
+        assert!(workbook
+            .cell(0, addr("A1"))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+        assert!(workbook
+            .cell(0, addr("A2"))
+            .and_then(|cell| cell.cached.clone())
+            .is_none());
+
+        let report = recalculate(&mut workbook, RecalcMode::Full).expect("default recalc");
+        assert_eq!(report.total_formulas, 2);
+        assert_eq!(report.recalculated, 2);
+    }
+
+    #[test]
+    fn per_cell_eval_budget_truncation_does_not_starve_siblings() {
+        let mut workbook = Workbook::with_sheet_name("PerCellBudget").expect("workbook");
+        for row in 1..=10u32 {
+            let address = CellAddr::new(row, 26).expect("Z address");
+            workbook
+                .set_cell_value(0, address, CellValue::Number(f64::from(row)))
+                .expect("set Z cell");
+        }
+        workbook
+            .set_formula(0, addr("A1"), "=SUM(Z1:Z10)")
+            .expect("A1");
+        workbook.set_formula(0, addr("A2"), "=1+1").expect("A2");
+
+        let limits = RecalcEvalLimits {
+            node_work: 20,
+            node_value_elements: 1_000,
+            total_work: 1_000,
+            total_value_elements: 1_000,
+        };
+        let report = recalculate_with_limits(&mut workbook, RecalcMode::Full, limits)
+            .expect("sibling must still evaluate");
+        assert_eq!(report.total_formulas, 2);
+        assert_eq!(report.recalculated, 2);
+        assert_eq!(
+            workbook
+                .cell(0, addr("A1"))
+                .and_then(|cell| cell.cached.clone()),
+            Some(CellValue::Error("#VALUE!".to_owned()))
+        );
+        assert_eq!(
+            workbook
+                .cell(0, addr("A2"))
+                .and_then(|cell| cell.cached.clone()),
+            Some(CellValue::Number(2.0))
+        );
     }
 }

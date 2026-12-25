@@ -5,6 +5,7 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, ExcelDate, Limits, Workbook};
 use support::{
@@ -734,4 +735,127 @@ fn public_value_types_validate_dates_errors_and_addresses() {
     assert!(setjoin_spreadsheet::validate_sheet_name(&"x".repeat(32)).is_err());
     assert!(setjoin_spreadsheet::validate_sheet_name("OK name").is_ok());
     let _ = CellValue::Empty;
+}
+
+#[test]
+fn overlapping_whole_column_formulas_fail_closed_with_limit_exceeded() {
+    let mut workbook = Workbook::with_sheet_name("WholeColumnGraph").expect("workbook");
+    for row in 1..=1_050u32 {
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+    let started = Instant::now();
+    let error = workbook
+        .recalculate()
+        .expect_err("overlapping whole-column graph must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected error: {error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "overlapping whole-column graph took too long: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after failed recalc"),
+        before,
+        "failed graph build must not mutate workbook state"
+    );
+}
+
+#[test]
+fn off_column_wide_range_formulas_do_not_scan_other_formula_columns() {
+    let mut workbook = Workbook::with_sheet_name("OffColumnRanges").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("A1"), CellValue::Number(1.0))
+        .expect("A1");
+    for row in 1..=20_000u32 {
+        workbook
+            .set_formula(0, a1(&format!("B{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula B{row}: {error}"));
+    }
+    let started = Instant::now();
+    workbook
+        .insert_rows(0, 1, 1)
+        .expect("off-column wide-range graph build must stay within budget");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "off-column wide-range graph build took too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn failed_grid_edits_leave_workbook_and_calc_state_unchanged() {
+    let mut workbook = Workbook::with_sheet_name("GridRollback").expect("workbook");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(10.0))
+        .expect("B1");
+    workbook.set_formula(0, a1("C1"), "=B1+1").expect("C1");
+    workbook.set_formula(0, a1("D1"), "=1+1").expect("D1");
+    workbook.recalculate().expect("initial recalc");
+    workbook
+        .set_cell_value(0, a1("B1"), CellValue::Number(20.0))
+        .expect("edit B1");
+    for row in 1..=1_050u32 {
+        workbook
+            .set_formula(0, a1(&format!("A{row}")), "=SUM(A:A)")
+            .unwrap_or_else(|error| panic!("set formula A{row}: {error}"));
+    }
+    let before = workbook.to_bytes().expect("serialize before");
+
+    let error = workbook
+        .insert_rows(0, 1, 1)
+        .expect_err("insert_rows must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected insert_rows error: {error:?}"
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after insert_rows"),
+        before,
+        "failed insert_rows mutated the workbook"
+    );
+    let error = workbook
+        .delete_rows(0, 1, 1)
+        .expect_err("delete_rows must fail closed");
+    assert!(
+        matches!(error, Error::LimitExceeded(_)),
+        "unexpected delete_rows error: {error:?}"
+    );
+    assert_eq!(
+        workbook.to_bytes().expect("serialize after delete_rows"),
+        before,
+        "failed delete_rows mutated the workbook"
+    );
+
+    for row in 1..=1_050u32 {
+        workbook
+            .clear_cell(0, a1(&format!("A{row}")))
+            .expect("clear over-limit formula");
+    }
+    let report = workbook
+        .recalculate_incremental()
+        .expect("incremental recalc after rollback");
+    assert_eq!(report.total_formulas, 2);
+    assert_eq!(
+        report.dirty, 1,
+        "the pending B1 edit seed and clean state must survive failed edits"
+    );
+    assert_eq!(report.recalculated, 1);
+    assert_eq!(
+        workbook
+            .cell(0, a1("C1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(21.0))
+    );
+    assert_eq!(
+        workbook
+            .cell(0, a1("D1"))
+            .and_then(|cell| cell.cached.clone()),
+        Some(CellValue::Number(2.0))
+    );
 }

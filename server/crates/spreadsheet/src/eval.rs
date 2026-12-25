@@ -27,15 +27,18 @@ use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
-/// and cached defined-name values visited).
-#[cfg(test)]
+/// and cached defined-name values visited) and for each formula cell evaluated
+/// during a recalculation run, so one pathological cell cannot starve its
+/// siblings.
 pub(crate) const EVAL_WORK_BUDGET: usize = 4_000_000;
 /// Work budget shared by every formula evaluated in one recalculation run.
+/// Exceeding it fails the recalculation closed instead of caching partial
+/// `#VALUE!` results.
 pub(crate) const RECALC_EVAL_WORK_BUDGET: usize = 64_000_000;
 /// Hard cap on materialized `Value` elements (range cells, cached defined-name
 /// ranges and their clones) per budget, independent of work units so a small
 /// formula cannot pin gigabytes of heap while staying under the work budget.
-const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
+pub(crate) const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
 
 const ERR_DIV0: &str = "#DIV/0!";
 const ERR_VALUE: &str = "#VALUE!";
@@ -891,15 +894,24 @@ pub(crate) struct EvalBudget {
 }
 
 impl EvalBudget {
+    #[cfg(test)]
     pub(crate) fn new(limit: usize) -> Self {
         Self::with_value_limit(limit, MAX_EVAL_VALUE_ELEMENTS)
     }
 
-    fn with_value_limit(limit: usize, value_limit: usize) -> Self {
+    pub(crate) fn with_value_limit(limit: usize, value_limit: usize) -> Self {
         Self {
             remaining: limit,
             value_elements_remaining: value_limit,
         }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn remaining_value_elements(&self) -> usize {
+        self.value_elements_remaining
     }
 
     fn charge(&mut self, units: usize) -> bool {
