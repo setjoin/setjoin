@@ -45,6 +45,7 @@
 	import { SchedulingStore } from '$lib/stores/scheduling.svelte';
 	import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
 	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
+	import { emailDomain } from '$lib/utils/contactRanking';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
 	import { directorySearch, setDirectoryAccountId, type DirectoryMember } from '$lib/stores/directory';
 
@@ -257,6 +258,15 @@
 		recipientConfirmation.cc.length > 0 ||
 		recipientConfirmation.bcc.length > 0
 	);
+
+	$effect(() => {
+		const domains: string[] = [];
+		for (const addr of [userEmail, ...aliases.map((a) => a.email)]) {
+			const d = emailDomain(addr);
+			if (d) domains.push(d);
+		}
+		compose.localDomains = domains;
+	});
 
 	function recipientSourceLabel(source: RecipientSource): string {
 		switch (source) {
@@ -1654,7 +1664,7 @@
 										<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
 										<span class="recipient-badge recipient-badge--local">{recipientBadgeText('local', 'local')}</span>
 									</span>
-									<span>{c.email || c.emails?.[0]?.address}</span>
+									<span>{compose.contactPrimaryEmail(c)}</span>
 								</button>
 							{/each}
 							<!-- Cached past recipients (flat index G+P..G+P+C), each with a remove (X) -->
@@ -1688,7 +1698,7 @@
 											<strong>{c.displayName || `${c.firstName ?? ''} ${c.lastName ?? ''}`.trim()}</strong>
 											<span class="recipient-badge" class:recipient-badge--directory={src === 'directory'} class:recipient-badge--local={src === 'local'}>{recipientBadgeText(src, vis)}</span>
 										</span>
-										<span>{c.email || c.emails?.[0]?.address}</span>
+										<span>{compose.contactPrimaryEmail(c)}</span>
 									</button>
 								{/each}
 							{/if}
@@ -1732,7 +1742,7 @@
 				{/if}
 
 				{#if hasAnyRecipient}
-					<div class="cp-confirm-summary" data-testid="recipient-confirmation" aria-label={t('compose.confirm_recipients')}>
+					<section class="cp-confirm-summary" data-testid="recipient-confirmation" aria-label={t('compose.confirm_recipients')}>
 						{#if recipientConfirmation.to.length > 0}
 							<div class="cp-confirm-row" data-recipient-section="to">
 								<span class="cp-confirm-label">{t('compose.to')}</span>
@@ -1778,7 +1788,7 @@
 								<span class="cp-confirm-bcc-note">{t('compose.confirm_bcc_note')}</span>
 							</div>
 						{/if}
-					</div>
+					</section>
 				{/if}
 
 				{#if otherWarnings.length > 0}
@@ -2283,14 +2293,14 @@
 
 	.cp-confirm-summary { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-2) 0; border-bottom: 1px solid var(--border-subtle); }
 	.cp-confirm-row { display: flex; align-items: flex-start; gap: var(--space-2); }
-	.cp-confirm-label { width: 64px; flex: none; font-size: var(--text-2xs); font-weight: 600; color: var(--text-caption); text-transform: uppercase; letter-spacing: var(--tracking-caps); padding-top: 2px; }
+	.cp-confirm-label { width: var(--space-16); flex: none; font-size: var(--text-2xs); font-weight: 600; color: var(--text-caption); text-transform: uppercase; letter-spacing: var(--tracking-caps); padding-top: var(--space-0-5); }
 	.cp-confirm-label--bcc { color: var(--warning-fg); }
 	.cp-confirm-chips { display: flex; flex-wrap: wrap; gap: var(--space-1); flex: 1; min-width: 0; }
-	.cp-confirm-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: 2px var(--space-2); border-radius: var(--radius-sm); background: var(--surface-sidebar); border: 1px solid var(--border-subtle); font-size: var(--text-xs); color: var(--text-primary); }
+	.cp-confirm-chip { display: inline-flex; align-items: center; gap: var(--space-1); padding: var(--space-0-5) var(--space-2); border-radius: var(--radius-sm); background: var(--surface-sidebar); border: 1px solid var(--border-subtle); font-size: var(--text-xs); color: var(--text-primary); }
 	.cp-confirm-email { color: var(--text-secondary); }
-	.cp-confirm-bcc { display: flex; flex-direction: column; gap: 2px; margin-top: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); border: 1px dashed var(--border-default); background: var(--warning-bg); }
+	.cp-confirm-bcc { display: flex; flex-direction: column; gap: var(--space-0-5); margin-top: var(--space-1); padding: var(--space-1) var(--space-2); border-radius: var(--radius-sm); border: 1px dashed var(--border-default); background: var(--warning-bg); }
 	.cp-confirm-chip--bcc { background: var(--surface-card); border-color: var(--border-default); }
-	.cp-confirm-bcc-note { margin-left: 72px; font-size: var(--text-2xs); color: var(--warning-fg); }
+	.cp-confirm-bcc-note { margin-left: calc(var(--space-16) + var(--space-2)); font-size: var(--text-2xs); color: var(--warning-fg); }
 
 	.mailtips { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
 	.mailtip-badge { font-size: var(--text-xs); padding: 2px 8px; border-radius: var(--radius-sm); line-height: 1.3; }

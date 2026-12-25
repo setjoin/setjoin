@@ -619,7 +619,7 @@ const zh: Record<string, string> = {
   "compose.searchUnavailable": "搜索暂时不可用。",
   "compose.removeRecipient": "从建议中移除 {email}",
   "compose.recipient_source.local": "联系人",
-  "compose.recipient_source.directory": "通讯录",
+  "compose.recipient_source.directory": "组织目录",
   "compose.recipient_source.group": "群组",
   "compose.recipient_source.external": "外部",
   "compose.recipient_visibility.local": "个人",
