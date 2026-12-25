@@ -104,10 +104,24 @@
 //! zero/date preservation, strict per-row diagnostics and fail-closed formula
 //! status. It has no UI wiring, outbound email, SMTP or runtime integration;
 //! native Excel/Word LTSC 2024 comparison remains unverified.
+//!
+//! # Contract PDF export (B08 / #1072)
+//!
+//! [`export_pdf`] adds a pure-Rust, zero-new-dependency PDF 1.4 exporter over
+//! B01 [`Document`], B02 [`pagination::LayoutDocument`] and B04
+//! [`review::ReviewDocument`]. It supports [`PdfMarkupMode::CleanCopy`] (which
+//! strips deleted/moved-from text, comments, author names, timestamps, revision
+//! IDs and markup metadata before pagination/rendering) vs
+//! [`PdfMarkupMode::WithMarkup`] (margin change bars, callouts and
+//! `/Subtype /Text` annotations for selected revisions/comments without
+//! shifting body pagination), strict 1-based page ranges, WinAnsi Helvetica plus
+//! Type0/CIDFontType0 `UniGB-UTF16-H` + `/ToUnicode` Unicode/CJK text, and
+//! strictly validated `http`/`https`/`mailto` clickable `/Link` annotations.
 
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod export_pdf;
 pub mod mail_merge;
 mod model;
 mod package;
@@ -122,6 +136,11 @@ mod proptest_test;
 use std::path::Path;
 
 pub use error::{EditError, OpenError, ReadOnlyReason, SaveCopyError, SaveError};
+pub use export_pdf::{
+    export_document_pdf, export_layout_pdf, export_review_pdf, validate_hyperlink_uri,
+    CommentFilter, MarkupOptions, PageRange, PdfExportError, PdfExportOptions, PdfExportResult,
+    PdfHyperlink, PdfMarkupMode, PdfPageSelection,
+};
 pub use mail_merge::{
     parse_csv, parse_xlsx, CsvOptions, DataSourceFormat, DataTable, DataVersion, FieldMapping,
     FormulaPolicy, FormulaStatus, MailMergeError, MergeMapping, PreviewOutcome, RecipientPreview,
