@@ -212,7 +212,7 @@ pub enum PreviewOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TemplatePart {
+pub(crate) enum TemplatePart {
     Literal(String),
     Placeholder(String),
 }
@@ -756,7 +756,7 @@ fn column_name_len(table: &DataTable, index: usize) -> usize {
         .map_or_else(|| format!("column_{}", index + 1).len(), String::len)
 }
 
-fn parse_template(template: &str) -> Result<Vec<TemplatePart>, MailMergeError> {
+pub(crate) fn parse_template(template: &str) -> Result<Vec<TemplatePart>, MailMergeError> {
     let mut parts = Vec::new();
     let mut cursor = 0usize;
     let mut literal_start = 0usize;
@@ -799,7 +799,7 @@ fn parse_template(template: &str) -> Result<Vec<TemplatePart>, MailMergeError> {
     Ok(parts)
 }
 
-fn is_valid_email_address(value: &str) -> bool {
+pub(crate) fn is_valid_email_address(value: &str) -> bool {
     if value.is_empty() || value.len() > 254 || !value.is_ascii() {
         return false;
     }
