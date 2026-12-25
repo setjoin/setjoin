@@ -49,9 +49,11 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   non-anchor `ref` is refused as `Unsupported`, reversed/invalid `ref` as
   `Invalid`). Sheet qualifiers may be unquoted or quoted (with `''` escaping);
   quoted names may contain `!`. Single-cell spill references (`A1#`, `$A$1#`,
-  `Sheet1!A1#`, `'My Sheet'!A1#`) are supported; range spill syntax (`A1:B2#`,
-  `A:A#`, `1:1#`), 3D (`Sheet1:Sheet3!A1`), external (`[Book]Sheet!A1`),
-  structured (`Table1[Col]`) and references to missing sheets are refused.
+  `Sheet1!A1#`, `'My Sheet'!A1#`) and structured table references
+  (`Table1[Col]`, `[@Col]`, `[#Headers]`, `[#Data]`, `[#Totals]`, `[#All]`)
+  are supported; range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), 3D
+  (`Sheet1:Sheet3!A1`), external (`[Book]Sheet!A1`) and references to missing
+  sheets are refused.
   String literals and error literals are skipped by the reference scanner. A
   row/column insert or delete translates cell, range, single-cell spill
   (`A1#`), whole-row and whole-column references (anchors preserved) as
@@ -821,7 +823,9 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   Built-in totals emit `SUBTOTAL(101..109, ...)` so hidden/filtered rows are
   excluded during evaluation. `append_table_row` refuses to absorb occupied
   cells beneath a table without a totals row and validates empty/omitted cells
-  against `allow_blank = false` `Stop` rules. `insert_rows` inside or directly
+  against `allow_blank = false` `Stop` rules, staging the full candidate row
+  (including `calculated_column_formula` cells) before evaluating cross-column
+  `CustomFormula` rules. `insert_rows` inside or directly
   beneath the data region expand the table range, auto-filter range, totals
   row position, and calculated column formulas cleanly; deleting data rows
   shrinks the table, deleting the header alone fails closed (`Error::Conflict`),
@@ -904,13 +908,14 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   literal is never written.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
-- Refused outside this slice: `shared`/`dataTable` formulas, sheet
-  rename/delete,
-  defined-name copying (sheet copy), sheet-scoped defined names, rich text,
-  comments, charts/drawings, tables/pivots, autofilters, data
-  validation/conditional formatting, protection, macros, external links,
+- Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
+  rich text, comments, charts/drawings, pivot tables, worksheet-level
+  autofilters outside tables, protection, macros, external links,
   `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
-  and non-canonical package layouts. Grid edits additionally refuse range spill
+  and non-canonical package layouts. (C05 adds structured tables with table
+  `autoFilter`, sheet-scoped defined names, `delete_sheet`, `copy_sheet`
+  rule/local-name cloning, data validation, and conditional formatting with
+  minimal `<dxfs>`.) Grid edits additionally refuse range spill
   syntax (`A1:B2#`, `A:A#`, `1:1#`) and R1C1-shaped references, ranges spanning
   different sheets on an edited sheet, defined names with unqualified
   cell/range references, `mergeCell` attributes beyond `ref`, and `<col>`

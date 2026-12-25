@@ -927,6 +927,62 @@ impl Workbook {
                 }
             }
         }
+        // Refuse deletion if any remaining sheet's DV or CF rule formula references it.
+        for (sheet_idx, sheet) in self.sheets.iter().enumerate() {
+            if sheet_idx == index {
+                continue;
+            }
+            if let Some(rules) = self.data_validations.get(sheet_idx) {
+                for rule in rules {
+                    for formula in [&rule.formula1, &rule.formula2].into_iter().flatten() {
+                        let body = formula.trim().trim_start_matches('=');
+                        if !(body.starts_with('"') && body.ends_with('"')) {
+                            if let Ok(refs) = scan_sheet_references(body) {
+                                if refs
+                                    .iter()
+                                    .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                                {
+                                    return Err(Error::Conflict(format!(
+                                        "cannot delete worksheet {deleted_name:?}: referenced by data validation on sheet {:?}",
+                                        sheet.name
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rules) = self.conditional_formats.get(sheet_idx) {
+                for rule in rules {
+                    let formulas: Vec<&str> = match &rule.kind {
+                        conditional_format::CfRuleKind::Expression { formula } => {
+                            vec![formula.as_str()]
+                        }
+                        conditional_format::CfRuleKind::CellIs { formulas, .. } => {
+                            formulas.iter().map(String::as_str).collect()
+                        }
+                        conditional_format::CfRuleKind::ContainsText { .. }
+                        | conditional_format::CfRuleKind::NotContainsText { .. }
+                        | conditional_format::CfRuleKind::BeginsWith { .. }
+                        | conditional_format::CfRuleKind::EndsWith { .. } => Vec::new(),
+                    };
+                    for formula in formulas {
+                        let body = formula.trim().trim_start_matches('=');
+                        if let Ok(refs) = scan_sheet_references(body) {
+                            if refs
+                                .iter()
+                                .any(|r| sheet_names_equal(&r.sheet, &deleted_name))
+                            {
+                                return Err(Error::Conflict(format!(
+                                    "cannot delete worksheet {deleted_name:?}: referenced by conditional format on sheet {:?}",
+                                    sheet.name
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.sheets.remove(index);
         self.ensure_sheet_rule_vecs_len(self.sheets.len() + 1);
         self.data_validations.remove(index);
@@ -1301,28 +1357,51 @@ impl Workbook {
         for table_name in dirty_tables {
             self.calc.mark_table(&table_name);
         }
-        if let Some(rules) = self.data_validations.get_mut(sheet_index) {
-            validation::apply_grid_edit_to_validations(rules, &edited_name, edit)?;
-            for &(old_data_end, col_start, col_end, count) in &expansion_bands {
-                expand_sqref_for_table_row(
-                    rules.iter_mut().map(|r| &mut r.sqref),
-                    old_data_end,
-                    col_start,
-                    col_end,
-                    count,
-                );
+        // Translate DV/CF rules across all sheets: only the edited sheet updates
+        // `sqref` (and expands matching table data bands), while every sheet
+        // translates rule formulas referencing the edited sheet.
+        for (idx, rules) in self.data_validations.iter_mut().enumerate() {
+            let formula_sheet = sheet_names[idx].as_str();
+            let is_edited = idx == sheet_index;
+            validation::apply_grid_edit_to_validations(
+                rules,
+                formula_sheet,
+                &edited_name,
+                is_edited,
+                edit,
+            )?;
+            if is_edited {
+                for &(old_data_end, col_start, col_end, count) in &expansion_bands {
+                    expand_sqref_for_table_row(
+                        rules.iter_mut().map(|r| &mut r.sqref),
+                        old_data_end,
+                        col_start,
+                        col_end,
+                        count,
+                    );
+                }
             }
         }
-        if let Some(rules) = self.conditional_formats.get_mut(sheet_index) {
-            conditional_format::apply_grid_edit_to_cf(rules, &edited_name, edit)?;
-            for &(old_data_end, col_start, col_end, count) in &expansion_bands {
-                expand_sqref_for_table_row(
-                    rules.iter_mut().map(|r| &mut r.sqref),
-                    old_data_end,
-                    col_start,
-                    col_end,
-                    count,
-                );
+        for (idx, rules) in self.conditional_formats.iter_mut().enumerate() {
+            let formula_sheet = sheet_names[idx].as_str();
+            let is_edited = idx == sheet_index;
+            conditional_format::apply_grid_edit_to_cf(
+                rules,
+                formula_sheet,
+                &edited_name,
+                is_edited,
+                edit,
+            )?;
+            if is_edited {
+                for &(old_data_end, col_start, col_end, count) in &expansion_bands {
+                    expand_sqref_for_table_row(
+                        rules.iter_mut().map(|r| &mut r.sqref),
+                        old_data_end,
+                        col_start,
+                        col_end,
+                        count,
+                    );
+                }
             }
         }
 
@@ -2033,6 +2112,7 @@ impl Workbook {
             auto_filter_ref,
             auto_filter_inner_xml: None,
             table_style_info_xml: None,
+            root_namespaces: Vec::new(),
             columns,
             part,
             rel_id,
@@ -2241,34 +2321,45 @@ impl Workbook {
                     .collect()
             })
             .unwrap_or_default();
+        // Stage the entire new row (values + calculated column formulas) on a
+        // probe clone BEFORE validating any column so cross-column
+        // `CustomFormula` rules (e.g. col A referencing new col B) observe the
+        // complete candidate row atomically.
+        let mut staged = self.clone_without_undo();
+        let mut candidate_values: Vec<CellValue> = Vec::with_capacity(col_count);
         for offset in 0..col_count {
             let addr = CellAddr::new(new_row, start_col + offset as u32)?;
             if let Some(value) = values.get(offset) {
                 if !value.is_empty() {
-                    let check = self.set_cell_value_validated(sheet_index, addr, value.clone())?;
-                    if let ValidationResult::Rejected(diag) = check {
-                        return Err(Error::Conflict(format!(
-                            "table {table_name:?} row {new_row} cell {addr}: {}",
-                            diag.message
-                        )));
-                    }
+                    staged.set_cell_value(sheet_index, addr, value.clone())?;
+                    candidate_values.push(value.clone());
                     continue;
                 }
             }
             if let Some(Some(formula)) = calc_formulas.get(offset) {
-                self.set_formula(sheet_index, addr, formula)?;
-            } else {
-                // Route empty/omitted cells through validation so `allow_blank = false`
-                // with `Stop` blocks appending an incomplete row atomically.
-                let check = self.validate_cell_input(sheet_index, addr, &CellValue::Empty)?;
-                if let ValidationResult::Rejected(diag) = check {
-                    return Err(Error::Conflict(format!(
-                        "table {table_name:?} row {new_row} cell {addr}: {}",
-                        diag.message
-                    )));
-                }
+                staged.set_formula(sheet_index, addr, formula)?;
+            }
+            candidate_values.push(CellValue::Empty);
+        }
+        for (offset, candidate_value) in candidate_values.iter().enumerate() {
+            let addr = CellAddr::new(new_row, start_col + offset as u32)?;
+            if candidate_value.is_empty()
+                && calc_formulas.get(offset).and_then(|f| f.as_ref()).is_some()
+            {
+                continue;
+            }
+            let check = staged.validate_cell_input(sheet_index, addr, candidate_value)?;
+            if let ValidationResult::Rejected(diag) = check {
+                return Err(Error::Conflict(format!(
+                    "table {table_name:?} row {new_row} cell {addr}: {}",
+                    diag.message
+                )));
             }
         }
+        // Validation passed for the complete row — commit staged values/formulas.
+        let saved_undo = std::mem::take(&mut self.undo);
+        *self = staged;
+        self.undo = saved_undo;
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(new_row)
@@ -2290,6 +2381,13 @@ impl Workbook {
             return Err(Error::LimitExceeded(format!(
                 "sheet {sheet_index} exceeds {} data validation rules",
                 validation::MAX_VALIDATIONS_PER_SHEET
+            )));
+        }
+        let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+        if total_sqref.saturating_add(rule.sqref.len()) > validation::MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} total data validation sqref ranges",
+                validation::MAX_SQREF_RANGES_PER_SHEET
             )));
         }
         list.push(rule);
@@ -2358,6 +2456,13 @@ impl Workbook {
                 conditional_format::MAX_CF_RULES_PER_SHEET
             )));
         }
+        let total_sqref: usize = list.iter().map(|r| r.sqref.len()).sum();
+        if total_sqref.saturating_add(rule.sqref.len()) > validation::MAX_SQREF_RANGES_PER_SHEET {
+            return Err(Error::LimitExceeded(format!(
+                "sheet {sheet_index} exceeds {} total conditional formatting sqref ranges",
+                validation::MAX_SQREF_RANGES_PER_SHEET
+            )));
+        }
         let next_id = list.iter().map(|r| r.id).max().unwrap_or(0) + 1;
         rule.id = next_id;
         list.push(rule);
@@ -2401,8 +2506,9 @@ impl Workbook {
     }
 
     /// Execute a multi-step mutation atomically with undo/redo tracking.
-    /// On `Ok`, the pre-transaction state is pushed onto the undo stack.
-    /// On `Err`, the workbook is restored to its exact pre-transaction state.
+    /// On `Ok`, any inner checkpoints created inside `operation` are collapsed
+    /// so a single `undo()` reverts the entire outer transaction atomically.
+    /// On `Err`, both workbook state and undo history are restored.
     pub fn with_undo_transaction<T>(
         &mut self,
         label: &str,
@@ -2412,6 +2518,7 @@ impl Workbook {
         let saved_undo = self.undo.clone();
         match operation(self) {
             Ok(value) => {
+                self.undo = saved_undo;
                 self.undo.push_checkpoint(label.to_owned(), snapshot);
                 Ok(value)
             }

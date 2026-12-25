@@ -3431,13 +3431,18 @@ pub(crate) fn evaluate_list_source(
         ));
     }
     let mut items = Vec::new();
-    let push_scalar = |v: Value, out: &mut Vec<String>| match finalize_value(v) {
-        CellValue::Empty => {}
-        CellValue::Text(s) => out.push(s),
-        CellValue::Number(n) => out.push(format_number(n)),
-        CellValue::Date(d) => out.push(format_number(d.serial())),
-        CellValue::Boolean(b) => out.push(if b { "TRUE" } else { "FALSE" }.to_owned()),
-        CellValue::Error(e) => out.push(e),
+    let push_scalar = |v: Value, out: &mut Vec<String>| {
+        if matches!(v, Value::Empty) {
+            return;
+        }
+        match finalize_value(v) {
+            CellValue::Empty => {}
+            CellValue::Text(s) => out.push(s),
+            CellValue::Number(n) => out.push(format_number(n)),
+            CellValue::Date(d) => out.push(format_number(d.serial())),
+            CellValue::Boolean(b) => out.push(if b { "TRUE" } else { "FALSE" }.to_owned()),
+            CellValue::Error(e) => out.push(e),
+        }
     };
     match value {
         Value::Range(values) | Value::RangeRef { items: values, .. } => {

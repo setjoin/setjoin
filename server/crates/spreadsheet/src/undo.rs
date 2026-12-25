@@ -6,6 +6,7 @@
 //! history never nests exponentially and every undo/redo swap is atomic.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::conditional_format::ConditionalFormatRule;
 use crate::model::{ExtraPart, Sheet, Workbook, WorkbookMeta};
@@ -84,7 +85,7 @@ impl WorkbookSnapshot {
 #[derive(Clone, Debug)]
 struct UndoEntry {
     label: String,
-    snapshot: Box<WorkbookSnapshot>,
+    snapshot: Arc<WorkbookSnapshot>,
 }
 
 /// Bounded undo/redo stack stored on [`Workbook`].
@@ -101,7 +102,7 @@ impl UndoHistory {
         }
         self.undo_stack.push_back(UndoEntry {
             label,
-            snapshot: Box::new(snapshot),
+            snapshot: Arc::new(snapshot),
         });
         self.redo_stack.clear();
     }
@@ -111,9 +112,9 @@ impl UndoHistory {
         let label = entry.label.clone();
         self.redo_stack.push(UndoEntry {
             label: entry.label,
-            snapshot: Box::new(current),
+            snapshot: Arc::new(current),
         });
-        Some((label, *entry.snapshot))
+        Some((label, Arc::unwrap_or_clone(entry.snapshot)))
     }
 
     pub(crate) fn redo(&mut self, current: WorkbookSnapshot) -> Option<(String, WorkbookSnapshot)> {
@@ -124,9 +125,9 @@ impl UndoHistory {
         }
         self.undo_stack.push_back(UndoEntry {
             label: entry.label,
-            snapshot: Box::new(current),
+            snapshot: Arc::new(current),
         });
-        Some((label, *entry.snapshot))
+        Some((label, Arc::unwrap_or_clone(entry.snapshot)))
     }
 
     pub(crate) fn can_undo(&self) -> bool {

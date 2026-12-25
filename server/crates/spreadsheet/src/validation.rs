@@ -53,7 +53,8 @@ pub(crate) fn shift_rule_formula_for_cell(
 /// Translate references inside a rule formula for a structural grid edit.
 pub(crate) fn translate_rule_formula_for_grid_edit(
     formula: &str,
-    sheet_name: &str,
+    formula_sheet: &str,
+    edited_sheet: &str,
     edit: GridEdit,
 ) -> String {
     let has_leading_eq = formula.trim_start().starts_with('=');
@@ -62,7 +63,7 @@ pub(crate) fn translate_rule_formula_for_grid_edit(
     if body.starts_with('"') && body.ends_with('"') {
         return formula.to_owned();
     }
-    match translate_formula_references(body, Some(sheet_name), sheet_name, edit) {
+    match translate_formula_references(body, Some(formula_sheet), edited_sheet, edit) {
         Ok((translated, _)) => {
             if has_leading_eq {
                 format!("={translated}")
@@ -71,6 +72,19 @@ pub(crate) fn translate_rule_formula_for_grid_edit(
             }
         }
         Err(_) => formula.to_owned(),
+    }
+}
+
+/// Shift a rule formula's relative references from `rule.sqref[0].start` to `addr`.
+pub(crate) fn shift_for_rule_anchor(
+    formula: &str,
+    sqref: &[(CellAddr, CellAddr)],
+    addr: CellAddr,
+) -> String {
+    let raw = formula.trim().trim_start_matches('=');
+    match sqref.first() {
+        Some(&(anchor, _)) => shift_rule_formula_for_cell(raw, anchor, addr),
+        None => raw.to_owned(),
     }
 }
 
@@ -475,13 +489,15 @@ fn check_single_rule(
             let Some(f1) = rule.formula1.as_deref() else {
                 return Ok(false);
             };
-            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, f1, false) else {
+            let f1_shifted = shift_for_rule_anchor(f1, &rule.sqref, addr);
+            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, &f1_shifted, false)
+            else {
                 return Ok(false);
             };
-            let b2 = rule
-                .formula2
-                .as_deref()
-                .and_then(|f| eval_bound_number(workbook, sheet_index, addr, f, false));
+            let b2 = rule.formula2.as_deref().and_then(|f| {
+                let shifted = shift_for_rule_anchor(f, &rule.sqref, addr);
+                eval_bound_number(workbook, sheet_index, addr, &shifted, false)
+            });
             Ok(rule.operator.matches(number, b1, b2))
         }
         ValidationType::Date => {
@@ -497,13 +513,14 @@ fn check_single_rule(
             let Some(f1) = rule.formula1.as_deref() else {
                 return Ok(false);
             };
-            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, f1, true) else {
+            let f1_shifted = shift_for_rule_anchor(f1, &rule.sqref, addr);
+            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, &f1_shifted, true) else {
                 return Ok(false);
             };
-            let b2 = rule
-                .formula2
-                .as_deref()
-                .and_then(|f| eval_bound_number(workbook, sheet_index, addr, f, true));
+            let b2 = rule.formula2.as_deref().and_then(|f| {
+                let shifted = shift_for_rule_anchor(f, &rule.sqref, addr);
+                eval_bound_number(workbook, sheet_index, addr, &shifted, true)
+            });
             Ok(rule.operator.matches(serial, b1, b2))
         }
         ValidationType::TextLength => {
@@ -511,20 +528,28 @@ fn check_single_rule(
             let Some(f1) = rule.formula1.as_deref() else {
                 return Ok(false);
             };
-            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, f1, false) else {
+            let f1_shifted = shift_for_rule_anchor(f1, &rule.sqref, addr);
+            let Some(b1) = eval_bound_number(workbook, sheet_index, addr, &f1_shifted, false)
+            else {
                 return Ok(false);
             };
-            let b2 = rule
-                .formula2
-                .as_deref()
-                .and_then(|f| eval_bound_number(workbook, sheet_index, addr, f, false));
+            let b2 = rule.formula2.as_deref().and_then(|f| {
+                let shifted = shift_for_rule_anchor(f, &rule.sqref, addr);
+                eval_bound_number(workbook, sheet_index, addr, &shifted, false)
+            });
             Ok(rule.operator.matches(length, b1, b2))
         }
         ValidationType::List => {
             let Some(f1) = rule.formula1.as_deref() else {
                 return Ok(false);
             };
-            let allowed = resolve_list_items(workbook, sheet_index, addr, f1)?;
+            let trimmed = f1.trim();
+            let list_source = if trimmed.starts_with('"') && trimmed.ends_with('"') {
+                trimmed.to_owned()
+            } else {
+                shift_for_rule_anchor(trimmed, &rule.sqref, addr)
+            };
+            let allowed = resolve_list_items(workbook, sheet_index, addr, &list_source)?;
             let candidate = value_as_list_text(value).to_lowercase();
             Ok(allowed.iter().any(|item| item.to_lowercase() == candidate))
         }
@@ -832,22 +857,27 @@ pub(crate) fn apply_grid_edit_to_sqref(
     Ok(out)
 }
 
-/// Update validation rules on `sheet_index` for a grid edit (translating both
-/// `sqref` ranges and formula references inside `formula1`/`formula2`).
+/// Update validation rules on `formula_sheet` for a structural grid edit on
+/// `edited_sheet`. Only the edited sheet translates `sqref`, while every sheet
+/// translates rule formulas targeting `edited_sheet`.
 pub(crate) fn apply_grid_edit_to_validations(
     rules: &mut Vec<DataValidationRule>,
-    sheet_name: &str,
+    formula_sheet: &str,
+    edited_sheet: &str,
+    is_edited_sheet: bool,
     edit: GridEdit,
 ) -> Result<()> {
     let mut keep = Vec::with_capacity(rules.len());
     for mut rule in std::mem::take(rules) {
-        rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
+        if is_edited_sheet {
+            rule.sqref = apply_grid_edit_to_sqref(&rule.sqref, edit)?;
+        }
         if !rule.sqref.is_empty() {
             if let Some(f1) = &mut rule.formula1 {
-                *f1 = translate_rule_formula_for_grid_edit(f1, sheet_name, edit);
+                *f1 = translate_rule_formula_for_grid_edit(f1, formula_sheet, edited_sheet, edit);
             }
             if let Some(f2) = &mut rule.formula2 {
-                *f2 = translate_rule_formula_for_grid_edit(f2, sheet_name, edit);
+                *f2 = translate_rule_formula_for_grid_edit(f2, formula_sheet, edited_sheet, edit);
             }
             keep.push(rule);
         }
@@ -890,11 +920,23 @@ mod tests {
         assert_eq!(parsed, vec![rule]);
 
         let mut rules = parsed;
-        apply_grid_edit_to_validations(&mut rules, "S1", GridEdit::InsertRows { at: 3, count: 2 })
-            .expect("insert");
+        apply_grid_edit_to_validations(
+            &mut rules,
+            "S1",
+            "S1",
+            true,
+            GridEdit::InsertRows { at: 3, count: 2 },
+        )
+        .expect("insert");
         assert_eq!(rules[0].sqref, vec![(a1("B2"), a1("B7"))]);
-        apply_grid_edit_to_validations(&mut rules, "S1", GridEdit::DeleteRows { at: 2, count: 6 })
-            .expect("delete all");
+        apply_grid_edit_to_validations(
+            &mut rules,
+            "S1",
+            "S1",
+            true,
+            GridEdit::DeleteRows { at: 2, count: 6 },
+        )
+        .expect("delete all");
         assert!(rules.is_empty());
     }
 

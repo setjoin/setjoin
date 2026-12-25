@@ -1970,6 +1970,12 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
                     raw.part
                 )));
             }
+            if tables.len() >= crate::table::MAX_TABLES {
+                return Err(Error::LimitExceeded(format!(
+                    "workbook exceeds {} structured tables",
+                    crate::table::MAX_TABLES
+                )));
+            }
             let table_xml = read_part_utf8(&entries, table_path)?;
             tables.push(parse_table_xml(table_xml, table_path, sheet_index, rid)?);
         }

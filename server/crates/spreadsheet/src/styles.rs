@@ -45,6 +45,8 @@ struct XfDesc {
 
 /// Maximum differential formatting (`<dxf>`) entries parsed/stored in `styles.xml`.
 const MAX_DXFS: usize = 2_048;
+/// Maximum byte length of a `<dxf>` `numFmt/@formatCode`.
+const MAX_FORMAT_CODE_BYTES: usize = 1_024;
 
 /// The parsed style table plus any append-only additions.
 #[derive(Clone, Debug)]
@@ -80,7 +82,7 @@ fn child_named<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Option<Node<'a
         .find(|child| child.tag_name().name() == name)
 }
 
-fn parse_dxf_style(dxf_node: Node<'_, '_>) -> CfStyle {
+fn parse_dxf_style(dxf_node: Node<'_, '_>) -> Result<CfStyle> {
     let mut style = CfStyle::default();
     if let Some(font) = child_named(dxf_node, "font") {
         for child in element_children(font) {
@@ -97,7 +99,14 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> CfStyle {
         }
     }
     if let Some(num_fmt) = child_named(dxf_node, "numFmt") {
-        style.number_format = attr_value(num_fmt, "formatCode").map(str::to_owned);
+        if let Some(code) = attr_value(num_fmt, "formatCode") {
+            if code.len() > MAX_FORMAT_CODE_BYTES {
+                return Err(Error::LimitExceeded(format!(
+                    "dxf formatCode exceeds {MAX_FORMAT_CODE_BYTES} bytes"
+                )));
+            }
+            style.number_format = Some(code.to_owned());
+        }
     }
     if let Some(fill) = child_named(dxf_node, "fill") {
         if let Some(pattern) = child_named(fill, "patternFill") {
@@ -108,7 +117,7 @@ fn parse_dxf_style(dxf_node: Node<'_, '_>) -> CfStyle {
             style.fill_color = color;
         }
     }
-    style
+    Ok(style)
 }
 
 fn parse_u32(value: &str) -> Option<u32> {
@@ -431,7 +440,7 @@ impl StyleTable {
                     )));
                 }
                 base_dxf_count += 1;
-                dxfs.push(parse_dxf_style(dxf_node));
+                dxfs.push(parse_dxf_style(dxf_node)?);
             }
         }
 
@@ -970,15 +979,24 @@ impl StyleTable {
                     &self.added_dxfs,
                     &mut edits,
                 )?;
-            } else if let Some(close_pos) = self.raw.rfind("</") {
-                let count = self.base_dxf_count + self.added_dxfs.len();
-                let block = format!(
-                    "<{} count=\"{count}\">{}</{}>",
-                    qn(&self.prefix, "dxfs"),
-                    self.added_dxfs.concat(),
-                    qn(&self.prefix, "dxfs")
-                );
-                edits.push((close_pos, close_pos, block));
+            } else {
+                // ECMA-376 CT_Stylesheet order places `<dxfs>` before
+                // `<tableStyles>`, `<colors>`, and `<extLst>`.
+                let insert_pos = child_named(root, "tableStyles")
+                    .or_else(|| child_named(root, "colors"))
+                    .or_else(|| child_named(root, "extLst"))
+                    .map(|node| node.range().start)
+                    .or_else(|| self.raw.rfind("</"));
+                if let Some(pos) = insert_pos {
+                    let count = self.base_dxf_count + self.added_dxfs.len();
+                    let block = format!(
+                        "<{} count=\"{count}\">{}</{}>",
+                        qn(&self.prefix, "dxfs"),
+                        self.added_dxfs.concat(),
+                        qn(&self.prefix, "dxfs")
+                    );
+                    edits.push((pos, pos, block));
+                }
             }
         }
 

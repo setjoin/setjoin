@@ -155,6 +155,8 @@ pub struct TableDef {
     pub(crate) auto_filter_inner_xml: Option<String>,
     /// Preserved `<tableStyleInfo .../>` element from OOXML.
     pub(crate) table_style_info_xml: Option<String>,
+    /// Preserved namespace declarations from the original `<table>` root tag.
+    pub(crate) root_namespaces: Vec<(String, String)>,
     /// Column metadata in left-to-right order.
     pub columns: Vec<TableColumn>,
     /// Canonical package part path (`xl/tables/tableN.xml`).
@@ -216,12 +218,12 @@ impl TableDef {
             .map(|(start, end)| format_range(start, end))
     }
 
-    /// Case-insensitive lookup of a column's 0-based offset within the table.
+    /// Case-insensitive trimmed lookup of a column's 0-based offset within the table.
     pub fn column_index(&self, name: &str) -> Option<usize> {
-        let folded = name.to_lowercase();
+        let folded = name.trim().to_lowercase();
         self.columns
             .iter()
-            .position(|column| column.name.to_lowercase() == folded)
+            .position(|column| column.name.trim().to_lowercase() == folded)
     }
 
     /// 1-based worksheet column index for a 0-based table column offset.
@@ -299,13 +301,13 @@ impl TableDef {
                     self.name, column.id
                 )));
             }
-            if column.name.is_empty() || !is_xml_safe_text(&column.name) {
+            if column.name.trim().is_empty() || !is_xml_safe_text(&column.name) {
                 return Err(Error::Invalid(format!(
                     "table {:?} has invalid column name {:?}",
                     self.name, column.name
                 )));
             }
-            if !col_names.insert(column.name.to_lowercase()) {
+            if !col_names.insert(column.name.trim().to_lowercase()) {
                 return Err(Error::Invalid(format!(
                     "table {:?} has duplicate column name {:?}",
                     self.name, column.name
@@ -845,6 +847,12 @@ pub(crate) fn parse_table_xml(
     let mut auto_filter_ref = None;
     let mut auto_filter_inner_xml = None;
     let mut table_style_info_xml = None;
+    let mut root_namespaces = Vec::new();
+    for ns in root.namespaces() {
+        if let Some(prefix) = ns.name() {
+            root_namespaces.push((format!("xmlns:{prefix}"), ns.uri().to_owned()));
+        }
+    }
     let mut columns = Vec::new();
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(MAIN_NS) {
@@ -891,6 +899,11 @@ pub(crate) fn parse_table_xml(
                         return Err(Error::Unsupported(format!(
                             "{part}: unexpected tableColumns child <{}>",
                             col_node.tag_name().name()
+                        )));
+                    }
+                    if columns.len() >= MAX_TABLE_COLUMNS {
+                        return Err(Error::LimitExceeded(format!(
+                            "{part}: exceeds {MAX_TABLE_COLUMNS} table columns"
                         )));
                     }
                     let col_id = attr_value(col_node, "id")
@@ -967,6 +980,7 @@ pub(crate) fn parse_table_xml(
         auto_filter_ref,
         auto_filter_inner_xml,
         table_style_info_xml,
+        root_namespaces,
         columns,
         part: part.to_owned(),
         rel_id: rel_id.to_owned(),
@@ -979,8 +993,16 @@ pub(crate) fn parse_table_xml(
 pub(crate) fn serialize_table_xml(table: &TableDef) -> String {
     let mut out = String::with_capacity(512);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
+    out.push_str(&format!("<table xmlns=\"{MAIN_NS}\""));
+    for (name, uri) in &table.root_namespaces {
+        out.push(' ');
+        out.push_str(name);
+        out.push_str("=\"");
+        out.push_str(&escape_attr(uri));
+        out.push('"');
+    }
     out.push_str(&format!(
-        "<table xmlns=\"{MAIN_NS}\" id=\"{}\" name=\"{}\" displayName=\"{}\" ref=\"{}\" headerRowCount=\"{}\" totalsRowCount=\"{}\">",
+        " id=\"{}\" name=\"{}\" displayName=\"{}\" ref=\"{}\" headerRowCount=\"{}\" totalsRowCount=\"{}\">",
         table.id,
         escape_attr(&table.name),
         escape_attr(&table.display_name),
@@ -1267,6 +1289,11 @@ pub(crate) fn apply_grid_edit_to_tables(
                             CellAddr::MAX_COLUMN,
                             "columns",
                         )?;
+                        let rel_insert = at.saturating_sub(af_s.column());
+                        if let Some(inner) = &table.auto_filter_inner_xml {
+                            table.auto_filter_inner_xml =
+                                shift_filter_column_ids_for_insert(inner, rel_insert, count);
+                        }
                         table.auto_filter_ref =
                             Some((af_s, CellAddr::new(af_e.row(), e.min(new_end))?));
                     }
@@ -1318,6 +1345,13 @@ pub(crate) fn apply_grid_edit_to_tables(
                         table.start = CellAddr::new(table.start.row(), ns)?;
                         table.end = CellAddr::new(table.end.row(), ne)?;
                         if let Some((af_s, af_e)) = table.auto_filter_ref {
+                            if let Some(inner) = &table.auto_filter_inner_xml {
+                                let rel_start = at.saturating_sub(af_s.column());
+                                let rel_end = del_end.saturating_sub(af_s.column());
+                                table.auto_filter_inner_xml = shift_filter_column_ids_for_delete(
+                                    inner, rel_start, rel_end, count,
+                                );
+                            }
                             table.auto_filter_ref =
                                 shift_range_for_delete(af_s.column(), af_e.column(), at, count)
                                     .and_then(|(s, e)| {
@@ -1352,6 +1386,75 @@ pub(crate) fn apply_grid_edit_to_tables(
     }
     *tables = keep;
     Ok(dirty_names)
+}
+
+/// Shift 0-based `filterColumn/@colId` attributes inside preserved `<autoFilter>`
+/// children when columns are inserted inside the table.
+fn shift_filter_column_ids_for_insert(inner: &str, rel_at: u32, count: u32) -> Option<String> {
+    let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{inner}</root>");
+    let doc = parse_xml(&wrapped, "autoFilter children").ok()?;
+    let prefix_len = format!("<root xmlns=\"{MAIN_NS}\">").len();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for child in doc.root_element().children().filter(Node::is_element) {
+        if child.tag_name().name() != "filterColumn" {
+            continue;
+        }
+        if let Some(raw_id) = attr_value(child, "colId") {
+            if let Ok(col_id) = raw_id.trim().parse::<u32>() {
+                if col_id >= rel_at {
+                    let new_id = col_id.saturating_add(count);
+                    let raw_elem = &wrapped[child.range()];
+                    let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
+                    let start = child.range().start.saturating_sub(prefix_len);
+                    let end = child.range().end.saturating_sub(prefix_len);
+                    edits.push((start, end, updated));
+                }
+            }
+        }
+    }
+    let mut out = inner.to_owned();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        out.replace_range(start..end, &replacement);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Drop or decrement 0-based `filterColumn/@colId` attributes when columns are
+/// deleted inside the table.
+fn shift_filter_column_ids_for_delete(
+    inner: &str,
+    rel_start: u32,
+    rel_end: u32,
+    count: u32,
+) -> Option<String> {
+    let wrapped = format!("<root xmlns=\"{MAIN_NS}\">{inner}</root>");
+    let doc = parse_xml(&wrapped, "autoFilter children").ok()?;
+    let prefix_len = format!("<root xmlns=\"{MAIN_NS}\">").len();
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    for child in doc.root_element().children().filter(Node::is_element) {
+        if child.tag_name().name() != "filterColumn" {
+            continue;
+        }
+        if let Some(raw_id) = attr_value(child, "colId") {
+            if let Ok(col_id) = raw_id.trim().parse::<u32>() {
+                let start = child.range().start.saturating_sub(prefix_len);
+                let end = child.range().end.saturating_sub(prefix_len);
+                if col_id >= rel_start && col_id <= rel_end {
+                    edits.push((start, end, String::new()));
+                } else if col_id > rel_end {
+                    let new_id = col_id.saturating_sub(count);
+                    let raw_elem = &wrapped[child.range()];
+                    let updated = crate::xml::set_attr(raw_elem, "colId", &new_id.to_string());
+                    edits.push((start, end, updated));
+                }
+            }
+        }
+    }
+    let mut out = inner.to_owned();
+    for (start, end, replacement) in edits.into_iter().rev() {
+        out.replace_range(start..end, &replacement);
+    }
+    (!out.trim().is_empty()).then_some(out)
 }
 
 /// Shift owning sheet indices when a worksheet is inserted at `inserted_at`.
@@ -1425,6 +1528,7 @@ mod tests {
             auto_filter_ref: Some((a1("A1"), a1("C3"))),
             auto_filter_inner_xml: None,
             table_style_info_xml: None,
+            root_namespaces: Vec::new(),
             columns: vec![
                 TableColumn::new(1, "Item"),
                 TableColumn::new(2, "Qty"),
