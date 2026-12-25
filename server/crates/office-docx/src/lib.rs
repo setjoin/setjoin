@@ -76,10 +76,20 @@
 //! 2024 reopen or rendering qualification; that real-machine comparison
 //! remains unverified and requires separately approved isolation. No runtime
 //! or Drive version integration is wired here.
+//!
+//! # Mail merge (B09 / #1026)
+//!
+//! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
+//! placeholder mapping and isolated per-recipient previews with provenance
+//! (explicit encoding, SHA-256 content version, selected worksheet), leading
+//! zero/date preservation, strict per-row diagnostics and fail-closed formula
+//! status. It has no UI wiring, outbound email, SMTP or runtime integration;
+//! native Excel/Word LTSC 2024 comparison remains unverified.
 
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod mail_merge;
 mod model;
 mod package;
 mod save;
@@ -91,6 +101,11 @@ mod proptest_test;
 use std::path::Path;
 
 pub use error::{EditError, OpenError, ReadOnlyReason, SaveCopyError, SaveError};
+pub use mail_merge::{
+    parse_csv, parse_xlsx, CsvOptions, DataSourceFormat, DataTable, DataVersion, FieldMapping,
+    FormulaPolicy, FormulaStatus, MailMergeError, MergeMapping, PreviewOutcome, RecipientPreview,
+    RowDiagnostic, SourceEncoding, XlsxOptions,
+};
 pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
 
 use model::{parse_edit_text, EditableDocument};

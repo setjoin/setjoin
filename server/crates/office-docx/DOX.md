@@ -140,6 +140,70 @@ forged declared size cannot expand past the budget; metadata buffers are
 dropped as soon as their XML is inspected. A rebuilt package must also fit the
 package limit.
 
+## Mail merge slice (B09 / #1026, Refs only)
+
+`src/mail_merge/` is a pure-library CSV/XLSX data-table, mapping and
+per-recipient preview slice. It adds no dependency (`flate2`, `roxmltree`,
+`zip`, `std` only), no UI wiring, no outbound email/SMTP/network path and no
+filesystem authority. `MailMergeError` and the data types are re-exported
+minimally from `lib.rs`; every operation is a pure transformation over
+in-memory bytes/text.
+
+**Shared data model.** `DataTable` records `format` (`Csv`/`Xlsx`), a SHA-256
+`DataVersion` of the exact original source bytes (pure-Rust helper, no new
+crate), explicit `SourceEncoding`, the optional selected sheet name, validated
+headers (non-empty, unique exact and ASCII case-insensitive) and `DataRow`s
+with 1-based source row indices (header row is row 1). `CellValue` preserves
+text/leading zeros/date strings verbatim (`"00123"`, `"010-1234"`,
+`"2026-12-23"`), numeric raw lexemes, booleans, spreadsheet date serials plus
+resolved ISO string and `DateSystem` (`Excel1900`, `Excel1904` from
+`workbookPr/@date1904`), literal errors and empty cells. `FormulaStatus` is
+`Literal`, `ConfirmedValue { formula, value }`,
+`UnconfirmedFormula { formula, reason }` or `FormulaError { formula, code }`.
+
+**B09-W01 CSV.** `parse_csv` accepts only explicit `Utf8` or `Utf8Bom`
+encoding: invalid bytes, a BOM mismatching the selected variant, unsupported
+encoding labels (`SourceEncoding::parse_label`) and invalid delimiters fail
+closed with diagnostics; no lossy decoding is attempted. Parsing is strict
+RFC-4180 (quoted delimiters, `""` escapes, embedded CR/LF, configurable ASCII
+delimiter; unclosed quotes, stray quotes and text after closing quotes are
+errors). Empty fields become `Empty` cells; ragged rows (column-count mismatch)
+are preserved for per-row diagnostics. Limits bound input bytes, data rows,
+columns and per-cell UTF-8 bytes.
+
+**B09-W02 XLSX.** `parse_xlsx` reads `xl/workbook.xml`,
+`xl/_rels/workbook.xml.rels`, optional `xl/sharedStrings.xml` and
+`xl/styles.xml` (minimal built-in/custom date, time and text `@` numFmt
+detection), and only the caller-selected worksheet resolved through its
+relationship. Sheet selection is explicit; empty/missing/ambiguous
+(case-insensitive) names, unsafe/external relationship targets, missing parts
+and duplicate/invalid cell references fail closed. Shared strings (including
+rich-text runs), inline strings and text-formatted numeric cells preserve
+leading zeros. Numeric date-formatted cells keep their original serial text and
+format an ISO date/datetime using the workbook date system; invalid/fictitious
+serials (for example 1900 serial 60) error instead of inventing a date. Formula
+cells classify cached scalar values as `ConfirmedValue` only when fresh and
+non-error; missing/empty caches, `t="str"` cached strings and workbooks with
+`calcPr/@fullCalcOnLoad="1"` or `forceFullCalc="1"` are
+`UnconfirmedFormula`, `t="e"` is `FormulaError`, and
+`FormulaPolicy::RequireConfirmation` flags every formula. ZIP input/entry/
+uncompressed/part-size limits, duplicate/unsafe/encrypted entry checks, the
+shared actual-decompressed-byte budget, DTD rejection, XML node/depth limits
+and row/column/cell limits mirror the B01 guard style.
+
+**Mapping and isolated preview.** One `MergeMapping` (template,
+`recipient_column`, `FieldMapping { placeholder, column, required }`) works
+identically over CSV and XLSX tables. Templates use `{{placeholder}}`;
+extraction/substitution is single-pass (inserted values are never rescanned as
+placeholders, escaping-safe) and each preview builds a fresh per-row snapshot,
+so switching records cannot leak fields from the prior recipient. Per-row
+diagnostics cover `RaggedRow`, `MissingRequiredValue`,
+`MissingPlaceholderField`, `DuplicateRecipient`, `InvalidEmailAddress` (strict
+ASCII syntax), `UnconfirmedFormula` and `FormulaError`. Any diagnostic blocks
+the row: `PreviewOutcome::Blocked { row, diagnostics }` carries no generated
+text, and `preview_batch` / `render_valid_records` never emit a blocked row.
+Optional missing fields substitute an empty string; previews never send mail.
+
 ## Verification
 
 ```text
@@ -179,6 +243,17 @@ shared decompression budget, and `src/proptest_test.rs` holds fixed-seed,
 packages never panic on open, accepted text edits round-trip through a saved
 copy, and inserted/deleted paragraphs plus mixed-run rewrites round-trip
 through a saved copy. The proptest admission guard lists this crate.
+`tests/mail_merge_b09.rs` covers CSV UTF-8/BOM/invalid-UTF-8/unsupported
+encoding, Unicode, quoted commas/newlines/`""`, leading zeros, dates, ragged
+rows, strict RFC-4180 errors, delimiter and resource limits, header checks;
+synthetic XLSX explicit/missing/ambiguous sheet selection, shared/inline/rich
+strings, text-format leading zeros, 1900/1904 date serials, confirmed/
+unconfirmed/error formulas, `fullCalcOnLoad` and confirmation policy, ZIP/
+size/depth/DTD guards and missing/unsafe parts; identical mapping output across
+CSV and XLSX, record-switch isolation, single-pass substitution, per-row
+diagnostics excluding blocked rows from generation, mapping validation and
+SHA-256 provenance. `src/mail_merge/mod.rs` unit tests pin SHA-256 vectors and
+encoding labels.
 
 ## Not covered / unverified
 
@@ -205,3 +280,9 @@ through a saved copy. The proptest admission guard lists this crate.
   separately approved verification item for the owning ticket.
 - Native Microsoft Word LTSC 2024 reopen/render comparison: **NOT RUN**
   (separately approved isolation required).
+- B09 (#1026): native Microsoft Word/Excel LTSC 2024 comparative verification
+  of mail-merge templates/workbooks is **UNVERIFIED / NOT RUN**; downstream UI
+  wiring and B10-B12 delivery/version wiring remain open on `#1026`. This
+  slice is library-only: no UI, no outbound mail sending, no SMTP/network, no
+  database/auth/Drive/runtime integration, and no change outside
+  `server/crates/office-docx/`.
