@@ -788,12 +788,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
-	"src/routes/admin/(access)/scope-sets/+page.svelte": {
-		"occurrences": [
-			"new Map<number, { depts: number; groups: number; users: number }>()"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
 	"src/routes/admin/(identity)/device-lockdown/+page.svelte": {
 		"occurrences": [
 			"new URLSearchParams()"
@@ -804,12 +798,6 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 		"occurrences": [
 			"new Set(confirming)",
 			"new Set(retrying)"
-		],
-		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
-	},
-	"src/routes/admin/(mail)/migration/+page.svelte": {
-		"occurrences": [
-			"new Set(selectedJobs)"
 		],
 		"reason": "Legacy non-reactive Date/Map/Set/URLSearchParams instantiation frozen by #708 C1; migrate to svelte/reactivity or untrack intentionally."
 	},
