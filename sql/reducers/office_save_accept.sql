@@ -94,6 +94,14 @@ BEGIN
     RAISE EXCEPTION 'WOPI lock mismatch' USING ERRCODE='BZ325',
       HINT='{"type":"conflict","detail":"WOPI lock held by another active session"}';
   END IF;
+  IF v_launch.expires_at<=clock_timestamp() THEN
+    RAISE EXCEPTION 'Office launch unavailable' USING ERRCODE='BZ321',
+      HINT='{"type":"notFound","detail":"Office launch unavailable"}';
+  END IF;
+  IF v_session.lease_expires_at<=clock_timestamp() THEN
+    RAISE EXCEPTION 'Office session fenced' USING ERRCODE='BZ324',
+      HINT='{"type":"stateMismatch","detail":"Office session is no longer current"}';
+  END IF;
 
   v_prev_status := v_session.status;
   UPDATE public.office_editor_sessions SET status='saving',updated_at=now() WHERE id=v_session.id;

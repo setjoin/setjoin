@@ -195,22 +195,24 @@ SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:v2::bigi
 SELECT office_launch_begin(:editor_u,:nid,:v2,'p02fake','dev-joiner','cohort-a',repeat('5',64),3600) AS ljoin \gset
 SELECT is((:'ljoin'::jsonb->>'sessionId')::uuid,:'sess_a'::uuid,
   '7f: new cohort joiner joins cohort A session');
-SELECT is((SELECT s.branch_id
-             FROM office_editor_launches l
-             JOIN office_editor_sessions s ON s.id=l.session_id
-            WHERE l.id=(:'ljoin'::jsonb->>'launchId')::uuid),NULL::bigint,
+SELECT ok(EXISTS(
+             SELECT 1
+               FROM office_editor_launches l
+               JOIN office_editor_sessions s ON s.id=l.session_id
+              WHERE l.id=(:'ljoin'::jsonb->>'launchId')::uuid
+                AND s.branch_id IS NULL),
   '7g: new cohort joiner session stays on main (branch_id IS NULL)');
 SELECT office_save_accept(:'la_id'::uuid,repeat('1',64),'p02-stale-branch',:v1,
   repeat('c',64),30,'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   format('[{"sha256":"%s","size":30}]',repeat('3',64))::jsonb,NULL) AS s_stale_replay \gset
 SELECT is((:'s_stale_replay'::jsonb->>'replayed')::boolean,true,
-  '7g: branched save replay returns replayed=true');
+  '7h: branched save replay returns replayed=true');
 SELECT is((:'s_stale_replay'::jsonb->>'conflict')::boolean,true,
-  '7h: branched save replay preserves conflict=true');
+  '7i: branched save replay preserves conflict=true');
 SELECT is((:'s_stale_replay'::jsonb->>'branchId')::bigint,:b_stale::bigint,
-  '7i: branched save replay preserves branchId');
+  '7j: branched save replay preserves branchId');
 SELECT is((:'s_stale_replay'::jsonb->>'versionId')::bigint,:v_stale::bigint,
-  '7j: branched save replay preserves versionId');
+  '7k: branched save replay preserves versionId');
 
 -- 8. Draining session stays draining after accepted save.
 UPDATE office_editor_sessions SET status='draining' WHERE id=:'sess_a'::uuid;
