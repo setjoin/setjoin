@@ -987,6 +987,11 @@ fn evaluate_access(
     if !unlocked {
         return Ok(A01AccessState::Locked);
     }
+    if now_ms <= 0 {
+        // Clock failure/default timestamp (0 or negative) must fail closed
+        // instead of comparing against `expires_at` and allowing access.
+        return Ok(A01AccessState::LicenseExpired);
+    }
     let parsed = match parse_owner_id(owner_id) {
         Ok(parsed) => parsed,
         Err(_) => return Ok(A01AccessState::IdentityMismatch),
@@ -1357,6 +1362,11 @@ impl A01Session {
                 || !parsed.structured.is_empty()
                 || parsed.has_attachment.is_some();
             let uncached_count = coverage.metadata_only + coverage.not_downloaded;
+            let has_coverage_gap = uncached_count > 0
+                || coverage.incomplete
+                || coverage.last_sync_at.is_none()
+                || coverage.window_days.unwrap_or(0) > 0
+                || coverage.window_start_at.is_some();
             let unsupported_notice = if parsed.unsupported.is_empty() {
                 None
             } else {
@@ -1442,7 +1452,7 @@ impl A01Session {
             let truncated = (offset as i64).saturating_add(hits.len() as i64) < total as i64;
             let state = if !hits.is_empty() {
                 A01SearchState::Hits
-            } else if uncached_count > 0 {
+            } else if has_coverage_gap && total == 0 {
                 A01SearchState::NoLocalMatchWithUncached
             } else if !parsed.unsupported.is_empty() {
                 A01SearchState::Unsupported
@@ -1460,6 +1470,27 @@ impl A01Session {
                 notice_parts.push(format!(
                     "{} message(s) are not downloaded.",
                     coverage.not_downloaded
+                ));
+            }
+            let mut coverage_gap_reasons = Vec::new();
+            if coverage.last_sync_at.is_none() {
+                coverage_gap_reasons.push("inbox has never completed a local sync");
+            }
+            if coverage.incomplete {
+                coverage_gap_reasons.push("last local sync was incomplete");
+            }
+            if coverage.window_days.unwrap_or(0) > 0 || coverage.window_start_at.is_some() {
+                coverage_gap_reasons.push("local cache is limited to the synced window");
+            }
+            if !coverage_gap_reasons.is_empty() {
+                let consequence = if hits.is_empty() && total == 0 {
+                    "No local hit cannot confirm that the account has no results."
+                } else {
+                    "Local hits may omit messages outside the synced cache."
+                };
+                notice_parts.push(format!(
+                    "Local cache coverage is incomplete or limited: {}. {consequence}",
+                    coverage_gap_reasons.join("; ")
                 ));
             }
             if uncached_count > 0 {
@@ -1485,8 +1516,7 @@ impl A01Session {
             } else {
                 Some(notice_parts.join(" "))
             };
-            let incomplete =
-                uncached_count > 0 || !parsed.unsupported.is_empty() || coverage.incomplete;
+            let incomplete = has_coverage_gap || !parsed.unsupported.is_empty();
             Ok(A01SearchResult {
                 access: A01AccessState::Allowed,
                 state,

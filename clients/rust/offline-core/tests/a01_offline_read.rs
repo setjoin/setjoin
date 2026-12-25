@@ -669,6 +669,170 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
     assert!(missing.search("预算", 50, 0, now).unwrap().hits.is_empty());
 }
 
+#[test]
+fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SYNC_AT + 20_000;
+    let core = open_core(&dir, "a01-pass-gap");
+    let (owner, inbox) = owner_with_inbox(&core, "7", "gap@example.test", SYNC_AT, now);
+    cached_inbox_message(
+        &core,
+        &owner,
+        "7",
+        &inbox,
+        "c1",
+        "本地预算",
+        "sender@example.test",
+        "本地摘要",
+        "唯一本地预算正文",
+        1_000,
+    );
+    let mut session = A01Session::open(core.clone(), owner.as_str(), "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+
+    let set_status = |last_sync: Option<i64>,
+                      incomplete: bool,
+                      window_days: i64,
+                      window_start_at: Option<i64>| {
+        let mut status = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", last_sync);
+        status.last_complete_at = last_sync.map(|at| at + 1_000);
+        status.window_days = window_days;
+        status.window_start_at = window_start_at;
+        status.incomplete = incomplete;
+        status.updated_at = last_sync.unwrap_or(SYNC_AT);
+        core.a01_set_sync_status(&status).unwrap();
+    };
+
+    let cases = [
+        (
+            "never synced",
+            None,
+            false,
+            0i64,
+            None,
+            "never completed",
+        ),
+        (
+            "incomplete sync",
+            Some(SYNC_AT),
+            true,
+            0,
+            None,
+            "incomplete",
+        ),
+        (
+            "bounded window_days",
+            Some(SYNC_AT),
+            false,
+            30,
+            None,
+            "synced window",
+        ),
+        (
+            "bounded window_start_at",
+            Some(SYNC_AT),
+            false,
+            0,
+            Some(SYNC_AT - 30 * DAY_MS),
+            "synced window",
+        ),
+    ];
+    for (label, last_sync, incomplete, window_days, window_start_at, reason) in cases {
+        set_status(last_sync, incomplete, window_days, window_start_at);
+        let cov = session.coverage(now).unwrap();
+        assert_eq!(cov.access, A01AccessState::Allowed, "{label}");
+        assert_eq!(cov.metadata_only, 0, "{label}");
+        assert_eq!(cov.not_downloaded, 0, "{label}");
+        assert_eq!(cov.body_cached, 1, "{label}");
+
+        let miss = session.search("不存在的词条", 50, 0, now).unwrap();
+        assert!(miss.hits.is_empty(), "{label}");
+        assert_eq!(miss.total, 0, "{label}");
+        assert_eq!(
+            miss.state,
+            A01SearchState::NoLocalMatchWithUncached,
+            "{label}"
+        );
+        assert_ne!(miss.state, A01SearchState::NoLocalMatch, "{label}");
+        assert!(miss.incomplete, "{label}");
+        let notice = miss.uncached_notice.as_deref().unwrap_or("");
+        assert!(!notice.is_empty(), "{label}");
+        assert!(notice.contains("coverage"), "{label}: {notice}");
+        assert!(notice.contains(reason), "{label}: {notice}");
+        assert!(notice.contains("cannot confirm"), "{label}: {notice}");
+
+        let hit = session.search("预算", 50, 0, now).unwrap();
+        assert_eq!(hit.state, A01SearchState::Hits, "{label}");
+        assert_eq!(hit.hits.len(), 1, "{label}");
+        assert!(hit.incomplete, "{label}");
+        let notice = hit.uncached_notice.as_deref().unwrap_or("");
+        assert!(!notice.is_empty(), "{label}");
+        assert!(notice.contains("coverage"), "{label}: {notice}");
+        assert!(notice.contains(reason), "{label}: {notice}");
+    }
+}
+
+#[test]
+fn non_positive_clock_fails_closed_even_with_future_license() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SYNC_AT + 30_000;
+    let core = open_core(&dir, "a01-pass-clock");
+    let (owner, inbox) = owner_with_inbox(&core, "7", "clock@example.test", SYNC_AT, now);
+    cached_inbox_message(
+        &core,
+        &owner,
+        "7",
+        &inbox,
+        "c1",
+        "时钟正文",
+        "sender@example.test",
+        "时钟摘要",
+        "时钟预算正文",
+        1_000,
+    );
+    let mut session = A01Session::open(core.clone(), owner.as_str(), "7");
+
+    // Sanity: the persisted license is valid into the future.
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    assert!(session.is_unlocked());
+
+    for bad_now in [0i64, -1, i64::MIN] {
+        // Re-unlocking with a failed/default clock must deny and lock down.
+        let mut fresh = A01Session::open(core.clone(), owner.as_str(), "7");
+        assert_eq!(
+            fresh.unlock(bad_now).unwrap(),
+            A01AccessState::LicenseExpired,
+            "unlock now_ms={bad_now}"
+        );
+        assert!(!fresh.is_unlocked(), "unlock now_ms={bad_now}");
+        let denied = fresh.search("预算", 50, 0, bad_now).unwrap();
+        assert_eq!(denied.access, A01AccessState::LicenseExpired);
+        assert_eq!(denied.state, A01SearchState::Denied);
+        assert!(denied.hits.is_empty());
+        assert!(fresh.get_body("c1", bad_now).unwrap().body.is_none());
+
+        // An already-unlocked session also fails closed on the bad clock.
+        let search = session.search("预算", 50, 0, bad_now).unwrap();
+        assert_eq!(
+            search.access,
+            A01AccessState::LicenseExpired,
+            "search now_ms={bad_now}"
+        );
+        assert_eq!(search.state, A01SearchState::Denied);
+        assert!(search.hits.is_empty());
+        assert_eq!(search.coverage.access, A01AccessState::LicenseExpired);
+        assert_eq!(search.coverage.messages, 0);
+        let list = session.list(50, 0, bad_now).unwrap();
+        assert_eq!(list.access, A01AccessState::LicenseExpired);
+        assert!(list.rows.is_empty());
+        let body = session.get_body("c1", bad_now).unwrap();
+        assert_eq!(body.access, A01AccessState::LicenseExpired);
+        assert_eq!(body.state, A01BodyState::Denied);
+        assert!(body.subject.is_none());
+        assert!(body.body.is_none());
+    }
+}
+
 fn legacy_v3_tables(db: &Connection) {
     for step in offline_core::migrations::MAIL_MANIFEST_STEPS {
         for statement in step.statements {
