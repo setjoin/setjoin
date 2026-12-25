@@ -463,25 +463,19 @@ pub fn evaluate_transition_frame(
         TransitionEffect::Reveal { dir, thru_blk } => {
             let dx = reveal_sign(*dir);
             if !*thru_blk {
-                // Source-over compositing: keep outgoing fully opaque underneath
-                // while ramping incoming opacity `0.0 -> 1.0` so total opacity
-                // never drops to 0.75 at midpoint.
+                // Full-viewport stationary opaque incoming underneath; outgoing
+                // sits above it, fading out while sliding smoothly in `dir`.
+                // Total composited opacity stays 1.0 everywhere across the
+                // viewport (including the strip uncovered by outgoing's drift).
                 let outgoing = SlideLayerFrame {
                     visible: t < 1.0,
-                    opacity: 1.0,
+                    opacity: 1.0 - t,
                     offset_x: norm_zero(dx * REVEAL_DRIFT * t),
-                    offset_y: 0.0,
-                    clip_rect: NormalizedRect::FULL,
-                    z_index: 0,
-                };
-                let incoming = SlideLayerFrame {
-                    visible: t > 0.0,
-                    opacity: t,
-                    offset_x: norm_zero(-dx * REVEAL_DRIFT * (1.0 - t)),
                     offset_y: 0.0,
                     clip_rect: NormalizedRect::FULL,
                     z_index: 1,
                 };
+                let incoming = SlideLayerFrame::stationary(t > 0.0, 1.0, 0);
                 (outgoing, incoming, 0.0)
             } else if t <= 0.5 {
                 let local = t * 2.0;

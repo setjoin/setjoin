@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::ooxml::{MC_NS, P14_NS, PM_NS};
 use crate::tests::fixture::Fixture;
-use crate::tests::{editable, standard_deck};
+use crate::tests::{editable, entries_of, standard_deck};
 use crate::{
     basic_transition_variant_catalog, clamp_progress, evaluate_transition_frame,
     evaluate_transition_keyframes, CardinalDirection, DisplayEvent, DisplayId, EightDirection,
@@ -274,16 +274,32 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
             assert_eq!(parsed.advance_after_ms, Some(2_000));
             assert_eq!(parsed.sound, SoundAction::StopPreviousSound);
 
-            // Structured editing succeeds (not blocked as Unknown).
+            // Structured editing succeeds (not blocked as Unknown) AND retains
+            // the `<mc:AlternateContent>` compatibility wrapper on save.
             let flipped = reveal.clone().with_advance_on_click(true);
             reopened
                 .set_slide_transition(SlideId(256), flipped.clone())
                 .expect("edit canonical alternate-content reveal");
-            let reopened2 = editable(reopened.to_bytes().expect("save"));
+            let saved_edited = reopened.to_bytes().expect("save");
+            let reopened2 = editable(saved_edited);
             assert_eq!(
                 reopened2.slide_transition(SlideId(256)).expect("read2"),
                 Some(flipped)
             );
+            let saved_slide_xml = String::from_utf8(
+                entries_of(&reopened2)
+                    .remove("ppt/slides/slide1.xml")
+                    .expect("slide1 present"),
+            )
+            .expect("utf8");
+            assert!(saved_slide_xml.contains("<mc:AlternateContent"));
+            assert!(saved_slide_xml.contains("Requires=\"p14\""));
+            assert!(saved_slide_xml.contains("<mc:Fallback>"));
+            if thru_blk {
+                assert!(saved_slide_xml.contains("<p:fade thruBlk=\"1\"/>"));
+            } else {
+                assert!(saved_slide_xml.contains("<p:fade/>"));
+            }
         }
     }
 
@@ -583,16 +599,32 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
     assert!(!cb_e.outgoing.visible && cb_e.incoming.visible && cb_e.black_backdrop_opacity == 0.0);
 
     for dir in RevealDirection::ALL {
-        let [r_s, r_m, r_e] = evaluate_transition_keyframes(&TransitionEffect::Reveal {
+        let reveal_smooth = TransitionEffect::Reveal {
             dir,
             thru_blk: false,
-        });
-        assert_eq!(r_m.black_backdrop_opacity, 0.0);
-        assert_approx(r_s.outgoing.opacity, 1.0, "reveal start out");
-        assert_approx(r_m.outgoing.opacity, 1.0, "reveal mid out");
-        assert_approx(r_m.incoming.opacity, 0.5, "reveal mid in");
-        assert!(r_m.outgoing.visible && r_m.incoming.visible);
-        assert_approx(r_e.incoming.opacity, 1.0, "reveal end in");
+        };
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let f = evaluate_transition_frame(&reveal_smooth, t);
+            assert_eq!(f.black_backdrop_opacity, 0.0);
+            assert_approx(f.incoming.offset_x, 0.0, "reveal incoming stationary x");
+            assert_approx(f.incoming.offset_y, 0.0, "reveal incoming stationary y");
+            assert_approx(f.incoming.opacity, 1.0, "reveal incoming opaque");
+            assert!(
+                f.incoming.z_index < f.outgoing.z_index,
+                "reveal incoming must sit strictly below outgoing"
+            );
+            if t == 0.0 {
+                assert!(f.outgoing.visible && !f.incoming.visible);
+                assert_approx(f.outgoing.opacity, 1.0, "reveal start out opaque");
+                assert_approx(f.outgoing.offset_x, 0.0, "reveal start out offset");
+            } else if t == 1.0 {
+                assert!(!f.outgoing.visible && f.incoming.visible);
+            } else {
+                assert!(f.outgoing.visible && f.incoming.visible);
+                assert_approx(f.outgoing.opacity, 1.0 - t, "reveal mid out opacity");
+                assert!(f.outgoing.offset_x != 0.0, "reveal outgoing drifts");
+            }
+        }
 
         let [rb_s, rb_m, rb_e] = evaluate_transition_keyframes(&TransitionEffect::Reveal {
             dir,

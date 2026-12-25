@@ -340,9 +340,12 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `evaluate_transition_keyframes(effect)` (`[0.0, 0.5, 1.0]`) produce a pure,
   `NaN`/range-clamped `TransitionFrameDescriptor` (`outgoing`, `incoming`,
   `black_backdrop_opacity`, `uses_pattern_mask`, `pattern_param`, tagged
-  `TransitionLayerKind::SlideTransition`). Smooth `Fade` and non-black
-  `Reveal` use source-over compositing (`outgoing.opacity == 1.0`,
-  `incoming.opacity == t`) to avoid midpoint darkening. Occlusion invariants hold across
+  `TransitionLayerKind::SlideTransition`). Smooth `Fade` uses source-over
+  compositing (`outgoing.opacity == 1.0`, `incoming.opacity == t`) to avoid
+  midpoint darkening; non-black `Reveal` keeps stationary opaque `incoming`
+  underneath (`z_index < outgoing.z_index`, `offset == (0, 0)`, `opacity == 1.0`)
+  while `outgoing` fades out and drifts above it so the uncovered edge strip
+  stays opaque. Occlusion invariants hold across
   every direction: `Cover` moves incoming over stationary outgoing
   (`incoming.z_index > outgoing.z_index`); `Uncover` (`p:pull`) moves
   outgoing off revealing stationary incoming

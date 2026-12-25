@@ -1693,10 +1693,14 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = transition.to_xml_with_namespaces(
-            root_declares_ns(root, "p14", P14_NS),
-            root_declares_ns(root, "r", R_NS),
-        )?;
+        let markup = if is_el(node, MC_NS, "AlternateContent") && transition.effect.uses_p14() {
+            transition.to_alternate_content_xml()?
+        } else {
+            transition.to_xml_with_namespaces(
+                root_declares_ns(root, "p14", P14_NS),
+                root_declares_ns(root, "r", R_NS),
+            )?
+        };
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }
