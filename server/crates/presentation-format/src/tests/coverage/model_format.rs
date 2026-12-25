@@ -157,6 +157,10 @@ fn edit_error_display_covers_every_variant() {
             "no unused presentation relationship id remains",
         ),
         (
+            EditError::InvalidEdit("bad value".to_owned()),
+            "invalid edit: bad value",
+        ),
+        (
             EditError::Integrity("oops".to_owned()),
             "post-edit integrity check failed: oops",
         ),

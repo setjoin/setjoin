@@ -1,6 +1,10 @@
 //! Integration and regression tests for D02 (#1032): slide masters, themes,
 //! layouts and the inheritance cascade.
 
+use setjoin_presentation_format::master_layout::{
+    layout_text, resolve_font_availability, segment_script_runs, FontCatalog,
+    DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+};
 use setjoin_presentation_format::master_theme::{
     Background, ColorRef, ColorScheme, ColorTransform, DefaultTextStyles, DiagnosticCode,
     FontChoice, FontRole, FontScheme, FontScript, FontSet, Geometry, InheritanceEngine, LayoutId,
@@ -8,6 +12,7 @@ use setjoin_presentation_format::master_theme::{
     PlaceholderRef, ResolutionSource, RgbColor, Slide, SlideElement, SlideId, SlideLayout,
     SlideMaster, TextStyle, TextStyleSlot, Theme, ThemeColorSlot, ThemeId,
 };
+use setjoin_presentation_format::{open, OpenOutcome};
 
 fn scheme() -> ColorScheme {
     ColorScheme::from_array([
@@ -181,27 +186,28 @@ fn tint_shade_alpha_and_ordering_resolve_deterministically() {
     );
     let base = RgbColor::new(100, 50, 200);
 
-    // tint 40%: c + (255 - c) * 0.4 rounded half up
+    // ECMA-376 a:tint: 100_000 is unchanged and 0 is white. At 40_000 the
+    // blend is c * 0.4 + 255 * 0.6, rounded half up.
     let tinted = theme
         .resolve_color(&ColorRef::from_rgb(base).tint(40_000))
         .expect("valid tint");
     assert_eq!(
         (tinted.red, tinted.green, tinted.blue, tinted.alpha),
-        (162, 132, 222, 255)
+        (193, 173, 233, 255)
     );
 
-    // tint 0 is identity, tint 100% is white
+    // tint 100% leaves the base unchanged; tint 0 is white.
     assert_eq!(
         theme
-            .resolve_color(&ColorRef::from_rgb(base).tint(0))
+            .resolve_color(&ColorRef::from_rgb(base).tint(100_000))
             .expect("tint identity")
             .to_rgb(),
         base
     );
     assert_eq!(
         theme
-            .resolve_color(&ColorRef::from_rgb(base).tint(100_000))
-            .expect("full tint")
+            .resolve_color(&ColorRef::from_rgb(base).tint(0))
+            .expect("zero tint")
             .to_rgb(),
         RgbColor::WHITE
     );
@@ -215,15 +221,23 @@ fn tint_shade_alpha_and_ordering_resolve_deterministically() {
         (50, 25, 100, 255)
     );
 
-    // alpha scales multiplicatively and rounding is half up: 255 * 0.5 -> 128
+    // a:alpha sets opacity directly; a:alphaMod scales multiplicatively.
     let alpha = theme
         .resolve_color(&ColorRef::from_rgb(base).alpha(50_000))
         .expect("valid alpha");
     assert_eq!(alpha.alpha, 128);
-    let stacked = theme
+    let direct_reset = theme
         .resolve_color(&ColorRef::from_rgb(base).alpha(50_000).alpha(50_000))
-        .expect("chained alpha");
-    assert_eq!(stacked.alpha, 64);
+        .expect("direct alpha replaces earlier opacity");
+    assert_eq!(direct_reset.alpha, 128);
+    let alpha_mod = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha_mod(50_000).alpha_mod(50_000))
+        .expect("chained alphaMod");
+    assert_eq!(alpha_mod.alpha, 64);
+    let mixed = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha(50_000).alpha_mod(50_000))
+        .expect("alpha then alphaMod");
+    assert_eq!(mixed.alpha, 64);
     let transparent = theme
         .resolve_color(&ColorRef::from_rgb(base).alpha(0))
         .expect("zero alpha");
@@ -242,10 +256,14 @@ fn tint_shade_alpha_and_ordering_resolve_deterministically() {
     assert_eq!(shade_then_tint.to_rgb(), RgbColor::new(153, 140, 178));
 
     // Scheme references transform the theme slot, not the literal color.
-    let transformed = theme
+    let unchanged = theme
         .resolve_color(&ColorRef::scheme(ThemeColorSlot::Accent1).tint(100_000))
-        .expect("scheme transform");
-    assert_eq!(transformed.to_rgb(), RgbColor::WHITE);
+        .expect("scheme unchanged tint");
+    assert_eq!(unchanged.to_rgb(), RgbColor::new(0x44, 0x72, 0xC4));
+    let whitened = theme
+        .resolve_color(&ColorRef::scheme(ThemeColorSlot::Accent1).tint(0))
+        .expect("scheme white tint");
+    assert_eq!(whitened.to_rgb(), RgbColor::WHITE);
 
     // Explicit transforms are representable directly through the enum.
     let explicit = ColorRef::from_rgb(base).with_transform(ColorTransform::Alpha(25_000));
@@ -265,6 +283,7 @@ fn invalid_color_transforms_are_rejected_explicitly() {
         ColorTransform::Tint(100_001),
         ColorTransform::Shade(100_001),
         ColorTransform::Alpha(100_001),
+        ColorTransform::AlphaMod(100_001),
     ] {
         let error = theme
             .resolve_color(&ColorRef::from_rgb(RgbColor::BLACK).with_transform(transform))
@@ -1976,4 +1995,868 @@ fn validation_is_deterministic_over_all_collections() {
             "missing diagnostic {code}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 11G blockers: ECMA-376 color transforms, per-script fonts, AC2 layout
+// diagnostics and AC3 save/reopen/reapply-layout persistence.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ecma376_tint_endpoints_midpoint_and_alpha_vs_alpha_mod() {
+    let theme = theme(
+        1,
+        RgbColor::new(0x44, 0x72, 0xC4),
+        "Calibri Light",
+        "Calibri",
+    );
+    let base = RgbColor::new(100, 50, 200);
+
+    // ECMA-376 a:tint: 100_000 unchanged (100% base), 0 is white.
+    assert_eq!(
+        theme
+            .resolve_color(&ColorRef::from_rgb(base).tint(100_000))
+            .expect("unchanged tint")
+            .to_rgb(),
+        base
+    );
+    assert_eq!(
+        theme
+            .resolve_color(&ColorRef::from_rgb(base).tint(0))
+            .expect("white tint")
+            .to_rgb(),
+        RgbColor::WHITE
+    );
+    // 50_000: c * 0.5 + 255 * 0.5, half-up.
+    assert_eq!(
+        theme
+            .resolve_color(&ColorRef::from_rgb(base).tint(50_000))
+            .expect("midpoint tint")
+            .to_rgb(),
+        RgbColor::new(178, 153, 228)
+    );
+
+    // a:alpha sets opacity directly; repeating it replaces rather than scales.
+    let direct = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha(50_000))
+        .expect("direct alpha");
+    assert_eq!(direct.alpha, 128);
+    let direct_again = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha(50_000).alpha(25_000))
+        .expect("direct alpha replaced");
+    assert_eq!(direct_again.alpha, 64);
+    assert_eq!(
+        theme
+            .resolve_color(&ColorRef::from_rgb(base).alpha(0))
+            .expect("transparent")
+            .alpha,
+        0
+    );
+
+    // a:alphaMod multiplies the current opacity.
+    let modded = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha_mod(50_000))
+        .expect("alphaMod");
+    assert_eq!(modded.alpha, 128);
+    let stacked = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha_mod(50_000).alpha_mod(50_000))
+        .expect("stacked alphaMod");
+    assert_eq!(stacked.alpha, 64);
+    let mixed = theme
+        .resolve_color(&ColorRef::from_rgb(base).alpha(50_000).alpha_mod(50_000))
+        .expect("alpha then alphaMod");
+    assert_eq!(mixed.alpha, 64);
+    assert_eq!(ColorTransform::AlphaMod(50_000).raw(), 50_000);
+    assert_eq!(ColorTransform::Alpha(25_000).raw(), 25_000);
+}
+
+#[test]
+fn independent_script_font_overrides_inherit_unset_scripts() {
+    let mut engine = base_engine();
+    if let Some(master) = engine.master_mut(MasterId(1)) {
+        master.placeholders[0].text_style = TextStyle::new();
+        master.default_text_styles.title =
+            TextStyle::new().with_complex_script_font(FontChoice::named("Tahoma"));
+    }
+    if let Some(layout) = engine.layout_mut(LayoutId(10)) {
+        layout.placeholders[0].text_style =
+            TextStyle::new().with_latin_font(FontChoice::named("Roboto"));
+    }
+    engine
+        .insert_slide(
+            Slide::new(SlideId(100), "Slide EA override", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(2), "Title")
+                    .with_placeholder(PlaceholderRef::by_idx(0))
+                    .with_text_style(
+                        TextStyle::new()
+                            .with_east_asian_font(FontChoice::named("Noto Sans CJK SC")),
+                    ),
+            ),
+        )
+        .expect("slide 100");
+    engine
+        .insert_slide(
+            Slide::new(SlideId(101), "All inherited", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(2), "Title").with_placeholder(PlaceholderRef::by_idx(0)),
+            ),
+        )
+        .expect("slide 101");
+    engine
+        .insert_slide(
+            Slide::new(SlideId(102), "All-script plus Latin", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(2), "Title")
+                    .with_placeholder(PlaceholderRef::by_idx(0))
+                    .with_text_style(
+                        TextStyle::new()
+                            .with_font(FontChoice::named("All Scripts"))
+                            .with_latin_font(FontChoice::named("Cambria")),
+                    ),
+            ),
+        )
+        .expect("slide 102");
+
+    let slide_100 = engine
+        .resolve_element(SlideId(100), ObjectId(2))
+        .expect("slide 100 resolved");
+    assert_eq!(slide_100.fonts.latin, "Roboto");
+    assert_eq!(slide_100.fonts.east_asian, "Noto Sans CJK SC");
+    assert_eq!(slide_100.fonts.complex_script, "Tahoma");
+    assert_eq!(
+        slide_100.font_sources.latin,
+        ResolutionSource::LayoutPlaceholder
+    );
+    assert_eq!(
+        slide_100.font_sources.east_asian,
+        ResolutionSource::SlideElement
+    );
+    assert_eq!(
+        slide_100.font_sources.complex_script,
+        ResolutionSource::MasterDefaultStyle
+    );
+    let latin = engine
+        .resolve_font(SlideId(100), ObjectId(2), FontScript::Latin)
+        .expect("latin");
+    let east_asian = engine
+        .resolve_font(SlideId(100), ObjectId(2), FontScript::EastAsian)
+        .expect("ea");
+    let complex_script = engine
+        .resolve_font(SlideId(100), ObjectId(2), FontScript::ComplexScript)
+        .expect("cs");
+    assert_eq!(
+        (latin.family.as_str(), latin.source),
+        ("Roboto", ResolutionSource::LayoutPlaceholder)
+    );
+    assert_eq!(
+        (east_asian.family.as_str(), east_asian.source),
+        ("Noto Sans CJK SC", ResolutionSource::SlideElement)
+    );
+    assert_eq!(
+        (complex_script.family.as_str(), complex_script.source),
+        ("Tahoma", ResolutionSource::MasterDefaultStyle)
+    );
+
+    let slide_101 = engine
+        .resolve_element(SlideId(101), ObjectId(2))
+        .expect("slide 101 resolved");
+    assert_eq!(slide_101.fonts.latin, "Roboto");
+    assert_eq!(slide_101.fonts.east_asian, "Microsoft YaHei Light");
+    assert_eq!(slide_101.fonts.complex_script, "Tahoma");
+    assert_eq!(
+        slide_101.font_sources.east_asian,
+        ResolutionSource::ThemeDefault
+    );
+
+    let slide_102 = engine
+        .resolve_element(SlideId(102), ObjectId(2))
+        .expect("slide 102 resolved");
+    assert_eq!(slide_102.fonts.latin, "Cambria");
+    assert_eq!(slide_102.fonts.east_asian, "All Scripts");
+    assert_eq!(slide_102.fonts.complex_script, "All Scripts");
+    assert_eq!(
+        slide_102.font_sources.east_asian,
+        ResolutionSource::SlideElement
+    );
+
+    // Editing one script in the theme propagates only to scripts that still
+    // inherit; the explicit slide East Asian override stays intact.
+    engine
+        .set_theme_font_family(ThemeId(1), FontRole::Major, FontScript::EastAsian, "SimHei")
+        .expect("theme ea");
+    engine
+        .set_theme_font_family(ThemeId(1), FontRole::Major, FontScript::Latin, "Inter")
+        .expect("theme latin");
+    let slide_100_after = engine
+        .resolve_element(SlideId(100), ObjectId(2))
+        .expect("slide 100 after");
+    assert_eq!(slide_100_after.fonts.latin, "Roboto");
+    assert_eq!(slide_100_after.fonts.east_asian, "Noto Sans CJK SC");
+    assert_eq!(slide_100_after.fonts.complex_script, "Tahoma");
+    let slide_101_after = engine
+        .resolve_element(SlideId(101), ObjectId(2))
+        .expect("slide 101 after");
+    assert_eq!(slide_101_after.fonts.east_asian, "SimHei");
+    assert_eq!(
+        slide_101_after.font_sources.east_asian,
+        ResolutionSource::ThemeDefault
+    );
+    assert_eq!(slide_101_after.fonts.latin, "Roboto");
+
+    // Per-script named fonts are syntax-validated like all-script fonts.
+    let error = engine
+        .insert_slide(
+            Slide::new(SlideId(103), "Bad script font", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(2), "Title")
+                    .with_placeholder(PlaceholderRef::by_idx(0))
+                    .with_east_asian_font(FontChoice::named("Bad\nFont")),
+            ),
+        )
+        .expect_err("invalid per-script font");
+    assert_eq!(error.code, DiagnosticCode::InvalidFont);
+}
+
+#[test]
+fn mixed_script_layout_missing_font_and_overflow_diagnostics() {
+    let fonts = setjoin_presentation_format::master_theme::ResolvedFontSet {
+        latin: "Aptos".to_owned(),
+        east_asian: "Microsoft YaHei".to_owned(),
+        complex_script: "Arial".to_owned(),
+    };
+    let runs = segment_script_runs("Hello 世界 مرحبا", &fonts);
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0].text, "Hello ");
+    assert_eq!(runs[0].script, FontScript::Latin);
+    assert_eq!(runs[0].family, "Aptos");
+    assert_eq!(runs[1].text, "世界 ");
+    assert_eq!(runs[1].script, FontScript::EastAsian);
+    assert_eq!(runs[1].family, "Microsoft YaHei");
+    assert_eq!(runs[2].text, "مرحبا");
+    assert_eq!(runs[2].script, FontScript::ComplexScript);
+    assert_eq!(runs[2].family, "Arial");
+
+    // Missing family yields a structured missing-font diagnostic and a
+    // deterministic fallback, distinct from syntax validation.
+    let catalog = FontCatalog::new()
+        .with_family("Calibri")
+        .with_family("Arial")
+        .with_family("Microsoft YaHei")
+        .with_family("SimSun");
+    let (resolved, diagnostics) =
+        resolve_font_availability(&fonts, &catalog).expect("valid syntax");
+    assert_eq!(resolved.latin, "Arial");
+    assert_eq!(resolved.east_asian, "Microsoft YaHei");
+    assert_eq!(resolved.complex_script, "Arial");
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code, DiagnosticCode::MissingFont);
+    assert_eq!(diagnostics[0].code.as_str(), "missing-font");
+    assert!(diagnostics[0].detail.contains("Aptos"));
+    assert!(diagnostics[0].detail.contains("Arial"));
+    assert_ne!(DiagnosticCode::MissingFont, DiagnosticCode::InvalidFont);
+
+    let invalid_fonts = setjoin_presentation_format::master_theme::ResolvedFontSet {
+        latin: "Bad\nFont".to_owned(),
+        east_asian: "Microsoft YaHei".to_owned(),
+        complex_script: "Arial".to_owned(),
+    };
+    let error = resolve_font_availability(&invalid_fonts, &catalog)
+        .expect_err("invalid syntax is invalid-font");
+    assert_eq!(error.code, DiagnosticCode::InvalidFont);
+
+    // Deterministic mixed CJK/Latin/Complex Script wrapping. At 18 pt one em
+    // is 228_600 EMU, narrow glyphs are half an em, line height is 1.2 em
+    // (274_320 EMU). A 4-em by 2-line box fits exactly two wrapped lines.
+    let box_geometry = geometry(0, 0, 4 * 228_600, 2 * 274_320);
+    let layout = layout_text(
+        "Hello 世界 مرحبا",
+        &fonts,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        box_geometry,
+        &catalog,
+    )
+    .expect("layout");
+    assert_eq!(layout.fonts.latin, "Arial");
+    assert_eq!(layout.runs.len(), 3);
+    assert_eq!(layout.lines.len(), 2);
+    assert_eq!(layout.lines[0].text, "Hello 世");
+    assert_eq!(layout.lines[1].text, "界 مرحبا");
+    assert_eq!(layout.lines[0].width_emu, 4 * 228_600);
+    assert_eq!(layout.lines[1].width_emu, 4 * 228_600);
+    assert_eq!(layout.line_height_emu, 274_320);
+    assert_eq!(layout.required_height_emu, 2 * 274_320);
+    assert!(!layout.overflow);
+    assert!(layout
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == DiagnosticCode::MissingFont));
+    assert!(!layout
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == DiagnosticCode::TextOverflow));
+    // Repeated layout is deterministic.
+    assert_eq!(
+        layout,
+        layout_text(
+            "Hello 世界 مرحبا",
+            &fonts,
+            DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+            box_geometry,
+            &catalog
+        )
+        .expect("same layout")
+    );
+    // The Latin line runs carry the fallback family.
+    assert_eq!(layout.lines[0].runs[0].family, "Arial");
+    assert_eq!(layout.lines[0].runs[1].family, "Microsoft YaHei");
+
+    // Height overflow emits a structured text-overflow warning.
+    let short_box = geometry(0, 0, 4 * 228_600, 274_320);
+    let overflow_height = layout_text(
+        "Hello 世界 مرحبا",
+        &fonts,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        short_box,
+        &catalog,
+    )
+    .expect("overflow height layout");
+    assert!(overflow_height.overflow);
+    let warning = overflow_height
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == DiagnosticCode::TextOverflow)
+        .expect("text-overflow diagnostic");
+    assert_eq!(warning.code.as_str(), "text-overflow");
+    assert!(warning.detail.contains("requires"));
+
+    // Width overflow when a single glyph is wider than the box.
+    let narrow_box = geometry(0, 0, 100_000, 1_000_000);
+    let overflow_width = layout_text(
+        "世界",
+        &fonts,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        narrow_box,
+        &catalog,
+    )
+    .expect("overflow width layout");
+    assert!(overflow_width.overflow);
+    assert!(overflow_width
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == DiagnosticCode::TextOverflow));
+
+    // Empty text fits every box and invalid size/geometry remain explicit.
+    let empty = layout_text(
+        "",
+        &fonts,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        short_box,
+        &catalog,
+    )
+    .expect("empty text");
+    assert!(empty.lines.is_empty());
+    assert!(!empty.overflow);
+    let bad_size = layout_text("x", &fonts, 0, short_box, &catalog).expect_err("zero size");
+    assert_eq!(bad_size.code, DiagnosticCode::InvalidTextStyle);
+    let bad_geometry = layout_text(
+        "x",
+        &fonts,
+        DEFAULT_TEXT_SIZE_HUNDREDTHS_PT,
+        geometry(0, 0, -1, 1),
+        &catalog,
+    )
+    .expect_err("negative geometry");
+    assert_eq!(bad_geometry.code, DiagnosticCode::InvalidGeometry);
+
+    // Engine helper resolves inherited fonts/geometry/size into the layout.
+    let mut engine = base_engine();
+    if let Some(master) = engine.master_mut(MasterId(1)) {
+        master.placeholders[1].text_style = TextStyle::new().with_size_hundredths_pt(1_800);
+    }
+    engine
+        .insert_slide(
+            Slide::new(SlideId(100), "Layout", LayoutId(10)).with_element(
+                SlideElement::new(ObjectId(3), "Body").with_placeholder(PlaceholderRef::by_idx(1)),
+            ),
+        )
+        .expect("slide");
+    let engine_layout = engine
+        .layout_element(SlideId(100), ObjectId(3), "Hello 世界", &catalog)
+        .expect("engine layout");
+    assert_eq!(engine_layout.box_width_emu, 1200);
+    assert!(engine_layout.overflow);
+}
+
+mod pptx_roundtrip_fixture {
+    use std::collections::BTreeMap;
+    use std::io::{Cursor, Read, Write};
+
+    use setjoin_presentation_format::master_theme::Geometry;
+
+    pub const SLIDE_ID: u32 = 256;
+    pub const THEME_PART: &str = "ppt/theme/theme1.xml";
+    pub const MASTER_PART: &str = "ppt/slideMasters/slideMaster1.xml";
+    pub const LAYOUT1_PART: &str = "ppt/slideLayouts/slideLayout1.xml";
+    pub const LAYOUT2_PART: &str = "ppt/slideLayouts/slideLayout2.xml";
+    pub const SLIDE_PART: &str = "ppt/slides/slide1.xml";
+    pub const SLIDE_RELS_PART: &str = "ppt/slides/_rels/slide1.xml.rels";
+
+    pub const MASTER_TITLE: Geometry = Geometry::new(100, 100, 1000, 200);
+    pub const MASTER_BODY: Geometry = Geometry::new(100, 400, 1000, 600);
+    pub const MASTER_SUBTITLE: Geometry = Geometry::new(100, 1100, 1000, 300);
+    pub const LAYOUT1_TITLE: Geometry = Geometry::new(200, 150, 900, 180);
+    pub const LAYOUT1_BODY: Geometry = Geometry::new(200, 450, 900, 580);
+    pub const LAYOUT2_TITLE: Geometry = Geometry::new(300, 160, 800, 170);
+    pub const LAYOUT2_SUBTITLE: Geometry = Geometry::new(300, 1200, 800, 250);
+    pub const LOCAL_BODY: Geometry = Geometry::new(999, 888, 777, 666);
+
+    const A_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
+    const P_NS: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+    const R_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const REL_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const CT_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
+
+    fn xfrm(geometry: Geometry) -> String {
+        format!(
+            "<a:xfrm><a:off x=\"{}\" y=\"{}\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>",
+            geometry.x, geometry.y, geometry.width, geometry.height
+        )
+    }
+
+    fn sp_tree(shapes: &[String]) -> String {
+        format!(
+            "<p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr>{}</p:spTree>",
+            shapes.join("")
+        )
+    }
+
+    fn placeholder_shape(id: u32, name: &str, ph: &str, sp_pr: &str, paragraphs: &str) -> String {
+        format!(
+            "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr>{ph}</p:nvPr></p:nvSpPr><p:spPr>{sp_pr}</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/>{paragraphs}</p:txBody></p:sp>"
+        )
+    }
+
+    fn empty_paragraph() -> &'static str {
+        "<a:p><a:endParaRPr lang=\"en-US\"/></a:p>"
+    }
+
+    fn layout_placeholder(id: u32, name: &str, ph: &str, geometry: Option<Geometry>) -> String {
+        let sp_pr = geometry.map(xfrm).unwrap_or_default();
+        placeholder_shape(id, name, ph, &sp_pr, empty_paragraph())
+    }
+
+    fn theme_xml() -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<a:theme xmlns:a=\"{A_NS}\" name=\"D02 Round Trip\"><a:themeElements><a:clrScheme name=\"D02\"><a:dk1><a:srgbClr val=\"000000\"/></a:dk1><a:lt1><a:srgbClr val=\"FFFFFF\"/></a:lt1><a:dk2><a:srgbClr val=\"1F2937\"/></a:dk2><a:lt2><a:srgbClr val=\"F3F4F6\"/></a:lt2><a:accent1><a:srgbClr val=\"2563EB\"/></a:accent1><a:accent2><a:srgbClr val=\"DC2626\"/></a:accent2><a:accent3><a:srgbClr val=\"16A34A\"/></a:accent3><a:accent4><a:srgbClr val=\"D97706\"/></a:accent4><a:accent5><a:srgbClr val=\"7C3AED\"/></a:accent5><a:accent6><a:srgbClr val=\"0891B2\"/></a:accent6><a:hlink><a:srgbClr val=\"2563EB\"/></a:hlink><a:folHlink><a:srgbClr val=\"7C3AED\"/></a:folHlink></a:clrScheme><a:fontScheme name=\"D02\"><a:majorFont><a:latin typeface=\"Aptos Display\"/><a:ea typeface=\"Microsoft YaHei\"/><a:cs typeface=\"\"/></a:majorFont><a:minorFont><a:latin typeface=\"Aptos\"/><a:ea typeface=\"Microsoft YaHei\"/><a:cs typeface=\"\"/></a:minorFont></a:fontScheme><a:fmtScheme name=\"D02\"><a:fillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:fillStyleLst><a:lnStyleLst><a:ln w=\"6350\"><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:ln></a:lnStyleLst><a:effectStyleLst><a:effectStyle><a:effectLst/></a:effectStyle></a:effectStyleLst><a:bgFillStyleLst><a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill></a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>\n"
+        )
+    }
+
+    fn master_xml() -> String {
+        let shapes = [
+            layout_placeholder(
+                2,
+                "Master Title",
+                "<p:ph type=\"title\"/>",
+                Some(MASTER_TITLE),
+            ),
+            layout_placeholder(
+                3,
+                "Master Body",
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                Some(MASTER_BODY),
+            ),
+            layout_placeholder(
+                4,
+                "Master Subtitle",
+                "<p:ph type=\"subTitle\" idx=\"2\"/>",
+                Some(MASTER_SUBTITLE),
+            ),
+        ];
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldMaster xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg>{}</p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:sldLayoutIdLst><p:sldLayoutId id=\"2147483649\" r:id=\"rId1\"/><p:sldLayoutId id=\"2147483650\" r:id=\"rId2\"/></p:sldLayoutIdLst></p:sldMaster>\n",
+            sp_tree(&shapes)
+        )
+    }
+
+    fn layout_xml(name: &str, shapes: &[String]) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sldLayout xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\" type=\"title\" preserve=\"1\"><p:cSld name=\"{name}\">{}</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>\n",
+            sp_tree(shapes)
+        )
+    }
+
+    fn layout1_xml() -> String {
+        layout_xml(
+            "Layout One",
+            &[
+                layout_placeholder(
+                    2,
+                    "Layout Title",
+                    "<p:ph type=\"title\"/>",
+                    Some(LAYOUT1_TITLE),
+                ),
+                layout_placeholder(
+                    3,
+                    "Layout Body",
+                    "<p:ph type=\"body\" idx=\"1\"/>",
+                    Some(LAYOUT1_BODY),
+                ),
+            ],
+        )
+    }
+
+    fn layout2_xml() -> String {
+        layout_xml(
+            "Layout Two",
+            &[
+                layout_placeholder(
+                    2,
+                    "Layout Title",
+                    "<p:ph type=\"title\"/>",
+                    Some(LAYOUT2_TITLE),
+                ),
+                layout_placeholder(3, "Layout Body", "<p:ph type=\"body\" idx=\"1\"/>", None),
+                layout_placeholder(
+                    4,
+                    "Layout Subtitle",
+                    "<p:ph type=\"subTitle\" idx=\"2\"/>",
+                    Some(LAYOUT2_SUBTITLE),
+                ),
+            ],
+        )
+    }
+
+    fn slide_xml() -> String {
+        let title_paragraph = "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"3200\" b=\"1\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"FF0000\"/></a:solidFill></a:rPr><a:t>Hello 世界</a:t></a:r><a:endParaRPr lang=\"en-US\"/></a:p>";
+        let body_paragraph = "<a:p><a:r><a:rPr lang=\"en-US\" sz=\"2000\" dirty=\"0\"/><a:t>Body 文本</a:t></a:r><a:endParaRPr lang=\"en-US\"/></a:p>";
+        let shapes = [
+            placeholder_shape(2, "Title 1", "<p:ph type=\"title\"/>", "", title_paragraph),
+            placeholder_shape(
+                3,
+                "Content Placeholder 2",
+                "<p:ph type=\"body\" idx=\"1\"/>",
+                &xfrm(LOCAL_BODY),
+                body_paragraph,
+            ),
+        ];
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:cSld>{}</p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>\n",
+            sp_tree(&shapes)
+        )
+    }
+
+    fn presentation_xml() -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:presentation xmlns:a=\"{A_NS}\" xmlns:r=\"{R_NS}\" xmlns:p=\"{P_NS}\"><p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id=\"256\" r:id=\"rId2\"/></p:sldIdLst><p:sldSz cx=\"12192000\" cy=\"6858000\"/><p:notesSz cx=\"6858000\" cy=\"9144000\"/></p:presentation>\n"
+        )
+    }
+
+    fn content_types_xml() -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"{CT_NS}\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/><Override PartName=\"/ppt/slides/slide1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/><Override PartName=\"/ppt/slideLayouts/slideLayout2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/><Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/><Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/></Types>\n"
+        )
+    }
+
+    pub fn bytes() -> Vec<u8> {
+        let mut parts: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+        parts.insert("[Content_Types].xml", content_types_xml().into_bytes());
+        parts.insert(
+            "_rels/.rels",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"ppt/presentation.xml\"/></Relationships>\n"
+            )
+            .into_bytes(),
+        );
+        parts.insert("ppt/presentation.xml", presentation_xml().into_bytes());
+        parts.insert(
+            "ppt/_rels/presentation.xml.rels",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"slideMasters/slideMaster1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide1.xml\"/></Relationships>\n"
+            )
+            .into_bytes(),
+        );
+        parts.insert(THEME_PART, theme_xml().into_bytes());
+        parts.insert(MASTER_PART, master_xml().into_bytes());
+        parts.insert(
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout2.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme\" Target=\"../theme/theme1.xml\"/></Relationships>\n"
+            )
+            .into_bytes(),
+        );
+        parts.insert(LAYOUT1_PART, layout1_xml().into_bytes());
+        parts.insert(LAYOUT2_PART, layout2_xml().into_bytes());
+        let layout_rels = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster\" Target=\"../slideMasters/slideMaster1.xml\"/></Relationships>\n"
+        );
+        parts.insert(
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            layout_rels.clone().into_bytes(),
+        );
+        parts.insert(
+            "ppt/slideLayouts/_rels/slideLayout2.xml.rels",
+            layout_rels.into_bytes(),
+        );
+        parts.insert(SLIDE_PART, slide_xml().into_bytes());
+        parts.insert(
+            SLIDE_RELS_PART,
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{REL_NS}\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout\" Target=\"../slideLayouts/slideLayout1.xml\"/></Relationships>\n"
+            )
+            .into_bytes(),
+        );
+
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in parts {
+            writer.start_file(name, options).expect("zip entry");
+            writer.write_all(&data).expect("zip write");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
+
+    pub fn read_part(bytes: &[u8], name: &str) -> String {
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).expect("zip open");
+        let mut file = archive.by_name(name).expect("zip part exists");
+        let mut out = String::new();
+        file.read_to_string(&mut out).expect("utf-8 part");
+        out
+    }
+}
+
+#[test]
+fn save_reopen_reapply_layout_round_trip_preserves_structured_text() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let document = match open(fixture::bytes()) {
+        OpenOutcome::Editable(document) => document,
+        OpenOutcome::ReadOnly(read_only) => {
+            panic!("fixture must be editable: {:?}", read_only.reasons())
+        }
+    };
+    let initial = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("initial title resolution");
+    assert_eq!(initial.geometry, fixture::LAYOUT1_TITLE);
+    assert_eq!(initial.geometry_source, ResolutionSource::LayoutPlaceholder);
+    assert_eq!(initial.fonts.latin, "Aptos Display");
+    assert_eq!(initial.font_source, ResolutionSource::ThemeDefault);
+    assert_eq!(initial.color.to_rgb(), RgbColor::new(255, 0, 0));
+    assert_eq!(initial.color_source, ResolutionSource::SlideElement);
+
+    // Save and reopen the package before mutating anything.
+    let saved = document.to_bytes().expect("first save");
+    let mut reopened = match open(saved) {
+        OpenOutcome::Editable(document) => document,
+        OpenOutcome::ReadOnly(read_only) => {
+            panic!(
+                "saved package must reopen editable: {:?}",
+                read_only.reasons()
+            )
+        }
+    };
+
+    let new_title = geometry(400, 170, 700, 160);
+    let new_master_body = geometry(120, 420, 980, 620);
+    let new_layout_body = geometry(320, 480, 780, 560);
+    reopened
+        .set_theme_color(
+            fixture::THEME_PART,
+            ThemeColorSlot::Accent1,
+            RgbColor::new(0x12, 0x34, 0x56),
+        )
+        .expect("theme color persisted");
+    reopened
+        .set_theme_font_family(
+            fixture::THEME_PART,
+            FontRole::Major,
+            FontScript::Latin,
+            "Georgia",
+        )
+        .expect("theme Latin font persisted");
+    reopened
+        .set_theme_font_family(
+            fixture::THEME_PART,
+            FontRole::Major,
+            FontScript::EastAsian,
+            "SimSun",
+        )
+        .expect("theme EA font persisted");
+    reopened
+        .set_placeholder_geometry(
+            fixture::LAYOUT2_PART,
+            PlaceholderRef::by_kind(PlaceholderKind::Title),
+            new_title,
+        )
+        .expect("layout placeholder geometry persisted");
+    reopened
+        .set_placeholder_geometry(
+            fixture::MASTER_PART,
+            PlaceholderRef::by_kind(PlaceholderKind::Body),
+            new_master_body,
+        )
+        .expect("master placeholder geometry persisted");
+    reopened
+        .set_placeholder_geometry(
+            fixture::LAYOUT2_PART,
+            PlaceholderRef::by_kind(PlaceholderKind::Body),
+            new_layout_body,
+        )
+        .expect("layout body placeholder geometry persisted");
+
+    reopened
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply layout 2");
+
+    let title = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title after reapply");
+    assert_eq!(title.geometry, new_title);
+    assert_eq!(title.geometry_source, ResolutionSource::LayoutPlaceholder);
+    assert_eq!(title.fonts.latin, "Georgia");
+    assert_eq!(title.fonts.east_asian, "SimSun");
+    assert_eq!(title.font_source, ResolutionSource::ThemeDefault);
+    assert_eq!(title.color.to_rgb(), RgbColor::new(255, 0, 0));
+    assert_eq!(title.color_source, ResolutionSource::SlideElement);
+    assert!(title.bold);
+    assert_eq!(title.bold_source, ResolutionSource::SlideElement);
+    assert_eq!(title.size_hundredths_pt, Some(3200));
+    let body = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("body after reapply");
+    assert_eq!(body.geometry, fixture::LOCAL_BODY);
+    assert_eq!(body.geometry_source, ResolutionSource::SlideElement);
+
+    let snapshot = reopened.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(snapshot.slides[0].shapes[1].paragraphs[0].text, "Body 文本");
+    let materialized = &snapshot.slides[0].shapes[2];
+    assert_eq!(
+        materialized.placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Subtitle),
+            idx: Some(2)
+        })
+    );
+    assert_eq!(materialized.paragraphs[0].text, "");
+    assert!(materialized.paragraphs[0].editable);
+
+    // Save the mutated deck and reopen it again: all edits and structural
+    // elements must survive the package round-trip.
+    let saved_again = reopened.to_bytes().expect("second save");
+    let final_document = match open(saved_again.clone()) {
+        OpenOutcome::Editable(document) => document,
+        OpenOutcome::ReadOnly(read_only) => {
+            panic!(
+                "second save must reopen editable: {:?}",
+                read_only.reasons()
+            )
+        }
+    };
+    let final_title = final_document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("persisted title");
+    assert_eq!(final_title.geometry, new_title);
+    assert_eq!(
+        final_title.geometry_source,
+        ResolutionSource::LayoutPlaceholder
+    );
+    assert_eq!(final_title.fonts.latin, "Georgia");
+    assert_eq!(final_title.fonts.east_asian, "SimSun");
+    assert_eq!(final_title.color.to_rgb(), RgbColor::new(255, 0, 0));
+    assert_eq!(final_title.color_source, ResolutionSource::SlideElement);
+    let final_body = final_document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(3))
+        .expect("persisted body");
+    assert_eq!(final_body.geometry, fixture::LOCAL_BODY);
+    assert_eq!(final_body.geometry_source, ResolutionSource::SlideElement);
+    let final_snapshot = final_document.snapshot();
+    assert_eq!(final_snapshot.slides[0].shapes.len(), 3);
+    assert_eq!(
+        final_snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(
+        final_snapshot.slides[0].shapes[1].paragraphs[0].text,
+        "Body 文本"
+    );
+    assert_eq!(
+        final_snapshot.slides[0].shapes[2].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Subtitle),
+            idx: Some(2)
+        })
+    );
+    let engine = final_document
+        .inheritance_engine()
+        .expect("engine from reopened package");
+    let master = engine.master(MasterId(1)).expect("master 1");
+    let master_body = master
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.kind == PlaceholderKind::Body)
+        .expect("master body placeholder");
+    assert_eq!(master_body.geometry, new_master_body);
+    let layout_two = engine.layout(LayoutId(2)).expect("layout 2");
+    let layout_body = layout_two
+        .placeholders
+        .iter()
+        .find(|placeholder| placeholder.kind == PlaceholderKind::Body)
+        .expect("layout body placeholder");
+    assert_eq!(layout_body.geometry, Some(new_layout_body));
+
+    // Inspect the saved OOXML parts directly: structured placeholder shapes
+    // only (no p:pic/whole-page image), local overrides intact, updated theme/
+    // master/layout values present and the slide layout link rewritten.
+    let slide_xml = fixture::read_part(&saved_again, fixture::SLIDE_PART);
+    assert!(!slide_xml.contains("<p:pic"));
+    assert!(slide_xml.contains("Hello 世界"));
+    assert!(slide_xml.contains("Body 文本"));
+    assert!(slide_xml.contains("<a:srgbClr val=\"FF0000\"/>"));
+    assert!(slide_xml.contains("b=\"1\""));
+    assert!(slide_xml.contains("x=\"999\" y=\"888\""));
+    assert!(slide_xml.contains("<p:ph type=\"subTitle\" idx=\"2\"/>"));
+    let rels_xml = fixture::read_part(&saved_again, fixture::SLIDE_RELS_PART);
+    assert!(rels_xml.contains("Target=\"../slideLayouts/slideLayout2.xml\""));
+    let theme_xml = fixture::read_part(&saved_again, fixture::THEME_PART);
+    assert!(theme_xml.contains("<a:accent1><a:srgbClr val=\"123456\"/></a:accent1>"));
+    assert!(theme_xml.contains("<a:latin typeface=\"Georgia\"/>"));
+    assert!(theme_xml.contains("<a:ea typeface=\"SimSun\"/>"));
+    let layout2_xml = fixture::read_part(&saved_again, fixture::LAYOUT2_PART);
+    assert!(layout2_xml.contains("x=\"400\" y=\"170\""));
+    assert!(layout2_xml.contains("x=\"320\" y=\"480\""));
+    let master_xml = fixture::read_part(&saved_again, fixture::MASTER_PART);
+    assert!(master_xml.contains("x=\"120\" y=\"420\""));
+
+    // Reopen once more and reapply the original layout: text, local overrides
+    // and structured elements are still preserved.
+    let mut second_reopen = match open(final_document.to_bytes().expect("third save")) {
+        OpenOutcome::Editable(document) => document,
+        OpenOutcome::ReadOnly(read_only) => {
+            panic!("third save must reopen editable: {:?}", read_only.reasons())
+        }
+    };
+    second_reopen
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply original layout");
+    let after_back = second_reopen.snapshot();
+    assert_eq!(after_back.slides[0].shapes.len(), 3);
+    assert_eq!(
+        after_back.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(
+        after_back.slides[0].shapes[1].paragraphs[0].text,
+        "Body 文本"
+    );
+    let saved_back = second_reopen.to_bytes().expect("save after reapply back");
+    assert!(fixture::read_part(&saved_back, fixture::SLIDE_RELS_PART)
+        .contains("Target=\"../slideLayouts/slideLayout1.xml\""));
+    let slide_back = fixture::read_part(&saved_back, fixture::SLIDE_PART);
+    assert!(!slide_back.contains("<p:pic"));
+    assert!(slide_back.contains("Hello 世界"));
+    assert!(slide_back.contains("<a:srgbClr val=\"FF0000\"/>"));
+    assert!(slide_back.contains("x=\"999\" y=\"888\""));
 }

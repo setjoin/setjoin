@@ -150,6 +150,8 @@ pub enum DiagnosticCode {
     InvalidGeometry,
     InvalidColor,
     InvalidFont,
+    MissingFont,
+    TextOverflow,
     InvalidTextStyle,
     InvalidTheme,
 }
@@ -179,6 +181,8 @@ impl DiagnosticCode {
             Self::InvalidGeometry => "invalid-geometry",
             Self::InvalidColor => "invalid-color",
             Self::InvalidFont => "invalid-font",
+            Self::MissingFont => "missing-font",
+            Self::TextOverflow => "text-overflow",
             Self::InvalidTextStyle => "invalid-text-style",
             Self::InvalidTheme => "invalid-theme",
         }
@@ -216,7 +220,7 @@ impl fmt::Display for Diagnostic {
 
 impl std::error::Error for Diagnostic {}
 
-fn diag(code: DiagnosticCode, detail: impl Into<String>) -> Diagnostic {
+pub(crate) fn diag(code: DiagnosticCode, detail: impl Into<String>) -> Diagnostic {
     Diagnostic::new(code, detail)
 }
 
@@ -380,20 +384,38 @@ impl From<RgbColor> for ResolvedColor {
 
 /// One ordered DrawingML color transform. Values are in thousandths of a
 /// percent (`0..=100_000`).
+///
+/// Semantics follow ECMA-376 Part 1 DrawingML:
+///
+/// * `a:tint` (`Tint`): linear blend toward white. `100_000` leaves the base
+///   color unchanged (100% of the input color) and `0` yields white.
+/// * `a:shade` (`Shade`): linear scale toward black. `100_000` leaves the base
+///   color unchanged and `0` yields black.
+/// * `a:alpha` (`Alpha`): sets opacity directly to the specified percentage
+///   (`0` transparent, `100_000` fully opaque), replacing earlier alpha rather
+///   than scaling it.
+/// * `a:alphaMod` (`AlphaMod`): multiplicatively scales the current opacity
+///   (`0` transparent, `100_000` unchanged).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ColorTransform {
-    /// Linear blend toward white (`0` = unchanged, `100_000` = white).
+    /// Linear blend toward white (`0` = white, `100_000` = unchanged).
     Tint(u32),
     /// Linear scale toward black (`0` = black, `100_000` = unchanged).
     Shade(u32),
-    /// Multiplicative alpha scale (`0` = transparent, `100_000` = unchanged).
+    /// Direct opacity (`0` = transparent, `100_000` = fully opaque). Mirrors
+    /// ECMA-376 `a:alpha`.
     Alpha(u32),
+    /// Multiplicative opacity scale (`0` = transparent, `100_000` = unchanged).
+    /// Mirrors ECMA-376 `a:alphaMod`.
+    AlphaMod(u32),
 }
 
 impl ColorTransform {
     pub const fn raw(self) -> u32 {
         match self {
-            Self::Tint(value) | Self::Shade(value) | Self::Alpha(value) => value,
+            Self::Tint(value) | Self::Shade(value) | Self::Alpha(value) | Self::AlphaMod(value) => {
+                value
+            }
         }
     }
 
@@ -402,6 +424,7 @@ impl ColorTransform {
             Self::Tint(_) => "tint",
             Self::Shade(_) => "shade",
             Self::Alpha(_) => "alpha",
+            Self::AlphaMod(_) => "alphaMod",
         }
     }
 
@@ -545,6 +568,10 @@ impl ColorRef {
 
     pub fn alpha(self, value: u32) -> Self {
         self.with_transform(ColorTransform::Alpha(value))
+    }
+
+    pub fn alpha_mod(self, value: u32) -> Self {
+        self.with_transform(ColorTransform::AlphaMod(value))
     }
 }
 
@@ -757,6 +784,48 @@ impl FontChoice {
     }
 }
 
+/// Independent per-script font overrides. Each unset script continues to
+/// inherit from the parent layout, master, master default style or theme.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FontOverride {
+    pub latin: Option<FontChoice>,
+    pub east_asian: Option<FontChoice>,
+    pub complex_script: Option<FontChoice>,
+}
+
+impl FontOverride {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_latin(mut self, font: FontChoice) -> Self {
+        self.latin = Some(font);
+        self
+    }
+
+    pub fn with_east_asian(mut self, font: FontChoice) -> Self {
+        self.east_asian = Some(font);
+        self
+    }
+
+    pub fn with_complex_script(mut self, font: FontChoice) -> Self {
+        self.complex_script = Some(font);
+        self
+    }
+
+    pub fn get(&self, script: FontScript) -> Option<&FontChoice> {
+        match script {
+            FontScript::Latin => self.latin.as_ref(),
+            FontScript::EastAsian => self.east_asian.as_ref(),
+            FontScript::ComplexScript => self.complex_script.as_ref(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.latin.is_none() && self.east_asian.is_none() && self.complex_script.is_none()
+    }
+}
+
 fn validate_text_identifier(kind: &str, value: &str, max_chars: usize) -> Result<(), String> {
     if value.is_empty() {
         return Err(format!("{kind} is empty"));
@@ -773,7 +842,7 @@ fn validate_text_identifier(kind: &str, value: &str, max_chars: usize) -> Result
     Ok(())
 }
 
-fn validate_font_family(family: &str) -> Result<(), String> {
+pub(crate) fn validate_font_family(family: &str) -> Result<(), String> {
     validate_text_identifier("font family", family, 128)
 }
 
@@ -886,16 +955,29 @@ fn apply_color_transform(color: ResolvedColor, transform: ColorTransform) -> Res
             alpha: color.alpha,
         },
         ColorTransform::Alpha(value) => ResolvedColor {
+            alpha: alpha_channel(value),
+            ..color
+        },
+        ColorTransform::AlphaMod(value) => ResolvedColor {
             alpha: scale_channel(color.alpha, value),
             ..color
         },
     }
 }
 
+/// ECMA-376 `a:tint`: `100_000` is unchanged and `0` is white.
 fn tint_channel(channel: u8, value: u32) -> u8 {
-    let base = u32::from(channel);
-    let numerator = base * (MAX_TRANSFORM_VALUE - value) + 255 * value;
-    ((numerator + MAX_TRANSFORM_VALUE / 2) / MAX_TRANSFORM_VALUE) as u8
+    let base = u64::from(channel);
+    let numerator = base * u64::from(value)
+        + 255 * u64::from(MAX_TRANSFORM_VALUE - value)
+        + u64::from(MAX_TRANSFORM_VALUE / 2);
+    (numerator / u64::from(MAX_TRANSFORM_VALUE)) as u8
+}
+
+/// ECMA-376 `a:alpha`: sets opacity directly from a percentage.
+fn alpha_channel(value: u32) -> u8 {
+    let numerator = value * 255 + MAX_TRANSFORM_VALUE / 2;
+    (numerator / MAX_TRANSFORM_VALUE) as u8
 }
 
 fn scale_channel(channel: u8, value: u32) -> u8 {
@@ -944,7 +1026,11 @@ impl TextStyleSlot {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TextStyle {
     pub color: Option<ColorRef>,
+    /// Convenience override applied to all three scripts at this level. A
+    /// per-script entry in [`TextStyle::font_overrides`] wins for its script.
     pub font: Option<FontChoice>,
+    /// Independent Latin / East Asian / Complex Script overrides.
+    pub font_overrides: FontOverride,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
     pub size_hundredths_pt: Option<u32>,
@@ -963,6 +1049,32 @@ impl TextStyle {
     pub fn with_font(mut self, font: FontChoice) -> Self {
         self.font = Some(font);
         self
+    }
+
+    pub fn with_font_overrides(mut self, overrides: FontOverride) -> Self {
+        self.font_overrides = overrides;
+        self
+    }
+
+    pub fn with_latin_font(mut self, font: FontChoice) -> Self {
+        self.font_overrides.latin = Some(font);
+        self
+    }
+
+    pub fn with_east_asian_font(mut self, font: FontChoice) -> Self {
+        self.font_overrides.east_asian = Some(font);
+        self
+    }
+
+    pub fn with_complex_script_font(mut self, font: FontChoice) -> Self {
+        self.font_overrides.complex_script = Some(font);
+        self
+    }
+
+    /// The font choice this style explicitly sets for `script`, preferring a
+    /// per-script override over the all-script convenience field.
+    pub fn font_for_script(&self, script: FontScript) -> Option<&FontChoice> {
+        self.font_overrides.get(script).or(self.font.as_ref())
     }
 
     pub fn with_bold(mut self, bold: bool) -> Self {
@@ -1258,6 +1370,26 @@ impl SlideElement {
         self
     }
 
+    pub fn with_font_overrides(mut self, overrides: FontOverride) -> Self {
+        self.text_style.font_overrides = overrides;
+        self
+    }
+
+    pub fn with_latin_font(mut self, font: FontChoice) -> Self {
+        self.text_style.font_overrides.latin = Some(font);
+        self
+    }
+
+    pub fn with_east_asian_font(mut self, font: FontChoice) -> Self {
+        self.text_style.font_overrides.east_asian = Some(font);
+        self
+    }
+
+    pub fn with_complex_script_font(mut self, font: FontChoice) -> Self {
+        self.text_style.font_overrides.complex_script = Some(font);
+        self
+    }
+
     pub fn with_hidden(mut self, hidden: bool) -> Self {
         self.hidden = Some(hidden);
         self
@@ -1352,7 +1484,8 @@ pub struct ResolvedFont {
     pub source: ResolutionSource,
 }
 
-/// Effective font families for all three scripts from one font choice.
+/// Effective font families for all three scripts after independent per-script
+/// cascade resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedFontSet {
     pub latin: String,
@@ -1366,6 +1499,32 @@ impl ResolvedFontSet {
             FontScript::Latin => &self.latin,
             FontScript::EastAsian => &self.east_asian,
             FontScript::ComplexScript => &self.complex_script,
+        }
+    }
+}
+
+/// Per-script provenance for a resolved font set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontSources {
+    pub latin: ResolutionSource,
+    pub east_asian: ResolutionSource,
+    pub complex_script: ResolutionSource,
+}
+
+impl FontSources {
+    pub const fn get(self, script: FontScript) -> ResolutionSource {
+        match script {
+            FontScript::Latin => self.latin,
+            FontScript::EastAsian => self.east_asian,
+            FontScript::ComplexScript => self.complex_script,
+        }
+    }
+
+    pub const fn uniform(source: ResolutionSource) -> Self {
+        Self {
+            latin: source,
+            east_asian: source,
+            complex_script: source,
         }
     }
 }
@@ -1393,7 +1552,11 @@ pub struct ResolvedElement {
     pub color: ResolvedColor,
     pub color_source: ResolutionSource,
     pub fonts: ResolvedFontSet,
+    /// Source for the Latin script, kept for compatibility with the original
+    /// single-source API. Use `font_sources` for per-script provenance.
     pub font_source: ResolutionSource,
+    /// Per-script provenance for the independent font cascade.
+    pub font_sources: FontSources,
     pub geometry: Geometry,
     pub geometry_source: ResolutionSource,
     pub visible: bool,
@@ -1740,7 +1903,7 @@ impl InheritanceEngine {
         script: FontScript,
     ) -> Result<ResolvedFont, Diagnostic> {
         let context = self.element_context(slide, element)?;
-        let (choice, source) = resolve_font_chain(&context);
+        let (choice, source) = resolve_font_chain(&context, script);
         let family = resolve_font_family(context.chain.theme, &choice, script)?;
         Ok(ResolvedFont {
             family,
@@ -1817,8 +1980,7 @@ impl InheritanceEngine {
     ) -> Result<ResolvedElement, Diagnostic> {
         let context = self.element_context(slide, element)?;
         let (color, color_source) = resolve_color_chain(&context)?;
-        let (font_choice, font_source) = resolve_font_chain(&context);
-        let fonts = resolve_font_set(context.chain.theme, &font_choice)?;
+        let (fonts, font_sources) = resolve_font_set(context.chain.theme, &context)?;
         let geometry = resolve_geometry_chain(&context, slide, element)?;
         let visibility = resolve_visibility_chain(&context);
         let slot = context.style_slot();
@@ -1862,7 +2024,8 @@ impl InheritanceEngine {
             color,
             color_source,
             fonts,
-            font_source,
+            font_source: font_sources.latin,
+            font_sources,
             geometry: geometry.geometry,
             geometry_source: geometry.source,
             visible: visibility.visible,
@@ -2007,23 +2170,26 @@ fn resolve_color_chain(
     }
 }
 
-fn resolve_font_chain(context: &ElementContext<'_>) -> (FontChoice, ResolutionSource) {
+fn resolve_font_chain(
+    context: &ElementContext<'_>,
+    script: FontScript,
+) -> (FontChoice, ResolutionSource) {
     let candidate = context
         .element
         .text_style
-        .font
-        .clone()
+        .font_for_script(script)
+        .cloned()
         .map(|font| (font, ResolutionSource::SlideElement))
         .or_else(|| {
             context
                 .layout_placeholder
-                .and_then(|placeholder| placeholder.text_style.font.clone())
+                .and_then(|placeholder| placeholder.text_style.font_for_script(script).cloned())
                 .map(|font| (font, ResolutionSource::LayoutPlaceholder))
         })
         .or_else(|| {
             context
                 .master_placeholder
-                .and_then(|placeholder| placeholder.text_style.font.clone())
+                .and_then(|placeholder| placeholder.text_style.font_for_script(script).cloned())
                 .map(|font| (font, ResolutionSource::MasterPlaceholder))
         })
         .or_else(|| {
@@ -2032,8 +2198,8 @@ fn resolve_font_chain(context: &ElementContext<'_>) -> (FontChoice, ResolutionSo
                 .master
                 .default_text_styles
                 .get(context.style_slot())
-                .font
-                .clone()
+                .font_for_script(script)
+                .cloned()
                 .map(|font| (font, ResolutionSource::MasterDefaultStyle))
         });
     match candidate {
@@ -2065,12 +2231,29 @@ fn resolve_font_family(
     }
 }
 
-fn resolve_font_set(theme: &Theme, choice: &FontChoice) -> Result<ResolvedFontSet, Diagnostic> {
-    Ok(ResolvedFontSet {
-        latin: resolve_font_family(theme, choice, FontScript::Latin)?,
-        east_asian: resolve_font_family(theme, choice, FontScript::EastAsian)?,
-        complex_script: resolve_font_family(theme, choice, FontScript::ComplexScript)?,
-    })
+fn resolve_font_set(
+    theme: &Theme,
+    context: &ElementContext<'_>,
+) -> Result<(ResolvedFontSet, FontSources), Diagnostic> {
+    let latin_choice = resolve_font_chain(context, FontScript::Latin);
+    let east_asian_choice = resolve_font_chain(context, FontScript::EastAsian);
+    let complex_script_choice = resolve_font_chain(context, FontScript::ComplexScript);
+    let latin = resolve_font_family(theme, &latin_choice.0, FontScript::Latin)?;
+    let east_asian = resolve_font_family(theme, &east_asian_choice.0, FontScript::EastAsian)?;
+    let complex_script =
+        resolve_font_family(theme, &complex_script_choice.0, FontScript::ComplexScript)?;
+    Ok((
+        ResolvedFontSet {
+            latin,
+            east_asian,
+            complex_script,
+        },
+        FontSources {
+            latin: latin_choice.1,
+            east_asian: east_asian_choice.1,
+            complex_script: complex_script_choice.1,
+        },
+    ))
 }
 
 fn resolve_geometry_chain(
@@ -2378,12 +2561,23 @@ fn text_style_diagnostics(style: &TextStyle, context: &str) -> Vec<Diagnostic> {
     if let Some(color) = &style.color {
         diagnostics.extend(color_ref_diagnostics(color, context));
     }
-    if let Some(FontChoice::Named(family)) = &style.font {
-        if let Err(detail) = validate_font_family(family) {
-            diagnostics.push(diag(
-                DiagnosticCode::InvalidFont,
-                format!("{context}: named font family {family:?} is invalid: {detail}"),
-            ));
+    let mut font_choices: Vec<(&str, &FontChoice)> = Vec::new();
+    if let Some(font) = &style.font {
+        font_choices.push(("all", font));
+    }
+    for script in FontScript::ALL {
+        if let Some(font) = style.font_overrides.get(script) {
+            font_choices.push((script.as_str(), font));
+        }
+    }
+    for (label, choice) in font_choices {
+        if let FontChoice::Named(family) = choice {
+            if let Err(detail) = validate_font_family(family) {
+                diagnostics.push(diag(
+                    DiagnosticCode::InvalidFont,
+                    format!("{context}: named {label} font family {family:?} is invalid: {detail}"),
+                ));
+            }
         }
     }
     if style.size_hundredths_pt == Some(0) {
@@ -2514,7 +2708,7 @@ mod tests {
         let tinted = theme
             .resolve_color(&ColorRef::from_rgb(base).tint(40_000))
             .expect("valid tint");
-        assert_eq!(tinted, ResolvedColor::new(162, 132, 222, 255));
+        assert_eq!(tinted, ResolvedColor::new(193, 173, 233, 255));
         let shaded = theme
             .resolve_color(&ColorRef::from_rgb(base).shade(50_000))
             .expect("valid shade");

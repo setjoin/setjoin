@@ -76,6 +76,8 @@
 
 mod archive;
 mod document;
+pub mod master_layout;
+mod master_package;
 pub mod master_theme;
 mod model;
 mod ooxml;
