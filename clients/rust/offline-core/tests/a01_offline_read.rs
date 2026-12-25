@@ -607,7 +607,7 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
 
     // Revoked offline license fails closed even on an unlocked session.
     reopened
-        .a01_set_offline_license(&owner_b, "8", now + 30 * DAY_MS, true, now)
+        .a01_set_offline_license(&owner_b, "8", now + 30 * DAY_MS, true, now + 1)
         .unwrap();
     assert!(session.is_unlocked());
     let revoked = session.search("预算", 50, 0, now).unwrap();
@@ -628,7 +628,7 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
 
     // Expired offline license (time advances past persisted expiry) fails closed.
     reopened
-        .a01_set_offline_license(&owner_b, "8", now + 1_000, false, now)
+        .a01_set_offline_license(&owner_b, "8", now + 1_000, false, now + 2)
         .unwrap();
     assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
     let expired = session.search("预算", 50, 0, now + 2_000).unwrap();
@@ -640,7 +640,7 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
 
     // Restore B's license for the wipe-isolation and identity checks.
     reopened
-        .a01_set_offline_license(&owner_b, "8", now + 30 * DAY_MS, false, now)
+        .a01_set_offline_license(&owner_b, "8", now + 30 * DAY_MS, false, now + 3)
         .unwrap();
     assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
     let before_wipe = session.search("预算", 50, 0, now).unwrap();
@@ -831,6 +831,90 @@ fn non_positive_clock_fails_closed_even_with_future_license() {
         assert!(body.subject.is_none());
         assert!(body.body.is_none());
     }
+}
+
+#[test]
+fn license_upserts_fence_on_updated_at_and_fail_closed_on_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 1_500i64;
+    let core = open_core(&dir, "a01-pass-license-fence");
+    let owner = core
+        .a01_register_owner(&A01OwnerRecord::new(
+            ORIGIN,
+            1,
+            "7",
+            "fence@example.test",
+            1_000,
+            now,
+        ))
+        .unwrap();
+    let inbox = "inbox-7";
+    core.a01_put_mailbox(&A01MailboxRecord::new(
+        owner.as_str(),
+        "7",
+        inbox,
+        "inbox",
+    ))
+    .unwrap();
+    let mut status = A01SyncStatusRecord::new(owner.as_str(), "7", inbox, "inbox", Some(now));
+    status.last_complete_at = Some(now);
+    status.window_days = 30;
+    status.updated_at = now;
+    core.a01_set_sync_status(&status).unwrap();
+    cached_inbox_message(
+        &core,
+        &owner,
+        "7",
+        inbox,
+        "m1",
+        "离线预算",
+        "sender@example.test",
+        "摘要",
+        "离线预算正文",
+        1_000,
+    );
+
+    let expires_at = now + 100_000;
+    // Persist a revocation at updated_at=2000.
+    core.a01_set_offline_license(&owner, "7", expires_at, true, 2_000)
+        .unwrap();
+    let mut session = A01Session::open(core.clone(), owner.as_str(), "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::LicenseRevoked);
+    assert!(!session.is_unlocked());
+    let denied = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(denied.access, A01AccessState::LicenseRevoked);
+    assert_eq!(denied.state, A01SearchState::Denied);
+    assert!(denied.hits.is_empty());
+
+    // A delayed older grant (updated_at=1000) is ignored completely.
+    core.a01_set_offline_license(&owner, "7", expires_at, false, 1_000)
+        .unwrap();
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::LicenseRevoked);
+    assert!(!session.is_unlocked());
+    let denied_older = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(denied_older.access, A01AccessState::LicenseRevoked);
+    assert_eq!(denied_older.state, A01SearchState::Denied);
+    assert!(denied_older.hits.is_empty());
+
+    // A same-timestamp grant (updated_at=2000) must fail closed and keep revoked=1.
+    core.a01_set_offline_license(&owner, "7", expires_at, false, 2_000)
+        .unwrap();
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::LicenseRevoked);
+    assert!(!session.is_unlocked());
+    let denied_tie = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(denied_tie.access, A01AccessState::LicenseRevoked);
+    assert_eq!(denied_tie.state, A01SearchState::Denied);
+    assert!(denied_tie.hits.is_empty());
+
+    // A strictly newer grant (updated_at=3000) updates and restores access.
+    core.a01_set_offline_license(&owner, "7", expires_at, false, 3_000)
+        .unwrap();
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    assert!(session.is_unlocked());
+    let restored = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(restored.access, A01AccessState::Allowed);
+    assert_eq!(restored.state, A01SearchState::Hits);
+    assert_eq!(restored.hits.len(), 1);
 }
 
 fn legacy_v3_tables(db: &Connection) {

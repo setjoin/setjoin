@@ -693,7 +693,10 @@ impl OfflineCore {
                  ON CONFLICT(owner_id, account_id) DO UPDATE SET
                    expires_at = excluded.expires_at,
                    revoked = excluded.revoked,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE excluded.updated_at > a01_offline_licenses.updated_at
+                    OR (excluded.updated_at = a01_offline_licenses.updated_at
+                        AND excluded.revoked >= a01_offline_licenses.revoked)",
                 params![
                     owner_id,
                     account_id,
@@ -753,10 +756,16 @@ impl OfflineCore {
                    last_complete_at = excluded.last_complete_at,
                    window_start_at = excluded.window_start_at,
                    window_days = excluded.window_days,
-                   incomplete = excluded.incomplete,
+                   incomplete = CASE
+                     WHEN excluded.updated_at = a01_sync_status.updated_at
+                       AND a01_sync_status.incomplete = 1
+                     THEN 1
+                     ELSE excluded.incomplete
+                   END,
                    running = excluded.running,
                    last_error = excluded.last_error,
-                   updated_at = excluded.updated_at",
+                   updated_at = excluded.updated_at
+                 WHERE excluded.updated_at >= a01_sync_status.updated_at",
                 params![
                     status.owner_id,
                     status.account_id,
