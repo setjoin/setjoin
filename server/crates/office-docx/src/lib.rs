@@ -96,14 +96,16 @@
 //! edit/read-only contract (header/footer parts, section-break paragraphs and
 //! manual page breaks in DOCX remain read-only for edits).
 //!
-//! # Mail merge (B09 / #1026)
+//! # Mail merge (B09 / #1026, B10 / #1131)
 //!
 //! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
 //! placeholder mapping and isolated per-recipient previews with provenance
 //! (explicit encoding, SHA-256 content version, selected worksheet), leading
 //! zero/date preservation, strict per-row diagnostics and fail-closed formula
-//! status. It has no UI wiring, outbound email, SMTP or runtime integration;
-//! native Excel/Word LTSC 2024 comparison remains unverified.
+//! status (B09), plus per-recipient independent DOCX, `CleanCopy` PDF and
+//! protected editable draft generation with surgical failed-row-only retries
+//! (B10). It has no UI wiring, outbound email, SMTP or runtime integration;
+//! native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
 //!
 //! # Contract PDF export (B08 / #1072)
 //!
@@ -142,9 +144,13 @@ pub use export_pdf::{
     PdfHyperlink, PdfMarkupMode, PdfPageSelection,
 };
 pub use mail_merge::{
-    parse_csv, parse_xlsx, CsvOptions, DataSourceFormat, DataTable, DataVersion, FieldMapping,
-    FormulaPolicy, FormulaStatus, MailMergeError, MergeMapping, PreviewOutcome, RecipientPreview,
-    RowDiagnostic, SourceEncoding, XlsxOptions,
+    apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, parse_csv,
+    parse_xlsx, retry_failed_rows, BatchConfigError, BatchError, BatchGenerationConfig,
+    BatchOutputLimits, BatchRowError, BatchRowResult, BatchRowStatus, CsvOptions, DataSourceFormat,
+    DataTable, DataVersion, DraftUserEdit, FieldMapping, FormulaPolicy, FormulaStatus,
+    GeneratedArtifact, GeneratedRecipientItem, MailMergeAttachment, MailMergeAttachmentSpec,
+    MailMergeBatchResult, MailMergeDraft, MailMergeError, MailMergeTemplate, MergeMapping,
+    PreviewOutcome, RecipientPreview, RowDiagnostic, SourceEncoding, XlsxOptions,
 };
 pub use model::{Paragraph, ParagraphFormat, Run, RunDraft, RunFonts, RunFormat, RunStyle};
 
