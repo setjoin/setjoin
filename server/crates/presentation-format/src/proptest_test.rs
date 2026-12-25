@@ -375,8 +375,10 @@ proptest! {
                 | SlideshowOp::Reconnect { display, primary } => {
                     let id = DisplayId(u64::from(*display));
                     attach_display = Some(id);
-                    if *primary && !attached_before.contains(&id) && primary_before.is_some() {
-                        conflicting_attach = true;
+                    if attached_before.contains(&id) {
+                        conflicting_attach = *primary != (primary_before == Some(id));
+                    } else {
+                        conflicting_attach = *primary && primary_before.is_some();
                     }
                 }
                 SlideshowOp::Detach { display } => {

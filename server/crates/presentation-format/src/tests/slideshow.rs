@@ -1072,6 +1072,138 @@ fn p1_conflicting_primary_attach_retains_third_display_and_stays_shielded_until_
 }
 
 #[test]
+fn p1_audience_reattach_as_primary_stays_sticky_shielded_across_unrelated_events() {
+    for event in [
+        DisplayEvent::DisplayAttached {
+            display: A,
+            primary: true,
+        },
+        DisplayEvent::DisplayReconnected {
+            display: A,
+            primary: true,
+        },
+    ] {
+        let mut controller = new_controller();
+        let _ = enter_dual(&mut controller);
+
+        let conflict = controller.handle_display_event(event);
+        assert_eq!(
+            conflict.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(conflict.presenter_frames.is_empty());
+        assert!(conflict.audience_frames.iter().all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert_eq!(controller.display_topology().primary_display(), Some(P));
+        assert_no_canary(&conflict.audience_frames);
+
+        let attached_b = controller.handle_display_event(DisplayEvent::DisplayAttached {
+            display: B,
+            primary: false,
+        });
+        assert_eq!(
+            attached_b.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(attached_b.presenter_frames.is_empty());
+        assert!(attached_b
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert!(controller.display_topology().is_attached(B));
+        assert_no_canary(&attached_b.audience_frames);
+
+        let detached_b =
+            controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+        assert_eq!(
+            detached_b.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(detached_b.presenter_frames.is_empty());
+        assert!(detached_b
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert!(!controller.display_topology().is_attached(B));
+        assert_no_canary(&detached_b.audience_frames);
+    }
+}
+
+#[test]
+fn p1_primary_reattach_as_audience_stays_sticky_shielded_across_unrelated_events() {
+    for event in [
+        DisplayEvent::DisplayAttached {
+            display: P,
+            primary: false,
+        },
+        DisplayEvent::DisplayReconnected {
+            display: P,
+            primary: false,
+        },
+    ] {
+        let mut controller = new_controller();
+        let _ = enter_dual(&mut controller);
+
+        let conflict = controller.handle_display_event(event);
+        assert_eq!(
+            conflict.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(conflict.presenter_frames.is_empty());
+        assert!(conflict.audience_frames.iter().all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert_eq!(controller.display_topology().primary_display(), Some(P));
+        assert_no_canary(&conflict.audience_frames);
+
+        let attached_b = controller.handle_display_event(DisplayEvent::DisplayAttached {
+            display: B,
+            primary: false,
+        });
+        assert_eq!(
+            attached_b.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(attached_b.presenter_frames.is_empty());
+        assert!(attached_b
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert!(controller.display_topology().is_attached(B));
+        assert_no_canary(&attached_b.audience_frames);
+
+        let detached_b =
+            controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+        assert_eq!(
+            detached_b.layout,
+            OutputLayout::Shielded {
+                reason: ShieldReason::DisplayAmbiguity,
+            }
+        );
+        assert!(detached_b.presenter_frames.is_empty());
+        assert!(detached_b
+            .audience_frames
+            .iter()
+            .all(AudienceFrame::is_blank));
+        assert!(controller.display_topology().is_ambiguous_event());
+        assert!(!controller.display_topology().is_attached(B));
+        assert_no_canary(&detached_b.audience_frames);
+    }
+}
+
+#[test]
 fn reconnect_after_detach_shields_then_rebind_and_ambiguity_shields_all() {
     let mut controller = new_controller();
     let _ = enter_dual(&mut controller);

@@ -384,6 +384,12 @@ impl DisplayTopology {
             DisplayEvent::DisplayAttached { display, primary }
             | DisplayEvent::DisplayReconnected { display, primary } => {
                 if self.displays.contains(&display) {
+                    // Re-attaching an already-attached display with a primary
+                    // flag that contradicts its recorded role is a sticky
+                    // primary conflict, not a transient duplicate event.
+                    if primary != (self.primary == Some(display)) {
+                        self.conflicting_primaries.insert(display);
+                    }
                     false
                 } else {
                     self.displays.insert(display);
