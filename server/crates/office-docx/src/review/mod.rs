@@ -61,15 +61,13 @@
 //!   and done values are validated fail-closed.
 //! * Formatting changes carry the previous canonical inner `w:rPr`/`w:pPr`
 //!   snapshot in `w:rPrChange`/`w:pPrChange`; accepting keeps the current
-//!   formatting, rejecting restores the previous snapshot. A logical format
-//!   revision split across `w:ins`/`w:del` (or move) boundaries without an
-//!   intervening comment marker emits a fresh unique auxiliary `w:id` per
-//!   continuation run and re-merges those segments on parse, so accept/reject
-//!   still targets one logical revision. Comment start/end/reference markers
-//!   break continuation tracking, so distinct formatting revisions separated
-//!   by a comment marker keep separate ids and independent accept/reject
-//!   operations. Property snapshots enforce a 32-level nesting bound and a
-//!   64 KiB canonical byte cap.
+//!   formatting, rejecting restores the previous snapshot. Run-level
+//!   formatting changes maintain a strict 1-to-1 bijection with OOXML
+//!   `w:rPrChange` elements: each `FormatRun` keeps its exact `w:id` with no
+//!   continuation splitting or merging, and cannot span `w:ins`/`w:del`,
+//!   move, or comment anchor boundaries (apply separate format revisions per
+//!   run segment instead). Property snapshots enforce a 32-level nesting
+//!   bound and a 64 KiB canonical byte cap.
 //! * Move revisions pair `w:moveFrom`/`w:moveTo` with matching
 //!   `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` markers by
 //!   `w:name`; `w:moveFrom` uses `w:t` (not `w:delText`, which belongs only to

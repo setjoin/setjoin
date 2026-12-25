@@ -2635,27 +2635,53 @@ fn rpr_change_ids(document_xml: &str) -> Vec<&str> {
 }
 
 #[test]
-fn format_run_split_across_comment_marker_roundtrips_with_unique_ids() {
+fn format_run_spanning_comment_marker_fails_closed_and_per_segment_roundtrips() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
         .track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
         .expect("format run");
-    document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "inside", 0, 2, 4)
-        .expect("comment inside format range");
-    let fragments = document.to_ooxml_fragments().expect("serialize");
-    let ids = rpr_change_ids(&fragments.document_xml);
-    assert_eq!(ids.len(), 3, "format revision splits around the comment");
-    let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
+    let before = document.clone();
+    assert!(matches!(
+        document.add_comment(bob(2, "2026-12-23T09:01:00Z"), "inside", 0, 2, 4),
+        Err(ReviewError::InvalidFormatting(ref msg))
+            if msg.contains("cannot span revision or comment anchor boundaries")
+    ));
+    assert_eq!(document, before, "failed comment must leave doc unchanged");
+
+    // Reverse order: comment first, format spanning comment boundaries fails closed.
+    let mut comment_first = ReviewDocument::from_text("abcdef").expect("document");
+    comment_first
+        .add_comment(bob(4, "2026-12-23T09:01:00Z"), "inside", 0, 2, 4)
+        .expect("comment");
+    let before = comment_first.clone();
+    assert!(matches!(
+        comment_first.track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2026-12-23T09:00:00Z")),
+        Err(ReviewError::InvalidFormatting(ref msg))
+            if msg.contains("cannot span revision or comment anchor boundaries")
+    ));
     assert_eq!(
-        ids.len(),
-        unique.len(),
-        "split rPrChange ids must be unique"
+        comment_first, before,
+        "failed format must leave doc unchanged"
     );
+
+    // Explicit per-segment FormatRuns across comment boundaries round-trip 1-to-1.
+    comment_first
+        .track_run_format_change(0, 0, 2, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .expect("segment 1");
+    comment_first
+        .track_run_format_change(0, 2, 4, "<w:b/>", alice(2, "2026-12-23T09:00:00Z"))
+        .expect("segment 2");
+    comment_first
+        .track_run_format_change(0, 4, 6, "<w:b/>", alice(3, "2026-12-23T09:00:00Z"))
+        .expect("segment 3");
+    let fragments = comment_first.to_ooxml_fragments().expect("serialize");
+    let ids = rpr_change_ids(&fragments.document_xml);
+    assert_eq!(ids, vec!["1", "2", "3"], "exact 1-to-1 rPrChange ids");
     assert!(fragments.document_xml.contains(
         "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr><w:t xml:space=\"preserve\">ab</w:t></w:r>"
     ));
-    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse split format");
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse per-segment");
+    assert_eq!(parsed, comment_first);
     assert_eq!(parsed.revision_count(), 3);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
 
@@ -2674,8 +2700,8 @@ fn format_run_split_across_comment_marker_roundtrips_with_unique_ids() {
     let mut accepted = parsed;
     accepted.accept_revision(1).expect("accept first segment");
     assert_eq!(accepted.revision_count(), 2);
+    assert!(accepted.revision(2).is_some());
     assert!(accepted.revision(3).is_some());
-    assert!(accepted.revision(4).is_some());
 }
 
 #[test]
@@ -2709,7 +2735,7 @@ fn format_revisions_separated_by_comment_marker_stay_independent() {
 }
 
 #[test]
-fn format_run_split_across_insert_and_delete_roundtrips_with_unique_ids() {
+fn format_run_spanning_insert_or_delete_fails_closed_and_per_segment_roundtrips() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
         .track_insertion(0, 2, "XY", bob(1, "2026-12-23T09:00:00Z"))
@@ -2717,70 +2743,145 @@ fn format_run_split_across_insert_and_delete_roundtrips_with_unique_ids() {
     document
         .track_deletion(0, 0, 1, bob(2, "2026-12-23T09:01:00Z"))
         .expect("deletion");
+    let before = document.clone();
+    assert!(matches!(
+        document.track_run_format_change(0, 0, 8, "<w:i/>", bob(3, "2026-12-23T09:02:00Z")),
+        Err(ReviewError::InvalidFormatting(ref msg))
+            if msg.contains("cannot span revision or comment anchor boundaries")
+    ));
+    assert_eq!(document, before, "failed format must leave doc unchanged");
+
+    // Per-segment FormatRuns wholly inside/outside w:ins and w:del round-trip 1-to-1.
     document
-        .track_run_format_change(0, 0, 8, "<w:i/>", bob(3, "2026-12-23T09:02:00Z"))
-        .expect("format spanning insertion and deletion");
+        .track_run_format_change(0, 0, 1, "<w:i/>", bob(3, "2026-12-23T09:02:00Z"))
+        .expect("format inside deletion");
+    document
+        .track_run_format_change(0, 1, 2, "<w:i/>", bob(4, "2026-12-23T09:02:00Z"))
+        .expect("format plain gap");
+    document
+        .track_run_format_change(0, 2, 4, "<w:i/>", bob(5, "2026-12-23T09:02:00Z"))
+        .expect("format inside insertion");
+    document
+        .track_run_format_change(0, 4, 8, "<w:i/>", bob(6, "2026-12-23T09:02:00Z"))
+        .expect("format trailing plain");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     let ids = rpr_change_ids(&fragments.document_xml);
-    assert!(ids.len() >= 4, "format run splits across revisions");
-    let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
-    assert_eq!(
-        ids.len(),
-        unique.len(),
-        "split rPrChange ids must be unique"
-    );
-    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse split format");
+    assert_eq!(ids, vec!["3", "4", "5", "6"], "exact 1-to-1 rPrChange ids");
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse per-segment");
     assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
     assert_eq!(
-        parsed.format_change_target(3).expect("logical target"),
+        parsed.format_change_target(5).expect("ins segment target"),
         FormatChangeTarget::Run {
             paragraph: 0,
-            start: 0,
-            end: 8
+            start: 2,
+            end: 4
         }
     );
 
     let mut rejected = parsed.clone();
-    rejected.reject_revision(3).expect("reject logical format");
-    for index in 0..8 {
-        assert_eq!(rejected.run_properties_at(0, index).expect("props"), "");
-    }
+    rejected.reject_revision(5).expect("reject ins segment");
+    assert_eq!(rejected.run_properties_at(0, 0).expect("props"), "<w:i/>");
+    assert_eq!(rejected.run_properties_at(0, 2).expect("props"), "");
+    assert_eq!(rejected.run_properties_at(0, 3).expect("props"), "");
+    assert_eq!(rejected.run_properties_at(0, 4).expect("props"), "<w:i/>");
     let mut accepted = parsed;
-    accepted.accept_revision(3).expect("accept logical format");
-    for index in 0..8 {
-        assert_eq!(
-            accepted.run_properties_at(0, index).expect("props"),
-            "<w:i/>"
-        );
-    }
-    assert_eq!(accepted.revision_count(), 2);
+    accepted.accept_revision(5).expect("accept ins segment");
+    assert_eq!(accepted.run_properties_at(0, 2).expect("props"), "<w:i/>");
+    assert_eq!(accepted.revision_count(), 5);
 
-    // A same-author insertion strictly inside an existing format revision
-    // inherits the format annotation so the format range can be created in
-    // either order.
+    // Same-author insertion strictly inside an existing format revision also
+    // fails closed rather than splitting a single FormatRun.
     let mut format_first = ReviewDocument::from_text("abcdef").expect("document");
     format_first
         .track_run_format_change(0, 1, 5, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
         .expect("format first");
-    format_first
-        .track_insertion(0, 3, "Z", alice(2, "2026-12-23T09:01:00Z"))
-        .expect("same-author insertion inside format");
-    let fragments = format_first
-        .to_ooxml_fragments()
-        .expect("serialize format first");
-    let ids = rpr_change_ids(&fragments.document_xml);
-    let unique: std::collections::BTreeSet<&str> = ids.iter().copied().collect();
-    assert_eq!(ids.len(), unique.len());
-    let parsed =
-        ReviewDocument::from_ooxml_fragments(&fragments).expect("parse format first split");
-    assert_eq!(parsed, format_first);
+    let before = format_first.clone();
+    assert!(matches!(
+        format_first.track_insertion(0, 3, "Z", alice(2, "2026-12-23T09:01:00Z")),
+        Err(ReviewError::InvalidFormatting(ref msg))
+            if msg.contains("cannot span revision or comment anchor boundaries")
+    ));
+    assert_eq!(
+        format_first, before,
+        "failed insertion must leave doc unchanged"
+    );
+}
+
+#[test]
+fn adjacent_format_revisions_across_ins_and_del_stay_independent() {
+    let ins_body = "<w:p>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
+<w:ins w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>cd</w:t></w:r>\
+</w:ins>\
+</w:p>";
+    let parsed = parse(ins_body, "").expect("parse adjacent format across ins");
+    assert_eq!(parsed.revision_count(), 3);
+    assert!(parsed.revision(1).is_some());
+    assert!(parsed.revision(2).is_some());
+    assert!(parsed.revision(3).is_some());
+    let fragments = parsed.to_ooxml_fragments().expect("serialize");
+    assert_eq!(rpr_change_ids(&fragments.document_xml), vec!["1", "2"]);
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse"),
+        parsed
+    );
+    let mut rejected = parsed.clone();
+    rejected.reject_revision(1).expect("reject rev 1");
+    assert_eq!(rejected.run_properties_at(0, 0).expect("props"), "");
+    assert_eq!(rejected.run_properties_at(0, 1).expect("props"), "");
+    assert_eq!(rejected.run_properties_at(0, 2).expect("props"), "<w:b/>");
+    assert_eq!(rejected.run_properties_at(0, 3).expect("props"), "<w:b/>");
+    assert!(rejected.revision(2).is_some());
+    let mut accepted = parsed;
+    accepted.accept_revision(2).expect("accept rev 2");
+    assert!(accepted.revision(1).is_some());
+    assert!(accepted.revision(2).is_none());
+
+    let del_body = "<w:p>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
+<w:del w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText>cd</w:delText></w:r>\
+</w:del>\
+</w:p>";
+    let parsed_del = parse(del_body, "").expect("parse adjacent format across del");
+    assert_eq!(parsed_del.revision_count(), 3);
+    assert_eq!(
+        rpr_change_ids(&parsed_del.to_ooxml_fragments().expect("ser").document_xml),
+        vec!["1", "2"]
+    );
+    let mut rejected_del = parsed_del;
+    rejected_del.reject_revision(2).expect("reject rev 2");
+    assert_eq!(
+        rejected_del.run_properties_at(0, 0).expect("props"),
+        "<w:b/>"
+    );
+    assert_eq!(rejected_del.run_properties_at(0, 2).expect("props"), "");
+    assert!(rejected_del.revision(1).is_some());
+}
+
+#[test]
+fn format_wholly_inside_ins_and_matching_comment_anchor_roundtrip() {
+    let mut document = ReviewDocument::from_text("hello world").expect("document");
+    document
+        .track_insertion(0, 6, "new ", alice(1, "2026-12-23T09:00:00Z"))
+        .expect("insertion");
+    document
+        .track_run_format_change(0, 6, 10, "<w:b/>", alice(2, "2026-12-23T09:01:00Z"))
+        .expect("format wholly inside insertion");
+    document
+        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "world note", 0, 10, 15)
+        .expect("comment");
+    document
+        .track_run_format_change(0, 10, 15, "<w:i/>", alice(4, "2026-12-23T09:03:00Z"))
+        .expect("format matching comment anchor");
+
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert_eq!(rpr_change_ids(&fragments.document_xml), vec!["2", "4"]);
+    let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
+    assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
-    let mut rejected = parsed;
-    rejected.reject_revision(1).expect("reject format");
-    for index in 0..7 {
-        assert_eq!(rejected.run_properties_at(0, index).expect("props"), "");
-    }
 }
 
 #[test]
@@ -3418,5 +3519,252 @@ fn chained_comment_replies_parse_and_serialize_linearly() {
     assert!(
         elapsed < std::time::Duration::from_secs(1),
         "chained reply round trip took {elapsed:?}"
+    );
+}
+
+#[test]
+fn move_accept_relocates_same_paragraph_comment_anchors_and_reject_keeps_source() {
+    // Move commented text forward within the same paragraph.
+    let mut forward = ReviewDocument::from_text("aa bb cc").expect("document");
+    forward
+        .add_comment(bob(2, "2026-12-23T09:00:00Z"), "on aa", 0, 0, 2)
+        .expect("comment on aa");
+    forward
+        .add_comment(bob(3, "2026-12-23T09:01:00Z"), "on a0", 0, 0, 1)
+        .expect("nested comment on first a");
+    forward
+        .add_comment(bob(4, "2026-12-23T09:02:00Z"), "on a1", 0, 1, 2)
+        .expect("adjacent comment on second a");
+    forward
+        .track_move(0, 0, 2, 0, 8, alice(1, "2026-12-23T09:03:00Z"))
+        .expect("move aa to end");
+
+    let mut accepted = forward.clone();
+    accepted.accept_revision(1).expect("accept forward move");
+    assert_eq!(accepted.raw_text(), " bb ccaa");
+    assert_eq!(accepted.comment_anchor_text(2).expect("aa"), "aa");
+    assert_eq!(
+        accepted.comment_anchor(2).expect("aa anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 6,
+            end: 8
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(3).expect("a0"), "a");
+    assert_eq!(
+        accepted.comment_anchor(3).expect("a0 anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 6,
+            end: 7
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(4).expect("a1"), "a");
+    assert_eq!(
+        accepted.comment_anchor(4).expect("a1 anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 7,
+            end: 8
+        }
+    );
+    let fragments = accepted.to_ooxml_fragments().expect("serialize");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse");
+    assert_eq!(reparsed, accepted);
+
+    let mut rejected = forward;
+    rejected.reject_revision(1).expect("reject forward move");
+    assert_eq!(rejected.raw_text(), "aa bb cc");
+    assert_eq!(rejected.comment_anchor_text(2).expect("aa"), "aa");
+    assert_eq!(
+        rejected.comment_anchor(2).expect("aa anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 2
+        }
+    );
+
+    // Move commented text backward within the same paragraph.
+    let mut backward = ReviewDocument::from_text("aa bb cc").expect("document");
+    backward
+        .add_comment(bob(2, "2026-12-23T09:00:00Z"), "on cc", 0, 6, 8)
+        .expect("comment on cc");
+    backward
+        .track_move(0, 6, 8, 0, 0, alice(1, "2026-12-23T09:01:00Z"))
+        .expect("move cc to start");
+    backward.accept_revision(1).expect("accept backward move");
+    assert_eq!(backward.raw_text(), "ccaa bb ");
+    assert_eq!(backward.comment_anchor_text(2).expect("cc"), "cc");
+    assert_eq!(
+        backward.comment_anchor(2).expect("cc anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 2
+        }
+    );
+    let fragments = backward.to_ooxml_fragments().expect("serialize backward");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse backward"),
+        backward
+    );
+}
+
+#[test]
+fn move_accept_relocates_cross_paragraph_comments_and_leaves_partial_overlap_and_boundary_collapsed(
+) {
+    let mut document = ReviewDocument::from_paragraphs(["abXYZcd", "dest"]).expect("document");
+    // Fully inside move source "XYZ" (2..5)
+    document
+        .add_comment(alice(10, "2026-12-23T09:00:00Z"), "whole", 0, 2, 5)
+        .expect("whole comment");
+    // Nested inside move source on "Y" (3..4)
+    document
+        .add_comment(bob(11, "2026-12-23T09:01:00Z"), "inner Y", 0, 3, 4)
+        .expect("inner Y comment");
+    // Partially overlapping left boundary ("bX" 1..3)
+    document
+        .add_comment(bob(12, "2026-12-23T09:02:00Z"), "left partial", 0, 1, 3)
+        .expect("left partial");
+    // Partially overlapping right boundary ("Zc" 4..6)
+    document
+        .add_comment(bob(13, "2026-12-23T09:03:00Z"), "right partial", 0, 4, 6)
+        .expect("right partial");
+    // Reply to relocated comment follows its root automatically.
+    document
+        .reply_to_comment(10, bob(14, "2026-12-23T09:04:00Z"), "reply to whole")
+        .expect("reply");
+
+    document
+        .track_move(0, 2, 5, 1, 4, alice(20, "2026-12-23T09:05:00Z"))
+        .expect("move XYZ to paragraph 1");
+
+    let mut accepted = document.clone();
+    accepted
+        .accept_revision(20)
+        .expect("accept cross-para move");
+    assert_eq!(accepted.raw_text(), "abcd\ndestXYZ");
+    assert_eq!(
+        accepted.comment_anchor(10).expect("whole anchor"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 4,
+            end: 7
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(10).expect("whole"), "XYZ");
+    assert_eq!(accepted.comment_anchor_text(14).expect("reply"), "XYZ");
+    assert_eq!(
+        accepted.comment_anchor(11).expect("inner anchor"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 5,
+            end: 6
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(11).expect("inner"), "Y");
+    // Partial overlaps stay on the unmoved source text.
+    assert_eq!(
+        accepted.comment_anchor(12).expect("left partial anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 1,
+            end: 2
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(12).expect("left"), "b");
+    assert_eq!(
+        accepted.comment_anchor(13).expect("right partial anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 2,
+            end: 3
+        }
+    );
+    assert_eq!(accepted.comment_anchor_text(13).expect("right"), "c");
+
+    let fragments = accepted.to_ooxml_fragments().expect("serialize");
+    let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse");
+    assert_eq!(reparsed, accepted);
+
+    // Reject keeps everything at source.
+    let mut rejected = document;
+    rejected
+        .reject_revision(20)
+        .expect("reject cross-para move");
+    assert_eq!(rejected.raw_text(), "abXYZcd\ndest");
+    assert_eq!(
+        rejected.comment_anchor(10).expect("whole source anchor"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 2,
+            end: 5
+        }
+    );
+    assert_eq!(rejected.comment_anchor_text(10).expect("whole"), "XYZ");
+}
+
+#[test]
+fn move_accept_relocates_strictly_inner_collapsed_comment_but_not_outer_boundary() {
+    let mut document = ReviewDocument::from_paragraphs(["aX0Yb", "dest"]).expect("document");
+    // Collapsed comment strictly inside move source (between X and Y).
+    document
+        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "inner collapsed", 0, 2, 3)
+        .expect("inner");
+    document
+        .track_deletion(0, 2, 3, alice(2, "2026-12-23T09:01:00Z"))
+        .expect("delete 0");
+    document.accept_revision(2).expect("collapse inner comment");
+    assert_eq!(document.raw_text(), "aXYb\ndest");
+    assert_eq!(document.comment_anchor_text(1).expect("collapsed"), "");
+
+    // Collapsed comment sitting strictly at the outer left boundary (before X).
+    document
+        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "outer collapsed", 0, 0, 1)
+        .expect("outer");
+    document
+        .track_deletion(0, 0, 1, bob(4, "2026-12-23T09:03:00Z"))
+        .expect("delete a");
+    document.accept_revision(4).expect("collapse outer comment");
+    assert_eq!(document.raw_text(), "XYb\ndest");
+    assert_eq!(
+        document.comment_anchor(3).expect("outer at 0"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 0
+        }
+    );
+
+    // Move "XY" (0..2) to paragraph 1 end (4).
+    document
+        .track_move(0, 0, 2, 1, 4, alice(5, "2026-12-23T09:04:00Z"))
+        .expect("move XY");
+    document.accept_revision(5).expect("accept move");
+    assert_eq!(document.raw_text(), "b\ndestXY");
+    // Inner collapsed comment moved with XY to paragraph 1 offset 5 (between X and Y).
+    assert_eq!(
+        document.comment_anchor(1).expect("inner moved"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 5,
+            end: 5
+        }
+    );
+    // Outer boundary collapsed comment stayed in paragraph 0 at offset 0.
+    assert_eq!(
+        document.comment_anchor(3).expect("outer stayed"),
+        CommentAnchor {
+            paragraph: 0,
+            start: 0,
+            end: 0
+        }
+    );
+    let fragments = document.to_ooxml_fragments().expect("serialize");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse"),
+        document
     );
 }

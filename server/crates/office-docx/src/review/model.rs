@@ -65,6 +65,11 @@ struct FormatTrack {
     paragraph: usize,
     first_char: usize,
     last_char: usize,
+    first_token: usize,
+    last_token: usize,
+    insertions: BTreeSet<RevisionId>,
+    deletions: BTreeSet<RevisionId>,
+    mixed_enclosing: bool,
     properties: String,
 }
 
@@ -1431,6 +1436,9 @@ impl ReviewDocument {
             (decision, kind),
             (Decision::Reject, RevisionKind::Insert) | (Decision::Reject, RevisionKind::Move)
         );
+        if kind == RevisionKind::Move && decision == Decision::Accept {
+            relocate_move_comment_anchors(&mut self.paragraphs, revision_id);
+        }
         if remove_from_deletions || remove_from_insertions {
             for paragraph in &mut self.paragraphs {
                 paragraph.tokens.retain(|token| match token {
@@ -1749,7 +1757,7 @@ impl ReviewDocument {
         let mut token_order = 0usize;
         for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
             let mut char_index = 0usize;
-            for token in &paragraph.tokens {
+            for (token_index, token) in paragraph.tokens.iter().enumerate() {
                 let order = token_order;
                 token_order = token_order.saturating_add(1);
                 match token {
@@ -1844,6 +1852,9 @@ impl ReviewDocument {
                                 *id,
                                 paragraph_index,
                                 char_index,
+                                token_index,
+                                insertions,
+                                deletions,
                                 properties,
                             )?;
                         }
@@ -2022,6 +2033,17 @@ impl ReviewDocument {
                 }
             }
         }
+        for track in format_tracks.values() {
+            let has_comment_marker = self.paragraphs[track.paragraph]
+                .tokens
+                .get(track.first_token + 1..track.last_token)
+                .is_some_and(|slice| slice.iter().any(is_comment_marker));
+            if track.mixed_enclosing || has_comment_marker {
+                return Err(ReviewError::InvalidFormatting(
+                    "run formatting change cannot span revision or comment anchor boundaries; apply separate format revisions per run segment".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -2116,11 +2138,15 @@ fn update_move_track(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_format_track(
     tracks: &mut BTreeMap<RevisionId, FormatTrack>,
     id: RevisionId,
     paragraph: usize,
     char_index: usize,
+    token_index: usize,
+    insertions: &BTreeSet<RevisionId>,
+    deletions: &BTreeSet<RevisionId>,
     properties: &str,
 ) -> Result<(), ReviewError> {
     if let Some(track) = tracks.get_mut(&id) {
@@ -2134,7 +2160,11 @@ fn update_format_track(
                 "run formatting change {id} has mixed run properties"
             )));
         }
+        if track.insertions != *insertions || track.deletions != *deletions {
+            track.mixed_enclosing = true;
+        }
         track.last_char = char_index;
+        track.last_token = token_index;
     } else {
         tracks.insert(
             id,
@@ -2142,11 +2172,159 @@ fn update_format_track(
                 paragraph,
                 first_char: char_index,
                 last_char: char_index,
+                first_token: token_index,
+                last_token: token_index,
+                insertions: insertions.clone(),
+                deletions: deletions.clone(),
+                mixed_enclosing: false,
                 properties: properties.to_string(),
             },
         );
     }
     Ok(())
+}
+
+fn relocate_move_comment_anchors(paragraphs: &mut [Paragraph], revision_id: RevisionId) {
+    let mut source_para = None;
+    let mut dest_para = None;
+    for (paragraph_index, paragraph) in paragraphs.iter().enumerate() {
+        for token in &paragraph.tokens {
+            if let Token::Char {
+                insertions,
+                deletions,
+                ..
+            } = token
+            {
+                if deletions.contains(&revision_id) {
+                    source_para = Some(paragraph_index);
+                }
+                if insertions.contains(&revision_id) {
+                    dest_para = Some(paragraph_index);
+                }
+            }
+        }
+    }
+    let (Some(source_para), Some(dest_para)) = (source_para, dest_para) else {
+        return;
+    };
+    let (src_positions, starts, ends) = {
+        let tokens = &paragraphs[source_para].tokens;
+        let mut src_positions = Vec::new();
+        let mut starts: HashMap<CommentId, usize> = HashMap::new();
+        let mut ends: HashMap<CommentId, usize> = HashMap::new();
+        for (idx, token) in tokens.iter().enumerate() {
+            match token {
+                Token::Char { deletions, .. } => {
+                    if deletions.contains(&revision_id) {
+                        src_positions.push(idx);
+                    }
+                }
+                Token::CommentStart(cid) => {
+                    starts.insert(*cid, idx);
+                }
+                Token::CommentEnd(cid) => {
+                    ends.insert(*cid, idx);
+                }
+            }
+        }
+        (src_positions, starts, ends)
+    };
+    let (Some(&first_src_tok), Some(&last_src_tok)) = (src_positions.first(), src_positions.last())
+    else {
+        return;
+    };
+    let src_len = src_positions.len();
+    let dest_len = paragraphs[dest_para]
+        .tokens
+        .iter()
+        .filter(|token| match token {
+            Token::Char { insertions, .. } => insertions.contains(&revision_id),
+            _ => false,
+        })
+        .count();
+    if dest_len != src_len {
+        return;
+    }
+    let mut relocate: BTreeSet<CommentId> = BTreeSet::new();
+    {
+        let tokens = &paragraphs[source_para].tokens;
+        for (cid, start_tok) in starts {
+            let Some(&end_tok) = ends.get(&cid) else {
+                continue;
+            };
+            if start_tok >= end_tok {
+                continue;
+            }
+            let mut src_chars = 0usize;
+            let mut non_src_chars = 0usize;
+            for token in &tokens[start_tok + 1..end_tok] {
+                if let Token::Char { deletions, .. } = token {
+                    if deletions.contains(&revision_id) {
+                        src_chars += 1;
+                    } else {
+                        non_src_chars += 1;
+                    }
+                }
+            }
+            let strictly_inside_move_source = start_tok > first_src_tok && end_tok < last_src_tok;
+            if non_src_chars == 0 && (src_chars >= 1 || strictly_inside_move_source) {
+                relocate.insert(cid);
+            }
+        }
+    }
+    if relocate.is_empty() {
+        return;
+    }
+    let mut buckets: Vec<Vec<Token>> = vec![Vec::new(); src_len + 1];
+    let mut src_seen = 0usize;
+    let old_source = std::mem::take(&mut paragraphs[source_para].tokens);
+    let mut new_source = Vec::with_capacity(old_source.len());
+    for token in old_source {
+        match &token {
+            Token::Char { deletions, .. } => {
+                if deletions.contains(&revision_id) {
+                    src_seen += 1;
+                }
+                new_source.push(token);
+            }
+            Token::CommentStart(cid) | Token::CommentEnd(cid) if relocate.contains(cid) => {
+                buckets[src_seen].push(token);
+            }
+            _ => new_source.push(token),
+        }
+    }
+    paragraphs[source_para].tokens = new_source;
+
+    let dest_char_positions: Vec<usize> = paragraphs[dest_para]
+        .tokens
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, token)| match token {
+            Token::Char { insertions, .. } if insertions.contains(&revision_id) => Some(idx),
+            _ => None,
+        })
+        .collect();
+    if dest_char_positions.len() != src_len {
+        return;
+    }
+    let old_dest = std::mem::take(&mut paragraphs[dest_para].tokens);
+    let mut new_dest = Vec::with_capacity(old_dest.len() + relocate.len() * 2);
+    let mut bucket_cursor = 0usize;
+    for (idx, token) in old_dest.into_iter().enumerate() {
+        if bucket_cursor == 0 && idx == dest_char_positions[0] {
+            new_dest.append(&mut buckets[0]);
+            bucket_cursor = 1;
+        }
+        new_dest.push(token);
+        if bucket_cursor >= 1
+            && bucket_cursor <= src_len
+            && idx == dest_char_positions[bucket_cursor - 1]
+        {
+            new_dest.append(&mut buckets[bucket_cursor]);
+            bucket_cursor += 1;
+        }
+    }
+    paragraphs[dest_para].tokens = new_dest;
 }
 
 fn boundary_token_index(tokens: &[Token], char_offset: usize) -> Option<usize> {

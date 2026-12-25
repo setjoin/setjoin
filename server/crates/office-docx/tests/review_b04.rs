@@ -2173,3 +2173,63 @@ fn move_revision_roundtrip_accept_reject_and_unpaired_range_rejection() {
         Err(ReviewError::MoveAttributionMismatch { id: 2 })
     ));
 }
+
+#[test]
+fn move_accept_relocates_comment_anchor_and_format_run_enforces_bijection() {
+    let mut doc = ReviewDocument::from_paragraphs(["alpha beta", "gamma"]).expect("document");
+    doc.add_comment(
+        attribution(1, "Bob", "2026-12-23T09:00:00Z"),
+        "alpha note",
+        0,
+        0,
+        5,
+    )
+    .expect("comment");
+    doc.track_move(
+        0,
+        0,
+        5,
+        1,
+        5,
+        attribution(2, "Alice", "2026-12-23T09:01:00Z"),
+    )
+    .expect("move alpha");
+    doc.accept_revision(2).expect("accept move");
+    assert_eq!(doc.raw_text(), " beta\ngammaalpha");
+    assert_eq!(
+        doc.comment_anchor(1).expect("relocated"),
+        CommentAnchor {
+            paragraph: 1,
+            start: 5,
+            end: 10
+        }
+    );
+    assert_eq!(doc.comment_anchor_text(1).expect("text"), "alpha");
+    let fragments = doc.to_ooxml_fragments().expect("serialize");
+    assert_eq!(
+        ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse"),
+        doc
+    );
+
+    // FormatRun cannot span a comment anchor boundary.
+    let mut fmt_doc = ReviewDocument::from_text("abcdef").expect("document");
+    fmt_doc
+        .add_comment(
+            attribution(10, "Bob", "2026-12-23T09:02:00Z"),
+            "cd note",
+            0,
+            2,
+            4,
+        )
+        .expect("comment");
+    assert!(matches!(
+        fmt_doc.track_run_format_change(
+            0,
+            0,
+            6,
+            "<w:b/>",
+            attribution(11, "Alice", "2026-12-23T09:03:00Z")
+        ),
+        Err(ReviewError::InvalidFormatting(_))
+    ));
+}

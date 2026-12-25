@@ -700,7 +700,6 @@ struct DocBuilder {
     order: usize,
     total_tokens: usize,
     revision_membership_entries: usize,
-    last_char_token: Option<(usize, usize)>,
     used_annotation_ids: BTreeSet<u32>,
     move_range_start_ids: BTreeSet<u32>,
     interned_run_properties: BTreeSet<Arc<str>>,
@@ -986,27 +985,11 @@ impl DocBuilder {
                         previous,
                     } = change;
                     self.register_annotation_id(id)?;
-                    let logical_id = if let Some(existing_id) = self.continuation_format_revision(
-                        paragraph_index,
-                        tokens,
-                        active,
-                        &run_props,
-                        &author,
-                        &timestamp,
-                        &previous,
-                    ) {
-                        existing_id
-                    } else {
-                        self.revisions.insert(
-                            id,
-                            Revision::new_format_run(
-                                Attribution::new(id, author, timestamp),
-                                previous,
-                            ),
-                        );
-                        id
-                    };
-                    run_formats.insert(logical_id);
+                    self.revisions.insert(
+                        id,
+                        Revision::new_format_run(Attribution::new(id, author, timestamp), previous),
+                    );
+                    run_formats.insert(id);
                 }
                 let Some(run_child) = content_node else {
                     return Err(malformed("document", "empty w:r element"));
@@ -1083,7 +1066,6 @@ impl DocBuilder {
                             shared
                         };
                         for ch in text.chars() {
-                            self.last_char_token = Some((paragraph_index, tokens.len()));
                             tokens.push(Token::Char {
                                 ch,
                                 insertions: insertions.clone(),
@@ -1115,7 +1097,6 @@ impl DocBuilder {
                             offset: *char_count,
                             order,
                         });
-                        self.last_char_token = None;
                     }
                     other => {
                         return Err(ReviewError::UnsupportedElement(format!("w:r/w:{other}")));
@@ -1144,7 +1125,6 @@ impl DocBuilder {
                 } else {
                     Token::CommentEnd(id)
                 });
-                self.last_char_token = None;
             }
             "moveFromRangeStart" | "moveToRangeStart" => {
                 if active.depth > 0 || active.move_depth > 0 {
@@ -1241,74 +1221,6 @@ impl DocBuilder {
             }
         }
         Ok(())
-    }
-
-    /// Decide whether a run-level formatting change is a continuation segment
-    /// of the immediately preceding logical `FormatRun` revision.
-    ///
-    /// A single logical format revision can be split across multiple `<w:r>`
-    /// elements by `w:ins`/`w:del`/move boundaries without an intervening
-    /// comment marker. Serialization assigns each continuation segment a fresh
-    /// unique `w:id`; parsing folds those auxiliary ids back into the first
-    /// segment's logical revision id so accept/reject keeps operating on one
-    /// revision. Comment start/end/reference markers clear the last character
-    /// token and therefore break continuation tracking, so distinct formatting
-    /// revisions separated by a comment marker keep separate ids and
-    /// independent accept/reject operations. Two genuinely distinct adjacent
-    /// revisions have an unchanged enclosing revision set, so they stay
-    /// separate.
-    #[allow(clippy::too_many_arguments)]
-    fn continuation_format_revision(
-        &self,
-        paragraph_index: usize,
-        tokens: &[Token],
-        active: &ActiveRevisions,
-        run_props: &str,
-        author: &Author,
-        timestamp: &TimestampUtc,
-        previous: &str,
-    ) -> Option<u32> {
-        let (last_paragraph, last_char_position) = self.last_char_token?;
-        if last_paragraph != paragraph_index {
-            return None;
-        }
-        let Token::Char {
-            formats,
-            properties,
-            insertions,
-            deletions,
-            ..
-        } = tokens.get(last_char_position)?
-        else {
-            return None;
-        };
-        let current_insertions: BTreeSet<u32> = active.insertions.iter().copied().collect();
-        let current_deletions: BTreeSet<u32> = active
-            .deletions
-            .iter()
-            .chain(active.move_sources.iter())
-            .copied()
-            .collect();
-        if *insertions == current_insertions && *deletions == current_deletions {
-            return None;
-        }
-        if properties.as_ref() != run_props || formats.len() != 1 {
-            return None;
-        }
-        let format_id = *formats.iter().next()?;
-        let revision = self.revisions.get(&format_id)?;
-        if revision.kind() != RevisionKind::FormatChange
-            || revision.author() != author
-            || revision.timestamp_utc() != timestamp
-        {
-            return None;
-        }
-        match revision.detail() {
-            RevisionDetail::FormatRun { previous: existing } if existing == previous => {
-                Some(format_id)
-            }
-            _ => None,
-        }
     }
 
     fn finish_moves(&mut self, paragraphs: &mut [Paragraph]) -> Result<(), ReviewError> {
@@ -2230,7 +2142,6 @@ impl SpanContext<'_> {
         children: &[usize],
         active_deleted: bool,
         depth: usize,
-        used_ids: &mut AuxIdAllocator,
         emitted_format_ids: &mut BTreeSet<u32>,
         out: &mut String,
     ) -> Result<(), ReviewError> {
@@ -2273,7 +2184,6 @@ impl SpanContext<'_> {
                                 &child.children,
                                 false,
                                 depth + 1,
-                                used_ids,
                                 emitted_format_ids,
                                 out,
                             )?;
@@ -2293,7 +2203,6 @@ impl SpanContext<'_> {
                                 &child.children,
                                 false,
                                 depth + 1,
-                                used_ids,
                                 emitted_format_ids,
                                 out,
                             )?;
@@ -2308,7 +2217,6 @@ impl SpanContext<'_> {
                                 &child.children,
                                 deleted,
                                 depth + 1,
-                                used_ids,
                                 emitted_format_ids,
                                 out,
                             )?;
@@ -2376,12 +2284,12 @@ impl SpanContext<'_> {
                             RevisionDetail::FormatRun { previous } => previous.as_str(),
                             _ => return Err(ReviewError::WrongRevisionKind { id: format_id }),
                         };
-                        let change_id = if emitted_format_ids.insert(format_id) {
-                            format_id
-                        } else {
-                            used_ids.allocate()?
-                        };
-                        Some((change_id, revision, previous))
+                        if !emitted_format_ids.insert(format_id) {
+                            return Err(ReviewError::MalformedDocument(format!(
+                                "format revision {format_id} cannot be emitted more than once"
+                            )));
+                        }
+                        Some((format_id, revision, previous))
                     } else {
                         None
                     };
@@ -2444,7 +2352,6 @@ fn serialize_paragraph(
     paragraph: &Paragraph,
     move_aux: &BTreeMap<u32, MoveAux>,
     replies: &BTreeMap<u32, Vec<u32>>,
-    used_ids: &mut AuxIdAllocator,
     emitted_format_ids: &mut BTreeSet<u32>,
     out: &mut String,
 ) -> Result<(), ReviewError> {
@@ -2579,7 +2486,6 @@ fn serialize_paragraph(
         &roots,
         false,
         0,
-        used_ids,
         emitted_format_ids,
         out,
     )?;
@@ -2641,7 +2547,6 @@ pub(super) fn serialize_document(document: &ReviewDocument) -> Result<String, Re
             paragraph,
             &move_aux,
             &replies,
-            &mut allocator,
             &mut emitted_format_ids,
             &mut out,
         )?;
