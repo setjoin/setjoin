@@ -1263,6 +1263,151 @@ fn slide_binding_matches(
     }
 }
 
+enum ChromeRewrite {
+    RebindIndex(u32),
+    Unbind { geometry: Geometry },
+}
+
+fn find_slide_shape_node<'a, 'input>(
+    sp_tree: Node<'a, 'input>,
+    shape_id: u32,
+) -> Option<Node<'a, 'input>> {
+    element_children(sp_tree).into_iter().find(|candidate| {
+        is_el(*candidate, PM_NS, "sp")
+            && child(*candidate, PM_NS, "nvSpPr")
+                .and_then(|nv| child(nv, PM_NS, "cNvPr"))
+                .and_then(|cnv| cnv.attribute("id"))
+                .and_then(|raw| raw.parse::<u32>().ok())
+                == Some(shape_id)
+    })
+}
+
+fn rewrite_shape_placeholder_idx(
+    slide_part: &str,
+    slide_xml: &str,
+    shape_id: u32,
+    new_idx: u32,
+) -> Result<String, EditError> {
+    let doc = parse_xml(slide_part, slide_xml).map_err(integrity_reason)?;
+    let root = doc.root_element();
+    let sp_tree = child(root, PM_NS, "cSld")
+        .and_then(|c| child(c, PM_NS, "spTree"))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
+    let shape = find_slide_shape_node(sp_tree, shape_id)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
+    let ph = child(shape, PM_NS, "nvSpPr")
+        .and_then(|nv| child(nv, PM_NS, "nvPr"))
+        .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} has no p:ph")))?;
+    if let Some(attribute) = ph.attribute_node("idx") {
+        let range = attribute.range_value();
+        return splice(slide_xml, range.start, range.end, &new_idx.to_string())
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: could not rewrite p:ph/@idx")));
+    }
+    insert_attr(slide_xml, ph.range(), &format!("idx=\"{new_idx}\""))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: could not add p:ph/@idx")))
+}
+
+fn ensure_slide_shape_geometry(
+    slide_part: &str,
+    slide_xml: &str,
+    shape_id: u32,
+    geometry: Geometry,
+) -> Result<String, EditError> {
+    geometry
+        .validate()
+        .map_err(|diagnostic| invalid_edit(diagnostic.to_string()))?;
+    let doc = parse_xml(slide_part, slide_xml).map_err(integrity_reason)?;
+    let root = doc.root_element();
+    let sp_tree = child(root, PM_NS, "cSld")
+        .and_then(|c| child(c, PM_NS, "spTree"))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
+    let shape = find_slide_shape_node(sp_tree, shape_id)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
+    let xfrm = xfrm_markup(geometry);
+    if let Some(sp_pr) = child(shape, PM_NS, "spPr") {
+        if child(sp_pr, A_NS, "xfrm").is_some() {
+            return Ok(slide_xml.to_owned());
+        }
+        let range = sp_pr.range();
+        let raw = slide_xml
+            .get(range.clone())
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr")))?;
+        let open_end = crate::ooxml::find_unquoted_gt(raw)
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr start tag")))?;
+        let replacement = if raw
+            .get(..open_end)
+            .is_some_and(|open| open.trim_end().ends_with('/'))
+        {
+            xfrm
+        } else {
+            let close = raw
+                .rfind("</")
+                .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr element")))?;
+            let existing = raw
+                .get(open_end + 1..close)
+                .ok_or_else(|| invalid_edit(format!("{slide_part}: malformed p:spPr range")))?;
+            format!("{xfrm}{existing}")
+        };
+        return replace_element_inner(slide_xml, range, &replacement)
+            .ok_or_else(|| invalid_edit(format!("{slide_part}: could not insert a:xfrm")));
+    }
+    let insertion = child(shape, PM_NS, "txBody")
+        .map(|body| body.range().start)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} has no p:txBody")))?;
+    splice(
+        slide_xml,
+        insertion,
+        insertion,
+        &format!("<p:spPr>{xfrm}</p:spPr>"),
+    )
+    .ok_or_else(|| invalid_edit(format!("{slide_part}: could not insert p:spPr")))
+}
+
+fn unbind_shape_placeholder(
+    slide_part: &str,
+    slide_xml: &str,
+    shape_id: u32,
+    geometry: Geometry,
+) -> Result<String, EditError> {
+    let doc = parse_xml(slide_part, slide_xml).map_err(integrity_reason)?;
+    let root = doc.root_element();
+    let sp_tree = child(root, PM_NS, "cSld")
+        .and_then(|c| child(c, PM_NS, "spTree"))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: missing p:spTree")))?;
+    let shape = find_slide_shape_node(sp_tree, shape_id)
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} not found")))?;
+    let ph = child(shape, PM_NS, "nvSpPr")
+        .and_then(|nv| child(nv, PM_NS, "nvPr"))
+        .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: shape {shape_id} has no p:ph")))?;
+    let range = ph.range();
+    let removed = splice(slide_xml, range.start, range.end, "")
+        .ok_or_else(|| invalid_edit(format!("{slide_part}: could not remove p:ph")))?;
+    ensure_slide_shape_geometry(slide_part, &removed, shape_id, geometry)
+}
+
+fn placeholder_geometry_for_kind(
+    entries: &Entries,
+    part: Option<&str>,
+    kind: PlaceholderKind,
+) -> Result<Option<Geometry>, EditError> {
+    let Some(part) = part else {
+        return Ok(None);
+    };
+    if !entries.contains_key(part) {
+        return Ok(None);
+    }
+    let xml = part_text(entries, part)
+        .map_err(integrity_reason)?
+        .to_owned();
+    let shapes = parse_placeholder_shapes(&xml, part)?;
+    Ok(shapes
+        .into_iter()
+        .find(|placeholder| placeholder.kind == kind)
+        .and_then(|placeholder| placeholder.geometry))
+}
+
 /// Reapply a layout to one slide purely through standard OOXML parts:
 ///
 /// * the slide's `slideLayout` relationship target is rewritten to the chosen
@@ -1270,7 +1415,11 @@ fn slide_binding_matches(
 /// * content placeholders exposed by the target layout and absent from the
 ///   slide are materialized as empty structured `p:sp` placeholder shapes;
 /// * existing slide shapes are preserved byte-for-byte, keeping user text,
-///   placeholder bindings and local formatting/geometry overrides;
+///   local formatting/geometry overrides and compatible placeholder bindings;
+///   an explicit chrome placeholder whose raw `idx` collides with a target
+///   layout content placeholder is rebound to the layout's matching chrome
+///   placeholder when one exists, or unbound to an ordinary text shape with
+///   explicit geometry otherwise;
 /// * no image or `p:pic` shape is ever created (whole-page image fallback is
 ///   impossible through this path).
 pub(crate) fn reapply_layout(
@@ -1293,11 +1442,76 @@ pub(crate) fn reapply_layout(
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
     let seeds = slide::layout_text_placeholders(&layout_xml)
         .map_err(|reason| invalid_edit(format!("{target_layout_part}: {}", reason.detail)))?;
+    let layout_chrome_seeds: Vec<(PlaceholderKind, u32)> = seeds
+        .iter()
+        .filter(|seed| !seed.effective_kind().is_content())
+        .map(|seed| (seed.effective_kind(), seed.idx.unwrap_or(0)))
+        .collect();
 
     let slide_xml = part_text(entries, &slide.part)
         .map_err(integrity_reason)?
         .to_owned();
     let parsed = slide::parse_slide(&slide.part, &slide_xml).map_err(integrity_reason)?;
+    let rels_part = rels_part_for(&slide.part)?;
+    let rels_xml = part_text(entries, &rels_part)
+        .map_err(integrity_reason)?
+        .to_owned();
+    let previous_layout_part = parse_rels(entries, &rels_part, &slide.part)?
+        .into_iter()
+        .find(|rel| rel.kind == RT_SLIDE_LAYOUT)
+        .map(|rel| rel.resolved);
+    let state = parse_state(entries).map_err(integrity_reason)?;
+    let slide_bounds = Geometry::new(0, 0, state.slide_width, state.slide_height);
+    let mut chrome_rewrites: BTreeMap<u32, ChromeRewrite> = BTreeMap::new();
+    for seed in &seeds {
+        let kind = seed.effective_kind();
+        if !kind.is_content() {
+            continue;
+        }
+        let layout_idx = seed.idx.unwrap_or(0);
+        for shape in &parsed.shapes {
+            let Some(binding) = shape.placeholder else {
+                continue;
+            };
+            if binding.idx.unwrap_or(0) != layout_idx {
+                continue;
+            }
+            let Some(binding_kind) = binding.kind else {
+                continue;
+            };
+            if binding_kind.is_content() || chrome_rewrites.contains_key(&shape.id) {
+                continue;
+            }
+            let chrome_target = layout_chrome_seeds
+                .iter()
+                .find(|(candidate_kind, _)| *candidate_kind == binding_kind)
+                .map(|(_, idx)| *idx)
+                .filter(|target_idx| {
+                    !parsed.shapes.iter().any(|other| {
+                        other.id != shape.id
+                            && other.placeholder.is_some_and(|other_binding| {
+                                other_binding.idx.unwrap_or(0) == *target_idx
+                                    && other_binding.kind.is_none_or(|other_kind| {
+                                        placeholder_kinds_compatible(other_kind, binding_kind)
+                                    })
+                            })
+                    })
+                });
+            let rewrite = match chrome_target {
+                Some(target_idx) => ChromeRewrite::RebindIndex(target_idx),
+                None => {
+                    let geometry = placeholder_geometry_for_kind(
+                        entries,
+                        previous_layout_part.as_deref(),
+                        binding_kind,
+                    )?
+                    .unwrap_or(slide_bounds);
+                    ChromeRewrite::Unbind { geometry }
+                }
+            };
+            chrome_rewrites.insert(shape.id, rewrite);
+        }
+    }
     let mut next_id = parsed
         .shapes
         .iter()
@@ -1349,22 +1563,30 @@ pub(crate) fn reapply_layout(
             seed.markup()
         ));
     }
-    let updated_slide = if new_shapes.is_empty() {
-        slide_xml.clone()
-    } else {
-        let doc = parse_xml(&slide.part, &slide_xml).map_err(integrity_reason)?;
+    let mut updated_slide = slide_xml.clone();
+    for (shape_id, rewrite) in chrome_rewrites {
+        updated_slide = match rewrite {
+            ChromeRewrite::RebindIndex(new_idx) => {
+                rewrite_shape_placeholder_idx(&slide.part, &updated_slide, shape_id, new_idx)?
+            }
+            ChromeRewrite::Unbind { geometry } => {
+                unbind_shape_placeholder(&slide.part, &updated_slide, shape_id, geometry)?
+            }
+        };
+    }
+    if !new_shapes.is_empty() {
+        let doc = parse_xml(&slide.part, &updated_slide).map_err(integrity_reason)?;
         let root = doc.root_element();
         let sp_tree = child(root, PM_NS, "cSld")
             .and_then(|c| child(c, PM_NS, "spTree"))
             .ok_or_else(|| invalid_edit(format!("{}: missing p:spTree", slide.part)))?;
-        append_child_markup(&slide_xml, sp_tree.range(), &new_shapes.join("\n"))
-            .ok_or_else(|| invalid_edit(format!("{}: could not append placeholders", slide.part)))?
-    };
+        updated_slide =
+            append_child_markup(&updated_slide, sp_tree.range(), &new_shapes.join("\n"))
+                .ok_or_else(|| {
+                    invalid_edit(format!("{}: could not append placeholders", slide.part))
+                })?;
+    }
 
-    let rels_part = rels_part_for(&slide.part)?;
-    let rels_xml = part_text(entries, &rels_part)
-        .map_err(integrity_reason)?
-        .to_owned();
     let desired_target = relative_part_target(&slide.part, target_layout_part)?;
     let updated_rels = rewrite_slide_layout_relationship(&rels_xml, &rels_part, &desired_target)?;
 

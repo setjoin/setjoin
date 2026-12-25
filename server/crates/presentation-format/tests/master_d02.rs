@@ -4020,3 +4020,123 @@ fn standard_master_bare_placeholders_reapply_and_reopen_consistently() {
         fixture::read_part(&base, fixture::SLIDE_RELS_PART)
     );
 }
+
+#[test]
+fn reapply_layout_separates_preserved_chrome_from_layout_content_at_same_idx() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let content_layout = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:ph type=\"title\"/>",
+            "<p:ph type=\"obj\" idx=\"2\"/>",
+            1,
+        )
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        );
+    let chrome_slide = fixture::read_part(&base, fixture::SLIDE_PART)
+        .replacen("<p:ph type=\"title\"/>", "<p:ph type=\"dt\" idx=\"2\"/>", 1)
+        .replacen(
+            "<p:ph type=\"body\" idx=\"1\"/>",
+            "<p:ph type=\"body\" idx=\"3\"/>",
+            1,
+        );
+    assert!(chrome_slide.contains("<p:ph type=\"dt\" idx=\"2\"/>"));
+
+    // Case 1: the target layout has no chrome placeholder, so the preserved
+    // dt shape is unbound instead of colliding with the materialized obj idx 2.
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &content_layout),
+        fixture::SLIDE_PART,
+        &chrome_slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply content layout over chrome placeholder");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert_eq!(snapshot.slides[0].shapes[0].id, ObjectId(2));
+    assert_eq!(
+        snapshot.slides[0].shapes[0].paragraphs[0].text,
+        "Hello 世界"
+    );
+    assert_eq!(snapshot.slides[0].shapes[0].placeholder, None);
+    let materialized = &snapshot.slides[0].shapes[2];
+    assert_eq!(materialized.id, ObjectId(4));
+    assert_eq!(
+        materialized.placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Object),
+            idx: Some(2)
+        })
+    );
+    assert_eq!(materialized.paragraphs[0].text, "");
+
+    let saved = document.to_bytes().expect("save unbound chrome");
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened slide extracts without a binding collision");
+    let preserved = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("preserved dt-shaped text resolves after reopen");
+    assert_eq!(preserved.placeholder, None);
+    assert_eq!(preserved.geometry_source, ResolutionSource::SlideElement);
+    let created = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("materialized obj idx 2 resolves after reopen");
+    assert_eq!(created.placeholder, Some(PlaceholderId(2)));
+    assert_eq!(created.geometry_source, ResolutionSource::LayoutPlaceholder);
+
+    // Case 2: when the target layout defines date chrome at another idx, the
+    // preserved dt binding moves to that chrome placeholder and both shapes
+    // reopen and resolve without sharing a raw idx.
+    let date_shape = r#"<p:sp><p:nvSpPr><p:cNvPr id="5" name="Date Placeholder"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="dt" idx="10"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="10" y="20"/><a:ext cx="30" cy="40"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#;
+    let layout_with_chrome =
+        content_layout.replacen("</p:spTree>", &format!("{date_shape}</p:spTree>"), 1);
+    assert!(layout_with_chrome.contains("<p:ph type=\"dt\" idx=\"10\"/>"));
+    let bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::LAYOUT1_PART, &layout_with_chrome),
+        fixture::SLIDE_PART,
+        &chrome_slide,
+    );
+    let mut document = editable_document(bytes);
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT1_PART)
+        .expect("reapply layout with separate date chrome idx");
+    let snapshot = document.snapshot();
+    assert_eq!(snapshot.slides[0].shapes.len(), 3);
+    assert_eq!(
+        snapshot.slides[0].shapes[0].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Date),
+            idx: Some(10)
+        })
+    );
+    assert_eq!(
+        snapshot.slides[0].shapes[2].placeholder,
+        Some(PlaceholderRef {
+            kind: Some(PlaceholderKind::Object),
+            idx: Some(2)
+        })
+    );
+    let reopened = editable_document(document.to_bytes().expect("save rebound chrome"));
+    reopened
+        .inheritance_engine()
+        .expect("reopened slide extracts with separate chrome and content bindings");
+    let date = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("preserved dt resolves through layout date chrome");
+    assert_eq!(date.placeholder, Some(PlaceholderId(10)));
+    assert_eq!(date.geometry, geometry(10, 20, 30, 40));
+    assert_eq!(date.geometry_source, ResolutionSource::LayoutPlaceholder);
+    let content = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(4))
+        .expect("materialized obj resolves through layout content placeholder");
+    assert_eq!(content.placeholder, Some(PlaceholderId(2)));
+    assert_eq!(content.geometry_source, ResolutionSource::LayoutPlaceholder);
+}

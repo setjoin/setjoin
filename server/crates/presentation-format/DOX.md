@@ -220,8 +220,14 @@ instead of silent fallbacks.
   rewrites the slide's `slideLayout` relationship, materializes missing
   target-layout content placeholders as structured empty `p:sp` placeholder
   shapes, and preserves every existing slide shape byte-for-byte (user text,
-  bindings, local formatting and local geometry overrides). A slide binding
-  only counts as present when its effective `idx` matches and either its
+  local formatting and local geometry overrides). A preserved explicit chrome
+  placeholder (`dt`/`ftr`/`sldNum`/`hdr`) whose raw `idx` collides with a
+  target-layout content placeholder is rebound to the layout's matching chrome
+  placeholder when one exists, or unbound to an ordinary text shape with
+  explicit geometry otherwise, so the materialized content placeholder is the
+  only shape bound to that raw `idx` and both reopen and resolve cleanly. A
+  slide binding only counts as present when its effective `idx` matches and
+  either its
   omitted type inherits the layout role or its explicit type stays in the
   layout placeholder's family, so a slide `dt idx=2` never suppresses
   materializing a layout `obj idx=2`; an explicit incompatible content family
