@@ -21,3 +21,20 @@ export function driveErrorMessage(e: unknown, fallbackKey = 'common.error'): str
 	}
 	return t(fallbackKey);
 }
+
+/** True when a write failed with an ambiguous outcome (abort, timeout, 502, 504)
+ *  after the server may already have committed it. */
+export function isUnknownOutcomeError(e: unknown): boolean {
+	if (e && typeof e === 'object') {
+		const status = (e as { status?: unknown }).status;
+		if (status === 502 || status === 504) return true;
+		const name = (e as { name?: unknown }).name;
+		if (name === 'AbortError' || name === 'TimeoutError') return true;
+	}
+	return false;
+}
+
+/** True when a response indicates the session expired / is unauthorized (401). */
+export function isUnauthorizedError(e: unknown): boolean {
+	return Boolean(e && typeof e === 'object' && (e as { status?: unknown }).status === 401);
+}

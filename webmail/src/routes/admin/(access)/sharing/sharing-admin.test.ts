@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { toasts, clearToasts } from '$lib/components/ui/toasts.svelte';
 
 import SharingPage from './+page.svelte';
 import SharingDefaultEditor from './SharingDefaultEditor.svelte';
@@ -101,7 +102,7 @@ describe('admin sharing console', () => {
 		await waitFor(() => expect(screen.getAllByText('Add default').length).toBeGreaterThan(0));
 	});
 
-	it('delete fires DELETE /api/admin/sharing/defaults/{id}', async () => {
+	it('delete confirms with precedence/broaden warning, cancels cleanly, then fires DELETE and re-reads defaults', async () => {
 		const calls = stubFetch();
 		await renderAsUser(SharingPage, {}, { isAdmin: true });
 		setSharingPerms();
@@ -109,9 +110,115 @@ describe('admin sharing console', () => {
 		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
 
 		await fireEvent.click(screen.getByLabelText('Delete default'));
+		expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		expect(dialog.textContent).toContain('rule #11');
+		expect(dialog.textContent).toContain('may broaden access');
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+		expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+
+		const getsBeforeConfirm = calls.filter((c) => c.method === 'GET' && c.url.includes('/api/admin/sharing/defaults')).length;
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const confirmDialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		await fireEvent.click(confirmDialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
 		await waitFor(() => {
 			expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/11'))).toBe(true);
 		});
+		await waitFor(() => {
+			expect(calls.filter((c) => c.method === 'GET' && c.url.includes('/api/admin/sharing/defaults')).length).toBeGreaterThan(getsBeforeConfirm);
+		});
+	});
+
+	it('warns when deleting a user none override may broaden access and re-reads oversight', async () => {
+		const userOverride = {
+			...DEFAULTS[0],
+			id: 12,
+			ownerScope: 'user',
+			ownerRef: 42,
+			ownerLabel: 'alice@test.local',
+			level: 'none'
+		};
+		const calls = stubFetch([DEFAULTS[0], userOverride], {
+			users: [{ id: 42, email: 'alice@test.local', displayName: 'Alice' }],
+			oversight: {
+				userId: 42,
+				email: 'alice@test.local',
+				displayName: 'Alice',
+				defaults: [DEFAULTS[0], userOverride],
+				calendarGrants: [],
+				delegates: []
+			}
+		});
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Per-user' }));
+		await fireEvent.input(screen.getByLabelText('Find a user'), { target: { value: 'alice' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /alice@test\.local/ }));
+		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		expect(dialog.textContent).toContain('may broaden access');
+		expect(dialog.textContent).toContain('alice@test.local');
+		const oversightGetsBefore = calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length;
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await waitFor(() => expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/api/admin/sharing/defaults/12'))).toBe(true));
+		await waitFor(() => expect(calls.filter((c) => c.url.includes('/api/admin/sharing/users/42')).length).toBeGreaterThan(oversightGetsBefore));
+	});
+
+	it('shows honest reread-failed toast when post-delete defaults reread fails', async () => {
+		clearToasts();
+		stubFetch();
+		const baseFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/api/admin/sharing/defaults/11') && method === 'DELETE') {
+				return new Response(null, { status: 204 });
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+		const prevFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.endsWith('/api/admin/sharing/defaults') && method === 'GET') {
+				return new Response('boom', { status: 500 });
+			}
+			return prevFetch(input, init);
+		}));
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		await waitFor(() =>
+			expect(toasts.some((item) => item.message.includes('refreshing the authoritative list failed'))).toBe(true)
+		);
+	});
+
+	it('shows unknown-outcome error when DELETE default returns 504', async () => {
+		stubFetch();
+		const baseFetch = fetch;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = typeof input === 'string' ? input : input.toString();
+			const method = init?.method?.toUpperCase() ?? 'GET';
+			if (url.includes('/api/admin/sharing/defaults/11') && method === 'DELETE') {
+				return new Response('gateway timeout', { status: 504 });
+			}
+			return baseFetch(input, init);
+		}));
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await waitFor(() => expect(screen.getByLabelText('Delete default')).toBeTruthy());
+		await fireEvent.click(screen.getByLabelText('Delete default'));
+		const dialog = await screen.findByRole('dialog', { name: 'Remove sharing rule' });
+		await fireEvent.click(dialog.querySelector('.sj-btn--danger') as HTMLButtonElement);
+		expect(await screen.findByText(/timed out/i)).toBeTruthy();
 	});
 
 	it('hides the manage affordances for a read-only (sharing.read) admin', async () => {
@@ -144,8 +251,8 @@ describe('admin sharing console', () => {
 		expect(screen.getByRole('button', { name: 'Set user default' })).toBeInTheDocument();
 	});
 
-	it('filters and renders sharing audit evidence', async () => {
-		stubFetch(DEFAULTS, {
+	it('filters and renders sharing audit evidence after explicit email selection', async () => {
+		const calls = stubFetch(DEFAULTS, {
 			users: [{ id: 42, email: 'alice@test.local', displayName: 'Alice' }],
 			audit: [{ id: 91, occurredAt: '2026-07-03 12:34:00', userEmail: 'admin@test.local', action: 'sharing_default.created', targetType: 'user', targetId: '42' }],
 		});
@@ -153,9 +260,141 @@ describe('admin sharing console', () => {
 		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
 		await fireEvent.input(screen.getByLabelText('Filter by user'), { target: { value: 'alice' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /alice@test\.local/ }));
 		await waitFor(() => expect(screen.getByText('sharing_default.created')).toBeInTheDocument());
 		expect(screen.getByText('admin@test.local')).toBeInTheDocument();
 		expect(screen.getByText(/user 42/)).toBeInTheDocument();
+		expect(calls.some((c) => c.url.includes('/api/admin/sharing/audit') && c.url.includes('user_id=42'))).toBe(true);
+	});
+
+	it('selects same-name audit users by email, switches without mixing, and removes the identity filter', async () => {
+		const users = [
+			{ id: 7101, email: 'alex.one@example.test', displayName: 'Alex Same' },
+			{ id: 7102, email: 'alex.two@example.test', displayName: 'Alex Same' }
+		];
+		const calls: { url: string; method: string }[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				calls.push({ url, method: init?.method ?? 'GET' });
+				const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => '' });
+				if (url.includes('/api/admin/sharing/defaults')) return ok(DEFAULTS);
+				if (url.includes('/api/admin/users')) return ok(users);
+				if (url.includes('/api/admin/sharing/audit')) {
+					if (url.includes('7101')) return ok([{ id: 9101, occurredAt: '2026-07-03 12:34:00', userEmail: 'alex.one@example.test', action: 'sharing_default.created', targetType: 'user', targetId: 7101, userId: 7101 }]);
+					if (url.includes('7102')) return ok([{ id: 9102, occurredAt: '2026-07-03 12:35:00', userEmail: 'alex.two@example.test', action: 'sharing_default.created', targetType: 'user', targetId: 7102, userId: 7102 }]);
+					return ok([]);
+				}
+				return ok([]);
+			})
+		);
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
+		const filter = screen.getByLabelText('Filter by user');
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+
+		const first = await screen.findByRole('button', { name: /alex\.one@example\.test/ });
+		const second = await screen.findByRole('button', { name: /alex\.two@example\.test/ });
+		expect(first).toBeInTheDocument();
+		expect(second).toBeInTheDocument();
+		expect(calls.some((c) => c.url.includes('user_id='))).toBe(false);
+
+		await fireEvent.click(first);
+		await waitFor(() => expect(screen.getByText(/user 7101/)).toBeInTheDocument());
+		expect(screen.queryByText(/user 7102/)).toBeNull();
+		await screen.findByRole('button', { name: /clear identity filter/i });
+
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /alex\.two@example\.test/ }));
+		await waitFor(() => expect(screen.getByText(/user 7102/)).toBeInTheDocument());
+		expect(screen.queryByText(/user 7101/)).toBeNull();
+
+		expect(calls.filter((c) => c.url.includes('user_id=')).map((c) => new URL(c.url, location.origin).searchParams.get('user_id'))).toEqual(['7101', '7102']);
+		await fireEvent.click(await screen.findByRole('button', { name: /clear identity filter/i }));
+		await waitFor(() => expect(screen.queryByText(/user 7102/)).toBeNull());
+	});
+
+	it('drops an older audit user search after the filter is cleared', async () => {
+		let userSearches = 0;
+		const oldSearch = Promise.withResolvers<unknown[]>();
+		const calls: { url: string; method: string }[] = [];
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string, init?: RequestInit) => {
+				calls.push({ url, method: init?.method ?? 'GET' });
+				const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => '' });
+				if (url.includes('/api/admin/sharing/defaults')) return ok(DEFAULTS);
+				if (url.includes('/api/admin/users')) {
+					userSearches += 1;
+					if (userSearches === 1) return oldSearch.promise.then(ok);
+					return ok([{ id: 7103, email: 'alex.current@example.test', displayName: 'Alex Same' }]);
+				}
+				return ok([]);
+			})
+		);
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
+		const filter = screen.getByLabelText('Filter by user');
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await waitFor(() => expect(userSearches).toBe(1));
+
+		await fireEvent.input(filter, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		oldSearch.resolve([{ id: 7101, email: 'alex.old@example.test', displayName: 'Alex Same' }]);
+
+		await fireEvent.input(filter, { target: { value: 'Alex Same' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await waitFor(() => expect(screen.getByRole('button', { name: /alex\.current@example\.test/ })).toBeInTheDocument());
+		expect(screen.queryByRole('button', { name: /alex\.old@example\.test/ })).toBeNull();
+		expect(calls.some((c) => c.url.includes('/api/admin/sharing/audit') && c.url.includes('7101'))).toBe(false);
+	});
+
+	it('distinguishes not searched, no matching user, no audit for user, and query error states', async () => {
+		const calls: { url: string }[] = [];
+		let failAudit = false;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn((url: string) => {
+				calls.push({ url });
+				const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, json: async () => body, text: async () => '' });
+				if (url.includes('/api/admin/sharing/defaults')) return ok(DEFAULTS);
+				if (url.includes('/api/admin/users')) {
+					if (url.includes('missing')) return ok([]);
+					return ok([{ id: 7109, email: 'nobody@example.test', displayName: 'Nobody' }]);
+				}
+				if (url.includes('/api/admin/sharing/audit')) {
+					if (failAudit) return Promise.resolve({ ok: false, status: 500, json: async () => ({ detail: 'audit boom' }), text: async () => 'audit boom' });
+					return ok([]);
+				}
+				return ok([]);
+			})
+		);
+		await renderAsUser(SharingPage, {}, { isAdmin: true });
+		setSharingPerms();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Audit' }));
+		await waitFor(() => expect(screen.getByText(/Scope: all users/)).toBeInTheDocument());
+		expect(screen.getByText(/Showing all sharing changes/)).toBeInTheDocument();
+
+		const filter = screen.getByLabelText('Filter by user') as HTMLInputElement;
+		await fireEvent.input(filter, { target: { value: 'missing' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await waitFor(() => expect(screen.getByText(/No matching user found for "missing"/)).toBeInTheDocument());
+		expect(filter.value).toBe('missing');
+
+		await fireEvent.input(filter, { target: { value: 'nobody' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+		await fireEvent.click(await screen.findByRole('button', { name: /nobody@example\.test/ }));
+		await waitFor(() => expect(screen.getByText(/No sharing changes recorded for nobody@example\.test/)).toBeInTheDocument());
+
+		failAudit = true;
+		await fireEvent.click(screen.getByRole('button', { name: /clear identity filter/i }));
+		await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+		expect(screen.queryByText(/No sharing changes recorded/)).toBeNull();
 	});
 });
 

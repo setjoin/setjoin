@@ -60,9 +60,6 @@
 		"lib/components/drive/FileList.svelte": [
 			"--border-focus"
 		],
-		"lib/components/drive/NodeAccessDrawer.svelte": [
-			"--text-danger"
-		],
 		"lib/components/drive/VersionDrawer.svelte": [
 			"--danger-border",
 			"--warning-border"
@@ -142,13 +139,6 @@
 		"routes/admin/(identity)/conditional-access/templates/TemplateWizard.svelte": [
 			"--overlay",
 			"--text-base"
-		],
-		"routes/admin/(mail)/exchange-replacement/+page.svelte": [
-			"--accent-primary",
-			"--status-danger",
-			"--status-success",
-			"--surface-muted",
-			"--text-on-accent"
 		],
 		"routes/admin/(mail)/smime-trust/+page.svelte": [
 			"--surface-input"

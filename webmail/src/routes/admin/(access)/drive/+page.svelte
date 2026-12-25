@@ -12,8 +12,8 @@
 	import AdminTrashPanel from '$lib/components/admin/drive/AdminTrashPanel.svelte';
 	import AdminAuditPanel from '$lib/components/admin/drive/AdminAuditPanel.svelte';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage } from '$lib/drive/errors';
-	import { isUnavailableError } from '$lib/admin/unavailable';
+	import { driveErrorMessage, isUnknownOutcomeError } from '$lib/drive/errors';
+	import { getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 
 	// P6 Task 15/16: a per-space tab strip below the space table — Locks &
@@ -32,13 +32,32 @@
 	let canManage = $derived(hasPermission($adminPermissions, 'drive.manage'));
 
 	let spaces = $state<DriveSpace[]>([]);
+	let spacesLoading = $state(true);
+	let spacesLoaded = $state(false);
 	let spaceId = $state<number | null>(null);
 	let selectedSpace = $derived(spaces.find((s) => s.id === spaceId) ?? null);
 	let locks = $state<DriveLockRow[]>([]);
 	let loading = $state(false);
 	let error = $state('');
+	let locksError = $state('');
+	let breakUnknownNotice = $state('');
+	let locksVerified = $state(false);
 	let unavailableError = $state<unknown>(null);
+	let locksUnavailableError = $state<unknown>(null);
+	let unavailableSource = $state<'spaces' | 'locks'>('spaces');
+	let spacesRequestSeq = 0;
+	let lockRequestSeq = 0;
 	let breakTarget = $state<DriveLockRow | null>(null);
+
+	function clearLockState() {
+		lockRequestSeq += 1;
+		breakTarget = null;
+		locks = [];
+		locksError = '';
+		locksVerified = false;
+		locksUnavailableError = null;
+		loading = false;
+	}
 
 	// listSpacesAdmin (?admin=1, drive.view-gated cross-tenant read) — every
 	// space in the org, not just ones this admin happens to be a member of
@@ -46,62 +65,161 @@
 	// was the ponytail gap flagged here before P5, now closed since the
 	// compliance table needs every gxp space regardless of membership).
 	async function loadSpaces() {
+		const requestId = ++spacesRequestSeq;
 		unavailableError = null;
+		unavailableSource = 'spaces';
 		error = '';
+		spacesLoading = true;
 		try {
-			spaces = await api.listSpacesAdmin();
-			if (spaces.length > 0 && spaceId === null) {
-				spaceId = spaces[0].id;
+			const nextSpaces = await api.listSpacesAdmin();
+			if (requestId !== spacesRequestSeq) return;
+			spaces = nextSpaces;
+			spacesLoaded = true;
+			const stillExists = spaceId !== null && nextSpaces.some((s) => s.id === spaceId);
+			if (nextSpaces.length === 0) {
+				spaceId = null;
+				clearLockState();
+			} else if (spaceId !== null && !stillExists) {
+				spaceId = null;
+				clearLockState();
+			} else if (spaceId === null) {
+				spaceId = nextSpaces[0].id;
 				await loadLocks();
 			}
 		} catch (e) {
+			if (requestId !== spacesRequestSeq) return;
 			if (isUnavailableError(e)) {
-				unavailableError = e;
-			} else {
-				error = driveErrorMessage(e);
-			}
-		}
-	}
-
-	async function loadLocks() {
-		if (spaceId === null) return;
-		loading = true;
-		try {
-			const res = await api.listLocks(spaceId);
-			locks = res.locks;
-			unavailableError = null;
-			error = '';
-		} catch (e) {
-			if (isUnavailableError(e)) {
+				unavailableSource = 'spaces';
 				unavailableError = e;
 			} else {
 				error = driveErrorMessage(e);
 			}
 		} finally {
-			loading = false;
+			if (requestId === spacesRequestSeq) spacesLoading = false;
+		}
+	}
+
+	async function loadLocks() {
+		const targetSpaceId = spaceId;
+		const requestId = ++lockRequestSeq;
+		breakTarget = null;
+		locks = [];
+		locksError = '';
+		locksVerified = false;
+		locksUnavailableError = null;
+		loading = targetSpaceId !== null;
+		if (targetSpaceId === null) return;
+		try {
+			const res = await api.listLocks(targetSpaceId);
+			if (requestId !== lockRequestSeq || spaceId !== targetSpaceId) return;
+			locks = res.locks;
+			locksVerified = true;
+			locksError = '';
+			locksUnavailableError = null;
+			if (unavailableSource === 'locks') unavailableSource = 'spaces';
+		} catch (e) {
+			if (requestId !== lockRequestSeq || spaceId !== targetSpaceId) return;
+			locks = [];
+			locksVerified = false;
+			if (isUnavailableError(e)) {
+				unavailableSource = 'locks';
+				locksUnavailableError = e;
+			} else {
+				unavailableSource = 'locks';
+				locksError = driveErrorMessage(e);
+			}
+		} finally {
+			if (requestId === lockRequestSeq) loading = false;
+		}
+	}
+
+	async function retryLocksAfter404(targetSpaceId: number) {
+		const requestId = ++spacesRequestSeq;
+		spacesLoading = true;
+		unavailableError = null;
+		error = '';
+		try {
+			const nextSpaces = await api.listSpacesAdmin();
+			if (requestId !== spacesRequestSeq) return;
+			spaces = nextSpaces;
+			spacesLoaded = true;
+			unavailableError = null;
+			error = '';
+			if (!nextSpaces.some((s) => s.id === targetSpaceId)) {
+				spaceId = null;
+				clearLockState();
+				return;
+			}
+			if (spaceId === targetSpaceId) {
+				await loadLocks();
+			}
+		} catch (e) {
+			if (requestId !== spacesRequestSeq) return;
+			if (isUnavailableError(e)) {
+				unavailableSource = 'spaces';
+				unavailableError = e;
+			} else {
+				error = driveErrorMessage(e);
+			}
+		} finally {
+			if (requestId === spacesRequestSeq) spacesLoading = false;
 		}
 	}
 
 	function retryLoad() {
+		if ((locksUnavailableError || locksError || unavailableSource === 'locks') && spaceId !== null) {
+			const status = getUnavailableStatus(locksUnavailableError);
+			if (status === 404) {
+				void retryLocksAfter404(spaceId);
+				return;
+			}
+			locksUnavailableError = null;
+			locksError = '';
+			void loadLocks();
+			return;
+		}
 		unavailableError = null;
+		unavailableSource = 'spaces';
 		error = '';
 		void loadSpaces();
 	}
 
 	function selectSpace(id: number) {
 		spaceId = id;
+		unavailableError = null;
+		unavailableSource = 'spaces';
+		error = '';
+		breakUnknownNotice = '';
+		clearLockState();
 		void loadLocks();
 	}
 
 	async function confirmBreak() {
-		if (!breakTarget) return;
-		const nodeId = breakTarget.nodeId;
+		const target = breakTarget;
+		if (!canView || !canManage || !target || loading || !locksVerified || locksError || locksUnavailableError || unavailableError) return;
+		if (selectedSpace === null || spaceId === null || selectedSpace.id !== spaceId) return;
+		if (!locks.some((lock) => lock.nodeId === target.nodeId)) return;
+		const targetSpaceId = spaceId;
+		const generation = lockRequestSeq;
 		breakTarget = null;
+		breakUnknownNotice = '';
 		try {
-			await api.unlockFile(nodeId, { break: true });
-			await loadLocks();
+			await api.unlockFile(target.nodeId, { break: true });
+			if (canView && generation === lockRequestSeq && spaceId === targetSpaceId) await loadLocks();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (canView && generation === lockRequestSeq && spaceId === targetSpaceId) {
+				if (isUnknownOutcomeError(e)) {
+					await loadLocks();
+					if (spaceId === targetSpaceId && !locksError && !locksUnavailableError) {
+						breakUnknownNotice = t('drive.errors.unknownOutcome');
+					}
+				} else {
+					locks = [];
+					locksVerified = false;
+					unavailableSource = 'locks';
+					locksError = driveErrorMessage(e);
+				}
+			}
 		}
 	}
 
@@ -145,13 +263,18 @@
 			<AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
 		{:else}
 			{#if error}
-				<p class="drive-admin__error" role="alert">{error}</p>
+				<div class="drive-admin__error-row">
+					<p class="drive-admin__error" role="alert">{error}</p>
+					<Button variant="secondary" size="sm" onclick={retryLoad}>{t('common.retry')}</Button>
+				</div>
 			{/if}
 
 			<Card flush={true}>
-			{#if spaces.length === 0}
+			{#if spacesLoading && !spacesLoaded}
+				<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
+			{:else if spacesLoaded && spaces.length === 0}
 				<EmptyState title={t('drive.compliance.spacesTable.empty')} />
-			{:else}
+			{:else if spaces.length > 0}
 				{@const spaceRows = spaces as unknown as Record<string, unknown>[]}
 				<Table columns={SPACE_COLUMNS} rows={spaceRows}>
 					{#snippet cell(row, col)}
@@ -197,11 +320,21 @@
 
 				<Card flush={true}>
 					<h2 class="drive-admin__subtitle">{t('drive.admin.lockList.title')}</h2>
+					{#if breakUnknownNotice && !loading && !locksError && !locksUnavailableError}
+						<p class="drive-admin__error" role="alert">{breakUnknownNotice}</p>
+					{/if}
 					{#if loading}
 						<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
-					{:else if locks.length === 0}
+					{:else if locksUnavailableError}
+						<AdminUnavailableState error={locksUnavailableError} onRetry={retryLoad} />
+					{:else if locksError}
+						<div class="drive-admin__error-row">
+							<p class="drive-admin__error" role="alert">{locksError}</p>
+							<Button variant="secondary" size="sm" onclick={retryLoad}>{t('common.retry')}</Button>
+						</div>
+					{:else if locksVerified && locks.length === 0}
 						<EmptyState title={t('drive.admin.lockList.empty')} />
-					{:else}
+					{:else if locksVerified}
 						{@const rows = locks as unknown as Record<string, unknown>[]}
 						<Table columns={COLUMNS} {rows}>
 							{#snippet cell(row, col)}
@@ -268,6 +401,16 @@
 		gap: 3px;
 		font-size: var(--text-xs);
 		color: var(--text-caption);
+	}
+	.drive-admin__error-row {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+	}
+	.drive-admin__error-row .drive-admin__error {
+		flex: 1;
+		min-width: 0;
 	}
 	.drive-admin__error {
 		font-size: var(--text-sm);

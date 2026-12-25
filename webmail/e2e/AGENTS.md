@@ -13,6 +13,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)
 - [Team actions](DOX.md#team-actions-901) — synthetic task, approval and Chat receipts on desktop and touch
 - [Approval workflows](DOX.md#approval-workflows) — isolated held mail, signed confirmation and policy persistence
+- [Assessment and mailbox operations](DOX.md#assessment-and-mailbox-operations) — run selection, transfer targets and keyboard confirmation
 - [Migration receipts](DOX.md#migration-receipts) — synthetic setup, viewport names and recovery
 - [Calendar availability](DOX.md#calendar-availability) and [import receipts](DOX.md#calendar-import-receipts) with the four-event sample
 - [The rules that keep the suite deterministic, including personal and admin policy replay](DOX.md#the-rules-that-keep-the-suite-deterministic)

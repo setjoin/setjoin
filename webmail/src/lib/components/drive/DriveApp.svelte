@@ -14,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
-	import { driveErrorMessage } from '$lib/drive/errors';
+	import { driveErrorMessage, isUnauthorizedError, isUnknownOutcomeError } from '$lib/drive/errors';
 	import SpaceList from './SpaceList.svelte';
 	import DriveTree from './DriveTree.svelte';
 	import FileList from './FileList.svelte';
@@ -61,6 +61,13 @@
 
 	let currentFolderId = $state<number | null>(null);
 	let currentFolderCapabilities = $state<api.DriveCapability[]>([]);
+	let confirmedFolderTrail = $state<Array<{ id: number; name: string }>>([]);
+	let pendingFolderTarget = $state<{
+		id: number | null;
+		name: string;
+		trail: Array<{ id: number; name: string }>;
+	} | null>(null);
+	let folderNavError = $state('');
 	let canCreate = $derived(currentFolderCapabilities.includes('create_child'));
 	let deletedView = $state(false);
 	let listing = $state<DriveNode[]>([]);
@@ -73,6 +80,13 @@
 	let selectedCanModify = $derived(selectedFile?.capabilities?.includes('modify_content') ?? false);
 	let versions = $state<DriveVersion[]>([]);
 	let versionsLoading = $state(false);
+	let versionsError = $state('');
+	let fileVersionGen = 0;
+
+	let destroyTarget = $state<DriveNode | null>(null);
+	let destroyBusy = $state(false);
+	let destroyError = $state('');
+	let trashedNoticeAction = $state(false);
 
 	$effect(() => {
 		void selectedFile?.id;
@@ -89,39 +103,131 @@
 	let newSpaceName = $state('');
 	let newSpaceClassification = $state<'regular' | 'secure' | 'gxp'>('regular');
 	let creatingSpace = $state(false);
+	let newSpaceError = $state('');
 
 	let showNewFolderDialog = $state(false);
 	let newFolderName = $state('');
+	let creatingFolder = $state(false);
+	let newFolderError = $state('');
 
 	// ── P6 Task 13: name search ────────────────────────────────────────────
 	let searchQuery = $state('');
 	let searchScope = $state<'current' | 'all'>('current');
 	const driveSearch = new DriveSearchStore();
+	let activeSearchScopeLabel = $derived(
+		searchScope === 'all'
+			? t('drive.search.scope.all')
+			: t('drive.search.scope.current', { name: selectedSpace?.name ?? '' }),
+	);
 
 	function runSearch() {
 		driveSearch.query(searchQuery, { spaceId: searchScope === 'current' ? selectedSpaceId : null });
 	}
 
+	function handleSessionExpired() {
+		listingGen += 1;
+		fileVersionGen += 1;
+		listing = [];
+		listingLoading = false;
+		currentFolderCapabilities = [];
+		confirmedFolderTrail = [];
+		pendingFolderTarget = null;
+		folderNavError = '';
+		selectedFile = null;
+		versions = [];
+		versionsLoading = false;
+		versionsError = '';
+		accessNode = null;
+		destroyTarget = null;
+		destroyBusy = false;
+		destroyError = '';
+		bannerError = t('drive.errors.sessionExpired');
+	}
+
 	async function openSearchResult(item: DriveSearchItem) {
 		searchQuery = '';
 		driveSearch.clear();
-		if (selectedSpaceId !== item.spaceId) selectedSpaceId = item.spaceId;
+		if (selectedSpaceId !== item.spaceId) {
+			selectedSpaceId = item.spaceId;
+			listing = [];
+			currentFolderId = null;
+			currentFolderCapabilities = [];
+			sinceSeq = 0;
+			confirmedFolderTrail = [];
+			pendingFolderTarget = null;
+			folderNavError = '';
+			accessNode = null;
+			destroyTarget = null;
+			destroyError = '';
+			destroyBusy = false;
+			creatingFolder = false;
+			showNewFolderDialog = false;
+			newFolderError = '';
+		}
+		listingGen += 1;
+		const navListingGen = listingGen;
+		const navSpaceId = item.spaceId;
+		const navRevEpoch = spaceRevocationEpoch.get(navSpaceId) ?? 0;
+		fileVersionGen += 1;
 		selectedFile = null;
+		versions = [];
+		versionsError = '';
+		listing = [];
 		deletedView = false;
 		asOfMode = false;
 		try {
 			if (item.kind === 'folder') {
-				await selectFolderFromTree(item.id);
+				await navigateToFolder(item.id, item.name, [{ id: item.id, name: item.name }]);
 			} else {
+				listingLoading = true;
+				const targetSpaceId = item.spaceId;
+				const parentAccess = item.parentId === null ? null : await api.getNodeAccess(item.parentId);
+				const nextCaps = item.parentId === null
+					? (spaces.find((s) => s.id === targetSpaceId)?.rootCapabilities ?? [])
+					: (parentAccess?.capabilities ?? []);
+				const nextListing = await api.tree(targetSpaceId, { parent: item.parentId, deleted: false });
+				if (
+					selectedSpaceId !== targetSpaceId ||
+					listingGen !== navListingGen ||
+					(spaceRevocationEpoch.get(targetSpaceId) ?? 0) !== navRevEpoch
+				) return;
 				currentFolderId = item.parentId;
-				if (item.parentId === null) currentFolderCapabilities = selectedSpace?.rootCapabilities ?? [];
-				else currentFolderCapabilities = (await api.getNodeAccess(item.parentId)).capabilities;
-				await loadListing();
+				currentFolderCapabilities = nextCaps;
+				confirmedFolderTrail = item.parentId === null
+					? []
+					: [{ id: item.parentId, name: parentAccess?.nodeName || String(item.parentId) }];
+				pendingFolderTarget = null;
+				folderNavError = '';
+				listing = nextListing;
 				const found = listing.find((n) => n.id === item.id);
 				if (found) await selectFile(found);
+				else accessNode = null;
 			}
 		} catch (e) {
+			if (
+				selectedSpaceId !== navSpaceId ||
+				listingGen !== navListingGen ||
+				(spaceRevocationEpoch.get(navSpaceId) ?? 0) !== navRevEpoch
+			) return;
+			if (isUnauthorizedError(e)) {
+				handleSessionExpired();
+				return;
+			}
+			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 403 || status === 404) {
+				listing = [];
+				currentFolderCapabilities = [];
+				selectedFile = null;
+				versions = [];
+				versionsError = '';
+				accessNode = null;
+				pendingFolderTarget = null;
+				folderNavError = '';
+				destroyTarget = null;
+			}
 			bannerError = driveErrorMessage(e);
+		} finally {
+			if (navListingGen === listingGen) listingLoading = false;
 		}
 	}
 
@@ -216,14 +322,31 @@
 	}
 
 	function selectSpace(id: number) {
+		fileVersionGen += 1;
 		quickView = null;
 		virtualAnchor = null;
 		selectedSpaceId = id;
+		listing = [];
 		currentFolderId = null;
 		currentFolderCapabilities = spaces.find((space) => space.id === id)?.rootCapabilities ?? [];
+		confirmedFolderTrail = [];
+		pendingFolderTarget = null;
+		folderNavError = '';
 		deletedView = false;
 		selectedFile = null;
+		versions = [];
+		versionsLoading = false;
+		versionsError = '';
 		accessNode = null;
+		destroyTarget = null;
+		destroyBusy = false;
+		destroyError = '';
+		creatingFolder = false;
+		showNewFolderDialog = false;
+		newFolderError = '';
+		trashedNoticeAction = false;
+		searchQuery = '';
+		driveSearch.clear();
 		sinceSeq = spaces.find((space) => space.id === id)?.changeSeq ?? 0;
 		exitAsOf();
 		void loadListing();
@@ -307,11 +430,22 @@
 		} catch (e) {
 			if (isStale()) return;
 			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 401) {
+				handleSessionExpired();
+				return;
+			}
 			if (status === 403 || status === 404) {
-				// Revoked folder / subtree: never leave stale revoked rows visible (#555).
+				// Revoked folder / subtree: never leave stale revoked rows or write
+				// capabilities visible (#555, #903).
 				listing = [];
+				currentFolderCapabilities = [];
 				selectedFile = null;
+				versions = [];
+				versionsError = '';
 				accessNode = null;
+				pendingFolderTarget = null;
+				folderNavError = '';
+				destroyTarget = null;
 			}
 			bannerError = driveErrorMessage(e);
 		} finally {
@@ -319,53 +453,214 @@
 		}
 	}
 
+	async function navigateToFolder(
+		id: number | null,
+		name: string,
+		targetTrail: Array<{ id: number; name: string }>,
+		knownCaps?: api.DriveCapability[],
+	) {
+		const targetSpaceId = selectedSpaceId;
+		if (targetSpaceId === null) return;
+		const gen = ++listingGen;
+		const revEpoch = spaceRevocationEpoch.get(targetSpaceId) ?? 0;
+		const isStale = (): boolean =>
+			gen !== listingGen ||
+			selectedSpaceId !== targetSpaceId ||
+			(spaceRevocationEpoch.get(targetSpaceId) ?? 0) !== revEpoch;
+		listingLoading = true;
+		folderNavError = '';
+		let resolvedName = name;
+		let resolvedTrail = targetTrail;
+		try {
+			let nextCaps: api.DriveCapability[];
+			if (id === null) {
+				nextCaps = selectedSpace?.rootCapabilities ?? [];
+			} else if (knownCaps) {
+				nextCaps = knownCaps;
+			} else {
+				try {
+					const nodeAccess = await api.getNodeAccess(id);
+					nextCaps = nodeAccess.capabilities;
+					if (nodeAccess.nodeName) {
+						resolvedName = nodeAccess.nodeName;
+						resolvedTrail = targetTrail.map((entry) =>
+							entry.id === id && entry.name === String(id) ? { ...entry, name: resolvedName } : entry
+						);
+					}
+				} catch (capErr) {
+					if (isStale()) return;
+					const capStatus = (capErr as { status?: unknown } | null)?.status;
+					if (capStatus === 401) {
+						handleSessionExpired();
+						return;
+					}
+					if (capStatus === 403 || capStatus === 404) {
+						listing = [];
+						currentFolderCapabilities = [];
+						selectedFile = null;
+						accessNode = null;
+						pendingFolderTarget = null;
+						bannerError = driveErrorMessage(capErr);
+						return;
+					}
+					nextCaps = [];
+				}
+			}
+			const nextListing = await api.tree(targetSpaceId, { parent: id, deleted: deletedView });
+			if (isStale()) return;
+			// Commit the target location atomically only after the listing read succeeds.
+			fileVersionGen += 1;
+			currentFolderId = id;
+			currentFolderCapabilities = nextCaps;
+			confirmedFolderTrail = resolvedTrail;
+			pendingFolderTarget = null;
+			folderNavError = '';
+			listing = nextListing;
+			selectedFile = null;
+			versions = [];
+			versionsError = '';
+			accessNode = null;
+			destroyTarget = null;
+			exitAsOf();
+		} catch (e) {
+			if (isStale()) return;
+			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 401) {
+				handleSessionExpired();
+				return;
+			}
+			if (status === 403 || status === 404) {
+				listing = [];
+				currentFolderCapabilities = [];
+				selectedFile = null;
+				versions = [];
+				versionsError = '';
+				accessNode = null;
+				pendingFolderTarget = null;
+				folderNavError = '';
+				destroyTarget = null;
+				bannerError = driveErrorMessage(e);
+				return;
+			}
+			// Keep the last confirmed location (D1) intact and show the D2 error + retry.
+			pendingFolderTarget = { id, name: resolvedName, trail: resolvedTrail };
+			folderNavError = t('drive.tree.folderLoadFailed', { name: resolvedName });
+		} finally {
+			if (gen === listingGen) listingLoading = false;
+		}
+	}
+
+	function retryPendingFolder() {
+		const target = pendingFolderTarget;
+		if (!target) return;
+		void navigateToFolder(target.id, target.name, target.trail);
+	}
+
 	function openFolder(id: number) {
 		const folder = listing.find((item) => item.id === id);
-		currentFolderId = id;
-		currentFolderCapabilities = folder?.capabilities ?? [];
-		selectedFile = null;
-		accessNode = null;
-		exitAsOf();
-		void loadListing();
+		const name = folder?.name ?? String(id);
+		const nextTrail = [...confirmedFolderTrail, { id, name }];
+		void navigateToFolder(id, name, nextTrail, folder?.capabilities);
+	}
+
+	function goUpFolder() {
+		if (currentFolderId === null || listingLoading) return;
+		if (confirmedFolderTrail.length <= 1) {
+			void navigateToFolder(null, selectedSpace?.name ?? t('drive.tree.root'), []);
+		} else {
+			const nextTrail = confirmedFolderTrail.slice(0, -1);
+			const parent = nextTrail[nextTrail.length - 1];
+			void navigateToFolder(parent.id, parent.name, nextTrail);
+		}
+	}
+
+	function navigateBreadcrumb(index: number) {
+		if (index < 0) {
+			void navigateToFolder(null, selectedSpace?.name ?? t('drive.tree.root'), []);
+			return;
+		}
+		const target = confirmedFolderTrail[index];
+		if (!target || target.id === currentFolderId) return;
+		void navigateToFolder(target.id, target.name, confirmedFolderTrail.slice(0, index + 1));
 	}
 
 	// DriveTree selection includes the synthetic root (null) — DriveTree's own
 	// "onSelect" folder id already means "current folder", root included.
 	async function selectFolderFromTree(id: number | null) {
-		currentFolderId = id;
-		selectedFile = null;
-		accessNode = null;
-		if (id === null) currentFolderCapabilities = selectedSpace?.rootCapabilities ?? [];
-		else {
-			try { currentFolderCapabilities = (await api.getNodeAccess(id)).capabilities; }
-			catch { currentFolderCapabilities = []; }
+		if (id === null) {
+			await navigateToFolder(null, selectedSpace?.name ?? t('drive.tree.root'), []);
+			return;
 		}
-		exitAsOf();
-		void loadListing();
+		const existingIdx = confirmedFolderTrail.findIndex((entry) => entry.id === id);
+		const knownRow = listing.find((item) => item.id === id);
+		const name = knownRow?.name ?? confirmedFolderTrail[existingIdx]?.name ?? String(id);
+		const nextTrail = existingIdx >= 0
+			? confirmedFolderTrail.slice(0, existingIdx + 1)
+			: [{ id, name }];
+		await navigateToFolder(id, name, nextTrail, knownRow?.capabilities);
 	}
 
 	function toggleTrashView() {
+		fileVersionGen += 1;
 		deletedView = !deletedView;
+		listing = [];
+		trashedNoticeAction = false;
+		bannerNotice = '';
 		selectedFile = null;
+		versions = [];
+		versionsError = '';
+		destroyTarget = null;
+		destroyError = '';
+		pendingFolderTarget = null;
+		folderNavError = '';
 		exitAsOf();
 		void loadListing();
 	}
 
 	async function selectFile(node: DriveNode) {
+		const gen = ++fileVersionGen;
+		const targetNodeId = node.id;
+		const targetSpaceId = selectedSpaceId;
 		accessNode = null;
 		selectedFile = node;
+		versions = [];
+		versionsError = '';
 		versionsLoading = true;
 		try {
-			versions = await api.listVersions(node.id);
+			const nextVersions = await api.listVersions(targetNodeId);
+			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
+			versions = nextVersions;
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
+			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 401) {
+				handleSessionExpired();
+				return;
+			}
+			if (status === 403 || status === 404) {
+				versions = [];
+				selectedFile = null;
+				accessNode = null;
+				bannerError = driveErrorMessage(e);
+				return;
+			}
+			versions = [];
+			versionsError = t('drive.version.loadFailed', { name: node.name });
 		} finally {
-			versionsLoading = false;
+			if (gen === fileVersionGen) versionsLoading = false;
 		}
 	}
 
+	function retryVersions() {
+		if (!selectedFile) return;
+		void selectFile(selectedFile);
+	}
+
 	function openAccess(node: DriveNode) {
+		fileVersionGen += 1;
 		selectedFile = null;
+		versions = [];
+		versionsError = '';
 		accessNode = node;
 	}
 
@@ -373,13 +668,33 @@
 	// head_version_id (branch resolve) or the row's branchCount/lock badges
 	// (branch create/label set — BranchPanel/VersionDrawer's onChanged hooks).
 	async function refreshSelectedFile() {
-		if (!selectedFile) return;
+		const targetFile = selectedFile;
+		if (!targetFile) return;
+		const targetNodeId = targetFile.id;
+		const targetSpaceId = selectedSpaceId;
+		const gen = ++fileVersionGen;
 		try {
-			versions = await api.listVersions(selectedFile.id);
+			const nextVersions = await api.listVersions(targetNodeId);
+			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
+			versions = nextVersions;
+			versionsError = '';
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
+			const status = (e as { status?: unknown } | null)?.status;
+			if (status === 401) {
+				handleSessionExpired();
+				return;
+			}
+			if (status === 403 || status === 404) {
+				versions = [];
+				selectedFile = null;
+				accessNode = null;
+				bannerError = driveErrorMessage(e);
+				return;
+			}
+			versionsError = t('drive.version.loadFailed', { name: targetFile.name });
 		}
-		await loadListing();
+		if (selectedSpaceId === targetSpaceId) await loadListing();
 	}
 
 	$effect(() => { void loadSpaces(); });
@@ -422,10 +737,18 @@
 					requestRefresh: () => coord.trigger({ kind: 'space', id: String(spaceId) }, {consumerId: 'drive-online:' + spaceId}),
 					clearSpaceView: () => {
 						bumpSpaceRevocationEpoch(spaceId);
+						fileVersionGen += 1;
 						listingLoading = false;
 						listing = [];
+						currentFolderCapabilities = [];
+						confirmedFolderTrail = [];
+						pendingFolderTarget = null;
+						folderNavError = '';
 						selectedFile = null;
+						versions = [];
+						versionsError = '';
 						accessNode = null;
+						destroyTarget = null;
 					},
 				}),
 			),
@@ -509,30 +832,101 @@
 	}
 
 	async function handleTrash(node: DriveNode) {
+		const targetSpaceId = selectedSpaceId;
 		try {
 			await api.trashNode(node.id);
+			if (selectedSpaceId !== targetSpaceId) return;
+			if (selectedFile?.id === node.id) {
+				fileVersionGen += 1;
+				selectedFile = null;
+				versions = [];
+				versionsError = '';
+			}
+			bannerNotice = t('drive.tree.trashedNotice', { name: node.name });
+			trashedNoticeAction = true;
 			await loadListing();
-			if (selectedFile?.id === node.id) selectedFile = null;
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
+			if (isUnauthorizedError(e)) {
+				handleSessionExpired();
+				return;
+			}
+			if (isUnknownOutcomeError(e)) {
+				await loadListing();
+				if (selectedSpaceId !== targetSpaceId || bannerError) return;
+				bannerError = t('drive.errors.unknownOutcome');
+				return;
+			}
 			bannerError = driveErrorMessage(e);
 		}
 	}
 
 	async function handleRestore(node: DriveNode) {
+		const targetSpaceId = selectedSpaceId;
 		try {
 			await api.restoreNode(node.id);
+			if (selectedSpaceId !== targetSpaceId) return;
+			bannerNotice = t('drive.tree.restoredNotice', { name: node.name });
+			trashedNoticeAction = false;
 			await loadListing();
 		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
+			if (isUnauthorizedError(e)) {
+				handleSessionExpired();
+				return;
+			}
+			if (isUnknownOutcomeError(e)) {
+				await loadListing();
+				if (selectedSpaceId !== targetSpaceId || bannerError) return;
+				bannerError = t('drive.errors.unknownOutcome');
+				return;
+			}
 			bannerError = driveErrorMessage(e);
 		}
 	}
 
-	async function handleDestroy(node: DriveNode) {
+	function requestDestroy(node: DriveNode) {
+		destroyError = '';
+		destroyTarget = node;
+	}
+
+	function cancelDestroy() {
+		if (destroyBusy) return;
+		destroyTarget = null;
+		destroyError = '';
+	}
+
+	async function confirmDestroy() {
+		const target = destroyTarget;
+		if (!target || destroyBusy || !listing.some((item) => item.id === target.id)) return;
+		const targetSpaceId = selectedSpaceId;
+		destroyBusy = true;
+		destroyError = '';
 		try {
-			await api.destroyNode(node.id);
+			await api.destroyNode(target.id);
+			if (selectedSpaceId !== targetSpaceId) return;
+			destroyTarget = null;
 			await loadListing();
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (selectedSpaceId !== targetSpaceId) return;
+			if (isUnauthorizedError(e)) {
+				handleSessionExpired();
+				return;
+			}
+			if (isUnknownOutcomeError(e)) {
+				await loadListing();
+				if (selectedSpaceId !== targetSpaceId) return;
+				if (!listing.some((item) => item.id === target.id)) {
+					destroyTarget = null;
+					destroyError = '';
+					return;
+				}
+				destroyError = t('drive.errors.unknownOutcome');
+				return;
+			}
+			destroyError = driveErrorMessage(e);
+		} finally {
+			if (selectedSpaceId === targetSpaceId) destroyBusy = false;
 		}
 	}
 
@@ -562,35 +956,64 @@
 		return t('drive.watch.toast.generic');
 	}
 
-	function submitNewFolder() {
+	async function submitNewFolder() {
 		const name = newFolderName.trim();
-		if (!name || selectedSpaceId === null) return;
-		api
-			.createNode({ spaceId: selectedSpaceId, parentId: currentFolderId, kind: 'folder', name })
-			.then(() => {
+		if (!name || selectedSpaceId === null || creatingFolder) return;
+		const targetSpaceId = selectedSpaceId;
+		creatingFolder = true;
+		newFolderError = '';
+		try {
+			await api.createNode({ spaceId: targetSpaceId, parentId: currentFolderId, kind: 'folder', name });
+			if (selectedSpaceId !== targetSpaceId) return;
+			showNewFolderDialog = false;
+			newFolderName = '';
+			newFolderError = '';
+			await loadListing();
+		} catch (e) {
+			if (selectedSpaceId !== targetSpaceId) return;
+			if (isUnauthorizedError(e)) {
 				showNewFolderDialog = false;
-				newFolderName = '';
-				return loadListing();
-			})
-			.catch((e) => {
-				bannerError = driveErrorMessage(e);
-			});
+				handleSessionExpired();
+				return;
+			}
+			if (isUnknownOutcomeError(e)) {
+				await loadListing();
+				if (selectedSpaceId !== targetSpaceId) return;
+				newFolderError = t('drive.errors.unknownOutcome');
+				return;
+			}
+			newFolderError = driveErrorMessage(e);
+		} finally {
+			if (selectedSpaceId === targetSpaceId) creatingFolder = false;
+		}
 	}
 
 	// ── space create ────────────────────────────────────────────────────────
 	async function submitNewSpace() {
 		const name = newSpaceName.trim();
-		if (!name) return;
+		if (!name || creatingSpace) return;
 		creatingSpace = true;
+		newSpaceError = '';
 		try {
 			const { id } = await api.createSpace({ name, classification: newSpaceClassification });
 			showNewSpaceDialog = false;
 			newSpaceName = '';
 			newSpaceClassification = 'regular';
+			newSpaceError = '';
 			await loadSpaces();
 			selectSpace(id);
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (isUnauthorizedError(e)) {
+				showNewSpaceDialog = false;
+				handleSessionExpired();
+				return;
+			}
+			if (isUnknownOutcomeError(e)) {
+				await loadSpaces();
+				newSpaceError = t('drive.errors.unknownOutcome');
+				return;
+			}
+			newSpaceError = driveErrorMessage(e);
 		} finally {
 			creatingSpace = false;
 		}
@@ -699,7 +1122,12 @@
 			<div class="drive-app__notice" role="status">
 				<Icon name="Lock" size={14} />
 				<span>{bannerNotice}</span>
-				<Button variant="ghost" size="sm" onclick={() => (bannerNotice = '')}>{t('common.close')}</Button>
+				{#if trashedNoticeAction && !deletedView}
+					<Button variant="ghost" size="sm" onclick={() => { trashedNoticeAction = false; toggleTrashView(); }}>
+						{t('drive.tree.viewTrash')}
+					</Button>
+				{/if}
+				<Button variant="ghost" size="sm" onclick={() => { bannerNotice = ''; trashedNoticeAction = false; }}>{t('common.close')}</Button>
 			</div>
 		{/if}
 	</div>
@@ -724,11 +1152,11 @@
 								oninput={runSearch}
 							/>
 							<Select
-								aria-label={t('drive.search.label')}
+								aria-label={t('drive.search.scope.label')}
 								bind:value={searchScope}
 								onchange={runSearch}
 								options={[
-									{ value: 'current', label: selectedSpace.name },
+									{ value: 'current', label: t('drive.search.scope.current', { name: selectedSpace.name }) },
 									{ value: 'all', label: t('drive.search.scope.all') },
 								]}
 							/>
@@ -758,7 +1186,7 @@
 								{t('drive.members.title')}
 							</Button>
 							{#if canCreate && !deletedView && !asOfMode}
-								<Button variant="secondary" size="sm" onclick={() => (showNewFolderDialog = true)}>
+								<Button variant="secondary" size="sm" onclick={() => { newFolderError = ''; showNewFolderDialog = true; }}>
 									<Icon name="Folder" size={14} />
 									{t('drive.tree.newFolder')}
 								</Button>
@@ -779,6 +1207,56 @@
 						</div>{/if}
 					</div>
 
+					{#if !quickView && !asOfMode}
+						<nav class="drive-app__breadcrumb" aria-label={t('drive.breadcrumb.label')}>
+							<Button
+								variant="ghost"
+								size="sm"
+								class="drive-app__up-btn"
+								data-testid="drive-breadcrumb-up"
+								disabled={currentFolderId === null || listingLoading}
+								onclick={goUpFolder}
+							>
+								<Icon name="ChevronUp" size={14} />
+								{t('drive.breadcrumb.up')}
+							</Button>
+							<ol class="drive-app__crumb-list">
+								<li>
+									<button
+										type="button"
+										class="drive-app__crumb"
+										aria-current={currentFolderId === null ? 'page' : undefined}
+										onclick={() => navigateBreadcrumb(-1)}
+									>
+										{selectedSpace.name}
+									</button>
+								</li>
+								{#each confirmedFolderTrail as crumb, idx (crumb.id)}
+									<li class="drive-app__crumb-sep" aria-hidden="true">/</li>
+									<li>
+										<button
+											type="button"
+											class="drive-app__crumb"
+											aria-current={idx === confirmedFolderTrail.length - 1 ? 'page' : undefined}
+											onclick={() => navigateBreadcrumb(idx)}
+										>
+											{crumb.name}
+										</button>
+									</li>
+								{/each}
+							</ol>
+						</nav>
+					{/if}
+
+					{#if folderNavError && pendingFolderTarget}
+						<div class="drive-app__folder-error" role="alert">
+							<Icon name="AlertTriangle" size={14} />
+							<span>{folderNavError}</span>
+							<Button variant="secondary" size="sm" onclick={retryPendingFolder}>{t('common.retry')}</Button>
+							<Button variant="ghost" size="sm" onclick={() => { folderNavError = ''; pendingFolderTarget = null; }}>{t('common.close')}</Button>
+						</div>
+					{/if}
+
 					<!-- Task 15: the only markup search rows and as-of rows genuinely share
 					     (icon + name + optional size) — the rest of each row (search's
 					     navigate-away click vs as-of's notLive badge / restore-version
@@ -796,6 +1274,9 @@
 
 					{#if searchQuery.trim().length >= 2}
 						<div class="drive-app__search-results">
+							<p class="drive-app__search-scope" aria-live="polite">
+								{t('drive.search.scope.showing', { scope: activeSearchScopeLabel })}
+							</p>
 							{#if driveSearch.loading}
 								<div class="drive-app__search-status"><Spinner size={16} /></div>
 							{:else if driveSearch.error}
@@ -868,7 +1349,7 @@
 								onRename={handleRename}
 								onTrash={handleTrash}
 								onRestore={handleRestore}
-								onDestroy={handleDestroy}
+								onDestroy={requestDestroy}
 								onManageFolderAdmins={(node) => (folderAdminsFor = node)}
 								onManageAccess={openAccess}
 								onWatch={handleWatchToggle}
@@ -878,11 +1359,15 @@
 									node={selectedFile}
 									spaceId={selectedSpace.id}
 									{versions}
+									{versionsError}
 									loading={versionsLoading}
 									classification={selectedSpace.classification}
 									canWrite={selectedCanModify}
 									onClose={() => {
+										fileVersionGen += 1;
 										selectedFile = null;
+										versions = [];
+										versionsError = '';
 										branchDrawerOpen = false;
 									}}
 									onOpenBranches={() => (branchDrawerOpen = true)}
@@ -890,6 +1375,7 @@
 									onUploadNewVersion={(file) => versionSave.requestUploadNewVersion(file)}
 									onView={handleViewVersion}
 									onLabelsChanged={refreshSelectedFile}
+									onRetryVersions={retryVersions}
 								/>
 								<BranchPanel
 									open={branchDrawerOpen}
@@ -925,7 +1411,7 @@
 	onLeft={() => void loadSpaces()}
 />
 
-<Dialog open={showNewSpaceDialog} title={t('drive.space.create')} onClose={() => (showNewSpaceDialog = false)}>
+<Dialog open={showNewSpaceDialog} title={t('drive.space.create')} onClose={() => { newSpaceError = ''; showNewSpaceDialog = false; }}>
 	<div class="ns-form">
 		<Input label={t('drive.space.name')} bind:value={newSpaceName} />
 		<Select
@@ -940,20 +1426,51 @@
 		{#if newSpaceClassification !== 'regular'}
 			<p class="ns-form__warning" role="alert">{t('drive.space.noDowngradeWarning')}</p>
 		{/if}
+		{#if newSpaceError}
+			<p class="ns-form__error" role="alert">{newSpaceError}</p>
+		{/if}
 	</div>
 	{#snippet footer()}
 		<Button variant="primary" disabled={creatingSpace || !newSpaceName.trim()} onclick={submitNewSpace}>
 			{creatingSpace ? t('common.loading') : t('drive.space.create')}
 		</Button>
-		<Button variant="secondary" onclick={() => (showNewSpaceDialog = false)}>{t('common.cancel')}</Button>
+		<Button variant="secondary" onclick={() => { newSpaceError = ''; showNewSpaceDialog = false; }}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
 
-<Dialog open={showNewFolderDialog} title={t('drive.tree.newFolder')} onClose={() => (showNewFolderDialog = false)}>
-	<Input label={t('drive.tree.newFolder')} bind:value={newFolderName} />
+<Dialog open={showNewFolderDialog} title={t('drive.tree.newFolder')} onClose={() => { newFolderError = ''; showNewFolderDialog = false; }}>
+	<div class="ns-form">
+		<Input label={t('drive.tree.newFolder')} bind:value={newFolderName} />
+		{#if newFolderError}
+			<p class="ns-form__error" role="alert">{newFolderError}</p>
+		{/if}
+	</div>
 	{#snippet footer()}
-		<Button variant="primary" disabled={!newFolderName.trim()} onclick={submitNewFolder}>{t('common.save')}</Button>
-		<Button variant="secondary" onclick={() => (showNewFolderDialog = false)}>{t('common.cancel')}</Button>
+		<Button variant="primary" disabled={creatingFolder || !newFolderName.trim()} onclick={submitNewFolder}>
+			{creatingFolder ? t('common.loading') : t('common.save')}
+		</Button>
+		<Button variant="secondary" disabled={creatingFolder} onclick={() => { newFolderError = ''; showNewFolderDialog = false; }}>{t('common.cancel')}</Button>
+	{/snippet}
+</Dialog>
+
+<Dialog open={destroyTarget !== null} title={t('drive.tree.destroyTitle')} onClose={cancelDestroy}>
+	{#if destroyTarget}
+		<div class="ns-form">
+			<p>
+				{destroyTarget.kind === 'folder'
+					? t('drive.tree.destroyConfirmFolder', { name: destroyTarget.name })
+					: t('drive.tree.destroyConfirmFile', { name: destroyTarget.name })}
+			</p>
+			{#if destroyError}
+				<p class="ns-form__error" role="alert">{destroyError}</p>
+			{/if}
+		</div>
+	{/if}
+	{#snippet footer()}
+		<Button variant="secondary" disabled={destroyBusy} onclick={cancelDestroy}>{t('common.cancel')}</Button>
+		<Button variant="danger" disabled={destroyBusy} onclick={confirmDestroy}>
+			{destroyBusy ? t('common.loading') : t('drive.tree.destroy')}
+		</Button>
 	{/snippet}
 </Dialog>
 
@@ -1108,6 +1625,78 @@
 		display: flex;
 		gap: var(--space-2);
 		align-items: center;
+		flex-wrap: wrap;
+	}
+	.drive-app__breadcrumb {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding: var(--space-1) var(--space-3);
+		border-bottom: 1px solid var(--border-subtle);
+		flex-wrap: wrap;
+	}
+	.drive-app__crumb-list {
+		display: flex;
+		align-items: center;
+		flex-wrap: wrap;
+		gap: var(--space-1);
+		list-style: none;
+		margin: 0;
+		padding: 0;
+		min-width: 0;
+	}
+	.drive-app__crumb {
+		border: none;
+		background: none;
+		padding: var(--space-1) var(--space-2);
+		border-radius: var(--radius-xs);
+		font-size: var(--text-sm);
+		color: var(--text-secondary);
+		cursor: pointer;
+	}
+	.drive-app__crumb[aria-current='page'] {
+		color: var(--text-primary);
+		font-weight: 600;
+	}
+	.drive-app__crumb:hover {
+		background: var(--surface-hover);
+	}
+	.drive-app__crumb:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+	.drive-app__crumb-sep {
+		color: var(--text-tertiary);
+		font-size: var(--text-xs);
+	}
+	.drive-app__folder-error {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		flex-wrap: wrap;
+		padding: var(--space-2) var(--space-3);
+		background: var(--danger-bg);
+		color: var(--danger-fg);
+		font-size: var(--text-sm);
+		border-bottom: 1px solid var(--border-default);
+	}
+	.drive-app__folder-error span {
+		flex: 1;
+		min-width: 0;
+	}
+	.drive-app__search-scope {
+		margin: 0;
+		padding: var(--space-1) var(--space-3) 0;
+		font-size: var(--text-xs);
+		color: var(--text-caption);
+	}
+	.ns-form__error {
+		font-size: var(--text-sm);
+		color: var(--danger-fg);
+		background: var(--danger-bg);
+		padding: var(--space-2);
+		border-radius: var(--radius-sm);
+		margin: 0;
 	}
 	.drive-app__file-input {
 		position: absolute;
@@ -1219,6 +1808,23 @@
 		flex-shrink: 0;
 	}
 
+	@media (max-width: 768px) {
+		.drive-app__toolbar-actions {
+			width: 100%;
+			flex-wrap: wrap;
+			overflow-x: visible;
+			padding-bottom: 1px;
+		}
+		.drive-app__toolbar-actions :global(button) {
+			flex: 0 0 auto;
+		}
+		.drive-app__breadcrumb :global(.drive-app__up-btn),
+		.drive-app__crumb {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	@media (max-width: 767px) {
 		.drive-app__body {
 			flex-direction: column;
@@ -1244,19 +1850,19 @@
 			max-width: none;
 		}
 		.drive-app__search :global(.sj-select-wrap) {
-			flex-basis: 112px;
-		}
-		.drive-app__toolbar-actions {
-			width: 100%;
-			overflow-x: auto;
-			padding-bottom: 1px;
-		}
-		.drive-app__toolbar-actions :global(button) {
-			flex: 0 0 auto;
+			flex-basis: 140px;
 		}
 		.drive-app__panes {
 			flex-direction: column;
 			overflow: hidden;
+		}
+	}
+
+	@media (pointer: coarse) {
+		.drive-app__breadcrumb :global(.drive-app__up-btn),
+		.drive-app__crumb {
+			min-width: var(--touch-target-min);
+			min-height: var(--touch-target-min);
 		}
 	}
 </style>
