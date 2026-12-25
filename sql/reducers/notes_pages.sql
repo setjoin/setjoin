@@ -1,11 +1,14 @@
 -- notes_pages.sql — page create/save/move/copy/delete reducers (E03 / #999).
 -- Global lock order (plan §3.2 L): ① (owner, operation_id) advisory xact lock
--- → ② quick ensure per-user advisory lock (quick path only) → ④ section row
--- locks by ascending UUID → ⑤ page/parent/subtree row locks by ascending UUID
--- → ⑥ receipt/audit/notify. PATCH reads the page unlocked for its section id,
--- locks that section, then re-reads the page FOR UPDATE and rechecks
--- section_id/revision; a concurrent move is reported as retryable BZ338 instead
--- of upgrading locks. Content save never bumps tree_version.
+-- → ② quick ensure per-user advisory lock (quick path only) → ④ every section
+-- row lock touched by the operation, in ascending UUID order → ⑤ page/parent/
+-- subtree/referencing page row locks in ascending UUID order → ⑥ receipt/audit/
+-- notify. PATCH reads the page unlocked for its section id, locks that section,
+-- then re-reads the page FOR UPDATE and rechecks section_id/revision; a
+-- concurrent move is reported as retryable BZ338 instead of upgrading locks.
+-- Move tree-version expectations (including the same-section shorthand) are
+-- resolved inside the transaction after receipt replay and row locks. Content
+-- save never bumps tree_version.
 -- audit: EXEMPT Notes audit is written via notes_audit_write in the same transaction.
 
 CREATE OR REPLACE FUNCTION public.notes_page_create(
@@ -52,6 +55,11 @@ BEGIN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
@@ -249,6 +257,11 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
   IF p_base_revision IS NULL OR p_base_revision < 1 THEN
     RAISE EXCEPTION 'notes base revision is invalid'
       USING ERRCODE = 'BZ335',
@@ -376,9 +389,9 @@ BEGIN
        AND public.notes_notebook_role(p_user_id, p.notebook_id) IN ('owner', 'editor')
     RETURNING p.revision, p.updated_at INTO v_new_revision, v_new_updated;
     IF NOT FOUND THEN
-      RAISE EXCEPTION 'notes not found'
-        USING ERRCODE = 'BZ334',
-              HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
     END IF;
 
     INSERT INTO public.notes_operation_receipts (
@@ -517,7 +530,8 @@ CREATE OR REPLACE FUNCTION public.notes_page_move(
   p_operation_id                   UUID,
   p_request_digest                 TEXT,
   p_request_id                     TEXT DEFAULT NULL,
-  p_ip                             INET DEFAULT NULL
+  p_ip                             INET DEFAULT NULL,
+  p_expected_tree_version          BIGINT DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -535,6 +549,8 @@ DECLARE
   v_target_nb         UUID;
   v_source_tree       BIGINT;
   v_target_tree       BIGINT;
+  v_expected_source   BIGINT;
+  v_expected_target   BIGINT;
   v_source_kind       TEXT;
   v_target_kind       TEXT;
   v_source_default    boolean;
@@ -568,10 +584,13 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
-  IF p_expected_source_tree_version IS NULL
-     OR p_expected_target_tree_version IS NULL
-     OR p_target_section_id IS NULL THEN
-    RAISE EXCEPTION 'notes move requires expected tree versions and target section'
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF p_target_section_id IS NULL THEN
+    RAISE EXCEPTION 'notes move requires a target section'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
@@ -671,8 +690,24 @@ BEGIN
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
-  IF p_expected_source_tree_version IS DISTINCT FROM v_source_tree
-     OR p_expected_target_tree_version IS DISTINCT FROM v_target_tree THEN
+  v_expected_source := COALESCE(p_expected_source_tree_version, p_expected_tree_version);
+  IF v_expected_source IS NULL THEN
+    RAISE EXCEPTION 'notes move requires an expected source tree version'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF v_target_section = v_source_section THEN
+    v_expected_target := COALESCE(p_expected_target_tree_version, p_expected_tree_version);
+  ELSE
+    v_expected_target := p_expected_target_tree_version;
+  END IF;
+  IF v_expected_target IS NULL THEN
+    RAISE EXCEPTION 'notes move requires an explicit target tree version across sections'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF v_expected_source IS DISTINCT FROM v_source_tree
+     OR v_expected_target IS DISTINCT FROM v_target_tree THEN
     RAISE EXCEPTION 'notes tree version conflict'
       USING ERRCODE = 'BZ338',
             HINT = jsonb_build_object(
@@ -957,6 +992,7 @@ DECLARE
   v_target_kind   TEXT;
   v_target_default boolean;
   v_source_tree   BIGINT;
+  v_target_tree   BIGINT;
   v_locked_source boolean := FALSE;
   v_locked_target boolean := FALSE;
   v_sec           RECORD;
@@ -978,6 +1014,11 @@ BEGIN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   IF p_target_section_id IS NULL THEN
     RAISE EXCEPTION 'notes copy requires a target section'
@@ -1023,6 +1064,7 @@ BEGIN
       v_target_nb := v_sec.notebook_id;
       v_target_kind := v_sec.kind;
       v_target_default := v_sec.is_default;
+      v_target_tree := v_sec.tree_version;
       v_locked_target := TRUE;
     END IF;
   END LOOP;
@@ -1079,7 +1121,7 @@ BEGIN
                 'type', 'conflict',
                 'slug', 'notes_tree_conflict',
                 'currentSourceTreeVersion', v_source_tree,
-                'currentTargetTreeVersion', v_source_tree
+                'currentTargetTreeVersion', v_target_tree
               )::text;
     END IF;
     RAISE EXCEPTION 'notes not found'
@@ -1205,16 +1247,22 @@ SECURITY INVOKER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-  v_guc           BIGINT;
-  v_replay        jsonb;
+  v_guc            BIGINT;
+  v_replay         jsonb;
   v_source_section UUID;
-  v_source_nb     UUID;
-  v_page          public.notes_pages%ROWTYPE;
-  v_desc_ids      UUID[];
-  v_lock_id       UUID;
-  v_deleted       BIGINT := 0;
-  v_new_tree      BIGINT;
-  v_now           TIMESTAMPTZ := now();
+  v_source_nb      UUID;
+  v_source_tree    BIGINT;
+  v_page           public.notes_pages%ROWTYPE;
+  v_desc_ids       UUID[];
+  v_section_ids    UUID[];
+  v_ref_ids        UUID[];
+  v_page_lock_ids  UUID[];
+  v_unlocked_ref   boolean := FALSE;
+  v_locked_source  boolean := FALSE;
+  v_lock_id        UUID;
+  v_deleted        BIGINT := 0;
+  v_new_tree       BIGINT;
+  v_now            TIMESTAMPTZ := now();
 BEGIN
   v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
   IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
@@ -1226,6 +1274,11 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
@@ -1236,6 +1289,8 @@ BEGIN
     RETURN v_replay;
   END IF;
 
+  -- Unlocked read only to discover the source section for ascending section
+  -- lock order; the page is re-read FOR UPDATE after all sections are locked.
   SELECT p.section_id, p.notebook_id INTO v_source_section, v_source_nb
     FROM public.notes_pages p
    WHERE p.id = p_page_id
@@ -1246,11 +1301,55 @@ BEGIN
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
-  PERFORM 1 FROM public.notes_sections s
+  -- Pre-compute the subtree and every affected section (the source section plus
+  -- sections holding pages with conflict_of_page_id/copied_from_page_id into
+  -- the subtree) so section locks are acquired in ascending UUID order (④)
+  -- before any page row lock (⑤), avoiding cross-section delete deadlocks.
+  v_desc_ids := public.notes_page_descendant_ids(p_user_id, p_page_id);
+  IF COALESCE(cardinality(v_desc_ids), 0) = 0 THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF cardinality(v_desc_ids) > 1000 THEN
+    RAISE EXCEPTION 'notes subtree exceeds 1000 pages'
+      USING ERRCODE = 'BZ343',
+            HINT = '{"type":"conflict","slug":"notes_subtree_limit"}';
+  END IF;
+  SELECT COALESCE(array_agg(affected.sid ORDER BY affected.sid), ARRAY[]::uuid[])
+    INTO v_section_ids
+    FROM (
+      SELECT v_source_section AS sid
+      UNION
+      SELECT p.section_id
+        FROM public.notes_pages p
+       WHERE (p.conflict_of_page_id = ANY(v_desc_ids)
+              OR p.copied_from_page_id = ANY(v_desc_ids))
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+    ) AS affected;
+
+  FOR v_lock_id IN
+    SELECT s.id
+      FROM public.notes_sections s
+     WHERE s.id = ANY(v_section_ids)
+       AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+     ORDER BY s.id
+     FOR UPDATE
+  LOOP
+    IF v_lock_id = v_source_section THEN
+      v_locked_source := TRUE;
+    END IF;
+  END LOOP;
+  IF NOT v_locked_source THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  SELECT s.tree_version INTO v_source_tree
+    FROM public.notes_sections s
    WHERE s.id = v_source_section
      AND s.notebook_id = v_source_nb
-     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
-   FOR UPDATE;
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner';
   IF NOT FOUND THEN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
@@ -1275,15 +1374,17 @@ BEGIN
               HINT = jsonb_build_object(
                 'type', 'conflict',
                 'slug', 'notes_tree_conflict',
-                'currentSourceTreeVersion', 0,
-                'currentTargetTreeVersion', 0
+                'currentSourceTreeVersion', v_source_tree,
+                'currentTargetTreeVersion', v_source_tree
               )::text;
     END IF;
-    RAISE EXCEPTION 'notes not found'
-      USING ERRCODE = 'BZ334',
-            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+      RAISE EXCEPTION 'notes not found'
+        USING ERRCODE = 'BZ334',
+              HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
+  -- Recompute the subtree under the source section lock and verify that every
+  -- referencing page lives in a section locked above.
   v_desc_ids := public.notes_page_descendant_ids(p_user_id, p_page_id);
   IF COALESCE(cardinality(v_desc_ids), 0) = 0 THEN
     RAISE EXCEPTION 'notes not found'
@@ -1295,12 +1396,29 @@ BEGIN
       USING ERRCODE = 'BZ343',
             HINT = '{"type":"conflict","slug":"notes_subtree_limit"}';
   END IF;
+  SELECT COALESCE(array_agg(p.id ORDER BY p.id), ARRAY[]::uuid[]),
+         COALESCE(bool_or(NOT (p.section_id = ANY(v_section_ids))), FALSE)
+    INTO v_ref_ids, v_unlocked_ref
+    FROM public.notes_pages p
+   WHERE (p.conflict_of_page_id = ANY(v_desc_ids)
+          OR p.copied_from_page_id = ANY(v_desc_ids))
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+  IF v_unlocked_ref THEN
+    RAISE EXCEPTION 'notes page delete raced with a concurrent reference'
+      USING ERRCODE = 'BZ338',
+            HINT = jsonb_build_object(
+              'type', 'conflict',
+              'slug', 'notes_tree_conflict',
+              'currentSourceTreeVersion', v_source_tree,
+              'currentTargetTreeVersion', v_source_tree
+            )::text;
+  END IF;
 
+  -- Lock order ⑤: descendants plus every referencing page in ascending UUID.
+  v_page_lock_ids := v_desc_ids || COALESCE(v_ref_ids, ARRAY[]::uuid[]);
   FOR v_lock_id IN
     SELECT p.id FROM public.notes_pages p
-     WHERE p.id = ANY(v_desc_ids)
-       AND p.section_id = v_source_section
-       AND p.notebook_id = v_source_nb
+     WHERE p.id = ANY(v_page_lock_ids)
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
      ORDER BY p.id
      FOR UPDATE

@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 const BODY_LIMIT: usize = 512 * 1024;
 const NO_STORE: &str = "no-store";
+const RESERVED_PAGE_SEGMENTS: [&str; 3] = ["notebooks", "sections", "search"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -136,6 +137,10 @@ fn decoded_segments(raw_path: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_page_segment(segment: &str) -> bool {
+    !segment.is_empty() && !RESERVED_PAGE_SEGMENTS.contains(&segment)
+}
+
 fn classify(raw_path: &str, method: MethodKind) -> Option<Action> {
     let segments = decoded_segments(raw_path);
     // Gateway mounts both `/api/...` and (for a few surfaces) root paths; the
@@ -160,11 +165,15 @@ fn classify(raw_path: &str, method: MethodKind) -> Option<Action> {
         (MethodKind::Delete, ["notes", "sections", _]) => Some(Action::DeleteSection),
         (MethodKind::Post, ["notes", "sections", _, "pages"]) => Some(Action::CreatePage),
         (MethodKind::Get, ["notes", "search"]) => Some(Action::Search),
-        (MethodKind::Get, ["notes", _]) => Some(Action::GetPage),
-        (MethodKind::Patch, ["notes", _]) => Some(Action::SavePage),
-        (MethodKind::Delete, ["notes", _]) => Some(Action::DeletePage),
-        (MethodKind::Post, ["notes", _, "move"]) => Some(Action::MovePage),
-        (MethodKind::Post, ["notes", _, "copy"]) => Some(Action::CopyPage),
+        (MethodKind::Get, ["notes", page]) if is_page_segment(page) => Some(Action::GetPage),
+        (MethodKind::Patch, ["notes", page]) if is_page_segment(page) => Some(Action::SavePage),
+        (MethodKind::Delete, ["notes", page]) if is_page_segment(page) => Some(Action::DeletePage),
+        (MethodKind::Post, ["notes", page, "move"]) if is_page_segment(page) => {
+            Some(Action::MovePage)
+        }
+        (MethodKind::Post, ["notes", page, "copy"]) if is_page_segment(page) => {
+            Some(Action::CopyPage)
+        }
         _ => None,
     }
 }
@@ -191,22 +200,6 @@ fn collection_id_from_path(raw_path: &str) -> Option<String> {
     segments.get(4).cloned()
 }
 
-/// Resolve the source/target tree versions for a move request. `expectedTreeVersion`
-/// is the single-tree shorthand only for same-section moves; a cross-section move
-/// must name the target tree version explicitly instead of falling back to the
-/// source or shorthand version.
-fn resolve_move_versions(body: &MovePageBody, same_section: bool) -> Option<(i64, i64)> {
-    let expected_source = body
-        .expected_source_tree_version
-        .or(body.expected_tree_version)?;
-    let expected_target = match body.expected_target_tree_version {
-        Some(value) => value,
-        None if same_section => body.expected_tree_version?,
-        None => return None,
-    };
-    Some((expected_source, expected_target))
-}
-
 fn uuid_bytes(canonical: &str) -> Option<[u8; 16]> {
     let hex: String = canonical.chars().filter(|c| *c != '-').collect();
     if hex.len() != 32 {
@@ -223,7 +216,7 @@ fn uuid_bytes(canonical: &str) -> Option<[u8; 16]> {
 
 fn idempotency_key(r: &Request<Body>) -> Option<[u8; 16]> {
     let raw = setjoin_http_wire::input::header_text(r, "idempotency-key");
-    let canonical = setjoin_contracts::ids::parse_uuid(raw.trim())?;
+    let canonical = setjoin_contracts::ids::parse_nonzero_uuid(raw.trim())?;
     uuid_bytes(&canonical)
 }
 
@@ -527,24 +520,18 @@ async fn read_body<T: DeserializeOwned>(r: &mut Request<Body>) -> Result<T, Json
 }
 
 async fn not_entitled(
-    r: &Request<Body>,
     c: &RequestContext,
     factory: &setjoin_authz::principals::TxFactory,
-    auth: &setjoin_authz::Authorized,
+    user: &setjoin_authz::principals::UserPrincipal,
     path: &str,
+    id: String,
 ) -> Response<Body> {
     let ip = c.identity.client_ip.to_string();
-    if let Ok(principal) = factory.mint_user_from_authorized(auth, &ip).await {
-        let _ = tokio::time::timeout(
-            setjoin_authz::precheck_timeout(),
-            factory.audit_app_blocked(&principal, "notes", &ip),
-        )
-        .await;
-    }
-    let id = crate::jmap::reply::request_id(
-        r.headers().get("x-request-id"),
-        crate::jmap::random().unwrap_or([0; 16]),
-    );
+    let _ = tokio::time::timeout(
+        setjoin_authz::precheck_timeout(),
+        factory.audit_app_blocked(user, "notes", &ip),
+    )
+    .await;
     let detail = "Access to this application is not permitted for your account.";
     let mut response = notes_problem(403, detail, "forbidden", path, c, id, None);
     crate::problem::set_body(
@@ -660,7 +647,7 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
             };
             match setjoin_notes::app_entitled(&factory, &user).await {
                 Ok(true) => {}
-                Ok(false) => return not_entitled(&r, &c, &factory, &auth, &path_text).await,
+                Ok(false) => return not_entitled(&c, &factory, &user, &path_text, id).await,
                 Err(_) => {
                     return problem(
                         503,
@@ -1194,46 +1181,6 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         Ok(body) => body,
                         Err(error) => return read_failure(error, &path_text, &c, id),
                     };
-                    let same_section = if body.expected_target_tree_version.is_some()
-                        || body.expected_tree_version.is_none()
-                    {
-                        false
-                    } else {
-                        match setjoin_notes::page_get(&factory, &user, &page).await {
-                            Ok(Some(value)) => {
-                                let target =
-                                    setjoin_contracts::ids::parse_uuid(&body.target_section_id);
-                                target.is_some()
-                                    && value.get("sectionId").and_then(Value::as_str)
-                                        == target.as_deref()
-                            }
-                            Ok(None) => {
-                                return notes_problem(
-                                    404,
-                                    "not found",
-                                    "notes_not_found",
-                                    &path_text,
-                                    &c,
-                                    id,
-                                    None,
-                                )
-                            }
-                            Err(error) => return failure_response(&error, &path_text, &c, id),
-                        }
-                    };
-                    let Some((expected_source, expected_target)) =
-                        resolve_move_versions(&body, same_section)
-                    else {
-                        return notes_problem(
-                            400,
-                            "invalid request",
-                            "notes_invalid_request",
-                            &path_text,
-                            &c,
-                            id,
-                            None,
-                        );
-                    };
                     let outcome = setjoin_notes::page_move(
                         &factory,
                         &user,
@@ -1242,8 +1189,9 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         body.target_parent_page_id.as_deref(),
                         body.before_page_id.as_deref(),
                         body.after_page_id.as_deref(),
-                        expected_source,
-                        expected_target,
+                        body.expected_tree_version,
+                        body.expected_source_tree_version,
+                        body.expected_target_tree_version,
                         idem,
                         request_param,
                         ip_param,
@@ -1388,6 +1336,23 @@ mod tests {
             classify("/api/notes/search%2Fextra", MethodKind::Get),
             Some(Action::GetPage)
         );
+        for (path, method) in [
+            ("/api/notes/", MethodKind::Get),
+            ("/api/notes/", MethodKind::Patch),
+            ("/api/notes/", MethodKind::Delete),
+            ("/api/notes/notebooks", MethodKind::Patch),
+            ("/api/notes/notebooks", MethodKind::Delete),
+            ("/api/notes/sections", MethodKind::Get),
+            ("/api/notes/sections", MethodKind::Patch),
+            ("/api/notes/sections", MethodKind::Delete),
+            ("/api/notes/search", MethodKind::Patch),
+            ("/api/notes/search", MethodKind::Delete),
+            ("/api/notes/notebooks/move", MethodKind::Post),
+            ("/api/notes/sections/move", MethodKind::Post),
+            ("/api/notes/search/copy", MethodKind::Post),
+        ] {
+            assert_eq!(classify(path, method), None, "{method:?} {path}");
+        }
     }
 
     #[test]
@@ -1539,36 +1504,15 @@ mod tests {
     }
 
     #[test]
-    fn move_expectations_require_an_explicit_target_version_across_sections() {
-        let body = |target, source, tree| MovePageBody {
-            target_section_id: "00000000-0000-4000-8000-000000000002".into(),
-            target_parent_page_id: None,
-            before_page_id: None,
-            after_page_id: None,
-            expected_tree_version: tree,
-            expected_source_tree_version: source,
-            expected_target_tree_version: target,
-        };
-        assert_eq!(
-            resolve_move_versions(&body(Some(9), Some(1), Some(2)), false),
-            Some((1, 9))
-        );
-        assert_eq!(
-            resolve_move_versions(&body(None, Some(1), Some(2)), false),
-            None
-        );
-        assert_eq!(
-            resolve_move_versions(&body(None, Some(1), None), false),
-            None
-        );
-        assert_eq!(
-            resolve_move_versions(&body(None, None, Some(2)), true),
-            Some((2, 2))
-        );
-        assert_eq!(
-            resolve_move_versions(&body(None, Some(1), None), true),
-            None
-        );
+    fn move_body_carries_optional_tree_version_expectations() {
+        let body: MovePageBody = serde_json::from_value(json!({
+            "targetSectionId": "00000000-0000-4000-8000-000000000002",
+            "expectedTreeVersion": 4
+        }))
+        .expect("deserialize move body");
+        assert_eq!(body.expected_tree_version, Some(4));
+        assert_eq!(body.expected_source_tree_version, None);
+        assert_eq!(body.expected_target_tree_version, None);
     }
 
     #[test]

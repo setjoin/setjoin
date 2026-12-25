@@ -150,7 +150,7 @@ BEGIN
    ORDER BY p.position ASC, p.id ASC
    LIMIT 1;
   IF v_next_pos IS NULL THEN
-    IF v_anchor_pos <= 9223372036854774784 THEN
+    IF v_anchor_pos <= 9223372036854774783 THEN
       RETURN v_anchor_pos + 1024;
     END IF;
   ELSIF v_next_pos - v_anchor_pos > 1 THEN

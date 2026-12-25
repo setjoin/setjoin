@@ -4,7 +4,7 @@
 -- Deterministic single-connection tests: concurrency/deadlock proofs live in
 -- server/tests/conformance/tests/reducer_concurrency.rs (REQUIRE_DB=1).
 BEGIN;
-SELECT plan(188);
+SELECT plan(191);
 SELECT set_config('app.capture_notify', 'on', true);
 
 -- ── Schema / FK action / invariant contracts ───────────────────────────────
@@ -296,6 +296,10 @@ SELECT is(
 SELECT notes_notebook_create(:ua, 'Notebook One',
   'e0301000-0000-4000-8000-000000000010'::uuid, repeat('1', 64), NULL, NULL) ->> 'id' AS nb \gset
 SELECT ok(:'nb' IS NOT NULL, 'notebook create returns a stable UUID');
+SELECT is(
+  notes_tree(:ua, :'nb'::uuid) -> 'sections',
+  '[]'::jsonb,
+  'empty standard notebook returns an empty sections array');
 SELECT is(
   notes_notebook_create(:ua, 'Notebook One',
     'e0301000-0000-4000-8000-000000000010'::uuid, repeat('1', 64), NULL, NULL) ->> 'outcome',
@@ -590,10 +594,23 @@ SELECT throws_ok(format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::
   'BZ338', 'notes tree version conflict', 'stale expectedTreeVersion fails closed without writing a receipt');
 SELECT is(
   notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
-    :v_sec1b, :v_tsecb,
+    :v_tsecb, :v_tsecb,
     'e0301000-0000-4000-8000-000000000076'::uuid, repeat('c7', 32), NULL, NULL) ->> 'outcome',
   'unchanged',
   'no-op move returns unchanged');
+SELECT is(
+  notes_page_move(:ua, :'p2'::uuid, :'tsec'::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+    NULL::bigint, NULL::bigint,
+    'e0301000-0000-4000-8000-000000000084'::uuid, repeat('c10', 32), NULL, NULL,
+    :v_tsecb) ->> 'outcome',
+  'unchanged',
+  'same-section expectedTreeVersion shorthand resolves inside the reducer');
+SELECT throws_ok(
+  format($$ SELECT notes_page_move(%s, %L::uuid, %L::uuid, NULL::uuid, NULL::uuid, NULL::uuid,
+    NULL::bigint, NULL::bigint,
+    'e0301000-0000-4000-8000-000000000085'::uuid, repeat('c11', 32), NULL, NULL, %s) $$,
+    :ua, :'p1', :'tsec', :v_sec1b),
+  'BZ335', NULL, 'cross-section move with only expectedTreeVersion shorthand raises BZ335');
 SELECT is(
   (SELECT tree_version FROM notes_sections WHERE id = :'tsec'::uuid),
   1::bigint,
@@ -666,9 +683,10 @@ SELECT throws_ok(format($$ SELECT notes_page_copy(%s, %L::uuid, %L::uuid, NULL::
     'e0301000-0000-4000-8000-000000000092'::uuid, repeat('e3', 32), NULL, NULL) $$,
     :ua, 'e0309999-0000-4000-8000-000000000000', :'sec1'),
   'BZ334', NULL, 'copy of an unknown page raises BZ334');
+SELECT notes_page_copy(:ua, :'p1'::uuid, :'sec1'::uuid, NULL::uuid, NULL,
+  'e0301000-0000-4000-8000-000000000093'::uuid, repeat('e4', 32), NULL, NULL) ->> 'id' AS pcopy2 \gset
 SELECT is(
-  notes_page_copy(:ua, :'p1'::uuid, :'sec1'::uuid, NULL::uuid, NULL,
-    'e0301000-0000-4000-8000-000000000093'::uuid, repeat('e4', 32), NULL, NULL) ->> 'title',
+  notes_page_get(:ua, :'pcopy2'::uuid) ->> 'title',
   'P1 v3',
   'copy without title override inherits the source title');
 
@@ -701,7 +719,7 @@ SELECT notes_page_create(:ua, :'tsec'::uuid, 'Zeta two',
 SELECT notes_page_save(:ua, :'z2'::uuid, 1, 'Zeta two',
   '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"cat unique body"}]}]}'::jsonb,
   ARRAY['Work'], NULL,
-  'e0301000-0000-4000-8000-0000000000a4'::uuid, repeat('f5', 32), NULL, NULL) ->> 'id' AS z2saved \gset
+  'e0301000-0000-4000-8000-0000000000a4'::uuid, repeat('f5', 32), NULL, NULL) ->> 'pageId' AS z2saved \gset
 SELECT is(
   (SELECT count(*) FROM jsonb_array_elements(
      notes_search(:ua, 'Zeta', NULL::uuid, NULL::uuid, NULL::text, 50, NULL::text) -> 'items')),

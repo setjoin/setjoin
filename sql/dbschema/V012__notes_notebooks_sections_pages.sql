@@ -143,6 +143,8 @@ CREATE TABLE public.notes_pages (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT notes_pages_pkey PRIMARY KEY (id),
     CONSTRAINT notes_pages_id_section_key UNIQUE (id, section_id),
+    CONSTRAINT notes_pages_id_notebook_key UNIQUE (id, notebook_id),
+    CONSTRAINT notes_pages_id_owner_key UNIQUE (id, owner_user_id),
     CONSTRAINT notes_pages_scope_position_key UNIQUE NULLS NOT DISTINCT
         (section_id, parent_page_id, position) DEFERRABLE INITIALLY DEFERRED,
     CONSTRAINT notes_pages_owner_fk FOREIGN KEY (owner_user_id)
@@ -152,10 +154,12 @@ CREATE TABLE public.notes_pages (
     CONSTRAINT notes_pages_parent_fk FOREIGN KEY (parent_page_id, section_id)
         REFERENCES public.notes_pages(id, section_id)
         ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED,
-    CONSTRAINT notes_pages_conflict_fk FOREIGN KEY (conflict_of_page_id)
-        REFERENCES public.notes_pages(id) ON DELETE SET NULL,
-    CONSTRAINT notes_pages_copied_fk FOREIGN KEY (copied_from_page_id)
-        REFERENCES public.notes_pages(id) ON DELETE SET NULL,
+    CONSTRAINT notes_pages_conflict_fk FOREIGN KEY (conflict_of_page_id, notebook_id)
+        REFERENCES public.notes_pages(id, notebook_id)
+        ON DELETE SET NULL (conflict_of_page_id),
+    CONSTRAINT notes_pages_copied_fk FOREIGN KEY (copied_from_page_id, owner_user_id)
+        REFERENCES public.notes_pages(id, owner_user_id)
+        ON DELETE SET NULL (copied_from_page_id),
     CONSTRAINT notes_pages_updated_by_fk FOREIGN KEY (updated_by_user_id)
         REFERENCES public.users(id) ON DELETE SET NULL,
     CONSTRAINT notes_pages_parent_self_check CHECK (parent_page_id IS DISTINCT FROM id),
@@ -324,7 +328,7 @@ AS $$
       SELECT 1 FROM public.users u
        WHERE u.id = p_user_id AND u.enabled
     ) THEN NULL
-    WHEN public.is_guest_account(p_user_id) THEN NULL
+    WHEN COALESCE(public.is_guest_account(p_user_id), TRUE) THEN NULL
     WHEN NOT EXISTS (
       SELECT 1 FROM public.feature_toggles ft
        WHERE ft.key = 'feature.notes' AND ft.enabled
@@ -1378,7 +1382,7 @@ BEGIN
            AND p.notebook_id = n.id
            AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
       ), '[]'::jsonb)
-    ) ORDER BY s.position, s.id), '[]'::jsonb)
+    ) ORDER BY s.position, s.id) FILTER (WHERE s.id IS NOT NULL), '[]'::jsonb)
   )
     INTO v_out
     FROM public.notes_notebooks n
@@ -2486,7 +2490,7 @@ BEGIN
    ORDER BY p.position ASC, p.id ASC
    LIMIT 1;
   IF v_next_pos IS NULL THEN
-    IF v_anchor_pos <= 9223372036854774784 THEN
+    IF v_anchor_pos <= 9223372036854774783 THEN
       RETURN v_anchor_pos + 1024;
     END IF;
   ELSIF v_next_pos - v_anchor_pos > 1 THEN
@@ -2558,12 +2562,15 @@ $$;
 -- ---- embedded from sql/reducers/notes_pages.sql ----
 -- notes_pages.sql — page create/save/move/copy/delete reducers (E03 / #999).
 -- Global lock order (plan §3.2 L): ① (owner, operation_id) advisory xact lock
--- → ② quick ensure per-user advisory lock (quick path only) → ④ section row
--- locks by ascending UUID → ⑤ page/parent/subtree row locks by ascending UUID
--- → ⑥ receipt/audit/notify. PATCH reads the page unlocked for its section id,
--- locks that section, then re-reads the page FOR UPDATE and rechecks
--- section_id/revision; a concurrent move is reported as retryable BZ338 instead
--- of upgrading locks. Content save never bumps tree_version.
+-- → ② quick ensure per-user advisory lock (quick path only) → ④ every section
+-- row lock touched by the operation, in ascending UUID order → ⑤ page/parent/
+-- subtree/referencing page row locks in ascending UUID order → ⑥ receipt/audit/
+-- notify. PATCH reads the page unlocked for its section id, locks that section,
+-- then re-reads the page FOR UPDATE and rechecks section_id/revision; a
+-- concurrent move is reported as retryable BZ338 instead of upgrading locks.
+-- Move tree-version expectations (including the same-section shorthand) are
+-- resolved inside the transaction after receipt replay and row locks. Content
+-- save never bumps tree_version.
 -- audit: EXEMPT Notes audit is written via notes_audit_write in the same transaction.
 
 CREATE OR REPLACE FUNCTION public.notes_page_create(
@@ -2610,6 +2617,11 @@ BEGIN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
@@ -2807,6 +2819,11 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
   IF p_base_revision IS NULL OR p_base_revision < 1 THEN
     RAISE EXCEPTION 'notes base revision is invalid'
       USING ERRCODE = 'BZ335',
@@ -2934,9 +2951,9 @@ BEGIN
        AND public.notes_notebook_role(p_user_id, p.notebook_id) IN ('owner', 'editor')
     RETURNING p.revision, p.updated_at INTO v_new_revision, v_new_updated;
     IF NOT FOUND THEN
-      RAISE EXCEPTION 'notes not found'
-        USING ERRCODE = 'BZ334',
-              HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
     END IF;
 
     INSERT INTO public.notes_operation_receipts (
@@ -3075,7 +3092,8 @@ CREATE OR REPLACE FUNCTION public.notes_page_move(
   p_operation_id                   UUID,
   p_request_digest                 TEXT,
   p_request_id                     TEXT DEFAULT NULL,
-  p_ip                             INET DEFAULT NULL
+  p_ip                             INET DEFAULT NULL,
+  p_expected_tree_version          BIGINT DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -3093,6 +3111,8 @@ DECLARE
   v_target_nb         UUID;
   v_source_tree       BIGINT;
   v_target_tree       BIGINT;
+  v_expected_source   BIGINT;
+  v_expected_target   BIGINT;
   v_source_kind       TEXT;
   v_target_kind       TEXT;
   v_source_default    boolean;
@@ -3126,10 +3146,13 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
-  IF p_expected_source_tree_version IS NULL
-     OR p_expected_target_tree_version IS NULL
-     OR p_target_section_id IS NULL THEN
-    RAISE EXCEPTION 'notes move requires expected tree versions and target section'
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF p_target_section_id IS NULL THEN
+    RAISE EXCEPTION 'notes move requires a target section'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
@@ -3229,8 +3252,24 @@ BEGIN
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
-  IF p_expected_source_tree_version IS DISTINCT FROM v_source_tree
-     OR p_expected_target_tree_version IS DISTINCT FROM v_target_tree THEN
+  v_expected_source := COALESCE(p_expected_source_tree_version, p_expected_tree_version);
+  IF v_expected_source IS NULL THEN
+    RAISE EXCEPTION 'notes move requires an expected source tree version'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF v_target_section = v_source_section THEN
+    v_expected_target := COALESCE(p_expected_target_tree_version, p_expected_tree_version);
+  ELSE
+    v_expected_target := p_expected_target_tree_version;
+  END IF;
+  IF v_expected_target IS NULL THEN
+    RAISE EXCEPTION 'notes move requires an explicit target tree version across sections'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF v_expected_source IS DISTINCT FROM v_source_tree
+     OR v_expected_target IS DISTINCT FROM v_target_tree THEN
     RAISE EXCEPTION 'notes tree version conflict'
       USING ERRCODE = 'BZ338',
             HINT = jsonb_build_object(
@@ -3515,6 +3554,7 @@ DECLARE
   v_target_kind   TEXT;
   v_target_default boolean;
   v_source_tree   BIGINT;
+  v_target_tree   BIGINT;
   v_locked_source boolean := FALSE;
   v_locked_target boolean := FALSE;
   v_sec           RECORD;
@@ -3536,6 +3576,11 @@ BEGIN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   IF p_target_section_id IS NULL THEN
     RAISE EXCEPTION 'notes copy requires a target section'
@@ -3581,6 +3626,7 @@ BEGIN
       v_target_nb := v_sec.notebook_id;
       v_target_kind := v_sec.kind;
       v_target_default := v_sec.is_default;
+      v_target_tree := v_sec.tree_version;
       v_locked_target := TRUE;
     END IF;
   END LOOP;
@@ -3637,7 +3683,7 @@ BEGIN
                 'type', 'conflict',
                 'slug', 'notes_tree_conflict',
                 'currentSourceTreeVersion', v_source_tree,
-                'currentTargetTreeVersion', v_source_tree
+                'currentTargetTreeVersion', v_target_tree
               )::text;
     END IF;
     RAISE EXCEPTION 'notes not found'
@@ -3763,16 +3809,22 @@ SECURITY INVOKER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
-  v_guc           BIGINT;
-  v_replay        jsonb;
+  v_guc            BIGINT;
+  v_replay         jsonb;
   v_source_section UUID;
-  v_source_nb     UUID;
-  v_page          public.notes_pages%ROWTYPE;
-  v_desc_ids      UUID[];
-  v_lock_id       UUID;
-  v_deleted       BIGINT := 0;
-  v_new_tree      BIGINT;
-  v_now           TIMESTAMPTZ := now();
+  v_source_nb      UUID;
+  v_source_tree    BIGINT;
+  v_page           public.notes_pages%ROWTYPE;
+  v_desc_ids       UUID[];
+  v_section_ids    UUID[];
+  v_ref_ids        UUID[];
+  v_page_lock_ids  UUID[];
+  v_unlocked_ref   boolean := FALSE;
+  v_locked_source  boolean := FALSE;
+  v_lock_id        UUID;
+  v_deleted        BIGINT := 0;
+  v_new_tree       BIGINT;
+  v_now            TIMESTAMPTZ := now();
 BEGIN
   v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
   IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
@@ -3784,6 +3836,11 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
@@ -3794,6 +3851,8 @@ BEGIN
     RETURN v_replay;
   END IF;
 
+  -- Unlocked read only to discover the source section for ascending section
+  -- lock order; the page is re-read FOR UPDATE after all sections are locked.
   SELECT p.section_id, p.notebook_id INTO v_source_section, v_source_nb
     FROM public.notes_pages p
    WHERE p.id = p_page_id
@@ -3804,11 +3863,55 @@ BEGIN
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
-  PERFORM 1 FROM public.notes_sections s
+  -- Pre-compute the subtree and every affected section (the source section plus
+  -- sections holding pages with conflict_of_page_id/copied_from_page_id into
+  -- the subtree) so section locks are acquired in ascending UUID order (④)
+  -- before any page row lock (⑤), avoiding cross-section delete deadlocks.
+  v_desc_ids := public.notes_page_descendant_ids(p_user_id, p_page_id);
+  IF COALESCE(cardinality(v_desc_ids), 0) = 0 THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF cardinality(v_desc_ids) > 1000 THEN
+    RAISE EXCEPTION 'notes subtree exceeds 1000 pages'
+      USING ERRCODE = 'BZ343',
+            HINT = '{"type":"conflict","slug":"notes_subtree_limit"}';
+  END IF;
+  SELECT COALESCE(array_agg(affected.sid ORDER BY affected.sid), ARRAY[]::uuid[])
+    INTO v_section_ids
+    FROM (
+      SELECT v_source_section AS sid
+      UNION
+      SELECT p.section_id
+        FROM public.notes_pages p
+       WHERE (p.conflict_of_page_id = ANY(v_desc_ids)
+              OR p.copied_from_page_id = ANY(v_desc_ids))
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+    ) AS affected;
+
+  FOR v_lock_id IN
+    SELECT s.id
+      FROM public.notes_sections s
+     WHERE s.id = ANY(v_section_ids)
+       AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+     ORDER BY s.id
+     FOR UPDATE
+  LOOP
+    IF v_lock_id = v_source_section THEN
+      v_locked_source := TRUE;
+    END IF;
+  END LOOP;
+  IF NOT v_locked_source THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  SELECT s.tree_version INTO v_source_tree
+    FROM public.notes_sections s
    WHERE s.id = v_source_section
      AND s.notebook_id = v_source_nb
-     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
-   FOR UPDATE;
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner';
   IF NOT FOUND THEN
     RAISE EXCEPTION 'notes not found'
       USING ERRCODE = 'BZ334',
@@ -3833,15 +3936,17 @@ BEGIN
               HINT = jsonb_build_object(
                 'type', 'conflict',
                 'slug', 'notes_tree_conflict',
-                'currentSourceTreeVersion', 0,
-                'currentTargetTreeVersion', 0
+                'currentSourceTreeVersion', v_source_tree,
+                'currentTargetTreeVersion', v_source_tree
               )::text;
     END IF;
-    RAISE EXCEPTION 'notes not found'
-      USING ERRCODE = 'BZ334',
-            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+      RAISE EXCEPTION 'notes not found'
+        USING ERRCODE = 'BZ334',
+              HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
 
+  -- Recompute the subtree under the source section lock and verify that every
+  -- referencing page lives in a section locked above.
   v_desc_ids := public.notes_page_descendant_ids(p_user_id, p_page_id);
   IF COALESCE(cardinality(v_desc_ids), 0) = 0 THEN
     RAISE EXCEPTION 'notes not found'
@@ -3853,12 +3958,29 @@ BEGIN
       USING ERRCODE = 'BZ343',
             HINT = '{"type":"conflict","slug":"notes_subtree_limit"}';
   END IF;
+  SELECT COALESCE(array_agg(p.id ORDER BY p.id), ARRAY[]::uuid[]),
+         COALESCE(bool_or(NOT (p.section_id = ANY(v_section_ids))), FALSE)
+    INTO v_ref_ids, v_unlocked_ref
+    FROM public.notes_pages p
+   WHERE (p.conflict_of_page_id = ANY(v_desc_ids)
+          OR p.copied_from_page_id = ANY(v_desc_ids))
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+  IF v_unlocked_ref THEN
+    RAISE EXCEPTION 'notes page delete raced with a concurrent reference'
+      USING ERRCODE = 'BZ338',
+            HINT = jsonb_build_object(
+              'type', 'conflict',
+              'slug', 'notes_tree_conflict',
+              'currentSourceTreeVersion', v_source_tree,
+              'currentTargetTreeVersion', v_source_tree
+            )::text;
+  END IF;
 
+  -- Lock order ⑤: descendants plus every referencing page in ascending UUID.
+  v_page_lock_ids := v_desc_ids || COALESCE(v_ref_ids, ARRAY[]::uuid[]);
   FOR v_lock_id IN
     SELECT p.id FROM public.notes_pages p
-     WHERE p.id = ANY(v_desc_ids)
-       AND p.section_id = v_source_section
-       AND p.notebook_id = v_source_nb
+     WHERE p.id = ANY(v_page_lock_ids)
        AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
      ORDER BY p.id
      FOR UPDATE
@@ -4094,19 +4216,33 @@ BEGIN
   IF p_user_id IS NULL THEN
     RETURN;
   END IF;
-  -- Clear the paired conflict metadata before the FK's ON DELETE SET NULL can
-  -- null only conflict_of_page_id and trip notes_pages_conflict_pair_check.
+  -- Clear self/conflict references before DELETE so account erasure does not
+  -- depend on FK delete actions (parent_page_id) and never leaves a half-null
+  -- conflict pair from an ON DELETE SET NULL update.
+  WITH doomed AS (
+    SELECT x.id
+      FROM public.notes_pages x
+     WHERE x.owner_user_id = p_user_id
+        OR x.notebook_id IN (
+             SELECT n.id FROM public.notes_notebooks n
+              WHERE n.owner_user_id = p_user_id
+           )
+  )
   UPDATE public.notes_pages p
-     SET conflict_of_page_id = NULL,
-         conflict_base_revision = NULL
-   WHERE p.conflict_of_page_id IN (
-           SELECT x.id FROM public.notes_pages x
-            WHERE x.owner_user_id = p_user_id
-               OR x.notebook_id IN (
-                    SELECT n.id FROM public.notes_notebooks n
-                     WHERE n.owner_user_id = p_user_id
-                  )
-         );
+     SET conflict_of_page_id = CASE
+           WHEN p.conflict_of_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.conflict_of_page_id
+         END,
+         conflict_base_revision = CASE
+           WHEN p.conflict_of_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.conflict_base_revision
+         END,
+         parent_page_id = CASE
+           WHEN p.parent_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.parent_page_id
+         END
+   WHERE p.conflict_of_page_id IN (SELECT id FROM doomed)
+      OR p.parent_page_id IN (SELECT id FROM doomed);
   DELETE FROM public.notes_pages p
    WHERE p.owner_user_id = p_user_id
       OR p.notebook_id IN (
@@ -4219,9 +4355,9 @@ BEGIN
     -- Notes is fail-closed: an explicit enabled user_app_entitlements row is
     -- required (no default-allow), the feature toggle row must exist and be
     -- enabled, the user must be enabled, and Guest accounts never receive Notes.
-    IF p_app = 'notes' THEN
+    IF v_toggle_key = 'feature.notes' THEN
         RETURN EXISTS (SELECT 1 FROM users u WHERE u.id = p_user_id AND u.enabled)
-            AND NOT is_guest_account(p_user_id)
+            AND NOT COALESCE(is_guest_account(p_user_id), TRUE)
             AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.notes'), FALSE)
             AND COALESCE((SELECT enabled FROM user_app_entitlements
                            WHERE user_id = p_user_id AND app = 'notes'), FALSE);
@@ -4232,7 +4368,7 @@ BEGIN
         TRUE
     );
 
-    v_is_guest := is_guest_account(p_user_id);
+    v_is_guest := COALESCE(is_guest_account(p_user_id), TRUE);
 
     -- The Guest Accounts program toggle is an independent runtime belt. A
     -- pre-existing guest identity and its derived entitlement rows must become
@@ -4665,6 +4801,11 @@ BEGIN
       USING ERRCODE = 'BZ342',
             HINT = '{"type":"conflict","slug":"notes_quick_container_protected"}';
   END IF;
+  -- Keep the paired conflict columns consistent when the referenced original
+  -- row is detached by ON DELETE SET NULL or a direct UPDATE.
+  IF OLD.conflict_of_page_id IS NOT NULL AND NEW.conflict_of_page_id IS NULL THEN
+    NEW.conflict_base_revision := NULL;
+  END IF;
   RETURN NEW;
 END;
 $$;
@@ -4675,8 +4816,14 @@ LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  PERFORM public.notes_content_validate(NEW.content);
-  NEW.search_text := public.notes_content_search_text(NEW.content);
+  IF TG_OP = 'INSERT' THEN
+    PERFORM public.notes_content_validate(NEW.content);
+    NEW.search_text := public.notes_content_search_text(NEW.content);
+  ELSIF NEW.content IS DISTINCT FROM OLD.content
+     OR NEW.search_text IS DISTINCT FROM OLD.search_text THEN
+    PERFORM public.notes_content_validate(NEW.content);
+    NEW.search_text := public.notes_content_search_text(NEW.content);
+  END IF;
   RETURN NEW;
 END;
 $$;
@@ -4702,7 +4849,9 @@ CREATE TRIGGER notes_pages_content_guard_trg
 -- (deny-all) and is only reachable via the worker-owned notes_audit_write.
 -- ---------------------------------------------------------------------------
 CREATE POLICY notes_notebooks_select ON public.notes_notebooks FOR SELECT TO setjoin_app
-    USING (public.notes_notebook_role((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint), id) IS NOT NULL);
+    USING ((owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)
+        AND public.notes_account_active((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)) = 'active')
+        OR public.notes_notebook_role((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint), id) IS NOT NULL);
 CREATE POLICY notes_notebooks_insert ON public.notes_notebooks FOR INSERT TO setjoin_app
     WITH CHECK (owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)
         AND public.notes_account_active((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)) = 'active');
@@ -4739,9 +4888,11 @@ CREATE POLICY notes_pages_delete ON public.notes_pages FOR DELETE TO setjoin_app
     USING (public.notes_notebook_role((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint), notebook_id) IN ('owner', 'editor'));
 
 CREATE POLICY notes_operation_receipts_select ON public.notes_operation_receipts FOR SELECT TO setjoin_app
-    USING (owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint));
+    USING (owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)
+        AND public.notes_account_active((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)) = 'active');
 CREATE POLICY notes_operation_receipts_insert ON public.notes_operation_receipts FOR INSERT TO setjoin_app
-    WITH CHECK (owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint));
+    WITH CHECK (owner_user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)
+        AND public.notes_account_active((SELECT NULLIF(current_setting('app.current_user_id', true), '')::bigint)) = 'active');
 
 -- ---------------------------------------------------------------------------
 -- Feature registry projection: feature.notes is explicitly OFF by default and
@@ -4966,8 +5117,8 @@ REVOKE ALL ON FUNCTION public.notes_page_create(bigint, uuid, text, jsonb, uuid,
 GRANT EXECUTE ON FUNCTION public.notes_page_create(bigint, uuid, text, jsonb, uuid, uuid, uuid, uuid, text, text, inet) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_page_save(bigint, uuid, bigint, text, jsonb, text[], text, uuid, text, text, inet) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_page_save(bigint, uuid, bigint, text, jsonb, text[], text, uuid, text, text, inet) TO setjoin_app, setjoin_worker;
-REVOKE ALL ON FUNCTION public.notes_page_move(bigint, uuid, uuid, uuid, uuid, uuid, bigint, bigint, uuid, text, text, inet) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.notes_page_move(bigint, uuid, uuid, uuid, uuid, uuid, bigint, bigint, uuid, text, text, inet) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_page_move(bigint, uuid, uuid, uuid, uuid, uuid, bigint, bigint, uuid, text, text, inet, bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_page_move(bigint, uuid, uuid, uuid, uuid, uuid, bigint, bigint, uuid, text, text, inet, bigint) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_page_copy(bigint, uuid, uuid, uuid, text, uuid, text, text, inet) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_page_copy(bigint, uuid, uuid, uuid, text, uuid, text, text, inet) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_page_delete(bigint, uuid, uuid, text, text, inet) FROM PUBLIC;

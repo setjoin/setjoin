@@ -19,19 +19,33 @@ BEGIN
   IF p_user_id IS NULL THEN
     RETURN;
   END IF;
-  -- Clear the paired conflict metadata before the FK's ON DELETE SET NULL can
-  -- null only conflict_of_page_id and trip notes_pages_conflict_pair_check.
+  -- Clear self/conflict references before DELETE so account erasure does not
+  -- depend on FK delete actions (parent_page_id) and never leaves a half-null
+  -- conflict pair from an ON DELETE SET NULL update.
+  WITH doomed AS (
+    SELECT x.id
+      FROM public.notes_pages x
+     WHERE x.owner_user_id = p_user_id
+        OR x.notebook_id IN (
+             SELECT n.id FROM public.notes_notebooks n
+              WHERE n.owner_user_id = p_user_id
+           )
+  )
   UPDATE public.notes_pages p
-     SET conflict_of_page_id = NULL,
-         conflict_base_revision = NULL
-   WHERE p.conflict_of_page_id IN (
-           SELECT x.id FROM public.notes_pages x
-            WHERE x.owner_user_id = p_user_id
-               OR x.notebook_id IN (
-                    SELECT n.id FROM public.notes_notebooks n
-                     WHERE n.owner_user_id = p_user_id
-                  )
-         );
+     SET conflict_of_page_id = CASE
+           WHEN p.conflict_of_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.conflict_of_page_id
+         END,
+         conflict_base_revision = CASE
+           WHEN p.conflict_of_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.conflict_base_revision
+         END,
+         parent_page_id = CASE
+           WHEN p.parent_page_id IN (SELECT id FROM doomed) THEN NULL
+           ELSE p.parent_page_id
+         END
+   WHERE p.conflict_of_page_id IN (SELECT id FROM doomed)
+      OR p.parent_page_id IN (SELECT id FROM doomed);
   DELETE FROM public.notes_pages p
    WHERE p.owner_user_id = p_user_id
       OR p.notebook_id IN (

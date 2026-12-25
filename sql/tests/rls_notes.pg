@@ -4,7 +4,7 @@
 -- Tenant C (disabled user) and Tenant D (active, no explicit Notes entitlement).
 -- All fixture mutations run inside BEGIN..ROLLBACK.
 BEGIN;
-SELECT plan(52);
+SELECT plan(54);
 
 -- ── Static posture / helper metadata (superuser connection) ────────────────
 SELECT is(
@@ -66,6 +66,17 @@ UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
 INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES
   (:ua, 'notes', true), (:ub, 'notes', true), (:uc, 'notes', true)
   ON CONFLICT (user_id, app) DO UPDATE SET enabled = true;
+INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
+VALUES ('e0300000-0000-4000-8000-0000000000c4'::uuid, :uc, 'standard', 'C own notebook');
+INSERT INTO notes_sections (id, notebook_id, title, position, is_default)
+VALUES ('e0300000-0000-4000-8000-0000000000c5'::uuid,
+        'e0300000-0000-4000-8000-0000000000c4'::uuid, 'C section', 0, false);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0300000-0000-4000-8000-0000000000c6'::uuid, :uc,
+        'e0300000-0000-4000-8000-0000000000c4'::uuid,
+        'e0300000-0000-4000-8000-0000000000c5'::uuid, NULL, 0,
+        'C private title', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
 UPDATE users SET enabled = false WHERE id = :uc;
 
 INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
@@ -224,13 +235,13 @@ SELECT is(
   NULL::text,
   'notes RLS denial: disabled user has no active Notes account');
 SELECT is(
-  notes_notebook_role(:uc, :'anb'::uuid),
+  notes_notebook_role(:uc, 'e0300000-0000-4000-8000-0000000000c4'::uuid),
   NULL::text,
   'notes RLS denial: disabled user has no notebook role even on own row');
 SELECT is(
-  (SELECT count(*) FROM notes_pages WHERE owner_user_id = :ua),
+  (SELECT count(*) FROM notes_pages WHERE owner_user_id = :uc),
   0::bigint,
-  'notes RLS denial: disabled user sees no pages');
+  'notes RLS denial: disabled user sees no own pages');
 SELECT throws_ok(
   format($$ SELECT notes_notebook_create(%s, 'disabled', 'e0300000-0000-4000-8000-0000000000c1'::uuid, repeat('c', 64)) $$, :uc),
   'BZ334',
@@ -278,17 +289,39 @@ SELECT throws_ok(
   NULL,
   'notes RLS allow: direct quick default section rename trigger rejects with BZ342');
 
+-- ── ON DELETE SET NULL on a referenced original keeps the conflict copy ─────
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision)
+VALUES ('e0300000-0000-4000-8000-0000000000e1'::uuid, :ua, :'anb'::uuid, :'asec'::uuid, NULL,
+        5120, 'Original to delete', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+INSERT INTO notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id,
+                         position, title, content, content_schema_version, search_text, revision,
+                         conflict_of_page_id, conflict_base_revision)
+VALUES ('e0300000-0000-4000-8000-0000000000e2'::uuid, :ua, :'anb'::uuid, :'asec'::uuid, NULL,
+        6144, 'Surviving conflict copy', '{"type":"doc","content":[]}'::jsonb, 1, '', 1,
+        'e0300000-0000-4000-8000-0000000000e1'::uuid, 1);
+DELETE FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e1'::uuid;
+SELECT is(
+  (SELECT count(*) FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e2'::uuid),
+  1::bigint,
+  'notes RLS allow: conflict copy survives ON DELETE SET NULL when original is deleted');
+SELECT is(
+  (SELECT (conflict_of_page_id IS NULL AND conflict_base_revision IS NULL)
+     FROM notes_pages WHERE id = 'e0300000-0000-4000-8000-0000000000e2'::uuid),
+  true,
+  'notes RLS allow: deleting original clears conflict_of_page_id and conflict_base_revision together');
+
 -- ── Feature OFF / missing entitlement fail closed (superuser + helper) ──────
 RESET ROLE;
 UPDATE feature_toggles SET enabled = false WHERE key = 'feature.notes';
 SELECT is(
-  notes_account_active(:ud),
+  notes_account_active(:ua),
   NULL::text,
-  'notes RLS denial: feature.notes OFF makes notes_account_active NULL');
+  'notes RLS denial: feature.notes OFF makes notes_account_active NULL even for entitled owner');
 SELECT is(
-  check_user_app_entitlement(:ud, 'notes'),
+  check_user_app_entitlement(:ua, 'notes'),
   false,
-  'notes RLS denial: check_user_app_entitlement is false while feature.notes is OFF');
+  'notes RLS denial: check_user_app_entitlement is false while feature.notes is OFF even for entitled owner');
 UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
 SELECT is(
   notes_account_active(:ud),

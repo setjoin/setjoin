@@ -19,8 +19,9 @@ all `ENABLE` + `FORCE ROW LEVEL SECURITY`:
 - `notes_sections` (notebook FK `RESTRICT`, unique `(notebook_id, position)`,
   one default section per notebook, `tree_version`).
 - `notes_pages` (owner/notebook/section composite `RESTRICT` FKs, deferred
-  self-parent FK, deferred unique sibling position, `conflict_of_page_id` /
-  `copied_from_page_id` `SET NULL`, 256 KiB/2000-node/32-depth/8-list-depth
+  self-parent FK, deferred unique sibling position, notebook-scoped
+  `conflict_of_page_id` and owner-scoped `copied_from_page_id` `SET NULL` with
+  detached-conflict base-revision cleanup, 256 KiB/2000-node/32-depth/8-list-depth
   canonical content with derived `search_text` ≤64 KiB, `revision`,
   categories ≤20 × 64 chars, six-token colour palette).
 - `notes_operation_receipts` (PK `(owner_user_id, operation_id)`, 64-hex
@@ -30,7 +31,9 @@ all `ENABLE` + `FORCE ROW LEVEL SECURITY`:
   privilege).
 
 Policies restrict app reads/writes through `notes_account_active(bigint)`,
-`notes_notebook_role(bigint, uuid)` and row ownership predicates. Helpers
+`notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
+branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
+an active Notes account). Helpers
 live in `sql/reducers/notes_*.sql` and are embedded verbatim into V012 by the
 repository generator; edit the reducer files and regenerate V012 rather than
 patching generated SQL. The same transaction performs data mutation,
@@ -95,8 +98,8 @@ all 15 operations.
   (unit + proptest; no database required).
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
-- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (188
-  assertions), `sql/tests/rls_notes.pg` (52 assertions, live RLS denial/allow
+- PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
+  assertions), `sql/tests/rls_notes.pg` (54 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).
 - Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):

@@ -21,7 +21,7 @@ pub use sql::SQL_CONTRACTS;
 use canonical::{
     empty_document, normalize_categories, normalize_required_title, normalize_search_query,
     normalize_title, search_text as derive_search_text, validate_category_filter, validate_color,
-    validate_content, NotesError,
+    validate_content, validate_search_cursor, NotesError,
 };
 use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -250,6 +250,7 @@ pub async fn search(
     let category = validate_category_filter(query.category).map_err(failed)?;
     let notebook = parse_optional_uuid(query.notebook_id).map_err(failed)?;
     let section = parse_optional_uuid(query.section_id).map_err(failed)?;
+    let cursor = validate_search_cursor(query.cursor).map_err(failed)?;
     if !(1..=canonical::SEARCH_LIMIT_MAX).contains(&query.limit) {
         return Err(failed(NotesError::InvalidQuery));
     }
@@ -265,7 +266,7 @@ pub async fn search(
                 &section,
                 &category,
                 &query.limit,
-                &query.cursor,
+                &cursor,
             ],
         )
         .await?;
@@ -624,7 +625,10 @@ pub async fn quick_page_create(
         Ok(value) => value,
         Err(error) => return rejected(error),
     };
-    let category_json = categories.join("\u{1f}");
+    let category_json = match serde_json::to_string(&categories) {
+        Ok(value) => value,
+        Err(_) => return rejected(NotesError::InvalidCategory),
+    };
     let digest = request_digest(
         "quick_page_create",
         &[
@@ -700,7 +704,10 @@ pub async fn page_save(
         Ok(value) => value,
         Err(error) => return rejected(error),
     };
-    let category_json = categories.join("\u{1f}");
+    let category_json = match serde_json::to_string(&categories) {
+        Ok(value) => value,
+        Err(_) => return rejected(NotesError::InvalidCategory),
+    };
     let base_text = base_revision.to_string();
     let digest = request_digest(
         "page_save",
@@ -750,8 +757,9 @@ pub async fn page_move(
     target_parent_page_id: Option<&str>,
     before_page_id: Option<&str>,
     after_page_id: Option<&str>,
-    expected_source_tree_version: i64,
-    expected_target_tree_version: i64,
+    expected_tree_version: Option<i64>,
+    expected_source_tree_version: Option<i64>,
+    expected_target_tree_version: Option<i64>,
     operation: [u8; 16],
     request_id: Option<&str>,
     ip: Option<&str>,
@@ -776,8 +784,15 @@ pub async fn page_move(
         Ok(value) => value,
         Err(error) => return rejected(error),
     };
-    let source_text = expected_source_tree_version.to_string();
-    let target_text = expected_target_tree_version.to_string();
+    let tree_text = expected_tree_version
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let source_text = expected_source_tree_version
+        .map(|value| value.to_string())
+        .unwrap_or_default();
+    let target_text = expected_target_tree_version
+        .map(|value| value.to_string())
+        .unwrap_or_default();
     let digest = request_digest(
         "page_move",
         &[
@@ -786,6 +801,7 @@ pub async fn page_move(
             ("targetParentPageId", parent.as_deref().unwrap_or("")),
             ("beforePageId", before.as_deref().unwrap_or("")),
             ("afterPageId", after.as_deref().unwrap_or("")),
+            ("expectedTreeVersion", &tree_text),
             ("expectedSourceTreeVersion", &source_text),
             ("expectedTargetTreeVersion", &target_text),
         ],
@@ -806,6 +822,7 @@ pub async fn page_move(
         &digest,
         &request_id,
         &ip,
+        &expected_tree_version,
     ];
     factory
         .run_user_write_contract_pipelined(

@@ -59,11 +59,13 @@ proptest! {
     fn text_nodes_are_bounded(
         text in proptest::collection::vec(any::<char>(), 0..24_000)
     ) {
+        let raw: String = text.iter().collect();
+        let has_nul = raw.contains('\u{0000}');
         let content = json!({
             "type": "doc",
             "content": [{
                 "type": "paragraph",
-                "content": [{ "type": "text", "text": text.iter().collect::<String>() }]
+                "content": [{ "type": "text", "text": raw }]
             }]
         });
         match validate_content(&content) {
@@ -71,7 +73,11 @@ proptest! {
                 let derived = search_text(&content).expect("validated document derives text");
                 prop_assert!(derived.len() <= 65_536);
             }
-            Err(error) => prop_assert_eq!(error, NotesError::DocumentTooLarge),
+            Err(NotesError::DocumentTooLarge) => {}
+            Err(error) => {
+                prop_assert!(has_nul);
+                prop_assert_eq!(error, NotesError::InvalidDocument);
+            }
         }
     }
 

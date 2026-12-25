@@ -198,6 +198,9 @@ pub(crate) fn collapse_ws(text: &str) -> String {
 }
 
 pub fn normalize_title(raw: &str) -> Result<String, NotesError> {
+    if raw.contains('\u{0000}') {
+        return Err(NotesError::InvalidTitle);
+    }
     let normalized = nfc(raw);
     let title = trim_ws(&normalized);
     if title.chars().count() > TITLE_MAX {
@@ -221,6 +224,9 @@ pub fn normalize_categories(raw: &[String]) -> Result<Vec<String>, NotesError> {
     let mut out: Vec<String> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for item in raw {
+        if item.contains('\u{0000}') {
+            return Err(NotesError::InvalidCategory);
+        }
         let normalized = collapse_ws(&nfc(item));
         if normalized.is_empty() {
             continue;
@@ -254,6 +260,9 @@ pub fn validate_category_filter(raw: Option<&str>) -> Result<Option<String>, Not
     match raw {
         None => Ok(None),
         Some(value) => {
+            if value.contains('\u{0000}') {
+                return Err(NotesError::InvalidCategory);
+            }
             let normalized = collapse_ws(&nfc(value));
             if normalized.chars().count() > CATEGORY_LEN_MAX {
                 return Err(NotesError::InvalidCategory);
@@ -272,11 +281,28 @@ pub fn validate_color(raw: Option<&str>) -> Result<Option<String>, NotesError> {
 }
 
 pub fn normalize_search_query(raw: &str) -> Result<String, NotesError> {
+    if raw.contains('\u{0000}') {
+        return Err(NotesError::InvalidQuery);
+    }
     let q = trim_ws(raw);
     if q.is_empty() || q.chars().count() > SEARCH_QUERY_MAX {
         return Err(NotesError::InvalidQuery);
     }
     Ok(q.to_owned())
+}
+
+/// Search cursors are server-minted `v1|<timestamp>|<uuid>` tokens. Reject
+/// NUL before the value reaches PostgreSQL text/jsonb bindings (22021/22P05).
+pub fn validate_search_cursor(raw: Option<&str>) -> Result<Option<String>, NotesError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            if value.contains('\u{0000}') {
+                return Err(NotesError::InvalidQuery);
+            }
+            Ok(Some(value.to_owned()))
+        }
+    }
 }
 
 pub fn escape_like_pattern(q: &str) -> String {
@@ -463,6 +489,9 @@ fn validate_node(
             .get("text")
             .and_then(Value::as_str)
             .ok_or(NotesError::InvalidDocument)?;
+        if text.contains('\u{0000}') {
+            return Err(NotesError::InvalidDocument);
+        }
         if text.chars().count() > TEXT_NODE_MAX {
             return Err(NotesError::DocumentTooLarge);
         }

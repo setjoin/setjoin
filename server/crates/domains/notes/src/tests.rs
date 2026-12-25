@@ -190,6 +190,26 @@ fn canonical_title_and_categories_match_sql_rules() {
         normalize_categories(&["x".repeat(65)]).unwrap_err(),
         NotesError::InvalidCategory
     );
+    assert_eq!(
+        normalize_title("bad\u{0000}title").unwrap_err(),
+        NotesError::InvalidTitle
+    );
+    assert_eq!(
+        normalize_categories(&["bad\u{0000}category".to_string()]).unwrap_err(),
+        NotesError::InvalidCategory
+    );
+    assert_eq!(
+        validate_category_filter(Some("bad\u{0000}category")).unwrap_err(),
+        NotesError::InvalidCategory
+    );
+    assert_eq!(
+        normalize_search_query("bad\u{0000}query").unwrap_err(),
+        NotesError::InvalidQuery
+    );
+    assert_eq!(
+        validate_search_cursor(Some("v1|2026-01-01T00:00:00Z|\u{0000}")).unwrap_err(),
+        NotesError::InvalidQuery
+    );
     assert!(category_matches(
         &["Work".to_string(), "Design".to_string()],
         " work "
@@ -299,6 +319,10 @@ fn canonical_document_rejects_unknown_or_dangerous_content() {
             json!({"type": "doc", "content": [{"type": "bulletList", "content": [{"type": "taskItem", "content": [{"type": "paragraph", "content": []}]}]}]}),
             NotesError::InvalidDocument,
         ),
+        (
+            json!({"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "bad\u{0000}text"}]}]}),
+            NotesError::InvalidDocument,
+        ),
     ];
     for (content, expected) in cases {
         assert_eq!(validate_content(&content).unwrap_err(), expected);
@@ -337,7 +361,7 @@ fn sql_contract_catalog_is_unique_and_typed() {
         assert!(contract.sql.starts_with("SELECT "));
         assert_eq!(contract.columns.len(), 1);
         assert!(contract.columns[0].name.is_none());
-        assert!(contract.params.len() <= 12);
+        assert!(contract.params.len() <= 13);
     }
     assert_eq!(SQL_CONTRACTS.len(), 18);
 }

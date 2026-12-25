@@ -62,7 +62,7 @@ BEGIN
            AND p.notebook_id = n.id
            AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
       ), '[]'::jsonb)
-    ) ORDER BY s.position, s.id), '[]'::jsonb)
+    ) ORDER BY s.position, s.id) FILTER (WHERE s.id IS NOT NULL), '[]'::jsonb)
   )
     INTO v_out
     FROM public.notes_notebooks n
