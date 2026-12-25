@@ -9,15 +9,17 @@ migration, runtime, network or file-system dependency and is not wired into
 
 ## Status and non-claims
 
-Candidate narrow slice only. Synthetic fixtures and unit/property tests pass;
-the issue's native PowerPoint LTSC 2024 re-open, round-trip, playback, timing,
-media and real dual-monitor window-system acceptance remains **未验 / NOT RUN**.
-The pure slideshow controller and its privacy state machine are implemented and
-unit/property tested below, but no native PowerPoint or Windows display-topology
-integration is wired into this crate. The D03 object model slice below is also
-pure-library only: desktop/web UI wiring and native PowerPoint LTSC 2024
-comparative verification remain open on `#1033`. The whole ticket is not complete
-and no deployment or rollout decision is made here.
+Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
+The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
+layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
+object model slice, and the D04 (#1034) pure slideshow controller and
+dual-screen privacy state machine are implemented and tested **inside this
+library only**. Native PowerPoint LTSC 2024 re-open, round-trip, playback,
+timing, media, typography, missing-font prompts, overflow prompts, layout
+reapplication, desktop/web UI wiring and real dual-monitor window-system
+acceptance remain **未验 / NOT RUN / UNVERIFIED** (out of scope here). The
+whole ticket is not complete and no deployment or rollout decision is made
+here.
 
 ## Editable slice
 
@@ -47,10 +49,11 @@ text placeholder roles are admitted: `title`, `body`, `ctrTitle`, `subTitle`,
 admits no other child. Picture, chart, table, SmartArt, media and image
 placeholder types, duplicate/invalid bindings and unknown `p:nvPr` content are
 `UnsupportedSlide` read-only. The binding is exposed as
-`ShapeSnapshot::placeholder` and is never rewritten by an edit. Layouts and
-masters remain preserved verbatim, not edited; a non-text placeholder inside a
-layout does not make an otherwise text-only deck read-only because layout
-content is not part of the edit surface.
+`ShapeSnapshot::placeholder` and is never rewritten by a narrow-slice text,
+order or visibility edit. Outside the D02 methods below, layouts, masters and
+themes are preserved verbatim; a non-text placeholder inside a layout does not
+make an otherwise text-only deck read-only because layout content is not part
+of the general edit surface.
 
 No pictures, groups, tables, charts, SmartArt,
 media, OLE, comments, notes, thumbnail/printer settings, custom XML, macros,
@@ -139,9 +142,12 @@ partial write.
 - **Save.** `to_bytes` re-validates, then emits a deterministic ZIP (sorted
   names, fixed 1980-01-01 timestamps, deflate). Untouched part payloads are
   byte-identical to the opened archive; `p:sldIdLst`/`p14:sldIdLst` formatting
-  may be normalized. Known limitation: `docProps/app.xml` extended properties
-  are preserved verbatim and its slide counts are not refreshed; it is not part
-  of the acceptance evidence.
+  may be normalized. The D02 methods (`set_theme_color`,
+  `set_theme_font_family`, `set_placeholder_geometry`, `reapply_layout`) splice
+  only the targeted bytes of standard OOXML parts and commit through the same
+  whole-revision history. Known limitation: `docProps/app.xml` extended
+  properties are preserved verbatim and its slide counts are not refreshed; it
+  is not part of the acceptance evidence.
 
 ## D03 object model slice (#1033)
 
@@ -264,6 +270,118 @@ cargo test --locked -p setjoin-presentation-format
 cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warnings -D clippy::disallowed_methods
 ```
 
+## Master, theme and layout inheritance (#1032)
+
+`src/master_theme.rs` adds the pure D02 seam: a theme model (twelve-slot color
+scheme with ordered tint/shade/alpha transforms and major/minor Latin/EA/CS
+font scheme), slide master → layout → slide-element inheritance, and a
+deterministic resolver for effective color, font, background, placeholder
+geometry and visibility. Updating a theme, replacing a master's theme or
+editing a master/layout property propagates to inheriting slides while
+explicit slide-level overrides remain intact. Broken theme/master/layout
+references, unresolved placeholder bindings, kind mismatches, missing
+geometry and duplicate placeholder IDs produce explicit `Diagnostic` codes
+instead of silent fallbacks.
+
+- **DrawingML color transforms (ECMA-376).** `a:tint` uses `100_000` = unchanged
+  base color and `0` = white (half-up integer rounding). `ColorTransform::Alpha`
+  mirrors `a:alpha` (sets opacity directly) while a separate
+  `ColorTransform::AlphaMod` mirrors `a:alphaMod` (multiplicative opacity
+  scale). `Shade` keeps `0` = black and `100_000` = unchanged. Out-of-range
+  values are `invalid-color`.
+- **Independent per-script fonts.** `TextStyle.font` remains an all-script
+  convenience override and `TextStyle.font_overrides: FontOverride` sets
+  `latin`, `east_asian` and `complex_script` independently. Each script is
+  resolved separately through slide element → layout placeholder → master
+  placeholder → master default style → theme default, so an override for one
+  script leaves the others inheriting. `resolve_font` returns per-script
+  provenance and `ResolvedElement::font_sources` exposes all three; the legacy
+  `font_source` field reports the Latin source.
+- **Text layout and diagnostics (`src/master_layout.rs`).** Deterministic
+  script segmentation splits mixed Latin / CJK / Complex Script text into
+  `ResolvedTextRun`s, each carrying its family from the per-script
+  `ResolvedFontSet`. A caller-supplied `FontCatalog` (explicit available-family
+  set plus per-script deterministic fallbacks) resolves availability:
+  syntactically invalid families stay `invalid-font`; valid families absent
+  from the catalog emit `missing-font` diagnostics and use the deterministic
+  fallback. Fixed-point integer EMU wrapping measures lines and boxes and emits
+  `text-overflow` when wrapped width or height exceeds the placeholder geometry.
+  `InheritanceEngine::layout_element` ties inherited fonts/geometry/size to this
+  layout. These are pure, deterministic library diagnostics, not a renderer.
+- **OOXML persistence and `reapply_layout` (`src/master_package.rs`).** All D02
+  state is persisted in existing standard parts (`ppt/theme/themeN.xml`,
+  `ppt/slideMasters/slideMasterN.xml`, `ppt/slideLayouts/slideLayoutN.xml`,
+  `ppt/slides/_rels/slideN.xml.rels`); no additive part or repository schema
+  change is needed. `PresentationDocument::set_theme_color` and
+  `set_theme_font_family` persist theme color/font schemes,
+  `set_placeholder_geometry` persists layout or master placeholder geometry
+  overrides, and `inheritance_engine` / `resolve_slide_element` extract the D02
+  subset (theme color/font schemes, text placeholders and level-1 default
+  styles, slide bindings/geometry/first-run style) for verification after
+  reopen. Extraction applies OOXML `CT_Placeholder` defaults (`obj`/`idx=0`) to
+  bare `p:ph` on masters/layouts (an omitted layout `type` never becomes
+  `title`), lets an omitted slide `type` inherit the matched layout
+  placeholder's role at the same `idx`, and synthesizes absent master
+  placeholders with an empty text style and slide-bounds geometry instead of
+  borrowing any layout's local style or geometry. It matches title
+  (`title`/`ctrTitle`) and body
+  (`body`/`subTitle`/`obj`) families separately while chrome (`dt`/`ftr`/
+  `sldNum`/`hdr`) matches only by exact chrome kind instead of raw `idx`
+  (standard Office Theme masters store chrome at idx 2..4 while layouts store
+  content there and chrome at 10..12); incompatible title/body families and
+  genuinely incompatible roles still fail explicitly, a present malformed
+  `idx` fails as `InvalidEdit` instead of coercing to `0` (including
+  `reapply_layout` layout scans), and non-text/unknown `type` placeholders stay
+  unbound (slide elements) or skipped (layouts/masters). `reapply_layout(slide, layout_part)`
+  rewrites the slide's `slideLayout` relationship, materializes missing
+  target-layout content placeholders as structured empty `p:sp` placeholder
+  shapes, and preserves every existing slide shape byte-for-byte (user text,
+  local formatting and local geometry overrides). A slide binding only counts
+  as present when its effective `idx` matches and either its
+  omitted type inherits the layout role or its explicit type stays in the
+  layout placeholder's family, so a slide `dt idx=2` never suppresses
+  materializing a layout `obj idx=2`. Any content placeholder whose effective
+  `idx` (including an omitted `idx` defaulting to `0`) collides with an
+  incompatible target-layout placeholder kind fails closed as `InvalidEdit`
+  (`placeholder-kind-mismatch`), matching `inheritance_engine()`. A chrome
+  placeholder (`dt`/`ftr`/`sldNum`/`hdr`) whose `idx` collides with an
+  incompatible layout placeholder or is absent from the target layout is
+  rebound to the layout's matching chrome placeholder when one exists and is
+  unoccupied, or unbound to an ordinary text shape with explicit geometry from
+  the previous layout (falling back to slide bounds). A content placeholder
+  whose effective `idx` is absent from the target layout is unbound to an
+  ordinary text shape with explicit geometry from the previous layout (falling
+  back to slide bounds), preserving its text, runs and local formatting. Before
+  commit, the candidate parts are validated with the same inheritance
+  extraction used on reopen, so a failed reapply is atomic and leaves every
+  part unchanged. It never creates a `p:pic` or whole-page image; non-text
+  layout placeholders are skipped, and non-placeholder shapes or unbound former
+  placeholders absent from the new layout are preserved rather than deleted.
+
+The engine and layout diagnostics are pure and deterministic. The package
+bridge is narrow and honest: it edits/reads the listed DrawingML/PresentationML
+subset only, preserves unknown sibling markup byte-for-byte, does not implement
+full PowerPoint theme/style authoring (for example effects, full `fmtScheme`,
+slide background authoring or multi-level `lvl2..9` styles), does not refresh
+`docProps/app.xml`, and has no runtime, renderer, OS font enumeration or native
+PowerPoint verification. Native PowerPoint LTSC 2024 comparative verification
+and desktop/web UI host wiring remain **UNVERIFIED / 未验**. Tests live in the
+module plus `tests/master_d02.rs`:
+
+```powershell
+cd server
+cargo test --locked -p setjoin-presentation-format --test master_d02
+```
+
+`tests/master_d02.rs` covers ECMA-376 tint/alpha/alphaMod semantics,
+independent Latin/East Asian/Complex Script override inheritance, mixed
+CJK/Latin/Complex Script segmentation and line wrapping, `missing-font` vs
+`invalid-font` diagnostics, `text-overflow` warnings, and a synthetic package
+save → reopen → theme/master/layout mutation → `reapply_layout` → save/reopen
+round-trip that asserts inherited styles update while user text, local
+overrides and placeholder bindings remain structured `p:sp` elements with no
+`p:pic` fallback.
+
 `src/tests/` builds a synthetic four-slide deck (two sections, one hidden
 slide, theme, stable shape IDs, one rich paragraph) and a synthetic three-slide
 placeholder deck (two sections, one hidden slide, a "Title and Content" layout
@@ -317,13 +435,14 @@ structural validity; it does not qualify native PowerPoint.
 
 - Native PowerPoint LTSC 2024 open, edit, save and re-open; dual-screen
   playback on real Windows monitors, timings, transitions, embedded media,
-  animations and window-system presenter privacy. The pure fail-closed
-  controller is unit/property tested, but no native display integration or
-  PowerPoint LTSC 2024 hardware evidence exists. **未验** (no authorization in
-  this slice).
+  animations, window-system presenter privacy, and native comparative checks of
+  mixed CJK/Latin typography, missing-font prompts and overflow prompts. The
+  pure fail-closed controller is unit/property tested, but no native display
+  integration or PowerPoint LTSC 2024 hardware evidence exists. **未验 /
+  UNVERIFIED** (no authorization in this slice).
 - Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
   documents, notes/comments, embedded objects, charts, pictures, tables,
-  groups, SmartArt, fonts, non-text placeholders, layout/master editing,
+  groups, SmartArt, non-text placeholders, full layout/master/theme authoring,
   selecting a layout other than the first slide's for a new slide, date/footer/
   slide-number field insertion, slide deletion, slide size changes, conflict
   copies or Drive versioning.
@@ -335,8 +454,11 @@ structural validity; it does not qualify native PowerPoint.
   fall back to a text box. Exotic `p:ph` attributes outside the validated set
   are refused read-only rather than guessed.
 - Runtime/UI wiring, read-only prompt presentation, download/recovery UX,
-  authentication, tenancy, persistence and deployment. These would be a
-  separate reviewed change; none is part of this crate.
+  authentication, tenancy, desktop/web UI layout reapplication controls,
+  persistence and deployment; font availability is caller-supplied via
+  `FontCatalog` rather than enumerated from the host OS, and line metrics are
+  deterministic synthetic EMU advances rather than PowerPoint font shaping.
+  These would be a separate reviewed change; none is part of this crate.
 
 Consumers must keep the original alongside any edited copy and surface
 `ReadOnlyPresentation::reasons()` before offering an edit action.

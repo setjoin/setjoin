@@ -284,6 +284,7 @@ pub enum EditError {
     SlideIdSpaceExhausted,
     SlidePartSpaceExhausted,
     RelationshipIdSpaceExhausted,
+    InvalidEdit(String),
     Integrity(String),
 }
 
@@ -338,6 +339,7 @@ impl fmt::Display for EditError {
             Self::RelationshipIdSpaceExhausted => {
                 formatter.write_str("no unused presentation relationship id remains")
             }
+            Self::InvalidEdit(detail) => write!(formatter, "invalid edit: {detail}"),
             Self::Integrity(detail) => write!(formatter, "post-edit integrity check failed: {detail}"),
         }
     }

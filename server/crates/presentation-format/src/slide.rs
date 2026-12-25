@@ -209,19 +209,19 @@ fn parse_cnv_pr(
 /// slide, validated from `p:sp/p:nvSpPr/p:nvPr/p:ph`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LayoutPlaceholderSeed {
-    kind: Option<PlaceholderKind>,
-    idx: Option<u32>,
-    orient: Option<String>,
-    sz: Option<String>,
-    has_custom_prompt: Option<String>,
+    pub(crate) kind: Option<PlaceholderKind>,
+    pub(crate) idx: Option<u32>,
+    pub(crate) orient: Option<String>,
+    pub(crate) sz: Option<String>,
+    pub(crate) has_custom_prompt: Option<String>,
 }
 
 impl LayoutPlaceholderSeed {
-    fn effective_kind(&self) -> PlaceholderKind {
+    pub(crate) fn effective_kind(&self) -> PlaceholderKind {
         self.kind.unwrap_or(PlaceholderKind::Object)
     }
 
-    fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self.effective_kind() {
             PlaceholderKind::Title | PlaceholderKind::CenteredTitle => "Title",
             PlaceholderKind::Body | PlaceholderKind::Object => "Content Placeholder",
@@ -235,7 +235,7 @@ impl LayoutPlaceholderSeed {
 
     /// Canonical `p:ph` markup preserving only the validated attributes in
     /// canonical order (`type`, `idx`, `orient`, `sz`, `hasCustomPrompt`).
-    fn markup(&self) -> String {
+    pub(crate) fn markup(&self) -> String {
         let mut attrs = String::new();
         if let Some(kind) = self.kind {
             attrs.push_str(&format!(" type=\"{}\"", kind.as_str()));
@@ -1129,6 +1129,49 @@ pub(crate) fn layout_placeholders_for_new_slide(xml: &str) -> Option<Vec<LayoutP
         return None;
     }
     Some(seeds)
+}
+
+/// All admitted text placeholders of a layout in `p:spTree` order, including
+/// chrome roles. Non-text placeholders (picture, chart, table, media, ...)
+/// and non-placeholder shapes are skipped so `reapply_layout` can preserve
+/// structured text without ever materializing images. Malformed admitted text
+/// placeholders (for example a present `idx="abc"`) are propagated instead of
+/// silently omitted.
+pub(crate) fn layout_text_placeholders(
+    xml: &str,
+) -> Result<Vec<LayoutPlaceholderSeed>, ReadOnlyReason> {
+    let doc = parse_xml("slideLayout", xml)?;
+    let root = doc.root_element();
+    if !is_el(root, PM_NS, "sldLayout") {
+        return Err(slide_reason("slideLayout: root element is not p:sldLayout"));
+    }
+    let c_sld =
+        child(root, PM_NS, "cSld").ok_or_else(|| slide_reason("slideLayout: missing p:cSld"))?;
+    let sp_tree = child(c_sld, PM_NS, "spTree")
+        .ok_or_else(|| slide_reason("slideLayout: missing p:spTree"))?;
+    let mut seeds = Vec::new();
+    for candidate in element_children(sp_tree) {
+        if !is_el(candidate, PM_NS, "sp") {
+            continue;
+        }
+        let Some(ph_node) = child(candidate, PM_NS, "nvSpPr")
+            .and_then(|nv| child(nv, PM_NS, "nvPr"))
+            .and_then(|nv_pr| child(nv_pr, PM_NS, "ph"))
+        else {
+            continue;
+        };
+        if ph_node
+            .attribute("type")
+            .is_some_and(|raw| PlaceholderKind::parse(raw).is_none())
+        {
+            continue;
+        }
+        let parsed = parse_placeholder("slideLayout", ph_node)?;
+        if seeds.len() < 1000 {
+            seeds.push(parsed);
+        }
+    }
+    Ok(seeds)
 }
 
 /// XML for a new slide whose content placeholders mirror the first slide's
