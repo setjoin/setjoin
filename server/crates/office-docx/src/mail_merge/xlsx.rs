@@ -885,7 +885,7 @@ fn parse_styles_dom(document: &XmlDocument<'_>) -> Result<Styles, MailMergeError
             detail: "root element is not a SpreadsheetML styleSheet".to_string(),
         });
     }
-    let mut custom_formats: BTreeMap<u32, String> = BTreeMap::new();
+    let mut custom_formats: BTreeMap<u32, NumberFormatKind> = BTreeMap::new();
     let mut xf_num_fmt_ids: Vec<u32> = Vec::new();
     for child in root.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(SPREADSHEETML_NS) {
@@ -910,7 +910,7 @@ fn parse_styles_dom(document: &XmlDocument<'_>) -> Result<Styles, MailMergeError
                             "styles.xml numFmt without formatCode".to_string(),
                         )
                     })?;
-                    custom_formats.insert(id, code.to_string());
+                    custom_formats.insert(id, classify_format(id, Some(code)));
                 }
             }
             "cellXfs" => {
@@ -932,7 +932,12 @@ fn parse_styles_dom(document: &XmlDocument<'_>) -> Result<Styles, MailMergeError
     }
     let formats = xf_num_fmt_ids
         .into_iter()
-        .map(|id| classify_format(id, custom_formats.get(&id).map(String::as_str)))
+        .map(|id| {
+            custom_formats
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| classify_format(id, None))
+        })
         .collect();
     Ok(Styles { formats })
 }
@@ -1141,6 +1146,11 @@ fn parse_worksheet_dom(
                 }
                 match child.tag_name().name() {
                     "f" => {
+                        if formula.is_some() {
+                            return Err(MailMergeError::InvalidXlsx(format!(
+                                "cell {cell_ref} has duplicate f element"
+                            )));
+                        }
                         let kind = child.attribute("t").map(str::to_string);
                         let calculate_cell = match child.attribute("ca") {
                             Some(value) => parse_bool_attr(value).ok_or_else(|| {
@@ -1167,8 +1177,22 @@ fn parse_worksheet_dom(
                             range,
                         });
                     }
-                    "v" => cached = Some(element_text(child)),
-                    "is" => inline = Some(collect_rich_text(child)),
+                    "v" => {
+                        if cached.is_some() {
+                            return Err(MailMergeError::InvalidXlsx(format!(
+                                "cell {cell_ref} has duplicate v element"
+                            )));
+                        }
+                        cached = Some(element_text(child));
+                    }
+                    "is" => {
+                        if inline.is_some() {
+                            return Err(MailMergeError::InvalidXlsx(format!(
+                                "cell {cell_ref} has duplicate is element"
+                            )));
+                        }
+                        inline = Some(collect_rich_text(child));
+                    }
                     _ => {}
                 }
             }

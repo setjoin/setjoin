@@ -71,6 +71,9 @@ pub enum RowDiagnostic {
     /// Further diagnostics for this row were omitted to keep retained
     /// diagnostic memory bounded. The row remains blocked.
     DiagnosticsTruncated { omitted: usize },
+    /// Rendering this row would exceed the per-row or per-batch rendered
+    /// output budget. The row is blocked before output is allocated.
+    OutputBudgetExceeded { bytes: usize, limit: usize },
 }
 
 impl RowDiagnostic {
@@ -86,6 +89,7 @@ impl RowDiagnostic {
             Self::FormulaError { .. } => "formula_error",
             Self::ForeignRow { .. } => "foreign_row",
             Self::DiagnosticsTruncated { .. } => "diagnostics_truncated",
+            Self::OutputBudgetExceeded { .. } => "output_budget_exceeded",
         }
     }
 }
@@ -101,6 +105,11 @@ const MAX_DIAGNOSTICS_PER_BATCH: usize = 16 * 1024;
 /// Maximum retained diagnostic bytes (fixed diagnostic slot plus heap text)
 /// across one batch preview.
 const MAX_DIAGNOSTIC_BYTES_PER_BATCH: usize = 2 * 1024 * 1024;
+/// Maximum rendered output bytes (rendered text, recipient and snapshot
+/// strings) charged to one row.
+const MAX_RENDERED_ROW_BYTES: usize = 512 * 1024;
+/// Maximum cumulative rendered output bytes across one batch preview.
+const MAX_BATCH_RENDERED_BYTES: usize = 32 * 1024 * 1024;
 
 struct DiagnosticBudget {
     remaining_bytes: usize,
@@ -113,6 +122,16 @@ impl DiagnosticBudget {
             remaining_bytes: MAX_DIAGNOSTIC_BYTES_PER_BATCH,
             remaining_diagnostics: MAX_DIAGNOSTICS_PER_BATCH,
         }
+    }
+}
+
+struct OutputBudget {
+    used_bytes: usize,
+}
+
+impl OutputBudget {
+    fn new() -> Self {
+        Self { used_bytes: 0 }
     }
 }
 
@@ -282,8 +301,15 @@ impl MergeMapping {
         let mut seen_recipients: BTreeMap<String, usize> = BTreeMap::new();
         let mut outcomes = Vec::with_capacity(table.rows.len());
         let mut budget = DiagnosticBudget::new();
+        let mut output_budget = OutputBudget::new();
         for row in &table.rows {
-            outcomes.push(self.evaluate_row(table, row, &mut seen_recipients, &mut budget));
+            outcomes.push(self.evaluate_row(
+                table,
+                row,
+                &mut seen_recipients,
+                &mut budget,
+                &mut output_budget,
+            ));
         }
         outcomes
     }
@@ -314,11 +340,13 @@ impl MergeMapping {
             self.register_valid_recipient(table, candidate, &mut seen_recipients);
         }
         let mut budget = DiagnosticBudget::new();
+        let mut output_budget = OutputBudget::new();
         self.evaluate_row(
             table,
             &table.rows[target_position],
             &mut seen_recipients,
             &mut budget,
+            &mut output_budget,
         )
     }
 
@@ -340,6 +368,7 @@ impl MergeMapping {
         row: &DataRow,
         seen_recipients: &mut BTreeMap<String, usize>,
         budget: &mut DiagnosticBudget,
+        output_budget: &mut OutputBudget,
     ) -> PreviewOutcome {
         let mut diagnostics = DiagnosticCollector::new(budget);
         if row.cells.len() != table.headers.len() {
@@ -540,7 +569,28 @@ impl MergeMapping {
                 }],
             };
         };
-        let mut rendered = String::new();
+        let Some(rendered_len) = rendered_length(&self.parts, &snapshot) else {
+            return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
+        };
+        let Some(row_bytes) = row_output_bytes(rendered_len, &recipient, &snapshot) else {
+            return output_budget_blocked(row.row_index, usize::MAX, MAX_RENDERED_ROW_BYTES);
+        };
+        if row_bytes > MAX_RENDERED_ROW_BYTES {
+            return output_budget_blocked(row.row_index, row_bytes, MAX_RENDERED_ROW_BYTES);
+        }
+        let next_batch_bytes = output_budget.used_bytes.checked_add(row_bytes);
+        let Some(next_batch_bytes) = next_batch_bytes else {
+            return output_budget_blocked(row.row_index, usize::MAX, MAX_BATCH_RENDERED_BYTES);
+        };
+        if next_batch_bytes > MAX_BATCH_RENDERED_BYTES {
+            return output_budget_blocked(
+                row.row_index,
+                next_batch_bytes,
+                MAX_BATCH_RENDERED_BYTES,
+            );
+        }
+        output_budget.used_bytes = next_batch_bytes;
+        let mut rendered = String::with_capacity(rendered_len);
         for part in &self.parts {
             match part {
                 TemplatePart::Literal(text) => rendered.push_str(text),
@@ -591,6 +641,39 @@ impl MergeMapping {
 
 fn cell_blocks_value(cell: &Cell) -> bool {
     cell.formula.is_blocking() || matches!(cell.value, CellValue::Error(_))
+}
+
+fn rendered_length(parts: &[TemplatePart], snapshot: &BTreeMap<String, String>) -> Option<usize> {
+    let mut length = 0usize;
+    for part in parts {
+        let part_len = match part {
+            TemplatePart::Literal(text) => text.len(),
+            TemplatePart::Placeholder(placeholder) => {
+                snapshot.get(placeholder).map_or(0, String::len)
+            }
+        };
+        length = length.checked_add(part_len)?;
+    }
+    Some(length)
+}
+
+fn row_output_bytes(
+    rendered_len: usize,
+    recipient: &str,
+    snapshot: &BTreeMap<String, String>,
+) -> Option<usize> {
+    let mut bytes = rendered_len.checked_add(recipient.len())?;
+    for (key, value) in snapshot {
+        bytes = bytes.checked_add(key.len())?.checked_add(value.len())?;
+    }
+    Some(bytes)
+}
+
+fn output_budget_blocked(row: usize, bytes: usize, limit: usize) -> PreviewOutcome {
+    PreviewOutcome::Blocked {
+        row,
+        diagnostics: vec![RowDiagnostic::OutputBudgetExceeded { bytes, limit }],
+    }
 }
 
 fn column_name(table: &DataTable, index: usize) -> String {

@@ -2113,7 +2113,9 @@ fn preview_batch_bounds_retained_diagnostics_for_long_headers() {
                 RowDiagnostic::InvalidEmailAddress { column, value } => {
                     retained_string_bytes += column.len() + value.len();
                 }
-                RowDiagnostic::RaggedRow { .. } | RowDiagnostic::ForeignRow { .. } => {}
+                RowDiagnostic::RaggedRow { .. }
+                | RowDiagnostic::ForeignRow { .. }
+                | RowDiagnostic::OutputBudgetExceeded { .. } => {}
                 RowDiagnostic::DiagnosticsTruncated { omitted } => {
                     truncated += *omitted;
                 }
@@ -2618,4 +2620,201 @@ fn xlsx_row_index_increment_overflow_is_rejected() {
         error,
         MailMergeError::InvalidXlsx(message) if message.contains("row index overflow")
     ));
+}
+
+#[test]
+fn preview_output_budget_blocks_repeated_placeholder_amplification_before_allocation() {
+    // Single-row budget: one 64 KiB field repeated 16,384 times would render
+    // ~1 GiB if allocated. The per-row charge must block before allocation.
+    let long_value = "A".repeat(64 * 1024);
+    let table = DataTable {
+        format: DataSourceFormat::Csv,
+        version: DataVersion::from_bytes(b"amplified-output"),
+        encoding: SourceEncoding::Utf8,
+        sheet: None,
+        headers: vec!["email".to_string(), "name".to_string()],
+        rows: vec![DataRow {
+            row_index: 2,
+            cells: vec![
+                Cell::literal_text("alice@example.com"),
+                Cell::literal_text(long_value.clone()),
+            ],
+        }],
+    };
+    let mapping = MergeMapping::new(
+        "{{name}}".repeat(16_384),
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("name", "name", true),
+        ],
+    )
+    .expect("valid amplified mapping");
+
+    let record_outcome = mapping.preview_record(&table, &table.rows[0]);
+    let PreviewOutcome::Blocked { row, diagnostics } = &record_outcome else {
+        panic!("single-row output amplification must be blocked");
+    };
+    assert_eq!(*row, 2);
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].code(), "output_budget_exceeded");
+    assert!(
+        matches!(
+            &diagnostics[0],
+            RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                if *bytes > *limit && *limit == 512 * 1024
+        ),
+        "unexpected single-row diagnostic: {diagnostics:?}"
+    );
+    let batch_outcomes = mapping.preview_batch(&table);
+    assert_eq!(batch_outcomes.len(), 1);
+    assert!(
+        matches!(
+            &batch_outcomes[0],
+            PreviewOutcome::Blocked { row: 2, diagnostics }
+                if diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                        if *bytes > *limit && *limit == 512 * 1024
+                ))
+        ),
+        "batch preview must apply the same per-row budget: {batch_outcomes:?}"
+    );
+    assert!(mapping.render_valid_records(&table).is_empty());
+
+    // Batch budget: 70 rows individually under the 512 KiB per-row limit would
+    // cumulatively exceed the 32 MiB batch budget; later rows block while
+    // earlier rows still preview.
+    let row_value = "B".repeat(1_000);
+    let mut csv = String::from("email,name\n");
+    for index in 0..70 {
+        csv.push_str(&format!("user{index}@example.com,{row_value}\n"));
+    }
+    let batch_table = parse_csv(csv.as_bytes(), &CsvOptions::default()).expect("70-row CSV parses");
+    let batch_mapping = MergeMapping::new(
+        "{{name}}".repeat(500),
+        "email",
+        vec![
+            FieldMapping::new("email", "email", true),
+            FieldMapping::new("name", "name", true),
+        ],
+    )
+    .expect("valid batch amplification mapping");
+    let outcomes = batch_mapping.preview_batch(&batch_table);
+    assert_eq!(outcomes.len(), 70);
+    let mut previews = 0usize;
+    let mut blocked = 0usize;
+    let mut rendered_bytes = 0usize;
+    for outcome in &outcomes {
+        match outcome {
+            PreviewOutcome::Preview(preview) => {
+                previews += 1;
+                rendered_bytes += preview.rendered.len();
+            }
+            PreviewOutcome::Blocked { row, diagnostics } => {
+                blocked += 1;
+                assert_eq!(diagnostics.len(), 1);
+                assert!(
+                    matches!(
+                        &diagnostics[0],
+                        RowDiagnostic::OutputBudgetExceeded { bytes, limit }
+                            if *bytes > *limit && *limit == 32 * 1024 * 1024
+                    ),
+                    "row {row} must be blocked by the batch budget: {diagnostics:?}"
+                );
+            }
+        }
+    }
+    assert!(previews > 0, "rows within the batch budget still preview");
+    assert!(blocked > 0, "rows past the batch budget must block");
+    assert!(rendered_bytes <= 32 * 1024 * 1024);
+    assert_eq!(blocked, 70 - previews);
+    assert!(batch_mapping.render_valid_records(&batch_table).len() <= previews);
+}
+
+#[test]
+fn xlsx_reused_long_custom_num_fmt_across_many_cell_xfs_parses_cleanly() {
+    let long_format = format!("\"{}\"yyyy-mm-dd", "x".repeat(64 * 1024));
+    let escaped_format = long_format.replace('"', "&quot;");
+    const XF_COUNT: usize = 4_096;
+    let mut styles = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><styleSheet xmlns=\"{SPREADSHEET_NS}\"><numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"{escaped_format}\"/></numFmts><cellXfs count=\"{XF_COUNT}\">"
+    );
+    for _ in 0..XF_COUNT {
+        styles.push_str("<xf numFmtId=\"164\"/>");
+    }
+    styles.push_str("</cellXfs></styleSheet>");
+
+    let rows = [
+        row_xml(
+            1,
+            &[
+                inline_cell("A1", "email"),
+                inline_cell("B1", "date"),
+                inline_cell("C1", "last"),
+            ],
+        ),
+        row_xml(
+            2,
+            &[
+                inline_cell("A2", "alice@example.com"),
+                "<c r=\"B2\" s=\"1\"><v>46379</v></c>".to_string(),
+                format!("<c r=\"C2\" s=\"{}\"><v>46380</v></c>", XF_COUNT - 1),
+            ],
+        ),
+    ];
+    let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+    let bytes = make_xlsx(false, false, &sheets, None, Some(&styles));
+    let started = std::time::Instant::now();
+    let table = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+        .expect("reused long custom numFmt parses");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "custom numFmt classification must not rescan the format per xf entry"
+    );
+    assert_eq!(
+        table.rows[0].cells[1].value,
+        CellValue::Date {
+            serial: Some("46379".to_string()),
+            iso: "2026-12-23".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+    assert_eq!(
+        table.rows[0].cells[2].value,
+        CellValue::Date {
+            serial: Some("46380".to_string()),
+            iso: "2026-12-24".to_string(),
+            system: Some(DateSystem::Excel1900),
+        }
+    );
+}
+
+#[test]
+fn xlsx_rejects_duplicate_f_v_and_is_children_inside_cell() {
+    for (label, cell_xml) in [
+        ("f", "<c r=\"B2\"><f>1</f><f>2</f><v>3</v></c>"),
+        ("v", "<c r=\"B2\"><v>1</v><v>2</v></c>"),
+        (
+            "is",
+            "<c r=\"B2\" t=\"inlineStr\"><is><t>a</t></is><is><t>b</t></is></c>",
+        ),
+    ] {
+        let rows = [
+            row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "value")]),
+            row_xml(
+                2,
+                &[inline_cell("A2", "alice@example.com"), cell_xml.to_string()],
+            ),
+        ];
+        let sheets = [("Recipients".to_string(), worksheet_xml(&rows))];
+        let bytes = make_xlsx(false, false, &sheets, None, None);
+        let error = parse_xlsx(&bytes, &XlsxOptions::new("Recipients"))
+            .expect_err("duplicate cell child must fail closed");
+        assert!(
+            matches!(error, MailMergeError::InvalidXlsx(_)),
+            "duplicate <{label}> must return InvalidXlsx, got {error:?}"
+        );
+        assert_eq!(error.code(), "invalid_xlsx");
+    }
 }

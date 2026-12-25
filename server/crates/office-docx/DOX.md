@@ -214,9 +214,17 @@ placeholders, escaping-safe) and each preview builds a fresh per-row snapshot,
 so switching records cannot leak fields from the prior recipient. Per-row
 diagnostics cover `RaggedRow`, `MissingRequiredValue`,
 `MissingPlaceholderField`, `DuplicateRecipient`, `InvalidEmailAddress` (strict
-ASCII syntax), `UnconfirmedFormula` and `FormulaError`. Any diagnostic blocks
-the row: `PreviewOutcome::Blocked { row, diagnostics }` carries no generated
-text, and `preview_batch` / `render_valid_records` never emit a blocked row.
+ASCII syntax), `UnconfirmedFormula`, `FormulaError` and
+`OutputBudgetExceeded`. Any diagnostic blocks the row:
+`PreviewOutcome::Blocked { row, diagnostics }` carries no generated text, and
+`preview_batch` / `render_valid_records` never emit a blocked row. Rendered
+output is bounded before allocation: each row's exact rendered length plus
+recipient and snapshot field key/value bytes must fit 512 KiB, and the
+cumulative charge across one batch must fit 32 MiB (checked arithmetic; either
+overflow or excess blocks the row with `OutputBudgetExceeded`). Styles
+classification memoizes each custom `<numFmt>` code once per `numFmtId`, and a
+cell `<c>` with more than one `<f>`, `<v>` or `<is>` child fails closed with
+`InvalidXlsx`.
 Optional missing fields substitute an empty string; previews never send mail.
 `preview_record` accepts only a row present in the supplied table (by
 reference or exact value equality) and blocks any foreign row with
