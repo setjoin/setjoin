@@ -192,18 +192,23 @@ read-only in the PPTX slice and are supplied by the caller.
   mid-session after a primary detach/reconnect (including after a full
   detach/reconnect cycle) or when a previously bound non-primary audience
   display reconnects as primary; the confirmed presenter and seen-audience
-  sets are session-scoped, reset on clean exit, and the pre-present
-  dual-screen topology on fullscreen entry is the initial confirmed
-  presenter. A single-screen entry or a sole primary display attached during
+  sets are session-scoped and reset on clean exit, but
+  `presenter_confirmation_required` is intentionally retained across
+  exit/re-enter so Escape+F5 cannot bypass an unresolved
+  `PrimaryDisplaySwapped`, and the pre-present dual-screen topology on
+  fullscreen entry is the initial confirmed presenter only when that shield
+  is clear. A single-screen entry or a sole primary display attached during
   an active slideshow is audience-only and is never implicitly confirmed as
   presenter: attaching a second display later (including zero displays → one
   projector → laptop secondary, or hot-plugging after a primary change) stays
   shielded with zero presenter frames until explicit confirmation. Only an
   explicit
   `SlideshowController::confirm_presenter_display(display)` call (while
-  presenting, with an attached display) confirms/reassigns the private
-  presenter display, rebinds it and resumes presenter output, refusing an
-  unattached display with `SlideshowError::DisplayNotAttached`. A single
+  presenting, with an attached display) clears the confirmation shield,
+  rebinds the topology and confirms/reassigns the private presenter display
+  only when exactly two displays are attached (a single-display confirmation
+  resumes `SingleScreenAudienceOnly` without arming a presenter), refusing
+  an unattached display with `SlideshowError::DisplayNotAttached`. A single
   attached primary display uses `SingleScreenAudienceOnly` (audience output
   only, never presenter view on that display); attaching or detaching the
   second display blanks the old and new destinations in order before

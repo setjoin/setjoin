@@ -1996,3 +1996,180 @@ fn p1_three_display_conflict_never_auto_promotes_dual_screen() {
         .is_presenter_confirmation_required());
     assert_no_canary(&detached.audience_frames);
 }
+
+#[test]
+fn p1_dual_screen_detach_swap_confirm_single_screen_never_arms_presenter() {
+    let mut controller = new_controller();
+    let _ = enter_dual(&mut controller);
+
+    let detached_p = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert!(detached_p.presenter_frames.is_empty());
+
+    let swapped =
+        controller.handle_display_event(DisplayEvent::PrimaryDisplaySwapped { new_primary: A });
+    assert_eq!(
+        swapped.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(swapped.presenter_frames.is_empty());
+
+    let confirmed = controller
+        .confirm_presenter_display(A)
+        .expect("confirm sole remaining display");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(confirmed.presenter_frames.is_empty());
+    assert_no_canary(&confirmed.audience_frames);
+
+    // Reconnecting the former presenter as a second display must not arm the
+    // single-screen display as a presenter without explicit confirmation.
+    let reconnected_p = controller.handle_display_event(DisplayEvent::DisplayReconnected {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        reconnected_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert!(
+        reconnected_p.presenter_frames.is_empty(),
+        "single-screen confirmation must not emit a presenter frame to A"
+    );
+    assert!(reconnected_p
+        .presenter_frames
+        .iter()
+        .all(|frame| frame.destination().id() != A));
+    assert_no_canary(&reconnected_p.audience_frames);
+}
+
+#[test]
+fn p1_single_screen_confirmation_never_arms_presenter_after_reattach() {
+    let mut controller = new_controller();
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: true,
+    });
+    let enter = controller.enter_fullscreen().expect("enter single screen");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(enter.presenter_frames.is_empty());
+
+    let attached_p = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        attached_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(attached_p.presenter_frames.is_empty());
+
+    let detached_p = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert!(detached_p.presenter_frames.is_empty());
+
+    let confirmed = controller
+        .confirm_presenter_display(A)
+        .expect("confirm sole display");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(confirmed.presenter_frames.is_empty());
+    assert_no_canary(&confirmed.audience_frames);
+
+    let reattached_p = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        reattached_p.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert!(
+        reattached_p.presenter_frames.is_empty(),
+        "single-screen confirmation must not emit a presenter frame to A"
+    );
+    assert!(reattached_p
+        .presenter_frames
+        .iter()
+        .all(|frame| frame.destination().id() != A));
+    assert_no_canary(&reattached_p.audience_frames);
+}
+
+#[test]
+fn p1_three_display_confirmation_never_auto_promotes_after_detach() {
+    let mut controller = new_controller();
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: false,
+    });
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: false,
+    });
+    let enter = controller
+        .enter_fullscreen()
+        .expect("enter three-display shielded");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::MultipleAudienceDisplays,
+        }
+    );
+    assert!(enter.presenter_frames.is_empty());
+
+    let confirmed = controller
+        .confirm_presenter_display(A)
+        .expect("confirm A among three displays");
+    assert_eq!(
+        confirmed.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::MultipleAudienceDisplays,
+        }
+    );
+    assert!(confirmed.presenter_frames.is_empty());
+    assert_eq!(controller.display_topology().primary_display(), Some(A));
+    assert_no_canary(&confirmed.audience_frames);
+
+    let detached_third =
+        controller.handle_display_event(DisplayEvent::DisplayDetached { display: B });
+    assert_eq!(
+        detached_third.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(detached_third.presenter_frames.is_empty());
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&detached_third.audience_frames);
+}

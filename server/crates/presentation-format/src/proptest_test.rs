@@ -354,6 +354,10 @@ proptest! {
             FocusTarget::new("proptest-launcher"),
         );
         let mut sticky_conflicts: BTreeSet<DisplayId> = BTreeSet::new();
+        let mut oracle_attached: BTreeSet<DisplayId> = BTreeSet::new();
+        let mut oracle_primary: Option<DisplayId> = None;
+        let mut oracle_ambiguous_event = false;
+        let mut oracle_confirmation_required = false;
         let mut oracle_confirmed_presenter: Option<DisplayId> = None;
         let mut oracle_audience_displays: BTreeSet<DisplayId> = BTreeSet::new();
         for operation in ops {
@@ -365,15 +369,11 @@ proptest! {
                     | SlideshowOp::Swap { .. }
                     | SlideshowOp::Reconnect { .. }
             );
-            let is_confirm = matches!(operation, SlideshowOp::Confirm { .. });
             let is_enter = matches!(operation, SlideshowOp::Enter);
             let attached_before = controller.display_topology().attached_displays();
             let primary_before = controller.display_topology().primary_display();
             let mut attach_display = None;
             let mut conflicting_attach = false;
-            let mut detach_target = None;
-            let mut swap_target = None;
-            let mut confirm_target = None;
             match &operation {
                 SlideshowOp::Attach { display, primary }
                 | SlideshowOp::Reconnect { display, primary } => {
@@ -384,15 +384,6 @@ proptest! {
                     } else {
                         conflicting_attach = *primary && primary_before.is_some();
                     }
-                }
-                SlideshowOp::Detach { display } => {
-                    detach_target = Some(DisplayId(u64::from(*display)));
-                }
-                SlideshowOp::Swap { display } => {
-                    swap_target = Some(DisplayId(u64::from(*display)));
-                }
-                SlideshowOp::Confirm { display } => {
-                    confirm_target = Some(DisplayId(u64::from(*display)));
                 }
                 _ => {}
             }
@@ -445,46 +436,128 @@ proptest! {
                 prop_assert!(!is_display_event);
                 continue;
             };
-            if conflicting_attach {
-                if let Some(id) = attach_display {
-                    sticky_conflicts.insert(id);
+            match &operation {
+                SlideshowOp::Attach { display, primary }
+                | SlideshowOp::Reconnect { display, primary } => {
+                    let id = DisplayId(u64::from(*display));
+                    let valid = if oracle_attached.insert(id) {
+                        if *primary {
+                            if oracle_primary.is_some() {
+                                sticky_conflicts.insert(id);
+                                false
+                            } else {
+                                oracle_primary = Some(id);
+                                if was_presenting {
+                                    let needs_confirmation =
+                                        oracle_audience_displays.contains(&id)
+                                            || matches!(
+                                                oracle_confirmed_presenter,
+                                                Some(confirmed) if confirmed != id
+                                            )
+                                            || (oracle_confirmed_presenter.is_none()
+                                                && !oracle_audience_displays.is_empty());
+                                    if needs_confirmation {
+                                        oracle_confirmation_required = true;
+                                    } else if oracle_confirmed_presenter.is_none() {
+                                        oracle_audience_displays.insert(id);
+                                    }
+                                }
+                                true
+                            }
+                        } else {
+                            if was_presenting {
+                                oracle_audience_displays.insert(id);
+                            }
+                            true
+                        }
+                    } else {
+                        if *primary != (oracle_primary == Some(id)) {
+                            sticky_conflicts.insert(id);
+                        }
+                        false
+                    };
+                    oracle_ambiguous_event = !valid;
+                    if valid
+                        && was_presenting
+                        && oracle_attached.len() == 2
+                        && oracle_primary.is_some()
+                        && !oracle_confirmation_required
+                        && oracle_confirmed_presenter != oracle_primary
+                    {
+                        oracle_confirmation_required = true;
+                    }
                 }
-            }
-            if let Some(id) = detach_target {
-                sticky_conflicts.remove(&id);
-            }
-            if let Some(id) = swap_target {
-                if attached_before.contains(&id) {
+                SlideshowOp::Detach { display } => {
+                    let id = DisplayId(u64::from(*display));
+                    let valid = if oracle_attached.remove(&id) {
+                        if oracle_primary == Some(id) {
+                            oracle_primary = None;
+                        }
+                        sticky_conflicts.remove(&id);
+                        true
+                    } else {
+                        false
+                    };
+                    oracle_ambiguous_event = !valid;
+                    if valid
+                        && was_presenting
+                        && oracle_attached.len() == 2
+                        && oracle_primary.is_some()
+                        && !oracle_confirmation_required
+                        && oracle_confirmed_presenter != oracle_primary
+                    {
+                        oracle_confirmation_required = true;
+                    }
+                }
+                SlideshowOp::Swap { display } => {
+                    let id = DisplayId(u64::from(*display));
+                    oracle_confirmation_required = true;
+                    let valid = if oracle_attached.contains(&id) {
+                        oracle_primary = Some(id);
+                        sticky_conflicts.clear();
+                        true
+                    } else {
+                        false
+                    };
+                    oracle_ambiguous_event = !valid;
+                }
+                SlideshowOp::Confirm { display } => {
+                    let target = DisplayId(u64::from(*display));
+                    oracle_primary = Some(target);
+                    oracle_ambiguous_event = false;
                     sticky_conflicts.clear();
-                }
-            }
-            if is_confirm {
-                sticky_conflicts.clear();
-                if let Some(target) = confirm_target {
-                    oracle_confirmed_presenter = Some(target);
-                    oracle_audience_displays.remove(&target);
-                    for display in controller.display_topology().attached_displays() {
-                        if display != target {
-                            oracle_audience_displays.insert(display);
+                    oracle_confirmation_required = false;
+                    oracle_confirmed_presenter = if oracle_attached.len() == 2 {
+                        Some(target)
+                    } else {
+                        None
+                    };
+                    for attached in oracle_attached.clone() {
+                        if Some(attached) == oracle_confirmed_presenter {
+                            oracle_audience_displays.remove(&attached);
+                        } else {
+                            oracle_audience_displays.insert(attached);
                         }
                     }
                 }
+                _ => {}
             }
 
             let now_presenting = controller.is_presenting();
             if is_enter && now_presenting {
-                oracle_audience_displays.clear();
-                oracle_confirmed_presenter = match &transition.layout {
-                    OutputLayout::DualScreen { presenter, .. } => Some(presenter.id()),
-                    OutputLayout::SingleScreenAudienceOnly { audience } => {
-                        oracle_audience_displays.insert(audience.id());
-                        None
-                    }
-                    OutputLayout::Shielded { .. } | OutputLayout::Inactive => None,
+                oracle_confirmed_presenter = if !oracle_confirmation_required
+                    && !oracle_ambiguous_event
+                    && sticky_conflicts.is_empty()
+                    && oracle_attached.len() == 2
+                {
+                    oracle_primary
+                } else {
+                    None
                 };
-                if oracle_confirmed_presenter.is_none() {
-                    for display in controller.display_topology().attached_displays() {
-                        oracle_audience_displays.insert(display);
+                oracle_audience_displays.clear();
+                for attached in oracle_attached.clone() {
+                    if Some(attached) != oracle_confirmed_presenter {
+                        oracle_audience_displays.insert(attached);
                     }
                 }
             } else if was_presenting && !now_presenting {

@@ -523,15 +523,22 @@ impl DisplayTopology {
         self.ambiguous_event = false;
         self.conflicting_primaries.clear();
         self.presenter_confirmation_required = false;
-        self.confirmed_presenter = Some(display);
-        self.seen_audience_displays.remove(&display);
-        let others: Vec<DisplayId> = self
-            .displays
-            .iter()
-            .copied()
-            .filter(|id| *id != display)
-            .collect();
-        self.seen_audience_displays.extend(others);
+        // Mirror `begin_session`: only an unambiguous two-display topology
+        // arms a confirmed presenter. A sole display resumes audience-only
+        // output without arming a presenter, and three or more displays stay
+        // shielded without pre-authorizing promotion on a later detach.
+        let confirmed = if self.displays.len() == 2 {
+            self.seen_audience_displays.remove(&display);
+            Some(display)
+        } else {
+            None
+        };
+        self.confirmed_presenter = confirmed;
+        for other in &self.displays {
+            if Some(*other) != confirmed {
+                self.seen_audience_displays.insert(*other);
+            }
+        }
         true
     }
 
