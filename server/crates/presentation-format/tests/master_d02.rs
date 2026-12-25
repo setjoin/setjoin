@@ -5599,3 +5599,183 @@ fn extract_engine_preserves_distinct_master_chrome_geometries_by_exact_idx() {
         ResolutionSource::MasterPlaceholder
     );
 }
+
+#[test]
+fn reapply_layout_unbinds_footer_using_master_kind_before_unrelated_layout_footer() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let slide_bounds = geometry(0, 0, 12_192_000, 6_858_000);
+    let master_footer_geom = geometry(3_200_000, 6_200_000, 5_000_000, 350_000);
+    let unrelated_layout_footer_geom = geometry(9_000_000, 6_400_000, 2_500_000, 250_000);
+    assert_ne!(master_footer_geom, unrelated_layout_footer_geom);
+    assert_ne!(master_footer_geom, slide_bounds);
+    assert_ne!(unrelated_layout_footer_geom, slide_bounds);
+
+    // Master defines a footer at idx=3 with explicit geometry.
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}</p:spTree>",
+            extra_placeholder_shape(
+                12,
+                "Master Footer",
+                "<p:ph type=\"ftr\" idx=\"3\"/>",
+                Some(master_footer_geom),
+            ),
+        ),
+        1,
+    );
+
+    // Layout 1 has footer idx=10 WITHOUT local <a:xfrm> (inherits master's
+    // idx=3 footer) and a DIFFERENT footer idx=11 WITH explicit geometry.
+    let layout1 = fixture::read_part(&base, fixture::LAYOUT1_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}{}</p:spTree>",
+            extra_placeholder_shape(
+                10,
+                "Layout Footer 10",
+                "<p:ph type=\"ftr\" idx=\"10\"/>",
+                None
+            ),
+            extra_placeholder_shape(
+                11,
+                "Layout Footer 11",
+                "<p:ph type=\"ftr\" idx=\"11\"/>",
+                Some(unrelated_layout_footer_geom),
+            ),
+        ),
+        1,
+    );
+
+    // Slide binds footer idx=10 without local <a:xfrm>.
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "</p:spTree>",
+        &format!(
+            "{}</p:spTree>",
+            extra_placeholder_shape(10, "Footer 10", "<p:ph type=\"ftr\" idx=\"10\"/>", None),
+        ),
+        1,
+    );
+
+    let bytes = fixture::with_part(
+        &fixture::with_part(
+            &fixture::with_part(&base, fixture::MASTER_PART, &master),
+            fixture::LAYOUT1_PART,
+            &layout1,
+        ),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+
+    let mut document = editable_document(bytes);
+    let before = document
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(10))
+        .expect("footer 10 resolves before reapply");
+    assert_eq!(before.geometry, master_footer_geom);
+    assert_eq!(before.geometry_source, ResolutionSource::MasterPlaceholder);
+
+    // Target layout 2 defines no footer placeholders, so footer 10 unbinds and
+    // must pick master footer geometry (NOT the unrelated idx=11 layout footer).
+    document
+        .reapply_layout(SlideId(fixture::SLIDE_ID), fixture::LAYOUT2_PART)
+        .expect("reapply layout lacking footer placeholders");
+
+    let saved = document
+        .to_bytes()
+        .expect("save deck after unbinding footer 10");
+    let reopened = editable_document(saved);
+    reopened
+        .inheritance_engine()
+        .expect("reopened deck extracts cleanly");
+
+    let after = reopened
+        .resolve_slide_element(SlideId(fixture::SLIDE_ID), ObjectId(10))
+        .expect("unbound footer 10 resolves after reopen");
+    assert_eq!(after.placeholder, None);
+    assert_eq!(after.geometry, master_footer_geom);
+    assert_ne!(after.geometry, unrelated_layout_footer_geom);
+    assert_ne!(after.geometry, slide_bounds);
+    assert_eq!(after.geometry_source, ResolutionSource::SlideElement);
+}
+
+#[test]
+fn extract_engine_honors_reversed_master_clr_map_and_clr_map_ovr() {
+    use pptx_roundtrip_fixture as fixture;
+
+    let base = fixture::bytes();
+    let reversed_master_map = "<p:clrMap bg1=\"dk1\" tx1=\"lt1\" bg2=\"dk2\" tx2=\"lt2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>";
+    let master = fixture::read_part(&base, fixture::MASTER_PART).replacen(
+        "<p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/>",
+        reversed_master_map,
+        1,
+    );
+    assert!(master.contains(reversed_master_map));
+
+    // Slide title run uses schemeClr val="tx1" so reversed clrMap resolves it to lt1 (#FFFFFF).
+    let slide = fixture::read_part(&base, fixture::SLIDE_PART).replacen(
+        "<a:srgbClr val=\"FF0000\"/>",
+        "<a:schemeClr val=\"tx1\"/>",
+        1,
+    );
+    assert!(slide.contains("<a:schemeClr val=\"tx1\"/>"));
+
+    let reversed_bytes = fixture::with_part(
+        &fixture::with_part(&base, fixture::MASTER_PART, &master),
+        fixture::SLIDE_PART,
+        &slide,
+    );
+    let doc = editable_document(reversed_bytes.clone());
+    let engine = doc
+        .inheritance_engine()
+        .expect("reversed clrMap deck extracts");
+    let bg = engine
+        .resolve_background(SlideId(fixture::SLIDE_ID))
+        .expect("master bg1 background resolves");
+    assert_eq!(bg.source, ResolutionSource::Master);
+    assert_eq!(bg.color.to_rgb(), RgbColor::BLACK); // dk1 = 000000
+
+    let title = engine
+        .resolve_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("title resolves");
+    assert_eq!(title.color_source, ResolutionSource::SlideElement);
+    assert_eq!(title.color.to_rgb(), RgbColor::WHITE); // lt1 = FFFFFF
+
+    // Slide-level <p:clrMapOvr><a:overrideClrMapping .../></p:clrMapOvr>
+    // overrides the master mapping for the slide back to tx1 -> dk1 (#000000).
+    let slide_ovr = slide.replacen(
+        "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
+        "<p:clrMapOvr><a:overrideClrMapping bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/></p:clrMapOvr>",
+        1,
+    );
+    let layout_ovr = fixture::read_part(&base, fixture::LAYOUT1_PART)
+        .replacen(
+            "<p:cSld name=\"Layout One\">",
+            "<p:cSld name=\"Layout One\"><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg>",
+            1,
+        )
+        .replacen(
+            "<p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>",
+            "<p:clrMapOvr><a:overrideClrMapping bg1=\"lt2\" tx1=\"dk2\" bg2=\"lt1\" tx2=\"dk1\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/></p:clrMapOvr>",
+            1,
+        );
+    let ovr_bytes = fixture::with_part(
+        &fixture::with_part(&reversed_bytes, fixture::SLIDE_PART, &slide_ovr),
+        fixture::LAYOUT1_PART,
+        &layout_ovr,
+    );
+    let ovr_doc = editable_document(ovr_bytes);
+    let ovr_engine = ovr_doc
+        .inheritance_engine()
+        .expect("clrMapOvr deck extracts");
+    let ovr_bg = ovr_engine
+        .resolve_background(SlideId(fixture::SLIDE_ID))
+        .expect("layout bg1 override resolves");
+    assert_eq!(ovr_bg.source, ResolutionSource::Layout);
+    assert_eq!(ovr_bg.color.to_rgb(), RgbColor::new(0xF3, 0xF4, 0xF6)); // lt2
+    let ovr_title = ovr_engine
+        .resolve_element(SlideId(fixture::SLIDE_ID), ObjectId(2))
+        .expect("slide title override resolves");
+    assert_eq!(ovr_title.color.to_rgb(), RgbColor::BLACK); // dk1
+}

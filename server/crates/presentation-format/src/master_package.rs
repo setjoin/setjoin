@@ -202,17 +202,109 @@ fn parse_bool_attribute(raw: &str) -> Option<bool> {
     }
 }
 
-fn parse_scheme_slot(raw: &str) -> Option<ThemeColorSlot> {
-    Some(match raw {
-        "bg1" | "lt1" => ThemeColorSlot::Lt1,
-        "tx1" | "dk1" => ThemeColorSlot::Dk1,
-        "bg2" | "lt2" => ThemeColorSlot::Lt2,
-        "tx2" | "dk2" => ThemeColorSlot::Dk2,
-        other => ThemeColorSlot::parse(other)?,
-    })
+#[derive(Clone, Copy)]
+struct ColorMap {
+    bg1: ThemeColorSlot,
+    tx1: ThemeColorSlot,
+    bg2: ThemeColorSlot,
+    tx2: ThemeColorSlot,
+    accent1: ThemeColorSlot,
+    accent2: ThemeColorSlot,
+    accent3: ThemeColorSlot,
+    accent4: ThemeColorSlot,
+    accent5: ThemeColorSlot,
+    accent6: ThemeColorSlot,
+    hlink: ThemeColorSlot,
+    fol_hlink: ThemeColorSlot,
 }
 
-fn parse_color_element(element: Node<'_, '_>) -> Result<Option<ColorRef>, EditError> {
+impl Default for ColorMap {
+    fn default() -> Self {
+        Self {
+            bg1: ThemeColorSlot::Lt1,
+            tx1: ThemeColorSlot::Dk1,
+            bg2: ThemeColorSlot::Lt2,
+            tx2: ThemeColorSlot::Dk2,
+            accent1: ThemeColorSlot::Accent1,
+            accent2: ThemeColorSlot::Accent2,
+            accent3: ThemeColorSlot::Accent3,
+            accent4: ThemeColorSlot::Accent4,
+            accent5: ThemeColorSlot::Accent5,
+            accent6: ThemeColorSlot::Accent6,
+            hlink: ThemeColorSlot::Hlink,
+            fol_hlink: ThemeColorSlot::FolHlink,
+        }
+    }
+}
+
+impl ColorMap {
+    fn apply_attrs(&mut self, node: Node<'_, '_>) {
+        let set = |attr: &str, target: &mut ThemeColorSlot| {
+            if let Some(raw) = node.attribute(attr) {
+                if let Some(slot) = ThemeColorSlot::parse(raw) {
+                    *target = slot;
+                }
+            }
+        };
+        set("bg1", &mut self.bg1);
+        set("tx1", &mut self.tx1);
+        set("bg2", &mut self.bg2);
+        set("tx2", &mut self.tx2);
+        set("accent1", &mut self.accent1);
+        set("accent2", &mut self.accent2);
+        set("accent3", &mut self.accent3);
+        set("accent4", &mut self.accent4);
+        set("accent5", &mut self.accent5);
+        set("accent6", &mut self.accent6);
+        set("hlink", &mut self.hlink);
+        set("folHlink", &mut self.fol_hlink);
+    }
+
+    fn from_master(root: Node<'_, '_>) -> Self {
+        let mut map = Self::default();
+        if let Some(clr_map) = child(root, PM_NS, "clrMap") {
+            map.apply_attrs(clr_map);
+        }
+        map
+    }
+
+    fn with_override(&self, root: Node<'_, '_>) -> Self {
+        let mut map = *self;
+        if let Some(override_node) =
+            child(root, PM_NS, "clrMapOvr").and_then(|ovr| child(ovr, A_NS, "overrideClrMapping"))
+        {
+            map.apply_attrs(override_node);
+        }
+        map
+    }
+
+    fn resolve(&self, raw: &str) -> Option<ThemeColorSlot> {
+        Some(match raw {
+            "bg1" => self.bg1,
+            "tx1" => self.tx1,
+            "bg2" => self.bg2,
+            "tx2" => self.tx2,
+            "accent1" => self.accent1,
+            "accent2" => self.accent2,
+            "accent3" => self.accent3,
+            "accent4" => self.accent4,
+            "accent5" => self.accent5,
+            "accent6" => self.accent6,
+            "hlink" => self.hlink,
+            "folHlink" => self.fol_hlink,
+            other => ThemeColorSlot::parse(other)?,
+        })
+    }
+}
+
+fn parse_scheme_slot(raw: &str, color_map: &ColorMap) -> Option<ThemeColorSlot> {
+    color_map.resolve(raw)
+}
+
+fn parse_color_element(
+    element: Node<'_, '_>,
+    color_map: &ColorMap,
+) -> Result<Option<ColorRef>, EditError> {
     let Some(color_node) = element_children(element).into_iter().next() else {
         return Ok(None);
     };
@@ -234,7 +326,7 @@ fn parse_color_element(element: Node<'_, '_>) -> Result<Option<ColorRef>, EditEr
             let Some(raw) = color_node.attribute("val") else {
                 return Ok(None);
             };
-            let Some(slot) = parse_scheme_slot(raw) else {
+            let Some(slot) = parse_scheme_slot(raw, color_map) else {
                 return Ok(None);
             };
             crate::master_theme::ColorSource::Scheme(slot)
@@ -281,11 +373,14 @@ fn parse_color_element(element: Node<'_, '_>) -> Result<Option<ColorRef>, EditEr
     Ok(Some(ColorRef { source, transforms }))
 }
 
-fn parse_color_from_container(container: Node<'_, '_>) -> Result<Option<ColorRef>, EditError> {
+fn parse_color_from_container(
+    container: Node<'_, '_>,
+    color_map: &ColorMap,
+) -> Result<Option<ColorRef>, EditError> {
     let Some(solid_fill) = child(container, A_NS, "solidFill") else {
         return Ok(None);
     };
-    parse_color_element(solid_fill)
+    parse_color_element(solid_fill, color_map)
 }
 
 fn parse_typeface(typeface: &str) -> Option<FontChoice> {
@@ -305,7 +400,10 @@ fn parse_typeface(typeface: &str) -> Option<FontChoice> {
     Some(FontChoice::named(typeface))
 }
 
-fn parse_text_style_from_rpr(rpr: Node<'_, '_>) -> Result<TextStyle, EditError> {
+fn parse_text_style_from_rpr(
+    rpr: Node<'_, '_>,
+    color_map: &ColorMap,
+) -> Result<TextStyle, EditError> {
     let mut style = TextStyle::new();
     if let Some(size) = rpr.attribute("sz").and_then(|raw| raw.parse::<u32>().ok()) {
         if size > 0 {
@@ -318,7 +416,7 @@ fn parse_text_style_from_rpr(rpr: Node<'_, '_>) -> Result<TextStyle, EditError> 
     if let Some(italic) = rpr.attribute("i").and_then(parse_bool_attribute) {
         style.italic = Some(italic);
     }
-    if let Some(color) = parse_color_from_container(rpr)? {
+    if let Some(color) = parse_color_from_container(rpr, color_map)? {
         style.color = Some(color);
     }
     let mut fonts = FontOverride::new();
@@ -344,7 +442,7 @@ fn parse_text_style_from_rpr(rpr: Node<'_, '_>) -> Result<TextStyle, EditError> 
     Ok(style)
 }
 
-fn parse_lst_style(container: Node<'_, '_>) -> Result<TextStyle, EditError> {
+fn parse_lst_style(container: Node<'_, '_>, color_map: &ColorMap) -> Result<TextStyle, EditError> {
     let Some(list_style) = child(container, A_NS, "lstStyle") else {
         return Ok(TextStyle::new());
     };
@@ -354,7 +452,7 @@ fn parse_lst_style(container: Node<'_, '_>) -> Result<TextStyle, EditError> {
     let Some(def_rpr) = child(level, A_NS, "defRPr") else {
         return Ok(TextStyle::new());
     };
-    parse_text_style_from_rpr(def_rpr)
+    parse_text_style_from_rpr(def_rpr, color_map)
 }
 
 fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, EditError> {
@@ -383,7 +481,10 @@ fn parse_geometry_from_shape(shape: Node<'_, '_>) -> Result<Option<Geometry>, Ed
     )))
 }
 
-fn parse_background(root: Node<'_, '_>) -> Result<Option<Background>, EditError> {
+fn parse_background(
+    root: Node<'_, '_>,
+    color_map: &ColorMap,
+) -> Result<Option<Background>, EditError> {
     let Some(c_sld) = child(root, PM_NS, "cSld") else {
         return Ok(None);
     };
@@ -391,12 +492,12 @@ fn parse_background(root: Node<'_, '_>) -> Result<Option<Background>, EditError>
         return Ok(None);
     };
     if let Some(bg_ref) = child(bg, PM_NS, "bgRef") {
-        if let Some(color) = parse_color_element(bg_ref)? {
+        if let Some(color) = parse_color_element(bg_ref, color_map)? {
             return Ok(Some(Background::solid(color)));
         }
     }
     if let Some(bg_pr) = child(bg, PM_NS, "bgPr") {
-        if let Some(color) = parse_color_from_container(bg_pr)? {
+        if let Some(color) = parse_color_from_container(bg_pr, color_map)? {
             return Ok(Some(Background::solid(color)));
         }
     }
@@ -454,6 +555,7 @@ fn placeholder_kinds_compatible(a: PlaceholderKind, b: PlaceholderKind) -> bool 
 fn parse_placeholder_shapes(
     xml: &str,
     part: &str,
+    color_map: &ColorMap,
 ) -> Result<Vec<ParsedPlaceholderShape>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
     let root = doc.root_element();
@@ -477,7 +579,7 @@ fn parse_placeholder_shapes(
         };
         let geometry = parse_geometry_from_shape(candidate)?;
         let text_style = child(candidate, PM_NS, "txBody")
-            .map(parse_lst_style)
+            .map(|body| parse_lst_style(body, color_map))
             .transpose()?
             .unwrap_or_default();
         placeholders.push(ParsedPlaceholderShape {
@@ -526,7 +628,7 @@ fn parse_theme(entries: &Entries, part: &str, id: u32) -> Result<Theme, EditErro
         let slot_element = child(clr_scheme, A_NS, slot.as_str()).ok_or_else(|| {
             invalid_edit(format!("{part}: a:clrScheme is missing {}", slot.as_str()))
         })?;
-        let color = parse_color_element(slot_element)?.ok_or_else(|| {
+        let color = parse_color_element(slot_element, &ColorMap::default())?.ok_or_else(|| {
             invalid_edit(format!("{part}: color slot {} is empty", slot.as_str()))
         })?;
         let crate::master_theme::ColorSource::Rgb(rgb) = color.source else {
@@ -557,7 +659,10 @@ fn parse_theme(entries: &Entries, part: &str, id: u32) -> Result<Theme, EditErro
     ))
 }
 
-fn parse_default_text_style(element: Option<Node<'_, '_>>) -> Result<TextStyle, EditError> {
+fn parse_default_text_style(
+    element: Option<Node<'_, '_>>,
+    color_map: &ColorMap,
+) -> Result<TextStyle, EditError> {
     let Some(element) = element else {
         return Ok(TextStyle::new());
     };
@@ -567,19 +672,23 @@ fn parse_default_text_style(element: Option<Node<'_, '_>>) -> Result<TextStyle, 
     let Some(def_rpr) = child(level, A_NS, "defRPr") else {
         return Ok(TextStyle::new());
     };
-    parse_text_style_from_rpr(def_rpr)
+    parse_text_style_from_rpr(def_rpr, color_map)
 }
 
-fn parse_master_default_styles(xml: &str, part: &str) -> Result<DefaultTextStyles, EditError> {
+fn parse_master_default_styles(
+    xml: &str,
+    part: &str,
+    color_map: &ColorMap,
+) -> Result<DefaultTextStyles, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
     let root = doc.root_element();
     let Some(tx_styles) = child(root, PM_NS, "txStyles") else {
         return Ok(DefaultTextStyles::new());
     };
     Ok(DefaultTextStyles {
-        title: parse_default_text_style(child(tx_styles, PM_NS, "titleStyle"))?,
-        body: parse_default_text_style(child(tx_styles, PM_NS, "bodyStyle"))?,
-        other: parse_default_text_style(child(tx_styles, PM_NS, "otherStyle"))?,
+        title: parse_default_text_style(child(tx_styles, PM_NS, "titleStyle"), color_map)?,
+        body: parse_default_text_style(child(tx_styles, PM_NS, "bodyStyle"), color_map)?,
+        other: parse_default_text_style(child(tx_styles, PM_NS, "otherStyle"), color_map)?,
     })
 }
 
@@ -598,12 +707,13 @@ struct ChromeRekey {
 #[cfg(test)]
 fn parse_slide_elements(xml: &str, part: &str) -> Result<Vec<SlideElement>, EditError> {
     let doc = parse_xml(part, xml).map_err(integrity_reason)?;
-    parse_slide_elements_from_root(doc.root_element(), part)
+    parse_slide_elements_from_root(doc.root_element(), part, &ColorMap::default())
 }
 
 fn parse_slide_elements_from_root(
     root: Node<'_, '_>,
     part: &str,
+    color_map: &ColorMap,
 ) -> Result<Vec<SlideElement>, EditError> {
     let Some(sp_tree) = child(root, PM_NS, "cSld").and_then(|c| child(c, PM_NS, "spTree")) else {
         return Ok(Vec::new());
@@ -648,7 +758,7 @@ fn parse_slide_elements_from_root(
             .and_then(|body| child(body, A_NS, "p"))
             .and_then(|paragraph| child(paragraph, A_NS, "r"))
             .and_then(|run| child(run, A_NS, "rPr"))
-            .map(parse_text_style_from_rpr)
+            .map(|rpr| parse_text_style_from_rpr(rpr, color_map))
             .transpose()?
             .unwrap_or_default();
         let mut element = SlideElement::new(ObjectId(id), name);
@@ -702,6 +812,7 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
     }
 
     let mut master_drafts: Vec<MasterDraft> = Vec::new();
+    let mut master_color_maps: BTreeMap<MasterId, ColorMap> = BTreeMap::new();
     let mut layout_drafts: Vec<SlideLayout> = Vec::new();
     let mut chrome_rekeys: Vec<ChromeRekey> = Vec::new();
     let mut synthetic_ids_by_layout: BTreeMap<LayoutId, BTreeSet<u32>> = BTreeMap::new();
@@ -730,9 +841,11 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .and_then(|c_sld| c_sld.attribute("name"))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Master {id}"));
-        let background = parse_background(root)?;
-        let parsed_placeholders = parse_placeholder_shapes(&xml, part)?;
-        let default_text_styles = parse_master_default_styles(&xml, part)?;
+        let color_map = ColorMap::from_master(root);
+        master_color_maps.insert(MasterId(id), color_map);
+        let background = parse_background(root, &color_map)?;
+        let parsed_placeholders = parse_placeholder_shapes(&xml, part, &color_map)?;
+        let default_text_styles = parse_master_default_styles(&xml, part, &color_map)?;
         let mut master = SlideMaster::new(MasterId(id), name, ThemeId(theme_id))
             .with_default_text_styles(default_text_styles);
         if let Some(background) = background {
@@ -784,12 +897,17 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
             .and_then(|c_sld| c_sld.attribute("name"))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Layout {id}"));
-        let background = parse_background(root)?;
+        let color_map = master_color_maps
+            .get(&MasterId(master_id))
+            .copied()
+            .unwrap_or_default()
+            .with_override(root);
+        let background = parse_background(root, &color_map)?;
         let mut layout = SlideLayout::new(LayoutId(id), name, MasterId(master_id));
         if let Some(background) = background {
             layout = layout.with_background(background);
         }
-        let parsed_placeholders = parse_placeholder_shapes(&xml, part)?;
+        let parsed_placeholders = parse_placeholder_shapes(&xml, part, &color_map)?;
         for placeholder in parsed_placeholders {
             let mut layout_placeholder =
                 LayoutPlaceholder::new(PlaceholderId(placeholder.idx), placeholder.kind)
@@ -1059,8 +1177,15 @@ pub(crate) fn extract_engine(entries: &Entries) -> Result<InheritanceEngine, Edi
         let xml = part_text(entries, &slide_state.part).map_err(integrity_reason)?;
         let slide_doc = parse_xml(&slide_state.part, xml).map_err(integrity_reason)?;
         let slide_root = slide_doc.root_element();
-        let background = parse_background(slide_root)?;
-        let mut elements = parse_slide_elements_from_root(slide_root, &slide_state.part)?;
+        let color_map = engine
+            .layout(layout_key)
+            .and_then(|layout| master_color_maps.get(&layout.master))
+            .copied()
+            .unwrap_or_default()
+            .with_override(slide_root);
+        let background = parse_background(slide_root, &color_map)?;
+        let mut elements =
+            parse_slide_elements_from_root(slide_root, &slide_state.part, &color_map)?;
         for element in &mut elements {
             let element_id = element.id;
             let Some(reference) = element.placeholder.as_mut() else {
@@ -1680,7 +1805,7 @@ fn placeholder_kind_for_idx(
     let xml = part_text(entries, part)
         .map_err(integrity_reason)?
         .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part)?;
+    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
     Ok(shapes
         .into_iter()
         .find(|placeholder| placeholder.idx == idx)
@@ -1701,7 +1826,7 @@ fn placeholder_geometry_for_kind(
     let xml = part_text(entries, part)
         .map_err(integrity_reason)?
         .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part)?;
+    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
     Ok(shapes
         .iter()
         .find(|placeholder| placeholder.kind == kind && placeholder.geometry.is_some())
@@ -1729,7 +1854,7 @@ fn placeholder_geometry_for_binding(
     let xml = part_text(entries, part)
         .map_err(integrity_reason)?
         .to_owned();
-    let shapes = parse_placeholder_shapes(&xml, part)?;
+    let shapes = parse_placeholder_shapes(&xml, part, &ColorMap::default())?;
     Ok(shapes
         .into_iter()
         .find(|placeholder| {
@@ -1782,7 +1907,8 @@ pub(crate) fn reapply_layout(
         )));
     }
     let layout_xml = require_part_root(entries, target_layout_part, PM_NS, "sldLayout")?;
-    let raw_layout_placeholders = parse_placeholder_shapes(&layout_xml, target_layout_part)?;
+    let raw_layout_placeholders =
+        parse_placeholder_shapes(&layout_xml, target_layout_part, &ColorMap::default())?;
     ensure_unique_raw_layout_placeholder_ids(target_layout_part, &raw_layout_placeholders)?;
     let seeds = slide::layout_text_placeholders(&layout_xml)
         .map_err(|reason| invalid_edit(format!("{target_layout_part}: {}", reason.detail)))?;
@@ -1951,14 +2077,14 @@ pub(crate) fn reapply_layout(
                 if geometry.is_none() {
                     geometry = placeholder_geometry_for_kind(
                         entries,
-                        previous_layout_part.as_deref(),
+                        previous_master_part.as_deref(),
                         binding_kind,
                     )?;
                 }
                 if geometry.is_none() {
                     geometry = placeholder_geometry_for_kind(
                         entries,
-                        previous_master_part.as_deref(),
+                        previous_layout_part.as_deref(),
                         binding_kind,
                     )?;
                 }
