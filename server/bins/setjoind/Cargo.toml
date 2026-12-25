@@ -203,6 +203,10 @@ name = "meet_dispatch"
 path = "tests/meet_dispatch.rs"
 
 [[test]]
+name = "notes_e01"
+path = "tests/notes_e01.rs"
+
+[[test]]
 name = "notes_e03"
 path = "tests/notes_e03.rs"
 

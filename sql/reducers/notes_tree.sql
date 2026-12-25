@@ -114,7 +114,8 @@ BEGIN
     'conflictOfPageId', p.conflict_of_page_id,
     'conflictBaseRevision', p.conflict_base_revision,
     'copiedFromPageId', p.copied_from_page_id,
-    'containerKind', n.kind
+    'containerKind', n.kind,
+    'mailRefs', public.notes_page_mail_refs_json(p_user_id, p.id)
   )
     INTO v_out
     FROM public.notes_pages p

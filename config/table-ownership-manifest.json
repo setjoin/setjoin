@@ -2988,6 +2988,13 @@
       "rls_scope_column": "owner_user_id",
       "read_contracts": []
     },
+    "notes_page_email_refs": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
     "notes_pages": {
       "owner": "notes",
       "security_class": "user_scoped",
