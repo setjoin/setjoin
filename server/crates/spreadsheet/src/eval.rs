@@ -1,0 +1,3319 @@
+//! Formula expression parser and evaluator for the C02 slice.
+//!
+//! The parser covers Excel's operator precedence (parentheses, unary `+/-`,
+//! postfix `%`, `^`, `* /`, `+ -`, `&` concatenation and comparisons), A1
+//! references with `$` anchors, ranges, whole-row/whole-column references,
+//! cross-sheet qualifiers (quoted or unquoted), error literals, defined names
+//! and function calls. Evaluation ignores cached `<v>` values and computes from
+//! literal cells and formulas with explicit Excel-style coercion and error
+//! propagation rules.
+//!
+//! Dynamic arrays, structured/external/3D references and functions outside the
+//! small built-in set in this module are outside the C02 profile: unsupported
+//! references are refused by the C01 scanner/reader and an unknown function
+//! evaluates to `#NAME?`.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use crate::address::CellAddr;
+use crate::formula::{
+    is_unquoted_sheet_char, match_error_literal, parse_cell_ref_at, parse_qualifier_after_colon,
+    parse_quoted_qualifier, parse_whole_column_range, parse_whole_row_range,
+};
+use crate::model::Workbook;
+use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
+
+/// Maximum nesting depth accepted while parsing or evaluating one formula.
+pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
+/// Work budget for one standalone evaluation (expression nodes, range cells
+/// and cached defined-name values visited) and for each formula cell evaluated
+/// during a recalculation run, so one pathological cell cannot consume the
+/// whole run's allowance before recalculation fails closed.
+pub(crate) const EVAL_WORK_BUDGET: usize = 4_000_000;
+/// Work budget shared by every formula evaluated in one recalculation run.
+/// Exceeding it fails the recalculation closed instead of caching partial
+/// `#VALUE!` results.
+pub(crate) const RECALC_EVAL_WORK_BUDGET: usize = 64_000_000;
+/// Hard cap on materialized `Value` elements (range cells, cached defined-name
+/// ranges and their clones) per budget, independent of work units so a small
+/// formula cannot pin gigabytes of heap while staying under the work budget.
+pub(crate) const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
+/// Hard cap on retained defined-name cache payload bytes (exact text/error
+/// bytes plus per-element overhead) per evaluation budget. Alias chains over
+/// text-heavy ranges must fail closed instead of cloning every payload again
+/// within the UTF-16 work budget.
+pub(crate) const MAX_NAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+const ERR_DIV0: &str = "#DIV/0!";
+const ERR_VALUE: &str = "#VALUE!";
+const ERR_REF: &str = "#REF!";
+const ERR_NAME: &str = "#NAME?";
+const ERR_NA: &str = "#N/A";
+const ERR_NUM: &str = "#NUM!";
+/// Internal cycle marker; never accepted by `CellValue` or written to OOXML.
+const ERR_CYCLE: &str = "#CYCLE!";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Power,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefShape {
+    Cells {
+        start_row: u32,
+        start_column: u32,
+        end_row: u32,
+        end_column: u32,
+    },
+    WholeColumns {
+        start: u32,
+        end: u32,
+    },
+    WholeRows {
+        start: u32,
+        end: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Reference {
+    pub(crate) sheet: Option<String>,
+    pub(crate) shape: RefShape,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Expr {
+    Number(f64),
+    Text(String),
+    Bool(bool),
+    Error(String),
+    Missing,
+    Reference(Reference),
+    Name(String),
+    Unary {
+        negate: bool,
+        operand: Box<Expr>,
+    },
+    Percent(Box<Expr>),
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        detach_expr_children(self, &mut stack);
+        while let Some(mut node) = stack.pop() {
+            detach_expr_children(&mut node, &mut stack);
+        }
+    }
+}
+
+fn detach_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
+    match expr {
+        Expr::Unary { operand, .. } => {
+            stack.push(std::mem::replace(operand.as_mut(), Expr::Missing));
+        }
+        Expr::Percent(operand) => {
+            stack.push(std::mem::replace(operand.as_mut(), Expr::Missing));
+        }
+        Expr::Binary { left, right, .. } => {
+            stack.push(std::mem::replace(left.as_mut(), Expr::Missing));
+            stack.push(std::mem::replace(right.as_mut(), Expr::Missing));
+        }
+        Expr::Call { args, .. } => stack.append(args),
+        Expr::Number(_)
+        | Expr::Text(_)
+        | Expr::Bool(_)
+        | Expr::Error(_)
+        | Expr::Missing
+        | Expr::Reference(_)
+        | Expr::Name(_) => {}
+    }
+}
+
+/// Parse a formula (with or without its leading `=`) into an AST.
+pub(crate) fn parse_formula(text: &str) -> std::result::Result<Expr, String> {
+    let trimmed = text.trim();
+    let formula = trimmed.strip_prefix('=').unwrap_or(trimmed);
+    let mut parser = Parser {
+        formula,
+        pos: 0,
+        depth: 0,
+    };
+    parser.skip_whitespace();
+    if parser.pos >= parser.formula.len() {
+        return Err("formula must not be empty".to_owned());
+    }
+    let expr = parser.parse_comparison()?;
+    parser.skip_whitespace();
+    if parser.pos != parser.formula.len() {
+        return Err(format!(
+            "unexpected trailing formula text at byte {}",
+            parser.pos
+        ));
+    }
+    if expr_depth(&expr) > MAX_FORMULA_DEPTH {
+        return Err(format!(
+            "formula nesting exceeds {MAX_FORMULA_DEPTH} expression levels"
+        ));
+    }
+    Ok(expr)
+}
+
+fn expr_depth(expr: &Expr) -> usize {
+    let mut stack: Vec<(&Expr, usize)> = vec![(expr, 1)];
+    let mut maximum = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        maximum = maximum.max(depth);
+        match node {
+            Expr::Unary { operand, .. } | Expr::Percent(operand) => {
+                stack.push((operand, depth + 1));
+            }
+            Expr::Binary { left, right, .. } => {
+                stack.push((left, depth + 1));
+                stack.push((right, depth + 1));
+            }
+            Expr::Call { args, .. } => {
+                for arg in args {
+                    stack.push((arg, depth + 1));
+                }
+            }
+            Expr::Number(_)
+            | Expr::Text(_)
+            | Expr::Bool(_)
+            | Expr::Error(_)
+            | Expr::Missing
+            | Expr::Reference(_)
+            | Expr::Name(_) => {}
+        }
+    }
+    maximum
+}
+
+struct Parser<'a> {
+    formula: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_whitespace(&mut self) {
+        while let Some(character) = self.formula[self.pos..].chars().next() {
+            if character.is_whitespace() {
+                self.pos += character.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.formula[self.pos..].chars().next()
+    }
+
+    fn enter(&mut self) -> std::result::Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_FORMULA_DEPTH {
+            return Err(format!(
+                "formula nesting exceeds {MAX_FORMULA_DEPTH} expression levels"
+            ));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn parse_comparison(&mut self) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_concat()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            let rest = &self.formula[self.pos..];
+            let (op, length) = if rest.starts_with("<>") {
+                (BinaryOp::Ne, 2)
+            } else if rest.starts_with("<=") {
+                (BinaryOp::Le, 2)
+            } else if rest.starts_with(">=") {
+                (BinaryOp::Ge, 2)
+            } else if rest.starts_with('=') {
+                (BinaryOp::Eq, 1)
+            } else if rest.starts_with('<') {
+                (BinaryOp::Lt, 1)
+            } else if rest.starts_with('>') {
+                (BinaryOp::Gt, 1)
+            } else {
+                break;
+            };
+            self.pos += length;
+            self.enter()?;
+            wraps += 1;
+            let right = self.parse_concat()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(left)
+    }
+
+    fn parse_concat(&mut self) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_additive()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some('&') {
+                break;
+            }
+            self.pos += 1;
+            self.enter()?;
+            wraps += 1;
+            let right = self.parse_additive()?;
+            left = Expr::Binary {
+                op: BinaryOp::Concat,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_multiplicative()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            let op = match self.peek() {
+                Some('+') => BinaryOp::Add,
+                Some('-') => BinaryOp::Sub,
+                _ => break,
+            };
+            self.pos += 1;
+            self.enter()?;
+            wraps += 1;
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_power()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            let op = match self.peek() {
+                Some('*') => BinaryOp::Mul,
+                Some('/') => BinaryOp::Div,
+                _ => break,
+            };
+            self.pos += 1;
+            self.enter()?;
+            wraps += 1;
+            let right = self.parse_power()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(left)
+    }
+
+    fn parse_power(&mut self) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some('^') {
+                break;
+            }
+            self.pos += 1;
+            self.enter()?;
+            wraps += 1;
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                op: BinaryOp::Power,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> std::result::Result<Expr, String> {
+        self.skip_whitespace();
+        self.enter()?;
+        let result = match self.peek() {
+            Some('+') => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some('-') => {
+                self.pos += 1;
+                self.parse_unary().map(|operand| Expr::Unary {
+                    negate: true,
+                    operand: Box::new(operand),
+                })
+            }
+            _ => self.parse_postfix(),
+        };
+        self.leave();
+        result
+    }
+
+    fn parse_postfix(&mut self) -> std::result::Result<Expr, String> {
+        let mut value = self.parse_primary()?;
+        let mut wraps = 0usize;
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some('%') {
+                break;
+            }
+            self.pos += 1;
+            self.enter()?;
+            wraps += 1;
+            value = Expr::Percent(Box::new(value));
+        }
+        for _ in 0..wraps {
+            self.leave();
+        }
+        Ok(value)
+    }
+
+    fn parse_primary(&mut self) -> std::result::Result<Expr, String> {
+        self.skip_whitespace();
+        self.enter()?;
+        let result = self.parse_primary_inner();
+        self.leave();
+        result
+    }
+
+    fn parse_primary_inner(&mut self) -> std::result::Result<Expr, String> {
+        let Some(character) = self.peek() else {
+            return Err("formula ended unexpectedly".to_owned());
+        };
+        match character {
+            '(' => {
+                self.pos += 1;
+                let inner = self.parse_comparison()?;
+                self.skip_whitespace();
+                if self.peek() != Some(')') {
+                    return Err("missing closing parenthesis".to_owned());
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            '"' => self.parse_string_literal().map(Expr::Text),
+            '#' => {
+                let rest = &self.formula[self.pos..];
+                let Some(length) = match_error_literal(rest) else {
+                    return Err("unrecognized error literal".to_owned());
+                };
+                let literal = rest[..length].to_owned();
+                self.pos += length;
+                Ok(Expr::Error(literal))
+            }
+            '\'' => {
+                let (sheet, after) = parse_quoted_qualifier(self.formula, self.pos)
+                    .map_err(|error| error.to_string())?;
+                self.pos = after;
+                self.parse_reference_shape(Some(sheet))
+            }
+            '$' => self.parse_reference_shape(None),
+            '0'..='9' | '.' => {
+                let run_end = crate::formula::identifier_run_end(self.formula, self.pos);
+                if self.formula.as_bytes().get(run_end) == Some(&b'!') {
+                    let sheet = self.formula[self.pos..run_end].to_owned();
+                    self.pos = run_end + 1;
+                    return self.parse_reference_shape(Some(sheet));
+                }
+                if character.is_ascii_digit() {
+                    if let Some(range) = parse_whole_row_range(self.formula, self.pos) {
+                        self.pos = range.end;
+                        return Ok(Expr::Reference(Reference {
+                            sheet: None,
+                            shape: RefShape::WholeRows {
+                                start: range.start_value,
+                                end: range.end_value,
+                            },
+                        }));
+                    }
+                }
+                self.parse_number()
+            }
+            _ if is_unquoted_sheet_char(character) => {
+                let run_end = crate::formula::identifier_run_end(self.formula, self.pos);
+                if self.formula.as_bytes().get(run_end) == Some(&b'!') {
+                    let sheet = self.formula[self.pos..run_end].to_owned();
+                    self.pos = run_end + 1;
+                    return self.parse_reference_shape(Some(sheet));
+                }
+                if self.formula.as_bytes().get(run_end) == Some(&b'(') {
+                    let name = self.formula[self.pos..run_end].to_owned();
+                    self.pos = run_end + 1;
+                    return self.parse_call(name);
+                }
+                let identifier = &self.formula[self.pos..run_end];
+                if identifier.eq_ignore_ascii_case("TRUE") {
+                    self.pos = run_end;
+                    return Ok(Expr::Bool(true));
+                }
+                if identifier.eq_ignore_ascii_case("FALSE") {
+                    self.pos = run_end;
+                    return Ok(Expr::Bool(false));
+                }
+                self.parse_reference_or_name(run_end)
+            }
+            _ => Err(format!("unexpected character {character:?} in formula")),
+        }
+    }
+
+    fn parse_string_literal(&mut self) -> std::result::Result<String, String> {
+        let mut index = self.pos + 1;
+        let mut text = String::new();
+        while index < self.formula.len() {
+            let character = self.formula[index..]
+                .chars()
+                .next()
+                .ok_or_else(|| "formula text ended unexpectedly".to_owned())?;
+            index += character.len_utf8();
+            if character == '"' {
+                if self.formula[index..].starts_with('"') {
+                    text.push('"');
+                    index += 1;
+                } else {
+                    if text.encode_utf16().count() > MAX_TEXT_UNITS {
+                        return Err(format!(
+                            "string literal exceeds {MAX_TEXT_UNITS} UTF-16 code units"
+                        ));
+                    }
+                    self.pos = index;
+                    return Ok(text);
+                }
+            } else {
+                text.push(character);
+            }
+        }
+        Err("unterminated string literal".to_owned())
+    }
+
+    fn parse_number(&mut self) -> std::result::Result<Expr, String> {
+        let start = self.pos;
+        let bytes = self.formula.as_bytes();
+        let mut index = start;
+        let mut saw_digits = false;
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+        }
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            saw_digits = true;
+        }
+        if bytes.get(index) == Some(&b'.') {
+            index += 1;
+            while index < bytes.len() && bytes[index].is_ascii_digit() {
+                index += 1;
+                saw_digits = true;
+            }
+        }
+        if !saw_digits {
+            return Err("invalid numeric literal".to_owned());
+        }
+        if matches!(bytes.get(index), Some(b'e' | b'E')) {
+            let mut exponent = index + 1;
+            if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
+                exponent += 1;
+            }
+            let exponent_digits = exponent;
+            while exponent < bytes.len() && bytes[exponent].is_ascii_digit() {
+                exponent += 1;
+            }
+            if exponent > exponent_digits {
+                index = exponent;
+            }
+        }
+        if let Some(next) = self.formula[index..].chars().next() {
+            if crate::formula::is_identifier_continue(next) || next == '(' {
+                return Err(format!("invalid numeric literal followed by {next:?}"));
+            }
+        }
+        let text = &self.formula[start..index];
+        let number: f64 = text
+            .parse()
+            .map_err(|_| format!("invalid numeric literal {text:?}"))?;
+        if !number.is_finite() {
+            return Err("numeric literal must be finite".to_owned());
+        }
+        self.pos = index;
+        Ok(Expr::Number(number))
+    }
+
+    fn parse_call(&mut self, name: String) -> std::result::Result<Expr, String> {
+        let mut args = Vec::new();
+        self.skip_whitespace();
+        if self.peek() == Some(')') {
+            self.pos += 1;
+            return Ok(Expr::Call { name, args });
+        }
+        loop {
+            self.skip_whitespace();
+            match self.peek() {
+                Some(',') | Some(')') => args.push(Expr::Missing),
+                None => return Err("unterminated function call".to_owned()),
+                _ => args.push(self.parse_comparison()?),
+            }
+            self.skip_whitespace();
+            match self.peek() {
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some(')') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err("expected ',' or ')' in function call".to_owned()),
+            }
+        }
+        Ok(Expr::Call { name, args })
+    }
+
+    fn parse_reference_or_name(&mut self, run_end: usize) -> std::result::Result<Expr, String> {
+        let start = self.pos;
+        if parse_cell_ref_at(self.formula, start).is_some() {
+            return self.parse_reference_shape(None);
+        }
+        if let Some(range) = parse_whole_row_range(self.formula, start) {
+            self.pos = range.end;
+            return Ok(Expr::Reference(Reference {
+                sheet: None,
+                shape: RefShape::WholeRows {
+                    start: range.start_value,
+                    end: range.end_value,
+                },
+            }));
+        }
+        if let Some(range) = parse_whole_column_range(self.formula, start) {
+            self.pos = range.end;
+            return Ok(Expr::Reference(Reference {
+                sheet: None,
+                shape: RefShape::WholeColumns {
+                    start: range.start_value,
+                    end: range.end_value,
+                },
+            }));
+        }
+        let identifier = self.formula[start..run_end].to_owned();
+        self.pos = run_end;
+        Ok(Expr::Name(identifier))
+    }
+
+    fn parse_reference_shape(
+        &mut self,
+        sheet: Option<String>,
+    ) -> std::result::Result<Expr, String> {
+        let start = self.pos;
+        if let Some(first) = parse_cell_ref_at(self.formula, start) {
+            let mut end_row = first.row;
+            let mut end_column = first.column;
+            let mut next = first.end;
+            if self.formula.as_bytes().get(first.end) == Some(&b':') {
+                let (second_sheet, second_pos) =
+                    parse_qualifier_after_colon(self.formula, first.end + 1)
+                        .map_err(|error| error.to_string())?;
+                let second = parse_cell_ref_at(self.formula, second_pos)
+                    .ok_or_else(|| "invalid range endpoint".to_owned())?;
+                if let Some(second_sheet) = second_sheet {
+                    let same = match &sheet {
+                        Some(first_sheet) => first_sheet.eq_ignore_ascii_case(&second_sheet),
+                        None => false,
+                    };
+                    if !same {
+                        self.pos = second.end;
+                        return Ok(Expr::Error(ERR_REF.to_owned()));
+                    }
+                }
+                end_row = second.row;
+                end_column = second.column;
+                next = second.end;
+            }
+            self.pos = next;
+            return Ok(Expr::Reference(Reference {
+                sheet,
+                shape: RefShape::Cells {
+                    start_row: first.row,
+                    start_column: first.column,
+                    end_row,
+                    end_column,
+                },
+            }));
+        }
+        if let Some(range) = parse_whole_row_range(self.formula, start) {
+            self.pos = range.end;
+            return Ok(Expr::Reference(Reference {
+                sheet,
+                shape: RefShape::WholeRows {
+                    start: range.start_value,
+                    end: range.end_value,
+                },
+            }));
+        }
+        if let Some(range) = parse_whole_column_range(self.formula, start) {
+            self.pos = range.end;
+            return Ok(Expr::Reference(Reference {
+                sheet,
+                shape: RefShape::WholeColumns {
+                    start: range.start_value,
+                    end: range.end_value,
+                },
+            }));
+        }
+        Err("invalid cell or range reference".to_owned())
+    }
+}
+
+/// Result of evaluating one expression node.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Value {
+    Empty,
+    Number(f64),
+    Text(String),
+    Bool(bool),
+    Error(String),
+    Range(Vec<Value>),
+    /// A scalar read through a single-cell reference. Operators and scalar
+    /// functions dereference it, while aggregate functions preserve reference
+    /// semantics (ignoring empty/text/boolean items for SUM/AVERAGE/COUNT and
+    /// not coercing direct literals the same way).
+    Reference(Box<Value>),
+}
+
+impl Value {
+    fn error(literal: &str) -> Self {
+        Self::Error(literal.to_owned())
+    }
+
+    fn error_literal(&self) -> Option<&str> {
+        match self {
+            Self::Error(literal) => Some(literal),
+            Self::Reference(inner) => inner.error_literal(),
+            _ => None,
+        }
+    }
+
+    fn dereference(self) -> Self {
+        match self {
+            Self::Reference(inner) => *inner,
+            other => other,
+        }
+    }
+
+    fn from_cell_value(value: &CellValue) -> Self {
+        match value {
+            CellValue::Empty => Self::Empty,
+            CellValue::Text(text) => Self::Text(text.clone()),
+            CellValue::Number(number) => Self::Number(*number),
+            CellValue::Date(date) => Self::Number(date.serial()),
+            CellValue::Boolean(flag) => Self::Bool(*flag),
+            CellValue::Error(literal) => Self::Error(literal.clone()),
+        }
+    }
+
+    fn scalar(self) -> std::result::Result<Self, String> {
+        if contains_cycle_error(&self) {
+            return Err(ERR_CYCLE.to_owned());
+        }
+        match self {
+            Self::Error(literal) => Err(literal),
+            Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(inner) => inner.scalar(),
+            other => Ok(other),
+        }
+    }
+
+    fn coerce_number(self) -> std::result::Result<f64, String> {
+        match self.scalar()? {
+            Self::Empty => Ok(0.0),
+            Self::Number(number) => Ok(number),
+            Self::Bool(flag) => Ok(if flag { 1.0 } else { 0.0 }),
+            Self::Text(text) => parse_number_text(&text).ok_or_else(|| ERR_VALUE.to_owned()),
+            Self::Error(literal) => Err(literal),
+            Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+        }
+    }
+
+    fn coerce_text(self) -> std::result::Result<String, String> {
+        match self.scalar()? {
+            Self::Empty => Ok(String::new()),
+            Self::Text(text) => Ok(text),
+            Self::Number(number) => Ok(format_number(number)),
+            Self::Bool(flag) => Ok(if flag { "TRUE" } else { "FALSE" }.to_owned()),
+            Self::Error(literal) => Err(literal),
+            Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+        }
+    }
+
+    fn coerce_bool(self) -> std::result::Result<bool, String> {
+        match self.scalar()? {
+            Self::Empty => Ok(false),
+            Self::Bool(flag) => Ok(flag),
+            Self::Number(number) => Ok(number != 0.0),
+            Self::Text(_) => Err(ERR_VALUE.to_owned()),
+            Self::Error(literal) => Err(literal),
+            Self::Range(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+        }
+    }
+}
+
+fn format_number(number: f64) -> String {
+    if number == 0.0 {
+        "0".to_owned()
+    } else {
+        number.to_string()
+    }
+}
+
+fn parse_number_text(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (number_text, is_percent) = match trimmed.strip_suffix('%') {
+        Some(rest) => (rest.trim(), true),
+        None => (trimmed, false),
+    };
+    if number_text.is_empty() || number_text.ends_with('%') {
+        return None;
+    }
+    let value: f64 = number_text.parse().ok()?;
+    if !value.is_finite() {
+        return None;
+    }
+    let scaled = if is_percent { value / 100.0 } else { value };
+    scaled.is_finite().then_some(scaled)
+}
+
+fn compare_values(left: Value, right: Value) -> std::result::Result<Ordering, String> {
+    let left = left.scalar()?;
+    let right = right.scalar()?;
+    let left = coerce_empty_for_comparison(left, &right);
+    let right = coerce_empty_for_comparison(right, &left);
+    let left_rank = type_rank(&left)?;
+    let right_rank = type_rank(&right)?;
+    if left_rank != right_rank {
+        return Ok(left_rank.cmp(&right_rank));
+    }
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left.partial_cmp(&right).ok_or_else(|| ERR_NUM.to_owned())
+        }
+        (Value::Text(left), Value::Text(right)) => {
+            Ok(left.to_lowercase().cmp(&right.to_lowercase()))
+        }
+        (Value::Bool(left), Value::Bool(right)) => Ok(left.cmp(&right)),
+        (Value::Empty, Value::Empty) => Ok(Ordering::Equal),
+        _ => Err(ERR_VALUE.to_owned()),
+    }
+}
+
+fn coerce_empty_for_comparison(value: Value, other: &Value) -> Value {
+    if !matches!(value, Value::Empty) {
+        return value;
+    }
+    match other {
+        Value::Number(_) => Value::Number(0.0),
+        Value::Text(_) => Value::Text(String::new()),
+        Value::Bool(_) => Value::Bool(false),
+        Value::Empty => Value::Empty,
+        Value::Error(_) | Value::Range(_) | Value::Reference(_) => value,
+    }
+}
+
+fn type_rank(value: &Value) -> std::result::Result<u8, String> {
+    match value {
+        Value::Number(_) => Ok(0),
+        Value::Text(_) => Ok(1),
+        Value::Bool(_) => Ok(2),
+        Value::Empty => Ok(0),
+        Value::Error(literal) => Err(literal.clone()),
+        Value::Range(_) => Err(ERR_VALUE.to_owned()),
+        Value::Reference(_) => Err(ERR_VALUE.to_owned()),
+    }
+}
+
+/// Parsed workbook defined names keyed by their case-folded name. `None` means
+/// the name exists but its definition failed to parse and evaluates to
+/// `#VALUE!`.
+pub(crate) type ParsedNames = BTreeMap<String, Option<Expr>>;
+
+/// A cell formula's evaluated result overlay keyed by `(sheet index, address)`.
+pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
+
+/// Shared evaluation work budget. A single cell evaluation gets its own
+/// budget; one recalculation shares a larger budget across all formula cells.
+pub(crate) struct EvalBudget {
+    remaining: usize,
+    value_elements_remaining: usize,
+    name_cache_bytes_remaining: usize,
+    truncated: bool,
+}
+
+impl EvalBudget {
+    #[cfg(test)]
+    pub(crate) fn new(limit: usize) -> Self {
+        Self::with_value_limit(limit, MAX_EVAL_VALUE_ELEMENTS)
+    }
+
+    pub(crate) fn with_value_limit(limit: usize, value_limit: usize) -> Self {
+        Self::with_limits(limit, value_limit, MAX_NAME_CACHE_BYTES)
+    }
+
+    fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            value_elements_remaining: value_limit,
+            name_cache_bytes_remaining: cache_byte_limit,
+            truncated: false,
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn remaining_value_elements(&self) -> usize {
+        self.value_elements_remaining
+    }
+
+    pub(crate) fn remaining_name_cache_bytes(&self) -> usize {
+        self.name_cache_bytes_remaining
+    }
+
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0
+            || self.value_elements_remaining == 0
+            || self.name_cache_bytes_remaining == 0
+            || self.is_truncated()
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
+    }
+
+    fn charge(&mut self, units: usize) -> bool {
+        let units = units.max(1);
+        match self.remaining.checked_sub(units) {
+            Some(remaining) => {
+                self.remaining = remaining;
+                true
+            }
+            None => {
+                self.remaining = 0;
+                false
+            }
+        }
+    }
+
+    fn charge_value_elements(&mut self, elements: usize) -> bool {
+        match self.value_elements_remaining.checked_sub(elements) {
+            Some(remaining) => {
+                self.value_elements_remaining = remaining;
+                true
+            }
+            None => {
+                self.value_elements_remaining = 0;
+                false
+            }
+        }
+    }
+
+    fn charge_name_cache_bytes(&mut self, bytes: usize) -> bool {
+        match self.name_cache_bytes_remaining.checked_sub(bytes) {
+            Some(remaining) => {
+                self.name_cache_bytes_remaining = remaining;
+                true
+            }
+            None => {
+                self.name_cache_bytes_remaining = 0;
+                false
+            }
+        }
+    }
+}
+
+struct EvalContext<'a> {
+    workbook: &'a Workbook,
+    names: &'a ParsedNames,
+    overlay: &'a ResultOverlay,
+    name_stack: Vec<String>,
+    /// Memoized defined-name results keyed by calling sheet and lowercased
+    /// name. Unqualified references inside a name resolve against the caller
+    /// sheet, so the sheet is part of the key.
+    name_cache: BTreeMap<(usize, String), Value>,
+    budget: &'a mut EvalBudget,
+    truncated: bool,
+    /// Number of detected active-stack name cycles during this evaluation.
+    cycle_hits: usize,
+}
+
+impl EvalContext<'_> {
+    fn charge(&mut self, units: usize) -> bool {
+        let allowed = self.budget.charge(units);
+        if !allowed {
+            self.truncated = true;
+            self.budget.mark_truncated();
+        }
+        allowed
+    }
+
+    fn charge_text(&mut self, text: &str) -> bool {
+        self.charge(text.len().max(1))
+    }
+
+    fn charge_range_elements(&mut self, elements: usize) -> bool {
+        let allowed = self.budget.charge_value_elements(elements);
+        if !allowed {
+            self.truncated = true;
+            self.budget.mark_truncated();
+        }
+        allowed
+    }
+
+    fn charge_name_cache_bytes(&mut self, bytes: usize) -> bool {
+        let allowed = self.budget.charge_name_cache_bytes(bytes);
+        if !allowed {
+            self.truncated = true;
+            self.budget.mark_truncated();
+        }
+        allowed
+    }
+}
+
+fn value_work_units(value: &Value) -> usize {
+    match value {
+        Value::Text(text) => 1usize.saturating_add(text.encode_utf16().count()),
+        Value::Error(literal) => 1usize.saturating_add(literal.len()),
+        Value::Range(items) => items.iter().fold(1usize, |total, item| {
+            total.saturating_add(value_work_units(item))
+        }),
+        Value::Reference(inner) => 1usize.saturating_add(value_work_units(inner)),
+        Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
+    }
+}
+
+fn value_range_elements(value: &Value) -> usize {
+    match value {
+        Value::Range(items) => items.len(),
+        Value::Reference(inner) => value_range_elements(inner),
+        _ => 0,
+    }
+}
+
+/// Retained bytes for one cached defined-name value: exact text/error payload
+/// bytes plus per-value overhead for every scalar, range item and wrapper.
+fn value_cache_bytes(value: &Value) -> usize {
+    let overhead = std::mem::size_of::<Value>();
+    match value {
+        Value::Text(text) => overhead.saturating_add(text.len()),
+        Value::Error(literal) => overhead.saturating_add(literal.len()),
+        Value::Range(items) => items.iter().fold(overhead, |total, item| {
+            total.saturating_add(value_cache_bytes(item))
+        }),
+        Value::Reference(inner) => overhead.saturating_add(value_cache_bytes(inner)),
+        Value::Empty | Value::Number(_) | Value::Bool(_) => overhead,
+    }
+}
+
+/// Evaluate an AST in the context of `sheet_index`.
+fn evaluate_expr(
+    expr: &Expr,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    if ctx.truncated {
+        return Value::error(ERR_VALUE);
+    }
+    if depth > MAX_FORMULA_DEPTH {
+        ctx.truncated = true;
+        ctx.budget.mark_truncated();
+        return Value::error(ERR_VALUE);
+    }
+    if !ctx.charge(1) {
+        return Value::error(ERR_VALUE);
+    }
+    let value = match expr {
+        Expr::Number(number) => Value::Number(*number),
+        Expr::Text(text) => {
+            if !ctx.charge_text(text) {
+                return Value::error(ERR_VALUE);
+            }
+            Value::Text(text.clone())
+        }
+        Expr::Bool(flag) => Value::Bool(*flag),
+        Expr::Error(literal) => Value::Error(literal.clone()),
+        Expr::Missing => Value::Empty,
+        Expr::Reference(reference) => evaluate_reference(reference, sheet_index, ctx),
+        Expr::Name(name) => evaluate_name(name, sheet_index, ctx, depth),
+        Expr::Unary { negate, operand } => {
+            let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if *negate {
+                match value.coerce_number() {
+                    Ok(number) => {
+                        let negated = -number;
+                        if negated.is_finite() {
+                            Value::Number(negated)
+                        } else {
+                            Value::error(ERR_NUM)
+                        }
+                    }
+                    Err(literal) => Value::Error(literal),
+                }
+            } else {
+                match value.coerce_number() {
+                    Ok(number) => Value::Number(number),
+                    Err(literal) => Value::Error(literal),
+                }
+            }
+        }
+        Expr::Percent(operand) => {
+            let value = evaluate_expr(operand, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            match value.coerce_number() {
+                Ok(number) => {
+                    let scaled = number / 100.0;
+                    if scaled.is_finite() {
+                        Value::Number(scaled)
+                    } else {
+                        Value::error(ERR_NUM)
+                    }
+                }
+                Err(literal) => Value::Error(literal),
+            }
+        }
+        Expr::Binary { op, left, right } => {
+            let left = evaluate_expr(left, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&left) {
+                return Value::error(ERR_CYCLE);
+            }
+            // A non-cycle left error still evaluates the right operand so a
+            // cycle or uncomputed formula cell there cannot be skipped and
+            // masked by IFERROR; otherwise the left error propagates first.
+            let left_error = left.error_literal().map(str::to_owned);
+            let right = evaluate_expr(right, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&right) {
+                return Value::error(ERR_CYCLE);
+            }
+            if let Some(literal) = left_error {
+                return Value::Error(literal);
+            }
+            if let Some(literal) = right.error_literal() {
+                return Value::Error(literal.to_owned());
+            }
+            evaluate_binary(*op, left, right, ctx)
+        }
+        Expr::Call { name, args } => evaluate_call(name, args, sheet_index, ctx, depth),
+    };
+    if ctx.truncated {
+        Value::error(ERR_VALUE)
+    } else {
+        value
+    }
+}
+
+fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContext<'_>) -> Value {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
+            let left_number = match left.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            let right_number = match right.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            let result = match op {
+                BinaryOp::Add => left_number + right_number,
+                BinaryOp::Sub => left_number - right_number,
+                BinaryOp::Mul => left_number * right_number,
+                BinaryOp::Div => {
+                    if right_number == 0.0 {
+                        return Value::error(ERR_DIV0);
+                    }
+                    left_number / right_number
+                }
+                _ => 0.0,
+            };
+            if result.is_finite() {
+                Value::Number(result)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        BinaryOp::Power => {
+            let base = match left.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            let exponent = match right.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            if base == 0.0 && exponent < 0.0 {
+                return Value::error(ERR_DIV0);
+            }
+            if base < 0.0 && exponent.fract() != 0.0 {
+                return Value::error(ERR_NUM);
+            }
+            let result = base.powf(exponent);
+            if result.is_finite() {
+                Value::Number(result)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        BinaryOp::Concat => {
+            let left_text = match left.coerce_text() {
+                Ok(text) => text,
+                Err(literal) => return Value::Error(literal),
+            };
+            let right_text = match right.coerce_text() {
+                Ok(text) => text,
+                Err(literal) => return Value::Error(literal),
+            };
+            if !ctx.charge_text(&left_text) || !ctx.charge_text(&right_text) {
+                return Value::error(ERR_VALUE);
+            }
+            let mut output = left_text;
+            let mut units = output.encode_utf16().count();
+            if !append_within_text_limit(&mut output, &mut units, &right_text) {
+                return Value::error(ERR_VALUE);
+            }
+            Value::Text(output)
+        }
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            match compare_values(left, right) {
+                Ok(ordering) => {
+                    let result = match op {
+                        BinaryOp::Eq => ordering == Ordering::Equal,
+                        BinaryOp::Ne => ordering != Ordering::Equal,
+                        BinaryOp::Lt => ordering == Ordering::Less,
+                        BinaryOp::Le => ordering != Ordering::Greater,
+                        BinaryOp::Gt => ordering == Ordering::Greater,
+                        BinaryOp::Ge => ordering != Ordering::Less,
+                        _ => false,
+                    };
+                    Value::Bool(result)
+                }
+                Err(literal) => Value::Error(literal),
+            }
+        }
+    }
+}
+
+fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, depth: usize) -> Value {
+    let folded = name.to_lowercase();
+    let key = (sheet_index, folded.clone());
+    if let Some((cost, elements)) = ctx
+        .name_cache
+        .get(&key)
+        .map(|value| (value_work_units(value), value_range_elements(value)))
+    {
+        if !ctx.charge(cost) || !ctx.charge_range_elements(elements) {
+            return Value::error(ERR_VALUE);
+        }
+        if let Some(cached) = ctx.name_cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let names = ctx.names;
+    let Some(definition) = names.get(&folded) else {
+        return Value::error(ERR_NAME);
+    };
+    if ctx.name_stack.iter().any(|entry| entry == &folded) {
+        ctx.cycle_hits = ctx.cycle_hits.saturating_add(1);
+        return Value::error(ERR_CYCLE);
+    }
+    let Some(expr) = definition else {
+        return Value::error(ERR_VALUE);
+    };
+    let hits_before = ctx.cycle_hits;
+    ctx.name_stack.push(folded);
+    let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
+    ctx.name_stack.pop();
+    if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
+        // Cloning a range or text-heavy value into the cache materializes
+        // another full copy, so charge its elements and exact payload bytes and
+        // refuse oversized entries fail-closed.
+        if ctx.charge_range_elements(value_range_elements(&value))
+            && ctx.charge_name_cache_bytes(value_cache_bytes(&value))
+        {
+            ctx.name_cache.insert(key, value.clone());
+        }
+    }
+    value
+}
+
+fn evaluate_reference(
+    reference: &Reference,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Value {
+    let workbook = ctx.workbook;
+    let overlay = ctx.overlay;
+    let target_sheet = match &reference.sheet {
+        Some(name) => match workbook.sheet_index(name) {
+            Some(index) => index,
+            None => return Value::error(ERR_REF),
+        },
+        None => sheet_index,
+    };
+    if workbook.sheet(target_sheet).is_none() {
+        return Value::error(ERR_REF);
+    }
+    let (row_start, row_end, column_start, column_end) = match reference.shape {
+        RefShape::Cells {
+            start_row,
+            start_column,
+            end_row,
+            end_column,
+        } => (
+            start_row.min(end_row),
+            start_row.max(end_row),
+            start_column.min(end_column),
+            start_column.max(end_column),
+        ),
+        RefShape::WholeColumns { start, end } => {
+            (1, CellAddr::MAX_ROW, start.min(end), start.max(end))
+        }
+        RefShape::WholeRows { start, end } => {
+            (start.min(end), start.max(end), 1, CellAddr::MAX_COLUMN)
+        }
+    };
+    if row_start == row_end && column_start == column_end {
+        let Some(address) = CellAddr::new(row_start, column_start).ok() else {
+            return Value::error(ERR_REF);
+        };
+        let value = read_cell_value(workbook, overlay, target_sheet, address);
+        let cost = value_work_units(&value);
+        if !ctx.charge(cost) {
+            return Value::error(ERR_VALUE);
+        }
+        return Value::Reference(Box::new(value));
+    }
+    let Some(sheet) = workbook.sheet(target_sheet) else {
+        return Value::error(ERR_REF);
+    };
+    let mut values = Vec::new();
+    for (row_index, row) in sheet.rows.range(row_start..=row_end) {
+        if !ctx.charge(1) {
+            return Value::error(ERR_VALUE);
+        }
+        for (column, _cell) in row.cells.range(column_start..=column_end) {
+            let Ok(address) = CellAddr::new(*row_index, *column) else {
+                continue;
+            };
+            if !ctx.charge_range_elements(1) {
+                return Value::error(ERR_VALUE);
+            }
+            let value = read_cell_value(workbook, overlay, target_sheet, address);
+            let cost = value_work_units(&value);
+            if !ctx.charge(cost) {
+                return Value::error(ERR_VALUE);
+            }
+            values.push(value);
+        }
+    }
+    Value::Range(values)
+}
+
+fn read_cell_value(
+    workbook: &Workbook,
+    overlay: &ResultOverlay,
+    sheet_index: usize,
+    address: CellAddr,
+) -> Value {
+    let Some(sheet) = workbook.sheet(sheet_index) else {
+        return Value::error(ERR_REF);
+    };
+    let Some(cell) = sheet.cell(address) else {
+        return Value::Empty;
+    };
+    if cell.formula.is_some() {
+        if let Some(result) = overlay.get(&(sheet_index, address)) {
+            return Value::from_cell_value(result);
+        }
+        // Never fall back to `cell.cached`: an imported `<v>` is untrusted and
+        // must never become an evaluator input. Only the overlay (dirty results
+        // from this run or validated clean results pre-seeded by the
+        // recalculator after a prior calculation) may supply formula-cell
+        // values. The internal marker keeps the missing value fail-closed past
+        // error-handling functions and finalizes to `#VALUE!`.
+        return Value::error(ERR_CYCLE);
+    }
+    Value::from_cell_value(&cell.value)
+}
+
+fn evaluate_call(
+    name: &str,
+    args: &[Expr],
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    if ctx.truncated {
+        return Value::error(ERR_VALUE);
+    }
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "IF" => {
+            if args.len() != 2 && args.len() != 3 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let Some(condition) = args.first() else {
+                return Value::error(ERR_VALUE);
+            };
+            let condition = evaluate_expr(condition, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            let flag = match condition.coerce_bool() {
+                Ok(flag) => flag,
+                Err(literal) => return Value::Error(literal),
+            };
+            let selected = if flag {
+                args.get(1)
+            } else if args.len() == 3 {
+                args.get(2)
+            } else {
+                return Value::Bool(false);
+            };
+            let Some(selected) = selected else {
+                return Value::error(ERR_VALUE);
+            };
+            let value = evaluate_expr(selected, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            return value.scalar().unwrap_or_else(Value::Error);
+        }
+        "IFERROR" | "IFNA" => {
+            if args.len() != 2 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let (Some(value), Some(fallback)) = (args.first(), args.get(1)) else {
+                return Value::error(ERR_VALUE);
+            };
+            let value = evaluate_expr(value, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&value) {
+                return Value::error(ERR_CYCLE);
+            }
+            let should_fallback = match value.error_literal() {
+                Some(literal) => upper == "IFERROR" || literal == ERR_NA,
+                None => false,
+            };
+            if !should_fallback {
+                return value;
+            }
+            let fallback = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            return fallback.scalar().unwrap_or_else(Value::Error);
+        }
+        "ISERROR" | "ISNA" => {
+            if args.len() != 1 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let Some(argument) = args.first() else {
+                return Value::error(ERR_VALUE);
+            };
+            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&value) {
+                return Value::error(ERR_CYCLE);
+            }
+            let value = value.dereference();
+            if matches!(value, Value::Range(_)) {
+                return Value::error(ERR_VALUE);
+            }
+            return match value.error_literal() {
+                Some(literal) => {
+                    if upper == "ISNA" {
+                        Value::Bool(literal == ERR_NA)
+                    } else {
+                        Value::Bool(true)
+                    }
+                }
+                None => Value::Bool(false),
+            };
+        }
+        "ISBLANK" => {
+            if args.len() != 1 {
+                return malformed_arity_error(args, sheet_index, ctx, depth);
+            }
+            let Some(argument) = args.first() else {
+                return Value::error(ERR_VALUE);
+            };
+            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+            if ctx.truncated {
+                return Value::error(ERR_VALUE);
+            }
+            if contains_cycle_error(&value) {
+                return Value::error(ERR_CYCLE);
+            }
+            let value = value.dereference();
+            return match value {
+                Value::Empty => Value::Bool(true),
+                Value::Range(_) => Value::error(ERR_VALUE),
+                _ => Value::Bool(false),
+            };
+        }
+        _ => {}
+    }
+    let mut evaluated = Vec::with_capacity(args.len());
+    for argument in args {
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        if contains_cycle_error(&value) {
+            return Value::error(ERR_CYCLE);
+        }
+        evaluated.push(value);
+    }
+    evaluate_function(&upper, evaluated, ctx)
+}
+
+/// Arguments of a malformed-arity call are still evaluated in order so a
+/// cycle or missing formula-cell result cannot be hidden behind the arity
+/// error and masked by an outer error handler.
+fn malformed_arity_error(
+    args: &[Expr],
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    for argument in args {
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
+        if ctx.truncated {
+            return Value::error(ERR_VALUE);
+        }
+        if contains_cycle_error(&value) {
+            return Value::error(ERR_CYCLE);
+        }
+    }
+    Value::error(ERR_VALUE)
+}
+
+fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    match name {
+        "SUM" => {
+            let mut total = 0.0;
+            for arg in args {
+                match collect_numbers(arg, &mut total, |sum, value| {
+                    *sum += value;
+                    Ok(())
+                }) {
+                    Ok(()) => {}
+                    Err(value) => return value,
+                }
+            }
+            if total.is_finite() {
+                Value::Number(total)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        "PRODUCT" => {
+            let mut numbers = Vec::new();
+            for arg in args {
+                if let Err(value) = collect_plain_numbers(arg, &mut numbers) {
+                    return value;
+                }
+            }
+            if numbers.is_empty() {
+                Value::Number(0.0)
+            } else {
+                let product: f64 = numbers.into_iter().product();
+                if product.is_finite() {
+                    Value::Number(product)
+                } else {
+                    Value::error(ERR_NUM)
+                }
+            }
+        }
+        "AVERAGE" => {
+            let mut numbers = Vec::new();
+            for arg in args {
+                if let Err(value) = collect_plain_numbers(arg, &mut numbers) {
+                    return value;
+                }
+            }
+            if numbers.is_empty() {
+                return Value::error(ERR_DIV0);
+            }
+            let count = numbers.len() as f64;
+            let total: f64 = numbers.into_iter().sum();
+            if total.is_finite() {
+                Value::Number(total / count)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        "MIN" | "MAX" => {
+            let mut numbers = Vec::new();
+            for arg in args {
+                if let Err(value) = collect_plain_numbers(arg, &mut numbers) {
+                    return value;
+                }
+            }
+            let result = numbers.into_iter().reduce(|left, right| {
+                if name == "MIN" {
+                    left.min(right)
+                } else {
+                    left.max(right)
+                }
+            });
+            Value::Number(result.unwrap_or(0.0))
+        }
+        "COUNT" => {
+            let mut count = 0usize;
+            for arg in args {
+                match count_numbers(arg) {
+                    Ok(value) => count += value,
+                    Err(value) => return value,
+                }
+            }
+            Value::Number(count as f64)
+        }
+        "COUNTA" => {
+            let mut count = 0usize;
+            for arg in args {
+                if contains_cycle_error(&arg) {
+                    return Value::error(ERR_CYCLE);
+                }
+                count += count_non_empty(arg);
+            }
+            Value::Number(count as f64)
+        }
+        "AND" | "OR" => {
+            if args.is_empty() {
+                return Value::error(ERR_VALUE);
+            }
+            let mut result = name == "AND";
+            let mut seen = false;
+            for arg in args {
+                let mut booleans = Vec::new();
+                if let Err(value) = collect_booleans(arg, &mut booleans) {
+                    return value;
+                }
+                for flag in booleans {
+                    seen = true;
+                    if name == "AND" {
+                        result = result && flag;
+                    } else {
+                        result = result || flag;
+                    }
+                }
+            }
+            if seen {
+                Value::Bool(result)
+            } else {
+                Value::error(ERR_VALUE)
+            }
+        }
+        "NOT" => {
+            if args.len() != 1 {
+                return Value::error(ERR_VALUE);
+            }
+            match args.into_iter().next().map(Value::coerce_bool) {
+                Some(Ok(flag)) => Value::Bool(!flag),
+                Some(Err(literal)) => Value::Error(literal),
+                None => Value::error(ERR_VALUE),
+            }
+        }
+        "ABS" => first_number_function(name, args, |number| Value::Number(number.abs())),
+        "INT" => first_number_function(name, args, |number| Value::Number(number.floor())),
+        "SQRT" => first_number_function(name, args, |number| {
+            if number < 0.0 {
+                Value::error(ERR_NUM)
+            } else {
+                Value::Number(number.sqrt())
+            }
+        }),
+        "LOG10" => first_number_function(name, args, |number| {
+            if number <= 0.0 {
+                Value::error(ERR_NUM)
+            } else {
+                Value::Number(number.log10())
+            }
+        }),
+        "LN" => first_number_function(name, args, |number| {
+            if number <= 0.0 {
+                Value::error(ERR_NUM)
+            } else {
+                Value::Number(number.ln())
+            }
+        }),
+        "POWER" => {
+            if args.len() != 2 {
+                return Value::error(ERR_VALUE);
+            }
+            let mut iter = args.into_iter();
+            let Some(base) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let Some(exponent) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            evaluate_binary(BinaryOp::Power, base, exponent, ctx)
+        }
+        "MOD" => {
+            if args.len() != 2 {
+                return Value::error(ERR_VALUE);
+            }
+            let mut iter = args.into_iter();
+            let Some(left) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let Some(right) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let left_number = match left.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            let right_number = match right.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            if right_number == 0.0 {
+                return Value::error(ERR_DIV0);
+            }
+            let result = left_number - right_number * (left_number / right_number).floor();
+            if result.is_finite() {
+                Value::Number(result)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        "ROUND" => {
+            if args.len() != 2 {
+                return Value::error(ERR_VALUE);
+            }
+            let mut iter = args.into_iter();
+            let Some(value) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let Some(digits) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let value = match value.coerce_number() {
+                Ok(number) => number,
+                Err(literal) => return Value::Error(literal),
+            };
+            let digits = match digits.coerce_number() {
+                Ok(number) => number.trunc() as i32,
+                Err(literal) => return Value::Error(literal),
+            };
+            if !(-15..=15).contains(&digits) {
+                return Value::error(ERR_NUM);
+            }
+            let factor = 10f64.powi(digits);
+            let rounded = (value * factor).round() / factor;
+            if rounded.is_finite() {
+                Value::Number(rounded)
+            } else {
+                Value::error(ERR_NUM)
+            }
+        }
+        "CONCAT" | "CONCATENATE" => {
+            let mut output = String::new();
+            let mut units = 0usize;
+            for arg in args {
+                let text = match flatten_text(arg) {
+                    Ok(text) => text,
+                    Err(value) => return value,
+                };
+                if !ctx.charge_text(&text) {
+                    return Value::error(ERR_VALUE);
+                }
+                if !append_within_text_limit(&mut output, &mut units, &text) {
+                    return Value::error(ERR_VALUE);
+                }
+            }
+            Value::Text(output)
+        }
+        "LEN" => {
+            if args.len() != 1 {
+                return Value::error(ERR_VALUE);
+            }
+            let Some(value) = args.into_iter().next() else {
+                return Value::error(ERR_VALUE);
+            };
+            match value.coerce_text() {
+                Ok(text) => {
+                    if !ctx.charge_text(&text) {
+                        return Value::error(ERR_VALUE);
+                    }
+                    Value::Number(text.chars().count() as f64)
+                }
+                Err(literal) => Value::Error(literal),
+            }
+        }
+        "UPPER" | "LOWER" | "TRIM" => {
+            if args.len() != 1 {
+                return Value::error(ERR_VALUE);
+            }
+            let Some(value) = args.into_iter().next() else {
+                return Value::error(ERR_VALUE);
+            };
+            match value.coerce_text() {
+                Ok(text) => {
+                    if !ctx.charge_text(&text) {
+                        return Value::error(ERR_VALUE);
+                    }
+                    let converted = match name {
+                        "UPPER" => text.to_uppercase(),
+                        "LOWER" => text.to_lowercase(),
+                        _ => text.split_whitespace().collect::<Vec<_>>().join(" "),
+                    };
+                    if !ctx.charge_text(&converted) {
+                        return Value::error(ERR_VALUE);
+                    }
+                    if converted.encode_utf16().count() > MAX_TEXT_UNITS {
+                        Value::error(ERR_VALUE)
+                    } else {
+                        Value::Text(converted)
+                    }
+                }
+                Err(literal) => Value::Error(literal),
+            }
+        }
+        "LEFT" | "RIGHT" => {
+            if args.len() != 2 {
+                return Value::error(ERR_VALUE);
+            }
+            let mut iter = args.into_iter();
+            let Some(text_value) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let Some(count_value) = iter.next() else {
+                return Value::error(ERR_VALUE);
+            };
+            let text = match text_value.coerce_text() {
+                Ok(text) => text,
+                Err(literal) => return Value::Error(literal),
+            };
+            if !ctx.charge_text(&text) {
+                return Value::error(ERR_VALUE);
+            }
+            let count = match count_value.coerce_number() {
+                Ok(number) => number.trunc(),
+                Err(literal) => return Value::Error(literal),
+            };
+            if count < 0.0 {
+                return Value::error(ERR_VALUE);
+            }
+            let count = count as usize;
+            let chars: Vec<char> = text.chars().collect();
+            let selected: String = if name == "LEFT" {
+                chars.into_iter().take(count).collect()
+            } else {
+                chars
+                    .into_iter()
+                    .rev()
+                    .take(count)
+                    .collect::<Vec<char>>()
+                    .into_iter()
+                    .rev()
+                    .collect()
+            };
+            Value::Text(selected)
+        }
+        "MID" => {
+            if args.len() != 3 {
+                return Value::error(ERR_VALUE);
+            }
+            let mut iter = args.into_iter();
+            let (Some(text_value), Some(start_value), Some(count_value)) =
+                (iter.next(), iter.next(), iter.next())
+            else {
+                return Value::error(ERR_VALUE);
+            };
+            let text = match text_value.coerce_text() {
+                Ok(text) => text,
+                Err(literal) => return Value::Error(literal),
+            };
+            if !ctx.charge_text(&text) {
+                return Value::error(ERR_VALUE);
+            }
+            let start = match start_value.coerce_number() {
+                Ok(number) => number.trunc(),
+                Err(literal) => return Value::Error(literal),
+            };
+            let count = match count_value.coerce_number() {
+                Ok(number) => number.trunc(),
+                Err(literal) => return Value::Error(literal),
+            };
+            if start < 1.0 || count < 0.0 {
+                return Value::error(ERR_VALUE);
+            }
+            let start = start as usize - 1;
+            let count = count as usize;
+            let selected: String = text.chars().skip(start).take(count).collect();
+            Value::Text(selected)
+        }
+        "VALUE" => {
+            if args.len() != 1 {
+                return Value::error(ERR_VALUE);
+            }
+            match args.into_iter().next().map(Value::coerce_number) {
+                Some(Ok(number)) => Value::Number(number),
+                Some(Err(literal)) => Value::Error(literal),
+                None => Value::error(ERR_VALUE),
+            }
+        }
+        "TRUE" | "FALSE" => {
+            if !args.is_empty() {
+                return Value::error(ERR_VALUE);
+            }
+            Value::Bool(name == "TRUE")
+        }
+        _ => Value::error(ERR_NAME),
+    }
+}
+
+fn first_number_function(name: &str, args: Vec<Value>, apply: impl FnOnce(f64) -> Value) -> Value {
+    if name.is_empty() || args.len() != 1 {
+        return Value::error(ERR_VALUE);
+    }
+    let Some(value) = args.into_iter().next() else {
+        return Value::error(ERR_VALUE);
+    };
+    match value.coerce_number() {
+        Ok(number) => apply(number),
+        Err(literal) => Value::Error(literal),
+    }
+}
+
+fn collect_numbers(
+    value: Value,
+    state: &mut f64,
+    mut apply: impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
+) -> std::result::Result<(), Value> {
+    match value {
+        Value::Range(items) => {
+            for item in items {
+                collect_reference_number(item, state, &mut apply)?;
+            }
+            Ok(())
+        }
+        Value::Reference(inner) => collect_reference_number(*inner, state, &mut apply),
+        Value::Error(literal) => Err(Value::Error(literal)),
+        other => {
+            let number = other.coerce_number().map_err(Value::Error)?;
+            apply(state, number)
+        }
+    }
+}
+
+fn collect_reference_number(
+    item: Value,
+    state: &mut f64,
+    apply: &mut impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Number(number) => apply(state, number),
+        Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
+    }
+}
+
+fn collect_plain_numbers(value: Value, output: &mut Vec<f64>) -> std::result::Result<(), Value> {
+    match value {
+        Value::Range(items) => {
+            for item in items {
+                collect_reference_plain_number(item, output)?;
+            }
+            Ok(())
+        }
+        Value::Reference(inner) => collect_reference_plain_number(*inner, output),
+        Value::Error(literal) => Err(Value::Error(literal)),
+        other => {
+            let number = other.coerce_number().map_err(Value::Error)?;
+            output.push(number);
+            Ok(())
+        }
+    }
+}
+
+fn collect_reference_plain_number(
+    item: Value,
+    output: &mut Vec<f64>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Number(number) => {
+            output.push(number);
+            Ok(())
+        }
+        Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
+    }
+}
+
+fn count_numbers(value: Value) -> std::result::Result<usize, Value> {
+    match value {
+        Value::Range(items) => Ok(items
+            .into_iter()
+            .filter(|item| matches!(item, Value::Number(_)))
+            .count()),
+        Value::Reference(inner) => Ok(usize::from(matches!(*inner, Value::Number(_)))),
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Number(_) => Ok(1),
+        Value::Text(ref text) if parse_number_text(text).is_some() => Ok(1),
+        Value::Bool(_) => Ok(1),
+        Value::Text(_) | Value::Empty => Ok(0),
+    }
+}
+
+fn count_non_empty(value: Value) -> usize {
+    match value {
+        Value::Range(items) => items
+            .into_iter()
+            .filter(|item| !matches!(item, Value::Empty))
+            .count(),
+        Value::Reference(inner) => usize::from(!matches!(*inner, Value::Empty)),
+        Value::Empty => 0,
+        _ => 1,
+    }
+}
+
+fn contains_cycle_error(value: &Value) -> bool {
+    match value {
+        Value::Error(literal) => literal == ERR_CYCLE,
+        Value::Reference(inner) => contains_cycle_error(inner),
+        Value::Range(items) => items.iter().any(contains_cycle_error),
+        _ => false,
+    }
+}
+
+fn collect_booleans(value: Value, output: &mut Vec<bool>) -> std::result::Result<(), Value> {
+    match value {
+        Value::Range(items) => {
+            for item in items {
+                collect_reference_boolean(item, output)?;
+            }
+            Ok(())
+        }
+        Value::Reference(inner) => collect_reference_boolean(*inner, output),
+        Value::Error(literal) => Err(Value::Error(literal)),
+        other => {
+            let flag = other.coerce_bool().map_err(Value::Error)?;
+            output.push(flag);
+            Ok(())
+        }
+    }
+}
+
+fn collect_reference_boolean(
+    item: Value,
+    output: &mut Vec<bool>,
+) -> std::result::Result<(), Value> {
+    match item {
+        Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Bool(flag) => {
+            output.push(flag);
+            Ok(())
+        }
+        Value::Number(number) => {
+            output.push(number != 0.0);
+            Ok(())
+        }
+        Value::Empty | Value::Text(_) => Ok(()),
+        Value::Range(_) | Value::Reference(_) => Err(Value::error(ERR_VALUE)),
+    }
+}
+
+fn flatten_text(value: Value) -> std::result::Result<String, Value> {
+    match value {
+        Value::Range(items) => {
+            let mut output = String::new();
+            let mut units = 0usize;
+            for item in items {
+                let text = flatten_text(item)?;
+                if !append_within_text_limit(&mut output, &mut units, &text) {
+                    return Err(Value::error(ERR_VALUE));
+                }
+            }
+            Ok(output)
+        }
+        Value::Reference(inner) => flatten_text(*inner),
+        Value::Error(literal) => Err(Value::Error(literal)),
+        other => other.coerce_text().map_err(Value::Error),
+    }
+}
+
+fn append_within_text_limit(output: &mut String, units: &mut usize, text: &str) -> bool {
+    let total = units.saturating_add(text.encode_utf16().count());
+    if total > MAX_TEXT_UNITS {
+        return false;
+    }
+    *units = total;
+    output.push_str(text);
+    true
+}
+
+/// Convert a final expression value into the scalar cell result stored in a
+/// formula cache. A remaining range is a `#VALUE!` error because dynamic
+/// arrays are outside the C02 profile; an empty reference result becomes 0.
+pub(crate) fn finalize_value(value: Value) -> CellValue {
+    match value {
+        Value::Empty => CellValue::Number(0.0),
+        Value::Number(number) => {
+            if number.is_finite() {
+                CellValue::Number(number)
+            } else {
+                CellValue::Error(ERR_NUM.to_owned())
+            }
+        }
+        Value::Text(text) => {
+            if text.encode_utf16().count() > MAX_TEXT_UNITS {
+                CellValue::Error(ERR_VALUE.to_owned())
+            } else {
+                CellValue::Text(text)
+            }
+        }
+        Value::Bool(flag) => CellValue::Boolean(flag),
+        Value::Error(literal) => {
+            if is_supported_error(&literal) {
+                CellValue::Error(literal)
+            } else {
+                CellValue::Error(ERR_VALUE.to_owned())
+            }
+        }
+        Value::Range(_) => CellValue::Error(ERR_VALUE.to_owned()),
+        Value::Reference(inner) => finalize_value(*inner),
+    }
+}
+
+/// Evaluate one parsed AST without touching the workbook caches. Used by the
+/// recalculator and by already-parsed testing helpers.
+#[cfg(test)]
+pub(crate) fn evaluate_to_cell_value(
+    expr: &Expr,
+    sheet_index: usize,
+    workbook: &Workbook,
+    names: &ParsedNames,
+    overlay: &ResultOverlay,
+) -> CellValue {
+    let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+    evaluate_to_cell_value_with_budget(expr, sheet_index, workbook, names, overlay, &mut budget)
+}
+
+/// Evaluate one parsed AST using a caller-owned work budget so a whole
+/// recalculation run can bound its total evaluation work.
+pub(crate) fn evaluate_to_cell_value_with_budget(
+    expr: &Expr,
+    sheet_index: usize,
+    workbook: &Workbook,
+    names: &ParsedNames,
+    overlay: &ResultOverlay,
+    budget: &mut EvalBudget,
+) -> CellValue {
+    let mut ctx = EvalContext {
+        workbook,
+        names,
+        overlay,
+        name_stack: Vec::new(),
+        name_cache: BTreeMap::new(),
+        budget,
+        truncated: false,
+        cycle_hits: 0,
+    };
+    let value = evaluate_expr(expr, sheet_index, &mut ctx, 0);
+    if ctx.truncated {
+        return CellValue::Error(ERR_VALUE.to_owned());
+    }
+    finalize_value(value)
+}
+
+/// Build the parsed defined-name table from definitions already decoded from
+/// `<definedNames>`.
+pub(crate) fn parse_defined_name_expressions(definitions: &[(String, String)]) -> ParsedNames {
+    let mut parsed = ParsedNames::new();
+    for (name, formula) in definitions {
+        parsed.insert(name.to_lowercase(), parse_formula(formula).ok());
+    }
+    parsed
+}
+
+/// Parse and evaluate a standalone formula text in the context of a sheet.
+#[cfg(test)]
+pub(crate) fn evaluate_formula_text(
+    formula: &str,
+    sheet_index: usize,
+    workbook: &Workbook,
+    definitions: &[(String, String)],
+) -> CellValue {
+    let parsed = parse_formula(formula);
+    let names = parse_defined_name_expressions(definitions);
+    let overlay = ResultOverlay::new();
+    match parsed {
+        Ok(expr) => evaluate_to_cell_value(&expr, sheet_index, workbook, &names, &overlay),
+        Err(_) => CellValue::Error(ERR_VALUE.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Workbook;
+
+    fn addr(text: &str) -> CellAddr {
+        match CellAddr::from_a1(text) {
+            Ok(address) => address,
+            Err(error) => panic!("bad address {text}: {error}"),
+        }
+    }
+
+    fn eval(workbook: &Workbook, sheet: usize, formula: &str) -> CellValue {
+        let definitions = workbook
+            .defined_names()
+            .expect("defined names readable")
+            .into_iter()
+            .map(|name| (name.name, name.formula))
+            .collect::<Vec<_>>();
+        evaluate_formula_text(formula, sheet, workbook, &definitions)
+    }
+
+    fn workbook() -> Workbook {
+        let mut workbook = match Workbook::with_sheet_name("Sheet1") {
+            Ok(workbook) => workbook,
+            Err(error) => panic!("workbook: {error}"),
+        };
+        if let Err(error) = workbook.add_sheet("Quoted Sheet") {
+            panic!("add sheet: {error}");
+        }
+        workbook
+    }
+
+    #[test]
+    fn operator_precedence_matches_the_documented_excel_order() {
+        let workbook = workbook();
+        let cases = [
+            ("1+2*3", CellValue::Number(7.0)),
+            ("(1+2)*3", CellValue::Number(9.0)),
+            ("-2^2", CellValue::Number(4.0)),
+            ("-(2^2)", CellValue::Number(-4.0)),
+            ("2^3^2", CellValue::Number(64.0)),
+            ("50%", CellValue::Number(0.5)),
+            ("-50%", CellValue::Number(-0.5)),
+            ("200*10%", CellValue::Number(20.0)),
+            ("50%%", CellValue::Number(0.005)),
+            ("1&2", CellValue::Text("12".to_owned())),
+            ("1+2&3", CellValue::Text("33".to_owned())),
+            ("1&2=\"12\"", CellValue::Boolean(true)),
+            ("1+2*3=7", CellValue::Boolean(true)),
+            ("1<2", CellValue::Boolean(true)),
+            ("2<=2", CellValue::Boolean(true)),
+            ("2<>3", CellValue::Boolean(true)),
+            ("3>2", CellValue::Boolean(true)),
+            ("3>=4", CellValue::Boolean(false)),
+            ("+5", CellValue::Number(5.0)),
+            ("1/2", CellValue::Number(0.5)),
+            ("10-3-2", CellValue::Number(5.0)),
+            ("8/4/2", CellValue::Number(1.0)),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn references_ranges_and_defined_names_evaluate_from_literals() {
+        let mut workbook = workbook();
+        let set = |workbook: &mut Workbook, sheet: usize, address: &str, value: CellValue| {
+            if let Err(error) = workbook.set_cell_value(sheet, addr(address), value) {
+                panic!("set {address}: {error}");
+            }
+        };
+        set(&mut workbook, 0, "A1", CellValue::Number(2.0));
+        set(&mut workbook, 0, "A2", CellValue::Number(3.0));
+        set(&mut workbook, 0, "B1", CellValue::Boolean(true));
+        set(&mut workbook, 0, "C1", CellValue::Text("4".into()));
+        set(&mut workbook, 1, "B2", CellValue::Number(10.0));
+        set(&mut workbook, 1, "C3", CellValue::Number(20.0));
+        if let Err(error) = workbook.set_defined_name("Rate", "'Quoted Sheet'!$B$2") {
+            panic!("rate: {error}");
+        }
+        if let Err(error) = workbook.set_defined_name("Answer", "SUM($A$1:$A$2)") {
+            panic!("answer: {error}");
+        }
+        let cases = [
+            ("$A$1+$A2+A$1+A2", CellValue::Number(10.0)),
+            ("SUM(A1:A2)", CellValue::Number(5.0)),
+            ("SUM('Quoted Sheet'!B2:C3)", CellValue::Number(30.0)),
+            ("SUM('Quoted Sheet'!$B$2:C4)", CellValue::Number(30.0)),
+            ("Rate*2", CellValue::Number(20.0)),
+            ("Answer+1", CellValue::Number(6.0)),
+            ("B1+1", CellValue::Number(2.0)),
+            ("C1+1", CellValue::Number(5.0)),
+            ("\"2\"+3", CellValue::Number(5.0)),
+            ("SUM(A1:A2,10)", CellValue::Number(15.0)),
+            ("SUM(C1)", CellValue::Number(0.0)),
+            ("SUM(\"4\")", CellValue::Number(4.0)),
+            ("AVERAGE(A1:A2)", CellValue::Number(2.5)),
+            ("AVERAGE(A1,A3)", CellValue::Number(2.0)),
+            ("AVERAGE(A3)", CellValue::Error("#DIV/0!".to_owned())),
+            ("MIN(A1:A2,-1)", CellValue::Number(-1.0)),
+            ("MAX(A1:A2,10)", CellValue::Number(10.0)),
+            ("COUNT(A1:A2,B1,C1)", CellValue::Number(2.0)),
+            ("COUNTA(A1:A2)", CellValue::Number(2.0)),
+            ("IF(A1>0,\"yes\",\"no\")", CellValue::Text("yes".to_owned())),
+            ("IF(FALSE,1)", CellValue::Boolean(false)),
+            ("IF(TRUE,1,1/0)", CellValue::Number(1.0)),
+            ("IFERROR(1/0,42)", CellValue::Number(42.0)),
+            ("ISERROR(1/0)", CellValue::Boolean(true)),
+            ("LOG10(100)", CellValue::Number(2.0)),
+            ("ABS(-2)", CellValue::Number(2.0)),
+            ("ROUND(1.235,2)", CellValue::Number(1.24)),
+            ("CONCAT(\"a\",1,B1)", CellValue::Text("a1TRUE".to_owned())),
+            ("LEN(\"abc\")", CellValue::Number(3.0)),
+            ("LEFT(\"abc\",2)", CellValue::Text("ab".to_owned())),
+            ("RIGHT(\"abc\",2)", CellValue::Text("bc".to_owned())),
+            ("MID(\"abcdef\",2,3)", CellValue::Text("bcd".to_owned())),
+            ("UPPER(\"aBc\")", CellValue::Text("ABC".to_owned())),
+            ("AND(TRUE,1)", CellValue::Boolean(true)),
+            ("OR(FALSE,0)", CellValue::Boolean(false)),
+            ("NOT(FALSE)", CellValue::Boolean(true)),
+            ("MOD(7,3)", CellValue::Number(1.0)),
+            ("POWER(2,3)", CellValue::Number(8.0)),
+            ("SQRT(16)", CellValue::Number(4.0)),
+            ("INT(1.9)", CellValue::Number(1.0)),
+            ("PRODUCT(2,3,4)", CellValue::Number(24.0)),
+            ("VALUE(\" 12.5 \")", CellValue::Number(12.5)),
+            ("TRUE()", CellValue::Boolean(true)),
+            ("FALSE()", CellValue::Boolean(false)),
+            ("SUM(1:1)", CellValue::Number(2.0)),
+            ("SUM(A:A)", CellValue::Number(5.0)),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn coercion_error_propagation_and_type_ordering_are_strict() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_cell_value(0, addr("A1"), CellValue::Number(1.0)) {
+            panic!("set: {error}");
+        }
+        if let Err(error) = workbook.set_cell_value(
+            0,
+            addr("A2"),
+            CellValue::Date(match crate::ExcelDate::from_ymd(2026, 12, 23) {
+                Ok(date) => date,
+                Err(error) => panic!("date: {error}"),
+            }),
+        ) {
+            panic!("set date: {error}");
+        }
+        if let Err(error) =
+            workbook.set_cell_value(0, addr("D1"), CellValue::Error("#DIV/0!".to_owned()))
+        {
+            panic!("set error: {error}");
+        }
+        let cases = [
+            ("1/0", CellValue::Error("#DIV/0!".to_owned())),
+            ("0^-1", CellValue::Error("#DIV/0!".to_owned())),
+            ("(-1)^0.5", CellValue::Error("#NUM!".to_owned())),
+            ("1/0+5", CellValue::Error("#DIV/0!".to_owned())),
+            ("\"x\"+1", CellValue::Error("#VALUE!".to_owned())),
+            ("UNKNOWN_NAME+1", CellValue::Error("#NAME?".to_owned())),
+            ("NOSUCHFUNC(1)", CellValue::Error("#NAME?".to_owned())),
+            ("#N/A", CellValue::Error("#N/A".to_owned())),
+            ("#NULL!", CellValue::Error("#NULL!".to_owned())),
+            ("#REF!*2", CellValue::Error("#REF!".to_owned())),
+            ("SUM(#REF!)", CellValue::Error("#REF!".to_owned())),
+            ("D1", CellValue::Error("#DIV/0!".to_owned())),
+            ("D1+1", CellValue::Error("#DIV/0!".to_owned())),
+            ("IFERROR(D1,5)", CellValue::Number(5.0)),
+            ("ISERROR(D1)", CellValue::Boolean(true)),
+            ("COUNT(D1)", CellValue::Number(0.0)),
+            ("COUNT(D1:D2)", CellValue::Number(0.0)),
+            ("SUM(D1)", CellValue::Error("#DIV/0!".to_owned())),
+            ("AVERAGE(D1)", CellValue::Error("#DIV/0!".to_owned())),
+            ("\"\"&1", CellValue::Text("1".to_owned())),
+            ("TRUE&FALSE", CellValue::Text("TRUEFALSE".to_owned())),
+            ("B1", CellValue::Number(0.0)),
+            ("B1+1", CellValue::Number(1.0)),
+            ("B1=\"\"", CellValue::Boolean(true)),
+            ("B1=0", CellValue::Boolean(true)),
+            ("\"A\"=\"a\"", CellValue::Boolean(true)),
+            ("1<\"a\"", CellValue::Boolean(true)),
+            ("\"a\"<TRUE", CellValue::Boolean(true)),
+            ("FALSE<TRUE", CellValue::Boolean(true)),
+            ("A2+1", CellValue::Number(46_380.0)),
+            ("LOG10(0)", CellValue::Error("#NUM!".to_owned())),
+            ("SQRT(-1)", CellValue::Error("#NUM!".to_owned())),
+            ("MOD(1,0)", CellValue::Error("#DIV/0!".to_owned())),
+            ("IF(\"text\",1,2)", CellValue::Error("#VALUE!".to_owned())),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+        // Parse failures evaluate deterministically to #VALUE!.
+        for formula in ["1+", "(1", "\"unterminated", ""] {
+            assert_eq!(
+                eval(&workbook, 0, formula),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn defined_name_cycles_and_deep_formulas_return_errors_without_overflowing() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_defined_name("A", "B+1") {
+            panic!("set A: {error}");
+        }
+        if let Err(error) = workbook.set_defined_name("B", "A+1") {
+            panic!("set B: {error}");
+        }
+        assert_eq!(
+            eval(&workbook, 0, "A"),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        // Several hundred chained terms must parse/evaluate without stack
+        // overflow; over the depth bound is rejected as #VALUE!.
+        let long_chain = vec!["1"; 200].join("+");
+        assert_eq!(eval(&workbook, 0, &long_chain), CellValue::Number(200.0));
+        let too_long_chain = vec!["1"; 600].join("+");
+        assert_eq!(
+            eval(&workbook, 0, &too_long_chain),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        let too_deep = format!("{}1{}", "(".repeat(300), ")".repeat(300));
+        assert_eq!(
+            eval(&workbook, 0, &too_deep),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+    }
+
+    #[test]
+    fn parse_accepts_and_rejects_shapes_deterministically() {
+        assert!(parse_formula("SUM(A1:B2, 'Sheet 1'!$C$3, Answer)").is_ok());
+        assert!(parse_formula("=1+2").is_ok());
+        for bad in ["SUM(A1:B2", "1+", "SUM()extra", "1e999", "!!!", "SUM(A1,"] {
+            assert!(parse_formula(bad).is_err(), "{bad:?} must be rejected");
+        }
+        // `parse_formula` accepts formulas with cross-sheet range endpoints but
+        // marks them as #REF! rather than mistranslating them.
+        let parsed = parse_formula("SUM(Sheet1!A1:Sheet2!B2)");
+        assert!(parsed.is_ok());
+        let parsed = parse_formula("A1:Sheet2!B2");
+        assert!(parsed.is_ok());
+        assert_eq!(
+            eval(&workbook(), 0, "A1:Sheet2!B2"),
+            CellValue::Error("#REF!".to_owned())
+        );
+    }
+
+    #[test]
+    fn deeply_chained_postfix_and_binary_formulas_are_rejected_without_overflow() {
+        let postfix = format!("1{}", "%".repeat(20_000));
+        assert!(parse_formula(&postfix).is_err());
+        let binary = format!("1{}", "+1".repeat(5_000));
+        assert!(parse_formula(&binary).is_err());
+
+        let workbook = workbook();
+        assert_eq!(
+            eval(&workbook, 0, &postfix),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(
+            eval(&workbook, 0, &binary),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+
+        // Dropping an arbitrarily nested expression must be iterative.
+        let mut nested = Expr::Number(1.0);
+        for _ in 0..20_000 {
+            nested = Expr::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(nested),
+                right: Box::new(Expr::Number(1.0)),
+            };
+        }
+        drop(nested);
+    }
+
+    #[test]
+    fn sparse_empty_column_range_scans_charge_the_work_budget() {
+        let mut workbook = Workbook::with_sheet_name("SparseBudget").expect("workbook");
+        for row in 1..=2000u32 {
+            let address = CellAddr::new(row, 26).expect("Z address");
+            workbook
+                .set_cell_value(0, address, CellValue::Number(1.0))
+                .expect("set sparse value");
+        }
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let sum_a = parse_formula("SUM(A:A)").expect("SUM(A:A) parse");
+        let mut low_budget = EvalBudget::new(100);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &sum_a,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut low_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(
+            low_budget.remaining, 0,
+            "the row scan must consume the budget instead of evaluating for free"
+        );
+
+        let masked = parse_formula("IFERROR(SUM(A:A),42)").expect("IFERROR parse");
+        let mut low_budget = EvalBudget::new(100);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &masked,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut low_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned()),
+            "budget truncation must not be masked by IFERROR"
+        );
+
+        let mut enough_budget = EvalBudget::new(10_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &sum_a,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut enough_budget,
+            ),
+            CellValue::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn string_literals_and_finalized_text_enforce_the_text_limit() {
+        let at_limit = format!("\"{}\"", "x".repeat(MAX_TEXT_UNITS));
+        assert!(parse_formula(&at_limit).is_ok());
+        let over_limit = format!("\"{}\"", "x".repeat(MAX_TEXT_UNITS + 1));
+        assert!(parse_formula(&over_limit).is_err());
+
+        let text = "x".repeat(MAX_TEXT_UNITS + 1);
+        assert_eq!(
+            finalize_value(Value::Text(text)),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        let allowed = "x".repeat(MAX_TEXT_UNITS);
+        assert_eq!(
+            finalize_value(Value::Text(allowed.clone())),
+            CellValue::Text(allowed)
+        );
+    }
+
+    #[test]
+    fn defined_name_cycle_errors_propagate_past_error_handlers_consistently() {
+        let definitions = vec![
+            ("A".to_owned(), "B+1".to_owned()),
+            ("B".to_owned(), "IFERROR(A,10)+5".to_owned()),
+            ("Loop".to_owned(), "Loop+1".to_owned()),
+        ];
+        let workbook = workbook();
+        for formula in [
+            "A+B",
+            "B+A",
+            "IFERROR(A,10)",
+            "ISERROR(A)",
+            "ISNA(A)",
+            "ISBLANK(A)",
+            "COUNTA(A)",
+            "IFERROR(Loop,42)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn cycle_errors_are_not_masked_by_unknown_or_malformed_calls() {
+        let definitions = vec![("Loop".to_owned(), "Loop".to_owned())];
+        let workbook = workbook();
+        for formula in [
+            "IFERROR(UNKNOWN(Loop),10)",
+            "IFERROR(ABS(Loop,1),10)",
+            "IFERROR(SUM(1/0,Loop),10)",
+            "IFERROR(CONCAT(Loop,\"x\"),10)",
+            "IFERROR(ISERROR(Loop,1),10)",
+            "IFERROR(IF(Loop),10)",
+            "IFERROR(IFERROR(Loop),10)",
+            "IFERROR(IFNA(Loop),10)",
+            "IFERROR(ISNA(Loop,1),10)",
+            "IFERROR(ISBLANK(Loop,1),10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_cycle_errors_are_not_masked_as_boolean_false_or_iferror_fallbacks() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=B1+1") {
+            panic!("B1: {error}");
+        }
+        let definitions = vec![
+            ("Bad".to_owned(), "ISERROR(B1:B2)".to_owned()),
+            ("Loop".to_owned(), "Loop".to_owned()),
+        ];
+        for formula in [
+            "ISERROR(B1:B2)",
+            "ISNA(B1:B2)",
+            "IFERROR(ISERROR(B1:B2),42)",
+            "IFERROR(ISNA(B1:B2),42)",
+            "IFERROR(Bad,42)",
+            "IFERROR(ISBLANK(B1:B2),42)",
+            "IFERROR((B1:B2)+1,42)",
+            "IFERROR(-(B1:B2),42)",
+            "IFERROR(IF(TRUE,B1:B2,1),42)",
+            "IFERROR((B1:B2)+(1/0),42)",
+            "IFERROR(B1:B2,42)",
+            "IFERROR((1/0)+Loop,10)",
+            "IFERROR((1/0)+B1,10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_cell_range_arguments_keep_scalar_error_semantics() {
+        let mut workbook = workbook();
+        for (address, value) in [
+            ("B1", CellValue::Error("#DIV/0!".to_owned())),
+            ("B2", CellValue::Error("#N/A".to_owned())),
+            ("C1", CellValue::Number(1.0)),
+            ("C2", CellValue::Number(2.0)),
+        ] {
+            if let Err(error) = workbook.set_cell_value(0, addr(address), value) {
+                panic!("set {address}: {error}");
+            }
+        }
+        for formula in [
+            "ISERROR(B1:B2)",
+            "ISNA(B1:B2)",
+            "ISERROR(C1:C2)",
+            "ISNA(C1:C2)",
+            "ISBLANK(B1:B2)",
+        ] {
+            assert_eq!(
+                eval(&workbook, 0, formula),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+        for (formula, expected) in [
+            ("ISERROR(B1)", CellValue::Boolean(true)),
+            ("ISNA(B1)", CellValue::Boolean(false)),
+            ("ISNA(B2)", CellValue::Boolean(true)),
+            ("ISERROR(1/0)", CellValue::Boolean(true)),
+        ] {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
+
+    #[test]
+    fn non_cycle_binary_error_short_circuit_still_checks_the_right_operand() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=1+1") {
+            panic!("B1: {error}");
+        }
+        let definitions = vec![
+            ("A".to_owned(), "(1/0)+B".to_owned()),
+            ("B".to_owned(), "IFERROR(A,10)".to_owned()),
+            ("Loop".to_owned(), "Loop".to_owned()),
+        ];
+        for formula in [
+            "IFERROR((1/0)+Loop,10)",
+            "IFERROR((1/0)+B1,10)",
+            "IFERROR((1/0)+(B1:B2),10)",
+            "A",
+            "B",
+            "IFERROR(A,10)",
+        ] {
+            assert_eq!(
+                evaluate_formula_text(formula, 0, &workbook, &definitions),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+        }
+        assert_eq!(
+            evaluate_formula_text("IFERROR((1/0)+1,10)", 0, &workbook, &definitions),
+            CellValue::Number(10.0)
+        );
+    }
+
+    #[test]
+    fn cyclic_sum_dag_short_circuits_without_exhausting_the_work_budget() {
+        let mut definitions = vec![("N_0".to_owned(), "N_0".to_owned())];
+        for level in 1..=25 {
+            let previous = format!("N_{}", level - 1);
+            definitions.push((format!("N_{level}"), format!("SUM({previous},{previous})")));
+        }
+        let workbook = workbook();
+        let names = parse_defined_name_expressions(&definitions);
+        let overlay = ResultOverlay::new();
+        let formula = parse_formula("N_25").expect("N_25 formula");
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert!(
+            budget.remaining > EVAL_WORK_BUDGET / 2,
+            "cyclic SUM DAG must short-circuit instead of expanding exponentially; remaining {}",
+            budget.remaining
+        );
+    }
+
+    #[test]
+    fn wide_ranges_respect_the_materialized_value_element_limit() {
+        let mut workbook = Workbook::with_sheet_name("ValueLimit").expect("workbook");
+        for row in 1..=4u32 {
+            workbook
+                .set_cell_value(0, addr(&format!("A{row}")), CellValue::Number(1.0))
+                .expect("set cell");
+        }
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let wide = parse_formula("SUM(A1:A4,A1:A4,A1:A4)").expect("wide formula");
+        let mut capped = EvalBudget::with_value_limit(100_000, 8);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(&wide, 0, &workbook, &names, &overlay, &mut capped,),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(capped.value_elements_remaining, 0);
+
+        let mut enough = EvalBudget::with_value_limit(100_000, 12);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(&wide, 0, &workbook, &names, &overlay, &mut enough,),
+            CellValue::Number(12.0)
+        );
+
+        let name_definitions = vec![("Big".to_owned(), "A1:A4".to_owned())];
+        let named = parse_defined_name_expressions(&name_definitions);
+        let formula = parse_formula("SUM(Big)").expect("named range formula");
+        let mut exact = EvalBudget::with_value_limit(100_000, 8);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula, 0, &workbook, &named, &overlay, &mut exact,
+            ),
+            CellValue::Number(4.0)
+        );
+        let mut cache_capped = EvalBudget::with_value_limit(100_000, 4);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &named,
+                &overlay,
+                &mut cache_capped,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(cache_capped.value_elements_remaining, 0);
+    }
+
+    #[test]
+    fn defined_name_cache_charges_text_bytes_and_bounds_alias_chains() {
+        let mut workbook = Workbook::with_sheet_name("NameCacheBytes").expect("workbook");
+        let text = "é".repeat(200);
+        for row in 1..=2u32 {
+            workbook
+                .set_cell_value(0, addr(&format!("A{row}")), CellValue::Text(text.clone()))
+                .expect("set text cell");
+        }
+        let mut definitions = vec![("Base".to_owned(), "A1:A2".to_owned())];
+        for level in 1..=6 {
+            let previous = if level == 1 {
+                "Base".to_owned()
+            } else {
+                format!("Alias{}", level - 1)
+            };
+            definitions.push((format!("Alias{level}"), previous));
+        }
+        let names = parse_defined_name_expressions(&definitions);
+        let formula = parse_formula("SUM(Alias6)").expect("formula");
+        let overlay = ResultOverlay::new();
+
+        // One cached copy is roughly 2 * (Value overhead + 400 bytes); a cap of
+        // 1000 bytes admits the base range but refuses every alias copy, so the
+        // chain fails closed instead of cloning each text payload again.
+        let mut capped = EvalBudget::with_limits(100_000, 1_000, 1_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut capped,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(capped.name_cache_bytes_remaining, 0);
+        assert_eq!(capped.remaining_name_cache_bytes(), 0);
+        assert!(capped.is_truncated());
+        assert!(capped.exhausted());
+
+        let mut enough = EvalBudget::with_limits(100_000, 1_000, 100_000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut enough,
+            ),
+            CellValue::Number(0.0)
+        );
+        assert!(!enough.exhausted());
+    }
+
+    #[test]
+    fn combined_formula_and_name_depth_marks_budget_truncated() {
+        let workbook = workbook();
+        let definitions = vec![("DepthName".to_owned(), format!("{}1", "-".repeat(150)))];
+        let names = parse_defined_name_expressions(&definitions);
+        let overlay = ResultOverlay::new();
+        let formula = parse_formula(&format!("={}DepthName", "-".repeat(150))).expect("formula");
+        let mut budget = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &formula,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert!(budget.is_truncated());
+        assert!(budget.exhausted());
+        assert!(budget.remaining() > 0);
+        assert!(budget.remaining_value_elements() > 0);
+        assert!(budget.remaining_name_cache_bytes() > 0);
+    }
+
+    #[test]
+    fn formula_cache_fallback_is_rejected_without_overlay() {
+        let mut workbook = workbook();
+        if let Err(error) = workbook.set_cell_value(0, addr("A1"), CellValue::Number(1.0)) {
+            panic!("A1: {error}");
+        }
+        if let Err(error) = workbook.set_formula(0, addr("B1"), "=A1+1") {
+            panic!("B1: {error}");
+        }
+        // Simulate an imported `<v>` file cache on the formula cell.
+        let row = workbook.sheets[0].rows.get_mut(&1).expect("row 1");
+        let cell = row.cells.get_mut(&2).expect("B1 cell");
+        cell.cached = Some(CellValue::Number(999.0));
+
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+        let read_b1 = parse_formula("=B1*10").expect("formula");
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &read_b1,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut EvalBudget::new(EVAL_WORK_BUDGET),
+            ),
+            CellValue::Error("#VALUE!".to_owned()),
+            "uncomputed formula cache must never be an evaluator input"
+        );
+
+        // A validated overlay result is still the only trusted formula input.
+        let mut with_overlay = ResultOverlay::new();
+        with_overlay.insert((0, addr("B1")), CellValue::Number(2.0));
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &read_b1,
+                0,
+                &workbook,
+                &names,
+                &with_overlay,
+                &mut EvalBudget::new(EVAL_WORK_BUDGET),
+            ),
+            CellValue::Number(20.0)
+        );
+    }
+
+    #[test]
+    fn string_literals_and_transforms_charge_the_work_budget() {
+        let mut workbook = Workbook::with_sheet_name("StringBudget").expect("workbook");
+        let long_text = "x".repeat(4000);
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Text(long_text.clone()))
+            .expect("A1");
+        let names = ParsedNames::new();
+        let overlay = ResultOverlay::new();
+
+        let literal = parse_formula(&format!("\"{}\"", "x".repeat(4000))).expect("literal");
+        let mut literal_budget = EvalBudget::new(1000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &literal,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut literal_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(literal_budget.remaining, 0);
+
+        let nested_right = format!(
+            "{}RIGHT(\"{}\",4000){}",
+            "RIGHT(".repeat(8),
+            "x".repeat(4000),
+            ",4000)".repeat(8)
+        );
+        let nested_right = parse_formula(&nested_right).expect("nested RIGHT");
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_right,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut EvalBudget::new(10_000),
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        let mut unconstrained = EvalBudget::new(EVAL_WORK_BUDGET);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_right,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut unconstrained,
+            ),
+            CellValue::Text(long_text.clone())
+        );
+
+        let nested_upper = parse_formula("UPPER(UPPER(UPPER(A1)))").expect("nested UPPER");
+        let mut upper_budget = EvalBudget::new(8000);
+        assert_eq!(
+            evaluate_to_cell_value_with_budget(
+                &nested_upper,
+                0,
+                &workbook,
+                &names,
+                &overlay,
+                &mut upper_budget,
+            ),
+            CellValue::Error("#VALUE!".to_owned())
+        );
+        assert_eq!(upper_budget.remaining, 0);
+
+        for formula in [
+            "LEN(A1)",
+            "LEFT(A1,10)",
+            "RIGHT(A1,10)",
+            "MID(A1,2,10)",
+            "TRIM(A1)",
+            "LOWER(A1)",
+            "A1&\"x\"",
+            "CONCAT(A1)",
+            "CONCATENATE(A1)",
+        ] {
+            let parsed = parse_formula(formula).expect("string formula");
+            let mut budget = EvalBudget::new(6000);
+            assert_eq!(
+                evaluate_to_cell_value_with_budget(
+                    &parsed,
+                    0,
+                    &workbook,
+                    &names,
+                    &overlay,
+                    &mut budget,
+                ),
+                CellValue::Error("#VALUE!".to_owned()),
+                "{formula}"
+            );
+            assert_eq!(budget.remaining, 0, "{formula}");
+        }
+    }
+
+    #[test]
+    fn parser_edge_cases_cover_quotes_exponents_whole_rows_cross_sheet_and_depth() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(4.0))
+            .expect("A1");
+        workbook
+            .set_cell_value(0, addr("A2"), CellValue::Number(6.0))
+            .expect("A2");
+        workbook
+            .set_cell_value(1, addr("B1"), CellValue::Number(9.0))
+            .expect("B1");
+
+        // Unquoted sheet qualifier, escaped quotes, signed scientific notation,
+        // whole-row range, omitted IF argument, cross-sheet range (#REF!).
+        assert_eq!(eval(&workbook, 1, "Sheet1!A1"), CellValue::Number(4.0));
+        assert_eq!(
+            eval(&workbook, 0, "\"a\"\"b\""),
+            CellValue::Text("a\"b".to_owned())
+        );
+        assert_eq!(eval(&workbook, 0, "1e+2+5e-1"), CellValue::Number(100.5));
+        assert_eq!(eval(&workbook, 0, "SUM(1:2)"), CellValue::Number(10.0));
+        assert_eq!(eval(&workbook, 0, "IF(FALSE,1,)"), CellValue::Number(0.0));
+        assert_eq!(
+            eval(&workbook, 0, "SUM(Sheet1!A1:'Quoted Sheet'!B1)"),
+            CellValue::Error(ERR_REF.to_owned())
+        );
+
+        // Unterminated string, exponent without digits, invalid range endpoint,
+        // and formula nesting beyond MAX_FORMULA_DEPTH must fail to parse.
+        assert!(parse_formula("\"unterminated").is_err());
+        assert!(parse_formula("1e+").is_err());
+        assert!(parse_formula("A1:123").is_err());
+        let too_deep = format!(
+            "{}1{}",
+            "(".repeat(MAX_FORMULA_DEPTH + 4),
+            ")".repeat(MAX_FORMULA_DEPTH + 4)
+        );
+        assert!(parse_formula(&too_deep).is_err());
+    }
+
+    #[test]
+    fn value_coercion_comparison_type_rank_and_budget_accounting_edges() {
+        assert!(matches!(
+            Value::from_cell_value(&CellValue::Empty),
+            Value::Empty
+        ));
+        assert_eq!(
+            Value::Range(vec![Value::Number(1.0)]).scalar(),
+            Err(ERR_VALUE.to_owned())
+        );
+
+        for value in [
+            Value::Error(ERR_NA.to_owned()),
+            Value::Range(vec![Value::Number(1.0)]),
+        ] {
+            assert!(value.clone().coerce_number().is_err());
+            assert!(value.clone().coerce_text().is_err());
+            assert!(value.coerce_bool().is_err());
+        }
+        let wrapped = Value::Reference(Box::new(Value::Number(1.0)));
+        assert_eq!(wrapped.clone().coerce_number(), Ok(1.0));
+        assert_eq!(wrapped.clone().coerce_text(), Ok("1".to_owned()));
+        assert_eq!(wrapped.coerce_bool(), Ok(true));
+        assert_eq!(Value::Empty.coerce_text(), Ok(String::new()));
+        assert_eq!(Value::Empty.coerce_bool(), Ok(false));
+        assert_eq!(format_number(0.0), "0");
+        assert_eq!(parse_number_text("   "), None);
+        assert_eq!(parse_number_text("1e9999"), None);
+
+        assert_eq!(
+            compare_values(Value::Empty, Value::Empty),
+            Ok(Ordering::Equal)
+        );
+        assert_eq!(
+            compare_values(Value::Empty, Value::Bool(true)),
+            Ok(Ordering::Less)
+        );
+        assert_eq!(
+            compare_values(Value::Bool(true), Value::Number(1.0)),
+            Ok(Ordering::Greater)
+        );
+        assert!(type_rank(&Value::Error(ERR_NA.to_owned())).is_err());
+        assert!(type_rank(&Value::Range(vec![])).is_err());
+        assert!(type_rank(&Value::Reference(Box::new(Value::Empty))).is_err());
+
+        assert!(value_work_units(&Value::Range(vec![Value::Number(1.0)])) >= 2);
+        assert!(value_work_units(&Value::Reference(Box::new(Value::Empty))) >= 2);
+        assert!(value_cache_bytes(&Value::Error(ERR_NA.to_owned())) > 0);
+        assert_eq!(
+            finalize_value(Value::Number(f64::INFINITY)),
+            CellValue::Error(ERR_NUM.to_owned())
+        );
+        // Nested range/reference rejection in aggregate collectors.
+        let mut state = 0.0;
+        let mut noop = |_state: &mut f64, _value: f64| Ok(());
+        assert!(collect_reference_number(Value::Range(vec![]), &mut state, &mut noop).is_err());
+        let mut numbers = Vec::new();
+        assert!(collect_reference_plain_number(Value::Range(vec![]), &mut numbers).is_err());
+        assert!(collect_plain_numbers(Value::Error(ERR_NA.to_owned()), &mut numbers).is_err());
+        let mut booleans = Vec::new();
+        assert!(collect_reference_boolean(Value::Range(vec![]), &mut booleans).is_err());
+        assert!(count_numbers(Value::Error(ERR_NA.to_owned())).is_err());
+        assert_eq!(count_numbers(Value::Number(3.0)), Ok(1));
+        assert_eq!(count_numbers(Value::Text("nope".to_owned())), Ok(0));
+        assert_eq!(count_numbers(Value::Empty), Ok(0));
+        assert_eq!(count_non_empty(Value::Empty), 0);
+        assert_eq!(count_non_empty(Value::Number(1.0)), 1);
+        assert!(flatten_text(Value::Error(ERR_NA.to_owned())).is_err());
+        assert_eq!(
+            flatten_text(Value::Reference(Box::new(Value::Text("ok".to_owned())))),
+            Ok("ok".to_owned())
+        );
+    }
+
+    #[test]
+    fn operator_error_propagation_missing_sheet_and_unparseable_name_edges() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(1e308))
+            .expect("A1");
+
+        let cases = [
+            ("+A1", CellValue::Number(1e308)),
+            ("+#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("#N/A+1", CellValue::Error(ERR_NA.to_owned())),
+            ("1+#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("A1*10", CellValue::Error(ERR_NUM.to_owned())),
+            ("#N/A^2", CellValue::Error(ERR_NA.to_owned())),
+            ("2^#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("10^400", CellValue::Error(ERR_NUM.to_owned())),
+            ("#N/A&\"x\"", CellValue::Error(ERR_NA.to_owned())),
+            ("\"x\"&#N/A", CellValue::Error(ERR_NA.to_owned())),
+            ("#N/A=1", CellValue::Error(ERR_NA.to_owned())),
+            ("Missing!A1", CellValue::Error(ERR_REF.to_owned())),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+
+        // Unparseable defined name and out-of-bounds sheet index fail cleanly.
+        let mut names = ParsedNames::new();
+        names.insert("broken".to_owned(), None);
+        let overlay = ResultOverlay::new();
+        let broken = parse_formula("broken").expect("parse name ref");
+        assert_eq!(
+            evaluate_to_cell_value(&broken, 0, &workbook, &names, &overlay),
+            CellValue::Error(ERR_VALUE.to_owned())
+        );
+        let cell_ref = parse_formula("A1").expect("parse A1");
+        assert_eq!(
+            evaluate_to_cell_value(&cell_ref, 99, &workbook, &names, &overlay),
+            CellValue::Error(ERR_REF.to_owned())
+        );
+    }
+
+    #[test]
+    fn conditional_info_aggregate_logical_math_and_text_function_error_and_range_edges() {
+        let mut workbook = workbook();
+        workbook
+            .set_cell_value(0, addr("A1"), CellValue::Number(2.0))
+            .expect("A1");
+        workbook
+            .set_cell_value(0, addr("A2"), CellValue::Boolean(true))
+            .expect("A2");
+        workbook
+            .set_cell_value(0, addr("A3"), CellValue::Text("hello".to_owned()))
+            .expect("A3");
+        // A4 left empty.
+        workbook
+            .set_cell_value(0, addr("B1"), CellValue::Number(1e308))
+            .expect("B1");
+        workbook
+            .set_cell_value(0, addr("B2"), CellValue::Number(1e308))
+            .expect("B2");
+        workbook
+            .set_cell_value(0, addr("C1"), CellValue::Error(ERR_NA.to_owned()))
+            .expect("C1");
+
+        let cases = [
+            // Conditional and info edge cases.
+            ("IF()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("IF(FALSE,1,2)", CellValue::Number(2.0)),
+            ("IFERROR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("IFERROR(5,9)", CellValue::Number(5.0)),
+            ("ISERROR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ISERROR(A1)", CellValue::Boolean(false)),
+            ("ISBLANK()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ISBLANK(A4)", CellValue::Boolean(true)),
+            ("ISBLANK(A1)", CellValue::Boolean(false)),
+            ("ISBLANK(A1:A2)", CellValue::Error(ERR_VALUE.to_owned())),
+            // Aggregate edge cases.
+            ("SUM(B1,B2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("PRODUCT()", CellValue::Number(0.0)),
+            ("PRODUCT(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("PRODUCT(B1,2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("AVERAGE(B1,B2)", CellValue::Error(ERR_NUM.to_owned())),
+            ("AVERAGE(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("COUNT(A1:A4)", CellValue::Number(1.0)),
+            ("COUNT(1,\"2\",\"nope\",TRUE,)", CellValue::Number(3.0)),
+            ("COUNT(C1)", CellValue::Number(0.0)),
+            ("COUNT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("COUNTA(A1:A4,A1,A4,7)", CellValue::Number(5.0)),
+            // Logical edge cases over scalars and ranges.
+            ("AND()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("OR()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("AND(A1:A4)", CellValue::Boolean(true)),
+            ("OR(A1:A4)", CellValue::Boolean(true)),
+            ("AND(A3,A4)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("AND(C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("AND(A1:A2,C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("NOT()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("NOT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            // Math edge cases.
+            ("LN(0)", CellValue::Error(ERR_NUM.to_owned())),
+            ("LN(1)", CellValue::Number(0.0)),
+            ("POWER(2)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MOD(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MOD(#N/A,2)", CellValue::Error(ERR_NA.to_owned())),
+            ("MOD(2,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("MOD(1,0)", CellValue::Error(ERR_DIV0.to_owned())),
+            ("MOD(1e308,1e-308)", CellValue::Error(ERR_NUM.to_owned())),
+            ("ROUND(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ROUND(#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("ROUND(1,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("ROUND(1,20)", CellValue::Error(ERR_NUM.to_owned())),
+            ("ROUND(1e308,10)", CellValue::Error(ERR_NUM.to_owned())),
+            // Text and arity edge cases.
+            ("CONCAT(A1:A3)", CellValue::Text("2TRUEhello".to_owned())),
+            ("CONCAT(A1:A2,C1)", CellValue::Error(ERR_NA.to_owned())),
+            ("CONCAT(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEN()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LEN(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LOWER()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LOWER(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("TRIM(\"  a   b  \")", CellValue::Text("a b".to_owned())),
+            ("LEFT(\"abc\")", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LEFT(#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEFT(\"abc\",#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("LEFT(\"abc\",-1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(\"abc\",1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(#N/A,1,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",1,#N/A)", CellValue::Error(ERR_NA.to_owned())),
+            ("MID(\"abc\",0,1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("MID(\"abc\",1,-1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("VALUE()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("TRUE(1)", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ABS()", CellValue::Error(ERR_VALUE.to_owned())),
+            ("ABS(#N/A)", CellValue::Error(ERR_NA.to_owned())),
+        ];
+        for (formula, expected) in cases {
+            assert_eq!(eval(&workbook, 0, formula), expected, "{formula}");
+        }
+    }
+}

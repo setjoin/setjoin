@@ -2,6 +2,11 @@
 use std::collections::BTreeMap;
 
 use crate::archive::{self, Entries};
+use crate::master_package;
+use crate::master_theme::{
+    FontRole, FontScript, Geometry, InheritanceEngine, PlaceholderRef, ResolvedElement, RgbColor,
+    ThemeColorSlot,
+};
 use crate::model::{
     parse_state, ro, section_id_list_ranges, sha256_hex, slide_id_list_children, EditError,
     ObjectId, PresentationSnapshot, PresentationState, ReadOnlyCode, ReadOnlyReason, SaveError,
@@ -584,6 +589,100 @@ impl PresentationDocument {
         self.history.truncate(self.cursor + 1);
         self.history.push(Revision { entries, state });
         self.cursor = self.history.len().saturating_sub(1);
+        Ok(())
+    }
+
+    /// Build the D02 inheritance engine from the current revision's standard
+    /// OOXML parts (themes, masters, layouts, slides and their relationships).
+    pub fn inheritance_engine(&self) -> Result<InheritanceEngine, EditError> {
+        let revision = self.current()?;
+        master_package::extract_engine(&revision.entries)
+    }
+
+    /// Resolve one slide element's effective D02 properties from the current
+    /// persisted OOXML parts.
+    pub fn resolve_slide_element(
+        &self,
+        slide: SlideId,
+        object: ObjectId,
+    ) -> Result<ResolvedElement, EditError> {
+        let engine = self.inheritance_engine()?;
+        engine
+            .resolve_element(slide, object)
+            .map_err(|diagnostic| match diagnostic.code {
+                crate::master_theme::DiagnosticCode::UnknownSlide => EditError::UnknownSlide(slide),
+                crate::master_theme::DiagnosticCode::UnknownElement => {
+                    EditError::UnknownObject { slide, object }
+                }
+                _ => EditError::InvalidEdit(diagnostic.to_string()),
+            })
+    }
+
+    /// Persist one theme color slot in `ppt/theme/themeN.xml`.
+    pub fn set_theme_color(
+        &mut self,
+        theme_part: &str,
+        slot: ThemeColorSlot,
+        color: RgbColor,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_theme_color(&mut entries, theme_part, slot, color)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Persist one major/minor Latin, East Asian or Complex Script font family
+    /// in `ppt/theme/themeN.xml`.
+    pub fn set_theme_font_family(
+        &mut self,
+        theme_part: &str,
+        role: FontRole,
+        script: FontScript,
+        family: &str,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_theme_font_family(&mut entries, theme_part, role, script, family)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Persist a geometry override for one text placeholder in a layout or
+    /// master part (`ppt/slideLayouts/slideLayoutN.xml` or
+    /// `ppt/slideMasters/slideMasterN.xml`).
+    pub fn set_placeholder_geometry(
+        &mut self,
+        part: &str,
+        selector: PlaceholderRef,
+        geometry: Geometry,
+    ) -> Result<(), EditError> {
+        let (mut entries, _, _) = self.editable_parts()?;
+        if master_package::set_placeholder_geometry(&mut entries, part, selector, geometry)? {
+            self.commit(entries)?;
+        }
+        Ok(())
+    }
+
+    /// Reapply a layout to one slide: update its `slideLayout` relationship
+    /// and materialize missing content placeholders as structured empty text
+    /// shapes while preserving every existing slide shape (user text,
+    /// placeholder bindings and local overrides) byte-for-byte. Never creates
+    /// whole-page images or any picture shape.
+    pub fn reapply_layout(
+        &mut self,
+        slide: SlideId,
+        target_layout_part: &str,
+    ) -> Result<(), EditError> {
+        let (mut entries, state, _) = self.editable_parts()?;
+        let slide_state = state
+            .slides
+            .iter()
+            .find(|candidate| candidate.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        if master_package::reapply_layout(&mut entries, slide_state, target_layout_part)? {
+            self.commit(entries)?;
+        }
         Ok(())
     }
 }

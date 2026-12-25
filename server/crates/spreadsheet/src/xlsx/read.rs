@@ -1720,6 +1720,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         sheet_indexed_metadata,
         drop_caches_on_save: false,
         full_calc_on_load,
+        calc: Default::default(),
     })
 }
 
