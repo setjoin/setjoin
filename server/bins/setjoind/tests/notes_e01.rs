@@ -192,8 +192,8 @@ async fn cleanup_e01(
     owner: &tokio_postgres::Client,
     alice: &fixture::Account,
     bob: &fixture::Account,
-    msg_ids: &[i64],
-    quarantine_ids: &[i64],
+    inserted_msgs: &[(i64, i64)],
+    inserted_quarantine: &[(i64, i64, i64)],
     original_toggle: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
@@ -207,19 +207,22 @@ async fn cleanup_e01(
     {
         errors.push(format!("restore feature.notes: {err}"));
     }
-    for qid in quarantine_ids {
+    for (qid, mid, mbid) in inserted_quarantine {
         if let Err(err) = owner
-            .execute("DELETE FROM quarantined_messages WHERE id = $1", &[qid])
+            .execute(
+                "DELETE FROM quarantined_messages WHERE id = $1 AND message_id = $2 AND mailbox_id = $3",
+                &[qid, mid, mbid],
+            )
             .await
         {
             errors.push(format!("delete quarantined_messages({qid}): {err}"));
         }
     }
-    for mid in msg_ids {
+    for (mid, mbid) in inserted_msgs {
         if let Err(err) = owner
             .execute(
-                "DELETE FROM messages WHERE id = $1 AND received_at = $2::text::timestamptz",
-                &[mid, &MAIL_TS],
+                "DELETE FROM messages WHERE id = $1 AND mailbox_id = $2 AND received_at = $3::text::timestamptz",
+                &[mid, mbid, &MAIL_TS],
             )
             .await
         {
@@ -301,8 +304,12 @@ async fn notes_e01_quick_notes_and_zero_copy_mail_refs_end_to_end() {
     let msg1_id: i64 = 998501;
     let msg2_id: i64 = 998502;
     let quar_id: i64 = 998951;
-    let msg_ids = [msg1_id, msg2_id];
-    let quar_ids = [quar_id];
+    let inserted_msgs: Arc<std::sync::Mutex<Vec<(i64, i64)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inserted_quar: Arc<std::sync::Mutex<Vec<(i64, i64, i64)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let msgs_tracker = inserted_msgs.clone();
+    let quar_tracker = inserted_quar.clone();
 
     let result = AssertUnwindSafe(async {
         set_entitlement(&owner, alice.user, "notes", true).await;
@@ -329,6 +336,11 @@ async fn notes_e01_quick_notes_and_zero_copy_mail_refs_end_to_end() {
             )
             .await
             .expect("seed messages");
+        {
+            let mut guard = msgs_tracker.lock().expect("msgs tracker");
+            guard.push((msg1_id, alice.mailbox));
+            guard.push((msg2_id, alice.mailbox));
+        }
 
         // Default-OFF: all 6 E01 routes return 404.
         set_toggle(&owner, false).await;
@@ -512,11 +524,32 @@ async fn notes_e01_quick_notes_and_zero_copy_mail_refs_end_to_end() {
             )
             .await
             .expect("quarantine");
+        {
+            let mut guard = quar_tracker.lock().expect("quar tracker");
+            guard.push((quar_id, msg1_id, alice.mailbox));
+        }
 
         let (st, qlist) = call_json(&route, Method::GET, "/api/notes/quick?category=board", Some(&alice_tok), None, None).await;
         assert_eq!(st, 200, "quick list tombstone: {qlist}");
         assert_eq!(
             qlist["items"][0]["mailRefs"][0],
+            json!({"id": ref1, "state": "inaccessible"})
+        );
+
+        let (st, revoked_page) = call_json(
+            &route,
+            Method::GET,
+            &format!("/api/notes/{page1}"),
+            Some(&alice_tok),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "note readable after source revocation: {revoked_page}");
+        assert_eq!(revoked_page["title"], "Board follow-up");
+        assert_eq!(revoked_page["content"], doc("Draft outline"));
+        assert_eq!(
+            revoked_page["mailRefs"][0],
             json!({"id": ref1, "state": "inaccessible"})
         );
 
@@ -674,8 +707,23 @@ async fn notes_e01_quick_notes_and_zero_copy_mail_refs_end_to_end() {
     .catch_unwind()
     .await;
 
-    let cleanup_errors =
-        cleanup_e01(&owner, &alice, &bob, &msg_ids, &quar_ids, original_toggle).await;
+    let msgs_to_clean = inserted_msgs
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    let quar_to_clean = inserted_quar
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone());
+    let cleanup_errors = cleanup_e01(
+        &owner,
+        &alice,
+        &bob,
+        &msgs_to_clean,
+        &quar_to_clean,
+        original_toggle,
+    )
+    .await;
     match result {
         Ok(()) => {
             assert!(
