@@ -119,7 +119,7 @@
 									<Icon name="Undo2" size={14} />
 								</IconButton>{/if}
 								{#if allows(node, 'delete')}<IconButton label={t('drive.tree.destroy')} size="sm" onclick={() => onDestroy(node)}>
-									<Icon name="X" size={14} />
+									<Icon name="Trash2" size={14} />
 								</IconButton>{/if}
 							{:else}
 								{#if allows(node, 'manage_acl') && node.kind === 'folder' && onManageFolderAdmins}
@@ -231,7 +231,7 @@
 		flex-shrink: 0;
 	}
 
-	@media (max-width: 700px), (hover: none) {
+	@media (max-width: 768px), (hover: none), (pointer: coarse) {
 		.fl-row__actions {
 			visibility: visible;
 		}

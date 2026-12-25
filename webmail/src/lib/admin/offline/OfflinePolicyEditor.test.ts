@@ -446,7 +446,7 @@ describe('OfflinePolicyEditor — authorized draft and user lookup', () => {
     vi.spyOn(client, 'adminUserList')
       .mockResolvedValueOnce(users)
       .mockImplementationOnce((_query, _limit, _offset, signal) => {
-        inFlightSignal = signal;
+        inFlightSignal = signal instanceof AbortSignal ? signal : (signal?.signal ?? undefined);
         return new Promise<typeof users>(() => {});
       });
     const view = render(OfflinePolicyEditor, {
@@ -480,7 +480,7 @@ describe('OfflinePolicyEditor — authorized draft and user lookup', () => {
     vi.spyOn(client, 'adminUserList')
       .mockResolvedValueOnce(users)
       .mockImplementationOnce((_query, _limit, _offset, signal) => {
-        inFlightSignal = signal;
+        inFlightSignal = signal instanceof AbortSignal ? signal : (signal?.signal ?? undefined);
         return new Promise<typeof users>(() => {});
       });
     const view = render(OfflinePolicyEditor, {

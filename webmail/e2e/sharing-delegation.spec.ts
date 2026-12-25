@@ -148,13 +148,16 @@ test.describe('Admin sharing defaults console @admin', () => {
     await expect(oversight).toContainText('Whole domain', { timeout: 10000 });
     await expect(oversight).toContainText('Free-busy');
 
-    // Delete the default from the Defaults tab (ack the DELETE).
+    // Delete the default from the Defaults tab (confirm dialog, then ack DELETE).
     await page.getByRole('tab', { name: 'Defaults' }).click();
+    await page.getByLabel('Delete default').click();
+    const confirmDialog = page.getByRole('dialog', { name: 'Remove sharing rule' });
+    await expect(confirmDialog).toBeVisible({ timeout: 10000 });
     const deleteAck = page.waitForResponse(
       (r) => /\/api\/admin\/sharing\/defaults\/\d+$/.test(r.url()) && r.request().method() === 'DELETE',
       { timeout: 10000 },
     );
-    await page.getByLabel('Delete default').click();
+    await confirmDialog.getByRole('button', { name: 'Confirm removal' }).click();
     expect((await deleteAck).status()).toBe(204);
     createdDefaultId = 0; // deleted in-test
 

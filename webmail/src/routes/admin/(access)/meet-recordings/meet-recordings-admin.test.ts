@@ -3,7 +3,7 @@
 // (the Drive admin page precedent — same perm, same $adminConsoles shape).
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { screen, waitFor } from '@testing-library/svelte/svelte5';
+import { screen, waitFor, fireEvent } from '@testing-library/svelte/svelte5';
 import { jmapSession } from '$lib/stores/session';
 import { t } from '$lib/i18n';
 import MeetRecordingsAdminPage from './+page.svelte';
@@ -107,5 +107,41 @@ describe('Admin Meet recordings page (whole-pipeline review UX #11)', () => {
 		const { container } = await renderWithPerms(['drive.view']);
 		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
 		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+	});
+
+	it('shows the load error instead of the empty state when recordings fail to load', async () => {
+		adminListMeetRecordings.mockRejectedValue(new Error('Could not list recordings'));
+		await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Could not list recordings'));
+		expect(screen.queryByText(t('admin.meetRecordings.empty'))).not.toBeInTheDocument();
+	});
+
+	it('reloads recordings after a load failure via the retry action', async () => {
+		adminListMeetRecordings
+			.mockRejectedValueOnce(new Error('Could not list recordings'))
+			.mockResolvedValueOnce([row()]);
+		await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Could not list recordings'));
+
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+
+		await waitFor(() => expect(screen.getByText('Standup')).toBeInTheDocument());
+		expect(adminListMeetRecordings).toHaveBeenCalledTimes(2);
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(screen.queryByText(t('admin.meetRecordings.empty'))).not.toBeInTheDocument();
+	});
+
+	it('shows the empty state when a retry succeeds with no recordings', async () => {
+		adminListMeetRecordings
+			.mockRejectedValueOnce(new Error('Could not list recordings'))
+			.mockResolvedValueOnce([]);
+		await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Could not list recordings'));
+
+		await fireEvent.click(screen.getByRole('button', { name: /retry|try again/i }));
+
+		await waitFor(() => expect(screen.getByText(t('admin.meetRecordings.empty'))).toBeInTheDocument());
+		expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+		expect(adminListMeetRecordings).toHaveBeenCalledTimes(2);
 	});
 });

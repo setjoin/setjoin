@@ -15,7 +15,7 @@
 <script lang="ts">
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { adminListMeetRecordings, type AdminMeetRecordingRow } from '$lib/admin/client';
-	import { Card, Table, Badge, EmptyState, ListSkeleton } from '$lib/components/ui';
+	import { Button, Card, Table, Badge, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -27,16 +27,26 @@
 	let loading = $state(false);
 	let error = $state('');
 
+	let requestId = 0;
+
 	async function load() {
+		if (!canView) return;
+		const id = ++requestId;
 		loading = true;
+		error = '';
 		try {
-			rows = await adminListMeetRecordings();
-			error = '';
+			const nextRows = await adminListMeetRecordings();
+			if (id === requestId) rows = nextRows;
 		} catch (e) {
-			error = parseError(e).message;
+			if (id === requestId) error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (id === requestId) loading = false;
 		}
+	}
+
+	function retry() {
+		if (loading || !canView) return;
+		void load();
 	}
 
 	// $effect (not onMount): canView resolves from the session's admin
@@ -44,6 +54,11 @@
 	// Drive admin page's own established pattern for this exact race.
 	$effect(() => {
 		if (canView) void load();
+		else {
+			requestId++;
+			rows = [];
+			error = '';
+		}
 	});
 
 	const COLUMNS: TableColumn[] = [
@@ -81,35 +96,40 @@
 		<h1 class="meet-recordings-admin__title">{t('admin.meetRecordings.title')}</h1>
 
 		{#if error}
-			<p class="meet-recordings-admin__error" role="alert">{error}</p>
+			<div class="meet-recordings-admin__error-state">
+				<p class="meet-recordings-admin__error" role="alert">{error}</p>
+				<Button variant="secondary" size="sm" onclick={retry}>{t('common.retry')}</Button>
+			</div>
 		{/if}
 
-		<Card flush={true}>
-			{#if loading}
-				<div class="meet-recordings-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
-			{:else if rows.length === 0}
-				<EmptyState title={t('admin.meetRecordings.empty')} />
-			{:else}
-				{@const tableRows = rows as unknown as Record<string, unknown>[]}
-				<Table columns={COLUMNS} rows={tableRows}>
-					{#snippet cell(row, col)}
-						{@const r = row as unknown as AdminMeetRecordingRow}
-						{@const chip = chipFor(r.state)}
-						{#if col.key === 'meeting'}
-							{r.meetingTitle || t('meet.app.titlePlaceholder')} <span class="meet-recordings-admin__id">#{r.meetingId}</span>
-						{:else if col.key === 'state'}
-							<Badge variant={chip.variant} label={chip.label} />
-						{:else if col.key === 'started'}
-							{formatDateTime(r.startedAt)}
-						{:else if col.key === 'ended'}
-							{r.stoppedAt ? formatDateTime(r.stoppedAt) : '—'}
-						{:else if col.key === 'size'}
-							{r.sizeBytes != null ? formatBytes(r.sizeBytes) : '—'}
-						{/if}
-					{/snippet}
-				</Table>
-			{/if}
-		</Card>
+		{#if loading || !error}
+			<Card flush={true}>
+				{#if loading}
+					<div class="meet-recordings-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
+				{:else if rows.length === 0}
+					<EmptyState title={t('admin.meetRecordings.empty')} />
+				{:else}
+					{@const tableRows = rows as unknown as Record<string, unknown>[]}
+					<Table columns={COLUMNS} rows={tableRows}>
+						{#snippet cell(row, col)}
+							{@const r = row as unknown as AdminMeetRecordingRow}
+							{@const chip = chipFor(r.state)}
+							{#if col.key === 'meeting'}
+								{r.meetingTitle || t('meet.app.titlePlaceholder')} <span class="meet-recordings-admin__id">#{r.meetingId}</span>
+							{:else if col.key === 'state'}
+								<Badge variant={chip.variant} label={chip.label} />
+							{:else if col.key === 'started'}
+								{formatDateTime(r.startedAt)}
+							{:else if col.key === 'ended'}
+								{r.stoppedAt ? formatDateTime(r.stoppedAt) : '—'}
+							{:else if col.key === 'size'}
+								{r.sizeBytes != null ? formatBytes(r.sizeBytes) : '—'}
+							{/if}
+						{/snippet}
+					</Table>
+				{/if}
+			</Card>
+		{/if}
 	</div>
 {/if}
 
@@ -136,6 +156,12 @@
 		padding: var(--space-2);
 		border-radius: var(--radius-sm);
 		margin: 0;
+	}
+	.meet-recordings-admin__error-state {
+		display: flex;
+		flex-direction: column;
+		align-items: flex-start;
+		gap: var(--space-2);
 	}
 	.meet-recordings-admin__loading {
 		display: flex;
