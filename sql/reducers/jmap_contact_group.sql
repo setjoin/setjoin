@@ -60,7 +60,7 @@ BEGIN
     SELECT COALESCE(jsonb_agg(m ORDER BY m->>'displayName'), '[]'::JSONB) INTO v_members
     FROM (
       SELECT jsonb_build_object(
-        'contactId', cm.contact_id::TEXT,
+        'contactId', c.id::TEXT,
         'email',     COALESCE(cm.email, contact_primary_email(c.emails)),
         'displayName', COALESCE(c.display_name, cm.email)
       ) AS m
@@ -70,12 +70,13 @@ BEGIN
         JOIN addressbooks ab ON ab.id = c.addressbook_id AND ab.mailbox_id = p_mailbox_id
       ) ON c.id = cm.contact_id
       WHERE cm.group_id = v_row.id
+        AND (cm.contact_id IS NULL OR c.id IS NOT NULL)
     ) sub;
 
     v_result := v_result || jsonb_build_object(
       'id',          v_row.id::TEXT,
       'name',        v_row.name,
-      'memberCount', (SELECT COUNT(*) FROM contact_group_members WHERE group_id = v_row.id),
+      'memberCount', jsonb_array_length(v_members),
       'members',     v_members
     );
     v_found := v_found || v_row.id::TEXT;

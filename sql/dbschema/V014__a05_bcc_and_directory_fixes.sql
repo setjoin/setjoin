@@ -6,6 +6,14 @@
 -- jmap_contact_group_get() and expand_contact_group().
 -- Zero table, column, index, constraint, or RLS DDL.
 
+DO $preflight$
+BEGIN
+  IF (SELECT pg_catalog.array_agg(version ORDER BY version) FROM public.schema_migrations)
+     IS DISTINCT FROM ARRAY[1,2,3,4,5,6,7,8,9,10,11,12,13] THEN
+    RAISE EXCEPTION 'V014 requires applied schema_migrations prefix [1..13]';
+  END IF;
+END $preflight$;
+
 CREATE OR REPLACE FUNCTION send(
   p_user_id         BIGINT,
   p_mailbox_id      BIGINT,    -- the sending mailbox (personal or shared)
@@ -1228,13 +1236,23 @@ BEGIN
       END IF;
 
       -- Recipients: explicit envelope wins (partitioned against message headers
-      -- so Bcc recipients never leak into To/Cc), else message headers.
-      IF jsonb_typeof(v_sub->'envelope') = 'object'
-         AND jsonb_typeof(v_sub->'envelope'->'rcptTo') = 'array' THEN
+      -- so Bcc recipients never leak into To/Cc). Only absent or null envelope
+      -- falls through to draft headers; malformed non-null envelopes fail closed.
+      IF NOT (v_sub ? 'envelope') OR jsonb_typeof(v_sub->'envelope') = 'null' THEN
+        v_to_addrs := v_msg.to_addrs;
+        v_cc_addrs := v_msg.cc_addrs;
+        v_bcc_addrs := v_msg.bcc_addrs;
+      ELSIF jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'object'
+         OR jsonb_typeof(v_sub->'envelope'->'rcptTo') IS DISTINCT FROM 'array' THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+          jsonb_build_object('type', 'invalidProperties',
+            'description', 'envelope must be an object with a rcptTo array'));
+        CONTINUE;
+      ELSE
         SELECT COALESCE(jsonb_agg(t.elem ORDER BY t.ord), '[]'::JSONB)
         INTO v_to_addrs
         FROM (
-          SELECT elem, ord
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.to_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
           WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
             AND EXISTS (
@@ -1242,12 +1260,13 @@ BEGIN
               FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
               WHERE lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
             )
+          ORDER BY lower(btrim(elem->>'email')), ord
         ) t;
 
         SELECT COALESCE(jsonb_agg(c.elem ORDER BY c.ord), '[]'::JSONB)
         INTO v_cc_addrs
         FROM (
-          SELECT elem, ord
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.cc_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
           WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
             AND EXISTS (
@@ -1260,6 +1279,7 @@ BEGIN
               FROM jsonb_array_elements(v_to_addrs) AS t
               WHERE lower(btrim(t->>'email')) = lower(btrim(elem->>'email'))
             )
+          ORDER BY lower(btrim(elem->>'email')), ord
         ) c;
 
         SELECT COALESCE(jsonb_agg(b.elem ORDER BY b.ord), '[]'::JSONB)
@@ -1280,10 +1300,6 @@ BEGIN
             )
           ORDER BY lower(btrim(elem->>'email')), ord
         ) b;
-      ELSE
-        v_to_addrs := v_msg.to_addrs;
-        v_cc_addrs := v_msg.cc_addrs;
-        v_bcc_addrs := v_msg.bcc_addrs;
       END IF;
       v_webhook_rcpts := COALESCE(v_to_addrs,'[]'::jsonb)
         || COALESCE(v_cc_addrs,'[]'::jsonb) || COALESCE(v_bcc_addrs,'[]'::jsonb);
@@ -1613,7 +1629,7 @@ BEGIN
     SELECT COALESCE(jsonb_agg(m ORDER BY m->>'displayName'), '[]'::JSONB) INTO v_members
     FROM (
       SELECT jsonb_build_object(
-        'contactId', cm.contact_id::TEXT,
+        'contactId', c.id::TEXT,
         'email',     COALESCE(cm.email, contact_primary_email(c.emails)),
         'displayName', COALESCE(c.display_name, cm.email)
       ) AS m
@@ -1623,12 +1639,13 @@ BEGIN
         JOIN addressbooks ab ON ab.id = c.addressbook_id AND ab.mailbox_id = p_mailbox_id
       ) ON c.id = cm.contact_id
       WHERE cm.group_id = v_row.id
+        AND (cm.contact_id IS NULL OR c.id IS NOT NULL)
     ) sub;
 
     v_result := v_result || jsonb_build_object(
       'id',          v_row.id::TEXT,
       'name',        v_row.name,
-      'memberCount', (SELECT COUNT(*) FROM contact_group_members WHERE group_id = v_row.id),
+      'memberCount', jsonb_array_length(v_members),
       'members',     v_members
     );
     v_found := v_found || v_row.id::TEXT;

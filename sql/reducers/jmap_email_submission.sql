@@ -151,13 +151,23 @@ BEGIN
       END IF;
 
       -- Recipients: explicit envelope wins (partitioned against message headers
-      -- so Bcc recipients never leak into To/Cc), else message headers.
-      IF jsonb_typeof(v_sub->'envelope') = 'object'
-         AND jsonb_typeof(v_sub->'envelope'->'rcptTo') = 'array' THEN
+      -- so Bcc recipients never leak into To/Cc). Only absent or null envelope
+      -- falls through to draft headers; malformed non-null envelopes fail closed.
+      IF NOT (v_sub ? 'envelope') OR jsonb_typeof(v_sub->'envelope') = 'null' THEN
+        v_to_addrs := v_msg.to_addrs;
+        v_cc_addrs := v_msg.cc_addrs;
+        v_bcc_addrs := v_msg.bcc_addrs;
+      ELSIF jsonb_typeof(v_sub->'envelope') IS DISTINCT FROM 'object'
+         OR jsonb_typeof(v_sub->'envelope'->'rcptTo') IS DISTINCT FROM 'array' THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
+          jsonb_build_object('type', 'invalidProperties',
+            'description', 'envelope must be an object with a rcptTo array'));
+        CONTINUE;
+      ELSE
         SELECT COALESCE(jsonb_agg(t.elem ORDER BY t.ord), '[]'::JSONB)
         INTO v_to_addrs
         FROM (
-          SELECT elem, ord
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.to_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
           WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
             AND EXISTS (
@@ -165,12 +175,13 @@ BEGIN
               FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
               WHERE lower(btrim(rcpt->>'email')) = lower(btrim(elem->>'email'))
             )
+          ORDER BY lower(btrim(elem->>'email')), ord
         ) t;
 
         SELECT COALESCE(jsonb_agg(c.elem ORDER BY c.ord), '[]'::JSONB)
         INTO v_cc_addrs
         FROM (
-          SELECT elem, ord
+          SELECT DISTINCT ON (lower(btrim(elem->>'email'))) elem, ord
           FROM jsonb_array_elements(COALESCE(v_msg.cc_addrs, '[]'::JSONB)) WITH ORDINALITY AS a(elem, ord)
           WHERE NULLIF(lower(btrim(elem->>'email')), '') IS NOT NULL
             AND EXISTS (
@@ -183,6 +194,7 @@ BEGIN
               FROM jsonb_array_elements(v_to_addrs) AS t
               WHERE lower(btrim(t->>'email')) = lower(btrim(elem->>'email'))
             )
+          ORDER BY lower(btrim(elem->>'email')), ord
         ) c;
 
         SELECT COALESCE(jsonb_agg(b.elem ORDER BY b.ord), '[]'::JSONB)
@@ -203,10 +215,6 @@ BEGIN
             )
           ORDER BY lower(btrim(elem->>'email')), ord
         ) b;
-      ELSE
-        v_to_addrs := v_msg.to_addrs;
-        v_cc_addrs := v_msg.cc_addrs;
-        v_bcc_addrs := v_msg.bcc_addrs;
       END IF;
       v_webhook_rcpts := COALESCE(v_to_addrs,'[]'::jsonb)
         || COALESCE(v_cc_addrs,'[]'::jsonb) || COALESCE(v_bcc_addrs,'[]'::jsonb);
