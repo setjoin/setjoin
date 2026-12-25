@@ -455,6 +455,7 @@ impl DisplayTopology {
         if valid
             && self.session_active
             && self.displays.len() == 2
+            && self.primary.is_some()
             && !self.presenter_confirmation_required
             && self.confirmed_presenter != self.primary
         {
@@ -468,12 +469,14 @@ impl DisplayTopology {
     fn begin_session(&mut self) {
         self.session_active = true;
         self.seen_audience_displays.clear();
-        self.confirmed_presenter =
-            if self.presenter_confirmation_required || self.displays.len() < 2 {
-                None
-            } else {
-                self.primary
-            };
+        self.confirmed_presenter = if !self.presenter_confirmation_required
+            && !self.is_ambiguous_event()
+            && self.displays.len() == 2
+        {
+            self.primary
+        } else {
+            None
+        };
         let confirmed = self.confirmed_presenter;
         for display in &self.displays {
             if Some(*display) != confirmed {

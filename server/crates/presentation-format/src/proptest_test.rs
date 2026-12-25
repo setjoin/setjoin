@@ -480,14 +480,13 @@ proptest! {
                         oracle_audience_displays.insert(audience.id());
                         None
                     }
-                    OutputLayout::Shielded {
-                        reason: ShieldReason::PrimaryDisplaySwapped,
-                    } => None,
-                    OutputLayout::Shielded { .. } => {
-                        controller.display_topology().primary_display()
-                    }
-                    OutputLayout::Inactive => None,
+                    OutputLayout::Shielded { .. } | OutputLayout::Inactive => None,
                 };
+                if oracle_confirmed_presenter.is_none() {
+                    for display in controller.display_topology().attached_displays() {
+                        oracle_audience_displays.insert(display);
+                    }
+                }
             } else if was_presenting && !now_presenting {
                 oracle_confirmed_presenter = None;
                 oracle_audience_displays.clear();

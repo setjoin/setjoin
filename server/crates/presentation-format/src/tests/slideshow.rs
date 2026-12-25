@@ -1899,3 +1899,100 @@ fn p1_primary_detach_unconfirmed_replacement_requires_confirmation() {
         assert_no_canary(&confirmed.audience_frames);
     }
 }
+
+#[test]
+fn p1_pre_session_primary_conflict_never_confirms_presenter() {
+    let mut controller = new_controller();
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: true,
+    });
+    let conflict = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    assert_eq!(conflict.layout, OutputLayout::Inactive);
+    assert!(controller.display_topology().is_ambiguous_event());
+
+    let enter = controller.enter_fullscreen().expect("enter shielded");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(enter.presenter_frames.is_empty());
+    assert_no_canary(&enter.audience_frames);
+
+    let detached = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert_eq!(
+        detached.layout,
+        OutputLayout::SingleScreenAudienceOnly {
+            audience: AudienceDisplay::new(A),
+        }
+    );
+    assert!(detached.presenter_frames.is_empty());
+    assert_no_canary(&detached.audience_frames);
+
+    let reattached = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: false,
+    });
+    assert_eq!(
+        reattached.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(reattached.presenter_frames.is_empty());
+    assert!(reattached
+        .presenter_frames
+        .iter()
+        .all(|frame| frame.destination().id() != A));
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&reattached.audience_frames);
+}
+
+#[test]
+fn p1_three_display_conflict_never_auto_promotes_dual_screen() {
+    let mut controller = new_controller();
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: A,
+        primary: true,
+    });
+    controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: B,
+        primary: false,
+    });
+    let conflict = controller.handle_display_event(DisplayEvent::DisplayAttached {
+        display: P,
+        primary: true,
+    });
+    assert_eq!(conflict.layout, OutputLayout::Inactive);
+    assert!(controller.display_topology().is_ambiguous_event());
+
+    let enter = controller.enter_fullscreen().expect("enter shielded");
+    assert_eq!(
+        enter.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::DisplayAmbiguity,
+        }
+    );
+    assert!(enter.presenter_frames.is_empty());
+    assert_no_canary(&enter.audience_frames);
+
+    let detached = controller.handle_display_event(DisplayEvent::DisplayDetached { display: P });
+    assert_eq!(
+        detached.layout,
+        OutputLayout::Shielded {
+            reason: ShieldReason::PrimaryDisplaySwapped,
+        }
+    );
+    assert!(detached.presenter_frames.is_empty());
+    assert!(controller
+        .display_topology()
+        .is_presenter_confirmation_required());
+    assert_no_canary(&detached.audience_frames);
+}
