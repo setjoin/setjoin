@@ -839,6 +839,42 @@ fn parse_sheet_data(
         }
         rows.insert(row_index, row);
     }
+    // Follower cells inside an imported `t="array" ref="..."` range that carry
+    // no formula of their own are Excel's cached display outputs for the array
+    // formula, not user-authored blockers. Clear their literal values so
+    // recalculating reproduces the live spill instead of a false `#SPILL!`.
+    for (anchor, end_opt) in &array_anchors {
+        let Some(end) = end_opt else {
+            continue;
+        };
+        if *end == *anchor {
+            continue;
+        }
+        let mut empty_rows = Vec::new();
+        for (&row_index, row) in rows.range_mut(anchor.row()..=end.row()) {
+            let mut to_remove = Vec::new();
+            for (&column, cell) in row.cells.range_mut(anchor.column()..=end.column()) {
+                if row_index == anchor.row() && column == anchor.column() {
+                    continue;
+                }
+                if cell.formula.is_none() {
+                    cell.value = CellValue::Empty;
+                    if cell.style.is_none() {
+                        to_remove.push(column);
+                    }
+                }
+            }
+            for column in to_remove {
+                row.cells.remove(&column);
+            }
+            if row.cells.is_empty() && row.open == "<row>" {
+                empty_rows.push(row_index);
+            }
+        }
+        for row_index in empty_rows {
+            rows.remove(&row_index);
+        }
+    }
     let _ = xml;
     Ok((rows, array_anchors))
 }

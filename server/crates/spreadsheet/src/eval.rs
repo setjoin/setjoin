@@ -53,6 +53,7 @@ const ERR_REF: &str = "#REF!";
 const ERR_NAME: &str = "#NAME?";
 const ERR_NA: &str = "#N/A";
 const ERR_NUM: &str = "#NUM!";
+const ERR_SPILL: &str = "#SPILL!";
 const ERR_CALC: &str = "#CALC!";
 /// Internal cycle marker; never accepted by `CellValue` or written to OOXML.
 const ERR_CYCLE: &str = "#CYCLE!";
@@ -1168,6 +1169,9 @@ struct EvalContext<'a> {
     spill_ranges: &'a BTreeMap<(usize, CellAddr), SpillRange>,
     /// Cell currently being evaluated, used for implicit intersection (`@`).
     current_cell: Option<(usize, CellAddr)>,
+    /// Set when an array/range operation overflows the worksheet boundary
+    /// relative to `current_cell` before hitting `MAX_SPILL_CELLS`.
+    boundary_overflow: Option<(u32, u32)>,
     name_stack: Vec<String>,
     /// Memoized defined-name results keyed by calling sheet and lowercased
     /// name. Unqualified references inside a name resolve against the caller
@@ -1475,6 +1479,24 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContex
             Value::Text(output)
         }
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            if let (Value::Text(left_text), Value::Text(right_text)) = (&left, &right) {
+                if !ctx.charge_text(left_text) || !ctx.charge_text(right_text) {
+                    return Value::error(ERR_VALUE);
+                }
+            } else if let Value::Reference(inner) = &left {
+                if let Value::Text(left_text) = inner.as_ref() {
+                    if !ctx.charge_text(left_text) {
+                        return Value::error(ERR_VALUE);
+                    }
+                }
+            }
+            if let Value::Reference(inner) = &right {
+                if let Value::Text(right_text) = inner.as_ref() {
+                    if !ctx.charge_text(right_text) {
+                        return Value::error(ERR_VALUE);
+                    }
+                }
+            }
             match compare_values(left, right) {
                 Ok(ordering) => {
                     let result = match op {
@@ -1587,25 +1609,100 @@ fn evaluate_reference(
     let Some(sheet) = workbook.sheet(target_sheet) else {
         return Value::error(ERR_REF);
     };
+    // Collect overlapping live spill ranges on `target_sheet` so multi-cell
+    // aggregates (`SUM(A1:B2)`, `AVERAGE(A1:B2)`, `COUNTA(A1:B2)`, etc.) see
+    // spilled ghost cells alongside authored entries in row-major order.
+    let overlapping_spills: Vec<&SpillRange> = ctx
+        .spill_ranges
+        .values()
+        .filter(|range| {
+            range.sheet_index == target_sheet
+                && range.anchor.row() <= row_end
+                && range.end.row() >= row_start
+                && range.anchor.column() <= column_end
+                && range.end.column() >= column_start
+        })
+        .collect();
     let mut values = Vec::new();
-    for (row_index, row) in sheet.rows.range(row_start..=row_end) {
-        if !ctx.charge(1) {
-            return Value::error(ERR_VALUE);
-        }
-        for (column, _cell) in row.cells.range(column_start..=column_end) {
-            let Ok(address) = CellAddr::new(*row_index, *column) else {
-                continue;
-            };
-            if !ctx.charge_range_elements(1) {
+    if overlapping_spills.is_empty() {
+        for (row_index, row) in sheet.rows.range(row_start..=row_end) {
+            if !ctx.charge(1) {
                 return Value::error(ERR_VALUE);
             }
-            let value = read_cell_value(workbook, overlay, target_sheet, address);
-            let cost = value_work_units(&value);
-            if !ctx.charge(cost) {
+            for (column, _cell) in row.cells.range(column_start..=column_end) {
+                let Ok(address) = CellAddr::new(*row_index, *column) else {
+                    continue;
+                };
+                if !ctx.charge_range_elements(1) {
+                    return Value::error(ERR_VALUE);
+                }
+                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let cost = value_work_units(&value);
+                if !ctx.charge(cost) {
+                    return Value::error(ERR_VALUE);
+                }
+                values.push(value);
+            }
+        }
+    } else {
+        let mut merged: BTreeMap<(u32, u32), Value> = BTreeMap::new();
+        for (row_index, row) in sheet.rows.range(row_start..=row_end) {
+            if !ctx.charge(1) {
                 return Value::error(ERR_VALUE);
             }
-            values.push(value);
+            for (column, _cell) in row.cells.range(column_start..=column_end) {
+                let Ok(address) = CellAddr::new(*row_index, *column) else {
+                    continue;
+                };
+                if !ctx.charge_range_elements(1) {
+                    return Value::error(ERR_VALUE);
+                }
+                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let cost = value_work_units(&value);
+                if !ctx.charge(cost) {
+                    return Value::error(ERR_VALUE);
+                }
+                merged.insert((*row_index, *column), value);
+            }
         }
+        for range in overlapping_spills {
+            let r_lo = range.anchor.row().max(row_start);
+            let r_hi = range.end.row().min(row_end);
+            let c_lo = range.anchor.column().max(column_start);
+            let c_hi = range.end.column().min(column_end);
+            for r in r_lo..=r_hi {
+                for c in c_lo..=c_hi {
+                    if r == range.anchor.row() && c == range.anchor.column() {
+                        continue;
+                    }
+                    let Ok(address) = CellAddr::new(r, c) else {
+                        continue;
+                    };
+                    if let std::collections::btree_map::Entry::Vacant(slot) = merged.entry((r, c)) {
+                        if !ctx.charge_range_elements(1) {
+                            return Value::error(ERR_VALUE);
+                        }
+                        let value = read_cell_value(workbook, overlay, target_sheet, address);
+                        let cost = value_work_units(&value);
+                        if !ctx.charge(cost) {
+                            return Value::error(ERR_VALUE);
+                        }
+                        slot.insert(value);
+                    } else if let Some(existing) = merged.get(&(r, c)) {
+                        // A ghost cell shadows an explicit styled blank cell.
+                        if matches!(existing, Value::Empty) {
+                            let value = read_cell_value(workbook, overlay, target_sheet, address);
+                            let cost = value_work_units(&value);
+                            if !ctx.charge(cost) {
+                                return Value::error(ERR_VALUE);
+                            }
+                            merged.insert((r, c), value);
+                        }
+                    }
+                }
+            }
+        }
+        values.extend(merged.into_values());
     }
     Value::RangeRef {
         origin: RangeOrigin {
@@ -1623,12 +1720,39 @@ fn is_array_like(value: &Value) -> bool {
     matches!(value, Value::Array { .. } | Value::RangeRef { .. })
 }
 
+fn check_shape_boundary(rows: u32, cols: u32, ctx: &mut EvalContext<'_>) -> bool {
+    let Some((_, anchor)) = ctx.current_cell else {
+        return false;
+    };
+    if rows == 0 || cols == 0 || (rows == 1 && cols == 1) {
+        return false;
+    }
+    let fits_row = anchor
+        .row()
+        .checked_add(rows - 1)
+        .is_some_and(|r| r <= CellAddr::MAX_ROW);
+    let fits_col = anchor
+        .column()
+        .checked_add(cols - 1)
+        .is_some_and(|c| c <= CellAddr::MAX_COLUMN);
+    if !fits_row || !fits_col {
+        ctx.boundary_overflow = Some((rows, cols));
+        return true;
+    }
+    false
+}
+
 fn materialize_origin_dense(
     origin: RangeOrigin,
     ctx: &mut EvalContext<'_>,
 ) -> std::result::Result<(usize, usize, Vec<Value>), Value> {
-    let rows = (origin.row_end - origin.row_start + 1) as usize;
-    let cols = (origin.column_end - origin.column_start + 1) as usize;
+    let rows_u32 = origin.row_end - origin.row_start + 1;
+    let cols_u32 = origin.column_end - origin.column_start + 1;
+    if check_shape_boundary(rows_u32, cols_u32, ctx) {
+        return Err(Value::error(ERR_SPILL));
+    }
+    let rows = rows_u32 as usize;
+    let cols = cols_u32 as usize;
     let total = rows.saturating_mul(cols);
     if total > MAX_SPILL_CELLS {
         return Err(Value::error(ERR_VALUE));
@@ -1742,6 +1866,13 @@ fn evaluate_binary_or_array(
     }
     let out_rows = lr.max(rr);
     let out_cols = lc.max(rc);
+    if check_shape_boundary(
+        u32::try_from(out_rows).unwrap_or(u32::MAX),
+        u32::try_from(out_cols).unwrap_or(u32::MAX),
+        ctx,
+    ) {
+        return Value::error(ERR_SPILL);
+    }
     let total = out_rows.saturating_mul(out_cols);
     if total > MAX_SPILL_CELLS {
         return Value::error(ERR_VALUE);
@@ -1773,6 +1904,12 @@ fn evaluate_binary_or_array(
                 out.push(Value::error(ERR_NA));
                 continue;
             };
+            // Charge operand work units BEFORE cloning/coercing so wide text
+            // broadcasts (e.g. `=A1=C1:YZ100`) fail closed without heap churn.
+            let operand_cost = value_work_units(&lv[li]).saturating_add(value_work_units(&rv[ri]));
+            if !ctx.charge(operand_cost) {
+                return Value::error(ERR_VALUE);
+            }
             let res = evaluate_binary(op, lv[li].clone(), rv[ri].clone(), ctx);
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
@@ -1857,7 +1994,20 @@ fn evaluate_spill_ref(
     if !ctx.charge(cost) {
         return Value::error(ERR_VALUE);
     }
-    Value::Reference(Box::new(value))
+    if contains_cycle_error(&value) {
+        return Value::error(ERR_CYCLE);
+    }
+    let is_formula_anchor = ctx
+        .workbook
+        .cell(target_sheet, anchor)
+        .is_some_and(|cell| cell.formula.is_some());
+    if is_formula_anchor {
+        if let Value::Error(lit) = &value {
+            return Value::Error(lit.clone());
+        }
+    }
+    // Excel returns `#REF!` when `#` is applied to a non-spilling cell.
+    Value::error(ERR_REF)
 }
 
 fn intersect_origin_with_caller(
@@ -2835,6 +2985,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
         overlay,
         spill_ranges: &empty_spills,
         current_cell: None,
+        boundary_overflow: None,
         name_stack: Vec::new(),
         name_cache: BTreeMap::new(),
         budget,
@@ -2866,6 +3017,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
         overlay,
         spill_ranges,
         current_cell: Some((sheet_index, anchor)),
+        boundary_overflow: None,
         name_stack: Vec::new(),
         name_cache: BTreeMap::new(),
         budget,
@@ -2873,6 +3025,9 @@ pub(crate) fn evaluate_for_spill_with_budget(
         cycle_hits: 0,
     };
     let value = evaluate_expr(expr, sheet_index, &mut ctx, 0);
+    if let Some((rows, cols)) = ctx.boundary_overflow {
+        return EvalOutput::BoundaryOverflow { rows, cols };
+    }
     if ctx.truncated {
         return EvalOutput::Scalar(CellValue::Error(ERR_VALUE.to_owned()));
     }

@@ -1342,21 +1342,26 @@ impl Workbook {
     /// result.
     pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
         self.ensure_sheet_index(sheet_index)?;
+        let clean = self.calc.has_calculated
+            && self.calc.dirty_cells.is_empty()
+            && self.calc.dirty_names.is_empty()
+            && !self.calc.dirty_all;
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
                 if !cell.value.is_empty() {
                     return Ok(cell.value.clone());
                 }
-                if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
-                    return Ok(ghost.clone());
-                }
-                if self.calc.has_calculated {
+                if clean {
+                    if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+                        return Ok(ghost.clone());
+                    }
                     return Ok(CellValue::Empty);
                 }
             }
-        } else if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
-            return Ok(ghost.clone());
-        } else if self.calc.has_calculated {
+        } else if clean {
+            if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
+                return Ok(ghost.clone());
+            }
             return Ok(CellValue::Empty);
         }
         let has_formulas = self
@@ -1428,18 +1433,22 @@ impl Workbook {
         self.calc.spill.ghost_values.get(&(sheet_index, addr))
     }
 
-    /// Effective display/computed value of a cell: live ghost value for spilled
-    /// cells, cached computed result for formula anchors, or literal value.
+    /// Effective display/computed value of a cell: cached computed result for
+    /// formula anchors, non-empty literal value for authored cells, live ghost
+    /// value for spilled cells, or the explicit blank value.
     pub fn effective_value(&self, sheet_index: usize, addr: CellAddr) -> Option<&CellValue> {
+        if let Some(cell) = self.cell(sheet_index, addr) {
+            if cell.formula.is_some() {
+                return cell.cached.as_ref();
+            }
+            if !cell.value.is_empty() {
+                return Some(&cell.value);
+            }
+        }
         if let Some(ghost) = self.calc.spill.ghost_values.get(&(sheet_index, addr)) {
             return Some(ghost);
         }
-        let cell = self.cell(sheet_index, addr)?;
-        if cell.formula.is_some() {
-            cell.cached.as_ref()
-        } else {
-            Some(&cell.value)
-        }
+        self.cell(sheet_index, addr).map(|cell| &cell.value)
     }
 
     /// True when `addr` is marked as an explicit dynamic array (`t="array"`)

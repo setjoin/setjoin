@@ -789,11 +789,16 @@ Run the same crate commands listed under Verification.
   `<f t="array" ref="A1:B2">`, blocked anchors write `<f t="array" ref="A1">`,
   and explicit `array_anchors` preserve `t="array"` metadata. Cached `<v>`
   values remain untrusted file caches (`has_calculated` starts `false` on
-  open); reopening and recalculating reproduces identical live spill ranges,
-  ghost values, `#SPILL!` diagnostics and `A1#` dependents. External/3D/
-  structured dynamic array formulas, `shared`/`dataTable` formulas, range
-  spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array formulas and
-  non-anchor `ref` ranges return `Error::Unsupported`.
+  open); when opening a package whose `<f t="array" ref="A1:B2">` contains
+  formula-less follower cells inside `ref`, those follower literals are
+  cleared as cached outputs rather than treated as user-authored blockers
+  (cells carrying their own `<f>` formula or lying outside any imported `ref`
+  remain blockers). Reopening and recalculating reproduces identical live spill
+  ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
+  cells referenced with `#` return `#REF!` (blocked formula anchors propagate
+  `#SPILL!`). External/3D/structured dynamic array formulas, `shared`/
+  `dataTable` formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref`
+  on non-array formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
 ## Unverified and next owners
 
