@@ -1458,14 +1458,15 @@ fn try_parse_canonical_reveal_alternate_content(
     if !is_el(choice, MC_NS, "Choice")
         || !is_only_known_attrs(choice, &[("Requires", None)])
         || choice.attribute("Requires") != Some("p14")
+        || choice.lookup_namespace_uri(Some("p14")) != Some(P14_NS)
     {
         return None;
     }
     if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
         return None;
     }
-    let choice_trans = element_children(choice)[0];
-    let fallback_trans = element_children(fallback)[0];
+    let choice_trans = element_children(choice).first().copied()?;
+    let fallback_trans = element_children(fallback).first().copied()?;
 
     let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
     let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {

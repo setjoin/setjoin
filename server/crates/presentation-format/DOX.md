@@ -340,18 +340,21 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `evaluate_transition_keyframes(effect)` (`[0.0, 0.5, 1.0]`) produce a pure,
   `NaN`/range-clamped `TransitionFrameDescriptor` (`outgoing`, `incoming`,
   `black_backdrop_opacity`, `uses_pattern_mask`, `pattern_param`, tagged
-  `TransitionLayerKind::SlideTransition`). Smooth `Fade` uses source-over
-  compositing (`outgoing.opacity == 1.0`, `incoming.opacity == t`) to avoid
-  midpoint darkening. Occlusion invariants hold across
+  `TransitionLayerKind::SlideTransition`). Smooth `Fade` and non-black
+  `Reveal` use source-over compositing (`outgoing.opacity == 1.0`,
+  `incoming.opacity == t`) to avoid midpoint darkening. Occlusion invariants hold across
   every direction: `Cover` moves incoming over stationary outgoing
   (`incoming.z_index > outgoing.z_index`); `Uncover` (`p:pull`) moves
   outgoing off revealing stationary incoming
   (`outgoing.z_index > incoming.z_index`); `Push` translates both slides with
   an exact unit non-overlapping seam; `Wipe` and `Split` animate `clip_rect`
   on stationary slides (`Split Out` expands incoming from center, `Split In`
-  shrinks outgoing toward center); `Fade(thru_blk=true)`,
-  `Cut(thru_blk=true)` and `Reveal(thru_blk=true)` hit
-  `black_backdrop_opacity == 1.0` with both slides hidden at `t = 0.5`.
+  shrinks outgoing toward center); `Fade(thru_blk=true)` and
+  `Reveal(thru_blk=true)` keep an opaque `black_backdrop_opacity == 1.0` base
+  underneath while fading outgoing down and incoming up (total composited
+  opacity always `1.0`, both slides hidden at `t = 0.5`), and
+  `Cut(thru_blk=true)` flashes `black_backdrop_opacity == 1.0` with both
+  slides hidden at `t = 0.5`.
   `TransitionTimeline::frame_descriptor` and
   `SlideshowController::current_transition_frame` (returns `None` when not
   presenting or `Idle`) expose read-only descriptors

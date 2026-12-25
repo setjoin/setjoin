@@ -310,6 +310,9 @@ fn reveal_alternate_content_compatibility_emits_and_reopens_verbatim() {
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:circle/></p:transition></mc:Fallback></mc:AlternateContent>"
         ),
         format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"urn:other\" Requires=\"p14\"><p:transition><p14:reveal xmlns:p14=\"{P14_NS}\" dir=\"l\" thruBlk=\"0\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
+        ),
+        format!(
             "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\"><p:transition><p14:reveal dir=\"r\" thruBlk=\"1\"/></p:transition></mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"
         ),
     ];
@@ -551,25 +554,21 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
     let [fb_s, fb_m, fb_e] =
         evaluate_transition_keyframes(&TransitionEffect::Fade { thru_blk: true });
     assert_approx(fb_s.outgoing.opacity, 1.0, "fade blk start out");
-    assert_eq!(fb_s.black_backdrop_opacity, 0.0);
-    assert_approx(
-        evaluate_transition_frame(&TransitionEffect::Fade { thru_blk: true }, 0.25)
-            .black_backdrop_opacity,
-        0.5,
-        "fade blk q1",
-    );
+    assert_approx(fb_s.black_backdrop_opacity, 1.0, "fade blk start black");
+    let fb_q1 = evaluate_transition_frame(&TransitionEffect::Fade { thru_blk: true }, 0.25);
+    assert_approx(fb_q1.outgoing.opacity, 0.5, "fade blk q1 out");
+    assert_approx(fb_q1.incoming.opacity, 0.0, "fade blk q1 in");
+    assert_approx(fb_q1.black_backdrop_opacity, 1.0, "fade blk q1 black");
     assert_approx(fb_m.outgoing.opacity, 0.0, "fade blk mid out");
     assert_approx(fb_m.incoming.opacity, 0.0, "fade blk mid in");
     assert!(!fb_m.outgoing.visible && !fb_m.incoming.visible);
     assert_approx(fb_m.black_backdrop_opacity, 1.0, "fade blk mid black");
-    assert_approx(
-        evaluate_transition_frame(&TransitionEffect::Fade { thru_blk: true }, 0.75)
-            .black_backdrop_opacity,
-        0.5,
-        "fade blk q3",
-    );
+    let fb_q3 = evaluate_transition_frame(&TransitionEffect::Fade { thru_blk: true }, 0.75);
+    assert_approx(fb_q3.outgoing.opacity, 0.0, "fade blk q3 out");
+    assert_approx(fb_q3.incoming.opacity, 0.5, "fade blk q3 in");
+    assert_approx(fb_q3.black_backdrop_opacity, 1.0, "fade blk q3 black");
     assert_approx(fb_e.incoming.opacity, 1.0, "fade blk end in");
-    assert_eq!(fb_e.black_backdrop_opacity, 0.0);
+    assert_approx(fb_e.black_backdrop_opacity, 1.0, "fade blk end black");
 
     let [c_s, c_m, c_e] = evaluate_transition_keyframes(&TransitionEffect::Cut { thru_blk: false });
     assert!(c_s.outgoing.visible && !c_s.incoming.visible);
@@ -590,19 +589,20 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
         });
         assert_eq!(r_m.black_backdrop_opacity, 0.0);
         assert_approx(r_s.outgoing.opacity, 1.0, "reveal start out");
-        assert_approx(r_m.outgoing.opacity, 0.5, "reveal mid out");
+        assert_approx(r_m.outgoing.opacity, 1.0, "reveal mid out");
         assert_approx(r_m.incoming.opacity, 0.5, "reveal mid in");
+        assert!(r_m.outgoing.visible && r_m.incoming.visible);
         assert_approx(r_e.incoming.opacity, 1.0, "reveal end in");
 
         let [rb_s, rb_m, rb_e] = evaluate_transition_keyframes(&TransitionEffect::Reveal {
             dir,
             thru_blk: true,
         });
-        assert_eq!(rb_s.black_backdrop_opacity, 0.0);
+        assert_approx(rb_s.black_backdrop_opacity, 1.0, "reveal blk start black");
         assert_approx(rb_m.black_backdrop_opacity, 1.0, "reveal blk mid");
         assert_approx(rb_m.outgoing.opacity, 0.0, "reveal blk mid out");
         assert_approx(rb_m.incoming.opacity, 0.0, "reveal blk mid in");
-        assert_eq!(rb_e.black_backdrop_opacity, 0.0);
+        assert_approx(rb_e.black_backdrop_opacity, 1.0, "reveal blk end black");
         assert_approx(rb_e.incoming.opacity, 1.0, "reveal blk end in");
         let q1 = evaluate_transition_frame(
             &TransitionEffect::Reveal {
@@ -620,8 +620,10 @@ fn keyframes_verify_occlusion_seam_clip_and_black_frame_invariants() {
         );
         assert_approx(q1.outgoing.opacity, 0.5, "reveal blk q1 out");
         assert_approx(q1.incoming.opacity, 0.0, "reveal blk q1 in");
+        assert_approx(q1.black_backdrop_opacity, 1.0, "reveal blk q1 black");
         assert_approx(q3.outgoing.opacity, 0.0, "reveal blk q3 out");
         assert_approx(q3.incoming.opacity, 0.5, "reveal blk q3 in");
+        assert_approx(q3.black_backdrop_opacity, 1.0, "reveal blk q3 black");
         assert!(q1.outgoing.offset_x != 0.0);
         assert!(q3.incoming.offset_x != 0.0);
     }
@@ -794,7 +796,7 @@ fn timeline_and_controller_expose_read_only_frame_descriptors_without_notes_leak
     let start_frame = ctrl.current_transition_frame().expect("start frame");
     assert_eq!(start_frame.progress, 0.0);
     assert_approx(start_frame.outgoing.opacity, 1.0, "ctrl start out");
-    assert_approx(start_frame.black_backdrop_opacity, 0.0, "ctrl start blk");
+    assert_approx(start_frame.black_backdrop_opacity, 1.0, "ctrl start blk");
 
     // Advance 500ms -> exact midpoint through black.
     let mid_tick = ctrl.tick(Duration::from_millis(500));
@@ -816,7 +818,7 @@ fn timeline_and_controller_expose_read_only_frame_descriptors_without_notes_leak
     let end_frame = ctrl.current_transition_frame().expect("end frame");
     assert_approx(end_frame.progress, 1.0, "ctrl end progress");
     assert_approx(end_frame.incoming.opacity, 1.0, "ctrl end in");
-    assert_approx(end_frame.black_backdrop_opacity, 0.0, "ctrl end blk");
+    assert_approx(end_frame.black_backdrop_opacity, 1.0, "ctrl end blk");
 
     // Cancelling an active transition returns timeline to Idle ->
     // `current_transition_frame()` MUST return `None` (never stale t=0.0).

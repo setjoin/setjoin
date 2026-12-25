@@ -194,17 +194,20 @@ fn cross_fade_layers(t: f64) -> (SlideLayerFrame, SlideLayerFrame, f64) {
 }
 
 fn fade_through_black_layers(t: f64) -> (SlideLayerFrame, SlideLayerFrame, f64) {
+    // Keep the solid black backdrop opaque underneath (`1.0`) so composited
+    // opacity stays `1.0` throughout (no partial-alpha backdrop bleed at
+    // `t = 0.25` / `0.75`).
     if t <= 0.5 {
         let local = t * 2.0;
         let out_opacity = 1.0 - local;
         let outgoing = SlideLayerFrame::stationary(out_opacity > 0.0, out_opacity, 0);
         let incoming = SlideLayerFrame::hidden(1);
-        (outgoing, incoming, local)
+        (outgoing, incoming, 1.0)
     } else {
         let local = (t - 0.5) * 2.0;
         let outgoing = SlideLayerFrame::hidden(0);
         let incoming = SlideLayerFrame::stationary(local > 0.0, local, 1);
-        (outgoing, incoming, 1.0 - local)
+        (outgoing, incoming, 1.0)
     }
 }
 
@@ -460,9 +463,12 @@ pub fn evaluate_transition_frame(
         TransitionEffect::Reveal { dir, thru_blk } => {
             let dx = reveal_sign(*dir);
             if !*thru_blk {
+                // Source-over compositing: keep outgoing fully opaque underneath
+                // while ramping incoming opacity `0.0 -> 1.0` so total opacity
+                // never drops to 0.75 at midpoint.
                 let outgoing = SlideLayerFrame {
                     visible: t < 1.0,
-                    opacity: 1.0 - t,
+                    opacity: 1.0,
                     offset_x: norm_zero(dx * REVEAL_DRIFT * t),
                     offset_y: 0.0,
                     clip_rect: NormalizedRect::FULL,
@@ -489,7 +495,7 @@ pub fn evaluate_transition_frame(
                     z_index: 0,
                 };
                 let incoming = SlideLayerFrame::hidden(1);
-                (outgoing, incoming, local)
+                (outgoing, incoming, 1.0)
             } else {
                 let local = (t - 0.5) * 2.0;
                 let outgoing = SlideLayerFrame::hidden(0);
@@ -501,7 +507,7 @@ pub fn evaluate_transition_frame(
                     clip_rect: NormalizedRect::FULL,
                     z_index: 1,
                 };
-                (outgoing, incoming, 1.0 - local)
+                (outgoing, incoming, 1.0)
             }
         }
         TransitionEffect::Dissolve
