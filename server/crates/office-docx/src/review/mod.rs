@@ -37,28 +37,37 @@
 //! * OOXML fragments are canonical and deterministic: XML escaping is applied
 //!   to text and attributes, `w:ins`/`w:del` wrappers are nested from validated
 //!   ranges and carry `w:id`/`w:author`/`w:date`, root comments emit
-//!   `w:commentRangeStart`/`w:commentRangeEnd` plus a `w:commentReference` run,
-//!   and parsing rejects malformed XML, unknown elements/attributes, duplicate
-//!   ids, missing/extra markers or references, reply markers, empty revisions,
-//!   and non-laminar annotations instead of silently dropping revisions.
-//!   Parsing and serialization also enforce a maximum `w:ins`/`w:del` nesting
-//!   depth of 64, returning [`ReviewError::RevisionNestingTooDeep`] instead of
-//!   overflowing the stack.
+//!   `w:commentRangeStart`/`w:commentRangeEnd`, and every comment including
+//!   threaded replies emits a `w:commentReference` run anchored after its
+//!   thread root's range end. Parsing rejects malformed XML, unknown
+//!   elements/attributes, duplicate ids, missing/extra markers or references,
+//!   reply markers, empty revisions, and non-laminar annotations instead of
+//!   silently dropping revisions. Parsing and serialization also enforce a
+//!   maximum `w:ins`/`w:del` nesting depth of 64, returning
+//!   [`ReviewError::RevisionNestingTooDeep`] instead of overflowing the stack.
 //! * Comment threading and resolved state use the standard MS-DOCX extension:
 //!   each comment's final `<w:p>` carries `w14:paraId` (namespace
 //!   `http://schemas.microsoft.com/office/word/2010/wordml`), and a separate
 //!   `<w15:commentsEx>` fragment (namespace
 //!   `http://schemas.microsoft.com/office/word/2012/wordml`) carries
 //!   `w15:commentEx` entries with `w15:paraId`, optional `w15:paraIdParent`,
-//!   and `w15:done="1"|"0"`. Non-standard `w:parent`/`w:resolved` attributes on
-//!   `w:comment` are rejected, and `commentsEx` paraIds, parents and done
-//!   values are validated fail-closed.
+//!   and optional `w15:done="1"|"0"` (defaulting to `0`). ParaIds are non-zero
+//!   31-bit values in `0x00000001..=0x7FFFFFFF`; comment ids outside
+//!   `1..=0x7FFFFFFF` fail closed at serialization, and parsing rejects zero,
+//!   high-bit or malformed paraIds. Non-standard `w:parent`/`w:resolved`
+//!   attributes on `w:comment` are rejected, and `commentsEx` paraIds, parents
+//!   and done values are validated fail-closed.
 //! * Formatting changes carry the previous canonical inner `w:rPr`/`w:pPr`
 //!   snapshot in `w:rPrChange`/`w:pPrChange`; accepting keeps the current
-//!   formatting, rejecting restores the previous snapshot.
+//!   formatting, rejecting restores the previous snapshot. A logical format
+//!   revision split across comment markers or `w:ins`/`w:del` boundaries emits
+//!   a fresh unique auxiliary `w:id` per continuation run and re-merges those
+//!   segments on parse. Property snapshots enforce a 32-level nesting bound and
+//!   a 64 KiB canonical byte cap.
 //! * Move revisions pair `w:moveFrom`/`w:moveTo` with matching
 //!   `w:moveFromRangeStart`/`End` and `w:moveToRangeStart`/`End` markers by
-//!   `w:name`; accepting keeps the destination and removes the source,
+//!   `w:name`; `w:moveFrom` uses `w:t` (not `w:delText`, which belongs only to
+//!   `w:del`); accepting keeps the destination and removes the source,
 //!   rejecting keeps the source and removes the destination. Unpaired ranges
 //!   fail closed.
 

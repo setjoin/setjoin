@@ -62,12 +62,9 @@ struct MoveTrack {
 #[derive(Debug)]
 struct FormatTrack {
     paragraph: usize,
-    last_order: usize,
     first_char: usize,
     last_char: usize,
     properties: String,
-    insertions: BTreeSet<RevisionId>,
-    deletions: BTreeSet<RevisionId>,
 }
 
 #[derive(Debug, Default)]
@@ -346,6 +343,10 @@ impl ReviewDocument {
             .chain(inherited_deletions.iter())
             .copied()
             .collect();
+        let inherited_formats: BTreeSet<RevisionId> = match (&previous_formats, &next_formats) {
+            (Some(previous), Some(next)) => previous.intersection(next).copied().collect(),
+            _ => BTreeSet::new(),
+        };
         for enclosing in &shared_annotations {
             let Some(revision) = self.revisions.get(enclosing) else {
                 return Err(ReviewError::RevisionNotFound(*enclosing));
@@ -359,18 +360,17 @@ impl ReviewDocument {
                 });
             }
         }
-        if let (Some(previous), Some(next)) = (&previous_formats, &next_formats) {
-            let shared_formats: BTreeSet<RevisionId> =
-                previous.intersection(next).copied().collect();
-            for enclosing in shared_formats {
-                if let Some(revision) = self.revisions.get(&enclosing) {
-                    if revision.kind() == RevisionKind::FormatChange {
-                        return Err(ReviewError::OverlappingRevisions {
-                            first: enclosing.min(id),
-                            second: enclosing.max(id),
-                        });
-                    }
-                }
+        for enclosing in &inherited_formats {
+            let Some(revision) = self.revisions.get(enclosing) else {
+                return Err(ReviewError::RevisionNotFound(*enclosing));
+            };
+            if !matches!(revision.kind(), RevisionKind::FormatChange)
+                || revision.author() != attribution.author()
+            {
+                return Err(ReviewError::OverlappingRevisions {
+                    first: (*enclosing).min(id),
+                    second: (*enclosing).max(id),
+                });
             }
         }
         let inherited_properties = previous_props.or(next_props).unwrap_or_default();
@@ -383,7 +383,7 @@ impl ReviewDocument {
                 ch,
                 insertions: insertions.clone(),
                 deletions: deletions.clone(),
-                formats: BTreeSet::new(),
+                formats: inherited_formats.clone(),
                 properties: inherited_properties.clone(),
             })
             .collect();
@@ -1627,8 +1627,8 @@ impl ReviewDocument {
         self.validate()?;
         Ok(OoxmlFragments {
             document_xml: super::ooxml::serialize_document(self)?,
-            comments_xml: super::ooxml::serialize_comments(self),
-            comments_extended_xml: super::ooxml::serialize_comments_extended(self),
+            comments_xml: super::ooxml::serialize_comments(self)?,
+            comments_extended_xml: super::ooxml::serialize_comments_extended(self)?,
         })
     }
 
@@ -1840,11 +1840,8 @@ impl ReviewDocument {
                                 &mut format_tracks,
                                 *id,
                                 paragraph_index,
-                                order,
                                 char_index,
                                 properties,
-                                insertions,
-                                deletions,
                             )?;
                         }
                         char_index += 1;
@@ -2064,19 +2061,15 @@ fn update_move_track(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_format_track(
     tracks: &mut BTreeMap<RevisionId, FormatTrack>,
     id: RevisionId,
     paragraph: usize,
-    order: usize,
     char_index: usize,
     properties: &str,
-    insertions: &BTreeSet<RevisionId>,
-    deletions: &BTreeSet<RevisionId>,
 ) -> Result<(), ReviewError> {
     if let Some(track) = tracks.get_mut(&id) {
-        if track.paragraph != paragraph || track.last_order.checked_add(1) != Some(order) {
+        if track.paragraph != paragraph || track.last_char.checked_add(1) != Some(char_index) {
             return Err(ReviewError::InvalidFormatting(format!(
                 "run formatting change {id} must cover one contiguous run"
             )));
@@ -2086,34 +2079,15 @@ fn update_format_track(
                 "run formatting change {id} has mixed run properties"
             )));
         }
-        if &track.insertions != insertions || &track.deletions != deletions {
-            let mut other = id;
-            if let Some(candidate) = track
-                .insertions
-                .symmetric_difference(insertions)
-                .chain(track.deletions.symmetric_difference(deletions))
-                .next()
-            {
-                other = *candidate;
-            }
-            return Err(ReviewError::OverlappingRevisions {
-                first: id.min(other),
-                second: id.max(other),
-            });
-        }
-        track.last_order = order;
         track.last_char = char_index;
     } else {
         tracks.insert(
             id,
             FormatTrack {
                 paragraph,
-                last_order: order,
                 first_char: char_index,
                 last_char: char_index,
                 properties: properties.to_string(),
-                insertions: insertions.clone(),
-                deletions: deletions.clone(),
             },
         );
     }

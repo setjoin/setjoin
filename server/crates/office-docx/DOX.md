@@ -159,12 +159,17 @@ or any runtime.
   (`http://schemas.microsoft.com/office/word/2010/wordml`), and a separate
   `<w15:commentsEx>` fragment (`word/commentsExtended.xml` equivalent,
   namespace `http://schemas.microsoft.com/office/word/2012/wordml`) carries
-  `<w15:commentEx w15:paraId="..." [w15:paraIdParent="..."] w15:done="1"|"0"/>`.
+  `<w15:commentEx w15:paraId="..." [w15:paraIdParent="..."] [w15:done="1"|"0"]/>`
+  (`w15:done` defaults to `0`). ParaIds are non-zero 31-bit values in
+  `0x00000001..=0x7FFFFFFF` derived from comment ids; ids outside that range
+  fail closed at serialization.
   Non-standard `w:parent`/`w:resolved` attributes on `w:comment` are rejected
-  fail-closed (`ReviewError::NonStandardCommentAttribute`). Parsing rejects
-  malformed `w14:paraId` values, duplicate `paraId`s, `w15:commentEx` entries
-  naming unknown comments, dangling `w15:paraIdParent` references, and missing
-  or invalid `w15:done` values.
+  fail-closed (`ReviewError::NonStandardCommentAttribute`). Every comment
+  including threaded replies emits a `w:commentReference` run anchored after
+  its thread root's range end, and parsing requires exactly one such reference
+  per comment. Parsing rejects malformed, zero or high-bit `w14:paraId` values,
+  duplicate `paraId`s, `w15:commentEx` entries naming unknown comments,
+  dangling `w15:paraIdParent` references, and invalid `w15:done` values.
 - All four tracked-change kinds carry revision ids, author and UTC timestamp
   attribution: insertions (`w:ins`), deletions (`w:del`), formatting changes
   (`w:rPrChange`/`w:pPrChange`), and moves (`w:moveFrom`/`w:moveTo` with
@@ -185,12 +190,19 @@ or any runtime.
   changes require uniform properties over one contiguous run; paragraph-level
   changes target one paragraph. Malformed `w:rPrChange`/`w:pPrChange` markup,
   invalid snapshots, mixed properties and overlapping formatting changes fail
-  closed.
+  closed. A logical run format revision split across comment markers or
+  nested `w:ins`/`w:del` boundaries emits a fresh unique deterministic auxiliary
+  `w:id` on each continuation run and re-merges the segments on parse so
+  accept/reject still targets one logical revision. Formatting property
+  snapshots enforce a 32-level nesting bound and a 64 KiB canonical output cap
+  instead of recursing or amplifying memory without bound.
 - Move revisions preserve source and destination ranges and moved text, with
   distinct deterministic OOXML annotation ids for the paired `w:moveFrom` /
   `w:moveTo` elements and their range markers. Accepting keeps the destination
   and removes the source; rejecting keeps the source and removes the
-  destination. Unpaired or mismatched move ranges, duplicate move range ids,
+  destination. `w:moveFrom` uses `w:t` per ECMA-376 (never `w:delText`, which
+  belongs only to `w:del`). Unpaired or mismatched move ranges, duplicate move
+  range ids,
   duplicate revision ids, attribution mismatches and source/destination text
   mismatches fail closed (`ReviewError::UnpairedMoveRange`,
   `DuplicateMoveRangeId`, `MoveAttributionMismatch`, `MoveTextMismatch`).
@@ -205,7 +217,7 @@ or any runtime.
   fragment explicitly and `from_ooxml` parses without `w15:commentsEx`.
   Parsing rejects malformed XML/DTD, unknown elements/attributes, duplicate
   ids, empty revisions, missing/duplicate/misplaced comment ranges or
-  references, reply markers/references, unknown parents/cycles, and
+  references, reply range markers, unknown parents/cycles, and
   `w:ins`/`w:del` nesting deeper than 64 levels instead of silently dropping
   revisions; serialization enforces the same 64-level nesting bound.
 
@@ -217,6 +229,9 @@ sequence, `w15:commentsEx` threading/resolved round trips and fail-closed
 `w:parent`/`w:resolved`/paraId rejections, formatting-change
 round-trip/accept/reject and malformed snapshot rejection, and move
 round-trip/accept/reject plus unpaired-range and duplicate-id rejection.
+Regression coverage pins split `w:rPrChange` round trips with unique ids,
+31-bit `w14:paraId` bounds, property nesting/size caps, `w:moveFrom` `w:t`
+text, and threaded reply `w:commentReference` round trips.
 Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
 fragments and runtime/UI wiring remain **NOT** covered or verified.
 

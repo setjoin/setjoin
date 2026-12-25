@@ -344,8 +344,13 @@ fn two_author_contract_review_relay_end_to_end() {
             .document_xml
             .matches("<w:commentReference")
             .count(),
-        3
+        5
     );
+    for reply_id in [4, 5] {
+        assert!(final_fragments
+            .document_xml
+            .contains(&format!("<w:commentReference w:id=\"{reply_id}\"/>")));
+    }
     let parsed_final = ReviewDocument::from_ooxml_fragments(&final_fragments).expect("parse final");
     assert_eq!(parsed_final, relay);
 
@@ -902,11 +907,12 @@ fn strict_malformed_and_missing_reference_rejections() {
         ),
         Err(ReviewError::DuplicateCommentId(1))
     ));
-    // Reply markers/references are rejected.
-    let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"BBBBBBBB\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
-    let root_with_para = "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"AAAAAAAA\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    // Reply range markers are rejected, while reply comment references are
+    // required at the thread root's range end.
+    let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"22222222\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let root_with_para = "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"11111111\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
     let reply_ext =
-        "<w15:commentEx w15:paraId=\"BBBBBBBB\" w15:paraIdParent=\"AAAAAAAA\" w15:done=\"0\"/>";
+        "<w15:commentEx w15:paraId=\"22222222\" w15:paraIdParent=\"11111111\" w15:done=\"0\"/>";
     assert!(matches!(
         parse_fragments_ext(
             &format!("<w:p>{good_markers}<w:commentRangeStart w:id=\"2\"/><w:commentRangeEnd w:id=\"2\"/></w:p>"),
@@ -915,13 +921,19 @@ fn strict_malformed_and_missing_reference_rejections() {
         ),
         Err(ReviewError::UnexpectedCommentMarker(2))
     ));
+    parse_fragments_ext(
+        &format!("<w:p>{good_markers}<w:r><w:commentReference w:id=\"2\"/></w:r></w:p>"),
+        &format!("{root_with_para}{reply}"),
+        reply_ext,
+    )
+    .expect("reply commentReference accepted");
     assert!(matches!(
         parse_fragments_ext(
-            &format!("<w:p>{good_markers}<w:r><w:commentReference w:id=\"2\"/></w:r></w:p>"),
+            &format!("<w:p>{good_markers}</w:p>"),
             &format!("{root_with_para}{reply}"),
             reply_ext
         ),
-        Err(ReviewError::UnexpectedCommentReference(2))
+        Err(ReviewError::MissingCommentReference(2))
     ));
 }
 
@@ -1312,7 +1324,7 @@ fn accept_all_and_reject_all_produce_clean_text_and_keep_all_comments() {
             .document_xml
             .matches("<w:commentReference")
             .count(),
-        2
+        3
     );
     assert_eq!(
         ReviewDocument::from_ooxml_fragments(&accepted_fragments).expect("parse accepted"),
@@ -1784,10 +1796,11 @@ fn comments_extended_roundtrip_threading_and_nonstandard_rejection() {
 
     // Crafted commentsEx with w14:paraId links and w15:done="1".
     let markers = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>";
+    let markers_with_reply = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r><w:r><w:commentReference w:id=\"2\"/></w:r>";
     let root = "<w:comment w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"0A0B0C0D\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
     let reply = "<w:comment w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"1A1B1C1D\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
     let parsed = parse_fragments_ext(
-        &format!("<w:p>{markers}</w:p>"),
+        &format!("<w:p>{markers_with_reply}</w:p>"),
         &format!("{root}{reply}"),
         "<w15:commentEx w15:paraId=\"0A0B0C0D\" w15:done=\"1\"/><w15:commentEx w15:paraId=\"1A1B1C1D\" w15:paraIdParent=\"0A0B0C0D\" w15:done=\"1\"/>",
     )
@@ -1821,15 +1834,15 @@ fn comments_extended_roundtrip_threading_and_nonstandard_rejection() {
         parse_fragments_ext(
             &format!("<w:p>{markers}</w:p>"),
             root,
-            "<w15:commentEx w15:paraId=\"FFFFFFFF\" w15:done=\"0\"/>"
+            "<w15:commentEx w15:paraId=\"7FFFFFFF\" w15:done=\"0\"/>"
         ),
         Err(ReviewError::UnknownCommentParaId(_))
     ));
     assert!(matches!(
         parse_fragments_ext(
-            &format!("<w:p>{markers}</w:p>"),
+            &format!("<w:p>{markers_with_reply}</w:p>"),
             &format!("{root}{reply}"),
-            "<w15:commentEx w15:paraId=\"1A1B1C1D\" w15:paraIdParent=\"EEEEEEEE\" w15:done=\"0\"/>"
+            "<w15:commentEx w15:paraId=\"1A1B1C1D\" w15:paraIdParent=\"6E6E6E6E\" w15:done=\"0\"/>"
         ),
         Err(ReviewError::DanglingCommentExParent { .. })
     ));
@@ -2060,7 +2073,10 @@ fn move_revision_roundtrip_accept_reject_and_unpaired_range_rejection() {
     assert!(fragments.document_xml.contains("<w:moveToRangeEnd "));
     assert!(fragments
         .document_xml
-        .contains("<w:delText xml:space=\"preserve\">alpha</w:delText>"));
+        .contains("<w:moveFrom w:id=\"20\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">alpha</w:t></w:r></w:moveFrom>"));
+    assert!(!fragments
+        .document_xml
+        .contains("<w:moveFrom w:id=\"20\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText"));
     assert!(fragments
         .document_xml
         .contains("<w:t xml:space=\"preserve\">alpha</w:t>"));
@@ -2089,7 +2105,7 @@ fn move_revision_roundtrip_accept_reject_and_unpaired_range_rejection() {
 
     // Unpaired ranges, duplicate ids and malformed move markup fail closed.
     let start = "<w:moveFromRangeStart w:id=\"1\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/>";
-    let from = "<w:moveFrom w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>alpha</w:delText></w:r></w:moveFrom>";
+    let from = "<w:moveFrom w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveFrom>";
     let from_end = "<w:moveFromRangeEnd w:id=\"1\"/>";
     let to_start = "<w:moveToRangeStart w:id=\"3\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/>";
     let to = "<w:moveTo w:id=\"4\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveTo>";

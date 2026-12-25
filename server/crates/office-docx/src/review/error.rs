@@ -78,21 +78,24 @@ pub enum ReviewError {
     CommentRangeOutOfOrder(u32),
     /// A comment range starts and ends in different paragraphs.
     CommentRangeAcrossParagraphs(u32),
-    /// A root comment has no `w:commentReference` run.
+    /// A comment (root or threaded reply) has no `w:commentReference` run.
     MissingCommentReference(u32),
-    /// A root comment has more than one `w:commentReference`.
+    /// A comment (root or threaded reply) has more than one `w:commentReference`.
     DuplicateCommentReference(u32),
-    /// A `w:commentReference` does not immediately follow its range end.
+    /// A `w:commentReference` is not anchored after its thread root's range
+    /// end.
     CommentReferenceMisplaced(u32),
     /// A reply comment carries a document marker; replies inherit the thread
     /// anchor and have no independent markers.
     UnexpectedCommentMarker(u32),
-    /// A reply comment carries a `w:commentReference`.
+    /// Retained for compatibility; reply `w:commentReference` anchors are now
+    /// valid and required.
     UnexpectedCommentReference(u32),
     /// `w:comment` carries a non-standard attribute such as `w:parent` or
     /// `w:resolved`; thread metadata must use `w15:commentsEx`.
     NonStandardCommentAttribute(String),
-    /// A comment paragraph has a malformed `w14:paraId`.
+    /// A comment paragraph or comment id has a malformed or out-of-range
+    /// `w14:paraId` (valid values are `0x00000001..=0x7FFFFFFF`).
     InvalidCommentParaId(String),
     /// Two comment paragraphs or `w15:commentEx` entries share a `paraId`.
     DuplicateCommentParaId(String),
