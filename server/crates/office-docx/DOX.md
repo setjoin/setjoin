@@ -682,11 +682,18 @@ refusal.
   and drift refusal (`expected_template_sha256`/`expected_data_source_sha256`,
   bad/mismatched email, missing merge field, invalid attachment digest/ref,
   non-`CleanCopy` PDF request, bounded output budgets), surgical
-  `retry_failed_rows` (re-running only `Failed` rows while preserving
-  succeeded rows identically without duplicates), and `apply_user_draft_edit`
-  plus `content_sha256` tamper protection (`SkippedUserModified`). Review
-  document templates accept/strip all revisions, comments, authors, and
-  timestamps before DOCX and `CleanCopy` PDF emission. Native Microsoft Word,
+  `retry_failed_rows` (requiring exact `template_sha256`, `data_source_sha256`,
+  `config_sha256`, exact row-set equality with zero absent/orphan rows,
+  per-row email/artifact/manifest SHA-256 verification, and preserved-item
+  output budgets; re-running only `Failed` rows while preserving succeeded rows
+  identically without duplicates), and `apply_user_draft_edit` plus
+  `content_sha256` tamper protection (`SkippedUserModified`). Placeholder
+  substitution pre-computes exact expanded lengths against per-row/batch and
+  8 MiB document XML caps before allocation, coalesces run-level template parts
+  to catch split opening `{{` braces across runs, and normalizes `\r\n`/`\r`
+  to `\n` for review templates. Review document templates accept/strip all
+  revisions, comments, authors, and timestamps before DOCX and `CleanCopy` PDF
+  emission. Native Microsoft Word,
   Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and
   B11/B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
   SMTP/network, DB, or runtime wiring is included.

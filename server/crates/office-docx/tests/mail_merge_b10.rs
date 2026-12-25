@@ -425,24 +425,37 @@ fn retry_failed_rows_regenerates_only_failed_and_preserves_succeeded_and_user_ed
     let template = MailMergeTemplate::from_docx_bytes(&sample_template_docx()).expect("tpl");
     let csv = b"email,Name,Invoice,Date,Attachment\n\
 alice@example.com,Alice,INV-1,2024-06-15,ok\n\
-bob@example.com,Bob,INV-2,2024-06-15,flaky\n\
+bob@example.com,Bob-with-longer-name-for-budget,INV-2,2024-06-15,ok\n\
 carol@example.com,Carol,INV-3,2024-06-15,ok\n";
     let table = parse_csv(csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("csv");
 
     let ok_bytes = b"OK attachment".to_vec();
-    let flaky_bytes = b"Fixed attachment bytes".to_vec();
     let mut cfg = BatchGenerationConfig::new("Invoice {{invoice}}", sample_body_mapping());
     cfg.attachment_column = Some("Attachment".to_string());
     cfg.attachment_catalog.insert(
         "ok".to_string(),
         MailMergeAttachmentSpec::from_bytes("ok.txt", "text/plain", ok_bytes.clone()),
     );
-    // Deliberately wrong pinned digest causes ONLY Bob (row 3) to fail.
-    cfg.attachment_catalog.insert(
-        "flaky".to_string(),
-        MailMergeAttachmentSpec::from_bytes("flaky.txt", "text/plain", flaky_bytes.clone())
-            .with_expected_sha256("a".repeat(64)),
-    );
+
+    // Measure Alice & Bob row sizes with an unconstrained batch, then cap per-row
+    // budget strictly between Alice/Carol and Bob so ONLY Bob (row 3) fails.
+    let probe = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("probe");
+    let alice_size = {
+        let item = probe.rows[0].item.as_ref().unwrap();
+        item.docx.bytes.len()
+            + item.pdf.bytes.len()
+            + item.draft.subject.len()
+            + item.draft.body_text.len()
+    };
+    let bob_size = {
+        let item = probe.rows[1].item.as_ref().unwrap();
+        item.docx.bytes.len()
+            + item.pdf.bytes.len()
+            + item.draft.subject.len()
+            + item.draft.body_text.len()
+    };
+    assert!(bob_size > alice_size, "Bob row must exceed Alice row size");
+    cfg.limits.max_artifact_bytes_per_row = bob_size - 1;
 
     let mut first = generate_batch(&template, &table, &cfg, &BTreeMap::new()).expect("first batch");
     assert_eq!(first.generated_count(), 2);
@@ -466,12 +479,8 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
     .expect("user edit");
     let carol_edited_snapshot = carol_item.clone();
 
-    // Fix the flaky attachment digest and retry ONLY failed rows.
-    cfg.attachment_catalog.insert(
-        "flaky".to_string(),
-        MailMergeAttachmentSpec::from_bytes("flaky.txt", "text/plain", flaky_bytes.clone())
-            .with_expected_sha256(sha256_of(&flaky_bytes)),
-    );
+    // Relax only the transient output limit (keeping config_sha256 identical).
+    cfg.limits.max_artifact_bytes_per_row = BatchOutputLimits::default().max_artifact_bytes_per_row;
 
     // Retry fails closed on template drift.
     let other_tpl = MailMergeTemplate::from_docx_bytes(&make_docx_from_body(
@@ -494,12 +503,123 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
         Err(BatchError::DataSourceVersionDrift { .. })
     ));
 
+    // Retry fails closed on config drift (subject, body mapping, or attachments).
+    let mut cfg_subj = cfg.clone();
+    cfg_subj.subject_template = "Changed {{invoice}}".to_string();
+    assert!(matches!(
+        retry_failed_rows(&first, &template, &table, &cfg_subj),
+        Err(BatchError::ConfigDrift { .. })
+    ));
+
+    let mut cfg_body = cfg.clone();
+    cfg_body.body_mapping = MergeMapping::new(
+        "Different body {{name}}",
+        "email",
+        sample_body_mapping().fields().to_vec(),
+    )
+    .expect("mapping");
+    assert!(matches!(
+        retry_failed_rows(&first, &template, &table, &cfg_body),
+        Err(BatchError::ConfigDrift { .. })
+    ));
+
+    let mut cfg_att = cfg.clone();
+    cfg_att.attachment_catalog.insert(
+        "ok".to_string(),
+        MailMergeAttachmentSpec::from_bytes("ok.txt", "text/plain", b"CHANGED".to_vec()),
+    );
+    assert!(matches!(
+        retry_failed_rows(&first, &template, &table, &cfg_att),
+        Err(BatchError::ConfigDrift { .. })
+    ));
+
+    // Retry fails closed if reduced limits cannot fit preserved items.
+    let mut cfg_tiny = cfg.clone();
+    cfg_tiny.limits.max_artifact_bytes_per_row = 10;
+    assert!(matches!(
+        retry_failed_rows(&first, &template, &table, &cfg_tiny),
+        Err(BatchError::OutputBudgetExceeded { .. })
+    ));
+    let mut cfg_tiny_total = cfg.clone();
+    cfg_tiny_total.limits.max_total_batch_bytes = alice_size;
+    assert!(matches!(
+        retry_failed_rows(&first, &template, &table, &cfg_tiny_total),
+        Err(BatchError::OutputBudgetExceeded { .. })
+    ));
+
+    // Retry fails closed on succeeded row with missing item.
+    let mut missing_item = first.clone();
+    missing_item.rows[0].item = None;
+    assert!(matches!(
+        retry_failed_rows(&missing_item, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // Retry fails closed on swapped PDFs (even with updated sha256) and corrupted docx sha256.
+    let mut swapped = first.clone();
+    let carol_pdf = swapped.rows[2].item.as_ref().unwrap().pdf.clone();
+    swapped.rows[0].item.as_mut().unwrap().pdf = carol_pdf;
+    assert!(matches!(
+        retry_failed_rows(&swapped, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    let mut bad_docx_sha = first.clone();
+    bad_docx_sha.rows[0].item.as_mut().unwrap().docx.sha256 = "0".repeat(64);
+    assert!(matches!(
+        retry_failed_rows(&bad_docx_sha, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    let mut bad_pdf_sha = first.clone();
+    bad_pdf_sha.rows[0].item.as_mut().unwrap().pdf.sha256 = "0".repeat(64);
+    assert!(matches!(
+        retry_failed_rows(&bad_pdf_sha, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    let mut bad_email = first.clone();
+    bad_email.rows[0].item.as_mut().unwrap().recipient_email = "wrong@example.com".to_string();
+    assert!(matches!(
+        retry_failed_rows(&bad_email, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    let mut bad_row_email = first.clone();
+    let alice_row_idx = bad_row_email.rows[0].row_index;
+    {
+        let item = bad_row_email.rows[0].item.as_mut().unwrap();
+        item.recipient_email = "wrong@example.com".to_string();
+        item.draft.recipient_email = "wrong@example.com".to_string();
+        item.draft.content_sha256 = item.draft.compute_content_sha256();
+    }
+    bad_row_email.artifact_digests.remove(&alice_row_idx);
+    assert!(matches!(
+        retry_failed_rows(&bad_row_email, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    // Also verify missing manifest digest entry fails closed.
+    let mut missing_manifest = first.clone();
+    missing_manifest.artifact_digests.remove(&alice_row_idx);
+    assert!(matches!(
+        retry_failed_rows(&missing_manifest, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+    // Also verify tampered attachment list with recomputed content_sha256 fails closed.
+    let mut bad_att = first.clone();
+    {
+        let item = bad_att.rows[0].item.as_mut().unwrap();
+        item.draft.attachments.clear();
+        item.draft.content_sha256 = item.draft.compute_content_sha256();
+    }
+    assert!(matches!(
+        retry_failed_rows(&bad_att, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
     let retried = retry_failed_rows(&first, &template, &table, &cfg).expect("retry ok");
     assert_eq!(retried.rows.len(), 3);
     assert_eq!(retried.generated_count(), 1);
     assert_eq!(retried.failed_count(), 0);
     assert_eq!(retried.skipped_already_succeeded_count(), 1);
     assert_eq!(retried.skipped_user_modified_count(), 1);
+    assert_eq!(retried.config_sha256, first.config_sha256);
 
     // Alice was NOT regenerated: exact same item & attempt == 1.
     assert_eq!(
@@ -514,10 +634,7 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
     assert_eq!(retried.rows[1].attempt, 2);
     let bob_item = retried.rows[1].item.as_ref().expect("bob");
     assert_eq!(bob_item.recipient_email, "bob@example.com");
-    assert_eq!(
-        bob_item.draft.attachments[0].sha256,
-        sha256_of(&flaky_bytes)
-    );
+    assert_eq!(bob_item.draft.attachments[0].sha256, sha256_of(&ok_bytes));
 
     // Carol's user-edited draft was NOT overwritten: bit-for-bit identical.
     assert_eq!(retried.rows[2].status, BatchRowStatus::SkippedUserModified);
@@ -527,7 +644,15 @@ carol@example.com,Carol,INV-3,2024-06-15,ok\n";
         &carol_edited_snapshot
     );
 
-    // Also verify generate_batch protects standalone user-modified & tampered drafts.
+    // Also verify generate_batch rejects mis-keyed existing_drafts and protects
+    // standalone user-modified & tampered drafts.
+    let mut miskeyed = BTreeMap::new();
+    miskeyed.insert(alice_orig.row_index, carol_edited_snapshot.draft.clone());
+    assert!(matches!(
+        generate_batch(&template, &table, &cfg, &miskeyed),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
     let mut existing: BTreeMap<usize, MailMergeDraft> = BTreeMap::new();
     existing.insert(
         carol_edited_snapshot.row_index,
@@ -751,7 +876,7 @@ fn readonly_docx_template_is_refused() {
 }
 
 #[test]
-fn retry_handles_missing_and_skipped_rows_and_catalog_duplicates() {
+fn retry_refuses_absent_and_orphan_rows_and_handles_catalog_duplicates() {
     let tpl_bytes = sample_template_docx();
     let template = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
     let csv = b"email,Name,Invoice,Date,Attachment\n\
@@ -788,25 +913,152 @@ bob@example.com,Bob,INV-2,2024-06-15,dup\n";
         [BatchRowError::InvalidAttachment { .. }]
     ));
 
-    // Retry when row 0 is SkippedUserModified (without item) and row 1 is absent from previous.
-    let mut prev = batch.clone();
-    prev.rows[0].status = BatchRowStatus::SkippedUserModified;
-    prev.rows[0].item = None;
-    prev.rows.pop();
-    cfg.attachment_catalog.insert(
-        "dup".to_string(),
-        MailMergeAttachmentSpec::from_bytes("unique.txt", "text/plain", b"u".to_vec()),
-    );
-    let retried = retry_failed_rows(&prev, &template, &table, &cfg).expect("retry");
+    // Absent table row fails closed (never generated at attempt 1 on retry).
+    let mut absent_prev = batch.clone();
+    absent_prev.rows.pop();
+    assert!(matches!(
+        retry_failed_rows(&absent_prev, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // Orphan previous row absent from table fails closed.
+    let mut orphan_prev = batch.clone();
+    let mut orphan_row = batch.rows[1].clone();
+    orphan_row.row_index = 99;
+    orphan_prev.rows.push(orphan_row);
+    assert!(matches!(
+        retry_failed_rows(&orphan_prev, &template, &table, &cfg),
+        Err(BatchError::RowBindingMismatch { .. })
+    ));
+
+    // SkippedUserModified without item stays SkippedUserModified when all rows match.
+    let mut skipped_prev = batch.clone();
+    skipped_prev.rows[0].status = BatchRowStatus::SkippedUserModified;
+    skipped_prev.rows[0].item = None;
+    let retried = retry_failed_rows(&skipped_prev, &template, &table, &cfg).expect("retry");
     assert_eq!(retried.rows[0].status, BatchRowStatus::SkippedUserModified);
     assert!(retried.rows[0].item.is_none());
-    assert_eq!(retried.rows[1].status, BatchRowStatus::Generated);
-    assert_eq!(retried.rows[1].attempt, 1);
+    assert_eq!(retried.rows[1].status, BatchRowStatus::Failed);
+    assert_eq!(retried.rows[1].attempt, 2);
 
-    // Review template with a static paragraph containing no placeholders.
+    // Review template with a static paragraph + quoted CSV CRLF normalization parity.
     let review = ReviewDocument::from_paragraphs(["Static heading.", "Hello {{name}}."])
         .expect("review doc");
     let r_tpl = MailMergeTemplate::from_review_document(&review).expect("review tpl");
-    let r_batch = generate_batch(&r_tpl, &table, &cfg, &BTreeMap::new()).expect("r batch");
-    assert_eq!(r_batch.generated_count(), 2);
+    let crlf_csv = b"email,Name,Invoice,Date,Attachment\n\
+alice@example.com,\"Line1\r\nLine2\rLine3\",INV-1,2024-06-15,a\n";
+    let crlf_table =
+        parse_csv(crlf_csv, &CsvOptions::with_encoding(SourceEncoding::Utf8)).expect("crlf csv");
+    let r_batch = generate_batch(&r_tpl, &crlf_table, &cfg, &BTreeMap::new()).expect("r batch");
+    assert_eq!(r_batch.generated_count(), 1);
+    let reopened = Document::open(&r_batch.rows[0].item.as_ref().unwrap().docx.bytes).expect("doc");
+    assert_eq!(
+        reopened.paragraphs().unwrap()[1].text(),
+        "Hello Line1\nLine2\nLine3."
+    );
+}
+
+#[test]
+fn split_opening_brace_runs_cover_all_four_shapes() {
+    let table = sample_csv_table();
+    let cfg = BatchGenerationConfig::new("Subj {{invoice}}", sample_body_mapping());
+
+    // (1) Uniform runs: "Hi {" + "{name}}!"
+    let s1 = make_docx_from_body(
+        r#"    <w:p><w:r><w:t xml:space="preserve">Hi {</w:t></w:r><w:r><w:t xml:space="preserve">{name}}!</w:t></w:r></w:p>"#,
+    );
+    let t1 = MailMergeTemplate::from_docx_bytes(&s1).expect("s1");
+    let r1 = generate_batch(&t1, &table, &cfg, &BTreeMap::new()).expect("r1");
+    assert_eq!(r1.generated_count(), 2);
+    let d1 = Document::open(&r1.rows[0].item.as_ref().unwrap().docx.bytes).expect("d1");
+    assert_eq!(d1.paragraphs().unwrap()[0].text(), "Hi Alice!");
+
+    // (2) Mixed styles: bold "Hi {" + plain "{name}}!" -> fail-closed MixedRunStyles.
+    let s2 = make_docx_from_body(
+        r#"    <w:p><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Hi {</w:t></w:r><w:r><w:t xml:space="preserve">{name}}!</w:t></w:r></w:p>"#,
+    );
+    let t2 = MailMergeTemplate::from_docx_bytes(&s2).expect("s2");
+    let r2 = generate_batch(&t2, &table, &cfg, &BTreeMap::new()).expect("r2");
+    assert_eq!(r2.failed_count(), 2);
+    assert!(matches!(
+        r2.rows[0].errors.as_slice(),
+        [BatchRowError::TemplateRenderError { .. }]
+    ));
+
+    // (3) Partial + split: "Hi {{name}} {" + "{invoice}}"
+    let s3 = make_docx_from_body(
+        r#"    <w:p><w:r><w:t xml:space="preserve">Hi {{name}} {</w:t></w:r><w:r><w:t xml:space="preserve">{invoice}}</w:t></w:r></w:p>"#,
+    );
+    let t3 = MailMergeTemplate::from_docx_bytes(&s3).expect("s3");
+    let r3 = generate_batch(&t3, &table, &cfg, &BTreeMap::new()).expect("r3");
+    assert_eq!(r3.generated_count(), 2);
+    let d3 = Document::open(&r3.rows[0].item.as_ref().unwrap().docx.bytes).expect("d3");
+    assert_eq!(d3.paragraphs().unwrap()[0].text(), "Hi Alice INV-001");
+
+    // (4) Empty run between "{" and "{": "Hi {" + "" + "{name}}!"
+    let s4 = make_docx_from_body(
+        r#"    <w:p><w:r><w:t xml:space="preserve">Hi {</w:t></w:r><w:r><w:t></w:t></w:r><w:r><w:t xml:space="preserve">{name}}!</w:t></w:r></w:p>"#,
+    );
+    let t4 = MailMergeTemplate::from_docx_bytes(&s4).expect("s4");
+    let r4 = generate_batch(&t4, &table, &cfg, &BTreeMap::new()).expect("r4");
+    assert_eq!(r4.generated_count(), 2);
+    let d4 = Document::open(&r4.rows[0].item.as_ref().unwrap().docx.bytes).expect("d4");
+    assert_eq!(d4.paragraphs().unwrap()[0].text(), "Hi Alice!");
+}
+
+#[test]
+fn repeated_placeholder_amplification_fails_closed_before_allocation() {
+    let payload = "A".repeat(20 * 1024);
+    let csv = format!("email,Name,Invoice,Date\na@example.com,{payload},INV-1,2024-06-15\n");
+    let table = parse_csv(
+        csv.as_bytes(),
+        &CsvOptions::with_encoding(SourceEncoding::Utf8),
+    )
+    .expect("csv");
+
+    // Subject template amplification exceeding per-row byte budget.
+    let repeated_subject = "{{name}}".repeat(32);
+    let tpl = MailMergeTemplate::from_docx_bytes(&sample_template_docx()).expect("tpl");
+    let mut subj_cfg = BatchGenerationConfig::new(repeated_subject, sample_body_mapping());
+    subj_cfg.limits.max_artifact_bytes_per_row = 64 * 1024;
+    let subj_res = generate_batch(&tpl, &table, &subj_cfg, &BTreeMap::new()).expect("batch");
+    assert_eq!(subj_res.failed_count(), 1);
+    assert!(matches!(
+        subj_res.rows[0].errors.as_slice(),
+        [BatchRowError::OutputBudgetExceeded { .. }]
+    ));
+
+    // Preview body alone exceeding per-row byte budget short-circuits before DOCX/PDF.
+    let mut body_cfg = BatchGenerationConfig::new("Ok", sample_body_mapping());
+    body_cfg.limits.max_artifact_bytes_per_row = 1024;
+    let body_res = generate_batch(&tpl, &table, &body_cfg, &BTreeMap::new()).expect("batch");
+    assert_eq!(body_res.failed_count(), 1);
+    assert!(matches!(
+        body_res.rows[0].errors.as_slice(),
+        [BatchRowError::OutputBudgetExceeded { .. }]
+    ));
+
+    // DOCX template amplification exceeding 8 MiB max_document_xml_bytes (450 * 20 KiB = 9 MiB).
+    let repeated_para = "{{name}}".repeat(450);
+    let big_docx = make_docx_from_body(&format!(
+        r#"    <w:p><w:r><w:t xml:space="preserve">{repeated_para}</w:t></w:r></w:p>"#
+    ));
+    let big_tpl = MailMergeTemplate::from_docx_bytes(&big_docx).expect("big docx tpl");
+    let big_cfg = BatchGenerationConfig::new("Ok", sample_body_mapping());
+    let big_res = generate_batch(&big_tpl, &table, &big_cfg, &BTreeMap::new()).expect("batch");
+    assert_eq!(big_res.failed_count(), 1);
+    assert!(matches!(
+        big_res.rows[0].errors.as_slice(),
+        [BatchRowError::OutputBudgetExceeded { .. }]
+    ));
+
+    // Review template amplification exceeding 8 MiB max_document_xml_bytes.
+    let big_review = ReviewDocument::from_paragraphs([repeated_para.as_str()]).expect("review");
+    let big_r_tpl = MailMergeTemplate::from_review_document(&big_review).expect("big r tpl");
+    let big_r_res = generate_batch(&big_r_tpl, &table, &big_cfg, &BTreeMap::new()).expect("batch");
+    assert_eq!(big_r_res.failed_count(), 1);
+    assert!(matches!(
+        big_r_res.rows[0].errors.as_slice(),
+        [BatchRowError::OutputBudgetExceeded { .. }]
+    ));
 }

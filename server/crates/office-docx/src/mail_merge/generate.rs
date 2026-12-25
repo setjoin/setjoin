@@ -451,6 +451,14 @@ pub struct MailMergeBatchResult {
     pub template_sha256: String,
     /// SHA-256 digest of the data source used for this batch.
     pub data_source_sha256: String,
+    /// Deterministic SHA-256 manifest digest binding recipient email column,
+    /// field mappings, subject/body templates, template digest, and common /
+    /// catalog attachment definitions & digests.
+    pub config_sha256: String,
+    /// Per-row immutable artifact binding digests (`row_index -> sha256` over
+    /// `row_index`, `recipient_email`, `docx.sha256`, `pdf.sha256`) used to
+    /// detect cross-row swaps on retry without blocking user draft edits.
+    pub artifact_digests: BTreeMap<usize, String>,
     /// Results in source row order (one entry per row; zero duplicates).
     pub rows: Vec<BatchRowResult>,
     /// Summed byte size of all generated/preserved artifacts and draft text.
@@ -532,8 +540,12 @@ pub enum BatchError {
     TemplateVersionDrift { expected: String, actual: String },
     /// Data-source SHA-256 differs from the caller's or previous batch's pinned version.
     DataSourceVersionDrift { expected: String, actual: String },
+    /// Configuration manifest SHA-256 differs from the previous batch on retry.
+    ConfigDrift { expected: String, actual: String },
     /// Source table row count exceeds [`BatchOutputLimits::max_rows`].
     RowCountExceeded { rows: usize, limit: usize },
+    /// Preserved items exceeded per-row or cumulative batch output budgets.
+    OutputBudgetExceeded { bytes: usize, limit: usize },
     /// Duplicate `row_index` encountered in input table or previous batch.
     DuplicateRowIndex { row_index: usize },
     /// Preserved artifact/draft binding did not match the batch versions.
@@ -556,8 +568,20 @@ impl fmt::Display for BatchError {
                     "data source version drift: expected {expected}, got {actual}"
                 )
             }
+            Self::ConfigDrift { expected, actual } => {
+                write!(
+                    f,
+                    "batch configuration drift: expected {expected}, got {actual}"
+                )
+            }
             Self::RowCountExceeded { rows, limit } => {
                 write!(f, "batch row count {rows} exceeds limit {limit}")
+            }
+            Self::OutputBudgetExceeded { bytes, limit } => {
+                write!(
+                    f,
+                    "batch output budget exceeded: {bytes} bytes > limit {limit}"
+                )
             }
             Self::DuplicateRowIndex { row_index } => {
                 write!(f, "duplicate row_index {row_index}")
@@ -722,12 +746,23 @@ pub fn generate_batch(
     existing_drafts: &BTreeMap<usize, MailMergeDraft>,
 ) -> Result<MailMergeBatchResult, BatchError> {
     let subject_parts = validate_batch_inputs(template, table, config)?;
+    let config_sha256 = compute_config_sha256(template, config);
     let previews = config.body_mapping.preview_batch(table);
     let mut rows = Vec::with_capacity(table.rows.len());
+    let mut artifact_digests = BTreeMap::new();
     let mut total_output_bytes = 0usize;
 
     for (row, preview_outcome) in table.rows.iter().zip(previews) {
         if let Some(existing) = existing_drafts.get(&row.row_index) {
+            if existing.row_index != row.row_index {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: format!(
+                        "existing draft keyed at row {} carries row_index {}",
+                        row.row_index, existing.row_index
+                    ),
+                });
+            }
             if existing.is_protected_from_overwrite() {
                 let mut errors = Vec::new();
                 if !existing.user_modified {
@@ -756,6 +791,7 @@ pub fn generate_batch(
             total_output_bytes,
         );
         if let Some(item) = &row_result.item {
+            artifact_digests.insert(row.row_index, compute_item_artifact_digest(item));
             total_output_bytes = total_output_bytes.saturating_add(item_byte_size(item));
         }
         rows.push(row_result);
@@ -764,6 +800,8 @@ pub fn generate_batch(
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        config_sha256,
+        artifact_digests,
         rows,
         total_output_bytes,
     })
@@ -772,8 +810,10 @@ pub fn generate_batch(
 /// Surgically retry **only** `Failed` rows from `previous`.
 ///
 /// Rows that previously succeeded or were user-modified/tampered are preserved
-/// bit-for-bit without regeneration or duplication. Template and data-source
-/// digests must match `previous` or the call fails closed before any work.
+/// bit-for-bit without regeneration or duplication. Template, data-source, and
+/// configuration digests must match `previous`, and `previous.rows` must cover
+/// the exact same row set as `table.rows` (no absent or orphan rows), or the
+/// call fails closed before any work.
 pub fn retry_failed_rows(
     previous: &MailMergeBatchResult,
     template: &MailMergeTemplate,
@@ -793,6 +833,16 @@ pub fn retry_failed_rows(
         });
     }
     let subject_parts = validate_batch_inputs(template, table, config)?;
+    let config_sha256 = compute_config_sha256(template, config);
+    if previous.config_sha256 != config_sha256 {
+        return Err(BatchError::ConfigDrift {
+            expected: previous.config_sha256.clone(),
+            actual: config_sha256,
+        });
+    }
+
+    let table_by_row: BTreeMap<usize, &crate::mail_merge::DataRow> =
+        table.rows.iter().map(|row| (row.row_index, row)).collect();
 
     let mut previous_by_row: BTreeMap<usize, &BatchRowResult> = BTreeMap::new();
     for prev in &previous.rows {
@@ -801,11 +851,36 @@ pub fn retry_failed_rows(
                 row_index: prev.row_index,
             });
         }
+        if !table_by_row.contains_key(&prev.row_index) {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: prev.row_index,
+                detail: "previous batch contains orphan row absent from data table".to_string(),
+            });
+        }
+    }
+    for row in &table.rows {
+        if !previous_by_row.contains_key(&row.row_index) {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: row.row_index,
+                detail: "table row is absent from previous batch".to_string(),
+            });
+        }
     }
 
     let mut total_output_bytes = 0usize;
-    // Account for preserved rows upfront so retried rows honor the full batch budget.
+    let mut artifact_digests = BTreeMap::new();
+    // Verify and budget preserved rows upfront before regenerating any failed row.
     for prev in &previous.rows {
+        let is_succeeded = matches!(
+            prev.status,
+            BatchRowStatus::Generated | BatchRowStatus::SkippedAlreadySucceeded
+        );
+        if is_succeeded && prev.item.is_none() {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: prev.row_index,
+                detail: "succeeded row is missing generated item".to_string(),
+            });
+        }
         let is_preserved = prev.status != BatchRowStatus::Failed
             || prev
                 .item
@@ -813,13 +888,46 @@ pub fn retry_failed_rows(
                 .is_some_and(|item| item.draft.is_protected_from_overwrite());
         if is_preserved {
             if let Some(item) = &prev.item {
+                let row = table_by_row.get(&prev.row_index).ok_or_else(|| {
+                    BatchError::RowBindingMismatch {
+                        row_index: prev.row_index,
+                        detail: "orphan preserved row".to_string(),
+                    }
+                })?;
                 verify_item_binding(
                     item,
                     &template.template_sha256,
                     table.version.as_str(),
                     prev.row_index,
+                    table,
+                    row,
+                    config,
+                    previous
+                        .artifact_digests
+                        .get(&prev.row_index)
+                        .map(String::as_str),
                 )?;
-                total_output_bytes = total_output_bytes.saturating_add(item_byte_size(item));
+                let row_bytes = item_byte_size(item);
+                if row_bytes > config.limits.max_artifact_bytes_per_row {
+                    return Err(BatchError::OutputBudgetExceeded {
+                        bytes: row_bytes,
+                        limit: config.limits.max_artifact_bytes_per_row,
+                    });
+                }
+                let next_total = total_output_bytes.checked_add(row_bytes).ok_or(
+                    BatchError::OutputBudgetExceeded {
+                        bytes: usize::MAX,
+                        limit: config.limits.max_total_batch_bytes,
+                    },
+                )?;
+                if next_total > config.limits.max_total_batch_bytes {
+                    return Err(BatchError::OutputBudgetExceeded {
+                        bytes: next_total,
+                        limit: config.limits.max_total_batch_bytes,
+                    });
+                }
+                total_output_bytes = next_total;
+                artifact_digests.insert(prev.row_index, compute_item_artifact_digest(item));
             }
         }
     }
@@ -828,86 +936,76 @@ pub fn retry_failed_rows(
     let mut rows = Vec::with_capacity(table.rows.len());
 
     for (row, preview_outcome) in table.rows.iter().zip(previews) {
-        if let Some(prev) = previous_by_row.get(&row.row_index) {
-            if let Some(item) = &prev.item {
-                if item.draft.is_protected_from_overwrite() {
-                    let mut errors = Vec::new();
-                    if !item.draft.user_modified {
-                        errors.push(BatchRowError::CorruptedOrTamperedDraft {
-                            row_index: row.row_index,
-                        });
-                    }
-                    rows.push(BatchRowResult {
+        let prev =
+            previous_by_row
+                .get(&row.row_index)
+                .ok_or_else(|| BatchError::RowBindingMismatch {
+                    row_index: row.row_index,
+                    detail: "table row is absent from previous batch".to_string(),
+                })?;
+        if let Some(item) = &prev.item {
+            if item.draft.is_protected_from_overwrite() {
+                let mut errors = Vec::new();
+                if !item.draft.user_modified {
+                    errors.push(BatchRowError::CorruptedOrTamperedDraft {
                         row_index: row.row_index,
-                        status: BatchRowStatus::SkippedUserModified,
-                        attempt: prev.attempt,
-                        item: Some(item.clone()),
-                        errors,
                     });
-                    continue;
                 }
-            }
-            match prev.status {
-                BatchRowStatus::Generated | BatchRowStatus::SkippedAlreadySucceeded => {
-                    rows.push(BatchRowResult {
-                        row_index: row.row_index,
-                        status: BatchRowStatus::SkippedAlreadySucceeded,
-                        attempt: prev.attempt,
-                        item: prev.item.clone(),
-                        errors: Vec::new(),
-                    });
-                    continue;
-                }
-                BatchRowStatus::SkippedUserModified => {
-                    rows.push(BatchRowResult {
-                        row_index: row.row_index,
-                        status: BatchRowStatus::SkippedUserModified,
-                        attempt: prev.attempt,
-                        item: prev.item.clone(),
-                        errors: prev.errors.clone(),
-                    });
-                    continue;
-                }
-                BatchRowStatus::Failed => {
-                    let next_attempt = prev.attempt.saturating_add(1);
-                    let retried = generate_single_row(
-                        template,
-                        table,
-                        config,
-                        &subject_parts,
-                        row,
-                        preview_outcome,
-                        next_attempt,
-                        total_output_bytes,
-                    );
-                    if let Some(item) = &retried.item {
-                        total_output_bytes =
-                            total_output_bytes.saturating_add(item_byte_size(item));
-                    }
-                    rows.push(retried);
-                    continue;
-                }
+                rows.push(BatchRowResult {
+                    row_index: row.row_index,
+                    status: BatchRowStatus::SkippedUserModified,
+                    attempt: prev.attempt,
+                    item: Some(item.clone()),
+                    errors,
+                });
+                continue;
             }
         }
-        let generated = generate_single_row(
-            template,
-            table,
-            config,
-            &subject_parts,
-            row,
-            preview_outcome,
-            1,
-            total_output_bytes,
-        );
-        if let Some(item) = &generated.item {
-            total_output_bytes = total_output_bytes.saturating_add(item_byte_size(item));
+        match prev.status {
+            BatchRowStatus::Generated | BatchRowStatus::SkippedAlreadySucceeded => {
+                rows.push(BatchRowResult {
+                    row_index: row.row_index,
+                    status: BatchRowStatus::SkippedAlreadySucceeded,
+                    attempt: prev.attempt,
+                    item: prev.item.clone(),
+                    errors: Vec::new(),
+                });
+            }
+            BatchRowStatus::SkippedUserModified => {
+                rows.push(BatchRowResult {
+                    row_index: row.row_index,
+                    status: BatchRowStatus::SkippedUserModified,
+                    attempt: prev.attempt,
+                    item: prev.item.clone(),
+                    errors: prev.errors.clone(),
+                });
+            }
+            BatchRowStatus::Failed => {
+                let next_attempt = prev.attempt.saturating_add(1);
+                let retried = generate_single_row(
+                    template,
+                    table,
+                    config,
+                    &subject_parts,
+                    row,
+                    preview_outcome,
+                    next_attempt,
+                    total_output_bytes,
+                );
+                if let Some(item) = &retried.item {
+                    artifact_digests.insert(row.row_index, compute_item_artifact_digest(item));
+                    total_output_bytes = total_output_bytes.saturating_add(item_byte_size(item));
+                }
+                rows.push(retried);
+            }
         }
-        rows.push(generated);
     }
 
     Ok(MailMergeBatchResult {
         template_sha256: template.template_sha256.clone(),
         data_source_sha256: table.version.as_str().to_string(),
+        config_sha256,
+        artifact_digests,
         rows,
         total_output_bytes,
     })
@@ -999,8 +1097,45 @@ fn generate_single_row(
         }
     }
 
+    let remaining_batch_bytes = config
+        .limits
+        .max_total_batch_bytes
+        .saturating_sub(used_batch_bytes);
+    let effective_row_limit = config
+        .limits
+        .max_artifact_bytes_per_row
+        .min(remaining_batch_bytes);
+    if used_batch_bytes >= config.limits.max_total_batch_bytes {
+        return failed_row(
+            row.row_index,
+            attempt,
+            BatchRowError::OutputBudgetExceeded {
+                bytes: used_batch_bytes,
+                limit: config.limits.max_total_batch_bytes,
+            },
+        );
+    }
+    if preview.rendered.len() > effective_row_limit {
+        let limit = if preview.rendered.len() > config.limits.max_artifact_bytes_per_row {
+            config.limits.max_artifact_bytes_per_row
+        } else {
+            config.limits.max_total_batch_bytes
+        };
+        let bytes = if limit == config.limits.max_artifact_bytes_per_row {
+            preview.rendered.len()
+        } else {
+            used_batch_bytes.saturating_add(preview.rendered.len())
+        };
+        return failed_row(
+            row.row_index,
+            attempt,
+            BatchRowError::OutputBudgetExceeded { bytes, limit },
+        );
+    }
+    let subject_max_bytes = effective_row_limit.saturating_sub(preview.rendered.len());
+
     let mut errors = Vec::new();
-    let subject = match render_single_pass(subject_parts, &preview.fields) {
+    let subject = match render_single_pass(subject_parts, &preview.fields, subject_max_bytes) {
         Ok(rendered) => {
             if let Err(err) = validate_subject_line(&rendered) {
                 errors.push(BatchRowError::SubjectRenderError {
@@ -1011,9 +1146,29 @@ fn generate_single_row(
                 rendered
             }
         }
-        Err(placeholder) => {
+        Err(RenderSinglePassError::MissingField(placeholder)) => {
             errors.push(BatchRowError::MissingMergeField { placeholder });
             String::new()
+        }
+        Err(RenderSinglePassError::BudgetExceeded { bytes, .. }) => {
+            let row_text_bytes = bytes.saturating_add(preview.rendered.len());
+            let (reported_bytes, reported_limit) =
+                if row_text_bytes > config.limits.max_artifact_bytes_per_row {
+                    (row_text_bytes, config.limits.max_artifact_bytes_per_row)
+                } else {
+                    (
+                        used_batch_bytes.saturating_add(row_text_bytes),
+                        config.limits.max_total_batch_bytes,
+                    )
+                };
+            return failed_row(
+                row.row_index,
+                attempt,
+                BatchRowError::OutputBudgetExceeded {
+                    bytes: reported_bytes,
+                    limit: reported_limit,
+                },
+            );
         }
     };
 
@@ -1048,6 +1203,28 @@ fn generate_single_row(
             item: None,
             errors,
         };
+    }
+
+    let draft_text_bytes = subject.len().saturating_add(preview.rendered.len());
+    if draft_text_bytes > config.limits.max_artifact_bytes_per_row {
+        return failed_row(
+            row.row_index,
+            attempt,
+            BatchRowError::OutputBudgetExceeded {
+                bytes: draft_text_bytes,
+                limit: config.limits.max_artifact_bytes_per_row,
+            },
+        );
+    }
+    if draft_text_bytes > remaining_batch_bytes {
+        return failed_row(
+            row.row_index,
+            attempt,
+            BatchRowError::OutputBudgetExceeded {
+                bytes: used_batch_bytes.saturating_add(draft_text_bytes),
+                limit: config.limits.max_total_batch_bytes,
+            },
+        );
     }
 
     let (docx_bytes, pdf_bytes) =
@@ -1143,6 +1320,8 @@ fn render_docx_and_clean_pdf(
 ) -> Result<(Vec<u8>, Vec<u8>), BatchRowError> {
     let mut clean_pdf_options = pdf_options.clone();
     clean_pdf_options.markup_mode = PdfMarkupMode::CleanCopy;
+    let max_doc_xml_bytes = crate::Limits::default().max_document_xml_bytes;
+    let mut remaining_doc_bytes = max_doc_xml_bytes;
 
     match &template.source {
         TemplateSource::Docx(base_doc) => {
@@ -1154,48 +1333,62 @@ fn render_docx_and_clean_pdf(
                 };
                 let para_text = para.text();
                 if !para_text.contains("{{") {
+                    remaining_doc_bytes = remaining_doc_bytes.saturating_sub(para_text.len());
                     continue;
                 }
-                let run_texts: Vec<String> = para.runs().iter().map(crate::Run::text).collect();
-                let mut all_run_scoped = true;
-                let mut merged_runs = Vec::with_capacity(run_texts.len());
-                for run_text in &run_texts {
-                    if !run_text.contains("{{") {
-                        merged_runs.push(None);
-                        continue;
+                let expected_parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
+                    BatchRowError::TemplateRenderError {
+                        detail: format!("paragraph {p_idx} missing parsed template"),
                     }
+                })?;
+                let run_texts: Vec<String> = para.runs().iter().map(crate::Run::text).collect();
+                let mut flattened_parts = Vec::new();
+                let mut run_parsed: Vec<Option<Vec<TemplatePart>>> =
+                    Vec::with_capacity(run_texts.len());
+                let mut parse_ok = true;
+                for run_text in &run_texts {
                     match parse_template(run_text) {
-                        Ok(run_parts) => {
-                            let merged =
-                                render_single_pass(&run_parts, fields).map_err(|name| {
-                                    BatchRowError::MissingMergeField { placeholder: name }
-                                })?;
-                            merged_runs.push(Some(merged));
+                        Ok(parts) => {
+                            let has_placeholder = parts
+                                .iter()
+                                .any(|part| matches!(part, TemplatePart::Placeholder(_)));
+                            flattened_parts.extend(parts.iter().cloned());
+                            if has_placeholder {
+                                run_parsed.push(Some(parts));
+                            } else {
+                                run_parsed.push(None);
+                            }
                         }
                         Err(_) => {
-                            all_run_scoped = false;
+                            parse_ok = false;
                             break;
                         }
                     }
                 }
+                let all_run_scoped = parse_ok
+                    && coalesce_template_parts(flattened_parts)
+                        == coalesce_template_parts(expected_parts.iter().cloned());
+
                 if all_run_scoped {
-                    for (r_idx, merged_opt) in merged_runs.into_iter().enumerate() {
-                        if let Some(merged) = merged_opt {
+                    for (r_idx, parts_opt) in run_parsed.into_iter().enumerate() {
+                        if let Some(run_parts) = parts_opt {
+                            let merged =
+                                render_single_pass(&run_parts, fields, remaining_doc_bytes)
+                                    .map_err(|err| err.into_row_error(max_doc_xml_bytes))?;
+                            remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
                             doc.set_run_text(p_idx, r_idx, &merged).map_err(|err| {
                                 BatchRowError::TemplateRenderError {
                                     detail: err.to_string(),
                                 }
                             })?;
+                        } else if let Some(raw_run) = run_texts.get(r_idx) {
+                            remaining_doc_bytes = remaining_doc_bytes.saturating_sub(raw_run.len());
                         }
                     }
                 } else {
-                    let parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
-                        BatchRowError::TemplateRenderError {
-                            detail: format!("paragraph {p_idx} missing parsed template"),
-                        }
-                    })?;
-                    let merged = render_single_pass(parts, fields)
-                        .map_err(|name| BatchRowError::MissingMergeField { placeholder: name })?;
+                    let merged = render_single_pass(expected_parts, fields, remaining_doc_bytes)
+                        .map_err(|err| err.into_row_error(max_doc_xml_bytes))?;
+                    remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
                     doc.set_paragraph_text(p_idx, &merged).map_err(|err| {
                         BatchRowError::TemplateRenderError {
                             detail: err.to_string(),
@@ -1220,19 +1413,29 @@ fn render_docx_and_clean_pdf(
         } => {
             let mut merged_paragraphs = Vec::with_capacity(accepted_paragraphs.len());
             for (p_idx, raw_text) in accepted_paragraphs.iter().enumerate() {
-                if !raw_text.contains("{{") {
-                    merged_paragraphs.push(raw_text.clone());
-                    continue;
-                }
-                let parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
-                    BatchRowError::TemplateRenderError {
-                        detail: format!("paragraph {p_idx} missing parsed template"),
+                let merged = if !raw_text.contains("{{") {
+                    if raw_text.len() > remaining_doc_bytes {
+                        return Err(BatchRowError::OutputBudgetExceeded {
+                            bytes: max_doc_xml_bytes
+                                .saturating_sub(remaining_doc_bytes)
+                                .saturating_add(raw_text.len()),
+                            limit: max_doc_xml_bytes,
+                        });
                     }
-                })?;
-                let merged = render_single_pass(parts, fields)
-                    .map_err(|name| BatchRowError::MissingMergeField { placeholder: name })?;
-                merged_paragraphs.push(merged);
+                    raw_text.clone()
+                } else {
+                    let parts = template.paragraph_parts.get(p_idx).ok_or_else(|| {
+                        BatchRowError::TemplateRenderError {
+                            detail: format!("paragraph {p_idx} missing parsed template"),
+                        }
+                    })?;
+                    render_single_pass(parts, fields, remaining_doc_bytes)
+                        .map_err(|err| err.into_row_error(max_doc_xml_bytes))?
+                };
+                remaining_doc_bytes = remaining_doc_bytes.saturating_sub(merged.len());
+                merged_paragraphs.push(merged.replace("\r\n", "\n").replace('\r', "\n"));
             }
+            let docx_bytes = build_minimal_docx(&merged_paragraphs, max_doc_xml_bytes)?;
             let clean_review =
                 ReviewDocument::from_paragraphs(merged_paragraphs.iter().map(String::as_str))
                     .map_err(|err| BatchRowError::TemplateRenderError {
@@ -1244,23 +1447,87 @@ fn render_docx_and_clean_pdf(
                         detail: err.to_string(),
                     }
                 })?;
-            let docx_bytes = build_minimal_docx(&merged_paragraphs)?;
             Ok((docx_bytes, pdf_result.bytes))
         }
     }
 }
 
+enum RenderSinglePassError {
+    MissingField(String),
+    BudgetExceeded { bytes: usize, limit: usize },
+}
+
+impl RenderSinglePassError {
+    fn into_row_error(self, full_limit: usize) -> BatchRowError {
+        match self {
+            Self::MissingField(placeholder) => BatchRowError::MissingMergeField { placeholder },
+            Self::BudgetExceeded { bytes, limit } => {
+                let used = full_limit.saturating_sub(limit);
+                BatchRowError::OutputBudgetExceeded {
+                    bytes: used.saturating_add(bytes),
+                    limit: full_limit,
+                }
+            }
+        }
+    }
+}
+
+fn coalesce_template_parts(parts: impl IntoIterator<Item = TemplatePart>) -> Vec<TemplatePart> {
+    let mut out: Vec<TemplatePart> = Vec::new();
+    for part in parts {
+        match part {
+            TemplatePart::Literal(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if let Some(TemplatePart::Literal(prev)) = out.last_mut() {
+                    prev.push_str(&text);
+                } else {
+                    out.push(TemplatePart::Literal(text));
+                }
+            }
+            placeholder @ TemplatePart::Placeholder(_) => out.push(placeholder),
+        }
+    }
+    out
+}
+
 fn render_single_pass(
     parts: &[TemplatePart],
     fields: &BTreeMap<String, String>,
-) -> Result<String, String> {
-    let mut out = String::new();
+    max_bytes: usize,
+) -> Result<String, RenderSinglePassError> {
+    let mut exact_len = 0usize;
+    for part in parts {
+        let piece_len = match part {
+            TemplatePart::Literal(text) => text.len(),
+            TemplatePart::Placeholder(name) => fields
+                .get(name.as_str())
+                .ok_or_else(|| RenderSinglePassError::MissingField(name.clone()))?
+                .len(),
+        };
+        exact_len =
+            exact_len
+                .checked_add(piece_len)
+                .ok_or(RenderSinglePassError::BudgetExceeded {
+                    bytes: usize::MAX,
+                    limit: max_bytes,
+                })?;
+        if exact_len > max_bytes {
+            return Err(RenderSinglePassError::BudgetExceeded {
+                bytes: exact_len,
+                limit: max_bytes,
+            });
+        }
+    }
+    let mut out = String::with_capacity(exact_len);
     for part in parts {
         match part {
             TemplatePart::Literal(text) => out.push_str(text),
             TemplatePart::Placeholder(name) => {
-                let value = fields.get(name.as_str()).ok_or_else(|| name.clone())?;
-                out.push_str(value);
+                if let Some(value) = fields.get(name.as_str()) {
+                    out.push_str(value);
+                }
             }
         }
     }
@@ -1327,11 +1594,16 @@ fn resolve_row_attachments(
     Ok(resolved)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_item_binding(
     item: &GeneratedRecipientItem,
     expected_template_sha256: &str,
     expected_data_source_sha256: &str,
     expected_row_index: usize,
+    table: &DataTable,
+    row: &crate::mail_merge::DataRow,
+    config: &BatchGenerationConfig,
+    expected_artifact_digest: Option<&str>,
 ) -> Result<(), BatchError> {
     if item.row_index != expected_row_index
         || item.template_sha256 != expected_template_sha256
@@ -1342,12 +1614,139 @@ fn verify_item_binding(
             detail: "preserved item provenance does not match batch".to_string(),
         });
     }
+    if item.recipient_email != item.draft.recipient_email {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "item recipient_email {:?} does not match draft recipient_email {:?}",
+                item.recipient_email, item.draft.recipient_email
+            ),
+        });
+    }
+    if let Some(col_idx) = table.header_index(config.body_mapping.recipient_column()) {
+        if let Some(row_email) = row.cells.get(col_idx).and_then(|c| c.display_text()) {
+            if row_email != item.recipient_email {
+                return Err(BatchError::RowBindingMismatch {
+                    row_index: item.row_index,
+                    detail: format!(
+                        "preserved recipient_email {:?} does not match table row {:?}",
+                        item.recipient_email, row_email
+                    ),
+                });
+            }
+        }
+    }
+    let actual_docx_sha = sha256_hex(&item.docx.bytes);
+    if item.docx.sha256 != actual_docx_sha {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "preserved docx sha256 mismatch: recorded {}, actual {actual_docx_sha}",
+                item.docx.sha256
+            ),
+        });
+    }
+    let actual_pdf_sha = sha256_hex(&item.pdf.bytes);
+    if item.pdf.sha256 != actual_pdf_sha {
+        return Err(BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: format!(
+                "preserved pdf sha256 mismatch: recorded {}, actual {actual_pdf_sha}",
+                item.pdf.sha256
+            ),
+        });
+    }
+    let actual_artifact_digest = compute_item_artifact_digest(item);
+    match expected_artifact_digest {
+        Some(expected) if expected == actual_artifact_digest => {}
+        Some(_) | None => {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: item.row_index,
+                detail: "preserved artifact manifest digest mismatch".to_string(),
+            });
+        }
+    }
+    validate_attachment_list(&item.draft.attachments).map_err(|err| {
+        BatchError::RowBindingMismatch {
+            row_index: item.row_index,
+            detail: err.to_string(),
+        }
+    })?;
     item.draft.verify_binding(
         expected_template_sha256,
         expected_data_source_sha256,
         expected_row_index,
     )?;
+    if !item.draft.is_protected_from_overwrite() {
+        let expected_attachments = resolve_row_attachments(table, row, config).map_err(|err| {
+            BatchError::RowBindingMismatch {
+                row_index: item.row_index,
+                detail: format!("cannot verify preserved attachments: {err}"),
+            }
+        })?;
+        if item.draft.attachments != expected_attachments {
+            return Err(BatchError::RowBindingMismatch {
+                row_index: item.row_index,
+                detail: "preserved draft attachments do not match resolved row attachments"
+                    .to_string(),
+            });
+        }
+    }
     Ok(())
+}
+
+fn compute_item_artifact_digest(item: &GeneratedRecipientItem) -> String {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(item.row_index as u64).to_be_bytes());
+    push_lp_str(&mut buf, &item.recipient_email);
+    push_lp_str(&mut buf, &item.docx.sha256);
+    push_lp_str(&mut buf, &item.pdf.sha256);
+    sha256_hex(&buf)
+}
+
+fn compute_config_sha256(template: &MailMergeTemplate, config: &BatchGenerationConfig) -> String {
+    let mut buf = Vec::new();
+    push_lp_str(&mut buf, &template.template_sha256);
+    push_lp_str(&mut buf, config.body_mapping.recipient_column());
+    push_lp_str(&mut buf, config.body_mapping.template());
+    buf.extend_from_slice(&(config.body_mapping.fields().len() as u64).to_be_bytes());
+    for field in config.body_mapping.fields() {
+        push_lp_str(&mut buf, &field.placeholder);
+        push_lp_str(&mut buf, &field.column);
+        buf.push(u8::from(field.required));
+    }
+    push_lp_str(&mut buf, &config.subject_template);
+    buf.extend_from_slice(&(config.common_attachments.len() as u64).to_be_bytes());
+    for spec in &config.common_attachments {
+        push_attachment_spec_digest(&mut buf, spec);
+    }
+    match &config.attachment_column {
+        Some(col) => {
+            buf.push(1);
+            push_lp_str(&mut buf, col);
+        }
+        None => buf.push(0),
+    }
+    buf.extend_from_slice(&(config.attachment_catalog.len() as u64).to_be_bytes());
+    for (key, spec) in &config.attachment_catalog {
+        push_lp_str(&mut buf, key);
+        push_attachment_spec_digest(&mut buf, spec);
+    }
+    sha256_hex(&buf)
+}
+
+fn push_attachment_spec_digest(buf: &mut Vec<u8>, spec: &MailMergeAttachmentSpec) {
+    push_lp_str(buf, &spec.filename);
+    push_lp_str(buf, &spec.content_type);
+    buf.extend_from_slice(&(spec.bytes.len() as u64).to_be_bytes());
+    push_lp_str(buf, &sha256_hex(&spec.bytes));
+    match &spec.expected_sha256 {
+        Some(expected) => {
+            buf.push(1);
+            push_lp_str(buf, expected);
+        }
+        None => buf.push(0),
+    }
 }
 
 fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
@@ -1359,33 +1758,100 @@ fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
         .saturating_add(item.draft.body_text.len())
 }
 
-fn build_minimal_docx(paragraphs: &[String]) -> Result<Vec<u8>, BatchRowError> {
+fn build_minimal_docx(
+    paragraphs: &[String],
+    max_document_xml_bytes: usize,
+) -> Result<Vec<u8>, BatchRowError> {
+    let prefix = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<w:document xmlns:w=\"{WML_NS}\"><w:body>"
+    );
+    const SUFFIX: &str = "</w:body></w:document>";
+    let framing_len = prefix.len().saturating_add(SUFFIX.len());
+    if framing_len > max_document_xml_bytes {
+        return Err(BatchRowError::OutputBudgetExceeded {
+            bytes: framing_len,
+            limit: max_document_xml_bytes,
+        });
+    }
+    let body_budget = max_document_xml_bytes - framing_len;
     let mut body = String::new();
     for para in paragraphs {
+        if body.len().saturating_add("<w:p><w:r></w:r></w:p>".len()) > body_budget {
+            return Err(BatchRowError::OutputBudgetExceeded {
+                bytes: framing_len.saturating_add(body.len()),
+                limit: max_document_xml_bytes,
+            });
+        }
         body.push_str("<w:p><w:r>");
         let normalized = para.replace("\r\n", "\n").replace('\r', "\n");
         let mut segment = String::new();
         for ch in normalized.chars() {
             match ch {
                 '\t' => {
-                    flush_xml_text_run(&mut body, &mut segment);
+                    flush_xml_text_run_bounded(
+                        &mut body,
+                        &mut segment,
+                        body_budget,
+                        framing_len,
+                        max_document_xml_bytes,
+                    )?;
+                    if body.len().saturating_add("<w:tab/>".len()) > body_budget {
+                        return Err(BatchRowError::OutputBudgetExceeded {
+                            bytes: framing_len
+                                .saturating_add(body.len())
+                                .saturating_add("<w:tab/>".len()),
+                            limit: max_document_xml_bytes,
+                        });
+                    }
                     body.push_str("<w:tab/>");
                 }
                 '\n' => {
-                    flush_xml_text_run(&mut body, &mut segment);
+                    flush_xml_text_run_bounded(
+                        &mut body,
+                        &mut segment,
+                        body_budget,
+                        framing_len,
+                        max_document_xml_bytes,
+                    )?;
+                    if body.len().saturating_add("<w:br/>".len()) > body_budget {
+                        return Err(BatchRowError::OutputBudgetExceeded {
+                            bytes: framing_len
+                                .saturating_add(body.len())
+                                .saturating_add("<w:br/>".len()),
+                            limit: max_document_xml_bytes,
+                        });
+                    }
                     body.push_str("<w:br/>");
                 }
                 c => segment.push(c),
             }
         }
-        flush_xml_text_run(&mut body, &mut segment);
+        flush_xml_text_run_bounded(
+            &mut body,
+            &mut segment,
+            body_budget,
+            framing_len,
+            max_document_xml_bytes,
+        )?;
+        if body.len().saturating_add("</w:r></w:p>".len()) > body_budget {
+            return Err(BatchRowError::OutputBudgetExceeded {
+                bytes: framing_len
+                    .saturating_add(body.len())
+                    .saturating_add("</w:r></w:p>".len()),
+                limit: max_document_xml_bytes,
+            });
+        }
         body.push_str("</w:r></w:p>");
     }
 
-    let document_xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-<w:document xmlns:w=\"{WML_NS}\"><w:body>{body}</w:body></w:document>"
-    );
+    let document_xml = format!("{prefix}{body}{SUFFIX}");
+    if document_xml.len() > max_document_xml_bytes {
+        return Err(BatchRowError::OutputBudgetExceeded {
+            bytes: document_xml.len(),
+            limit: max_document_xml_bytes,
+        });
+    }
 
     const CONTENT_TYPES: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
@@ -1449,11 +1915,35 @@ fn build_minimal_docx(paragraphs: &[String]) -> Result<Vec<u8>, BatchRowError> {
     Ok(cursor.into_inner())
 }
 
-fn flush_xml_text_run(body: &mut String, segment: &mut String) {
+fn flush_xml_text_run_bounded(
+    body: &mut String,
+    segment: &mut String,
+    body_budget: usize,
+    framing_len: usize,
+    max_document_xml_bytes: usize,
+) -> Result<(), BatchRowError> {
     if segment.is_empty() {
-        return;
+        return Ok(());
     }
-    body.push_str("<w:t xml:space=\"preserve\">");
+    const OPEN: &str = "<w:t xml:space=\"preserve\">";
+    const CLOSE: &str = "</w:t>";
+    let mut escaped_len = OPEN.len().saturating_add(CLOSE.len());
+    for ch in segment.chars() {
+        let add = match ch {
+            '&' => 5,
+            '<' | '>' => 4,
+            other => other.len_utf8(),
+        };
+        escaped_len = escaped_len.saturating_add(add);
+    }
+    let projected = body.len().saturating_add(escaped_len);
+    if projected > body_budget {
+        return Err(BatchRowError::OutputBudgetExceeded {
+            bytes: framing_len.saturating_add(projected),
+            limit: max_document_xml_bytes,
+        });
+    }
+    body.push_str(OPEN);
     for ch in segment.drain(..) {
         match ch {
             '&' => body.push_str("&amp;"),
@@ -1462,7 +1952,8 @@ fn flush_xml_text_run(body: &mut String, segment: &mut String) {
             other => body.push(other),
         }
     }
-    body.push_str("</w:t>");
+    body.push_str(CLOSE);
+    Ok(())
 }
 
 fn push_lp_str(out: &mut Vec<u8>, value: &str) {
@@ -1589,7 +2080,12 @@ mod tests {
                 expected: "a".to_string(),
                 actual: "b".to_string(),
             },
+            BatchError::ConfigDrift {
+                expected: "a".to_string(),
+                actual: "b".to_string(),
+            },
             BatchError::RowCountExceeded { rows: 5, limit: 2 },
+            BatchError::OutputBudgetExceeded { bytes: 9, limit: 4 },
             BatchError::DuplicateRowIndex { row_index: 3 },
             BatchError::RowBindingMismatch {
                 row_index: 3,
@@ -1636,8 +2132,11 @@ mod tests {
 
     #[test]
     fn minimal_docx_handles_tabs_breaks_and_xml_escaping() {
-        let bytes =
-            build_minimal_docx(&["A & B <C> > D\tE\nF\r\nG".to_string()]).expect("minimal docx");
+        let bytes = build_minimal_docx(
+            &["A & B <C> > D\tE\nF\r\nG".to_string()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("minimal docx");
         let doc = Document::open(&bytes).expect("open minimal docx");
         assert!(doc.is_editable());
         let text = doc.paragraphs().expect("paras")[0].text();
@@ -1713,7 +2212,11 @@ mod tests {
     #[test]
     fn template_rejects_malformed_or_invalid_docx() {
         assert!(MailMergeTemplate::from_docx_bytes(b"not-a-zip").is_err());
-        let bad_docx = build_minimal_docx(&["Hello {{unclosed".to_string()]).expect("docx");
+        let bad_docx = build_minimal_docx(
+            &["Hello {{unclosed".to_string()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("docx");
         assert!(matches!(
             MailMergeTemplate::from_docx_bytes(&bad_docx),
             Err(BatchConfigError::MalformedTemplate(_))
@@ -1793,7 +2296,11 @@ mod tests {
         assert!(matches!(err, BatchRowError::MissingMergeField { .. }));
 
         // Cover run-scoped DOCX template missing placeholder error & cross-run uniform missing placeholder.
-        let run_docx = build_minimal_docx(&["Hi {{missing}}".to_string()]).expect("docx");
+        let run_docx = build_minimal_docx(
+            &["Hi {{missing}}".to_string()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("docx");
         let run_tpl = MailMergeTemplate::from_docx_bytes(&run_docx).expect("tpl");
         let err = super::render_docx_and_clean_pdf(
             &run_tpl,
@@ -1802,6 +2309,145 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, BatchRowError::MissingMergeField { .. }));
+
+        // Cover build_minimal_docx XML byte cap fail-closed rejection (framing, body, tab, br, close).
+        let framing = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<w:document xmlns:w=\"{}\"><w:body></w:body></w:document>",
+            super::WML_NS
+        )
+        .len();
+        assert!(matches!(
+            build_minimal_docx(&["hello".to_string()], framing - 1),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            build_minimal_docx(&["hello world".to_string()], framing + 10),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+        // "<w:p><w:r>" (10) + "<w:t xml:space=\"preserve\">a</w:t>" (33) = 43; "<w:tab/>" = 8 -> 51
+        assert!(matches!(
+            build_minimal_docx(&["a\tb".to_string()], framing + 45),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            build_minimal_docx(&["a\nb".to_string()], framing + 45),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            build_minimal_docx(&["a&<b>".to_string()], framing + 30),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+        // Empty paragraph: "<w:p><w:r>" (10) + "</w:r></w:p>" (11) = 21 -> fail at framing + 20? Needs >= 21 for start check.
+        assert!(matches!(
+            build_minimal_docx(&["a".to_string(), "".to_string()], framing + 58),
+            Err(BatchRowError::OutputBudgetExceeded { .. })
+        ));
+
+        // Cover generate_single_row pre-DOCX budget short-circuits (batch full, body > remaining, subject > remaining).
+        let table = crate::mail_merge::parse_csv(
+            b"email,N\na@example.com,HelloWorld\n",
+            &crate::mail_merge::CsvOptions::with_encoding(crate::mail_merge::SourceEncoding::Utf8),
+        )
+        .expect("csv");
+        let mapping = MergeMapping::new(
+            "Body {{n}}",
+            "email",
+            vec![crate::mail_merge::FieldMapping::new("n", "N", true)],
+        )
+        .expect("mapping");
+        let tpl_bytes = build_minimal_docx(
+            &["Hi {{n}}".to_string()],
+            crate::Limits::default().max_document_xml_bytes,
+        )
+        .expect("tpl");
+        let tpl = MailMergeTemplate::from_docx_bytes(&tpl_bytes).expect("tpl");
+        let previews = mapping.preview_batch(&table);
+        let subj_parts = crate::mail_merge::preview::parse_template("Subj {{n}}").expect("subj");
+        let mut cfg = super::BatchGenerationConfig::new("Subj {{n}}", mapping.clone());
+        cfg.limits.max_total_batch_bytes = 10;
+        let res_full = super::generate_single_row(
+            &tpl,
+            &table,
+            &cfg,
+            &subj_parts,
+            &table.rows[0],
+            previews[0].clone(),
+            1,
+            10,
+        );
+        assert!(matches!(
+            res_full.errors.as_slice(),
+            [BatchRowError::OutputBudgetExceeded { .. }]
+        ));
+        cfg.limits.max_total_batch_bytes = 20;
+        cfg.limits.max_artifact_bytes_per_row = 100;
+        let res_body_rem = super::generate_single_row(
+            &tpl,
+            &table,
+            &cfg,
+            &subj_parts,
+            &table.rows[0],
+            previews[0].clone(),
+            1,
+            10,
+        );
+        assert!(matches!(
+            res_body_rem.errors.as_slice(),
+            [BatchRowError::OutputBudgetExceeded { .. }]
+        ));
+        cfg.limits.max_total_batch_bytes = 28;
+        let res_subj_rem = super::generate_single_row(
+            &tpl,
+            &table,
+            &cfg,
+            &subj_parts,
+            &table.rows[0],
+            previews[0].clone(),
+            1,
+            10,
+        );
+        assert!(matches!(
+            res_subj_rem.errors.as_slice(),
+            [BatchRowError::OutputBudgetExceeded { .. }]
+        ));
+
+        // Cover RenderSinglePassError::into_row_error & budget overflow path.
+        let missing_err =
+            super::RenderSinglePassError::MissingField("x".to_string()).into_row_error(100);
+        assert!(matches!(
+            missing_err,
+            BatchRowError::MissingMergeField { .. }
+        ));
+        let budget_err = super::RenderSinglePassError::BudgetExceeded {
+            bytes: 20,
+            limit: 10,
+        }
+        .into_row_error(100);
+        assert!(matches!(
+            budget_err,
+            BatchRowError::OutputBudgetExceeded {
+                bytes: 110,
+                limit: 100
+            }
+        ));
+
+        // Cover compute_config_sha256 with pinned common attachment digest.
+        let mapping = MergeMapping::new(
+            "Hi {{n}}",
+            "email",
+            vec![crate::mail_merge::FieldMapping::new("n", "N", true)],
+        )
+        .expect("mapping");
+        let mut cfg = super::BatchGenerationConfig::new("S", mapping);
+        cfg.common_attachments.push(
+            super::MailMergeAttachmentSpec::from_bytes("a.txt", "text/plain", b"abc".to_vec())
+                .with_expected_sha256(sha256_hex(b"abc")),
+        );
+        let d1 = super::compute_config_sha256(&run_tpl, &cfg);
+        cfg.common_attachments[0].expected_sha256 = None;
+        let d2 = super::compute_config_sha256(&run_tpl, &cfg);
+        assert_ne!(d1, d2);
 
         // Cover item_byte_size & Display for RowBindingMismatch.
         let msg = BatchError::RowBindingMismatch {
