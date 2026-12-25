@@ -4,7 +4,14 @@
 //! The crate is a pure library. It has no database, authentication, migration,
 //! runtime, network or file-system dependency. It does not run PowerPoint or
 //! claim native PowerPoint round-trip qualification: native re-open, playback,
-//! timing, media and dual-screen behavior remain separate acceptance work.
+//! timing, media and dual-screen hardware behavior remain separate acceptance
+//! work.
+//!
+//! In addition to the editable `.pptx` slice, the crate exposes a pure
+//! slideshow session controller ([`SlideshowController`]) with fail-closed
+//! dual-screen privacy separation: [`AudienceFrame`] structurally cannot carry
+//! speaker notes, presenter timer, next-slide preview or private presenter
+//! metadata, while [`PresenterFrame`] carries those presenter-only fields.
 //!
 //! # Narrow slice contract
 //!
@@ -80,6 +87,7 @@ mod model;
 pub mod objects;
 mod ooxml;
 mod slide;
+mod slideshow;
 
 #[cfg(test)]
 mod proptest_test;
@@ -101,4 +109,11 @@ pub use objects::{
     GroupTransform, ObjectError, ObjectMeta, ObjectRegistry, Point, RemoveReport, ShapeFill,
     ShapeGeometry, ShapeObject, SlideObject, TableCell, TableError, TableRange, UngroupReport,
     UnsupportedEmbedded, CONNECTOR_SITE_COUNT, FIRST_OBJECT_ID, MAX_GROUP_DEPTH, MAX_TABLE_CELLS,
+};
+pub use slideshow::{
+    AudienceContent, AudienceDisplay, AudienceFrame, AudienceSlide, DisplayEvent, DisplayId,
+    DisplayTopology, ExitReason, FocusRestoration, FocusTarget, KeyboardCommand, OutputLayout,
+    PresentationKey, PresenterDisplay, PresenterFrame, PresenterMetadata, PresenterTimer,
+    ShieldReason, SlidePreview, SlideshowController, SlideshowDeck, SlideshowError, SlideshowPhase,
+    SlideshowSlide, SlideshowTransition, SpeakerNotes,
 };
