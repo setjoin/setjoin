@@ -149,12 +149,23 @@ function audit(through, index) {
 	return { through, status: streak === NIGHTS ? 'administrator-review-required' : 'hold', streak, nights };
 }
 
+// Git branch refs prohibit specific ASCII characters, not Unicode whitespace.
+// Keep the offline checker independent of a Git executable or checkout.
+function validBranch(name) {
+	if (typeof name !== 'string' || !name.isWellFormed() || name === 'HEAD' ||
+		name.startsWith('-') || name.endsWith('.') || name.includes('..') || name.includes('@{')) return false;
+	for (const ch of name) {
+		if (ch <= ' ' || ch === '\x7f' || '~^:?*[\\'.includes(ch)) return false;
+	}
+	return name.split('/').every((part) => part && !part.startsWith('.') && !part.endsWith('.lock'));
+}
+
 function auditCandidate(revision, index) {
 	if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error('invalid revision');
 	const batch = JSON.parse(fs.readFileSync(index, 'utf8'));
 	if (!Array.isArray(batch) || batch.length !== 3) throw new Error('expected three runs');
 	const branch = batch[0]?.head_branch;
-	if (typeof branch !== 'string' || !branch || /\s/.test(branch)) throw new Error('invalid branch');
+	if (!validBranch(branch)) throw new Error('invalid branch');
 
 	// The trusted index contains the complete batch, including failures. Never
 	// filter for success or sort away an out-of-order or overlapping dispatch.

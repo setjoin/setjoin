@@ -406,6 +406,17 @@ test('three first-attempt runs of one candidate on the same date permit only rev
 	held(check(), 0, 1, 'missing-first-attempt');
 });
 
+test('candidate branch names follow Git ref rules without rejecting non-ASCII text', (t) => {
+	const { runs, review } = candidate(t);
+	for (const branch of ['fix/前端\u3000修复', 'fix..candidate', 'fix/.local', 'tmp.lock/one',
+		'team//topic', 'refs/tail.', 'topic/', '-topic', 'HEAD', 'bad name', 'bad@{ref',
+		'bad\\name', 'bad[ref', 'bad\u007fref', 'topic\u0000suffix']) {
+		for (const run of runs) run.head_branch = branch;
+		const result = review();
+		assert.equal(result.status, branch === 'fix/前端\u3000修复' ? 0 : 2, JSON.stringify(branch));
+	}
+});
+
 test('candidate cannot select around missing, reordered, mixed or rerun workflows', (t) => {
 	const { runs, review } = candidate(t);
 	const reject = (patch) => {
