@@ -837,7 +837,8 @@ export class ComposeStore {
 		const display = s.name ? `${s.name} <${s.email}>` : s.email;
 		if (target === 'replyTo') this.replyTo = s.email;
 		else this.#appendRecipientTo(target, display);
-		this.#recordRecipientSource(norm, s.source);
+		const recordedSource = this.#isValidatedDirectoryEmail(s.email) ? 'directory' : s.source;
+		this.#recordRecipientSource(norm, recordedSource);
 		this.#recipientMeta.set(this.#metaKey(target, norm), { displayName: s.name || s.email, source, visibility });
 		this.#dismissGalDropdown();
 	}

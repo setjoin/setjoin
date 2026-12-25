@@ -1032,6 +1032,44 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		await Promise.resolve();
 		expect(c.galShow).toBe(false);
 	});
+
+	it('promotes a legacy unsourced alias confirmed by fresh GAL to sticky directory source', async () => {
+		vi.useFakeTimers();
+		vi.mocked(recordSend).mockReset();
+		vi.mocked(loadSession).mockResolvedValue({} as never);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'email-1': { id: 'm-alias' } }, notCreated: {} },
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online',
+			response: { created: { 'sub-1': { id: 's-alias' } } },
+		} as never);
+
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.fromEmail = 'me@corp.test';
+		vi.mocked(galSearch).mockResolvedValueOnce([
+			{
+				id: 'd1',
+				displayName: 'Alex',
+				email: 'alex@corp.test',
+				addresses: [
+					{ email: 'alex@corp.test', type: 'primary', isPrimary: true },
+					{ email: 'alias@corp.test', type: 'alias', isPrimary: false },
+				],
+				source: 'directory',
+				visibility: 'org',
+			},
+		]);
+		c.onGalInput('to', 'alias');
+		await vi.advanceTimersByTimeAsync(200);
+		c.pickCacheSuggestion({ email: 'alias@corp.test', name: 'Alex Alias', count: 1 });
+
+		vi.useRealTimers();
+		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
+		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory');
+	});
 });
 
 describe('ComposeStore.createAndSubmit orchestration', () => {
