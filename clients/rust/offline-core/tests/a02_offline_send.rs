@@ -422,13 +422,17 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
 
     // Lost response transitions queued -> submitting -> unconfirmed with NO DB lock held.
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     transport.push_submit(SubmitOutcome::UnknownLostResponse);
     let lost = session
         .attempt_send_queued("q1", &transport, NOW_MS + 3)
         .unwrap();
     assert_eq!(lost.state, A02OutboxState::Unconfirmed);
     assert_eq!(lost.last_error.as_deref(), Some("lost_response"));
-    assert_eq!(transport.calls(), vec!["verify_send_auth", "submit"]);
+    assert_eq!(
+        transport.calls(),
+        vec!["verify_send_auth", "lookup_receipt", "submit"]
+    );
     assert!(!transport.lock_held(), "DB lock must be released during transport calls");
     assert_eq!(transport.submit_count(), 1);
 
@@ -595,6 +599,7 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         .unwrap();
     let d3_q = session.queue_send("d3", "q3", NOW_MS + 40).unwrap();
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     transport.push_submit(SubmitOutcome::Confirmed {
         receipt_id: "".into(),
         attachment_digest: d3_q.attachment_digest.clone(),
@@ -613,6 +618,7 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         .unwrap();
     let d4_q = session.queue_send("d4", "q4", NOW_MS + 42).unwrap();
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     transport.push_submit(SubmitOutcome::Confirmed {
         receipt_id: "rcpt-4".into(),
         attachment_digest: d4_q.attachment_digest.clone(),
@@ -628,6 +634,7 @@ fn a02_03_lost_response_restart_stays_unconfirmed_verifies_auth_then_reconciles_
         .unwrap();
     session.queue_send("d5", "q5", NOW_MS + 44).unwrap();
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     transport.push_submit(SubmitOutcome::Rejected {
         reason: "policy_block".into(),
     });
@@ -984,6 +991,7 @@ fn a02_session_lock_gate_and_return_unconfirmed_to_draft_ack() {
     );
 
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     transport.push_submit(SubmitOutcome::UnknownLostResponse);
     let unc = session
         .attempt_send_queued("q1", &transport, NOW_MS + 3)
@@ -1027,19 +1035,36 @@ fn a02_session_lock_gate_and_return_unconfirmed_to_draft_ack() {
     assert_eq!(orig.state, A02OutboxState::ReturnedToDraft);
     assert_eq!(orig.operation_id, queued.operation_id);
 
-    // Returned-to-draft item cannot be sent or reconciled again.
+    // Returned-to-draft item cannot be sent again, but late server receipts
+    // still reconcile cleanly without flipping back to `unconfirmed`.
     assert_eq!(
         session.attempt_send_queued("q1", &transport, NOW_MS + 7),
         Err(A02Error::InvalidState {
             current: A02OutboxState::ReturnedToDraft
         })
     );
-    assert_eq!(
-        session.reconcile_unconfirmed("q1", &transport, NOW_MS + 7),
-        Err(A02Error::InvalidState {
-            current: A02OutboxState::ReturnedToDraft
-        })
-    );
+    transport.clear_calls();
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
+    let still_returned = session
+        .reconcile_unconfirmed("q1", &transport, NOW_MS + 7)
+        .unwrap();
+    assert_eq!(still_returned.state, A02OutboxState::ReturnedToDraft);
+    assert_eq!(still_returned.last_error.as_deref(), Some("receipt_absent"));
+    assert_eq!(transport.submit_count(), 1, "reconcile must never resubmit");
+
+    transport.clear_calls();
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Committed {
+        receipt_id: "rcpt-late-1".into(),
+        attachment_digest: queued.attachment_digest.clone(),
+    });
+    let late_confirmed = session
+        .reconcile_unconfirmed("q1", &transport, NOW_MS + 8)
+        .unwrap();
+    assert_eq!(late_confirmed.state, A02OutboxState::Confirmed);
+    assert_eq!(late_confirmed.receipt_id.as_deref(), Some("rcpt-late-1"));
+    assert_eq!(transport.submit_count(), 1, "late reconcile must never resubmit");
 
     // Revoking offline license fails closed on unlocked session.
     core.a01_set_offline_license(&owner, "101", NOW_MS + DAY_MS, true, NOW_MS + 10)
@@ -1157,9 +1182,214 @@ fn a02_canonical_attachment_digest_detects_metadata_tampering_and_duplicate_acti
     ));
     let transport = MockTransport::new(Some(core));
     transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Absent);
     assert!(matches!(
         session.attempt_send_queued("q2", &transport, NOW_MS + 5),
         Err(A02Error::Integrity(_))
     ));
     assert_eq!(transport.submit_count(), 0);
+}
+
+#[test]
+fn a02_review_fixes_presubmit_receipt_post_submit_access_and_unconditional_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "a02-pass-fixes");
+    let owner = register_owner(&core, "101", "m1@example.test", NOW_MS);
+    core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS)
+        .unwrap();
+    let session = open_unlocked_session(core.clone(), &owner, "101", NOW_MS);
+
+    // Fix 1: attempt_send_queued checks lookup_receipt before submit().
+    let att = abc_attachment("att-pre", "pre.txt");
+    session
+        .save_draft(
+            &draft_input("d-pre", "mbox-1", &["b@e"], "Pre", "Body", vec![att]),
+            NOW_MS,
+        )
+        .unwrap();
+    let q_pre = session.queue_send("d-pre", "q-pre", NOW_MS + 1).unwrap();
+    let transport = MockTransport::new(Some(core.clone()));
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Committed {
+        receipt_id: "rcpt-pre-1".into(),
+        attachment_digest: q_pre.attachment_digest.clone(),
+    });
+    let settled = session
+        .attempt_send_queued("q-pre", &transport, NOW_MS + 2)
+        .unwrap();
+    assert_eq!(settled.state, A02OutboxState::Confirmed);
+    assert_eq!(settled.receipt_id.as_deref(), Some("rcpt-pre-1"));
+    assert_eq!(transport.calls(), vec!["verify_send_auth", "lookup_receipt"]);
+    assert_eq!(transport.submit_count(), 0);
+
+    // Pre-submit digest mismatch -> unconfirmed + Integrity error (0 submits).
+    session
+        .save_draft(&draft_input("d-bad", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .unwrap();
+    session.queue_send("d-bad", "q-bad", NOW_MS + 3).unwrap();
+    transport.clear_calls();
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Committed {
+        receipt_id: "rcpt-bad".into(),
+        attachment_digest: "f".repeat(64),
+    });
+    assert!(matches!(
+        session.attempt_send_queued("q-bad", &transport, NOW_MS + 4),
+        Err(A02Error::Integrity(_))
+    ));
+    assert_eq!(
+        session.get_outbox("q-bad", NOW_MS + 4).unwrap().unwrap().state,
+        A02OutboxState::Unconfirmed
+    );
+    assert_eq!(transport.submit_count(), 0);
+
+    // Pre-submit Unavailable -> stays queued fail-closed (0 submits).
+    session
+        .save_draft(&draft_input("d-unav", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .unwrap();
+    session.queue_send("d-unav", "q-unav", NOW_MS + 5).unwrap();
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::Unavailable {
+        reason: "gateway_503".into(),
+    });
+    assert_eq!(
+        session.attempt_send_queued("q-unav", &transport, NOW_MS + 6),
+        Err(A02Error::Transport("gateway_503".into()))
+    );
+    assert_eq!(
+        session.get_outbox("q-unav", NOW_MS + 6).unwrap().unwrap().state,
+        A02OutboxState::Queued
+    );
+    assert_eq!(transport.submit_count(), 0);
+
+    // Pre-submit AuthDenied -> persists revocation, rejects queued item (0 submits).
+    transport.push_verify(Ok(true));
+    transport.push_lookup(ReceiptLookup::AuthDenied);
+    assert_eq!(
+        session.attempt_send_queued("q-unav", &transport, NOW_MS + 7),
+        Err(A02Error::AuthRevoked)
+    );
+    assert_eq!(
+        session.get_outbox("q-unav", NOW_MS + 7).unwrap().unwrap().state,
+        A02OutboxState::Rejected
+    );
+    assert_eq!(
+        session.queue_send("d-unav", "q-unav-2", NOW_MS + 8),
+        Err(A02Error::AuthRevoked),
+        "AuthDenied must persist can_send = 0"
+    );
+
+    // Fix 4: concurrent cancel during verify_send_auth == Ok(false) preserves
+    // `cancelled` state AND still persists `can_send = 0`.
+    core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS + 10)
+        .unwrap();
+    session
+        .save_draft(&draft_input("d-race", "mbox-1", &["b@e"], "S", "B", vec![]), NOW_MS)
+        .unwrap();
+    session.queue_send("d-race", "q-race", NOW_MS + 11).unwrap();
+    struct CancelAndDenyTransport {
+        core: Arc<OfflineCore>,
+        owner: String,
+    }
+    impl A02Transport for CancelAndDenyTransport {
+        fn verify_send_auth(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+        ) -> Result<bool, TransportError> {
+            let s = open_unlocked_session(self.core.clone(), &self.owner, "101", NOW_MS + 12);
+            s.cancel_queued("q-race", NOW_MS + 12).unwrap();
+            Ok(false)
+        }
+        fn submit(&self, _req: &A02SubmitRequest) -> SubmitOutcome {
+            panic!("submit must not be called")
+        }
+        fn lookup_receipt(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+            _operation_id: &str,
+        ) -> ReceiptLookup {
+            panic!("lookup_receipt must not be called")
+        }
+    }
+    let race_transport = CancelAndDenyTransport {
+        core: core.clone(),
+        owner: owner.clone(),
+    };
+    assert_eq!(
+        session.attempt_send_queued("q-race", &race_transport, NOW_MS + 12),
+        Err(A02Error::AuthRevoked)
+    );
+    assert_eq!(
+        session.get_outbox("q-race", NOW_MS + 13).unwrap().unwrap().state,
+        A02OutboxState::Cancelled,
+        "concurrently cancelled row must remain cancelled"
+    );
+    assert_eq!(
+        session.queue_send("d-race", "q-race-2", NOW_MS + 13),
+        Err(A02Error::AuthRevoked),
+        "can_send = 0 must persist even when outbox row update affected 0 rows"
+    );
+
+    // Fix 3: license revoked mid-flight during transport.submit() still commits
+    // the settled receipt, then returns AccessDenied with zero leaked content.
+    core.a02_set_send_right(&owner, "101", "mbox-1", true, NOW_MS + 20)
+        .unwrap();
+    session
+        .save_draft(
+            &draft_input("d-mid", "mbox-1", &["b@e"], "Secret", "Body", vec![]),
+            NOW_MS,
+        )
+        .unwrap();
+    let q_mid = session.queue_send("d-mid", "q-mid", NOW_MS + 21).unwrap();
+    struct RevokeLicenseOnSubmit {
+        core: Arc<OfflineCore>,
+        owner: String,
+    }
+    impl A02Transport for RevokeLicenseOnSubmit {
+        fn verify_send_auth(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+        ) -> Result<bool, TransportError> {
+            Ok(true)
+        }
+        fn lookup_receipt(
+            &self,
+            _owner_id: &str,
+            _account_id: &str,
+            _sender_mailbox_id: &str,
+            _operation_id: &str,
+        ) -> ReceiptLookup {
+            ReceiptLookup::Absent
+        }
+        fn submit(&self, req: &A02SubmitRequest) -> SubmitOutcome {
+            self.core
+                .a01_set_offline_license(&self.owner, "101", NOW_MS + DAY_MS, true, NOW_MS + 22)
+                .unwrap();
+            SubmitOutcome::Confirmed {
+                receipt_id: "rcpt-mid-1".into(),
+                attachment_digest: req.attachment_digest.clone(),
+            }
+        }
+    }
+    let mid_transport = RevokeLicenseOnSubmit {
+        core: core.clone(),
+        owner: owner.clone(),
+    };
+    assert_eq!(
+        session.attempt_send_queued("q-mid", &mid_transport, NOW_MS + 22),
+        Err(A02Error::AccessDenied(A01AccessState::LicenseRevoked))
+    );
+    // Restore license and confirm receipt was durably committed anyway.
+    core.a01_set_offline_license(&owner, "101", NOW_MS + 30 * DAY_MS, false, NOW_MS + 25)
+        .unwrap();
+    let persisted = session.get_outbox("q-mid", NOW_MS + 26).unwrap().unwrap();
+    assert_eq!(persisted.state, A02OutboxState::Confirmed);
+    assert_eq!(persisted.receipt_id.as_deref(), Some("rcpt-mid-1"));
+    assert_eq!(persisted.operation_id, q_mid.operation_id);
 }
