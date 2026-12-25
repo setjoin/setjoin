@@ -12,7 +12,9 @@ migration, runtime, network or file-system dependency and is not wired into
 Candidate narrow slice only. Synthetic fixtures and unit/property tests pass;
 the issue's native PowerPoint LTSC 2024 re-open, round-trip, playback, timing,
 media and dual-screen acceptance remains **未验 / NOT RUN**. The whole ticket is
-not complete and no deployment or rollout decision is made here.
+not complete and no deployment or rollout decision is made here. The D03
+object model slice below is also pure-library only: desktop/web UI wiring and
+native PowerPoint LTSC 2024 comparative verification remain open on `#1033`.
 
 ## Editable slice
 
@@ -137,6 +139,40 @@ partial write.
   may be normalized. Known limitation: `docProps/app.xml` extended properties
   are preserved verbatim and its slide counts are not refreshed; it is not part
   of the acceptance evidence.
+
+## D03 object model slice (#1033)
+
+`src/objects/` (`setjoin_presentation_format::objects`, re-exported at the
+crate root) is a pure-library slide object model for D03 (`Refs #1033`),
+independent of the `.pptx` byte editor above. It provides slide-scoped
+`ObjectRegistry` identity (`ObjectId`), `SlideObject` shape/group/connector/
+table/chart/formula/`UnsupportedEmbedded` variants carrying alt text,
+decorative flag, z-order and explicit reading order; checked EMU `Bounds`;
+move/align, nested group/ungroup, connector binding with cross-slide endpoint
+rejection and structured detach diagnostics, reading-order permutation and
+traversal, and fail-closed `validate_slide_objects` (unique ids/orders, exact
+group child-union bounds, no cycles/duplicate parents/orphans/depth overflow,
+same-slide anchor targets, table span coverage, chart lengths/finiteness,
+non-empty formula text). `copy_selection_to_slide` and
+`duplicate_slide_objects` mint fresh target ids disjoint from source ids,
+preserve hierarchy, metadata and relative orders, remap internal connector
+anchors and detach endpoints outside the selection to absolute free points
+with diagnostics; the source registry is never mutated. Editable tables
+validate merged-span coverage and support merge/split/text edits; charts
+support category/series add/update/rename/remove validation; formulas stay
+structured text with display mode and optional cached preview (never
+rasterized); unsupported embedded objects remain present and report
+`DegradationDiagnostic { editable: false, ... }`.
+
+`tests/objects_d03.rs` covers nested groups, ungroup coordinate preservation,
+cycle/self-group/depth rejection, all six align modes, checked overflow
+rollback, connector cross-slide rejection and delete/ungroup detach,
+copy/duplicate with fresh ids and source immutability, table/chart/formula
+editing across copy, alt text/decorative/reading-order preservation,
+degradation diagnostics and a bounded operation sequence validating after each
+step. This slice is not yet wired into `open`/`to_bytes`, WOPI, Drive,
+`setjoind` or desktop/web UI, and has no native PowerPoint LTSC 2024
+comparative verification; those downstream items remain open on `#1033`.
 
 ## Verification
 
