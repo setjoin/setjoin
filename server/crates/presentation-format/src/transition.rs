@@ -126,6 +126,8 @@ pub enum CardinalDirection {
 }
 
 impl CardinalDirection {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Up, Self::Down];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Left => "l",
@@ -156,6 +158,8 @@ pub enum OrdinalDirection {
 }
 
 impl OrdinalDirection {
+    pub const ALL: [Self; 4] = [Self::LeftUp, Self::RightUp, Self::LeftDown, Self::RightDown];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::LeftUp => "lu",
@@ -191,6 +195,17 @@ pub enum EightDirection {
 }
 
 impl EightDirection {
+    pub const ALL: [Self; 8] = [
+        Self::Left,
+        Self::Right,
+        Self::Up,
+        Self::Down,
+        Self::LeftUp,
+        Self::RightUp,
+        Self::LeftDown,
+        Self::RightDown,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Left => "l",
@@ -228,6 +243,8 @@ pub enum TransitionOrientation {
 }
 
 impl TransitionOrientation {
+    pub const ALL: [Self; 2] = [Self::Horizontal, Self::Vertical];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Horizontal => "horz",
@@ -252,6 +269,8 @@ pub enum SplitDirection {
 }
 
 impl SplitDirection {
+    pub const ALL: [Self; 2] = [Self::In, Self::Out];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::In => "in",
@@ -276,6 +295,8 @@ pub enum RevealDirection {
 }
 
 impl RevealDirection {
+    pub const ALL: [Self; 2] = [Self::Left, Self::Right];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Left => "l",
@@ -389,6 +410,235 @@ impl TransitionEffect {
     pub(crate) const fn uses_p14(&self) -> bool {
         matches!(self, Self::Reveal { .. })
     }
+}
+
+/// Canonical metadata entry for one supported basic/directional slide
+/// transition variant per ECMA-376 Part 1 §19.5 and MS-PPTX `p14`.
+///
+/// Consumed by inventory verification (e.g., D14) to ensure every direction,
+/// orientation, and `thruBlk` option is enumerated and round-trips faithfully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionVariantDescriptor {
+    /// Human-readable family label (matches [`TransitionEffect::label`]).
+    pub family: &'static str,
+    /// Exact canonical OOXML element tag (e.g. `"p:cover"`, `"p:pull"`, `"p14:reveal"`).
+    pub ooxml_element: &'static str,
+    /// XML namespace URI owning `ooxml_element`.
+    pub namespace_uri: &'static str,
+    /// Unique variant key within `family` describing direction/orientation/`thruBlk`.
+    pub variant_key: &'static str,
+    /// Whether this variant matches the OOXML default when attributes are omitted.
+    pub is_default: bool,
+    /// Whether this variant passes through a black backdrop (`thruBlk="1"`).
+    pub thru_blk: bool,
+    /// Concrete transition effect representing this catalog item.
+    pub effect: TransitionEffect,
+}
+
+/// Enumerate every supported D06 basic and spatial-direction slide transition
+/// variant with its canonical OOXML element, namespace, direction/parameters,
+/// and `thru_blk` flag.
+///
+/// Covers `None`, `Cut`, `Fade`, `Push`, `Wipe`, `Split`, `Reveal`
+/// (`p14:reveal`), `Cover` (`p:cover`), `Uncover` (`p:pull`), `Dissolve`,
+/// `Blinds`, `Checker`, `Comb`, `Strips`, and `RandomBar` (50 variants total).
+pub fn basic_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> {
+    let mut catalog = Vec::with_capacity(50);
+
+    catalog.push(TransitionVariantDescriptor {
+        family: "none",
+        ooxml_element: "p:transition",
+        namespace_uri: PM_NS,
+        variant_key: "none",
+        is_default: true,
+        thru_blk: false,
+        effect: TransitionEffect::None,
+    });
+
+    for thru_blk in [false, true] {
+        catalog.push(TransitionVariantDescriptor {
+            family: "cut",
+            ooxml_element: "p:cut",
+            namespace_uri: PM_NS,
+            variant_key: if thru_blk { "thruBlk" } else { "default" },
+            is_default: !thru_blk,
+            thru_blk,
+            effect: TransitionEffect::Cut { thru_blk },
+        });
+    }
+
+    for thru_blk in [false, true] {
+        catalog.push(TransitionVariantDescriptor {
+            family: "fade",
+            ooxml_element: "p:fade",
+            namespace_uri: PM_NS,
+            variant_key: if thru_blk { "thruBlk" } else { "smooth" },
+            is_default: !thru_blk,
+            thru_blk,
+            effect: TransitionEffect::Fade { thru_blk },
+        });
+    }
+
+    for dir in CardinalDirection::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "push",
+            ooxml_element: "p:push",
+            namespace_uri: PM_NS,
+            variant_key: dir.as_str(),
+            is_default: dir == CardinalDirection::Left,
+            thru_blk: false,
+            effect: TransitionEffect::Push { dir },
+        });
+    }
+
+    for dir in CardinalDirection::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "wipe",
+            ooxml_element: "p:wipe",
+            namespace_uri: PM_NS,
+            variant_key: dir.as_str(),
+            is_default: dir == CardinalDirection::Left,
+            thru_blk: false,
+            effect: TransitionEffect::Wipe { dir },
+        });
+    }
+
+    for orient in TransitionOrientation::ALL {
+        for dir in [SplitDirection::Out, SplitDirection::In] {
+            let variant_key = match (orient, dir) {
+                (TransitionOrientation::Horizontal, SplitDirection::Out) => "horz-out",
+                (TransitionOrientation::Horizontal, SplitDirection::In) => "horz-in",
+                (TransitionOrientation::Vertical, SplitDirection::Out) => "vert-out",
+                (TransitionOrientation::Vertical, SplitDirection::In) => "vert-in",
+            };
+            catalog.push(TransitionVariantDescriptor {
+                family: "split",
+                ooxml_element: "p:split",
+                namespace_uri: PM_NS,
+                variant_key,
+                is_default: orient == TransitionOrientation::Horizontal
+                    && dir == SplitDirection::Out,
+                thru_blk: false,
+                effect: TransitionEffect::Split { orient, dir },
+            });
+        }
+    }
+
+    for dir in RevealDirection::ALL {
+        for thru_blk in [false, true] {
+            let variant_key = match (dir, thru_blk) {
+                (RevealDirection::Left, false) => "l",
+                (RevealDirection::Left, true) => "l-thruBlk",
+                (RevealDirection::Right, false) => "r",
+                (RevealDirection::Right, true) => "r-thruBlk",
+            };
+            catalog.push(TransitionVariantDescriptor {
+                family: "reveal",
+                ooxml_element: "p14:reveal",
+                namespace_uri: P14_NS,
+                variant_key,
+                is_default: dir == RevealDirection::Left && !thru_blk,
+                thru_blk,
+                effect: TransitionEffect::Reveal { dir, thru_blk },
+            });
+        }
+    }
+
+    for dir in EightDirection::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "cover",
+            ooxml_element: "p:cover",
+            namespace_uri: PM_NS,
+            variant_key: dir.as_str(),
+            is_default: dir == EightDirection::Left,
+            thru_blk: false,
+            effect: TransitionEffect::Cover { dir },
+        });
+    }
+
+    for dir in EightDirection::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "uncover",
+            ooxml_element: "p:pull",
+            namespace_uri: PM_NS,
+            variant_key: dir.as_str(),
+            is_default: dir == EightDirection::Left,
+            thru_blk: false,
+            effect: TransitionEffect::Uncover { dir },
+        });
+    }
+
+    catalog.push(TransitionVariantDescriptor {
+        family: "dissolve",
+        ooxml_element: "p:dissolve",
+        namespace_uri: PM_NS,
+        variant_key: "default",
+        is_default: true,
+        thru_blk: false,
+        effect: TransitionEffect::Dissolve,
+    });
+
+    for orient in TransitionOrientation::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "blinds",
+            ooxml_element: "p:blinds",
+            namespace_uri: PM_NS,
+            variant_key: orient.as_str(),
+            is_default: orient == TransitionOrientation::Horizontal,
+            thru_blk: false,
+            effect: TransitionEffect::Blinds { orient },
+        });
+    }
+
+    for orient in TransitionOrientation::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "checker",
+            ooxml_element: "p:checker",
+            namespace_uri: PM_NS,
+            variant_key: orient.as_str(),
+            is_default: orient == TransitionOrientation::Horizontal,
+            thru_blk: false,
+            effect: TransitionEffect::Checker { orient },
+        });
+    }
+
+    for orient in TransitionOrientation::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "comb",
+            ooxml_element: "p:comb",
+            namespace_uri: PM_NS,
+            variant_key: orient.as_str(),
+            is_default: orient == TransitionOrientation::Horizontal,
+            thru_blk: false,
+            effect: TransitionEffect::Comb { orient },
+        });
+    }
+
+    for dir in OrdinalDirection::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "strips",
+            ooxml_element: "p:strips",
+            namespace_uri: PM_NS,
+            variant_key: dir.as_str(),
+            is_default: dir == OrdinalDirection::LeftUp,
+            thru_blk: false,
+            effect: TransitionEffect::Strips { dir },
+        });
+    }
+
+    for orient in TransitionOrientation::ALL {
+        catalog.push(TransitionVariantDescriptor {
+            family: "randomBar",
+            ooxml_element: "p:randomBar",
+            namespace_uri: PM_NS,
+            variant_key: orient.as_str(),
+            is_default: orient == TransitionOrientation::Horizontal,
+            thru_blk: false,
+            effect: TransitionEffect::RandomBar { orient },
+        });
+    }
+
+    catalog
 }
 
 /// Sound action attached to a slide transition (`p:transition/p:sndAc`).
@@ -553,6 +803,39 @@ impl SlideTransition {
     pub fn to_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
         self.to_xml_with_namespaces(false, false)
+    }
+
+    /// Serialize `p14`-dependent transitions (such as [`TransitionEffect::Reveal`])
+    /// wrapped in `<mc:AlternateContent>` with a `<mc:Choice Requires="p14">`
+    /// branch carrying the exact transition and a `<mc:Fallback>` branch using
+    /// `<p:fade/>` (preserving `thruBlk`, speed, advance settings and sound).
+    ///
+    /// Non-`p14` transitions and [`TransitionEffect::Unknown`] return the same
+    /// output as [`Self::to_xml`].
+    pub fn to_alternate_content_xml(&self) -> Result<String, TransitionError> {
+        self.validate()?;
+        if !self.effect.uses_p14() {
+            return self.to_xml_with_namespaces(false, false);
+        }
+        let choice_xml = self.to_xml_with_namespaces(true, false)?;
+        let fallback_thru_blk = match self.effect {
+            TransitionEffect::Reveal { thru_blk, .. } => thru_blk,
+            _ => false,
+        };
+        let fallback = SlideTransition {
+            effect: TransitionEffect::Fade {
+                thru_blk: fallback_thru_blk,
+            },
+            speed: self.speed,
+            duration_ms: None,
+            sound: self.sound.clone(),
+            advance_on_click: self.advance_on_click,
+            advance_after_ms: self.advance_after_ms,
+        };
+        let fallback_xml = fallback.to_xml_with_namespaces(false, false)?;
+        Ok(format!(
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
+        ))
     }
 
     pub(crate) fn to_xml_with_namespaces(
@@ -1159,18 +1442,77 @@ fn validate_alternate_content_branches<'a, 'input>(
     Ok(primary_transition)
 }
 
+fn try_parse_canonical_reveal_alternate_content(
+    node: Node<'_, '_>,
+    xml: &str,
+    part: &str,
+) -> Option<SlideTransition> {
+    if !is_only_known_attrs(node, &[]) {
+        return None;
+    }
+    let kids = element_children(node);
+    if kids.len() != 2 {
+        return None;
+    }
+    let (choice, fallback) = (kids[0], kids[1]);
+    if !is_el(choice, MC_NS, "Choice")
+        || !is_only_known_attrs(choice, &[("Requires", None)])
+        || choice.attribute("Requires") != Some("p14")
+        || choice.lookup_namespace_uri(Some("p14")) != Some(P14_NS)
+    {
+        return None;
+    }
+    if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
+        return None;
+    }
+    let choice_trans = element_children(choice).first().copied()?;
+    let fallback_trans = element_children(fallback).first().copied()?;
+
+    let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
+    let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {
+        return None;
+    };
+
+    let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
+    let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
+        return None;
+    };
+    if fb_thru != thru_blk
+        || parsed_fallback.speed != parsed_choice.speed
+        || parsed_fallback.duration_ms.is_some()
+        || parsed_fallback.advance_on_click != parsed_choice.advance_on_click
+        || parsed_fallback.advance_after_ms != parsed_choice.advance_after_ms
+        || parsed_fallback.sound != parsed_choice.sound
+    {
+        return None;
+    }
+
+    Some(parsed_choice)
+}
+
 /// Parse an `<mc:AlternateContent>` block directly under `p:sld`.
 ///
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
-/// Preserves the entire `<mc:AlternateContent>...</mc:AlternateContent>` XML
-/// verbatim as [`TransitionEffect::Unknown`].
+///
+/// When the block is a canonical `<mc:Choice Requires="p14">` wrapper around
+/// `<p14:reveal>` paired with a matching `<p:fade/>` fallback (matching
+/// `thruBlk`, speed, advance settings and sound, as emitted by
+/// [`SlideTransition::to_alternate_content_xml`]), parses it into the
+/// structured [`TransitionEffect::Reveal`] so direction and black-frame
+/// parameters remain editable and playable. All other `<mc:AlternateContent>`
+/// blocks (including mismatched fallbacks or unknown effects) are preserved
+/// **verbatim** as [`TransitionEffect::Unknown`].
 pub(crate) fn parse_alternate_content_transition(
     node: Node<'_, '_>,
     xml: &str,
     part: &str,
 ) -> Result<SlideTransition, ReadOnlyReason> {
     let primary_transition = validate_alternate_content_branches(node, part)?;
+
+    if let Some(reveal) = try_parse_canonical_reveal_alternate_content(node, xml, part) {
+        return Ok(reveal);
+    }
 
     let raw_xml = xml
         .get(node.range())
@@ -1351,10 +1693,14 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = transition.to_xml_with_namespaces(
-            root_declares_ns(root, "p14", P14_NS),
-            root_declares_ns(root, "r", R_NS),
-        )?;
+        let markup = if is_el(node, MC_NS, "AlternateContent") && transition.effect.uses_p14() {
+            transition.to_alternate_content_xml()?
+        } else {
+            transition.to_xml_with_namespaces(
+                root_declares_ns(root, "p14", P14_NS),
+                root_declares_ns(root, "r", R_NS),
+            )?
+        };
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }

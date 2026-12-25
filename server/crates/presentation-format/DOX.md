@@ -13,9 +13,13 @@ Candidate narrow slice only. Synthetic fixtures and unit/property tests pass.
 The D02 (#1032) master/theme/layout inheritance engine, mixed CJK/Latin text
 layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
 object model slice, the D04 (#1034) pure slideshow controller and
-dual-screen privacy state machine, and the D05 (#1104) slide transition,
+dual-screen privacy state machine, the D05 (#1104) slide transition,
 sound metadata, timing, unknown preservation and unified preview/playback
-timeline are implemented and tested **inside this library only**. Native
+timeline, and the D06 (#1141) basic/directional variant catalog
+(`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
+compatibility emission and deterministic keyframe/occlusion/black-frame
+compositing model (`src/transition_render.rs`) are implemented and tested
+**inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
 desktop/web UI wiring and real dual-monitor window-system acceptance remain
@@ -312,6 +316,61 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   curves, ±100 ms start-time accuracy, Morph rendering, `p:timing` object
   animations, binary audio embedding/playback (`ppt/media/*`), and desktop/web
   UI wiring remain **未验 / UNVERIFIED**.
+
+### Basic transition variants and keyframe/occlusion model (#1141)
+
+- **Enumerable catalog.** `basic_transition_variant_catalog()` in
+  `src/transition.rs` exposes 50 unique `TransitionVariantDescriptor` entries
+  across `none` (1), `cut` (2: default/`thruBlk`), `fade` (2: smooth/`thruBlk`),
+  `push` (4: `l`/`r`/`u`/`d`), `wipe` (4: `l`/`r`/`u`/`d`), `split` (4:
+  `horz`/`vert` × `out`/`in`), `reveal` (`p14:reveal`, 4: `l`/`r` ×
+  `thruBlk`), `cover` (`p:cover`, 8-way), `uncover` (`p:pull`, 8-way),
+  `dissolve` (1), `blinds` (2), `checker` (2), `comb` (2), `strips` (4:
+  `lu`/`ru`/`ld`/`rd`) and `randomBar` (2). Each entry records its canonical
+  OOXML element tag, namespace URI, unique variant key, OOXML default flag,
+  `thru_blk` flag and concrete `TransitionEffect` so D14 inventory checks can
+  confirm zero omissions. `SlideTransition::to_alternate_content_xml()` emits
+  `<mc:AlternateContent>` with `<mc:Choice Requires="p14">` and a
+  `<p:fade/>` `<mc:Fallback>` (preserving `thruBlk`, speed, advance settings
+  and sound) for `p14:reveal`; reopening a canonical matching wrapper parses
+  it back into structured `TransitionEffect::Reveal`, while non-canonical or
+  unknown `<mc:AlternateContent>` blocks remain preserved verbatim as `Unknown`.
+- **Deterministic keyframes (`src/transition_render.rs`).**
+  `evaluate_transition_frame(effect, t)` and
+  `evaluate_transition_keyframes(effect)` (`[0.0, 0.5, 1.0]`) produce a pure,
+  `NaN`/range-clamped `TransitionFrameDescriptor` (`outgoing`, `incoming`,
+  `black_backdrop_opacity`, `uses_pattern_mask`, `pattern_param`, tagged
+  `TransitionLayerKind::SlideTransition`). Smooth `Fade` uses source-over
+  compositing (`outgoing.opacity == 1.0`, `incoming.opacity == t`) to avoid
+  midpoint darkening; non-black `Reveal` keeps stationary opaque `incoming`
+  underneath (`z_index < outgoing.z_index`, `offset == (0, 0)`, `opacity == 1.0`)
+  while `outgoing` fades out and drifts above it so the uncovered edge strip
+  stays opaque. Occlusion invariants hold across
+  every direction: `Cover` moves incoming over stationary outgoing
+  (`incoming.z_index > outgoing.z_index`); `Uncover` (`p:pull`) moves
+  outgoing off revealing stationary incoming
+  (`outgoing.z_index > incoming.z_index`); `Push` translates both slides with
+  an exact unit non-overlapping seam; `Wipe` and `Split` animate `clip_rect`
+  on stationary slides (`Split Out` expands incoming from center, `Split In`
+  shrinks outgoing toward center); `Fade(thru_blk=true)` and
+  `Reveal(thru_blk=true)` keep an opaque `black_backdrop_opacity == 1.0` base
+  underneath while fading outgoing down and incoming up (total composited
+  opacity always `1.0`, both slides hidden at `t = 0.5`), and
+  `Cut(thru_blk=true)` flashes `black_backdrop_opacity == 1.0` with both
+  slides hidden at `t = 0.5`.
+  `TransitionTimeline::frame_descriptor` and
+  `SlideshowController::current_transition_frame` (returns `None` when not
+  presenting or `Idle`) expose read-only descriptors
+  without mutating state or leaking `SpeakerNotes` into `AudienceFrame`.
+  Patterned/radial effects mark `uses_pattern_mask = true` and populate
+  `pattern_param` (`TransitionPatternParam::Orientation`, `Corner`, or
+  `WheelSpokes`) so distinct variants remain distinguishable without claiming
+  single-rect geometry; `Unknown` falls back safely to a neutral cross-fade
+  without touching stored OOXML.
+- **Unverified / out of scope (D06).** Visual parity against PowerPoint LTSC
+  2024 rendered frames, exact motion easing/drift curves, multi-region mask
+  geometry (blinds/checker/comb/strips/randomBar/dissolve), ±100 ms start-time
+  accuracy and host UI wiring remain **未验 / UNVERIFIED**.
 
 ## Verification
 
