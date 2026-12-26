@@ -72,7 +72,8 @@ describe('ActiveSync remote wipe', () => {
 			null, undefined, {}, 'private', Object.assign([], report), Object.assign(() => {}, report),
 			{ ...report, pending: Number.MAX_SAFE_INTEGER + 1 }, { ...report, acknowledged: NaN },
 			{ ...report, executed: false }, { ...report, dualApprovalBlocks: 'private' },
-			{ ...report, latchedWipeFences: 0.1 }, { ...report, staleCommandRefusals: Infinity }
+			{ ...report, latchedWipeFences: 0.1 }, { ...report, staleCommandRefusals: Infinity },
+			{ ...report, get pending() { throw new Error('private'); } }
 		];
 		for (const key of Object.keys(report)) {
 			const inherited = { ...report };

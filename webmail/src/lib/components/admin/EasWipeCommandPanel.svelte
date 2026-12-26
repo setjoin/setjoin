@@ -12,15 +12,19 @@
 	export type EasWipeCommandReport = Readonly<Record<Field, number>>;
 
 	function snapshot(report: EasWipeCommandReport | null) {
-		if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
-		const counts = {} as Record<Field, number>;
-		for (const field of fields) {
-			if (!Object.hasOwn(report, field)) return null;
-			const n = report[field];
-			if (!Number.isSafeInteger(n) || n < 0) return null;
-			counts[field] = n || 0;
+		try {
+			if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+			const counts = {} as Record<Field, number>;
+			for (const field of fields) {
+				if (!Object.hasOwn(report, field)) return null;
+				const n = report[field];
+				if (!Number.isSafeInteger(n) || n < 0) return null;
+				counts[field] = n || 0;
+			}
+			return counts;
+		} catch {
+			return null;
 		}
-		return counts;
 	}
 
 	const en = {
