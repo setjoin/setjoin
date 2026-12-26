@@ -101,7 +101,7 @@ async fn local_alias_catch_all_and_recipient_limit() {
                     OK,
                     OK,
                     OK,
-                    OK,
+                    SYNTAX,
                     BYE,
                 ]),
             ),

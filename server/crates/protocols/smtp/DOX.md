@@ -22,6 +22,14 @@ drains excess through the newline. A closed socket cannot complete a partial
 command. Split verbs at an SMTP space. `RSET` retains the greeting. A new
 `MAIL FROM` clears recipients. The null return path `<>` is valid.
 
+Both listeners advertise SMTPUTF8, DSN, CHUNKING and BINARYMIME on EHLO.
+The [envelope parser](src/envelope.rs) requires SMTPUTF8 for non-ASCII
+paths. It retains RET and ENVID on MAIL and NOTIFY and ORCPT for each
+accepted RCPT in order. Preserve xtext escapes and case. Reject malformed
+or duplicate parameters with 501, including ENVID over 100 octets and
+ORCPT over 500. DSN options live only for the transaction. The reducers
+and asynchronous notification behavior are unchanged.
+
 The default limit is 100 concurrent inbound connections. An explicit zero
 rejects all. The 20/minute peer budget includes connections refused by the
 global cap. An expired window starts at one. Budget database errors fail open.
@@ -51,6 +59,17 @@ returns 451. Reject lines over 998 content bytes with 550 and a message over
 150 MiB with 552. Memory is bounded to the message limit plus a sentinel.
 Four permits cover messages at or above 1 MiB through delivery.
 
+[BDAT framing](src/framing.rs) reads exactly the declared octets with no
+dot processing or 354 exchange. Each non-final chunk must be nonempty.
+Only LAST enters the same delivery or submission path as DATA. Enforce
+the cumulative 150 MiB limit and any smaller declared SIZE before reading
+a chunk. A rejected BDAT command or incomplete read closes the connection
+to keep payload out of command parsing. DATA during chunking or with
+BODY=BINARYMIME returns 503. Binary payloads are exempt from line limits
+after the header separator. RSET releases buffered chunks and permits.
+After a complete DATA or BDAT LAST, a 550 line rejection discards the
+envelope and retains the greeting so a new MAIL can start immediately.
+
 Check both header bytes and decoded text metadata. Invalid UTF-8, NUL or a
 malformed supported encoded word in indexed metadata returns 554 5.6.0 before
 storage. Opaque body bytes remain intact. Text that cannot be decoded supplies
@@ -68,7 +87,7 @@ With audit enabled, `smtp_inbound_deliver` writes `message_delivered`.
 `reducer_reply` translates typed SQLSTATE and validated HINT fields to fixed
 public replies. Never infer a business error from diagnostic prose.
 
-Each accepted DATA transaction records one opaque operation in
+Each accepted DATA or BDAT LAST transaction records one opaque operation in
 `rust_operation_receipts`. The worker validates one complete result from
 each recipient reducer, then records `smtp/inbound` once for the envelope.
 A group expansion, quarantine or accepted moderation hold counts once.
@@ -119,6 +138,19 @@ mailbox lifecycle. Refuse guest app passwords and TOTP account passwords.
 dummy verification for unknown, disabled, hash-less or TOTP-ineligible accounts.
 Reauthentication releases the previous connection slot before acquiring one.
 
+After TLS, advertise XOAUTH2 and OAUTHBEARER only when
+`Submission::with_oauth_verifier` supplies an [OAuthVerifier](src/oauth.rs).
+Both accept an initial response or a 334 continuation. OAUTHBEARER field
+values must be printable ASCII and any supplied port must be decimal digits
+in the range 1 through 65535. Limit identities to 512 bytes. Before a 535
+bearer refusal, send a 334 Base64 JSON challenge and consume one bounded
+response (`AQ==` for OAUTHBEARER or an empty line for XOAUTH2).
+The verifier must bind a valid SMTP
+access token to an active local account. Missing verifier or threat gate,
+invalid token, mismatched authorization identity and failed policy checks
+deny access. A new AUTH clears the prior login and transaction. Never send
+tokens to password verification, counters, webhooks or logs.
+
 Use `check_protocol_post_auth` and `TxFactory` from `DB_DSN` to mint sealed
 `UserPrincipal` and `MailboxPrincipal`. Prove `SubmitCapability` at AUTH and
 MAIL FROM. Look up the authenticated sender on `UserTx<ReadOnly>` as
@@ -135,6 +167,9 @@ maps to `554 5.3.0 Failed to send message`.
 
 ## Verification
 
+Run `cargo test --locked -p setjoin-smtp --lib` for envelope, SASL and framing
+unit tests. The listener suite verifies inbound and authenticated BDAT,
+raw blob fidelity, reset, cumulative overflow and failed reauthentication.
 Run `cargo nextest run --locked --profile lane -p setjoin-smtp` with the
 assigned disposable PostgreSQL roles and pinned `setjoin-interop-smtp:local`
 image. [Inputs](oracle/) hold peer scripts, SQL and synthetic credentials.
