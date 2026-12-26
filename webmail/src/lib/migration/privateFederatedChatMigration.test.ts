@@ -23,6 +23,9 @@ const unapproved: PrivateChatMigrationSnapshot = {
 };
 const direct = { ...unapproved, privateChatApproved: true } as const;
 const noEffects = { targetWrites: 0, shadowMembers: 0, newMessages: 0 };
+const invalidRoster = {
+	disposition: 'blocked', reason: 'invalid-roster', participants: [], effects: noEffects,
+} as const;
 
 describe('private chat migration preview (#1192)', () => {
 	it('keeps channels out and accepts neither channel nor mailbox approval for a private chat', () => {
@@ -48,13 +51,17 @@ describe('private chat migration preview (#1192)', () => {
 			[first], [first, second, third], [first, { ...first, existingTargetId: 108 }],
 			[first, { ...second, currentJoinSeq: 6 }], [first, { ...second, currentJoinSeq: 0 }],
 		]) {
-			expect(preview({ ...direct, participants }).reason).toBe('invalid-roster');
+			expect(preview({ ...direct, participants })).toEqual(invalidRoster);
 		}
-		expect(preview({ ...direct, kind: 'group_dm' }).reason).toBe('invalid-roster');
+		expect(preview({ ...direct, kind: 'group_dm' })).toEqual(invalidRoster);
 		expect(preview({ ...direct, participants: [first, { ...second, existingTargetId: 107 }] }))
 			.toMatchObject({ reason: 'ambiguous-mapping', participants: [] });
 		expect(preview({ ...direct, participants: [first, { ...second, existingTargetId: null }] }))
 			.toMatchObject({ reason: 'unmapped-internal', participants: [] });
+	});
+
+	it('blocks an all-external roster even with federation and read-only retention approved', () => {
+		expect(preview({ ...direct, homeOrganizationId: 2, federationApproved: true })).toEqual(invalidRoster);
 	});
 
 	it('defaults federation off and distinguishes identical user IDs across organizations', () => {
@@ -136,7 +143,7 @@ describe('private chat migration preview (#1192)', () => {
 			[message, message], [{ ...message, sentSeq: 6 }], [{ ...message, attachments: [file, file] }],
 		]) {
 			expect(preview({ ...direct, messages })).toMatchObject({
-				reason: 'invalid-history', participants: [], effects: noEffects,
+				disposition: 'blocked', reason: 'invalid-history', participants: [], effects: noEffects,
 			});
 		}
 	});
