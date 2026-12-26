@@ -9,6 +9,7 @@ pub mod consent_withdrawal_plan;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;
+pub mod retention_gc_planner;
 pub mod slide_overlay_plan;
 pub mod transcript_retention_plan;
 pub mod watermark_burn_policy;
