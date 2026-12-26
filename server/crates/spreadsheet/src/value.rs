@@ -65,7 +65,7 @@ pub enum CellValue {
     Text(String),
     /// Finite IEEE-754 number.
     Number(f64),
-    /// Calendar date/time stored as an Excel 1900-system serial.
+    /// Calendar date/time stored as a raw workbook serial.
     Date(ExcelDate),
     /// Boolean literal.
     Boolean(bool),
