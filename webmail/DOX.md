@@ -899,6 +899,17 @@ Webmail withholds Assist, Quick Steps, reply, forward and resend on encrypted
 messages to avoid copying cleartext into other workflows. These controls
 cannot recall copies already downloaded or printed.
 
+#### OME and Purview interoperability (U15, #1060)
+
+The [pure TypeScript contract](src/lib/acceptance/omePurviewInterop.ts) is
+OFF by default. It compares redacted synthetic observations for one identity
+and build pair. Missing approval, reviewer, isolated service, test entitlements
+or matching independent samples block comparison. Native S/MIME stays separate.
+All Microsoft cases remain unverified and refer back to the original system.
+Nothing executes, decrypts or sends mail. Server and UI integration, second-device
+checks and live comparison with Outlook Classic and licensed Microsoft protection
+services in an approved isolated environment remain pending.
+
 #### Organization templates
 
 The U02 candidate is off by default. Only builds with `VITE_ORG_MAIL_TEMPLATES=true`
