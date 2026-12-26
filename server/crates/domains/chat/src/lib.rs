@@ -10,6 +10,7 @@ pub mod presence_typing_policy;
 pub mod retention_purge_plan;
 pub mod sql;
 pub mod thread_summary;
+pub mod thread_unread_cursor;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
