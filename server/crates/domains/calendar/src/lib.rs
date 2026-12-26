@@ -11,6 +11,7 @@ pub mod booking_mail;
 pub mod carddav;
 pub mod contacts;
 pub mod dav;
+pub mod delegate_acl;
 pub mod http;
 mod ical_wire;
 pub mod imip;
