@@ -612,7 +612,15 @@ mod tests {
             );
         }
         assert_eq!(
-            g.authorize(&binding(), SERVICE, &Request { requested_scopes: GRANT, ..REQUEST }, 105),
+            g.authorize(
+                &binding(),
+                SERVICE,
+                &Request {
+                    requested_scopes: GRANT,
+                    ..REQUEST
+                },
+                100
+            ),
             Ok(())
         );
         let mut single = ApiTokenScopeGuard::new(

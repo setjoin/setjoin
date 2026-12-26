@@ -214,45 +214,51 @@ mod tests {
 
     #[test]
     fn server_preference_and_handshake_result_are_bound_to_the_offer() {
-        for (role, first, second) in [(Https, H2, HTTP1)] {
-            for mode in [Required, Optional] {
-                for offer in [[first, second], [second, first]] {
-                    let selection = role.select(mode, Some(offer.into_iter())).unwrap();
-                    assert_eq!(selection.protocol(), Some(first));
-                    assert_eq!(selection.check_negotiated(Some(first)), Ok(()));
-                    for mismatch in [None, Some(second), Some(SMTP), Some(b"".as_slice())] {
-                        assert_eq!(
-                            selection.check_negotiated(mismatch),
-                            Err(Error::NegotiationMismatch)
-                        );
-                    }
+        let (role, first, second) = (Https, H2, HTTP1);
+        for mode in [Required, Optional] {
+            for offer in [[first, second], [second, first]] {
+                let selection = role.select(mode, Some(offer.into_iter())).unwrap();
+                assert_eq!(selection.protocol(), Some(first));
+                assert_eq!(selection.check_negotiated(Some(first)), Ok(()));
+                for mismatch in [None, Some(second), Some(SMTP), Some(b"".as_slice())] {
+                    assert_eq!(
+                        selection.check_negotiated(mismatch),
+                        Err(Error::NegotiationMismatch)
+                    );
                 }
-                let single = role.select(mode, Some([second])).unwrap();
-                assert_eq!(single.check_negotiated(Some(second)), Ok(()));
-                assert_eq!(
-                    single.check_negotiated(Some(first)),
-                    Err(Error::NegotiationMismatch)
-                );
             }
+            let single = role.select(mode, Some([second])).unwrap();
+            assert_eq!(single.check_negotiated(Some(second)), Ok(()));
+            assert_eq!(
+                single.check_negotiated(Some(first)),
+                Err(Error::NegotiationMismatch)
+            );
         }
     }
 
     #[test]
     fn duplicates_and_overlong_iterators_fail_without_collecting() {
-        for (role, first, second) in [(Https, H2, HTTP1)] {
-            for token in [first, second] {
-                assert_eq!(
-                    role.select(Required, Some([token, token])),
-                    Err(Error::DuplicateProtocol)
-                );
-            }
-            let mut offers = [first, second, first, second].into_iter();
+        let (role, first, second) = (Https, H2, HTTP1);
+        for token in [first, second] {
             assert_eq!(
-                role.select(Optional, Some(&mut offers)),
-                Err(Error::TooManyProtocols)
+                role.select(Required, Some([token, token])),
+                Err(Error::DuplicateProtocol)
             );
-            assert_eq!(offers.len(), 1);
         }
+        let mut offers = [first, second, first, second].into_iter();
+        assert_eq!(
+            role.select(Optional, Some(&mut offers)),
+            Err(Error::TooManyProtocols)
+        );
+        assert_eq!(offers.len(), 1);
+        assert_eq!(
+            Imap.select(Optional, Some([IMAPS])),
+            Err(Error::ProtocolRejected)
+        );
+        assert_eq!(
+            Imap.check_server_protocols(&[IMAP.to_vec(), IMAPS.to_vec()]),
+            Err(Error::InvalidServerList)
+        );
         assert!(Imap.select(Optional, Some([IMAP, IMAPS])).is_err());
         assert!(Imap.select(Optional, Some([IMAP, IMAP])).is_err());
         assert!(Smtp.select(Optional, Some([SMTP, SMTP])).is_err());
