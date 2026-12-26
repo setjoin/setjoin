@@ -666,6 +666,21 @@ in-app navigation, partial receipts, permission loss, focus return, narrow
 screens and overlapping operations with isolated synthetic fixtures. These
 checks provide no authorization to purge real mail or change release settings.
 
+### Policy archive and controlled export (#1017)
+
+The [pure TypeScript preflight](src/lib/mail/policyArchiveExport.ts) and
+[synthetic tests](src/lib/mail/policyArchiveExport.test.ts) model a scoped
+grant for an exact message list and a UTC date range with an exclusive end.
+Preview reports bytes, attachment counts and overlapping hold and retention
+counts. Confirmation rechecks the current grant and selection. Archive plans
+preserve originals on the server. Export requires explicit sensitivity and
+DLP clearance for every message. Cancellation or revocation invalidates
+the review and manifest when supplied in the current snapshot.
+
+SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
+byte verification, UI and device wiring, and isolated Outlook Classic comparison
+remain pending. This helper performs no mail changes, downloads or PST moves.
+
 ---
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
