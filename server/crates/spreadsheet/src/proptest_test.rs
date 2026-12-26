@@ -31,6 +31,24 @@ fn tight_limits() -> Limits {
     }
 }
 
+mod fuzz_regressions {
+    use crate::{eval::evaluate_formula_text_test, CellValue, Workbook};
+
+    #[test]
+    fn filterxml_limits_nesting_before_recursive_parsing() {
+        for depth in [64, 65, 400] {
+            let xml = format!("{}v{}", "<r>".repeat(depth), "</r>".repeat(depth));
+            let formula = format!(r#"FILTERXML("{xml}","/r")"#);
+            let result = evaluate_formula_text_test(&formula, 0, &Workbook::new(), &[]);
+            if depth == 64 {
+                assert_eq!(result, CellValue::Text("v".to_owned()));
+            } else {
+                assert_eq!(result, CellValue::Error("#VALUE!".to_owned()));
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(cfg())]
 
@@ -94,6 +112,18 @@ proptest! {
                         | crate::CellValue::Error(_)
                 ));
             }
+        }
+    }
+
+    /// Exercise both parsers independently, including arbitrary Unicode.
+    #[test]
+    fn arbitrary_filterxml_inputs_fail_cleanly(xml in "\\PC{0,160}", path in "\\PC{0,80}") {
+        let workbook = Workbook::new();
+        for (doc, query) in [(xml.as_str(), "/r"), ("<r><x a='v'>ok</x></r>", path.as_str())] {
+            let formula = format!(r#"FILTERXML("{}","{}")"#,
+                doc.replace('"', "\"\""), query.replace('"', "\"\""));
+            let result = crate::eval::evaluate_formula_text_test(&formula, 0, &workbook, &[]);
+            prop_assert!(matches!(result, crate::CellValue::Text(_) | crate::CellValue::Error(_)));
         }
     }
 

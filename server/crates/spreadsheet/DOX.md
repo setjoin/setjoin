@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X28)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -336,12 +336,12 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
-order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
+Scalar results are finite numbers, text, booleans or errors. An empty
+reference becomes `Number(0)` at the top level. A multi-cell range in a
+scalar argument gives `#VALUE!`. C04 handles array results, including
+multi-match `FILTERXML` spills, and explicit implicit intersection.
+Errors propagate left to right for binary operators and in argument order
+for aggregate functions. `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
 errors are not masked by the arity error.
@@ -380,8 +380,74 @@ propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
 returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+workbook-behaviour tests. Unknown functions evaluate to `#NAME?`.
+
+### Web, network and external add-in formulas (X28, #1102)
+
+`src/eval/external.rs` handles these case-insensitive names, including the
+OOXML `_xlfn.` prefix. The evaluator has no transport, DNS, host command,
+native loader, COM, RTD server or market-data provider. Only the first two
+rows calculate local data. The six blocked functions are unsupported for
+external execution and do not count as calculated parity passes.
+
+| Function | Classification | Result for supported argument shapes |
+| --- | --- | --- |
+| `ENCODEURL(text)` | Local | RFC 3986 percent-encoded text |
+| `FILTERXML(xml, xpath)` | Local subset | Text or one column of text |
+| `CALL` | Native add-in disabled | `#VALUE!` |
+| `REGISTER.ID` | Native registration disabled | `#VALUE!` |
+| `RTD` | Real-time server unavailable | `#N/A` |
+| `WEBSERVICE` | Fetch disabled | `#VALUE!` |
+| `IMAGE` | External image blocked | `#BLOCKED!` |
+| `STOCKHISTORY` | Microsoft 365 linked data, tracked separately from LTSC | `#BLOCKED!` |
+
+Arguments use scalar semantics. Errors propagate in argument order and
+ranges or arrays in scalar positions give `#VALUE!`. Invalid shapes give
+`#VALUE!`. `RTD` takes 3–255 arguments. `IMAGE` takes 1–5 arguments with an
+HTTPS prefix and nonempty suffix without whitespace, optional text
+alternative and integer sizing 0–3. Only sizing 3 accepts dimensions and
+requires at least one positive integer dimension. `STOCKHISTORY` takes
+2–11 arguments with a nonempty symbol, start and optional end as numbers
+or nonempty text, optional interval and header codes 0–2 and up to six
+property codes 0–5. Optional slots may be empty. These checks do not
+establish URL, date or symbol validity.
+
+`ENCODEURL` uses concatenation's text coercion. It preserves ASCII letters,
+digits and `-_.~`, emits uppercase `%XX` for every other UTF-8 byte and
+preserves empty text. Input over 32,767 bytes or encoded output over
+32,767 ASCII characters gives `#VALUE!` before output allocation.
+
+`src/eval/external/xpath.rs` uses the existing `roxmltree` parser with
+DTDs disabled, no entity resolver and a 4,096-node limit including the
+document node. Literal `<!DOCTYPE` and `<!ENTITY` anywhere are rejected
+before parsing. Only predefined XML escapes and character references are
+decoded. An iterative scan limits element nesting to 64 before the
+recursive parser runs. XML and combined result text each have a 32,767
+UTF-8 byte limit. XPath has a 1,024-byte and 32-step limit. Extracting
+element string values allows 65,536 total node visits, including repeated
+visits to nested matches. Normal work and array budgets also apply.
+
+- Leading `/` starts at the document node. Bare or `./` paths start at
+  the document element. `/` selects children and `//` selects children of
+  each descendant-or-self context. Matches are unique in document order.
+- Use `*` or case-sensitive ASCII names matching `[A-Za-z_][A-Za-z0-9_.-]*`.
+  An element step may have one exact attribute test `[@id='abc']` (either
+  quote style, whitespace allowed around `=` and before the closing bracket)
+  followed by an optional positive one-based position `[n]`. Positions
+  apply per parent, so `//v[1]` selects the first matching child of each
+  parent.
+- A final `@name` returns attribute values. A final `text()` with optional
+  position selects individual direct text nodes. An element returns its
+  concatenated descendant text, including whitespace, as a string. Multiple
+  results spill vertically under C04. Empty elements yield empty text.
+- Malformed XML, namespace-qualified elements or attributes, no matches,
+  local limit violations and unsupported syntax (including prefixes, axes,
+  parent steps, unions and other functions or predicates) give `#VALUE!`.
+
+`tests/x28_external.rs` covers forged caches, A1 edits, spills and XLSX
+save/reopen. Native Windows Excel LTSC 2024 comparison remains pending.
+The error choices above are local offline policy. Microsoft 365 stock
+data parity is also unverified.
 
 ### Defined-name API
 
@@ -531,7 +597,12 @@ the true result. Only a workbook's first calculation is always full (its
 `has_calculated` state starts false on open), so stale file caches cannot
 satisfy dependencies during incremental work either.
 
-- Clean save (no value/formula edit): caches and `calcPr` are preserved.
+- On import, successful caches for direct calls to the six blocked X28
+  functions are replaced by their policy errors. This prevents displaying
+  or re-saving forged successes even before first calculation. Imported
+  errors remain provisional. Recalculation resolves argument errors and
+  dependent expressions, including `IFERROR` fallbacks.
+- A clean save preserves the resulting caches and `calcPr`.
 - Formatting or active-sheet edits: caches and `calcPr` are preserved.
 - `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite: every
   cached result is omitted on save and `fullCalcOnLoad="1"` is set/added in
@@ -620,9 +691,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). X28 adds `tests/x28_external.rs` and a property exercising arbitrary
+XML and XPath inputs. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -966,13 +1036,10 @@ same operations remains pending in an authorized isolated environment.
   insert/delete is implemented from the documented rules here and is not
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
-  C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  Synthetic tests cover the documented C02, C04 and X28 profiles.
+  Volatile functions, locale/date formatting parity, Excel's General-format
+  text rendering for numbers and complex-currency/accounting rounding
+  remain outside them. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

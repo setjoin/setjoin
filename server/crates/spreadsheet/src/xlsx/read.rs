@@ -1240,7 +1240,8 @@ fn parse_cell(
             }
         }
         let cached = match value_node {
-            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?,
+            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?
+                .map(|value| crate::eval::guard_imported_cache(formula, value)),
             None => None,
         };
         return Ok((
