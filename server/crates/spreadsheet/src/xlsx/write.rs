@@ -15,6 +15,7 @@ use super::{
 };
 use crate::address::CellAddr;
 use crate::charts::package as charts;
+use crate::collab::package as annotations;
 use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
@@ -234,8 +235,17 @@ fn write_sheet(
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
     let root_attrs = ensure_root_attrs(
         &sheet.layout.root_attrs,
-        links.drawing || !table_rel_ids.is_empty(),
+        links.drawing || !table_rel_ids.is_empty() || !sheet.legacy_notes().is_empty(),
     );
+    if !sheet.legacy_notes().is_empty()
+        && root_attrs
+            .iter()
+            .any(|(name, value)| name == "xmlns:r" && value != OFFICE_REL_NS)
+    {
+        return Err(Error::Unsupported(
+            "legacy drawing namespace collision".into(),
+        ));
+    }
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
@@ -299,6 +309,9 @@ fn write_sheet(
     }
     if links.drawing {
         out.push_str(r#"<drawing r:id="rDrawing"/>"#);
+    }
+    if !sheet.legacy_notes().is_empty() {
+        out.push_str(annotations::DRAWING);
     }
     if !table_rel_ids.is_empty() {
         out.push_str(&format!("<tableParts count=\"{}\">", table_rel_ids.len()));
@@ -458,6 +471,7 @@ fn write_workbook_rels(workbook: &Workbook) -> Result<String> {
         ));
     }
     out.push_str(&pivots::workbook_links(workbook, true)?);
+    out.push_str(&annotations::workbook_link(workbook, &used)?);
     let style_rel = match &workbook.style_rel_id {
         Some(id) => id.clone(),
         None => allocate_rel_id(&mut used),
@@ -546,6 +560,7 @@ fn write_content_types(workbook: &Workbook) -> String {
     }
     out.push_str(&pivots::content_types(workbook));
     out.push_str(&charts::content_types(workbook));
+    out.push_str(&annotations::content_types(workbook));
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -896,10 +911,11 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 },
             )?,
         ));
-        let reports = pivots::sheet_links(workbook, sheet_index)? + &drawing;
-        if !sheet_tables.is_empty() || !reports.is_empty() {
+        let mut links = pivots::sheet_links(workbook, sheet_index)? + &drawing;
+        links.push_str(&annotations::sheet_links(workbook, sheet, sheet_index)?);
+        if !sheet_tables.is_empty() || !links.is_empty() {
             if let Some(rels_path) = sheet_rels_part(&sheet.part) {
-                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &reports)));
+                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &links)));
             }
         }
     }
@@ -907,6 +923,9 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     pivots::write(workbook, &mut entries)?;
     charts::write(workbook, &mut entries)?;
+    let before_annotations = entries.len();
+    annotations::write(workbook, &mut entries)?;
+    let annotated = entries.len() != before_annotations;
     entries.push((CONTENT_TYPES_PART.to_owned(), content_types.into_bytes()));
     entries.push((ROOT_RELS_PART.to_owned(), root_rels.into_bytes()));
     for extra in &workbook.extras {
@@ -926,6 +945,11 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         entries.push((table.part.clone(), serialize_table_xml(table).into_bytes()));
     }
 
+    if annotated && entries.len() > crate::Limits::default().max_entries {
+        return Err(Error::LimitExceeded(
+            "annotated workbook ZIP entry count".into(),
+        ));
+    }
     let options = SimpleFileOptions::DEFAULT
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o644);
@@ -971,6 +995,7 @@ mod tests {
 
     fn second_sheet() -> Sheet {
         Sheet {
+            annotations: Default::default(),
             name: "Second".to_owned(),
             sheet_id: 2,
             rel_id: "rId2".to_owned(),

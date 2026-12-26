@@ -139,6 +139,10 @@ pub(crate) fn read(
     let mut types = BTreeMap::new();
     for node in elements(doc.root_element()).filter(|n| n.tag_name().name() == "Override") {
         let name = attr(node, "PartName")?;
+        // Linked VML note drawings have their own strict content-type check.
+        if name.starts_with("/xl/drawings/vmlDrawing") && expected.contains(&name[1..]) {
+            continue;
+        }
         if (name.starts_with("/xl/drawings/") || name.starts_with("/xl/charts/"))
             && types.insert(name, attr(node, "ContentType")?).is_some()
         {

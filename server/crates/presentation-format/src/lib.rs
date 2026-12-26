@@ -109,6 +109,7 @@ mod transition;
 mod transition_mask;
 mod transition_patterns;
 mod transition_render;
+pub mod zoom;
 
 #[cfg(test)]
 mod proptest_test;
