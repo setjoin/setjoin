@@ -283,7 +283,7 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		if (!result.ok) throw new Error(result.error);
 		expect(result.counts).toEqual({ total: 5, valid: 1, needsCorrection: 2, duplicate: 1, skipped: 1 });
 		expect(result.rows.map(({ line, reason }) => [line, reason])).toEqual([
-			[2, null], [3, 'columns'], [4, 'duplicate'], [5, 'skipped'], [6, 'columns']
+			[2, null], [3, 'columns'], [4, 'duplicate'], [5, 'skipped'], [6, 'missing_source']
 		]);
 		expect(result.additions).toEqual([{ sourceEmail: 'a@example.test', targetEmail: 'b@example.test' }]);
 		expect(JSON.stringify(result)).not.toContain(secret);
