@@ -197,18 +197,36 @@ pub struct Approval {
     at: i64,
 }
 
+// As in remote_wipe_ledger, only the live RBAC principal can grant authority
+// outside this module's tests.
+mod sealed {
+    use super::*;
+
+    pub trait Principal {
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId>;
+    }
+
+    impl Principal for AdminPrincipal {
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId> {
+            self.require_global_permission(required)
+                .ok()
+                .map(|grant| grant.actor())
+        }
+    }
+}
+
 impl Approval {
     pub fn authorize(
-        principal: &AdminPrincipal,
+        principal: &impl sealed::Principal,
         wipe: Wipe,
         replacement: Replacement,
         now: i64,
     ) -> Result<Self, Denial> {
-        let grant = principal
-            .require_global_permission(&crate::MAM_WRITE)
-            .map_err(|_| Denial::ApprovalRequired)?;
+        let actor = principal
+            .global_actor(&crate::MAM_WRITE)
+            .ok_or(Denial::ApprovalRequired)?;
         Ok(Self {
-            actor: grant.actor(),
+            actor,
             wipe,
             replacement,
             at: now,
@@ -382,7 +400,7 @@ mod tests {
                 return Err(StoreError::Conflict);
             }
             assert!(replacement == fresh());
-            assert_eq!(approved_by.get(), 51);
+            assert_eq!(approved_by.get(), 52);
             assert_eq!(approved_at, 300);
             self.replaced = true;
             Ok(())
@@ -546,14 +564,43 @@ mod tests {
         }
     }
 
-    // Test-only construction. Production must present a live AdminPrincipal.
-    fn approval(row: Snapshot, replacement: Replacement, at: i64) -> Approval {
-        Approval {
-            actor: row.head.issued_by,
-            wipe: row.head.wipe,
-            replacement,
-            at,
+    struct Principal {
+        global_permissions: &'static [&'static str],
+    }
+
+    impl sealed::Principal for Principal {
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId> {
+            assert_eq!(required, ["mam.write"]);
+            self.global_permissions
+                .iter()
+                .any(|permission| required.contains(permission))
+                .then(|| ActorId::new(52).unwrap())
         }
+    }
+
+    fn approval(row: Snapshot, replacement: Replacement, at: i64) -> Approval {
+        let admin = Principal {
+            global_permissions: &["mam.write"],
+        };
+        Approval::authorize(&admin, row.head.wipe, replacement, at).unwrap()
+    }
+
+    #[test]
+    fn approval_requires_global_mam_write_and_binds_the_approver() {
+        let row = wiped();
+        for global_permissions in [&[][..], &["mam.read"]] {
+            let principal = Principal { global_permissions };
+            assert_eq!(
+                Approval::authorize(&principal, row.head.wipe, fresh(), 300).err(),
+                Some(Denial::ApprovalRequired)
+            );
+        }
+        let grant = approval(row, fresh(), 300);
+        assert_eq!(grant.actor.get(), 52);
+        assert_ne!(grant.actor, row.head.issued_by);
+        assert!(grant.wipe == row.head.wipe);
+        assert!(grant.replacement == fresh());
+        assert_eq!(grant.at, 300);
     }
 
     #[test]
@@ -579,12 +626,12 @@ mod tests {
         let row = wiped();
         let live = row.head.wipe.binding;
         let mut store = Memory::new(row);
-        let mut wrong_command = approval(row, fresh(), 300);
-        wrong_command.wipe.generation = 2;
-        let mut wrong_token = approval(row, fresh(), 300);
-        wrong_token.replacement.token_sha256 = [11; 32];
-        let mut wrong_device = approval(row, fresh(), 300);
-        wrong_device.replacement.binding = binding(21, 33, 42);
+        let mut wrong_command = row;
+        wrong_command.head.wipe.generation = 2;
+        let mut wrong_token = fresh();
+        wrong_token.token_sha256 = [11; 32];
+        let mut wrong_device = fresh();
+        wrong_device.binding = binding(21, 33, 42);
         // Still within the age limit, but not strictly after execution.
         let simultaneous = Some(approval(row, fresh(), 250));
         assert_eq!(
@@ -593,9 +640,9 @@ mod tests {
         );
         for grant in [
             None,
-            Some(wrong_command),
-            Some(wrong_token),
-            Some(wrong_device),
+            Some(approval(wrong_command, fresh(), 300)),
+            Some(approval(row, wrong_token, 300)),
+            Some(approval(row, wrong_device, 300)),
             Some(approval(row, fresh(), 299)),
             Some(approval(row, fresh(), 600)),
         ] {

@@ -18,6 +18,7 @@ pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
 pub mod retention_purge_fence;
 pub mod retention_purge_plan;
+pub mod slash_rate_guard;
 pub mod sql;
 pub mod thread_depth_budget;
 pub mod thread_summary;

@@ -4,6 +4,7 @@ mod admission;
 pub mod arc_sealing_policy;
 pub mod bdat_chunking_guard;
 pub mod bounce_suppression_ledger;
+pub mod chunking_pipeline_guard;
 mod delivery;
 pub mod dmarc_alignment_eval;
 pub mod dsn_delivery_status;

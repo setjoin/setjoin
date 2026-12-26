@@ -144,6 +144,7 @@ pub mod branch_merge;
 pub mod captions;
 pub mod comment_threads;
 pub mod complex_objects;
+pub mod content_control_guard;
 mod error;
 pub mod exchange;
 pub mod export_pdf;
