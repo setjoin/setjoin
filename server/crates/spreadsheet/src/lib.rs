@@ -110,6 +110,7 @@ mod date;
 mod error;
 mod eval;
 pub mod exchange;
+pub mod external_link_gate;
 mod format;
 mod formula;
 pub mod formula_audit;
