@@ -36,6 +36,19 @@ pub struct AuditEntry<'a> {
     pub payload: &'a str,
 }
 
+impl AuditEntry<'_> {
+    // The export and the hash chain must accept exactly the same audit text.
+    pub(super) fn has_valid_text(&self) -> bool {
+        (1..=128).contains(&self.action.len())
+            && (1..=MAX_PAYLOAD_BYTES).contains(&self.payload.len())
+            && self
+                .action
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            && !self.payload.chars().any(forbidden_body_char)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Manifest {
     pub range: ExportRange,
@@ -194,14 +207,7 @@ impl ExportGuard {
                 .checked_sub(row.action.len())
                 .and_then(|n| n.checked_sub(row.payload.len()))
                 .ok_or(Error::TooManyBytes)?;
-            if !(1..=128).contains(&row.action.len())
-                || !row
-                    .action
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                || !(1..=MAX_PAYLOAD_BYTES).contains(&row.payload.len())
-                || row.payload.chars().any(forbidden_body_char)
-            {
+            if !row.has_valid_text() {
                 return Err(Error::InvalidEntry);
             }
             let action_len = u64::try_from(row.action.len()).map_err(|_| Error::TooManyBytes)?;
@@ -227,8 +233,9 @@ fn forbidden_body_char(c: char) -> bool {
     (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
         || matches!(
             c,
-            '\u{061c}' | '\u{200e}' | '\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
+            '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'
+                | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -587,13 +594,23 @@ mod tests {
             "",
             "x\0",
             "x\u{85}",
+            "x\u{00ad}",
+            "x\u{034f}",
             "x\u{61c}",
+            "x\u{180e}",
+            "x\u{200b}",
             "x\u{200e}",
             "x\u{202e}",
+            "x\u{2060}",
+            "x\u{2065}",
             "x\u{2066}",
             "x\u{206f}",
             "x\u{2028}",
             "x\u{2029}",
+            "x\u{feff}",
+            "x\u{e0000}",
+            "x\u{e0001}",
+            "x\u{e007f}",
             &"x".repeat(MAX_PAYLOAD_BYTES + 1),
         ] {
             reject(
