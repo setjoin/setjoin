@@ -2973,6 +2973,25 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Purchase payables from actual receipts (ERP T44.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT44b.test.ts) replay a complete company,
+journal and currency history from revision zero. Each supplier document covers
+one purchase line. T42 supplies the approved or cancelled line and net receipts
+after returns. The model uses whole units, minor currency units and half-up tax
+rounding. It checks the draft against the remaining received quantity and the
+T43 voucher against both the journal lines and the open payable.
+
+Posting requires an active company and journal grant on the decision date and
+an unlocked business day. Duplicate supplier references, stale revisions and
+missing or conflicting evidence block replay. Credits and cancellation reversals
+preserve the original voucher. A return that still leaves excess billed units
+requires further credit. Sales receivables and inventory calculations stay
+outside this model. No live server, UI, database, Odoo, migration or external
+invoicing runs. T38, T42 and T43 integration and joint acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
