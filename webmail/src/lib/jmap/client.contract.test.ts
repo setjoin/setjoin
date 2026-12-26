@@ -220,11 +220,18 @@ describe('JMAP helper method contracts', () => {
 		fetchMock.mockResolvedValueOnce({
 			ok: true, status: 200, json: async () => ({ methodResponses: [['Email/deletedQuery', result, '0']] })
 		});
-		const page = await jmap.emailDeletedQuery(100, 100);
+		const page = await jmap.emailDeletedQuery(100, 100, undefined, { accountId: '41' });
 		const request = JSON.parse(String((fetchMock.mock.calls[0][1] as RequestInit).body));
-		expect(request.methodCalls[0][1]).toMatchObject({ limit: 100, position: 100 });
+		expect(request.methodCalls[0][1]).toMatchObject({ accountId: '41', limit: 100, position: 100 });
 		expect(request.methodCalls[0][1]).not.toHaveProperty('offset');
 		expect(page).toMatchObject({ total: 101, position: 100, list: [{ id: '301' }] });
+	});
+
+	it('rejects a deleted mail page returned for another account', async () => {
+		const result = { accountId: '42', list: [{ id: '301' }], ids: ['301'], total: 1, position: 0 };
+		fetchMock.mockResolvedValueOnce(Response.json({ methodResponses: [['Email/deletedQuery', result, '0']] }));
+		await expect(jmap.emailDeletedQuery(100, 0, undefined, { accountId: '41' }))
+			.rejects.toThrow('Unconfirmed mail response');
 	});
 
 	it('setMessageFocus preserves the result-bound REST endpoint', async () => {
