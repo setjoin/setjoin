@@ -99,8 +99,8 @@
 
 	function validBinding(value: string): boolean {
 		if (!hasText(value)) return false;
-		const match = /^(\[[\da-f:.]+\]|\d+(?:\.\d+){3}):(\d{1,5})$/i.exec(value);
-		if (!match || Number(match[2]) < 1 || Number(match[2]) > 65535) return false;
+		const match = /^(\[[\da-f:.]+\]|\d+(?:\.\d+){3}):([1-9]\d{0,4})$/i.exec(value);
+		if (!match || Number(match[2]) > 65535) return false;
 		const host = match[1];
 		if (host.startsWith('[')) return URL.canParse(`http://${host}`);
 		return host.split('.').every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);

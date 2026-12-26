@@ -10,6 +10,19 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 
 ## Function Index
 
+### Exchange assessment V022
+
+V022 adds the unassessed `EXSE-CU1-ONPREM` cell. Only waivers carry an expiry,
+which must be finite and later than the statement timestamp. Both publishers
+recheck all stored expiries before writing and return `BZ320` on failure.
+
+| Function | File | Purpose | Key parameters | Effects |
+| --- | --- | --- | --- | --- |
+| `exchange_assessment_decision_set` | exchange_assessment_decision_set.sql | Enforce `mappingMaximum` and waiver expiry | actor, run, generation, capability, mapping, decision, reason, expiry | Bump generation, invalidate snapshots, audit and notify |
+| `exchange_assessment_claim_resolve` | exchange_assessment_claim_resolve.sql | Apply registry ceilings and current evidence | actor, run, generation | Retire changed digests, store snapshot and audit |
+| `exchange_assessment_publish` | exchange_assessment_publish.sql | Publish with an existing receipt | actor, run, digest, artifact | Record publication, audit and notify |
+| `exchange_assessment_publish_signed` | exchange_assessment_publish_signed.sql | Publish a signed receipt or replay | actor, run, digest, artifact metadata, receipt, signature | On creation store artifact, receipt and publication, audit and notify |
+
 ### Backup recovery
 
 V336 delivers the following functions across single-function files under `sql/reducers/`.

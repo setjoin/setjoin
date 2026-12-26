@@ -25,6 +25,7 @@ pub trait Network: Send + Sync {
 }
 pub mod connector_policy;
 pub mod dane;
+pub mod exchange_pipeline;
 mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;

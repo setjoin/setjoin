@@ -173,6 +173,12 @@ when the assignment override is NULL. Only a grant with neither is
 organization-wide. Every Exchange reducer shares that function. See
 `bins/setjoind/tests/secfix5.rs`.
 
+[Exchange assessment V022](RUNNER_EXCHANGE.md#exchange-replacement-294) adds
+the unassessed `EXSE-CU1-ONPREM` cell. [exchange_claim.rs](src/exchange_claim.rs)
+parses exact registry tokens and strict waiver timestamps. Its pure checks
+mirror SQL ordering for `mappingMaximum`, waiver expiry and evidence.
+SQL rechecks expiry on both signed and unsigned publication.
+
 For purge execution (#424), require the requester, `users.delete` reach
 over the requester or the superadmin role. Foreign and missing requests
 both return BZ311. Build the M365 consent URL (#430) from the configured

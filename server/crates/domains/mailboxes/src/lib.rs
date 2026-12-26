@@ -7,9 +7,12 @@
 //! `encoding/json` field order, HTML-escaped, with the trailing newline of Go's
 //! `Encoder`.
 #![forbid(unsafe_code)]
+pub mod cutover_preflight;
+pub mod cutover_receipt;
 pub mod distribution_group;
 pub mod exchange;
 pub mod exchange_artifact;
+pub mod exchange_claim;
 pub mod import_export;
 pub mod lifecycle;
 pub mod mailbox_quota;
@@ -24,6 +27,7 @@ pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
+pub mod sent_copy_policy;
 pub mod sql;
 pub mod three_way_reconcile;
 pub mod write_fence;

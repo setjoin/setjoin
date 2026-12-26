@@ -10,6 +10,9 @@ const labels = new Map<string, string>([
 	['/apps', 'shell.page.apps'],
 	['/blocked', 'shell.page.blocked'],
 	['/directory', 'shell.page.directory'],
+	['/office/word', 'drive.office.docx'],
+	['/office/excel', 'drive.office.xlsx'],
+	['/office/powerpoint', 'drive.office.pptx'],
 	['/quarantine', 'shell.page.quarantine'],
 	['/recover', 'shell.page.recover'],
 	['/security-event', 'shell.page.security_event'],
@@ -34,6 +37,7 @@ const labels = new Map<string, string>([
 	['/settings/signatures', 'shell.page.settings_signatures'],
 	['/settings/storage', 'shell.page.settings_storage'],
 	['/settings/templates', 'shell.page.settings_templates'],
+	['/admin/exchange-migration', 'shell.page.admin_exchange_migration'],
 	['/admin/updates/server', 'shell.page.admin_server_updates'],
 	['/admin/identity/audit', 'shell.page.admin_identity_audit'],
 	['/admin/identity/conflicts', 'shell.page.admin_identity_conflicts'],
@@ -84,6 +88,8 @@ export function homeLabelFor(href: string): string {
 			return t('shell.error_go_to_contacts');
 		case '/tasks':
 			return t('shell.error_go_to_tasks');
+		case '/notes':
+			return t('shell.error_go_to_notes');
 		case '/approvals':
 			return t('shell.error_go_to_approvals');
 		case '/drive':

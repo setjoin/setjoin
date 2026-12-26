@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, {
@@ -104,6 +104,27 @@ describe('Exchange shadow migration', () => {
 			expect(review()).toBeEnabled();
 		}
 	);
+
+	it('requires a new poll after a fence change succeeds even if a poll arrived while pending', async () => {
+		const { onFenceChange, rerender } = setup();
+		let resolve!: () => void;
+		onFenceChange.mockReturnValueOnce(new Promise<void>((done) => { resolve = done; }));
+		const control = screen.getByRole('switch', { name: 'DAV' });
+
+		await fireEvent.click(control);
+		await rerender({ snapshot: { ...snapshot } });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Waiting for confirmation');
+		resolve();
+		await waitFor(() => expect(status).toHaveTextContent('Refresh the run to verify the write fence.'));
+		expect(control).toBeDisabled();
+		expect(review()).toBeDisabled();
+
+		await rerender({ snapshot: { ...snapshot, writeFences: { ...snapshot.writeFences, DAV: false } } });
+		expect(control).toBeEnabled();
+		expect(control).not.toBeChecked();
+		expect(review()).toBeDisabled();
+	});
 
 	it('blocks cutover while a fence removal is unconfirmed', async () => {
 		const { onFenceChange } = setup();

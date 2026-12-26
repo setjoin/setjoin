@@ -61,6 +61,16 @@ describe('GuestFederationBadgePanel', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it('uses the visible domain fallback in the revoke button name for a blank domain', () => {
+		render(GuestFederationBadgePanel, {
+			...room,
+			guests: [{ ...guest, domain: '   ' }],
+			onRevokeGuest: vi.fn<() => Promise<void>>(),
+		});
+		expect(screen.getByText('Domain unavailable')).toBeVisible();
+		expect(screen.getByRole('button')).toHaveAccessibleName('Revoke access for Alex Reed at Domain unavailable');
+	});
+
 	it('renders the exact join instant in UTC and only the capabilities disabled for each guest', () => {
 		render(GuestFederationBadgePanel, {
 			...room,

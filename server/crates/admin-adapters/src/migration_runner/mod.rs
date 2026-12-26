@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 mod auxiliary;
+pub mod delta_checkpoint;
 pub mod ews;
 mod ews_xml;
 mod folder_i18n;

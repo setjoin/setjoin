@@ -14,6 +14,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Notes sharing (E04 / V018)](DOX.md#notes-sharing-v018) covers membership, scoped revocation, attachment roots, grant-bound replay and [pgTAP](tests/notes_sharing.pg).
 - [Notes (E03 / V012)](DOX.md#notes-e03--v012-999) — notebooks, sections, pages, conflict copies, search, FORCE RLS, receipts, audit and quick-notes protection.
 - [Outlook imports (V021)](DOX.md#outlook-imports) cover staging, deduplication, recovery, purge and retention.
+- [Exchange assessment V022](DOX.md#exchange-assessment-v022) covers CU1 registry binding, mapping limits and waiver expiry at publication.
 - [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
 - [Shared scheduling (V019)](DOX.md#shared-scheduling-v019) covers ACLs, DST, occurrence delivery, cancellation and rooms.
 - [Mail tasks and reminders](DOX.md#mail-tasks-and-reminders-v020) covers upgrade roles, helper paths, dispatch grants, mail links and mailbox-scoped wakeup replacement.

@@ -1,15 +1,16 @@
 import { crc32, deflateRawSync } from 'node:zlib';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from '$app/state';
 import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
 import {
-	exportOfficePdf, OfficeApiError, openOfficeDocument, saveOfficeVersion, type OfficeDocument
+	exportOfficePdf, OfficeApiError, openOfficeDocument, saveOfficeVersion, type OfficeDocument, type OfficePdf
 } from '$lib/office/nativeOfficeApi';
 import { downloadBlob } from '$lib/utils/downloadBlob';
 import WordPage from './+page.svelte';
 
+const session = vi.hoisted(() => ({ login: new AbortController(), guest: false, drive: true }));
 vi.mock('$app/state', async () => {
 	const { SvelteURL } = await import('svelte/reactivity');
 	return { page: { url: new SvelteURL('https://setjoin.test/office/word') } };
@@ -21,10 +22,15 @@ vi.mock('$lib/stores/auth', async () => {
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');
 	return {
-		effectiveCaps: readable({ enabledApps: ['drive'] }),
-		isGuestSession: readable(false), sessionResolved: readable(true)
+		effectiveCaps: readable({}, set => set({ enabledApps: session.drive ? ['drive'] : [] })),
+		isGuestSession: readable(false, set => set(session.guest)),
+		sessionResolved: readable(true)
 	};
 });
+vi.mock('$lib/offline/mailLogin', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/offline/mailLogin')>(),
+	mailLoginSignal: () => session.login.signal
+}));
 vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn() }));
 vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: vi.fn() }));
 vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
@@ -87,6 +93,7 @@ const meta: DriveNodeMeta = {
 const pin = { nodeId: 42, versionId: 7, family: 'docx' as const };
 const version = { ...pin, versionToken: 'pinned-7' };
 const opened = { ...version, contentBase64: bytes.toString('base64') };
+const exported = { ...pin, pdfBase64: 'JVBERi0xLjc=' };
 const button = (name: string) => screen.getByRole('button', { name });
 const editor = () => screen.findByRole('region', { name: 'Word document editor' });
 
@@ -99,13 +106,27 @@ async function submitReplacement(data: Buffer) {
 
 beforeEach(() => {
 	vi.resetAllMocks();
+	session.login = new AbortController();
+	session.guest = false;
+	session.drive = true;
 	page.url.search = '?fileId=42';
 	vi.mocked(getNodesMeta).mockResolvedValue([meta]);
 	vi.mocked(openOfficeDocument).mockResolvedValue(opened);
-	vi.mocked(exportOfficePdf).mockResolvedValue({ ...pin, pdfBase64: 'JVBERi0xLjc=' });
+	vi.mocked(exportOfficePdf).mockResolvedValue(exported);
 });
 
 describe('/office/word', () => {
+	it.each(['guest', 'disabled Drive'])('blocks a %s session before Drive access', async mode => {
+		session.guest = mode === 'guest';
+		session.drive = mode !== 'disabled Drive';
+		render(WordPage);
+		await tick();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Word document (DOCX)');
+		expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission');
+		expect(getNodesMeta).not.toHaveBeenCalled();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
+	});
+
 	it.each(['', '?fileId=', '?fileId=0', '?fileId=-1', '?fileId=01', '?fileId=1.2',
 		'?fileId=1e2', '?fileId=+42', '?fileId=9007199254740992', '?fileId=42&fileId=43'])(
 		'refuses an ambiguous or invalid query %s before Drive access', async query => {
@@ -131,6 +152,7 @@ describe('/office/word', () => {
 		page.url.search = '?fileId=42&versionId=999';
 		render(WordPage);
 		const region = await editor();
+		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Word document (DOCX)');
 		expect(getNodesMeta).toHaveBeenCalledWith([42]);
 		expect(openOfficeDocument).toHaveBeenCalledWith(pin, expect.anything());
 		expect(screen.getByText(/Pinned Drive version/)).toHaveTextContent('Pinned Drive version 7');
@@ -159,6 +181,118 @@ describe('/office/word', () => {
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Export to PDF' }));
 		await waitFor(() => expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Brief.pdf'));
 		expect(exportOfficePdf).toHaveBeenCalledWith(version, expect.anything());
+	});
+
+	describe('Print', () => {
+		const url = 'blob:word-pdf';
+		const createObjectURL = vi.fn(() => url);
+		const revokeObjectURL = vi.fn();
+
+		async function printDocument(mode: 'open' | 'blocked' | 'navigation failure' = 'open') {
+			const viewer = {
+				closed: false, close: vi.fn(), print: vi.fn(),
+				document: { URL: 'about:blank', readyState: 'complete' },
+				location: { replace: vi.fn() }
+			};
+			if (mode === 'navigation failure') {
+				viewer.location.replace.mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
+			}
+			vi.stubGlobal('open', vi.fn(() => mode === 'blocked' ? null : viewer));
+			vi.stubGlobal('URL', class extends URL {
+				static createObjectURL = createObjectURL;
+				static revokeObjectURL = revokeObjectURL;
+			});
+			render(WordPage);
+			await editor();
+			await fireEvent.click(button('Print'));
+			const dialog = screen.getByRole('dialog', { name: 'Print or export to PDF' });
+			vi.useFakeTimers();
+			await fireEvent.click(within(dialog).getByRole('button', { name: 'Print' }));
+			await tick();
+			return viewer;
+		}
+
+		afterEach(() => {
+			vi.useRealTimers();
+			vi.unstubAllGlobals();
+		});
+
+		it('prints the pinned PDF once after navigation and releases its URL on close', async () => {
+			const viewer = await printDocument();
+			expect(exportOfficePdf).toHaveBeenCalledWith(version, expect.anything());
+			expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }));
+			expect(viewer.location.replace).toHaveBeenCalledWith(url);
+			expect(revokeObjectURL).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1000);
+			viewer.document.URL = url;
+			viewer.document.readyState = 'loading';
+			vi.advanceTimersByTime(1000);
+			expect(viewer.print).not.toHaveBeenCalled();
+			viewer.document.readyState = 'complete';
+			vi.advanceTimersByTime(1500);
+			expect(viewer.print).toHaveBeenCalledOnce();
+			expect(revokeObjectURL).not.toHaveBeenCalled();
+			viewer.closed = true;
+			vi.advanceTimersByTime(1000);
+			expect(revokeObjectURL).toHaveBeenCalledWith(url);
+			session.login.abort();
+			vi.advanceTimersByTime(60_000);
+			expect(revokeObjectURL).toHaveBeenCalledOnce();
+			expect(downloadBlob).not.toHaveBeenCalled();
+		});
+
+		it('downloads the PDF when the popup is blocked', async () => {
+			await printDocument('blocked');
+			expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Brief.pdf');
+			expect(createObjectURL).not.toHaveBeenCalled();
+		});
+
+		it('releases the URL and downloads the PDF if navigation fails', async () => {
+			const viewer = await printDocument('navigation failure');
+			expect(viewer.close).toHaveBeenCalledOnce();
+			expect(revokeObjectURL).toHaveBeenCalledWith(url);
+			expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Brief.pdf');
+			vi.advanceTimersByTime(60_000);
+			expect(revokeObjectURL).toHaveBeenCalledOnce();
+			expect(viewer.print).not.toHaveBeenCalled();
+		});
+
+		it('expires the URL even when the viewer does not expose its document', async () => {
+			const viewer = await printDocument();
+			Object.defineProperty(viewer, 'document', { get() { throw new DOMException('Denied', 'SecurityError'); } });
+			expect(revokeObjectURL).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(60_000);
+			expect(revokeObjectURL).toHaveBeenCalledWith(url);
+			expect(viewer.print).not.toHaveBeenCalled();
+			expect(viewer.close).not.toHaveBeenCalled();
+		});
+
+		it('revokes the URL immediately on logout and prevents a late print', async () => {
+			const viewer = await printDocument();
+			expect(revokeObjectURL).not.toHaveBeenCalled();
+			session.login.abort();
+			expect(revokeObjectURL).toHaveBeenCalledWith(url);
+			viewer.document.URL = url;
+			vi.advanceTimersByTime(60_000);
+			expect(viewer.print).not.toHaveBeenCalled();
+			expect(revokeObjectURL).toHaveBeenCalledOnce();
+		});
+
+		it('aborts an in-flight print on logout and discards a late PDF', async () => {
+			const pending = Promise.withResolvers<OfficePdf>();
+			vi.mocked(exportOfficePdf).mockReturnValueOnce(pending.promise);
+			const viewer = await printDocument();
+			const signal = vi.mocked(exportOfficePdf).mock.calls[0][1];
+			session.login.abort();
+			expect(signal.aborted).toBe(true);
+			expect(viewer.close).toHaveBeenCalledOnce();
+			pending.resolve(exported);
+			await tick();
+			expect(screen.getByRole('alert')).toHaveTextContent('You no longer have permission');
+			expect(screen.queryByRole('region', { name: 'Word document editor' })).toBeNull();
+			expect(createObjectURL).not.toHaveBeenCalled();
+			expect(downloadBlob).not.toHaveBeenCalled();
+		});
 	});
 
 	it('saves the selected package against its original pin and reloads the Drive head', async () => {
@@ -201,6 +335,19 @@ describe('/office/word', () => {
 		await fireEvent.click(button('Retry'));
 		expect(await editor()).toBeVisible();
 		expect(openOfficeDocument).toHaveBeenCalledTimes(2);
+	});
+
+	it('aborts a pending open on unmount', async () => {
+		const pending = Promise.withResolvers<OfficeDocument>();
+		vi.mocked(openOfficeDocument).mockReturnValueOnce(pending.promise);
+		const { unmount } = render(WordPage);
+		await waitFor(() => expect(openOfficeDocument).toHaveBeenCalledOnce());
+		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
+		expect(signal.aborted).toBe(false);
+		unmount();
+		expect(signal.aborted).toBe(true);
+		pending.resolve(opened);
+		await tick();
 	});
 
 	it('does not publish a stale response after same-route navigation', async () => {

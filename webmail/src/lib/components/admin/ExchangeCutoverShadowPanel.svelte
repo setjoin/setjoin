@@ -176,7 +176,7 @@
 		operation = current;
 		try {
 			await change();
-			if (operation === current) operation = { ...current, result: success };
+			if (operation === current) operation = { ...current, snapshot, result: success };
 		} catch {
 			// A poll that arrived before the failure cannot resolve an uncertain write.
 			if (operation === current) operation = { ...current, snapshot, result: 'failed' };

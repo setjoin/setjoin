@@ -271,38 +271,84 @@
 		}
 	}
 
+	function openPrintViewer() {
+		// Reserve the tab during the click, before waiting for the export.
+		let viewer: Window | null = null;
+		try {
+			viewer = window.open('', '_blank');
+			if (viewer) viewer.opener = null;
+			return viewer;
+		} catch {
+			viewer?.close();
+			return null;
+		}
+	}
+
+	function showPdf(viewer: Window, blob: Blob, signal: AbortSignal) {
+		const url = URL.createObjectURL(blob);
+		// Navigation replaces the blank window's load listeners. Some native PDF
+		// viewers also deny document access, so leave the PDF open for manual print.
+		let pendingPrint = true;
+		const poll = window.setInterval(() => {
+			if (viewer.closed) return release();
+			if (!pendingPrint) return;
+			try {
+				const doc = viewer.document;
+				if (doc.URL !== url || doc.readyState !== 'complete') return;
+				pendingPrint = false;
+				if (typeof viewer.print === 'function') viewer.print();
+			} catch {
+				pendingPrint = false;
+			}
+		}, 500);
+		const timeout = window.setTimeout(release, 60_000);
+		function release() {
+			window.clearInterval(poll);
+			window.clearTimeout(timeout);
+			signal.removeEventListener('abort', release);
+			URL.revokeObjectURL(url);
+		}
+		signal.addEventListener('abort', release, { once: true });
+		try {
+			viewer.location.replace(url);
+			return true;
+		} catch {
+			release();
+			viewer.close();
+			return false;
+		}
+	}
+
 	async function output(current: Workspace, options: DocxOutputOptions, cancel: AbortSignal, print: boolean) {
 		// This endpoint can only render the complete saved version with its original layout.
 		if (options.pages !== 'all' || options.markup !== 'cleanCopy' || options.paperSize !== 'A4'
 			|| options.orientation !== 'portrait' || options.marginPreset !== 'normal'
 			|| !options.includeHeader || !options.includeFooter) unavailable();
-		// Open synchronously while the user gesture is active. The dialog aborts on unmount.
-		const viewer = print ? window.open('', '_blank') : null;
-		if (print && !viewer) unavailable();
+		const signal = AbortSignal.any([current.signal, cancel]);
+		signal.throwIfAborted();
+		const viewer = print ? openPrintViewer() : null;
+		const close = () => viewer?.close();
+		signal.addEventListener('abort', close, { once: true });
 		try {
-			const blob = await pdf(current, cancel);
-			cancel.throwIfAborted();
-			current.signal.throwIfAborted();
-			if (!viewer) return downloadBlob(blob, current.name.replace(/\.docx$/i, '.pdf'));
-			if (viewer.closed) unavailable();
-			const url = URL.createObjectURL(blob);
-			const release = () => URL.revokeObjectURL(url);
-			current.signal.addEventListener('abort', release, { once: true });
-			viewer.opener = null;
-			viewer.location.replace(url);
-			viewer.addEventListener('load', () => {
-				current.signal.removeEventListener('abort', release);
-				release();
-				if (!current.signal.aborted) viewer.print();
-			}, { once: true });
+			const blob = await pdf(current, signal);
+			signal.throwIfAborted();
+			if (viewer) {
+				if (viewer.closed) return;
+				// The dialog can abort its request on dismissal after a successful
+				// handoff. The open PDF belongs to the workspace from here on.
+				if (showPdf(viewer, blob, current.signal)) return;
+			}
+			downloadBlob(blob, current.name.replace(/\.docx$/i, '.pdf'));
 		} catch (error) {
-			viewer?.close();
+			if (!signal.aborted) close();
 			throw error;
+		} finally {
+			signal.removeEventListener('abort', close);
 		}
 	}
 </script>
 
-<svelte:head><title>{t('drive.office.docx')}</title></svelte:head>
+<h1 class="sr-only">{t('drive.office.docx')}</h1>
 
 {#if !fileId || failure || ($sessionResolved && !allowed)}
 	<div class="message">

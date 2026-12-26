@@ -150,6 +150,7 @@
 </script>
 
 <script lang="ts">
+	import { tick } from 'svelte';
 	import { page } from '$app/state';
 	import Icon from '$lib/components/Icon.svelte';
 	import { Button, Drawer, ListSkeleton } from '$lib/components/ui';
@@ -167,11 +168,11 @@
 		OfficeApiError, openOfficeDocument, recalculateWorkbook, saveOfficeVersion, exportOfficePdf
 	} from '$lib/office/nativeOfficeApi';
 	import { user, authIdentity } from '$lib/stores/auth';
-	import { effectiveCaps, isGuestSession } from '$lib/stores/session';
+	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 
 	const fileId = $derived(positiveId(page.url.searchParams.getAll('fileId')));
-	const owner = $derived($user && $user.accountType !== 'guest' && !$isGuestSession &&
+	const owner = $derived($sessionResolved && $user && $user.accountType !== 'guest' && !$isGuestSession &&
 		$effectiveCaps.enabledApps.includes('drive') ? authIdentity($user) : null);
 	let retry = $state(0);
 	let failure = $state('');
@@ -324,10 +325,13 @@
 		}
 	}
 
-	// The grid owns selection. Mirror its reference form on focus changes and
-	// route Name Box jumps through that form so both bars follow keyboard moves.
-	function followSelection(event: FocusEvent) {
-		if (!grid || !(event.target instanceof HTMLElement) || !event.target.matches('[role="gridcell"], [role="tab"]')) return;
+	// Mouse focus can precede selection. Read the grid after its click handler
+	// updates the reference and tab, even if focus stays on the same element.
+	async function followSelection(event: FocusEvent | MouseEvent) {
+		const target = event.target;
+		if (!(target instanceof Element) || !target.closest('[role="gridcell"], [role="tab"]')) return;
+		if (event.type === 'click') await tick();
+		if (!grid?.contains(target)) return;
 		const tabs = Array.from(grid.querySelectorAll('[role="tab"]'));
 		const index = tabs.findIndex(tab => tab.getAttribute('aria-selected') === 'true');
 		const value = grid.querySelector<HTMLInputElement>('form input')?.value;
@@ -350,11 +354,9 @@
 	}
 </script>
 
-<svelte:head>
-	<title>{t('drive.office.xlsx')}</title>
-</svelte:head>
+<h1 class="sr-only">{t('drive.office.xlsx')}</h1>
 
-{#if !fileId || !owner || failure}
+{#if !fileId || ($sessionResolved && !owner) || failure}
 	<div class="message">
 		<p role="alert">{t(!fileId ? 'drive.errors.BZ322' : !owner ? 'drive.errors.BZ323' : failure)}</p>
 		{#if fileId && owner && failure !== 'drive.errors.BZ323'}
@@ -376,6 +378,9 @@
 					<Icon name="RefreshCw" size={16} aria-hidden="true" /> {t('inbox.shared.refresh')}
 				</Button>
 			{/if}
+			<Button variant="secondary" aria-haspopup="dialog" onclick={() => panel = 'print'} disabled={busy || book.changed}>
+				{t('triage.print')}
+			</Button>
 			<Button variant="ghost" onclick={() => panel = 'pivot'} disabled={busy} aria-haspopup="dialog">
 				<Icon name="Columns3" size={16} aria-hidden="true" /> {t('mail.summarize_title')}
 			</Button>
@@ -389,7 +394,7 @@
 		</div>
 		<XlsxFormulaBar activeCell={address} formula={displayCell(cell, true)} formulaError={cell?.error}
 			readOnly onJump={jump} onCommit={readOnly} />
-		<div bind:this={grid} onfocusin={followSelection}>
+		<div role="presentation" bind:this={grid} onfocusin={followSelection} onclick={followSelection}>
 			{#key book.preview}
 				<XlsxGridWorkspace workbookId={String(book.pin.nodeId)} initialSheets={book.preview.sheets} readOnly />
 			{/key}
@@ -398,8 +403,7 @@
 
 	<OfficeWorkspaceShell family="sheet" title={book.title} baseVersionId={book.pin.versionId}
 		revoked={false} readOnly={!book.writable} preview={workspace} children={workspace}
-		onSave={book.writable && book.changed && !busy ? save : undefined}
-		onExport={!busy && !book.changed ? () => { panel = 'print'; } : undefined} />
+		onSave={book.writable && book.changed && !busy ? save : undefined} />
 
 	{#if panel === 'pivot'}
 		{@const headers = Object.keys(sheet.cells).filter(key => /^[A-Z]+1$/.test(key))}
