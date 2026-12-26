@@ -3528,6 +3528,25 @@ Even `ready-to-request` leaves approval, switching and publishing OFF.
 Live server authorization and receipt verification, UI integration, device
 runs and representative comparisons remain unverified.
 
+#### ERP cross-app search (T33)
+
+[`erpCrossAppSearchBoundary.ts`](src/lib/erp/erpCrossAppSearchBoundary.ts) and
+its [tests](src/lib/erp/erpCrossAppSearchBoundary.test.ts) define a Stage-0 pure
+synthetic TypeScript ERP boundary model. It stays default OFF (`enabled: false`,
+`g0Status: 'no-go'`, `liveVerification: 'pending'`). No live server, UI, database,
+Odoo or migration runs here. T04 authorization and T32 company selection remain
+external inputs. Integration and acceptance are pending.
+
+Each granted source supplies one response for the current request. Every index
+hit needs a current source decision, even when the indexed revision is fresh.
+Only documents with a readable title in the selected company can match. The
+intersection of source and document permissions governs matching, summaries,
+page suggestions, totals and pagination. An explicit outage yields incomplete
+results with a null total. Missing or conflicting receipts discard the page.
+An in-memory cursor resumes only for the same request, selection generation,
+grant and visible results. Returning to a previous company requires a new
+generation, so earlier responses and cursors are discarded.
+
 #### Migration exit drill and source retention (H14, #1199)
 
 [`exitDrillRetentionManifest.ts`](src/lib/migration/exitDrillRetentionManifest.ts)
