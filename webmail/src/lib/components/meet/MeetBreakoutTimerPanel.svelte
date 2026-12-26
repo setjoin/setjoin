@@ -234,7 +234,7 @@
 	}
 </script>
 
-<section bind:this={panel} aria-labelledby={id}>
+<section bind:this={panel} lang={$locale} aria-labelledby={id}>
 	<h2 bind:this={heading} tabindex="-1" id={id}>{t('meet.breakouts.title')}</h2>
 	<div class="clock">
 		<span id="{id}-status" role="status" class:live={phase === 'Running' && !expired}>
@@ -334,7 +334,9 @@
 		height: auto;
 		min-height: var(--control-height);
 		max-width: 100%;
+		padding-block: var(--space-1);
 		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.controls :global(button[aria-disabled='true']) { opacity: 0.5; cursor: not-allowed; }
 
@@ -346,6 +348,11 @@
 	}
 
 	@media (forced-colors: none) {
+		.controls :global(.sj-btn--primary[aria-disabled='true']:hover) { background: var(--accent); }
+		.controls :global(.sj-btn--secondary[aria-disabled='true']:hover) {
+			background: var(--surface-card);
+			border-color: var(--text-caption);
+		}
 		.controls :global(input:not([aria-invalid='true'], :focus-visible)),
 		.controls :global(.sj-btn--secondary:enabled:not(:focus-visible)) { border-color: var(--text-caption); }
 		h2:focus-visible, .controls :global(:is(button, input):focus-visible) {
@@ -359,7 +366,8 @@
 		li { border-block-start-color: ButtonBorder; }
 		.clock [role='status']::before { border: 1px solid CanvasText; }
 		.controls :global(:is(button, input)) { border-color: ButtonBorder; box-shadow: none; }
-		.controls :global(button:is(:disabled, [aria-disabled='true'])) {
+		.controls :global(button:is(:disabled, [aria-disabled='true'])),
+		.controls :global(button[aria-disabled='true']:hover) {
 			forced-color-adjust: auto;
 			background: ButtonFace;
 			color: GrayText;
