@@ -29,10 +29,10 @@ function setup() {
 	return createFileApi(grant, tokenKey, subscription);
 }
 
-function success<T extends { readonly ok: true }>(result: T | { readonly ok: false; readonly reason: string }): T {
+function success<R extends { readonly ok: boolean }>(result: R): Extract<R, { readonly ok: true }> {
 	expect(Object.isFrozen(result)).toBe(true);
-	if (!result.ok) throw new Error(result.reason);
-	return result;
+	if (!result.ok) throw new Error((result as { readonly reason: string }).reason);
+	return result as Extract<R, { readonly ok: true }>;
 }
 
 describe('controlled file operations', () => {
