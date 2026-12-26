@@ -2,7 +2,7 @@
 //! parsing/serialization, and verbatim unknown-effect preservation.
 //!
 //! Slide transitions are strictly separate from object-level animations
-//! (`p:timing`, which remains read-only in this crate) and from Morph
+//! (`p:timing`) and from Morph
 //! (`p159:morph`, which is preserved verbatim as [`TransitionEffect::Unknown`]).
 //! Unknown `<p:transition>` elements, unknown attributes, extension children,
 //! and `<mc:AlternateContent>` blocks wrapping transitions are NEVER rewritten

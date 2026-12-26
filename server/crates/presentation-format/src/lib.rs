@@ -27,10 +27,10 @@
 //! * slides made of `p:sp` text shapes (ordinary text boxes or shapes bound to
 //!   a text placeholder via `p:ph`) and an optional solid/gradient/theme
 //!   background; no non-text placeholder roles, pictures, groups, tables,
-//!   charts, media, SmartArt, comments, notes, OLE objects, object animations,
-//!   or unknown extensions outside preserved slide transition blocks;
+//!   charts, media, SmartArt, comments, notes or OLE objects;
 //! * one optional slide transition, including spatial and complex effects.
 //!   Opaque transition markup is preserved and refused by slideshow preflight;
+//! * an independent [object animation timeline](animation) with shape triggers;
 //! * slide layouts, one or more slide masters, themes, presentation properties,
 //!   view properties, table styles, core properties and app properties that are
 //!   preserved byte-for-byte (a layout's content placeholders can seed a new
@@ -83,6 +83,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod animation;
 mod archive;
 mod complex_transition;
 mod complex_transition_render;
@@ -111,6 +112,11 @@ mod spatial_tests;
 #[cfg(test)]
 mod tests;
 
+pub use animation::{
+    AnimationClass, AnimationEffect, AnimationError, AnimationFrame, AnimationPlayer,
+    AnimationStart, AnimationStartMode, AnimationStep, AnimationTimeline, AnimationValue,
+    MotionPath, MotionPoint, TimingXml,
+};
 pub use complex_transition::{
     complex_transition_variant_catalog, ComplexTransition, RippleOrigin, TransitionInventory,
     UnknownTransitionRecord,

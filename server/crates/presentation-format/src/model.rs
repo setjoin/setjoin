@@ -401,6 +401,7 @@ pub struct ShapeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlideSnapshot {
+    pub animations: crate::AnimationTimeline,
     pub index: usize,
     pub id: SlideId,
     pub part: String,
@@ -534,6 +535,7 @@ pub(crate) struct Relationship {
 }
 
 pub(crate) struct SlideState {
+    pub animations: crate::AnimationTimeline,
     pub id: SlideId,
     pub rid: String,
     pub part: String,
@@ -575,6 +577,7 @@ impl PresentationState {
                 .iter()
                 .enumerate()
                 .map(|(index, slide)| SlideSnapshot {
+                    animations: slide.animations.clone(),
                     index,
                     id: slide.id,
                     part: slide.part.clone(),
@@ -1573,6 +1576,7 @@ pub(crate) fn parse_state(entries: &Entries) -> Result<PresentationState, ReadOn
             first_layout_part = Some(layout_rel.resolved.clone());
         }
         slides.push(SlideState {
+            animations: parsed.animations,
             id: slide_id,
             rid,
             part,
