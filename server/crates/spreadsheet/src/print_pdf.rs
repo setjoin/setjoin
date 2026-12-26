@@ -36,8 +36,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::address::CellAddr;
-use crate::date::ExcelDate;
 pub(crate) use crate::date::parse_iso_date;
+use crate::date::ExcelDate;
 use crate::format::HorizontalAlignment;
 use crate::model::{Sheet, Workbook};
 use crate::receipt::{hex_lower, Sha256};
