@@ -133,8 +133,19 @@ fn check_header(mut header: &str) -> Result<()> {
         return Err(Error::XmlLimit);
     }
     let mut remaining = 64usize;
-    while let Some((_, raw)) = header.split_once('=') {
+    let mut default_seen = false;
+    let mut xml_seen = false;
+    while let Some((left, raw)) = header.split_once('=') {
         remaining = remaining.checked_sub(1).ok_or(Error::XmlLimit)?;
+        // roxmltree 0.21 treats even a prefixed local name "xmlns" as a
+        // default binding and does not enforce uniqueness for these two.
+        match left.split_ascii_whitespace().next_back() {
+            Some("xmlns") if !default_seen => default_seen = true,
+            Some("xmlns:xml") if !xml_seen => xml_seen = true,
+            Some("xmlns" | "xmlns:xml" | "xmlns:xmlns") => return Err(Error::InvalidXml),
+            Some(name) if name.ends_with(":xmlns") => return Err(Error::InvalidXml),
+            _ => {}
+        }
         let (value, tail) = quoted(raw)?;
         if value.len() > MAX_ATTRIBUTE_BYTES {
             return Err(Error::XmlLimit);
@@ -783,6 +794,23 @@ mod tests {
             let message = format!("{error:?} {error}");
             assert!(!message.contains("privateText") && !message.contains("file:"));
             assert!(std::error::Error::source(&error).is_none());
+        }
+    }
+
+    #[test]
+    fn refuses_duplicate_xml_and_prefixed_xmlns_and_invalid_char_refs() {
+        for bad in [
+            format!("<w:settings xmlns:w='{W}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"),
+            format!("<w:settings xmlns:w='{W}' w:xmlns='urn:spoof'/>"),
+            settings("<w:zoom w:percent='100' w:xmlns='urn:spoof'/>"),
+            settings("<w:defaultTabStop w:val='&#xd800;'/>"),
+            settings("<w:defaultTabStop w:val='&#x110000;'/>"),
+            format!("<w:settings xmlns:w='{W}' xmlns:x=''/>"),
+            format!("<w:settings xmlns:w='{W}' xmlns=''/>"),
+            format!("<w:settings xmlns:w='{W}' xmlns:xmlns='urn:spoof'/>"),
+            settings("<!-- \u{202e}hidden -->"),
+        ] {
+            assert_eq!(validate(&bad), Err(Error::InvalidXml), "{bad}");
         }
     }
 

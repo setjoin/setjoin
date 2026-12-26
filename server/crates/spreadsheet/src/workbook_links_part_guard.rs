@@ -267,10 +267,7 @@ fn sheet_count(names: Node<'_, '_>) -> Result<usize, Refusal> {
         if sheet.children().any(|n| n.is_element())
             || name.len() > 4 * 31
             || validate_sheet_name(name).is_err()
-            || name.chars().any(|c| matches!(c,
-                '|' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
-                | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
+            || name.chars().any(|c| c == '|' || forbidden(c))
             // No second interpretation of SpreadsheetML _xHHHH_ escapes.
             || name.as_bytes().windows(7).any(|w| matches!(w,
                 [b'_', b'x' | b'X', a, b, c, d, b'_']
@@ -371,7 +368,7 @@ impl Limits {
                 .ok_or(InvalidCache)?;
             if text
                 .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+                .any(|c| !matches!(c, '\t' | '\r' | '\n') && forbidden(c))
             {
                 return Err(InvalidCache);
             }
@@ -393,6 +390,51 @@ impl Limits {
 }
 
 const XML_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
+fn forbidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}'
+            | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fffd}'..='\u{ffff}'
+            | '\u{e0000}'..='\u{e007f}' | '\u{e0100}'..='\u{e0fff}')
+}
+
+fn check_header(mut header: &str) -> Result<(), Refusal> {
+    if header.len() > 8192 {
+        return Err(XmlLimit);
+    }
+    let mut remaining = 16usize;
+    let mut default_seen = false;
+    let mut xml_seen = false;
+    while let Some((left, raw)) = header.split_once('=') {
+        remaining = remaining.checked_sub(1).ok_or(XmlLimit)?;
+        // roxmltree 0.21 treats any prefixed local name "xmlns" as a default
+        // binding and does not enforce uniqueness for xmlns / xmlns:xml.
+        match left.split_ascii_whitespace().next_back() {
+            Some("xmlns") if !default_seen => default_seen = true,
+            Some("xmlns:xml") if !xml_seen => xml_seen = true,
+            Some("xmlns" | "xmlns:xml" | "xmlns:xmlns") => return Err(InvalidXml),
+            Some(name) if name.ends_with(":xmlns") => return Err(InvalidXml),
+            _ => {}
+        }
+        let quoted = raw.trim_start_matches(XML_SPACE);
+        let quote = quoted
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'))
+            .ok_or(InvalidXml)?;
+        let (value, tail) = quoted
+            .strip_prefix(quote)
+            .and_then(|s| s.split_once(quote))
+            .ok_or(InvalidXml)?;
+        if value.chars().any(forbidden) {
+            return Err(InvalidXml);
+        }
+        header = tail;
+    }
+    Ok(())
+}
 
 // Consume the declaration separately. roxmltree only recognizes a literal
 // space after "xml" and does not validate version or encoding values.
@@ -449,6 +491,9 @@ fn preflight(xml: &str) -> Result<&str, Refusal> {
         return Err(XmlLimit);
     }
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    if xml.chars().any(|c| !XML_SPACE.contains(&c) && forbidden(c)) {
+        return Err(InvalidXml);
+    }
     let mut document = xml;
     let mut rest = xml;
     let mut depth = 0usize;
@@ -480,19 +525,7 @@ fn preflight(xml: &str) -> Result<&str, Refusal> {
             return Err(InvalidXml);
         }
         let header = start_tag_slice(rest, start).ok_or(InvalidXml)?;
-        if header.len() > 8192 || header.matches('=').count() > 16 {
-            return Err(XmlLimit);
-        }
-        // Reject literal line breaks and tabs before XML attribute normalization.
-        let mut quote = None;
-        for c in header.chars() {
-            match quote {
-                Some(end) if c == end => quote = None,
-                Some(_) if c.is_control() => return Err(InvalidXml),
-                None if matches!(c, '\'' | '"') => quote = Some(c),
-                _ => {}
-            }
-        }
+        check_header(header)?;
         rest = rest
             .get(start..)
             .and_then(|s| s.strip_prefix(header))
@@ -527,14 +560,28 @@ fn parse(xml: &str) -> Result<Document<'_>, Refusal> {
 
 fn check_tree(doc: &Document<'_>) -> Result<(), Refusal> {
     for node in doc.descendants() {
-        if node.is_element()
-            && node
+        if node.is_element() {
+            if node
                 .ancestors()
                 .filter(Node::is_element)
                 .nth(MAX_XML_DEPTH)
                 .is_some()
-        {
-            return Err(XmlLimit);
+            {
+                return Err(XmlLimit);
+            }
+            for ns in node.namespaces() {
+                if ns.uri().is_empty()
+                    || ns.name().is_some_and(|p| p == "xmlns" || p.len() > 128)
+                    || ns.uri().chars().any(forbidden)
+                {
+                    return Err(InvalidXml);
+                }
+            }
+            for attr in node.attributes() {
+                if attr.value().chars().any(forbidden) {
+                    return Err(InvalidXml);
+                }
+            }
         }
         if node.is_pi()
             || (node.is_text()
@@ -944,6 +991,27 @@ mod tests {
             "<x a='>",
         ] {
             assert!(preflight(&format!("{bad}<x/>")).is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_bad_namespaces_char_refs_and_hidden_chars() {
+        for xml in [
+            cache("<sheetName val='A&#xd800;B'/>"),
+            cache("<sheetName val='A&#x110000;B'/>"),
+            cache("<cell r='A1' t='str'><v>&#xd800;</v></cell>"),
+            cache("<cell r='A1' t='str'><v>&#x110000;</v></cell>"),
+            cache("<cell r='A1' t='str'><v>a\u{202e}\u{200b}\u{feff}b</v></cell>"),
+            cache("<!-- \x7f\u{85}\u{202e}\u{200b}\u{feff}\u{e0061}\u{fffd} -->"),
+            format!("<externalLink xmlns='{MAIN_NS}' xmlns='urn:spoof'/>"),
+            format!("<externalLink xmlns='{MAIN_NS}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"),
+            format!("<externalLink xmlns='{MAIN_NS}' xmlns:xmlns='urn:spoof'/>"),
+            format!("<externalLink xmlns='{MAIN_NS}' r:xmlns='urn:spoof'/>"),
+            format!("<externalLink xmlns='{MAIN_NS}' xmlns:x=''/>"),
+            format!("<externalLink xmlns='{MAIN_NS}' xmlns:x='urn:&#x9;&#x202e;&#x200b;&#xd800;'/>"),
+            cache("<sheetName val='Data' xmlns=''/>"),
+        ] {
+            assert!(approved(Limits::default(), &pair(&xml, &relationships(TARGET)), TARGET).is_err(), "{xml}");
         }
     }
 
