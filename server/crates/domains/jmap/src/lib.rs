@@ -15,6 +15,7 @@ pub mod http_blob;
 pub mod identity;
 pub mod mailbox;
 pub mod mailbox_set;
+pub mod mailbox_set_acl_guard;
 pub mod messages;
 pub mod ports;
 pub mod push_state;
@@ -22,6 +23,7 @@ pub mod session;
 pub mod set_seen;
 pub mod sql;
 pub mod submission;
+pub mod submission_rate_guard;
 pub mod sync_hub;
 
 pub use email_batch::{email_batch, nudge_dismiss, read_paged, BatchOp, EmailBatch, Paged};

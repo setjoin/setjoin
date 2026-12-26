@@ -37,6 +37,7 @@ pub mod drive_token;
 pub mod session;
 
 pub mod password;
+pub mod password_reset_token_guard;
 
 pub mod push;
 pub mod totp;
@@ -49,6 +50,7 @@ pub mod recovery;
 pub mod webauthn;
 pub mod webauthn_sign_count_guard;
 
+pub mod oauth_pkce_binding_guard;
 pub mod oidc;
 pub mod possession;
 

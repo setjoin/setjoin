@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 pub mod archive_mailbox_policy;
 pub mod archive_move_quota_guard;
+pub mod archive_quota_tier_guard;
 pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;
 pub mod cutover_preflight;
@@ -46,6 +47,7 @@ pub mod oof_schedule_window_guard;
 pub mod oof_suppression_ledger;
 pub mod permission_migrator;
 pub mod pf_pst_migrator;
+pub mod pop3_retr_budget_guard;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
