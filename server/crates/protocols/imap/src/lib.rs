@@ -44,6 +44,7 @@ mod session;
 pub mod shared_namespace;
 pub mod sort_collation_plan;
 pub mod sort_thread;
+pub mod sort_thread_depth_cap;
 pub mod special_use_mapper;
 pub mod thread_references_plan;
 mod tls;
