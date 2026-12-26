@@ -90,6 +90,7 @@ mod complex_transition;
 mod complex_transition_render;
 #[cfg(test)]
 mod complex_transition_tests;
+pub mod courseware;
 mod document;
 pub mod master_layout;
 mod master_package;

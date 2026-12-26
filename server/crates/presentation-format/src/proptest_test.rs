@@ -182,6 +182,66 @@ proptest! {
     }
 
     #[test]
+    fn courseware_never_changes_the_opened_package(
+        duration_ms in 0u32..=3_600_001,
+        collision in any::<bool>(),
+    ) {
+        use crate::courseware::{Courseware, ExportOptions, Rehearsal, MAX_SLIDE_MS};
+        let bytes = Fixture::standard().bytes();
+        let before = sha256(&bytes);
+        let document = admit(bytes.clone())?;
+        let snapshot = document.snapshot();
+        let mut deck = SlideshowDeck::from_snapshot(&snapshot);
+        let note = if collision { "PDF-PAGES" } else { SLIDESHOW_CANARY };
+        prop_assert!(deck.set_speaker_notes(0, note).is_ok());
+        let timings = deck.slides().iter().filter(|s| !s.hidden)
+            .map(|s| Rehearsal { slide: s.id, duration_ms, tracks: vec![] })
+            .collect::<Vec<_>>();
+        let course = Courseware::new(document.original_bytes(), &deck);
+        let result = course.export(&timings, ExportOptions::default());
+        prop_assert_eq!(result.is_ok(), !collision && (1..=MAX_SLIDE_MS).contains(&duration_ms));
+        if let Ok(bundle) = result {
+            prop_assert_eq!(&bundle.plan.original_sha256, &before);
+            let exported = format!("{bundle:?}");
+            prop_assert!(!exported.contains(note));
+        }
+        prop_assert_eq!(document.original_bytes(), bytes.as_slice());
+        prop_assert_eq!(sha256(document.original_bytes()), before);
+        prop_assert_eq!(document.snapshot(), snapshot);
+    }
+
+    #[test]
+    fn caption_inputs_round_trip_when_admitted(
+        text in proptest::collection::vec(
+            prop_oneof![
+                any::<char>(),
+                prop_oneof![Just('<'), Just('>'), Just('&'), Just(';'), Just('\n'), Just('a'), Just(' '), Just('字')],
+            ],
+            0..128,
+        ),
+        start_ms in 0..3_600_000u32,
+        duration_ms in 0..120_000u32,
+    ) {
+        use crate::courseware::{CaptionFormat, Cue};
+        let cue = Cue { start_ms, end_ms: start_ms + duration_ms, text: text.into_iter().collect() };
+        for format in [CaptionFormat::WebVtt, CaptionFormat::Srt] {
+            if let Ok(encoded) = format.format(std::slice::from_ref(&cue)) {
+                prop_assert_eq!(format.parse(&encoded), Ok(vec![cue.clone()]));
+            }
+            let prefix = match format {
+                CaptionFormat::Srt => "1\n00:00:00,000 --> 00:00:01,000\n",
+                CaptionFormat::WebVtt => "WEBVTT\n\n00:00.000 --> 00:01.000\n",
+            };
+            for input in [cue.text.clone(), format!("{prefix}{}", cue.text)] {
+                if let Ok(parsed) = format.parse(&input) {
+                    let encoded = format.format(&parsed).map_err(|e| TestCaseError::fail(format!("{e:?}")))?;
+                    prop_assert_eq!(format.parse(&encoded), Ok(parsed));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn arbitrary_bytes_never_break_the_seam_and_read_only_keeps_original(
         raw in proptest::collection::vec(any::<u8>(), 0..2048)
     ) {
