@@ -214,10 +214,16 @@ function atLeast(value: number, minimum: number): boolean {
 	return Number.isFinite(value) && value >= minimum;
 }
 
+function validProtectedArea(box: Box): boolean {
+	return atLeast(box.x, 0) && atLeast(box.y, 0)
+		&& Number.isFinite(box.width) && box.width > 0
+		&& Number.isFinite(box.height) && box.height > 0;
+}
+
 /** A synthetic check of one supplied page, including one reply followed by one failure for Assist. */
 export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMenu>, page: Webmail03Page) {
 	const failures = new Set<string>();
-	const narrow = page.width <= 767;
+	const narrow = page.width < 768;
 	const touch = narrow || page.coarsePointer;
 	const controls = [...page.controls];
 	if (!atLeast(page.width, 1) || !atLeast(page.height, 1)) failures.add('viewport');
@@ -238,7 +244,9 @@ export function assessWebmail03Page(nav: ReturnType<typeof projectWebmail03NavMe
 	if (Boolean(nav.assist) !== Boolean(assist)) failures.add('assist-visibility');
 	if (assist && nav.assist) {
 		controls.push(assist.trigger);
-		if (!assist.protectedAreas.length || assist.protectedAreas.some((box) => overlaps(box, assist.trigger))) {
+		if (!assist.protectedAreas.length || assist.protectedAreas.some((box) =>
+			!validProtectedArea(box) || overlaps(box, assist.trigger)
+		)) {
 			failures.add('assist-obstruction');
 		}
 		if (!assist.forcedColorsUsable || !atLeast(assist.fontPx, 13)
