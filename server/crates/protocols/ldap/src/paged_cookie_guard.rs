@@ -62,6 +62,7 @@ pub enum CookieError {
 pub struct PagedCookieGuard<'a> {
     search_id: [u8; 16],
     binding: CookieBinding<'a>,
+    page_size: u32,
     last_now: u64,
     expires_at: u64,
     cursor_seq: u64,
@@ -82,12 +83,14 @@ impl<'a> PagedCookieGuard<'a> {
         {
             return Err(CookieError::InvalidSearch);
         }
+        let page_size = u32::try_from(binding.page_size).map_err(|_| CookieError::InvalidSearch)?;
         let expires_at = now
             .checked_add(ttl_seconds)
             .ok_or(CookieError::InvalidSearch)?;
         Ok(Self {
             search_id,
             binding,
+            page_size,
             last_now: now,
             expires_at,
             cursor_seq: 0,
@@ -97,7 +100,7 @@ impl<'a> PagedCookieGuard<'a> {
 
     /// Original page size, validated at construction to be in 1..=1,000.
     pub fn page_size(&self) -> u32 {
-        self.binding.page_size as u32
+        self.page_size
     }
 
     fn check_time(&mut self, now: u64) -> Result<(), CookieError> {
@@ -142,8 +145,11 @@ impl<'a> PagedCookieGuard<'a> {
             .sign(&self.message(next))
             .ok_or(CookieError::SigningFailed)?;
         let mut cookie = [0; 48];
-        cookie[..16].copy_from_slice(&self.search_id);
-        cookie[16..].copy_from_slice(&tag);
+        let (id, signature) = cookie
+            .split_at_mut_checked(self.search_id.len())
+            .ok_or(CookieError::SigningFailed)?;
+        id.copy_from_slice(&self.search_id);
+        signature.copy_from_slice(&tag);
         self.cursor_seq = next;
         self.outstanding = true;
         Ok(cookie)
@@ -235,6 +241,28 @@ mod tests {
 
     fn guard() -> PagedCookieGuard<'static> {
         PagedCookieGuard::new(SEARCH, BINDING, 100, 30).unwrap()
+    }
+
+    #[test]
+    fn page_size_preserves_bounds_and_rejects_values_that_would_wrap() {
+        for page_size in [1, MAX_PAGE_SIZE] {
+            let binding = CookieBinding {
+                page_size,
+                ..BINDING
+            };
+            let guard = PagedCookieGuard::new(SEARCH, binding, 100, 30).unwrap();
+            assert_eq!(i64::from(guard.page_size()), page_size);
+        }
+        for page_size in [1 - (1_i64 << 32), 1 + (1_i64 << 32)] {
+            let binding = CookieBinding {
+                page_size,
+                ..BINDING
+            };
+            assert!(matches!(
+                PagedCookieGuard::new(SEARCH, binding, 100, 30),
+                Err(InvalidSearch)
+            ));
+        }
     }
 
     #[test]
