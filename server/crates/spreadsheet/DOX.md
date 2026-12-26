@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29)
+# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, I01)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -698,7 +698,7 @@ coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
-C04–C09, C11–C14, C16 and X01–X29 suites under `tests/`) and deterministic `proptest`
+C04–C09, C11–C14, C16, X01–X29 and I01 suites under 	ests/) and deterministic proptest
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
@@ -1100,6 +1100,52 @@ ASCII/UTF-16BE encoding, computed and caller-supplied source binding,
 deterministic bytes and fail-closed no-clobber save), plus the
 `print_pdf::tests::sha256_matches_known_vectors` unit test.
 Run the same crate commands listed under Verification.
+
+## Monthly report PDF draft (I01, #1178)
+
+[`monthly_report`](src/monthly_report.rs) prepares **one personal draft**
+for the entire recipient list. Keep a separate `MonthlyReportStore` per
+mailbox and call `prepare(original_xlsx, &request)`. The caller owns approval,
+access checks and the [P10 version pin](../domains/office/DOX.md#pinned-xlsx-handoff-1067).
+The library checks the pin against the original bytes. It cannot establish
+who approved a revision or whether it is still current in Drive.
+
+- Supply a `SourceBinding` with nonblank revision and lowercase SHA-256
+  (`print_pdf::sha256_hex`), an ISO `as_of` day such as `2024-06-15`, and
+  1–32 distinct ASCII dot-atom mailboxes with dotted domains. Duplicate
+  detection ignores case. The date identifies the month and fixes the
+  calculation clock at midnight. The caller selects that month's data
+  through workbook formulas and the explicit print sheet, area and settings.
+  I01 performs no implicit filtering. A supplied print binding must match.
+- A private workbook undergoes full recalculation. With pivots, a first pass
+  builds every C06 snapshot for `GETPIVOTDATA`. The final full pass updates
+  formulas, linked pivots and all C07 charts together. Unlinked pivots use
+  those same recalculated values. Both passes restart the random stream at
+  seed zero. Cycles, worksheet errors, changed pivot input records and failed
+  projections block publication. C08 prints a staged copy with formula
+  results, spill followers and current pivot displays. C07 refreshes chart
+  data, but C08 does **not draw chart graphics**.
+- Require at least one visible numeric total within the print area. Compare
+  each cell exactly as a finite `f64` without a tolerance. Use workbook
+  rounding or integer minor units for currency. Verify the page count and
+  source binding, and reject clipped output. Package limits are 4 MiB input
+  and per part, 12 MiB expanded, 128 entries, 32 sheets and 8,192 cells.
+  C08 is capped at 100 pages and 8,192 rendered cells. In-scope text is
+  limited to 1,024 bytes per cell with at most seven CR or LF characters,
+  and 1,024 bytes per header or footer template. The PDF cap is 8 MiB.
+- `MonthlyReportDraft` retains the original pin, verified totals and pages,
+  editable message, exact PDF bytes and their SHA-256. Its deterministic
+  key binds the pin, day, ordered recipients, print settings and expectations.
+  An exact retry returns the same stored receipt. Taking `edit` access blocks
+  replay with `DraftModified`. `mark_deleted` and `mark_sent` record external
+  observations as tombstones and return `DraftDeleted` or `DraftAlreadySent`
+  on retry. Keep the store alive across retries. It has no durable backing.
+
+`send_allowed` is always false. There is no send hook, B12 bulk mail merge,
+SQL or runtime integration. Live server wiring and native Excel LTSC 2024
+and Outlook Classic parity remain **pending**. Run
+`cargo test --locked -p setjoin-spreadsheet --test i01_monthly_report`
+from `server/` for the synthetic poisoned-cache, PDF and lifecycle cases.
 
 ## Worksheet functions
 
