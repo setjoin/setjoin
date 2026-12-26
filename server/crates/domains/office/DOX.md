@@ -22,6 +22,35 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## Desktop handoff (#1062)
+
+[`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
+It borrows bytes and performs no file copy, launch, write or database call.
+The [Electron launcher](../../../../clients/DOX.md#office-local-open-boundary-default-off)
+is unchanged. Real Windows Office LTSC 2024 launch, edit and reopen parity
+remain **pending**.
+
+Before copying or opening, call `admit` with the sealed P02 projection, the
+independent Drive head, trusted time and current policy. Only supply a grant
+for confirmed read, download, desktop edit and lock ownership. Resolve the
+installed suite, editor family, file identity and path containment in trusted
+code. Treat unknown classification as `UnclassifiedRestricted`. Only controlled
+destinations qualify for restricted, sensitive or unclassified-restricted files.
+The projection, grant and mirror must agree on the actor, space, node and base.
+Check the observed lock digest and expiry, name, size and SHA-256. Both legs
+require an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
+whose bytes, MIME and extension agree on DOCX, XLSX or PPTX.
+
+Retain the original `Handoff`. Call `verify_return` with fresh facts and the
+digest captured with the returned bytes. A changed head, concurrent online
+edits, revoked grant, changed session or fence, or expired lock refuses the
+return. Both outcomes record the original binding, observed head and SHA-256
+of the source, local copy and actual returned bytes. Preserve refused edits
+for recovery. A verified result still requires an atomic authority and base
+check before saving a new version. Never overwrite the original.
+
+Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
+
 ## PPTX version handoff (#1068)
 
 `pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.
