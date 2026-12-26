@@ -1,4 +1,3 @@
-pub(crate) use crate::date::parse_iso_date;
 //! C08 detail import and print-area PDF export (`#1029`).
 //!
 //! This module is a pure, deterministic companion to the C01 XLSX slice:
@@ -32,6 +31,8 @@ pub(crate) use crate::date::parse_iso_date;
 //! trigger this error because they are not printed.
 
 use std::collections::BTreeSet;
+
+pub(crate) use crate::date::parse_iso_date;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
