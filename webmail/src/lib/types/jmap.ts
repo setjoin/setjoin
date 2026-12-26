@@ -676,6 +676,17 @@ export interface ExpandedRecipient {
   email: string;
 }
 
+export interface Reminder {
+  id: string;
+  sourceType: "event" | "task" | "flag";
+  sourceId: string;
+  fireAt: string;
+  firedAt: string | null;
+  snoozedUntil?: string | null;
+  title: string;
+  body: string | null;
+}
+
 // ── Tasks ──
 
 export interface Task {
@@ -684,9 +695,9 @@ export interface Task {
   description?: string;
   status: "needs-action" | "in-progress" | "completed" | "cancelled";
   priority: number;
-  startAt?: string;
-  dueAt?: string;
-  reminderAt?: string;
+  startAt?: string | null;
+  dueAt?: string | null;
+  reminderAt?: string | null;
   completedAt?: string;
   assigneeUserId?: string;
   assigneeEmail?: string;

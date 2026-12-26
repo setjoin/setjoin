@@ -31,8 +31,18 @@ pub(super) use setjoin_http_wire::{
 
 use super::Method;
 
+/// Resolve a source application independently of the enclosing family gate.
+pub(super) async fn app_entitled(cx: &Cx<'_>, app: &str) -> bool {
+    cx.tx_factory
+        .run_public_read_contract(&crate::sql::SEAM_APP_ENTITLED, &[&cx.user, &app])
+        .await
+        .ok()
+        .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
+        == Some(true)
+}
+
 /// Validate and normalize an RFC 3339 timestamp while preserving its numeric offset.
-pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
+pub(crate) fn parse_rfc3339(raw: &str) -> Option<String> {
     let (dt, offset, _) = go_time::parse_rfc3339_jiff(raw)?;
     let secs = offset.seconds();
     let sign = if secs < 0 { '-' } else { '+' };

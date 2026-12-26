@@ -4389,6 +4389,7 @@ const de: Record<string, string> = {
   "triage.follow_up": "Zur Nachverfolgung markieren",
   "triage.print": "Drucken",
   "triage.create_task": "Aufgabe erstellen",
+  "triage.task_exists": "Für diese E-Mail gibt es bereits eine Aufgabe",
   "triage.task_created": "Aufgabe erstellt",
   "triage.followup.title": "Nachverfolgen",
   "triage.followup.today": "Heute",

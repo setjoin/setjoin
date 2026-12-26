@@ -4,6 +4,18 @@ import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 import { composeSensitivity, type SensitivityChoice } from '$lib/mail/sensitivity';
 
+/** A personal task may carry only the selected primary mailbox's full message key. */
+export function taskFromEmail(email: Pick<Email, 'id' | 'receivedAt' | 'subject' | 'flagDueAt' | 'flagReminderAt'>, shared: boolean) {
+	if (shared || !email.receivedAt) return null;
+	return {
+		title: email.subject || '(no subject)',
+		linkedMessageId: email.id,
+		linkedMessageReceivedAt: email.receivedAt,
+		dueAt: email.flagDueAt,
+		reminderAt: email.flagReminderAt,
+	};
+}
+
 /** The Archive view id (A2). Archived mail = no location-group tag, not deleted. */
 export const ARCHIVE_VIEW: ViewId = 'archive';
 

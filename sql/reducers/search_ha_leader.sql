@@ -12,7 +12,7 @@
 --     using built-in pg_catalog.sha256 (matching Rust chat_revision_doc_id).
 --   - search_purge_evict_trg_fn is a narrow worker-owned SECURITY DEFINER
 --     trigger function (OWNER TO setjoin_worker, SET search_path = pg_catalog,
---     public, pg_temp) gated on EXISTS (SELECT 1 FROM search_index_watermarks
+--     public) gated on EXISTS (SELECT 1 FROM search_index_watermarks
 --     LIMIT 1) so Tier-2-OFF installations incur zero purge-eviction queue writes.
 --   - EXECUTE is revoked from PUBLIC and setjoin_app and granted strictly to
 --     setjoin_worker (restated in scripts/provision-roles.sql).
@@ -25,7 +25,7 @@ LANGUAGE sql
 IMMUTABLE
 STRICT
 SECURITY INVOKER
-SET search_path = pg_catalog, public, pg_temp
+SET search_path = pg_catalog, public
 AS $$
     WITH d AS (
         SELECT pg_catalog.sha256(
@@ -745,7 +745,7 @@ RETURNS trigger
 LANGUAGE plpgsql
 VOLATILE
 SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
     v_src       text;

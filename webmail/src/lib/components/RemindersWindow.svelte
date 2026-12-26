@@ -8,6 +8,7 @@
 	import { RemindersStore } from '$lib/stores/reminders.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, REMINDERS_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
+	import { reminderSessionKey } from '$lib/offline/personalSession';
 	import { offline } from '$lib/offline/state.svelte';
 	import type { Reminder } from '$lib/jmap/client';
 
@@ -22,7 +23,12 @@
 			createJmapRefreshAdapter({
 				consumerId: 'pim:reminders',
 				mailboxScopeId: 'primary',
-				dataTypes: ['Email', 'Task', 'Calendar'],
+				dataTypes: ['Reminder', 'Email', 'Task', 'Calendar'],
+				onRevoke: () => {
+					clearAnnouncements();
+					store.resetForRevoke();
+					return store.load();
+				},
 				debounceMs: REMINDERS_DEBOUNCE_MS,
 				refresh: () => store.load(),
 			}),
@@ -52,15 +58,33 @@
 	// same title/body replaces the keyed text node inside the persistent region
 	// instead of being swallowed as a no-op $state write.
 	let announcementSeq = $state(0);
-	let announcedIds: string[] = [];
-	let announcedInitial = false;
+	const storageKey = reminderSessionKey();
+	const announcedIds = new Set<string>();
+	let announcedFlags: string[] = [];
+	if (storageKey) {
+		try {
+			const saved: unknown = JSON.parse(sessionStorage.getItem(storageKey) ?? '[]');
+			if (Array.isArray(saved)) {
+				for (const key of saved.slice(-500)) if (typeof key === 'string') announcedIds.add(key);
+			}
+		} catch { /* In-memory suppression still works. */ }
+	}
+
+	function clearAnnouncements() {
+		announcedIds.clear();
+		announcedFlags = [];
+		liveAnnouncement = '';
+		if (storageKey) {
+			try { sessionStorage.removeItem(storageKey); } catch { /* Storage unavailable. */ }
+		}
+	}
 
 	function reminderAnnouncement(items: Reminder[]): string {
 		return t('reminders.title') + ': ' + items.map((r) => (r.body ? `${r.title} — ${r.body}` : r.title)).join('; ');
 	}
 
 	function reminderKey(r: Reminder): string {
-		return `${r.id}:${r.firedAt ?? r.fireAt}`;
+		return `${r.id}:${r.snoozedUntil ?? r.firedAt ?? r.fireAt}`;
 	}
 
 	function publishAnnouncement(text: string) {
@@ -73,27 +97,25 @@
 		// Privacy lock: never expose reminder titles/bodies to assistive tech
 		// (or remember them as announced) while the offline view is locked.
 		if (offline.needsUnlock) {
-			announcedIds = [];
-			announcedInitial = false;
-			liveAnnouncement = '';
+			clearAnnouncements();
 			return;
 		}
 		if (list.length === 0) {
-			announcedIds = [];
 			liveAnnouncement = '';
 			return;
 		}
-		const presentKeys = new Set(list.map(reminderKey));
-		announcedIds = announcedIds.filter((key) => presentKeys.has(key));
-		if (!announcedInitial) {
-			announcedInitial = true;
-			announcedIds = list.map(reminderKey);
-			publishAnnouncement(reminderAnnouncement(list));
-			return;
+		if (announcedFlags.some(key => !list.some(row => reminderKey(row) === key))) {
+			liveAnnouncement = '';
+			announcedFlags = [];
 		}
-		const fresh = list.filter((r) => !announcedIds.includes(reminderKey(r)));
-		if (fresh.length === 0) return;
-		announcedIds = [...announcedIds, ...fresh.map(reminderKey)];
+		const fresh = list.filter((r) => !announcedIds.has(reminderKey(r)));
+		if (!fresh.length) return;
+		for (const row of fresh) announcedIds.add(reminderKey(row));
+		if (storageKey) {
+			try { sessionStorage.setItem(storageKey, JSON.stringify([...announcedIds].slice(-500))); }
+			catch { /* Storage unavailable. */ }
+		}
+		announcedFlags = fresh.filter(row => row.sourceType === 'flag').map(reminderKey);
 		publishAnnouncement(reminderAnnouncement(fresh));
 	});
 </script>
@@ -107,7 +129,7 @@
 			<Button variant="ghost" size="sm" onclick={() => store.dismissAll()}>{t('reminders.dismissAll')}</Button>
 		</header>
 		<ul class="rw-list">
-			{#each store.list as r (r.id)}
+			{#each store.list as r (reminderKey(r))}
 				<li class="rw-item">
 					<div class="rw-icon"><Icon name={iconFor(r.sourceType)} size={16} /></div>
 					<div class="rw-body">

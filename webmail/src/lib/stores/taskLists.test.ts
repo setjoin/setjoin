@@ -30,6 +30,7 @@ import {
 	reset,
 	loadLists,
 	loadActiveView,
+	revokeTaskMailLinks,
 	setActiveView,
 	createListTask,
 	createTaskList,
@@ -75,6 +76,22 @@ beforeEach(() => {
 	taskListTaskSet.mockReset();
 	taskAssignedGet.mockReset().mockResolvedValue([]);
 	taskAssignedSetStatus.mockReset().mockResolvedValue(undefined);
+});
+
+it('rejects both old view and direct list responses after revocation', async () => {
+	const linked = { ...taskRow('1'), linkedMessageId: '77', linkedMessageReceivedAt: '2026-01-01T00:00:00Z' };
+	activeView.set({ kind: 'list', listId: '10' });
+	listTasks.set([linked]);
+	const pending = Promise.withResolvers<{ state: string; list: Task[] }>();
+	taskListTasks.mockReturnValue(pending.promise);
+	const view = loadActiveView();
+	const direct = refreshListTaskTarget('10');
+	expect(taskListTasks).toHaveBeenCalledTimes(2);
+	revokeTaskMailLinks();
+	pending.resolve({ state: 'old', list: [linked] });
+	await Promise.all([view, direct]);
+	expect(get(listTasks)).toEqual([taskRow('1')]);
+	expect(get(listState)).not.toBe('old');
 });
 
 describe('view switching', () => {

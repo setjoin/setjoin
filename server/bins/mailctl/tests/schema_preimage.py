@@ -212,16 +212,34 @@ def load_owned_catalog(
         stdout=subprocess.DEVNULL,
         check=True,
     )
-    if v002_routines:
-        load("--single-transaction", "--file", str(mailbox.ROUTINES_PREDECESSOR))
+
+    # HEAD replay also replaces helpers on prefixes without a legacy wrapper
+    # or SCIM writer. Restore those helpers without reviving retired entry points.
+    before_v020 = catalog[-1][0] < 20 <= CATALOG[-1][0]
+
+    def restore_predecessor(path, include_legacy):
+        if include_legacy:
+            load("--single-transaction", "--file", str(path))
+        elif before_v020:
+            _, helpers = path.read_text(encoding="utf-8").split(
+                "-- Pre-V020 helpers retained after the retirement."
+            )
+            load("--single-transaction", stdin=helpers)
+
+    restore_predecessor(mailbox.ROUTINES_PREDECESSOR, v002_routines)
+    if before_v020 and not v002_routines:
+        # V003+ preimages have always used the Notes-era gate after replay.
+        gate = mailbox.routine_definition(
+            mailbox.V012.read_text(encoding="utf-8"), mailbox.ENTITLEMENT_SIG
+        )
+        load(stdin=gate.group())
     if v002_wrapper:
         load("--single-transaction", "--file", str(mailbox.PREDECESSOR))
     if v003_hold:
         load("--single-transaction", "--file", str(hold.PREDECESSOR))
     if v004_adapters:
         load("--single-transaction", "--file", str(adapters.PREDECESSOR))
-    if v005_identity:
-        load("--single-transaction", "--file", str(identity.PREDECESSOR))
+    restore_predecessor(identity.PREDECESSOR, v005_identity)
     load(stdin=local)
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
@@ -614,7 +632,7 @@ def exercise_upgrades(binary, dsn, pending, exercise):
                         assert retained["routines"] == original["routines"]
                         assert retained["data"] == original["data"]
                     if v006:
-                        identity.verify_step(dsn, people, applied)
+                        identity.verify_step(dsn, people, versions if applied else [])
                     if check_retention:
                         retention.verify_step(
                             dsn, mail, legacy=old_retention, applied=applied

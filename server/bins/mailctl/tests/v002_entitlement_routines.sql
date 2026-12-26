@@ -1,6 +1,6 @@
 -- Pre-V012 (V002) surviving entitlement resolver bodies required by V003.
 -- Restored on start <= 2 preimages (both historical and non-historical) after
--- reload-reducers.sh replays HEAD's V012-era reducers.
+-- reload-reducers.sh replays the current reducers.
 
 -- check_user_app_entitlement.sql -- User-id app entitlement authority (Guest G2).
 -- SECURITY DEFINER is required because mailbox-less guests are hidden by the
@@ -199,3 +199,9 @@ CREATE OR REPLACE FUNCTION effective_capabilities(
         || jsonb_build_object('offline',
              offline_effective_policy(p_mailbox_id, p_device_id));
 $$ LANGUAGE sql STABLE;
+
+-- Pre-V020 helpers retained after the retirement.
+CREATE OR REPLACE FUNCTION is_guest_account(p_user_id bigint) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+    SELECT EXISTS (SELECT 1 FROM public.guest_accounts WHERE user_id = p_user_id);
+$$;

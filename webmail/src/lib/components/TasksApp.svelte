@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { onDestroy, tick, untrack } from 'svelte';
 	import { get } from 'svelte/store';
+	import { localMinute, readLocalMinute } from '$lib/calendar/format';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
 
@@ -33,7 +34,7 @@
 		taskLists, activeView, assignedTasks, listTasks, listLoadError, listViewLoading,
 		loadLists, setActiveView, createTaskList, renameTaskList, deleteTaskList,
 		createListTask, updateListTask, deleteListTask, refreshListTaskTarget,
-		setAssignedStatus, onTaskListPush
+		setAssignedStatus, onTaskListPush, revokeTaskMailLinks
 	} from '$lib/stores/taskLists';
 	import type { Task, ContactCard, TaskActivity, ChecklistItem, TaskList } from '$lib/types/jmap';
 	import {
@@ -311,7 +312,18 @@
 				createJmapRefreshAdapter({
 					consumerId: 'pim:tasks',
 					mailboxScopeId: 'primary',
-					dataTypes: ['Task'],
+					dataTypes: ['Task', 'Email'],
+					onRevoke: () => {
+						if (!current()) return;
+						tasksRefreshSeq++;
+						personalLoading = false;
+						const redact = (task: Task): Task => ({
+							...task, linkedMessageId: undefined, linkedMessageReceivedAt: undefined,
+						});
+						tasks.update(rows => rows.map(redact));
+						revokeTaskMailLinks();
+						if (editingTask) editingTask = redact(editingTask);
+					},
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async (signal) => {
 						if (!current() || signal.aborted) return;
@@ -1117,9 +1129,9 @@
 			description: task.description || '',
 			status: task.status || 'needs-action',
 			priority: task.priority || 0,
-			startAt: task.startAt ? task.startAt.slice(0, 16) : '',
-			dueAt: task.dueAt ? task.dueAt.slice(0, 16) : '',
-			reminderAt: task.reminderAt ? task.reminderAt.slice(0, 16) : '',
+			startAt: task.startAt ? localMinute(new Date(task.startAt)) : '',
+			dueAt: task.dueAt ? localMinute(new Date(task.dueAt)) : '',
+			reminderAt: task.reminderAt ? localMinute(new Date(task.reminderAt)) : '',
 			categories: task.categories || [],
 			assignee: task.assigneeEmail || '',
 			assigneeName: task.assigneeName || '',
@@ -1222,8 +1234,11 @@
 	 *  ?t= also accepts a message id (selectionFromUrl); resolution happens
 	 *  against the loaded inbox view, so a message outside it opens the inbox
 	 *  without a selection rather than erroring. */
+	const linkedMessageId = $derived(editingTask?.linkedMessageId &&
+		boardTasks.find(row => row.id === editingTask?.id)?.linkedMessageId);
+
 	function openLinkedEmail() {
-		const id = editingTask?.linkedMessageId;
+		const id = linkedMessageId;
 		if (!id) return;
 		closeModal();
 		goto(`/inbox?t=${id}`);
@@ -1254,10 +1269,18 @@
 		// Partial datetime-local entries expose an empty value AND badInput.
 		// A genuinely empty optional field remains valid.
 		const errors: Record<string, string> = result.valid ? {} : result.errors;
-		for (const field of ['startAt', 'dueAt', 'reminderAt']) {
+		const dates: Partial<Task> = {};
+		for (const field of ['startAt', 'dueAt', 'reminderAt'] as const) {
 			const input = taskFormElement?.elements.namedItem(field);
-			if (input instanceof HTMLInputElement && !input.validity.valid) {
+			const original = editingTask?.[field];
+			const date = readLocalMinute(form[field], original ?? undefined);
+			if ((input instanceof HTMLInputElement && !input.validity.valid) || (form[field] && !date)) {
 				errors[field] = t('tasks.form.invalidDate');
+			} else if (date) {
+				// Retain original offset, fold and sub-second precision on unrelated edits.
+				dates[field] = original && localMinute(new Date(original)) === form[field] ? original : date.toISOString();
+			} else if (original) {
+				dates[field] = null;
 			}
 		}
 		if (Object.keys(errors).length) {
@@ -1277,9 +1300,7 @@
 				description: form.description || undefined,
 				status: form.status,
 				priority: form.priority,
-				startAt: form.startAt || undefined,
-				dueAt: form.dueAt || undefined,
-				reminderAt: form.reminderAt || undefined,
+				...dates,
 				categories: form.categories.length > 0 ? form.categories : undefined,
 				// Sent present-but-empty (not undefined) so an edit can UNASSIGN / clear the
 				// rule: the reducer treats a present blank assigneeEmail as unassign and a
@@ -2217,7 +2238,7 @@
 											{priorityLabel(task.priority)}
 										</span>
 									</td>
-									<td class:overdue={isOverdue(task.dueAt)}>{formatDateShort(task.dueAt)}</td>
+									<td class:overdue={isOverdue(task.dueAt ?? undefined)}>{formatDateShort(task.dueAt ?? undefined)}</td>
 									<td>{task.assigneeName || task.assigneeEmail || '-'}</td>
 									<td>
 										<div class="actions-cell">
@@ -2452,7 +2473,7 @@
 								<span>{recurrenceLabel(editingTask.recurrenceRule)}</span>
 							</div>
 						{/if}
-						{#if editingTask.linkedMessageId}
+						{#if linkedMessageId}
 							<div class="detail-field">
 								<span class="field-label">{t('tasks.linked_email')}</span>
 								<Button variant="secondary" size="sm" onclick={openLinkedEmail}>

@@ -86,6 +86,17 @@ and coverage wrappers under `http::family::seam`. Use the conformance
 harness for disposable fixtures. The [domain tests](tests/domain_seams.rs)
 cover scope narrowing, batch correlation and actor-bound blob projection.
 
+## Task reminders
+
+Task and follow-up timestamps require RFC 3339 offsets. The personal reminder
+methods resolve source grants through the [family seam](src/http/family/seam/mod.rs)
+and bind the permitted sources as a text array. Mail, calendar and tasks each
+allow Reminder wakeups on the owner’s primary mailbox. Delegates, guests
+and calendar-only viewers never receive another owner’s Reminder wakeups. The [reducers](../../../../sql/DOX.md#mail-tasks-and-reminders-v020)
+filter before pagination and map disallowed single IDs to BZ038 (notFound).
+Task/get and TaskList/tasks include both live message fields only for the
+mailbox owner. Verify with the mounted 373 and 377 suites.
+
 ## Shared calendar occurrences
 
 `CalendarEvent/setOccurrence` uses the personal account and verified actor

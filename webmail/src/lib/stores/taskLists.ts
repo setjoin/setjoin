@@ -145,6 +145,17 @@ async function fetchAndPublishListTasks(listId: string, isViewCurrent: () => boo
 }
 
 let viewLoadSeq = 0;
+
+/** Retire both active-view reads and independent per-list refreshes. */
+export function revokeTaskMailLinks(): void {
+	viewLoadSeq++;
+	listsLoadSeq++;
+	for (const id of listLoadSeq.keys()) nextListLoadSeq(id);
+	listViewLoading.set(false);
+	listTasks.update(rows => rows.map(task => ({
+		...task, linkedMessageId: undefined, linkedMessageReceivedAt: undefined,
+	})));
+}
 export async function loadActiveView(): Promise<void> {
 	const seq = ++viewLoadSeq;
 	const view = get(activeView);

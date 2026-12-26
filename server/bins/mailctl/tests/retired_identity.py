@@ -1,10 +1,11 @@
 """#756.19. Identity retirement on the direct CLI's disposable preimages."""
 
+import copy
 import json
 from pathlib import Path
 
 from backup_support import sql
-from mailbox_entitlement import _psql
+from mailbox_entitlement import V020, _psql, routine_definition
 
 V006 = "V006__retire_legacy_identity_entries.sql"
 PREDECESSOR = Path(__file__).with_name("v005_identity_predecessor.sql")
@@ -169,20 +170,39 @@ def retiring_oids(before):
     return [int(items[sig]["routine"]["oid"]) for sig in targets]
 
 
-def verify_step(dsn, before, applied):
+def _apply_v020_expectations(expected):
+    """Only the known bodies and paths may change. Keep OIDs, ACLs and evidence."""
+    old = PREDECESSOR.read_text(encoding="utf-8")
+    new = V020.read_text(encoding="utf-8")
+    helpers = {row["proname"]: row for row in expected["data"]["helpers"]}
+    resolver = expected["routines"][RESOLVE]["routine"]
+    for row in (resolver, helpers["identity_address_claims"], helpers["identity_address_claim_count"]):
+        name = row["proname"]
+        signature = rf"{name}\(\s*p_address\s+(?:TEXT|text)\s*\)"
+        old_path = "pg_catalog, public"
+        if name != "identity_address_claim_count":
+            old_path += ", pg_temp"
+        assert row["proconfig"] == [f"search_path={old_path}"], name
+        assert row["prosrc"] == routine_definition(old, signature)["body"], name
+        row["proconfig"] = ["search_path=pg_catalog, public"]
+        row["prosrc"] = routine_definition(new, signature)["body"]
+
+
+def verify_step(dsn, before, added_versions):
     legacy = SCIM in before["routines"]
     # Rolling back a later migration cannot restore routines retired in V006.
     already_retired = any(row["version"] == 6 for row in before["ledger"])
-    after = snapshot(dsn, legacy=legacy, applied=already_retired or applied)
-    assert after["data"] == before["data"], "V006 changed identity evidence"
-    expected = before["routines"]
-    if applied:
-        expected = {sig: expected[sig] for sig in CURRENT}
-        assert after["ledger"][: len(before["ledger"])] == before["ledger"]
-        assert [row["version"] for row in after["ledger"][:6]] == [1, 2, 3, 4, 5, 6]
-    else:
-        assert after["ledger"] == before["ledger"]
-    assert after["routines"] == expected, "V006 changed retained identity routines"
+    after = snapshot(dsn, legacy=legacy, applied=already_retired or 6 in added_versions)
+    expected = copy.deepcopy(before)
+    if 6 in added_versions:
+        expected["routines"] = {sig: expected["routines"][sig] for sig in CURRENT}
+    if 20 in added_versions:
+        _apply_v020_expectations(expected)
+    assert after["data"] == expected["data"], "unexpected identity evidence change"
+    assert after["routines"] == expected["routines"], "unexpected identity routine change"
+    start = len(before["ledger"])
+    assert after["ledger"][:start] == before["ledger"]
+    assert [row["version"] for row in after["ledger"][start:]] == added_versions
 
 
 def probe(dsn, setup="", failure=None, *, fresh=False):
@@ -373,4 +393,4 @@ def installed(dsn, owner):
         ),
     ]:
         probe(owner, setup, error)
-    verify_step(dsn, before, False)
+    verify_step(dsn, before, [])
