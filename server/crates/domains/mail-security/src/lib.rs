@@ -22,6 +22,7 @@ pub mod spam_model;
 pub mod sql;
 pub mod threat;
 pub mod tls;
+pub mod tlsrpt_report_parser;
 pub mod trace;
 pub mod worker;
 
