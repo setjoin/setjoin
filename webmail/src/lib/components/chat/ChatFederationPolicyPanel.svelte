@@ -166,7 +166,7 @@
 	</div>
 {/snippet}
 
-<section bind:this={panel} aria-labelledby={id}>
+<section bind:this={panel} aria-labelledby={id} lang={$locale}>
 	<header>
 		<h2 id={id} tabindex="-1" bind:this={heading}>{copy.title}</h2>
 		{#if view}<bdi id="{id}-tenant" dir="auto">{view.local}</bdi>{/if}
@@ -247,6 +247,7 @@
 	strong { display: inline-flex; align-items: center; gap: var(--space-2); }
 	strong::before {
 		content: '';
+		flex: none;
 		width: var(--space-2);
 		height: var(--space-2);
 		border-radius: var(--radius-full);
@@ -291,6 +292,9 @@
 	}
 
 	@media (forced-colors: none) {
+		.actions :global(.sj-btn:active:not([aria-disabled='true'])) {
+			background: var(--danger-bg);
+		}
 		h2:focus-visible, section :global(button:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
@@ -303,6 +307,7 @@
 			box-shadow: none;
 		}
 		section, p, dt, [role='alert'] { color: CanvasText; }
+		[role='status'] strong::before { forced-color-adjust: none; background: CanvasText; }
 		.actions :global(.sj-btn) { color: ButtonText; }
 		.actions :global(.sj-btn[aria-disabled='true']) { color: GrayText; border-color: GrayText; }
 		h2:focus-visible, section :global(button:focus-visible) {

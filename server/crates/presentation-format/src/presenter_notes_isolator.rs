@@ -19,6 +19,8 @@ use crate::{AudienceSlide, SlideId, SlideshowDeck, SpeakerNotes};
 
 const MAX_LINES: usize = 8192;
 const MAX_SCAN_BYTES: usize = 512 * 1024 * 1024;
+const UNICODE_BREAKS: [char; 2] = ['\u{2028}', '\u{2029}'];
+const INVISIBLE: [char; 4] = ['\u{200b}', '\u{feff}', '\u{2060}', '\u{00ad}'];
 
 /// A grant for one destination. Presenter access includes private review
 /// access. Missing, ambiguous or revoked grants must map to Denied.
@@ -136,8 +138,22 @@ pub fn project_presenter<'a>(
         .collect()
 }
 
+fn clean_lines(text: &str) -> Result<SpeakerNotes, ProjectionError> {
+    let notes = sanitize_notes(text).map_err(|_| ProjectionError::InputLimit)?;
+    if notes.as_str().contains(INVISIBLE) {
+        return Ok(SpeakerNotes::new(notes.as_str().replace(INVISIBLE, "")));
+    }
+    Ok(notes)
+}
+
 fn clean(text: &str) -> Result<SpeakerNotes, ProjectionError> {
-    sanitize_notes(text).map_err(|_| ProjectionError::InputLimit)
+    let notes = clean_lines(text)?;
+    if notes.as_str().contains(UNICODE_BREAKS) {
+        return Ok(SpeakerNotes::new(
+            notes.as_str().replace(UNICODE_BREAKS, ""),
+        ));
+    }
+    Ok(notes)
 }
 
 // Match nonblank, trimmed private lines anywhere in public text, even on
@@ -145,7 +161,7 @@ fn clean(text: &str) -> Result<SpeakerNotes, ProjectionError> {
 fn check_private(public: &str, text: &str, remaining: &mut usize) -> Result<(), ProjectionError> {
     let mut check = |value: &str| {
         for line in value
-            .split(['\r', '\n'])
+            .split(['\r', '\n', '\u{2028}', '\u{2029}'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
@@ -159,7 +175,8 @@ fn check_private(public: &str, text: &str, remaining: &mut usize) -> Result<(), 
         Ok(())
     };
     check(text)?;
-    let normalized = clean(text)?;
+    // Check cleaned lines before stripping breaks can join them together.
+    let normalized = clean_lines(text)?;
     if normalized.as_str() != text {
         check(normalized.as_str())?;
     }
@@ -345,6 +362,43 @@ mod tests {
             let result = project_audience(Audience, &deck, &threads, MAX_TEXT_BYTES);
             assert_eq!(result, Err(PrivateTextCollision));
             assert!(!format!("{result:#?}").contains("private-"));
+        }
+    }
+
+    #[test]
+    fn invisible_characters_cannot_disguise_public_or_private_text() {
+        let threads = review_for(256, "private-\u{2060}comment");
+        for ch in [
+            '\u{200b}', '\u{feff}', '\u{2060}', '\u{00ad}', '\u{2028}', '\u{2029}',
+        ] {
+            let disguised = format!("private-{ch}script");
+            let public = SlideshowDeck::new(vec![slide(256, false, &disguised, "")]);
+            assert_eq!(
+                project_audience(Audience, &public, &threads, MAX_TEXT_BYTES),
+                Err(InvalidDeck)
+            );
+            let deck = SlideshowDeck::new(vec![slide(256, false, "private-script", &disguised)]);
+            assert_eq!(
+                project_audience(Audience, &deck, &threads, MAX_TEXT_BYTES),
+                Err(PrivateTextCollision)
+            );
+            let presenter = project_presenter(Presenter, &deck, &threads, MAX_TEXT_BYTES).unwrap();
+            assert_eq!(presenter[0].notes.as_str(), "private-script");
+            assert_eq!(presenter[0].comments, ["private-comment", "private-reply"]);
+        }
+    }
+
+    #[test]
+    fn unicode_line_breaks_separate_private_fragments_before_and_after_cleanup() {
+        for separator in ['\u{2028}', '\u{2029}'] {
+            for fragment in ["secret", "sec\u{200b}ret"] {
+                let notes = format!("other{separator}{fragment}{separator}more");
+                let deck = SlideshowDeck::new(vec![slide(256, false, "secret", &notes)]);
+                assert_eq!(
+                    project_audience(Audience, &deck, &BTreeMap::new(), MAX_TEXT_BYTES),
+                    Err(PrivateTextCollision)
+                );
+            }
         }
     }
 

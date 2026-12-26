@@ -8,6 +8,7 @@ import Panel, {
 	type MxCutoverRequest,
 	type StartBatchRequest
 } from './ExchangeHybridCoexistencePanel.svelte';
+import source from './ExchangeHybridCoexistencePanel.svelte?raw';
 
 const plan: HybridPlan = {
 	domain: 'mail.example.org', revision: 7, mxFlipAfter: 1, mxTarget: 'exchange',
@@ -64,6 +65,16 @@ describe('Hybrid migration readiness', () => {
 		expect(screen.getByText('Free/busy bridge').parentElement).toHaveTextContent('Degraded');
 	});
 
+	it('keeps the status dot visible when forced colors suppress its background', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const forced = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const dot = Array.from(forced?.cssRules ?? []).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.indicator::before');
+		expect(dot?.style.border).toBe('1px solid canvastext');
+	});
+
 	it('requires a valid plan and explicit action callbacks', async () => {
 		const { rerender } = render(Panel, { props: { batches, plan } });
 		expect(review()).toBeDisabled();
@@ -93,6 +104,7 @@ describe('Hybrid migration readiness', () => {
 		const { rerender } = setup();
 		for (const rows of [
 			[staff], [pilot, { ...staff, id: pilot.id }], [{ ...pilot, id: 'x\u200f' }],
+			[pilot, { ...staff, id: 'a\u2028b' }], [pilot, { ...staff, id: 'a\u2029b' }],
 			[{ ...pilot, name: '\u202e ' }], [{ ...pilot, mailboxCount: 0 }], [{ ...pilot, mailboxCount: 1.5 }],
 			[{ ...pilot, mailboxCount: NaN }], [pilot, { ...staff, mailboxCount: 50_000 }],
 			[{ ...pilot, phase: 'planned' as const }, { ...staff, phase: 'completed' as const }],

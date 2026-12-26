@@ -10,6 +10,7 @@ pub const MAX_PSOS: usize = 4_096;
 pub const MAX_GROUPS: usize = 1_000;
 pub const MAX_TARGETS: usize = 16_384;
 pub const MAX_PASSWORD_UNITS: u16 = 256;
+const PASSFILT_MIN_UNITS: u16 = 6;
 
 /// Absolute times are signed FILETIME ticks (100 ns since 1601 UTC).
 /// Zero means change required for pwdLastSet and no event for other times.
@@ -24,9 +25,9 @@ pub struct Account<'a> {
     pub bad_password_time: i64,
 }
 
-/// AD relative intervals are nonpositive 100 ns ticks. Zero or i64::MIN
-/// maximum age means no expiration. Zero lockout duration requires an admin
-/// unlock. A zero threshold disables new lockouts.
+/// AD relative intervals are nonpositive 100 ns ticks. Zero and i64::MIN
+/// mean no expiration for maximum age and manual unlock for lockout duration.
+/// A zero threshold disables new lockouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PasswordPolicy {
     pub min_length: u16,
@@ -146,7 +147,9 @@ impl PasswordPolicy {
         {
             return Err(InvalidFacts);
         }
-        if facts.utf16_units < self.min_length {
+        if facts.utf16_units < self.min_length
+            || (self.complexity_enabled && facts.utf16_units < PASSFILT_MIN_UNITS)
+        {
             return Err(TooShort);
         }
         if self.complexity_enabled && (classes < 3 || facts.contains_name) {
@@ -159,6 +162,10 @@ impl PasswordPolicy {
         !matches!(self.max_pwd_age, 0 | i64::MIN)
     }
 
+    fn auto_unlocks(&self) -> bool {
+        !matches!(self.lockout_duration, 0 | i64::MIN)
+    }
+
     fn validate(&self) -> Result<(), PolicyError> {
         // Compare signed intervals directly. A longer duration is more negative.
         if self.min_length > MAX_PASSWORD_UNITS
@@ -167,12 +174,10 @@ impl PasswordPolicy {
             || self.max_pwd_age > 0
             || (self.expires() && self.min_pwd_age <= self.max_pwd_age)
             || self.lockout_duration > 0
-            || self.lockout_duration == i64::MIN
             || self.lockout_observation_window > 0
             || self.lockout_observation_window == i64::MIN
             || (self.lockout_threshold > 0 && self.lockout_observation_window == 0)
-            || (self.lockout_duration != 0
-                && self.lockout_duration > self.lockout_observation_window)
+            || (self.auto_unlocks() && self.lockout_duration > self.lockout_observation_window)
         {
             return Err(PolicyError::InvalidPolicy);
         }
@@ -198,7 +203,7 @@ impl PasswordPolicy {
         // A recorded lockout survives a counter reset. A nonzero lockoutTime
         // can also persist on a DC after the automatic unlock deadline.
         if account.lockout_time != 0 {
-            if self.lockout_duration == 0 {
+            if !self.auto_unlocks() {
                 return Ok(UntilAdminUnlock);
             }
             let end = deadline(account.lockout_time, self.lockout_duration)?;
@@ -539,6 +544,23 @@ mod tests {
     }
 
     #[test]
+    fn passfilt_floor_only_applies_with_complexity_and_preserves_stricter_minimums() {
+        let mut policy = PasswordPolicy {
+            min_length: 4,
+            ..POLICY
+        };
+        let candidate = |utf16_units| PasswordFacts {
+            utf16_units,
+            ..facts()
+        };
+        assert_eq!(policy.check_complexity(candidate(5)), Err(TooShort));
+        assert_eq!(policy.check_complexity(candidate(6)), Ok(()));
+        assert_eq!(POLICY.check_complexity(candidate(7)), Err(TooShort));
+        policy.complexity_enabled = false;
+        assert_eq!(policy.check_complexity(candidate(4)), Ok(()));
+    }
+
+    #[test]
     fn complexity_requires_three_distinct_classes_and_excludes_names() {
         assert_eq!(POLICY.check_complexity(facts()), Ok(()));
         let mut candidate = facts();
@@ -652,14 +674,20 @@ mod tests {
             }
         );
         account.bad_pwd_count = 0;
-        let manual = PasswordPolicy {
-            lockout_duration: 0,
-            ..POLICY
-        };
-        assert_eq!(
-            evaluate(account, manual, 500).unwrap().lockout,
-            UntilAdminUnlock
-        );
+        for lockout_duration in [0, i64::MIN] {
+            let manual = PasswordPolicy {
+                lockout_duration,
+                ..POLICY
+            };
+            assert_eq!(
+                evaluate(account, manual, i64::MAX).unwrap().lockout,
+                UntilAdminUnlock
+            );
+            assert_eq!(
+                evaluate(ACCOUNT, manual, 100).unwrap().lockout,
+                lockout(ACCOUNT, 100)
+            );
+        }
         let disabled = PasswordPolicy {
             lockout_threshold: 0,
             ..POLICY
@@ -692,10 +720,6 @@ mod tests {
             },
             PasswordPolicy {
                 lockout_duration: 1,
-                ..POLICY
-            },
-            PasswordPolicy {
-                lockout_duration: i64::MIN,
                 ..POLICY
             },
             PasswordPolicy {

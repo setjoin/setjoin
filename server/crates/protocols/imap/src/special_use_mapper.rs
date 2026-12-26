@@ -174,8 +174,10 @@ fn validate_name(name: &str) -> Result<(), Error> {
             ch.is_control()
                 || matches!(
                     ch,
-                    '*' | '%' | '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                    '*' | '%' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
                         | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
                 )
         })
     {
@@ -538,6 +540,8 @@ mod tests {
             "&AAA-",
             "&AH8-",
             "&AIA-",
+            "a&IAs-b",
+            "a&,v8-b",
             "&IC4-",
         ] {
             assert_eq!(
@@ -563,6 +567,8 @@ mod tests {
                 "a\t",
                 "a\u{7f}",
                 "a\u{85}",
+                "a\u{200b}b",
+                "a\u{feff}b",
                 "a\u{2028}",
                 "a\u{202e}",
                 "a\u{2066}",

@@ -11,6 +11,7 @@ pub mod client_version_policy;
 pub mod eas_attach_policy;
 pub mod eas_cert_enroll_guard;
 pub mod eas_sync_folder_cap;
+pub mod eas_wipe_proof_guard;
 pub mod exchange_mobile_policy;
 pub mod input;
 pub mod lockdown;

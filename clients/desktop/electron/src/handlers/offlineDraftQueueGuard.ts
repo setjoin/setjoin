@@ -96,7 +96,7 @@ function createSession(accountId: string) {
 			!bounded(draftId, 256) ||
 			!draftId.length ||
 			draftId.trim() !== draftId ||
-			/[\p{Cc}\p{Cf}/\\]/u.test(draftId) ||
+			/[\p{Cc}\p{Cf}\u2028\u2029/\\]/u.test(draftId) ||
 			typeof revision !== "number" ||
 			!Number.isSafeInteger(revision) ||
 			revision < 1 ||
