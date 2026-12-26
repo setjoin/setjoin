@@ -14,6 +14,7 @@ pub mod idv2_transitions;
 pub mod idv2_upgrade;
 pub mod idv2_writes;
 pub mod lifecycle;
+pub mod mfa_exemption_policy_guard;
 pub mod org_policies;
 pub mod roles;
 pub mod scope_sets;
