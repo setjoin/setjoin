@@ -11,7 +11,7 @@ use roxmltree::{Document, Node};
 
 use crate::package::{parse_xml, DOCUMENT_PART, WML_NS as W};
 pub use crate::references::NoteKind;
-use crate::toc::{MAX_HEADINGS, MAX_XML_BYTES};
+use crate::toc::{MAX_HEADINGS, MAX_INSTRUCTION_BYTES, MAX_XML_BYTES};
 
 /// Combined anchor budget, consistent with the references editor.
 pub const MAX_NOTE_REFERENCES: usize = 8_192;
@@ -150,10 +150,36 @@ fn advance(counters: &mut [u32; 9], level: u8) -> Result<String, Error> {
         .join("."))
 }
 
+fn reserve_field_target(code: &mut String, names: &mut BTreeSet<String>) {
+    let mut words = code
+        .split_whitespace()
+        .map(|word| word.trim_matches('"'))
+        .filter(|word| !word.is_empty());
+    let command = words.next().unwrap_or_default();
+    let target = if command.eq_ignore_ascii_case("PAGEREF") {
+        words.next()
+    } else if command.eq_ignore_ascii_case("HYPERLINK") {
+        // A local bookmark can follow an address and the \l switch.
+        let address = words.clone().next();
+        if words.any(|word| word.eq_ignore_ascii_case(r"\l")) {
+            words.next()
+        } else {
+            address
+        }
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        let name = target.strip_prefix('#').unwrap_or(target);
+        names.insert(name.to_ascii_lowercase());
+    }
+    code.clear();
+}
+
 /// Extract nonempty Heading1 through Heading9 paragraphs (spaces and ASCII
 /// case variations accepted). A skipped level has a zero component, e.g.
 /// Heading1 followed by Heading3 gives 1 and 1.0.1. New bookmark pairs avoid
-/// existing IDs, bookmark names and hyperlink targets, including later ones.
+/// existing IDs, bookmark names, hyperlinks and field targets, including later ones.
 pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocEntry>, Error> {
     if !(1..=9).contains(&options.max_depth) {
         return Err(Error::Invalid("max depth"));
@@ -162,6 +188,8 @@ pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocE
     let body = body(&doc)?;
     let mut ids = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut instruction = String::new();
+    let mut in_field = false;
     for n in doc
         .descendants()
         .filter(|n| n.tag_name().namespace() == Some(W))
@@ -177,12 +205,35 @@ pub fn build_outline(document_xml: &str, options: TocOptions) -> Result<Vec<TocE
                 n.attribute((W, "name"))
             }
             "hyperlink" => n.attribute((W, "anchor")),
+            "fldChar" => {
+                reserve_field_target(&mut instruction, &mut names);
+                in_field = n.attribute((W, "fldCharType")) == Some("begin");
+                None
+            }
+            "instrText" => {
+                // Word can split one instruction across multiple runs.
+                for part in n.children().filter(Node::is_text).filter_map(|t| t.text()) {
+                    if instruction
+                        .len()
+                        .checked_add(part.len())
+                        .is_none_or(|len| len > MAX_INSTRUCTION_BYTES)
+                    {
+                        return Err(Error::Limit("instruction"));
+                    }
+                    instruction.push_str(part);
+                }
+                if !in_field {
+                    reserve_field_target(&mut instruction, &mut names);
+                }
+                None
+            }
             _ => None,
         };
         if let Some(name) = name {
-            names.insert(name.to_ascii_lowercase());
+            names.insert(name.trim().to_ascii_lowercase());
         }
     }
+    reserve_field_target(&mut instruction, &mut names);
 
     let mut entries = Vec::new();
     let mut counters = [0; 9];
@@ -472,6 +523,50 @@ mod tests {
         assert_eq!(
             targets,
             [("A & 東京 B", 4, "_Toc4"), ("A & 東京 B", 5, "_Toc5")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn outline_reserves_padded_names_and_later_field_targets() -> Result<(), Error> {
+        let xml = document(&format!(
+            r#"{}<w:p>
+                <w:bookmarkStart w:id="20" w:name=" _TOC1 "/><w:bookmarkEnd w:id="20"/>
+                <w:hyperlink w:anchor="  _Toc2 "/>
+                <w:r><w:instrText> pageref "_ToC3" \h </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                <w:r><w:instrText> HYPERLINK \l "_To</w:instrText></w:r>
+                <w:r><w:instrText>c4" </w:instrText></w:r>
+                <w:r><w:fldChar w:fldCharType="end"/></w:r>
+                <w:r><w:instrText> hyperlink "file.docx" \L _TOC5 </w:instrText></w:r>
+                <w:r><w:instrText> HYPERLINK &quot;#_Toc6&quot; </w:instrText></w:r>
+                <w:r><w:instrText> REF _Toc7 </w:instrText></w:r>
+            </w:p>"#,
+            heading("Heading1", "Title")
+        ));
+        let entries = build_outline(&xml, TocOptions::default())?;
+        assert_eq!(entries.first().map(|e| e.anchor.as_str()), Some("_Toc7"));
+        Ok(())
+    }
+
+    #[test]
+    fn instruction_limit_counts_all_runs_of_a_field() -> Result<(), Error> {
+        let field = |suffix: &str| {
+            document(&format!(
+                r#"{}<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+                    <w:r><w:instrText>{:<width$}</w:instrText></w:r>
+                    <w:r><w:instrText>{suffix}</w:instrText></w:r>
+                    <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#,
+                heading("Heading1", "Title"),
+                "PAGEREF",
+                width = MAX_INSTRUCTION_BYTES.saturating_sub("_Toc1".len()),
+            ))
+        };
+        let entries = build_outline(&field("_Toc1"), TocOptions::default())?;
+        assert_eq!(entries.first().map(|e| e.anchor.as_str()), Some("_Toc2"));
+        assert_eq!(
+            build_outline(&field("_Toc12"), TocOptions::default()),
+            Err(Error::Limit("instruction"))
         );
         Ok(())
     }
