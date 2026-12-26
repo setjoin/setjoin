@@ -1073,6 +1073,22 @@ change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
 
+### Outlook mailbox actions (#1156)
+
+[`officeJsOutlook.ts`](src/lib/extensions/officeJsOutlook.ts) is a pure model
+for one approved Outlook add-in and item revision. The trusted shell supplies
+the exact build, verified mailbox service, APIs, mailbox kind and effective
+grants. Read, compose, attachment access, delegated or shared use and
+`OnMessageSend` require separate grants. Missing evidence blocks the action.
+Call `changeContext` on sender, item, mailbox or login changes (`null` on
+sign-out) and `revoke` on permission loss. Bind work to the abort signal and
+check `finish` against the current context before using a result. Send review
+cancels pending edits and accepts one explicit verdict. No mail is sent.
+
+[Tests](src/lib/extensions/officeJsOutlook.test.ts) use synthetic inputs only.
+Rollout stays off. Live host and gateway wiring, event delivery and comparison
+with an approved original add-in in isolated Outlook Classic remain pending.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
