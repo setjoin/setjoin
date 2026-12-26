@@ -1093,6 +1093,23 @@ inactive is a recommendation. Original compatibility remains unverified.
 The pure model opens no files, loads no add-ins and executes or migrates
 nothing. Live inventory, approval and UI wiring and host validation remain pending.
 
+### Cross-host action sign-off (I14, #1157)
+
+[`crossHostActionSignoff.ts`](src/lib/acceptance/crossHostActionSignoff.ts) is a
+pure, default-OFF evidence model with [synthetic tests](src/lib/acceptance/crossHostActionSignoff.test.ts).
+Use one plan per directed Word, Excel or Outlook operation. Bind both independent
+copies to the approved COM/VSTO original, sample and package digests, builds,
+role, locale, region, configuration and isolated receiver. Supply redacted
+records only. The model loads no add-in and delivers nothing.
+
+Each scope compares output, permissions and state through interruption,
+revocation, uninstall and return to the original host. Missing proof or an
+unexplained difference stays pending. Approved differences are partial and
+failed checks are unavailable. Native alternatives are listed separately.
+Local results cannot certify server, second-device, peripheral or license
+coverage. Live server and UI integration, device checks and authorized
+isolated Windows Office comparisons remain pending. No rollout is enabled.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
