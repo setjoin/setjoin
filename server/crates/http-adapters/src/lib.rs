@@ -69,6 +69,7 @@ pub mod meet;
 pub mod metrics;
 pub mod notes;
 pub mod oab_handler;
+pub mod oab_manifest_adapter;
 pub mod office;
 pub mod office_provider;
 pub mod proxy;
