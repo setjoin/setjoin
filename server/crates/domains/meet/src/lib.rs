@@ -2,6 +2,7 @@
 //! LiveKit SFU, Egress and ASR sidecars are peripherals and never stored here.
 #![forbid(unsafe_code)]
 
+pub mod dial_in_pstn_policy;
 pub mod http;
 pub mod livekit;
 pub mod lobby_guest_policy;
