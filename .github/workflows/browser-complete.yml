@@ -1,25 +1,13 @@
-# browser-complete.yml — Scheduled nightly and manual full-stack Playwright E2E gate.
-#
-# Runs the 6-phase source-bound matrix (`scripts/dev/e2e-browser-complete.sh`):
-#   main, user-parallel, ca, csp, onboarding, and meet (live LiveKit SFU)
-# against a disposable PostgreSQL 17, SeaweedFS, authserver, and gateway stack
-# on a supported GitHub-hosted Ubuntu 24.04 runner (no self-hosted runners).
-#
-# Pull requests continue to run only the fast static/mocked gate in webmail.yml.
-# This workflow has NO pull_request and NO merge_group triggers until promoted.
-#
-# Explicit Merge-Queue Graduation Criteria (#707 / B7):
-#   1. Seven consecutive qualifying nights on main or three consecutive
-#      full workflow_dispatch runs on the same branch and exact revision.
-#      Manual runs never count as scheduled nights.
-#      Both paths require first attempts only.
-#   2. Zero retry-flakes across all 6 phases (check-complete-browser-evidence.mjs);
-#   3. Total wall-clock runtime within GitHub-hosted runner budget (<= 35 minutes);
-#   4. Explicit human repository-administrator approval and GitHub ruleset update (#707).
+# Browser Complete E2E runs the six-phase matrix on each merge group,
+# on the daily schedule and on demand. See the administrator decision in #707.
+# PR pre-check reports browser-complete for the evidence tooling on pull_request.
+# Only this full workflow reports it on the queue commit.
 
 name: Browser Complete E2E
 
 on:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
@@ -29,7 +17,7 @@ permissions:
   packages: read
 
 concurrency:
-  group: browser-complete-${{ github.ref }}
+  group: browser-complete-${{ github.event_name }}-${{ github.event.merge_group.head_sha || github.run_id }}
   cancel-in-progress: false
 
 env:
@@ -40,7 +28,7 @@ env:
 
 jobs:
   browser-complete:
-    name: Full-stack browser-complete (ubuntu-24.04)
+    name: ${{ github.event_name == 'merge_group' && 'browser-complete' || 'Full-stack browser-complete (ubuntu-24.04)' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -178,7 +166,7 @@ jobs:
 
       - name: Publish browser-complete step summary
         if: always()
-        run: node webmail/e2e/scripts/summarize-browser-complete.mjs --require-verdict webmail/test-results/browser-complete
+        run: node webmail/e2e/scripts/summarize-browser-complete.mjs --gate webmail/test-results/browser-complete
 
       - name: Upload browser-complete evidence and artifacts
         if: always()
@@ -186,7 +174,7 @@ jobs:
         with:
           name: browser-complete-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           retention-days: 14
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
             webmail/test-results/browser-complete
             webmail/test-results/playwright-artifacts

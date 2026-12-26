@@ -37,9 +37,15 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 
 ## CI tiers & graduation criteria
 
-- **PR gate (`.github/workflows/webmail.yml`):** static checks (`svelte-check`, ESLint, Stylelint, Vitest coverage ratchet) plus `test:e2e:csp`, `test:e2e:pr`, and `test:e2e:selftest` against the static build.
-- **Nightly / manual full-stack gate (`.github/workflows/browser-complete.yml`):** executes all 6 `browser-complete` phases against disposable PostgreSQL 17, SeaweedFS, Rust services, and LiveKit on GitHub-hosted `ubuntu-24.04` (`0 4 * * *` and `workflow_dispatch`; no `pull_request` or `merge_group`), publishing per-phase runtime/flake telemetry (`summarize-browser-complete.mjs`) and 14-day retained artifacts.
-- **Merge-queue graduation criteria (`#707`):** (1) `>= 7` consecutive green nightly runs on `main`, (2) zero retry-flakes across all 6 phases, (3) total wall-clock runtime `<= 35` minutes, and (4) explicit human repository-administrator approval and ruleset update (`#707`).
+- Every PR runs the `browser-complete` tooling tests in `pr-precheck.yml`.
+  Matching Webmail changes also run static and mocked checks in `webmail.yml`.
+- Each merge group runs `browser-complete` on the actual queue revision.
+  [Browser Complete E2E](../../.github/workflows/browser-complete.yml) runs
+  all six phases on GitHub-hosted Ubuntu 24.04 and retains evidence for 14 days.
+  The daily 04:00 UTC schedule and manual dispatch use the same full matrix.
+- [#707](https://github.com/setjoin/setjoin/issues/707) records the administrator
+  decision. The [graduation criteria](DOX.md#ci-posture--graduation-criteria)
+  separate scheduled nights, same-revision dispatches and queue results.
 
 [Local stack checks](DOX.md#local-stack-checks) cover runner startup, shutdown and evidence tooling. The Node-only cases receive no browser credit.
 
