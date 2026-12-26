@@ -4,6 +4,7 @@
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod autodiscover;
+pub mod eas_policy;
 pub mod ews_subscription;
 #[cfg(feature = "wire")]
 pub mod input;
