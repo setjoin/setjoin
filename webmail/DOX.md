@@ -1780,6 +1780,19 @@ Live server authorization, durable idempotency, UI and second-device reconnect a
 revocation checks remain pending. Teams and Skype for Business each require separate
 approved isolated comparisons. Neither has been measured.
 
+#### Private and federated chat migration (H12, #1192)
+
+The [pure Stage 0 preview](src/lib/migration/privateFederatedChatMigration.ts)
+and [synthetic cases](src/lib/migration/privateFederatedChatMigration.test.ts)
+keep private chat and external federation OFF by default. Channel and mailbox
+approvals grant no access. Each participant needs confirmation, authorization
+and a unique existing target identity. An unmapped external identity keeps the
+whole chat at source. Exclusions require approved read-only retention or the
+preview stops. Each history respects the current join, exit and separate
+message and attachment grants. The model writes nothing, creates no members
+and sends no messages. Live server enforcement, UI and second-device checks
+and an authorized isolated Teams comparison remain pending.
+
 ---
 
 ### Private chat meetings (G09, #1177)
