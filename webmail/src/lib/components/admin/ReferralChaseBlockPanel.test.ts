@@ -75,6 +75,23 @@ describe('LDAP referral protection', () => {
 		expect(container.innerHTML).not.toContain('sensitive-detail');
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', () => {
+		const onRefresh = vi.fn();
+		const mutating = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutating, 'referralChaseBlocks', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'latchedConnectorSuspensions');
+				return 1;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutating as ReferralChaseBlockReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('LDAP referral counts are unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it('withdraws all counts and actions for missing, inherited or unsafe values', async () => {
 		const onRefresh = vi.fn();
 		const { container, rerender } = render(Panel, { props: { report, onRefresh } });

@@ -94,6 +94,23 @@ describe('Quarantine action policy', () => {
 		expect(container.innerHTML).not.toContain('private-hold');
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', () => {
+		const onRefresh = vi.fn();
+		const mutating = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutating, 'releaseCap', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'latchedHoldItems');
+				return 10;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutating as QuarantineActionPolicyReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('The quarantine report is unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it('withdraws all counts and actions on malformed, incomplete or unreadable reports', async () => {
 		const onRefresh = vi.fn();
 		const { container, rerender } = render(Panel, { props: { report, onRefresh } });

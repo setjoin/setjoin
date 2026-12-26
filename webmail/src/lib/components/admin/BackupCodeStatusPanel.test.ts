@@ -110,6 +110,23 @@ describe('MFA backup codes', () => {
 		expect(screen.getByRole('button')).toBeVisible();
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', async () => {
+		const onRefresh = vi.fn();
+		const mutating = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutating, 'exhaustedAccounts', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'latchedRegenerations');
+				return 1;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutating as BackupCodeStatusReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('Backup code status is unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it('strips controls, formatting marks, line separators and grapheme joiners from numbers', () => {
 		const original = new Intl.NumberFormat('en').format;
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
