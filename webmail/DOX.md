@@ -3064,6 +3064,24 @@ Receipts and decisions are synthetic inputs. T17 remains on hold pending
 authorized verification. No live server, UI, database, Odoo or migration runs.
 The model loads no plugins, executes no rule source and supplies no T81 runtime.
 
+#### ERP T19 data-only localization (matrix row 23)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT19.ts)
+and [tests](src/lib/erp/erpCardT19.test.ts) stay default OFF (`enabled: false`,
+`g0Status: 'no-go'`, `liveVerification: 'pending'`). A modeled locale-owner
+approval fixes one region, company, configuration revision, provider, template,
+currency, precision, sample and two distinct endpoint versions. The finance
+grant must be current on the supplied date, excluding its expiry date.
+
+Each synthetic installation needs an independent receipt. Frozen snapshots
+compare each business key against the approved sample on both sides. Only a
+null translation falls back to source text. Nonnegative bases in millionths
+and rates of 0–10,000 basis points round half-up once to currency minor units
+at 0–6 decimal places. Missing records and shared errors produce differences.
+No live server, UI, database, Odoo or migration runs occur. Real two-sided
+installation evidence and approval remain pending. This covers neither
+code-based localization (T20) nor regional product readiness (T85).
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
