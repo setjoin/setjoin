@@ -17,6 +17,7 @@ pub mod git_pack_index_guard;
 pub mod git_pack_negotiation;
 pub mod git_packfile_cap;
 pub mod git_push_cert_policy;
+pub mod git_ref_delete_acl_guard;
 pub mod git_ref_protect_guard;
 pub mod git_reflog_audit;
 pub mod git_repo_engine;
