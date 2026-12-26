@@ -80,6 +80,7 @@ impl MountPolicy<'_> {
                 || roots.at_or_below(&target)
                 || roots.covering(&source) != roots.covering(&target)
                 || sources.covering(&target).is_some()
+                || sources.at_or_below(&target)
             {
                 return Err(MountError::UnsafeSymlink);
             }
@@ -455,6 +456,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    const DIRECTORY_ALIAS: Symlink<'static> = Symlink {
+        path: "alias",
+        target: "dir",
+    };
+    const INNER_LINK: Symlink<'static> = Symlink {
+        path: "dir/inner",
+        target: "file",
+    };
+
+    #[test]
+    fn rejects_directory_alias_chain_with_alias_first() {
+        assert_eq!(
+            POLICY.validate(&[], &[DIRECTORY_ALIAS, INNER_LINK]),
+            Err(MountError::UnsafeSymlink)
+        );
+    }
+
+    #[test]
+    fn rejects_directory_alias_chain_with_inner_link_first() {
+        assert_eq!(
+            POLICY.validate(&[], &[INNER_LINK, DIRECTORY_ALIAS]),
+            Err(MountError::UnsafeSymlink)
+        );
     }
 
     #[test]
