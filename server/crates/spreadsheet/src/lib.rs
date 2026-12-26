@@ -111,6 +111,7 @@ mod error;
 mod eval;
 pub mod eval_step_budget;
 pub mod exchange;
+pub mod external_link_gate;
 mod format;
 mod formula;
 pub mod formula_audit;
