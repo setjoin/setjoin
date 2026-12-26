@@ -5,6 +5,8 @@ import type {
 } from '../drive/api';
 import { effectiveAudience, type ShareRef, type ShareSnapshot } from '../drive/shareAudience';
 
+export const webmail13 = Object.freeze({ enabled: false } as const);
+
 type NodeRef = Readonly<{ spaceId: string; nodeId: string }>;
 type Person = Readonly<{ id: number; email: string; displayName: string }>;
 type Grant = Readonly<Pick<DriveACLGrant, 'grantId' | 'subjectKind' | 'subjectId' | 'subjectLabel'
@@ -83,10 +85,17 @@ function snapshot(target: DriveTarget, result: Result): Result | null {
 				preset: g.preset, relation: g.relation, anchorNodeId: g.anchorNodeId,
 				anchorName: g.anchorName, propagation: g.propagation,
 			}));
+			const sources = a.sources.filter(s => a.capabilities.includes(s.capability)).map(s => Object.freeze({
+				capability: s.capability, sourceKind: s.sourceKind,
+				...(s.sourceId !== undefined && { sourceId: s.sourceId }),
+				...(s.anchorNodeId !== undefined && { anchorNodeId: s.anchorNodeId }),
+			}));
 			return Object.freeze({ kind: 'access', access: Object.freeze({
-				...a, capabilities: Object.freeze([...a.capabilities]), presets: Object.freeze([...a.presets]),
-				sources: rows(a.sources.filter(s => a.capabilities.includes(s.capability))),
-				grants: Object.freeze(grants),
+				nodeId: a.nodeId, spaceId: a.spaceId, nodeName: a.nodeName, nodeKind: a.nodeKind, epoch: a.epoch,
+				canManage: a.canManage, writesEnabled: a.writesEnabled, governanceEnabled: a.governanceEnabled,
+				inheritanceBroken: a.inheritanceBroken, traverseOnly: a.traverseOnly,
+				capabilities: Object.freeze([...a.capabilities]), presets: Object.freeze([...a.presets]),
+				sources: Object.freeze(sources), grants: Object.freeze(grants),
 			}) });
 		}
 		case 'versions':
@@ -99,6 +108,7 @@ function snapshot(target: DriveTarget, result: Result): Result | null {
 		case 'search':
 		case 'trash':
 			if ((target.kind !== 'search' && target.kind !== 'trash') ||
+				(target.kind === 'trash' && !target.spaceId.trim()) ||
 				result.rows.some(row => target.spaceId !== null && row.spaceId !== target.spaceId)) return null;
 			return Object.freeze({ ...result, rows: rows(result.rows) });
 		case 'locks':
@@ -170,6 +180,7 @@ export function reviewGrant(
 	preset: DrivePreset, scope: 'self' | 'subtree',
 ) {
 	if (view.data?.kind !== 'access' || picker.search?.target !== view.target || !picker.candidates.includes(subject) ||
+		(scope === 'subtree' && view.data.access.nodeKind === 'file') ||
 		!subject.id.trim() || !view.data.access.presets.includes(preset) || !nodeAccessDrawer(view)?.canManage) return null;
 	return Object.freeze({
 		target: view.target, expectedEpoch: view.data.access.epoch, subjectKind: subject.kind, subjectId: subject.id,
