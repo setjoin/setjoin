@@ -79,6 +79,23 @@ describe('SCIM webhook HMAC verification', () => {
 		expect(container.innerHTML).not.toContain('private-detail');
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', () => {
+		const onRefresh = vi.fn();
+		const mutated = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutated, 'invalidSignatureRejections', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'latchedSecretRotations');
+				return 1;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutated as ScimWebhookHmacReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('SCIM webhook counts are unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it('withdraws all counters and actions when any required own value is missing or unsafe', async () => {
 		const onRefresh = vi.fn();
 		const { container, rerender } = render(Panel, { props: { report, onRefresh } });

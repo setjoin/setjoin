@@ -12,12 +12,15 @@
 	function snapshot(report: EhloHeloSyntaxReport | null) {
 		try {
 			if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
-			// Read each counter once. Never enumerate or copy SMTP session details.
-			if (!metrics.every(key => Object.hasOwn(report, key))) return null;
-			const { malformedHostnameRefusals, bareIpLiteralBlocks, crlfSmugglingDenials, selfDomainSpoofRejections } = report;
-			const counts = { malformedHostnameRefusals, bareIpLiteralBlocks, crlfSmugglingDenials, selfDomainSpoofRejections };
-			return metrics.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0)
-				? counts : null;
+			// Check own-property presence at the exact point of each single read.
+			const counts = Object.create(null) as Record<Metric, number>;
+			for (const key of metrics) {
+				if (!Object.hasOwn(report, key)) return null;
+				const n = report[key];
+				if (!Number.isSafeInteger(n) || n < 0) return null;
+				counts[key] = n || 0;
+			}
+			return counts;
 		} catch {
 			return null;
 		}

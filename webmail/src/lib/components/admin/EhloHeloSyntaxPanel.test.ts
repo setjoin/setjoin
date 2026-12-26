@@ -100,6 +100,23 @@ describe('SMTP EHLO/HELO rejections', () => {
 		expect(container.innerHTML).not.toContain('private');
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', () => {
+		const onRefresh = vi.fn();
+		const mutated = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutated, 'malformedHostnameRefusals', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'bareIpLiteralBlocks');
+				return 1;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutated as EhloHeloSyntaxReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('The greeting report is unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it.each([
 		null, {}, Object.assign([], report), { ...report, malformedHostnameRefusals: '1' },
 		{ ...report, bareIpLiteralBlocks: NaN }, { ...report, crlfSmugglingDenials: Infinity },

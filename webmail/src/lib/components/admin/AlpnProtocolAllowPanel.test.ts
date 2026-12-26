@@ -83,6 +83,23 @@ describe('TLS listener ALPN allowlist', () => {
 		expect(screen.getByRole('button')).toBeVisible();
 	});
 
+	it('rejects cross-field TOCTOU when an earlier getter deletes a later own property', () => {
+		const onRefresh = vi.fn();
+		const mutated = Object.assign(Object.create(report), report);
+		Object.defineProperty(mutated, 'crossProtocolRefusals', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				Reflect.deleteProperty(this, 'downgradeRejections');
+				return 1;
+			}
+		});
+		const { container } = render(Panel, { props: { report: mutated as AlpnProtocolAllowReport, onRefresh } });
+		expect(screen.getByRole('status')).toHaveTextContent('ALPN counts are unavailable.');
+		expect(container.querySelector('dl, bdi, button')).toBeNull();
+		expect(onRefresh).not.toHaveBeenCalled();
+	});
+
 	it('requires every counter to be an own nonnegative safe integer', async () => {
 		const onRefresh = vi.fn();
 		const { container, rerender } = render(Panel, { props: { report, onRefresh } });
