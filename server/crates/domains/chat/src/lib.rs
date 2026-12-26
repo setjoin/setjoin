@@ -1,6 +1,7 @@
 //! F12 administrative compliance authority and user chat contracts.
 #![forbid(unsafe_code)]
 
+pub mod channel_export_plan;
 pub mod channel_federation_policy;
 pub mod channels;
 pub mod chat_lifecycle_facade;
