@@ -5,6 +5,7 @@ pub mod acl_rights_matrix;
 mod append;
 mod auth;
 pub mod compress_deflate_budget;
+pub mod condstore_sync_guard;
 mod conn;
 pub mod connection_budget;
 pub mod exchange_extensions;
