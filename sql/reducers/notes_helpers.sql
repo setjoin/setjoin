@@ -32,7 +32,12 @@ AS $$
     'page.copy',
     'page.delete',
     'page.mail_ref_attach',
-    'page.mail_ref_detach'
+    'page.mail_ref_detach',
+    'import.batch_create',
+    'import.batch_run',
+    'import.batch_cancel',
+    'import.item_correct',
+    'import.item_resolve'
   ]::text[]
 $$;
 

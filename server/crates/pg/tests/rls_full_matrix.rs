@@ -2152,7 +2152,7 @@ const PROBES: &[TableProbe] = &[
         update_set: "hidden = hidden",
         insert_a_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, false)",
     },
-    // --- Notes domain (V012 / #999, V015 / #998): six user_scoped FORCE RLS tables ---
+    // --- Notes domain (V012 / #999, V015 / #998, V021 / #1036): nine user_scoped FORCE RLS tables ---
     TableProbe {
         table: "notes_notebooks",
         class: ManifestClass::UserScoped,
@@ -2179,6 +2179,33 @@ const PROBES: &[TableProbe] = &[
         where_a: "id = '91000100-0000-4000-8000-000000000103'::uuid",
         update_set: "title = title",
         insert_a_sql: "INSERT INTO public.notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id, position, title, content, content_schema_version, search_text, revision, categories) VALUES ('91000100-0000-4000-8000-000000000113'::uuid, 910001, '91000100-0000-4000-8000-000000000101'::uuid, '91000100-0000-4000-8000-000000000102'::uuid, NULL, 1024, 'ins page', '{\"type\":\"doc\",\"content\":[]}'::jsonb, 1, '', 1, ARRAY[]::text[])",
+    },
+    TableProbe {
+        table: "notes_import_batches",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_import_batches (id,owner_user_id,package_sha256,target_mode,total_items,pending_count,raw_bytes_total) VALUES ('91000100-0000-4000-8000-000000000401',910001,repeat('a',64),'quick_notes',1,1,2)",
+        where_a: "id = '91000100-0000-4000-8000-000000000401'::uuid",
+        update_set: "owner_user_id = owner_user_id",
+        insert_a_sql: "INSERT INTO public.notes_import_batches (id,owner_user_id,package_sha256,target_mode,total_items,pending_count,raw_bytes_total) VALUES ('91000100-0000-4000-8000-000000000411',910001,repeat('a',64),'quick_notes',1,1,2)",
+    },
+    TableProbe {
+        table: "notes_import_items",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_import_items (id,owner_user_id,batch_id,ordinal,raw_payload) VALUES ('91000100-0000-4000-8000-000000000402',910001,'91000100-0000-4000-8000-000000000401',1,'{}')",
+        where_a: "id = '91000100-0000-4000-8000-000000000402'::uuid",
+        update_set: "owner_user_id = owner_user_id",
+        insert_a_sql: "INSERT INTO public.notes_import_items (id,owner_user_id,batch_id,ordinal,raw_payload) VALUES ('91000100-0000-4000-8000-000000000412',910001,'91000100-0000-4000-8000-000000000401',2,'{}')",
+    },
+    TableProbe {
+        table: "notes_page_import_sources",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_pages (id,owner_user_id,notebook_id,section_id,position) VALUES ('91000100-0000-4000-8000-000000000104',910001,'91000100-0000-4000-8000-000000000101','91000100-0000-4000-8000-000000000102',2048); INSERT INTO public.notes_page_import_sources (page_id,owner_user_id,source_account_key,source_item_id,source_payload_digest,last_imported_revision) VALUES ('91000100-0000-4000-8000-000000000103',910001,'account','source',repeat('a',64),1)",
+        where_a: "page_id = '91000100-0000-4000-8000-000000000103'::uuid",
+        update_set: "owner_user_id = owner_user_id",
+        insert_a_sql: "INSERT INTO public.notes_page_import_sources (page_id,owner_user_id,source_account_key,source_item_id,source_payload_digest,last_imported_revision) VALUES ('91000100-0000-4000-8000-000000000104',910001,'account','source2',repeat('a',64),1)",
     },
     TableProbe {
         table: "notes_page_email_refs",
@@ -2728,6 +2755,9 @@ async fn cleanup_fixtures(owner: &Client) {
         ) {
             continue;
         }
+        if probe.table == "notes_page_import_sources" {
+            owner.execute("DELETE FROM public.notes_pages WHERE id = '91000100-0000-4000-8000-000000000104' AND owner_user_id = 910001", &[]).await.expect("remove import probe page");
+        }
         let stmt = format!("DELETE FROM public.{} WHERE {}", probe.table, probe.where_a);
         if let Err(e) = owner.execute(&stmt, &[]).await {
             let _ = owner.batch_execute("ROLLBACK").await;
@@ -3229,6 +3259,19 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         &[],
                     ).await.expect("inspect upload receipt grants").get(0);
                     assert!(!granted, "the app can only read and insert upload receipts");
+                }
+                if matches!(
+                    probe.table,
+                    "notes_import_batches" | "notes_import_items" | "notes_page_import_sources"
+                ) {
+                    assert_insert_admitted_and_rollback(
+                        app,
+                        probe.table,
+                        probe.insert_a_sql,
+                        "import owner",
+                    )
+                    .await;
+                    assert_delete_denied(app, probe, "import owner").await;
                 }
                 if probe.table == "notes_page_email_refs" {
                     // Owner allowed operations: SELECT (already asserted = 1 above), INSERT, DELETE;

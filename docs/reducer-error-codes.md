@@ -891,7 +891,7 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 | **BZ334** | `notFound` | Notes notebook, section, page, or operation target not found or not owned (uniform no-oracle notFound) | `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_quick_notes.sql` | `type` |
 | **BZ335** | `invalidArguments` | Invalid Notes argument (slug/title/category/color/query/link/document/idempotency digest) | `notes_helpers.sql`, `notes_receipts.sql`, `notes_audit_write.sql`, `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_search.sql` | `type`, `slug` |
 | **BZ336** | `invalidArguments` | Notes document exceeds 256 KiB, 2000 nodes, 20000-char text node, or 64 KiB derived search text | `notes_helpers.sql` | `type`, `slug` |
-| **BZ337** | `conflict` | Allocated Notes revision-conflict code; W0/W1 save preserves both versions via the `conflict_copy` outcome instead of raising it | — (allocated, not raised) | `type`, `slug` |
+| **BZ337** | `conflict` | Stale import batch, item or target page revision | `notes_import_batch_open.sql`, `notes_import_item_open.sql`, `notes_import_item_resolve.sql` | `type`, `slug` |
 | **BZ338** | `conflict` | Notes tree version conflict (stale expected source/target treeVersion or concurrent move) | `notes_pages.sql` | `type`, `slug`, `currentSourceTreeVersion`, `currentTargetTreeVersion` |
 | **BZ339** | `conflict` | Notes operation receipt reused with a different request digest | `notes_receipts.sql` | `type`, `slug` |
 | **BZ340** | `conflict` | Notes notebook still contains sections and cannot be deleted | `notes_notebooks.sql` | `type`, `slug` |
@@ -917,13 +917,12 @@ ownership misses and foreign ids collapse to **BZ334** (`notes_not_found`,
 **BZ335** carries an `invalidArguments` hint slug (`notes_invalid_request`,
 `notes_invalid_title`, `notes_invalid_category`, `notes_invalid_color`,
 `notes_invalid_query`, `notes_invalid_link`, `notes_invalid_document`,
-`notes_invalid_move`, `notes_idempotency_digest`); the HTTP adapter maps it to
+`notes_invalid_move`, `notes_import_open_limit`, `notes_idempotency_digest`); the HTTP adapter maps it to
 400 with that slug. **BZ336** is the 413 document/search ceiling. **BZ337** is
-allocated for a preflight revision conflict; the W0/W1 save path commits a
+raised by V021 for import revision conflicts. The W0/W1 save path commits a
 `conflict_copy` outcome (head revision unchanged, new copy at revision 1) and
 the adapter answers 409 `notes_revision_conflict` with `currentRevision`,
-`conflictCopyId` and `conflictCopyRevision`, so no reducer currently raises
-BZ337. **BZ338** (409 `notes_tree_conflict`) carries
+`conflictCopyId` and `conflictCopyRevision`. **BZ338** (409 `notes_tree_conflict`) carries
 `currentSourceTreeVersion`/`currentTargetTreeVersion` hints. **BZ339** rejects
 idempotency-key reuse with a different digest. **BZ340–BZ342** protect
 non-empty notebooks/sections and the quick-notes container. **BZ343** guards

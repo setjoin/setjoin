@@ -77,6 +77,14 @@ the uniform no-oracle notFound.
 | `notes_purge_user` | notes_purge_user.sql | Worker-only account purge before user deletion; retains append-only audit log | user | deletes notes rows/receipts |
 | `notes_prune_operation_receipts` | notes_prune_operation_receipts.sql | Bounded worker-only receipt retention sweep (`notes_operation_receipts_retain_days`, default 30) | batch size | deletes old receipts |
 
+### Outlook Notes (E02 / V021, #1036)
+
+[Import reducers](../DOX.md#outlook-imports) use `notes_import_batch_create`,
+`notes_import_batch_run`, `notes_import_batch_cancel`, `notes_import_item_correct`
+and `notes_import_item_resolve` for transactional writes. Read with
+`notes_import_batches_list`, `notes_import_batch_get` and `notes_import_items_list`.
+Only the worker executes `notes_prune_import_batches`.
+
 ### Account provisioning (identity lifecycle)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |

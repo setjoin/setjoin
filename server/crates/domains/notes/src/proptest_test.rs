@@ -50,6 +50,15 @@ proptest! {
     #![proptest_config(cfg())]
 
     #[test]
+    fn outlook_depth_and_controls_are_bounded(levels in 0usize..24, code in 0u8..32) {
+        let mut value = json!("text");
+        for _ in 0..levels { value = json!([value]); }
+        prop_assert_eq!(crate::outlook_import::check_json(&value, 1).is_ok(), levels < 16);
+        let unsafe_value = Value::String(char::from(code).to_string());
+        prop_assert!(crate::outlook_import::check_json(&unsafe_value, 1).is_err());
+    }
+
+    #[test]
     fn validation_never_panics_on_arbitrary_json(value in arbitrary_json(3)) {
         let _ = validate_content(&value);
         let _ = search_text(&value);

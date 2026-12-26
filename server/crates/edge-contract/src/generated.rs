@@ -4372,6 +4372,233 @@ pub struct ImpersonateUserResponse {
     pub target_email: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBatch {
+    #[serde(rename = "batchId")]
+    pub batch_id: String,
+    pub revision: i64,
+    pub status: String,
+    #[serde(rename = "targetMode")]
+    pub target_mode: String,
+    #[serde(
+        rename = "targetNotebookId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_notebook_id: Option<String>,
+    #[serde(
+        rename = "targetSectionId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_section_id: Option<String>,
+    #[serde(rename = "packageSha256")]
+    pub package_sha256: String,
+    #[serde(rename = "totalItems")]
+    pub total_items: i32,
+    #[serde(rename = "importedCount")]
+    pub imported_count: i32,
+    #[serde(rename = "duplicateCount")]
+    pub duplicate_count: i32,
+    #[serde(rename = "conflictCount")]
+    pub conflict_count: i32,
+    #[serde(rename = "invalidCount")]
+    pub invalid_count: i32,
+    #[serde(rename = "skippedCount")]
+    pub skipped_count: i32,
+    #[serde(rename = "resolvedCount")]
+    pub resolved_count: i32,
+    #[serde(rename = "pendingCount")]
+    pub pending_count: i32,
+    #[serde(rename = "rawBytesTotal")]
+    pub raw_bytes_total: i32,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBatchList {
+    pub items: Vec<ImportBatch>,
+    #[serde(
+        rename = "nextCursor",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCancel {
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportCorrection {
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+    pub record: ImportRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportItem {
+    #[serde(rename = "itemId")]
+    pub item_id: String,
+    pub ordinal: i32,
+    pub revision: i64,
+    pub state: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub reason: Option<String>,
+    #[serde(rename = "pageId", deserialize_with = "deserialize_required_nullable")]
+    pub page_id: Option<String>,
+    #[serde(
+        rename = "pageRevision",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub page_revision: Option<i64>,
+    #[serde(
+        rename = "diffSummary",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub diff_summary: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(rename = "rawPayload")]
+    pub raw_payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportItemList {
+    pub items: Vec<ImportItem>,
+    #[serde(
+        rename = "nextCursor",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub next_cursor: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportOrigin {
+    pub source: String,
+    #[serde(
+        rename = "sourceCreatedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub source_created_at: Option<String>,
+    #[serde(
+        rename = "sourceModifiedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub source_modified_at: Option<String>,
+    #[serde(rename = "lastImportedRevision")]
+    pub last_imported_revision: i64,
+    #[serde(
+        rename = "lastImportBatchId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub last_import_batch_id: Option<String>,
+}
+
+/// Up to 2 MiB. A section target requires both IDs. Quick Notes takes neither.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportPackage {
+    #[serde(rename = "targetMode")]
+    pub target_mode: String,
+    #[serde(
+        rename = "targetNotebookId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_notebook_id: Option<String>,
+    #[serde(
+        rename = "targetSectionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub target_section_id: Option<String>,
+    pub items: Vec<ImportRecord>,
+}
+
+/// Outlook source identity and canonical Notes v1 content. Missing identity and invalid records are quarantined. Mail references are forbidden.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    #[serde(
+        rename = "sourceAccountKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_account_key: Option<String>,
+    #[serde(
+        rename = "sourceItemId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_item_id: Option<String>,
+    #[serde(
+        rename = "sourceCreatedAt",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub source_created_at: Option<Option<String>>,
+    #[serde(
+        rename = "sourceModifiedAt",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub source_modified_at: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub color: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResolution {
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+    pub resolution: String,
+    #[serde(
+        rename = "expectedPageRevision",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expected_page_revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportResult {
+    #[serde(rename = "batchId")]
+    pub batch_id: String,
+    pub revision: i64,
+    pub status: String,
+    pub outcome: String,
+    #[serde(rename = "itemId", default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(
+        rename = "itemRevision",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub item_revision: Option<i64>,
+    #[serde(rename = "pageId", default, skip_serializing_if = "Option::is_none")]
+    pub page_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRun {
+    #[serde(rename = "expectedRevision")]
+    pub expected_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+}
+
 /// Inbound message trace containing parsed Received header hops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundDeliveryTrace {
@@ -4727,6 +4954,12 @@ pub struct NotePage {
     pub container_kind: String,
     #[serde(rename = "mailRefs")]
     pub mail_refs: Vec<NoteMailRef>,
+    #[serde(
+        rename = "importOrigin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub import_origin: Option<ImportOrigin>,
 }
 
 /// Search hit summary. Contains no mail source data.
@@ -4788,6 +5021,12 @@ pub struct NoteQuickItem {
     pub updated_at: String,
     #[serde(rename = "mailRefs")]
     pub mail_refs: Vec<NoteMailRef>,
+    #[serde(
+        rename = "importOrigin",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub import_origin: Option<ImportOrigin>,
 }
 
 /// Quick-notes list result page.
@@ -6323,6 +6562,14 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/me/sharing/delegates/{userId}"),
     ("GET", "/api/messages/{emailId}/trace"),
     ("GET", "/api/notes/by-mail"),
+    ("GET", "/api/notes/imports"),
+    ("POST", "/api/notes/imports"),
+    ("GET", "/api/notes/imports/{batchId}"),
+    ("POST", "/api/notes/imports/{batchId}/cancel"),
+    ("GET", "/api/notes/imports/{batchId}/items"),
+    ("PATCH", "/api/notes/imports/{batchId}/items/{itemId}"),
+    ("POST", "/api/notes/imports/{batchId}/items/{itemId}/resolve"),
+    ("POST", "/api/notes/imports/{batchId}/run"),
     ("GET", "/api/notes/notebooks"),
     ("POST", "/api/notes/notebooks"),
     ("DELETE", "/api/notes/notebooks/{id}"),

@@ -58,8 +58,8 @@ SELECT is(
   'both mail-ref helpers are worker-owned SECURITY DEFINER STABLE with pinned search_path');
 SELECT is(
   array_length(notes_audit_actions(), 1),
-  14,
-  'notes_audit_actions carries all 14 E03+E01 audit actions');
+  19,
+  'notes_audit_actions carries all 19 E03+E01+E02 audit actions');
 SELECT ok(
   'page.mail_ref_attach' = ANY(notes_audit_actions())
     AND 'page.mail_ref_detach' = ANY(notes_audit_actions()),

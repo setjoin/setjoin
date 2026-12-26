@@ -10,6 +10,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [App entitlements](DOX.md#app-entitlements-b8) — scoped mailbox capabilities, user authority and V003 upgrade checks.
 - [Notes (E03 / V012)](DOX.md#notes-e03--v012-999) — notebooks, sections, pages, conflict copies, search, FORCE RLS, receipts, audit and quick-notes protection.
+- [Outlook imports (V021)](DOX.md#outlook-imports) cover staging, deduplication, recovery, purge and retention.
 - [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
 - [Scheduling windows (V008)](DOX.md#scheduling-windows) cover legacy slot ranking and midnight. [Verified calendar availability (V009)](DOX.md#verified-calendar-availability) covers personal scope, bounded recurrence and unknown participants.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.

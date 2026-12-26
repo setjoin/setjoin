@@ -70,6 +70,7 @@ model NoteQuickItem {
   createdAt: string;
   updatedAt: string;
   mailRefs: NoteMailRef[];
+  importOrigin?: ImportOrigin;
 }
 
 @doc("Quick-notes list result page.")
@@ -105,6 +106,7 @@ model NotePage {
   copiedFromPageId: string | null;
   containerKind: string;
   mailRefs: NoteMailRef[];
+  importOrigin?: ImportOrigin;
 }
 
 @doc("Reducer outcome payload for Notes mutations and conflict copies.")
@@ -213,9 +215,248 @@ model AttachMailRefRequest {
   receivedAt: string;
 }
 
+model ImportOrigin {
+  source: "outlook";
+  sourceCreatedAt: string | null;
+  sourceModifiedAt: string | null;
+  lastImportedRevision: int64;
+  lastImportBatchId: string | null;
+}
+
+@doc("Outlook source identity and canonical Notes v1 content. Missing identity and invalid records are quarantined. Mail references are forbidden.")
+model ImportRecord {
+  sourceAccountKey?: string;
+  sourceItemId?: string;
+  sourceCreatedAt?: string | null;
+  sourceModifiedAt?: string | null;
+  title?: string;
+  content?: Record<unknown>;
+  categories?: string[];
+  color?: string | null;
+}
+
+@doc("Up to 2 MiB. A section target requires both IDs. Quick Notes takes neither.")
+model ImportPackage {
+  targetMode: "quick_notes" | "section";
+  targetNotebookId?: string;
+  targetSectionId?: string;
+  @minItems(1) @maxItems(500) items: ImportRecord[];
+}
+
+model ImportCancel { expectedRevision: int64; }
+model ImportRun {
+  expectedRevision: int64;
+  @minValue(1) @maxValue(50) limit?: int32;
+}
+model ImportCorrection {
+  expectedRevision: int64;
+  record: ImportRecord;
+}
+model ImportResolution {
+  expectedRevision: int64;
+  resolution: "keep_existing" | "apply_update" | "save_as_copy";
+  @doc("Required for apply_update.")
+  expectedPageRevision?: int64;
+}
+
+model ImportResult {
+  batchId: string;
+  revision: int64;
+  status: string;
+  outcome: string;
+  itemId?: string;
+  itemRevision?: int64;
+  pageId?: string;
+}
+
+model ImportCreated {
+  @statusCode statusCode: 201;
+  @body body: ImportResult;
+}
+
+model ImportBatch {
+  batchId: string;
+  revision: int64;
+  status: string;
+  targetMode: string;
+  targetNotebookId: string | null;
+  targetSectionId: string | null;
+  packageSha256: string;
+  totalItems: int32;
+  importedCount: int32;
+  duplicateCount: int32;
+  conflictCount: int32;
+  invalidCount: int32;
+  skippedCount: int32;
+  resolvedCount: int32;
+  pendingCount: int32;
+  rawBytesTotal: int32;
+  createdAt: string;
+  updatedAt: string;
+}
+
+model ImportBatchList {
+  items: ImportBatch[];
+  nextCursor: string | null;
+}
+
+model ImportItem {
+  itemId: string;
+  ordinal: int32;
+  revision: int64;
+  state: string;
+  reason: string | null;
+  pageId: string | null;
+  pageRevision: int64 | null;
+  diffSummary: Record<unknown> | null;
+  rawPayload: unknown;
+}
+
+model ImportItemList {
+  items: ImportItem[];
+  nextCursor: int32 | null;
+}
+
 @tag("Notes")
 @route("/api/notes")
 interface NotesOperations {
+  @post
+  @route("/imports")
+  importBatchCreate(
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: ImportPackage,
+  ):
+    | ImportCreated
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/imports")
+  importBatchesList(
+    @query limit?: int32,
+    @query cursor?: string,
+  ):
+    | ImportBatchList
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/imports/{batchId}")
+  importBatchGet(
+    @path batchId: string,
+  ):
+    | ImportBatch
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/imports/{batchId}/run")
+  importBatchRun(
+    @path batchId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: ImportRun,
+  ):
+    | ImportResult
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/imports/{batchId}/cancel")
+  importBatchCancel(
+    @path batchId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: ImportCancel,
+  ):
+    | ImportResult
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/imports/{batchId}/items")
+  importItemsList(
+    @path batchId: string,
+    @query state?: string,
+    @query limit?: int32,
+    @query cursor?: int32,
+  ):
+    | ImportItemList
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @patch
+  @route("/imports/{batchId}/items/{itemId}")
+  importItemCorrect(
+    @path batchId: string,
+    @path itemId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: ImportCorrection,
+  ):
+    | ImportResult
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/imports/{batchId}/items/{itemId}/resolve")
+  importItemResolve(
+    @path batchId: string,
+    @path itemId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: ImportResolution,
+  ):
+    | ImportResult
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
   @doc("List the caller's standard notebooks. Quick-notes containers are hidden.")
   @get
   @route("/notebooks")

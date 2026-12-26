@@ -4,7 +4,7 @@
 -- Tenant C (disabled user) and Tenant D (active, no explicit Notes entitlement).
 -- All fixture mutations run inside BEGIN..ROLLBACK.
 BEGIN;
-SELECT plan(54);
+SELECT plan(61);
 
 -- ── Static posture / helper metadata (superuser connection) ────────────────
 SELECT is(
@@ -143,8 +143,28 @@ SELECT is(
   :'apage',
   'notes RLS allow: notes_search returns owner hit');
 
+SELECT notes_import_batch_create(:ua,
+  '{"targetMode":"quick_notes","items":[{"sourceAccountKey":"a","sourceItemId":"b","content":{"type":"doc","content":[]}}]}',
+  repeat('a',64),gen_random_uuid(),repeat('b',64))->>'batchId' AS import_batch \gset
+SELECT notes_import_batch_run(:ua,:'import_batch',1,50,gen_random_uuid(),repeat('a',64)) AS import_result \gset
+SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :ua), 1::bigint,
+  'notes RLS allow: owner writes and reads notes_import_batches');
+SELECT is((SELECT count(*) FROM notes_import_items WHERE owner_user_id = :ua), 1::bigint,
+  'notes RLS allow: owner writes and reads notes_import_items');
+SELECT is((SELECT count(*) FROM notes_page_import_sources WHERE owner_user_id = :ua), 1::bigint,
+  'notes RLS allow: owner writes and reads notes_page_import_sources');
+SELECT throws_ok('SELECT notes_prune_import_batches(1)','42501',NULL,
+  'notes RLS denial: app cannot prune imports');
+
 -- ── Cross-tenant denial as Tenant B (setjoin_app GUC=B) ─────────────────────
 SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :ua), 0::bigint,
+  'notes RLS denial: foreign user sees zero notes_import_batches');
+SELECT is((SELECT count(*) FROM notes_import_items WHERE owner_user_id = :ua), 0::bigint,
+  'notes RLS denial: foreign user sees zero notes_import_items');
+SELECT is((SELECT count(*) FROM notes_page_import_sources WHERE owner_user_id = :ua), 0::bigint,
+  'notes RLS denial: foreign user sees zero notes_page_import_sources');
+
 SELECT is(
   (SELECT count(*) FROM notes_notebooks WHERE id = :'anb'::uuid),
   0::bigint,

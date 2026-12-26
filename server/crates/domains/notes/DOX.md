@@ -34,9 +34,8 @@ Policies restrict app reads/writes through `notes_account_active(bigint)`,
 `notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
 branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
 an active Notes account). Helpers
-live in `sql/reducers/notes_*.sql` and are embedded verbatim into V012 by the
-repository generator; edit the reducer files and regenerate V012 rather than
-patching generated SQL. The same transaction performs data mutation,
+live in `sql/reducers/notes_*.sql`. Embed changed definitions verbatim in a
+forward migration. Preserve V012 and V015. The same transaction performs data mutation,
 `tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
 `pg_notify('notes_changed', payload)`; receipts make idempotent replays return
 the first committed response shape and reject digest reuse with BZ339.
@@ -58,7 +57,7 @@ retention sweep is `notes_prune_operation_receipts(integer)`.
 - Helpers: canonical codec, categories/title/colour/link validation, search
   pattern escaping, position allocation, receipt replay, audit writer.
 - Error band: BZ334 no-oracle notFound; BZ335 invalid arguments with hint
-  slug; BZ336 document/search ceiling; BZ337 allocated revision conflict;
+  slug; BZ336 document/search ceiling; BZ337 import revision conflict;
   BZ338 tree version conflict with current version hints; BZ339 idempotency
   digest conflict; BZ340/BZ341 non-empty container; BZ342 quick-notes
   protection; BZ343 depth/subtree limit. See
@@ -77,20 +76,19 @@ proptest, 256 cases, fixed seed).
 
 ## HTTP routes
 
-All routes are `User` scope under `/api/notes` (family 23, 15 registrations):
+Family 23 has 29 user-scoped registrations under `/api/notes`. E03 provides
 `GET|POST /notebooks`, `PATCH|DELETE /notebooks/{id}`,
 `POST /notebooks/{id}/sections`, `GET /notebooks/{id}/tree`,
 `PATCH|DELETE /sections/{id}`, `POST /sections/{id}/pages`,
 `GET /search`, `GET|PATCH|DELETE /{pageId}`,
 `POST /{pageId}/move`, `POST /{pageId}/copy`. Writes require an
-`Idempotency-Key` UUID header. Bodies are strict JSON objects (≤512 KiB),
-reject unknown fields and missing/extra fields. Errors are RFC 9457 Problem
+`Idempotency-Key` UUID header. Command envelopes are strict JSON objects with a 512 KiB limit except for import creation (2 MiB). Errors are RFC 9457 Problem
 Details with `cache-control: no-store`: 404 `notes_not_found` (uniform for
 missing/foreign), 400 slugs from the hint, 413 `notes_document_too_large`, 409
 `notes_revision_conflict`/`notes_tree_conflict`/`notes_idempotency_conflict`
 etc., 503 `notes_outcome_unknown` for unacknowledged commits. The OpenAPI
 contract is `contracts/edge/modules/notes.tsp`; the edge route ratchet covers
-all 15 operations.
+the Notes operations.
 
 ## Verification
 
@@ -99,7 +97,7 @@ all 15 operations.
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
 - PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
-  assertions), `sql/tests/rls_notes.pg` (54 assertions, live RLS denial/allow
+  assertions), `sql/tests/rls_notes.pg` (61 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).
 - Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):
@@ -132,12 +130,42 @@ absence of active quarantine. Both `available` and `inaccessible` states carry
 note-side `id` so tombstones remain detachable while omitting all mail metadata
 when inaccessible.
 
-Additional HTTP routes (family 23, now 21 registrations):
+E01 added six HTTP routes under family 23.
 `GET /api/notes/quick`, `POST /api/notes/quick`,
 `POST /api/notes/quick/from-mail`, `GET /api/notes/by-mail`,
 `POST /api/notes/{pageId}/mail-refs`, and
 `DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
 cross-page attach conflicts return `notes_mail_ref_conflict`.
+
+## Outlook imports
+
+E02 (#1036, [V021](../../../../sql/DOX.md#outlook-imports)) adds eight routes
+under the existing default-off entitlement gate. The accepted package is decoded
+JSON with `targetMode` (`quick_notes` or `section`), both target IDs for a section,
+and 1–500 items. Each item uses `sourceAccountKey`, `sourceItemId`, canonical v1
+`content`, optional title, categories, color and strict RFC 3339 source timestamps.
+Native Outlook Classic parity remains unverified.
+
+- POST `/imports` stages up to 2 MiB, depth 16, with at most five open batches
+  per user. The server hashes the exact request bytes. Individual records may
+  occupy up to 256 KiB. Duplicate packages are allowed with distinct operation IDs.
+- GET `/imports` pages by creation time and batch UUID. GET `/imports/{batchId}`
+  returns counts and status. GET `/imports/{batchId}/items` supports an ordinal
+  cursor and optional state. Both lists accept `limit` from 1 to 100.
+- POST `/imports/{batchId}/run` processes up to 50 pending records. POST
+  `/imports/{batchId}/cancel` scrubs remaining records and counts them as skipped.
+  Both require the batch's `expectedRevision`. The response's `revision` always
+  refers to the batch. Use `status` to distinguish running and paused batches.
+- PATCH `/imports/{batchId}/items/{itemId}` with the item’s `expectedRevision`
+  and a valid replacement `record` requeues a missing or invalid record for the
+  next run. Embedded mail references are quarantined. POST to the same item’s
+  `/resolve` suffix with its revision and a resolution of `keep_existing`,
+  `save_as_copy` or `apply_update`. Applying requires `expectedPageRevision`.
+
+Only the owner sees `importOrigin` on page detail and Quick Notes cards.
+Search and tree omit it. Operation receipts replay the original metadata even
+after retention. Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
+HTTP suite and the import race in `reducer_concurrency.rs`.
 
 ## E08 Ink and recognition (#1148)
 

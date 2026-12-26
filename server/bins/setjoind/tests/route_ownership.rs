@@ -49,7 +49,7 @@ fn every_registration_has_one_listener_and_owner() {
         (22, Root, LocalRust, 2),
         (22, Outer, LocalRust, 23),
         (22, Endpoint, LocalRust, 46),
-        (23, Nested(Notes), LocalRust, 21),
+        (23, Nested(Notes), LocalRust, 29),
     ] {
         let before = routes.len();
         routes.retain(|r| (r.family, r.scope, r.target) != (family, scope, target));
@@ -266,6 +266,14 @@ fn notes_routes_resolve_to_their_owner() {
         &[
             ("GET", "/notes/notebooks"),
             ("GET", "/notes/search"),
+            ("POST", "/notes/imports"),
+            ("GET", "/notes/imports"),
+            ("GET", "/notes/imports/{batchId}"),
+            ("POST", "/notes/imports/{batchId}/run"),
+            ("POST", "/notes/imports/{batchId}/cancel"),
+            ("GET", "/notes/imports/{batchId}/items"),
+            ("PATCH", "/notes/imports/{batchId}/items/{itemId}"),
+            ("POST", "/notes/imports/{batchId}/items/{itemId}/resolve"),
             ("GET", "/notes/quick"),
             ("POST", "/notes/quick"),
             ("POST", "/notes/quick/from-mail"),

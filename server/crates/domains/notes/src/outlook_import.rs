@@ -1,0 +1,321 @@
+//! E02 HTTP command boundary. The database classifies each source record.
+use super::{
+    deadline, decode_required, envelope, failed, parse_optional_uuid, parse_uuid, rejected,
+    request_digest, sql, uuid_text, NotesError,
+};
+use serde_json::Value;
+use setjoin_authz::principals::{TxFactory, UserPrincipal};
+use setjoin_pg::{CommandOutcome, StatementFailure, ToSql};
+use sha2::{Digest as _, Sha256};
+
+pub const IMPORT_BODY_LIMIT: usize = 2 * 1024 * 1024;
+const MAX_RUN_CHUNK: i32 = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    BatchCreate,
+    BatchesList,
+    BatchGet,
+    BatchRun,
+    BatchCancel,
+    ItemsList,
+    ItemCorrect,
+    ItemResolve,
+}
+
+pub(super) fn check_json(value: &Value, depth: usize) -> Result<(), NotesError> {
+    if depth > 16 {
+        return Err(NotesError::InvalidDocument);
+    }
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if key.chars().any(char::is_control) {
+                    return Err(NotesError::InvalidDocument);
+                }
+                check_json(val, depth + 1)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_json(item, depth + 1)?;
+            }
+        }
+        Value::String(s) if s.chars().any(char::is_control) => {
+            return Err(NotesError::InvalidDocument)
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_records(items: &[Value]) -> Result<(), NotesError> {
+    if !(1..=500).contains(&items.len()) {
+        return Err(NotesError::InvalidRequest);
+    }
+    let mut total = 0;
+    for item in items {
+        let size = item.to_string().len();
+        total += size;
+        if size > 256 * 1024 || total > IMPORT_BODY_LIMIT {
+            return Err(NotesError::DocumentTooLarge);
+        }
+    }
+    Ok(())
+}
+
+fn check_correction(record: &Value) -> Result<(), NotesError> {
+    check_records(std::slice::from_ref(record))?;
+    // During staging timestamp errors are recoverable per item in SQL.
+    for key in ["sourceCreatedAt", "sourceModifiedAt"] {
+        if !record[key].is_null()
+            && record[key]
+                .as_str()
+                .and_then(setjoin_contracts::rfc3339::parse_strict)
+                .is_none()
+        {
+            return Err(NotesError::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
+    use Action::*;
+    if raw.len() > IMPORT_BODY_LIMIT {
+        return Err(NotesError::DocumentTooLarge);
+    }
+    let body: Value =
+        setjoin_contracts::json::parse_json(raw).map_err(|_| NotesError::InvalidRequest)?;
+    check_json(&body, 1)?;
+    let keys: &[&str] = match action {
+        BatchCreate => {
+            let items = body["items"].as_array().ok_or(NotesError::InvalidRequest)?;
+            check_records(items)?;
+            let standard = match body["targetMode"].as_str() {
+                Some("quick_notes") => false,
+                Some("section") => true,
+                _ => return Err(NotesError::InvalidRequest),
+            };
+            for key in ["targetSectionId", "targetNotebookId"] {
+                if standard {
+                    parse_uuid(body[key].as_str().ok_or(NotesError::InvalidRequest)?)?;
+                } else if body.get(key).is_some() {
+                    return Err(NotesError::InvalidRequest);
+                }
+            }
+            &["targetMode", "targetSectionId", "targetNotebookId", "items"]
+        }
+        BatchRun => {
+            if let Some(limit) = body.get("limit") {
+                if !limit
+                    .as_i64()
+                    .is_some_and(|n| (1..=i64::from(MAX_RUN_CHUNK)).contains(&n))
+                {
+                    return Err(NotesError::InvalidRequest);
+                }
+            }
+            &["expectedRevision", "limit"]
+        }
+        BatchCancel => &["expectedRevision"],
+        ItemCorrect => {
+            let record = body
+                .get("record")
+                .filter(|r| r.is_object())
+                .ok_or(NotesError::InvalidRequest)?;
+            check_json(record, 3)?;
+            check_correction(record)?;
+            &["expectedRevision", "record"]
+        }
+        ItemResolve => {
+            if !matches!(
+                body["resolution"].as_str(),
+                Some("apply_update" | "keep_existing" | "save_as_copy")
+            ) || body
+                .get("expectedPageRevision")
+                .is_some_and(|r| !r.as_i64().is_some_and(|n| n > 0))
+            {
+                return Err(NotesError::InvalidRequest);
+            }
+            &["expectedRevision", "resolution", "expectedPageRevision"]
+        }
+        _ => return Err(NotesError::InvalidRequest),
+    };
+    if body
+        .as_object()
+        .is_none_or(|map| map.keys().any(|key| !keys.contains(&key.as_str())))
+        || (action != BatchCreate && !body["expectedRevision"].as_i64().is_some_and(|n| n > 0))
+    {
+        return Err(NotesError::InvalidRequest);
+    }
+    Ok(body)
+}
+
+pub struct Query<'a> {
+    pub action: Action,
+    pub batch: Option<&'a str>,
+    pub limit: i32,
+    pub cursor: Option<&'a str>,
+    pub state: Option<&'a str>,
+}
+
+pub async fn read(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    query: Query<'_>,
+) -> Result<Value, StatementFailure> {
+    let actor = user.user().get();
+    let batch = parse_optional_uuid(query.batch).map_err(failed)?;
+    let rows = match query.action {
+        Action::BatchesList => {
+            let cursor = parse_optional_uuid(query.cursor).map_err(failed)?;
+            factory
+                .run_user_read_contract(
+                    user,
+                    &sql::IMPORT_BATCHES_LIST,
+                    &[&actor, &query.limit, &cursor],
+                )
+                .await?
+        }
+        Action::BatchGet => {
+            factory
+                .run_user_read_contract(user, &sql::IMPORT_BATCH_GET, &[&actor, &batch])
+                .await?
+        }
+        Action::ItemsList => {
+            let cursor = query
+                .cursor
+                .map(str::parse::<i32>)
+                .transpose()
+                .map_err(|_| failed(NotesError::InvalidQuery))?;
+            factory
+                .run_user_read_contract(
+                    user,
+                    &sql::IMPORT_ITEMS_LIST,
+                    &[&actor, &batch, &query.state, &query.limit, &cursor],
+                )
+                .await?
+        }
+        _ => return Err(failed(NotesError::InvalidRequest)),
+    };
+    decode_required(rows)
+}
+
+pub struct Write<'a> {
+    pub action: Action,
+    pub batch: Option<&'a str>,
+    pub item: Option<&'a str>,
+    pub raw: &'a [u8],
+    pub operation: [u8; 16],
+    pub ip: &'a str,
+}
+
+pub async fn write(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    cmd: Write<'_>,
+) -> CommandOutcome<Value, StatementFailure> {
+    use Action::*;
+    let body = match validate(cmd.action, cmd.raw) {
+        Ok(v) => v,
+        Err(e) => return rejected(e),
+    };
+    let (Ok(batch), Ok(item)) = (
+        parse_optional_uuid(cmd.batch),
+        parse_optional_uuid(cmd.item),
+    ) else {
+        return rejected(NotesError::InvalidRequest);
+    };
+    let actor = user.user().get();
+    let operation = uuid_text(cmd.operation);
+    let package_sha = format!("{:x}", Sha256::digest(cmd.raw));
+    let revision = body["expectedRevision"].as_i64();
+    let page_revision = body["expectedPageRevision"].as_i64();
+    let resolution = body["resolution"].as_str();
+    let limit = body["limit"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .unwrap_or(MAX_RUN_CHUNK);
+    let record = body.get("record").map(Value::to_string);
+    let Ok(package) = std::str::from_utf8(cmd.raw) else {
+        return rejected(NotesError::InvalidRequest);
+    };
+    let (contract, mut params): (_, Vec<&(dyn ToSql + Sync)>) = match cmd.action {
+        BatchCreate => (
+            &sql::IMPORT_BATCH_CREATE,
+            vec![&actor, &package, &package_sha],
+        ),
+        BatchRun => (
+            &sql::IMPORT_BATCH_RUN,
+            vec![&actor, &batch, &revision, &limit],
+        ),
+        BatchCancel => (&sql::IMPORT_BATCH_CANCEL, vec![&actor, &batch, &revision]),
+        ItemCorrect => (
+            &sql::IMPORT_ITEM_CORRECT,
+            vec![&actor, &batch, &item, &revision, &record],
+        ),
+        ItemResolve => (
+            &sql::IMPORT_ITEM_RESOLVE,
+            vec![
+                &actor,
+                &batch,
+                &item,
+                &revision,
+                &resolution,
+                &page_revision,
+            ],
+        ),
+        _ => return rejected(NotesError::InvalidRequest),
+    };
+    let digest = request_digest(
+        contract.id,
+        &[
+            ("batch", batch.as_deref().unwrap_or_default()),
+            ("item", item.as_deref().unwrap_or_default()),
+            ("body", &package_sha),
+        ],
+    );
+    let env = envelope(user.user(), user.generation(), cmd.operation, &digest);
+    // Use a server-known UUID for correlation. Arbitrary HTTP headers stay out of audit rows.
+    params.push(&operation);
+    params.push(&digest);
+    params.push(&operation);
+    params.push(&cmd.ip);
+    factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            contract,
+            &params,
+            decode_required,
+        )
+        .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bounded_recoverable_packages_and_strict_corrections() {
+        let body = br#"{"targetMode":"quick_notes","items":[{},{"mailRefs":[]}]}"#;
+        assert!(validate(Action::BatchCreate, body).is_ok());
+        assert!(validate(
+            Action::BatchCreate,
+            br#"{"items":[],"items":[{}],"targetMode":"quick_notes"}"#
+        )
+        .is_err());
+        assert!(validate(Action::BatchCreate, &vec![b' '; IMPORT_BODY_LIMIT + 1]).is_err());
+        assert!(check_records(&vec![json!("x".repeat(256 * 1024 - 2)); 8]).is_ok());
+        assert!(check_records(&vec![json!("x".repeat(256 * 1024 - 2)); 9]).is_err());
+        assert!(check_records(&[json!("x".repeat(256 * 1024))]).is_err());
+        assert!(check_json(&json!({"a":["\0"]}), 1).is_err());
+        assert!(check_json(&json!({"\n":"x"}), 1).is_err());
+        assert!(check_correction(&json!({"sourceCreatedAt":"2024-02-29T12:00:00Z"})).is_ok());
+        assert!(check_correction(&json!({"sourceCreatedAt":"2023-02-29T12:00:00Z"})).is_err());
+        assert!(check_correction(&json!({"sourceModifiedAt":"2026-01-01 00:00:00Z"})).is_err());
+        assert!(validate(Action::BatchRun, br#"{"expectedRevision":1,"limit":51}"#).is_err());
+    }
+}

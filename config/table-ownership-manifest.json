@@ -2988,6 +2988,27 @@
       "rls_scope_column": "owner_user_id",
       "read_contracts": []
     },
+    "notes_import_batches": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
+    "notes_page_import_sources": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
+    "notes_import_items": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
     "notes_page_email_refs": {
       "owner": "notes",
       "security_class": "user_scoped",

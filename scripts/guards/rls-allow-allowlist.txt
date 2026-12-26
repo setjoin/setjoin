@@ -241,4 +241,7 @@ notes_notebooks	COVERED	rls_notes.pg	notes RLS allow: owner creates notebook as 
 notes_sections	COVERED	rls_notes.pg	notes RLS allow: owner creates section as setjoin_app	Legitimate owner section create through setjoin_app + FORCE RLS (V012).
 notes_pages	COVERED	rls_notes.pg	notes RLS allow: owner creates and reads page as setjoin_app	Legitimate owner page create/read through setjoin_app + FORCE RLS (V012).
 notes_operation_receipts	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads receipt as setjoin_app	Legitimate owner receipt write/read through setjoin_app + FORCE RLS (V012).
+notes_import_batches	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_import_batches	Owner isolation under setjoin_app with FORCE RLS (V021).
+notes_import_items	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_import_items	Owner isolation under setjoin_app with FORCE RLS (V021).
+notes_page_import_sources	COVERED	rls_notes.pg	notes RLS allow: owner writes and reads notes_page_import_sources	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS allow: owner attaches and reads mail ref as setjoin_app	Legitimate owner mail ref attach/read through setjoin_app + FORCE RLS (V015).

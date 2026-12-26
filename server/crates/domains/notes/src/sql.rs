@@ -409,6 +409,94 @@ pub const PAGE_MAIL_REF_DETACH: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const IMPORT_BATCH_CREATE: SqlContract = SqlContract {
+    id: "notes.import_batch_create",
+    domain: "notes",
+    sql: "SELECT notes_import_batch_create($1::bigint,$2::text::jsonb,$3::text,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_BATCHES_LIST: SqlContract = SqlContract {
+    id: "notes.import_batches_list",
+    domain: "notes",
+    sql: "SELECT notes_import_batches_list($1::bigint,$2::integer,$3::text::uuid)::text",
+    params: &[Type::INT8, Type::INT4, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_BATCH_GET: SqlContract = SqlContract {
+    id: "notes.import_batch_get",
+    domain: "notes",
+    sql: "SELECT notes_import_batch_get($1::bigint,$2::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_BATCH_RUN: SqlContract = SqlContract {
+    id: "notes.import_batch_run",
+    domain: "notes",
+    sql: "SELECT notes_import_batch_run($1::bigint,$2::text::uuid,$3::bigint,$4::integer,$5::text::uuid,$6::text,$7::text,$8::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::INT4, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_BATCH_CANCEL: SqlContract = SqlContract {
+    id: "notes.import_batch_cancel",
+    domain: "notes",
+    sql: "SELECT notes_import_batch_cancel($1::bigint,$2::text::uuid,$3::bigint,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_ITEMS_LIST: SqlContract = SqlContract {
+    id: "notes.import_items_list",
+    domain: "notes",
+    sql: "SELECT notes_import_items_list($1::bigint,$2::text::uuid,$3::text,$4::integer,$5::integer)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT4, Type::INT4],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_ITEM_CORRECT: SqlContract = SqlContract {
+    id: "notes.import_item_correct",
+    domain: "notes",
+    sql: "SELECT notes_import_item_correct($1::bigint,$2::text::uuid,$3::text::uuid,$4::bigint,$5::text::jsonb,$6::text::uuid,$7::text,$8::text,$9::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const IMPORT_ITEM_RESOLVE: SqlContract = SqlContract {
+    id: "notes.import_item_resolve",
+    domain: "notes",
+    sql: "SELECT notes_import_item_resolve($1::bigint,$2::text::uuid,$3::text::uuid,$4::bigint,$5::text,$6::bigint,$7::text::uuid,$8::text,$9::text,$10::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     FEATURE_ENABLED,
     APP_ENTITLED,
@@ -433,4 +521,12 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PAGE_GET_BY_MAIL,
     PAGE_MAIL_REF_ATTACH,
     PAGE_MAIL_REF_DETACH,
+    IMPORT_BATCH_CREATE,
+    IMPORT_BATCHES_LIST,
+    IMPORT_BATCH_GET,
+    IMPORT_BATCH_RUN,
+    IMPORT_BATCH_CANCEL,
+    IMPORT_ITEMS_LIST,
+    IMPORT_ITEM_CORRECT,
+    IMPORT_ITEM_RESOLVE,
 ];

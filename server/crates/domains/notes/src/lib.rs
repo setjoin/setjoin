@@ -4,7 +4,7 @@
 //! Foundation dependencies only. Identity is always the sealed verified
 //! principal; path ids name targets but never grant authority. All business
 //! writes commit through the PL/pgSQL reducers in `sql/reducers/notes_*.sql`
-//! (V012), which own authorization, audit, receipts and notifications in one
+//! (V012, V015 and V021), which own authorization, audit, receipts and notifications in one
 //! transaction. `feature.notes` stays OFF by default; callers gate admission
 //! with [`feature_enabled`] + [`app_entitled`] before any resource lookup.
 #![forbid(unsafe_code)]
@@ -12,6 +12,7 @@
 pub mod canonical;
 pub mod ink;
 pub mod onenote_import;
+pub mod outlook_import;
 #[cfg(test)]
 mod proptest_test;
 pub mod sql;
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 
 pub const FEATURE_KEY: &str = "feature.notes";
 /// Closed audit action catalogue mirrored by `notes_audit_actions()`.
-pub const AUDIT_ACTIONS: [&str; 14] = [
+pub const AUDIT_ACTIONS: [&str; 19] = [
     "notebook.create",
     "notebook.rename",
     "notebook.delete",
@@ -54,9 +55,14 @@ pub const AUDIT_ACTIONS: [&str; 14] = [
     "page.delete",
     "page.mail_ref_attach",
     "page.mail_ref_detach",
+    "import.batch_create",
+    "import.batch_run",
+    "import.batch_cancel",
+    "import.item_correct",
+    "import.item_resolve",
 ];
 /// Closed idempotency receipt operation kinds mirrored by the receipt CHECK.
-pub const OPERATION_KINDS: [&str; 15] = [
+pub const OPERATION_KINDS: [&str; 20] = [
     "notebook_create",
     "notebook_rename",
     "notebook_delete",
@@ -72,9 +78,14 @@ pub const OPERATION_KINDS: [&str; 15] = [
     "quick_page_from_mail",
     "page_mail_ref_attach",
     "page_mail_ref_detach",
+    "import_batch_create",
+    "import_batch_run",
+    "import_batch_cancel",
+    "import_item_correct",
+    "import_item_resolve",
 ];
 /// Closed receipt outcome vocabulary mirrored by the receipt CHECK.
-pub const RECEIPT_OUTCOMES: [&str; 11] = [
+pub const RECEIPT_OUTCOMES: [&str; 16] = [
     "created",
     "renamed",
     "deleted",
@@ -86,6 +97,11 @@ pub const RECEIPT_OUTCOMES: [&str; 11] = [
     "existing",
     "attached",
     "detached",
+    "staged",
+    "completed",
+    "completed_with_errors",
+    "resolved",
+    "cancelled",
 ];
 
 fn invalid() -> StatementFailure {

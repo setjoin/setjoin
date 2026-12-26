@@ -36,7 +36,7 @@ BEGIN
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   IF p_target_type IS NOT NULL
-     AND p_target_type NOT IN ('notebook', 'section', 'page') THEN
+     AND p_target_type NOT IN ('notebook', 'section', 'page', 'import_batch', 'import_item') THEN
     RAISE EXCEPTION 'invalid notes audit target type'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
@@ -64,7 +64,17 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.notes_audit_write(BIGINT, UUID, TEXT, TEXT, UUID, TEXT, UUID, TEXT, INET) FROM PUBLIC;
-GRANT CREATE ON SCHEMA public TO setjoin_worker;
-ALTER FUNCTION public.notes_audit_write(BIGINT, UUID, TEXT, TEXT, UUID, TEXT, UUID, TEXT, INET) OWNER TO setjoin_worker;
-REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+DO $ownership$
+DECLARE
+  v_had_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.notes_audit_write(BIGINT, UUID, TEXT, TEXT, UUID, TEXT, UUID, TEXT, INET) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$ownership$;
 GRANT EXECUTE ON FUNCTION public.notes_audit_write(BIGINT, UUID, TEXT, TEXT, UUID, TEXT, UUID, TEXT, INET) TO setjoin_app, setjoin_worker;

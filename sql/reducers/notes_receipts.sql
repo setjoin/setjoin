@@ -47,7 +47,16 @@ BEGIN
             HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
   END IF;
 
-  IF v_row.operation_kind IN ('notebook_create', 'notebook_rename') THEN
+  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
+                               'import_item_correct','import_item_resolve') THEN
+    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
+    v_out := jsonb_strip_nulls(jsonb_build_object(
+      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
+      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
+      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
+      'pageId', v_row.result_page_id
+    ));
+  ELSIF v_row.operation_kind IN ('notebook_create', 'notebook_rename') THEN
     SELECT n.title INTO v_title
       FROM public.notes_notebooks n
      WHERE n.id = v_row.result_notebook_id
