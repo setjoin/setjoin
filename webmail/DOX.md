@@ -1084,6 +1084,21 @@ The model needs no cloud connection. Live server writes, UI and device
 persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
 are pending. No Microsoft To Do sync is implemented or claimed.
 
+#### Microsoft To Do connector applicability (#1059)
+
+`src/lib/acceptance/todoConnectorApplicability.ts` is a pure synthetic check.
+It requires an approved isolated environment, matching eligible build, reviewer,
+approved test account, current consent, `Tasks.ReadWrite`, synthetic data,
+privacy and egress approval, and connectivity. Missing evidence stays pending.
+Revocation stops the check. Offline or blocked results keep local tasks and
+source mappings intact. Repeated pulls compare account, list and task IDs
+and flag duplicates or conflicting normalized statuses.
+
+The connector stays OFF and no result permits writeback. Live server, UI,
+second-device and cloud permission checks remain pending, including the
+isolated Microsoft To Do and Outlook Classic comparison using independent
+copies of the same sample for create, offline, update, revoke and repeat pulls.
+
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
