@@ -157,6 +157,16 @@ describe.each(["copy", "paste"] as const)("offline clipboard %s", (direction) =>
 		expect(check("<unknown>" + marker + "</unknown>")).toBeNull();
 	});
 
+	it("recognizes only HTML whitespace at tag boundaries", () => {
+		const check = transfer();
+		expect(check("<script>code</script\u00a0>trailing")).toBeNull();
+		expect(check("<style>code</style\u2003>hidden</style>visible")).toBe("visible");
+		expect(check("<b\u00a0title='x'>text</b>")).toBeNull();
+		for (const space of [" ", "\t", "\n", "\f", "\r"]) {
+			expect(check(`a<script${space}async>code</script${space}>b`)).toBe("ab");
+		}
+	});
+
 	it("returns only null for empty, malformed or entirely suppressed input", () => {
 		const check = transfer();
 		for (const value of [

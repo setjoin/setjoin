@@ -10,6 +10,7 @@ const device = /^(?:con|prn|aux|nul|clock\$|conin\$|conout\$|com[0-9]|lpt[0-9]) 
 const executable = new Set(
 	[
 		"bat cmd com cpl dll drv exe hta inf ins isp lnk msc msi msp mst ocx pif reg scf scr sys url",
+		"chm diagcab library-ms search-ms searchconnector-ms xll",
 		"appinstaller appx appxbundle msix msixbundle application gadget settingcontent-ms",
 		"js jse mjs cjs ps1 ps1xml ps2 ps2xml psd1 psm1 psc1 psc2 sct vb vbe vbs ws wsc wsf wsh",
 		"apk app appimage bin deb desktop dmg img iso jar jnlp mpkg pkg rpm run vhd vhdx workflow",

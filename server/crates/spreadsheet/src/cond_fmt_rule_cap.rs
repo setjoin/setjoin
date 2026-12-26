@@ -307,7 +307,10 @@ fn check_formula(formula: &str, sheets: &HashSet<String>) -> Result<()> {
     }
     LimitProfile::EXCEL_LTSC_2024
         .check_formula(formula)
-        .map_err(|_| blocked())
+        .map_err(|error| match Error::from(error) {
+            limit @ Error::LimitExceeded(_) => limit,
+            _ => blocked(),
+        })
 }
 
 #[cfg(test)]
@@ -671,8 +674,13 @@ mod tests {
             cap.check_sheet(&book, 0, &[expression(1, &format!("{max}%"))?]),
             Err(Error::LimitExceeded(_))
         ));
+        let at_limit = format!("SUM({}1)", "1,".repeat(254));
+        cap.check_sheet(&book, 0, &[expression(1, &at_limit)?])?;
         let many = format!("SUM({}1)", "1,".repeat(255));
-        assert!(cap.check_sheet(&book, 0, &[expression(1, &many)?]).is_err());
+        assert!(matches!(
+            cap.check_sheet(&book, 0, &[expression(1, &many)?]),
+            Err(Error::LimitExceeded(_))
+        ));
         Ok(())
     }
 }

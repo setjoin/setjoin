@@ -14,6 +14,7 @@ pub mod exchange_extensions;
 pub mod exchange_idle_bridge;
 pub mod expunge_batch_guard;
 pub mod expunge_vanished_plan;
+pub mod fetch_body_budget_guard;
 mod folders;
 mod hooks;
 pub mod id_command_guard;

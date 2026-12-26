@@ -84,7 +84,14 @@ impl DsnPolicyGate {
             && (sender.len() > 254
                 || sender.starts_with('<')
                 || sender.trim_ascii() != sender
-                || LoopBreaker::default().check(&[], sender).is_err())
+                || LoopBreaker::default().check(&[], sender).is_err()
+                || !sender.split_once('@').is_some_and(|(_, domain)| {
+                    // LoopBreaker enforces DNS label syntax. As in smime_policy_guard,
+                    // use reqwest's url::Host parser to exclude IPs and invalid A-labels.
+                    domain.contains('.')
+                        && reqwest::Url::parse(&format!("https://{domain}"))
+                            .is_ok_and(|url| url.domain().is_some())
+                }))
         {
             return Err(Error::InvalidSender);
         }
@@ -268,6 +275,33 @@ mod tests {
                 Err(Error::InvalidSender)
             );
         }
+    }
+
+    #[test]
+    fn sender_requires_a_multilabel_dns_name_even_when_suppressed() {
+        let gate = DsnPolicyGate::default();
+        for original_sender in [
+            "a@127.0.0.1",
+            "a@127.1",
+            "a@0177.0.0.1",
+            "a@0x7f.0x1",
+            "a@2130706433",
+            "a@localhost",
+            "a@xn--a.test",
+        ] {
+            let context = Context {
+                original_sender,
+                ..FAILURE
+            };
+            for rcpt in ["", "NOTIFY=NEVER"] {
+                assert_eq!(gate.evaluate(context, "", rcpt), Err(Error::InvalidSender));
+            }
+        }
+        let context = Context {
+            original_sender: "A@123.Example.test",
+            ..FAILURE
+        };
+        assert_eq!(gate.evaluate(context, "RET=FULL", ""), Ok(Receipt::Full));
     }
 
     #[test]
