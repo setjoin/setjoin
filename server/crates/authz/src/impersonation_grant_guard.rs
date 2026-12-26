@@ -304,6 +304,7 @@ impl Grant {
         validate_ttl(self.ttl_secs, max_ttl_secs)
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         binding: Binding,

@@ -44,10 +44,6 @@ impl fmt::Display for FilenameError {
 
 impl std::error::Error for FilenameError {}
 
-/// Supply the unique, unfolded values of Content-Disposition and Content-Type
-/// for one part. Reject duplicate header fields upstream. A missing field is
-/// distinct from a malformed one. Every supplied filename or name must agree
-/// exactly after RFC 2231 assembly and legacy RFC 2047 decoding.
 fn rfc2231_param_flags(field: &[u8]) -> (bool, bool) {
     let (mut ext_filename, mut ext_name) = (false, false);
     let mut in_quotes = false;
@@ -75,6 +71,10 @@ fn rfc2231_param_flags(field: &[u8]) -> (bool, bool) {
     (ext_filename, ext_name)
 }
 
+/// Supply the unique, unfolded values of Content-Disposition and Content-Type
+/// for one part. Reject duplicate header fields upstream. A missing field is
+/// distinct from a malformed one. Every supplied filename or name must agree
+/// exactly after RFC 2231 assembly and legacy RFC 2047 decoding.
 pub fn attachment_filename(
     content_disposition: Option<&[u8]>,
     content_type: Option<&[u8]>,
@@ -552,12 +552,15 @@ mod tests {
         for field in [
             "attachment; filename*0*=utf-8''a.pdf%2E; filename*1*=ExE",
             "attachment; filename=\"=?utf-8?Q?a.pdf?= =?utf-8?Q?=2Eexe?=\"",
-            "attachment; filename*=UTF-8''%3D%3FUTF-8%3FB%3Fc2V0dXAuZXhl%3F%3D",
             "attachment; filename=invoice.pdf.htm",
             "attachment; filename=invoice.pdf.chm",
         ] {
-            assert!(disposition(field).is_err());
+            assert_eq!(disposition(field), Err(FilenameError::DisguisedExecutable));
         }
+        assert_eq!(
+            disposition("attachment; filename*=UTF-8''%3D%3FUTF-8%3FB%3Fc2V0dXAuZXhl%3F%3D"),
+            Err(FilenameError::UnsafeName)
+        );
     }
 
     #[test]
