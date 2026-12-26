@@ -24,6 +24,7 @@ pub mod admin_identity_input;
 pub mod assist;
 pub mod attachment;
 pub mod autodiscover_handler;
+pub mod autodiscover_mobileconfig_adapter;
 pub mod blobs;
 pub mod booking_mail;
 pub mod caldav;
