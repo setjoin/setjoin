@@ -1,0 +1,187 @@
+import { cleanup, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setLocale } from '$lib/i18n';
+import * as login from '$lib/offline/mailLogin';
+import { authGeneration, user } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { renderAsUser, resetStores } from '$lib/test-utils';
+import Page from './+page.svelte';
+
+const member = { userId: 1, accountType: 'member', email: 'member@example.test' } as const;
+const panel = () => screen.getByRole('region', { name: 'ApplicationImpersonation scopes' });
+
+function expectDenied() {
+	expect(screen.queryByRole('region')).toBeNull();
+	expect(screen.queryByRole('link')).toBeNull();
+	expect(screen.getByRole('alert')).toHaveTextContent('You cannot access these settings with this account.');
+	const status = screen.getByRole('status');
+	expect(status).toHaveAttribute('aria-busy', 'false');
+	expect(status).toBeEmptyDOMElement();
+}
+
+beforeEach(() => {
+	resetStores();
+	sessionResolved.set(true);
+	vi.spyOn(globalThis, 'fetch');
+});
+
+afterEach(() => {
+	cleanup();
+	vi.restoreAllMocks();
+	resetStores();
+	sessionResolved.set(false);
+	authGeneration.set(0);
+	setLocale('en');
+});
+
+describe('/settings/impersonation-policy', () => {
+	it('keeps the heading and live regions mounted through discovery and Mail withdrawal', async () => {
+		sessionResolved.set(false);
+		const { container } = await renderAsUser(Page, {}, member);
+		const heading = screen.getByRole('heading', { level: 1 });
+		const status = screen.getByRole('status');
+		const alert = screen.getByRole('alert');
+		expect(heading).toHaveTextContent('Exchange impersonation policy');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		expect(status).toHaveAttribute('aria-busy', 'true');
+		expect(status).toHaveTextContent('Loading...');
+		expect(alert).toHaveAttribute('aria-atomic', 'true');
+		expect(alert).toBeEmptyDOMElement();
+		expect(container.querySelector('[aria-hidden="true"] .sj-skeleton')).toBeVisible();
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+
+		sessionResolved.set(true);
+		await tick();
+		const previous = panel();
+		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveAttribute('aria-busy', 'false');
+		expect(status).toBeEmptyDOMElement();
+		expect(screen.getAllByRole('alert')).toContain(alert);
+		expect(alert).toBeEmptyDOMElement();
+		expect(container.querySelector('.sj-skeleton')).toBeNull();
+
+		jmapSession.update(session => session && {
+			...session, effectiveCapabilities: { apps: { mail: false }, features: {} }
+		});
+		await tick();
+		expect(previous).not.toBeInTheDocument();
+		expectDenied();
+		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
+		expect(screen.getByRole('status')).toBe(status);
+		expect(screen.getByRole('alert')).toBe(alert);
+		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it.each(['signed out', 'guest account', 'guest session', 'missing capabilities'])(
+		'withholds the panel and settings link when discovery resolves for %s', async mode => {
+			sessionResolved.set(false);
+			await renderAsUser(Page, {}, {
+				...member, accountType: mode === 'guest account' ? 'guest' : 'member'
+			}, mode === 'missing capabilities' ? { effectiveCapabilities: undefined } : {
+				isGuest: mode === 'guest session'
+			});
+			const alert = screen.getByRole('alert');
+			if (mode === 'signed out') user.set(null);
+			sessionResolved.set(true);
+			await tick();
+			expectDenied();
+			expect(screen.getByRole('alert')).toBe(alert);
+			expect(globalThis.fetch).not.toHaveBeenCalled();
+		}
+	);
+
+	it('shows unavailable scopes without fetching data or offering revocation', async () => {
+		const { container } = await renderAsUser(Page, {}, member);
+		expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings');
+		expect(within(panel()).getByRole('alert')).toHaveTextContent('Impersonation scopes are unavailable.');
+		expect(container.querySelector('button, input, select, textarea, form, ul')).toBeNull();
+		expect(container).not.toHaveTextContent('No impersonation scopes are configured.');
+		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it('remounts the panel on account, authentication and discovery changes', async () => {
+		const { authUser } = await renderAsUser(Page, {}, member);
+		for (const change of [
+			() => user.set({ ...authUser, userId: 2 }),
+			() => authGeneration.update(value => value + 1),
+			() => jmapSession.update(session => session && { ...session })
+		]) {
+			const previous = panel();
+			change();
+			await tick();
+			expect(previous).not.toBeInTheDocument();
+			expect(panel()).toBeVisible();
+		}
+	});
+
+	it('ignores the previous login ending and revokes the current login before discovery updates', async () => {
+		const previous = new AbortController();
+		const current = new AbortController();
+		const signal = vi.spyOn(login, 'mailLoginSignal').mockReturnValue(previous.signal);
+		sessionResolved.set(false);
+		const { authUser } = await renderAsUser(Page, {}, member);
+		const status = screen.getByRole('status');
+		const alert = screen.getByRole('alert');
+		sessionResolved.set(true);
+		await tick();
+		const first = panel();
+		signal.mockReturnValue(current.signal);
+		user.set({ ...authUser, userId: 2 });
+		await tick();
+		const active = panel();
+		expect(active).not.toBe(first);
+		previous.abort();
+		await tick();
+		expect(panel()).toBe(active);
+		current.abort();
+		await tick();
+		expect(active).not.toBeInTheDocument();
+		expectDenied();
+		expect(screen.getByRole('status')).toBe(status);
+		expect(screen.getByRole('alert')).toBe(alert);
+	});
+
+	it('rejects an already aborted login and recovers with a fresh owner', async () => {
+		const expired = new AbortController();
+		expired.abort();
+		const signal = vi.spyOn(login, 'mailLoginSignal').mockReturnValue(expired.signal);
+		await renderAsUser(Page, {}, member);
+		expectDenied();
+		const alert = screen.getByRole('alert');
+		signal.mockReturnValue(new AbortController().signal);
+		authGeneration.update(value => value + 1);
+		await tick();
+		expect(panel()).toBeVisible();
+		expect(screen.getAllByRole('alert')).toContain(alert);
+		expect(alert).toBeEmptyDOMElement();
+	});
+
+	it('translates the policy and both alerts in place', async () => {
+		await renderAsUser(Page, {}, member);
+		const original = panel();
+		const unavailable = within(original).getByRole('alert');
+		for (const [language, title, settings, message] of [
+			['zh', 'Exchange 模拟访问策略', '设置', '无法获取模拟访问作用域。'],
+			['de', 'Exchange-Richtlinie für den Identitätswechsel', 'Einstellungen', 'Die Geltungsbereiche sind nicht verfügbar.']
+		] as const) {
+			setLocale(language);
+			await tick();
+			expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(title);
+			expect(screen.getByRole('link', { name: settings })).toHaveAttribute('href', '/settings');
+			expect(screen.getByRole('region')).toBe(original);
+			expect(within(original).getByRole('alert')).toBe(unavailable);
+			expect(unavailable).toHaveTextContent(message);
+		}
+		user.set(null);
+		await tick();
+		const alert = screen.getByRole('alert');
+		expect(alert).toHaveTextContent('Sie können mit diesem Konto nicht auf diese Einstellungen zugreifen.');
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('alert')).toBe(alert);
+		expect(alert).toHaveTextContent('您无法使用此账户访问这些设置。');
+	});
+});

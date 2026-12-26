@@ -17,6 +17,7 @@ pub mod delegate_acl;
 pub mod delegate_booking_audit;
 pub mod freebusy_sharing_policy;
 pub mod http;
+pub mod ical_uid_dedup;
 mod ical_wire;
 pub mod imip;
 pub mod meeting_series_exceptions;

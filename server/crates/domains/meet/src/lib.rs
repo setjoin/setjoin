@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod caption_redact_guard;
+pub mod dial_in_pstn_policy;
 pub mod http;
 pub mod live_caption_policy;
 pub mod livekit;

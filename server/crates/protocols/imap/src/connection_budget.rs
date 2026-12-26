@@ -149,6 +149,11 @@ impl ConnectionBudget {
     /// Take global and IP slots together. Supply the transport peer without
     /// its port. IPv4 and its IPv4-mapped IPv6 representation share a cap.
     pub fn open(&mut self, peer: IpAddr, now: Duration) -> Result<ConnectionId, Error> {
+        let expires_at = now
+            .checked_add(self.policy.unauthenticated_timeout)
+            .ok_or(Error::Overflow)?;
+        let id = ConnectionId(self.last_id.checked_add(1).ok_or(Error::Overflow)?);
+        let credit = self.policy.burst_credit()?;
         self.observe(now)?;
         let peer = peer.to_canonical();
         if peer.is_unspecified()
@@ -163,10 +168,6 @@ impl ConnectionBudget {
         if self.connections.values().filter(|c| c.peer == peer).count() >= self.policy.max_per_ip {
             return Err(Error::IpLimit);
         }
-        let expires_at = now
-            .checked_add(self.policy.unauthenticated_timeout)
-            .ok_or(Error::Overflow)?;
-        let id = ConnectionId(self.last_id.checked_add(1).ok_or(Error::Overflow)?);
         self.connections
             .try_reserve(1)
             .map_err(|_| Error::Capacity)?;
@@ -177,7 +178,7 @@ impl ConnectionBudget {
                 user: None,
                 expires_at,
                 last_charge: now,
-                credit: self.policy.burst_credit()?,
+                credit,
                 remaining_bytes: self.policy.max_session_literal_bytes,
             },
         );
@@ -207,6 +208,9 @@ impl ConnectionBudget {
         user: i64,
         now: Duration,
     ) -> Result<(), Error> {
+        let expires_at = now
+            .checked_add(self.policy.idle_timeout)
+            .ok_or(Error::Overflow)?;
         if self.live(id, now)?.user.is_some() {
             return Err(Error::AlreadyAuthenticated);
         }
@@ -223,9 +227,7 @@ impl ConnectionBudget {
             return Err(Error::UserLimit);
         }
         let connection = self.connections.get_mut(&id).ok_or(Error::Closed)?;
-        connection.expires_at = now
-            .checked_add(self.policy.idle_timeout)
-            .ok_or(Error::Overflow)?;
+        connection.expires_at = expires_at;
         connection.user = Some(user);
         Ok(())
     }
@@ -240,18 +242,23 @@ impl ConnectionBudget {
         literal: Option<u64>,
     ) -> Result<(), Error> {
         let policy = self.policy;
+        // Pre-auth commands keep the absolute login deadline. Only a bound
+        // connection needs a representable renewal before live observes now.
+        let expires_at = self
+            .connections
+            .get(&id)
+            .and_then(|c| c.user)
+            .map(|_| now.checked_add(policy.idle_timeout).ok_or(Error::Overflow))
+            .transpose()?;
         let connection = self.live(id, now)?;
         connection.charge(policy, now)?;
-        if connection.user.is_none() {
+        let Some(expires_at) = expires_at else {
             return if literal.is_some() {
                 Err(Error::AuthenticationRequired)
             } else {
                 Ok(())
             };
-        }
-        let expires_at = now
-            .checked_add(policy.idle_timeout)
-            .ok_or(Error::Overflow)?;
+        };
         if let Some(bytes) = literal {
             if !(1..=policy.max_literal_bytes).contains(&bytes) {
                 return Err(Error::InvalidLiteral);
@@ -537,6 +544,22 @@ mod tests {
             Err(Error::Expired)
         );
         assert!(!budget.release(id));
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_overflow_leaves_clock_and_command_credit_unchanged() -> Result<(), Error> {
+        let mut budget = ConnectionBudget::new(POLICY)?;
+        assert_eq!(budget.open(A, Duration::MAX), Err(Error::Overflow));
+        let start = Duration::MAX - POLICY.idle_timeout;
+        let later = start + Duration::from_nanos(1);
+        let id = budget.open(A, start)?;
+        assert_eq!(budget.authenticate(id, 7, later), Err(Error::Overflow));
+        budget.authenticate(id, 7, start)?;
+        assert_eq!(budget.command(id, later, Some(10)), Err(Error::Overflow));
+        budget.command(id, start, Some(10))?;
+        budget.command(id, start, Some(5))?;
+        assert_eq!(budget.command(id, start, None), Err(Error::CommandRate));
         Ok(())
     }
 

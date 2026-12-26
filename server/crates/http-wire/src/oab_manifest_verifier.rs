@@ -316,7 +316,10 @@ impl<'a> Xml<'a> {
 }
 
 fn number(raw: &str) -> Result<u32, Error> {
-    if raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if !(1..=10).contains(&raw.len())
+        || (raw.len() > 1 && raw.starts_with('0'))
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(Error::InvalidNumber);
     }
     raw.parse().map_err(|_| Error::InvalidNumber)
@@ -542,6 +545,24 @@ mod tests {
             assert!(verify(&doc.replace("full.lzx", bad)).is_err(), "{bad}");
         }
         assert!(verify(&doc.replace("3.binpatch", "FULL.LZX")).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_padded_manifest_numbers() {
+        let doc = xml(3, 48, &[3]);
+        for (field, padded) in [
+            (r#"ver="32""#, r#"ver="032""#),
+            (r#"seq="3""#, r#"seq="03""#),
+            ("size='48'", "size='048'"),
+            ("uncompressedsize='16'", "uncompressedsize='016'"),
+        ] {
+            assert_eq!(
+                verify(&doc.replace(field, padded)).unwrap_err(),
+                Error::InvalidNumber
+            );
+        }
+        assert_eq!(number("0"), Ok(0));
+        assert_eq!(number("00"), Err(Error::InvalidNumber));
     }
 
     #[test]

@@ -221,7 +221,7 @@ impl<'dns, F: FnMut(&str) -> &'dns [IpAddr]> Scope<'_, F> {
         }
         let (scheme, rest) = raw.split_once("://").ok_or(InvalidUrl)?;
         let slash = rest.find('/').ok_or(InvalidUrl)?;
-        let (authority, tail) = rest.split_at(slash);
+        let (authority, tail) = rest.split_at_checked(slash).ok_or(InvalidUrl)?;
         let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
         if !scheme.eq_ignore_ascii_case("https")
             || !tail
@@ -591,7 +591,7 @@ impl<'a> Xml<'a> {
     fn field(&mut self, name: &str) -> Result<String, Error> {
         self.tag(name)?;
         let end = self.0.find('<').ok_or(InvalidXml)?;
-        let (text, rest) = self.0.split_at(end);
+        let (text, rest) = self.0.split_at_checked(end).ok_or(InvalidXml)?;
         self.0 = rest;
         self.tag(&format!("/{name}"))?;
         unescape(text)
@@ -985,6 +985,17 @@ mod tests {
             ),
             Err(OutOfScope)
         );
+    }
+
+    #[test]
+    fn multibyte_text_preserves_url_and_xml_delimiter_boundaries() {
+        for url in ["https://例.example.org/", "https://例.example.org"] {
+            assert_eq!(single(url, Reply::Json(JSON_EWS)), Err(InvalidUrl));
+        }
+        let mut xml = Xml("<Name>研发</Name><Next>");
+        assert_eq!(xml.field("Name").as_deref(), Ok("研发"));
+        assert_eq!(xml.0, "<Next>");
+        assert_eq!(Xml("<Name>研发").field("Name"), Err(InvalidXml));
     }
 
     #[test]
