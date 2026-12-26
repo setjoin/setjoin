@@ -100,14 +100,25 @@ fn dns_name(host: &str) -> bool {
 
 // Typed references are excluded before resolution. Also omit labels from
 // explicit mail links pasted into otherwise ordinary text.
-fn mail_target(url: &str) -> bool {
+fn mail_target(raw: &str) -> bool {
+    // Ignore CommonMark wrappers and titles only for privacy classification.
+    // Angle-bracketed destinations can themselves contain spaces.
+    let raw = raw.trim();
+    let url = if let Some(inner) = raw.strip_prefix('<') {
+        inner.split_once('>').map_or(inner, |(url, _)| url)
+    } else {
+        raw.split_whitespace().next().unwrap_or_default()
+    };
     url.split([':', '/', '?', '=', '#', '&']).any(|part| {
         part.eq_ignore_ascii_case("mail-refs")
             || part.eq_ignore_ascii_case("by-mail")
             || part.eq_ignore_ascii_case("EmailReference")
     }) || url
-        .get(.."setjoin://mail/".len())
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("setjoin://mail/"))
+        .split_at_checked("setjoin://mail".len())
+        .is_some_and(|(prefix, suffix)| {
+            prefix.eq_ignore_ascii_case("setjoin://mail")
+                && (suffix.is_empty() || suffix.starts_with(['/', '?', '#']))
+        })
 }
 
 // Validate the original spelling. Stripping controls, unescaping entities or
@@ -124,12 +135,13 @@ fn safe_destination(url: &str, image: bool) -> bool {
         let Some(address) = rest.strip_prefix("//") else {
             return false;
         };
-        let (host, tail) = address.split_once(['/', '?', '#']).unwrap_or((address, ""));
+        let location = address.split_once(['?', '#']).map_or(address, |(s, _)| s);
+        let (host, path) = location.split_once('/').unwrap_or((location, ""));
         return dns_name(host)
-            && tail
+            && address
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/-._~?=#".contains(&b))
-            && !tail.split('/').any(|part| matches!(part, "." | ".."));
+            && !path.split('/').any(|part| matches!(part, "." | ".."));
     }
     if image || !scheme.eq_ignore_ascii_case("mailto") {
         return false;
@@ -245,7 +257,7 @@ impl Export {
     }
 
     fn link(&mut self, label: &str, url: &str, image: bool) -> Result<(), NotesError> {
-        if mail_target(url.trim()) {
+        if mail_target(url) {
             return Ok(());
         }
         if !safe_destination(url, image) || label.contains(['\r', '\n', '\u{2028}', '\u{2029}']) {
@@ -290,7 +302,15 @@ impl Export {
                 input = rest;
                 continue;
             };
-            let end = after.find(['[', ']']).unwrap_or(after.len());
+            // A backslash can escape a bracket or another backslash.
+            let mut escaped = false;
+            let end = after
+                .find(|c| {
+                    let delimiter = !escaped && matches!(c, '[' | ']');
+                    escaped = !escaped && c == '\\';
+                    delimiter
+                })
+                .unwrap_or(after.len());
             let (label, rest) = after
                 .split_at_checked(end)
                 .ok_or(NotesError::InvalidDocument)?;
@@ -427,6 +447,8 @@ mod tests {
             render("![x](mailto:a@example.org)", Format::Markdown).unwrap(),
             "x"
         );
+        let query = "[x](https://example.org?next=/../#section)";
+        assert_eq!(render(query, Format::Markdown).unwrap(), query);
     }
 
     #[test]
@@ -447,6 +469,13 @@ mod tests {
             "https://example.org/\"x",
             "https://example.org/&quot;",
             "https://example.org/\u{2066}",
+            "https://example.org/docs/..?a=1",
+            "https://example.org/docs/..#top",
+            "https://example.org/..#x",
+            "https://example.org/docs/.?q=1",
+            "https://example.org/docs?bad=%",
+            r#"<https://example.org/docs> "title""#,
+            "setjoin://mailbox",
             "mailto:bad",
             "mailto:a@example.org?bcc=b@example.org",
             "mailto:a@example.org%0A",
@@ -475,6 +504,42 @@ mod tests {
                 render("[ref][id]\n[id]:\n  EmailReference:private", format),
                 Err(NotesError::InvalidDocument)
             );
+        }
+    }
+
+    #[test]
+    fn private_destinations_with_wrappers_titles_or_suffixes_omit_labels() {
+        for target in [
+            "<EmailReference:id>",
+            "<setjoin://mail/id>",
+            "setjoin://mail",
+            "setjoin://mail?id=1",
+            "setjoin://mail#1",
+            r#"https://example.org/api/notes/page/mail-refs "title""#,
+            "  <https://example.org/api/notes/by-mail>\t'title'  ",
+            "<https://example.org/a b/mail-refs>",
+            "https://example.org/api/notes/page/mail-refs (title)",
+        ] {
+            let raw = format!("a[subject]({target})![name]({target})b");
+            assert_eq!(render(&raw, Format::Markdown).unwrap(), "ab", "{target:?}");
+            assert_eq!(
+                render(&raw, Format::Html).unwrap(),
+                "<p>ab</p>",
+                "{target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn escaped_brackets_do_not_hide_reference_definitions() {
+        for raw in [
+            r"[a\]b]: EmailReference:private",
+            r"[a\\\]b]: EmailReference:private",
+            r"[a\\]: EmailReference:private",
+        ] {
+            for format in [Format::Markdown, Format::Html] {
+                assert_eq!(render(raw, format), Err(NotesError::InvalidDocument));
+            }
         }
     }
 
