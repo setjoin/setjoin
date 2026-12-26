@@ -157,6 +157,7 @@ pub mod mail_merge;
 pub mod mail_merge_eval;
 pub mod mail_merge_sanitizer;
 mod model;
+pub mod numbering_depth_cap;
 pub mod numbering_list_plan;
 mod package;
 pub mod pagination;
