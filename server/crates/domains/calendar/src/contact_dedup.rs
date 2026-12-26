@@ -77,12 +77,15 @@ pub struct DuplicateCluster<'a> {
 }
 
 fn email_key(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
     let value = value.trim();
     let (local, domain) = value.split_once('@')?;
     if local.is_empty()
         || domain.is_empty()
         || domain.contains('@')
-        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        || value.chars().any(char::is_whitespace)
     {
         return None;
     }
@@ -109,6 +112,9 @@ fn phone_key(value: &str) -> Option<String> {
 }
 
 fn name_key(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
     let name = value.split_whitespace().collect::<Vec<_>>().join(" ");
     name.chars()
         .any(char::is_alphanumeric)
@@ -289,7 +295,7 @@ mod tests {
             &["TEL:+1 (202) 555-0100", "+12025550100"],
         );
         let b = card(
-            "ZOË\tMARTIN",
+            "ZOË\u{a0}MARTIN",
             &["b@example.org", "ada@example.org"],
             &["1202.555.0100"],
         );
@@ -308,11 +314,22 @@ mod tests {
         );
         assert_eq!(
             cluster.preview.full_names,
-            BTreeSet::from(["  Zoë  Martin ", "ZOË\tMARTIN"])
+            BTreeSet::from(["  Zoë  Martin ", "ZOË\u{a0}MARTIN"])
         );
         assert_eq!(cluster.preview.emails.len(), 4);
         assert_eq!(cluster.preview.phones.len(), 3);
         assert_eq!((&a, &b), (&before.0, &before.1));
+    }
+
+    #[test]
+    fn controls_cannot_be_trimmed_or_collapsed_into_match_keys() {
+        for c in ['\t', '\r', '\n', '\0', '\u{85}'] {
+            assert_eq!(email_key(&format!("{c}ada@example.org")), None);
+            assert_eq!(email_key(&format!("ada@example.org{c}")), None);
+            assert_eq!(name_key(&format!("{c}Ada")), None);
+            assert_eq!(name_key(&format!("Ada{c}")), None);
+            assert_eq!(name_key(&format!("Ada{c}Lovelace")), None);
+        }
     }
 
     #[test]
