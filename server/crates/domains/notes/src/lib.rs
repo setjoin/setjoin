@@ -41,6 +41,7 @@ pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
 pub mod section_export_plan;
+pub mod section_move_acl_guard;
 pub mod section_move_guard;
 pub mod section_password_lock;
 pub mod section_template_safe_guard;
