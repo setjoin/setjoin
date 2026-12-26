@@ -1,6 +1,7 @@
 //! Outlook Autodiscover POX and SOAP 1.1 wire documents. The caller must
 //! authorize the mailbox and supply trusted service settings before replying.
 //! Callers making connections must also check resolved addresses and redirects.
+#![forbid(unsafe_code)]
 
 use crate::{query::decode_query_component, xml_escape};
 
@@ -234,7 +235,7 @@ fn dns_name(name: &str) -> bool {
             .strip_prefix("0x")
             .or_else(|| tld.strip_prefix("0X"))
             .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
-        || ["localhost", "internal", "local"]
+        || ["localhost", "localdomain", "internal", "local"]
             .iter()
             .any(|suffix| tld.eq_ignore_ascii_case(suffix))
     {
@@ -715,6 +716,7 @@ mod tests {
             "localhost",
             "metadata",
             "mail.LocalHost",
+            "mail.LocalDomain",
             "metadata.google.internal",
             "mail.LOCAL",
             "mail.123",

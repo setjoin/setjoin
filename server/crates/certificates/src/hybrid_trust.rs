@@ -230,9 +230,10 @@ fn strong_signature(algorithm: &AlgorithmIdentifier<'_>) -> bool {
             ids::OID_NIST_HASH_SHA512,
         ];
         return pss.trailer_field() == 1
+            && pss.salt_length() > 0
             && hashes.contains(pss.hash_algorithm_oid())
             && pss.mask_gen_algorithm().is_ok_and(|mgf| {
-                mgf.mgf == oid! {1.2.840.113549.1.1.8} && hashes.contains(&mgf.hash)
+                mgf.mgf == oid! {1.2.840.113549.1.1.8} && mgf.hash == *pss.hash_algorithm_oid()
             });
     }
     [
@@ -572,7 +573,16 @@ mod tests {
         let hash = [b"\xa0\x0f".as_slice(), &sha256].concat();
         let mgf = seq(&[&id("1.2.840.113549.1.1.8"), &sha256]);
         let mask = [b"\xa1\x1c".as_slice(), &mgf].concat();
-        for params in [seq(&[]), seq(&[&hash]), seq(&[&mask])] {
+        let sha384 = seq(&[&id("2.16.840.1.101.3.4.2.2"), b"\x05\x00"]);
+        let other_hash = [b"\xa0\x0f".as_slice(), &sha384].concat();
+        let zero_salt = b"\xa2\x03\x02\x01\x00";
+        for params in [
+            seq(&[]),
+            seq(&[&hash]),
+            seq(&[&mask]),
+            seq(&[&other_hash, &mask]),
+            seq(&[&hash, &mask, zero_salt]),
+        ] {
             assert_eq!(
                 profile(&spki, &seq(&[&pss, &params])),
                 Err(TrustError::WeakOrUnsupportedSignature)

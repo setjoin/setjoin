@@ -146,7 +146,7 @@ fn validate_blocks(
             let patch = word(&mut input)?;
             let target = word(&mut input)?;
             let source = word(&mut input)?;
-            if source > MAX_BLOCK_BYTES {
+            if source > block_max || patch > block_max {
                 return Err(Error::InvalidBlock);
             }
             *left = left.checked_sub(source).ok_or(Error::InvalidSize)?;
@@ -450,6 +450,18 @@ mod tests {
             file_size(MAX_FILE_BYTES as usize + 1),
             Err(Error::LimitExceeded)
         );
+    }
+
+    #[test]
+    fn patch_source_and_encoded_sizes_obey_the_declared_block_max() {
+        let patch = |source, encoded| {
+            let mut bytes = words(&[3, 2, 12, source, 12, 11, 22, encoded, 12, source, 0]);
+            bytes.resize(bytes.len() + encoded as usize, 0);
+            parse_diff_header(&bytes)
+        };
+        assert!(patch(12, 12).is_ok());
+        assert_eq!(patch(13, 12), Err(Error::InvalidBlock));
+        assert_eq!(patch(12, 13), Err(Error::InvalidBlock));
     }
 
     #[test]
