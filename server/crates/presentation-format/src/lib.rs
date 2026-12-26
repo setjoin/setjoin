@@ -96,6 +96,7 @@ mod complex_transition_tests;
 pub mod courseware;
 pub mod deck_playback_facade;
 mod document;
+pub mod embedded_media_guard;
 pub mod master_layout;
 mod master_package;
 pub mod master_theme;
