@@ -216,6 +216,39 @@ BEGIN
   FOR v_func IN
     SELECT to_regprocedure(signature)
       FROM (VALUES
+        -- V017 worker-only mail functions.
+        ('public.mail_external_ndr(bigint,text)'),
+        ('public.mail_submission_held(bigint,bigint,timestamptz)'),
+        ('public.mail_approval_evidence_guard()'),
+        ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'),
+        ('public.mail_grant_instance_guard()'),
+        ('public.mail_policy_write_guard()'),
+        ('public.scheduled_send_write_guard()'),
+        ('public.mail_delegation_admin_allowed(bigint,bigint)'),
+        ('public.mail_delegation_get(bigint,bigint)'),
+        ('public.mail_delegation_policy_set(bigint,bigint,text,text)'),
+        ('public.mail_delegation_admin_grant(bigint,bigint,text,text,text)'),
+        ('public.mail_delegation_admin_revoke(bigint,bigint,bigint,text)'),
+        ('public.mail_attachment_readable(text,bigint,bigint)'),
+        ('public.mail_source_fingerprint(bigint,bigint,timestamptz,text)'),
+        ('public.mail_source_fingerprint(bigint,bigint,timestamptz)'),
+        ('public.mail_policy_fingerprint(bigint)'),
+        ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'),
+        ('public.mail_render_wire(text,jsonb)'),
+        ('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'),
+        ('public.deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz)'),
+        ('public.mail_outbound_evaluate(bigint,bigint,jsonb,text)'),
+        ('public.mail_sent_finalize(bigint,bigint,jsonb,timestamptz)'),
+        ('public.mail_inline_stage(bigint,bigint,jsonb,boolean)'),
+        ('public.mail_inline_prepare(bigint,bigint,jsonb)'),
+        ('public.mail_work_record_first_response(bigint,bigint,text,bigint)'),
+        ('public.mail_work_record_first_response(bigint,bigint,text,uuid,bigint,timestamptz,bigint,bigint,timestamptz)'),
+        ('public.webhook_mail_committed_publish(bigint,bigint,bigint,timestamptz,uuid,text,text,text,text,integer)'),
+        ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)'),
+        ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'),
+        ('public.mail_inline_submit(bigint,bigint,text,jsonb,jsonb)'),
+        ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)'),
+        -- End V017
         ('public.webhook_user_deleted_publish(bigint,bigint)'),
         ('public.webhook_user_changed_publish(bigint,bigint,text)'),
         ('public.webhook_migration_terminal_publish(bigint,text)'),
@@ -662,6 +695,23 @@ BEGIN
   END IF;
 END;
 $notes_ownership$;
+
+-- V017 owner scheduling relies on the worker-owned SECURITY DEFINER entry.
+DO $schedule_ownership$
+DECLARE
+  v_had_create boolean := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+BEGIN
+  IF to_regprocedure('public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)') IS NOT NULL THEN
+    IF NOT v_had_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    ALTER FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) OWNER TO setjoin_worker;
+    IF NOT v_had_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+END;
+$schedule_ownership$;
 
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies
 -- and worker-only table/sequence ACLs. The blanket GRANT above re-widens them whenever

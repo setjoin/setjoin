@@ -1435,7 +1435,7 @@ impl TxFactory {
         // Uncached live check on mailbox existence, owner, and lifecycle status.
         let mb_rows = tx
             .query(
-                "SELECT user_id, mailbox_lifecycle_access_allowed(id) \
+                "SELECT user_id, enabled AND mailbox_lifecycle_access_allowed(id) \
                    FROM mailboxes WHERE id = $1",
                 &[(&target_id, Type::INT8)],
             )
@@ -2767,7 +2767,10 @@ mod tests {
             agent_grant_id: Some("grant-9".into()),
         };
         assert_eq!(up.verified_user().agent_grant_id(), Some("grant-9"));
-        let up_none = UserPrincipal { agent_grant_id: None, ..up };
+        let up_none = UserPrincipal {
+            agent_grant_id: None,
+            ..up
+        };
         assert_eq!(up_none.verified_user().agent_grant_id(), None);
     }
 }

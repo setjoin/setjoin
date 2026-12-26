@@ -474,6 +474,14 @@ BEGIN
            AND length(him.raw_ref) = 64
            AND him.raw_ref ~ '^[0-9a-f]{64}$'
     ) OR EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence'
+           AND ar.payload->>'p_raw_ref' = p_sha256
+    ) OR EXISTS (
         SELECT 1 FROM public.ediscovery_searches es
          WHERE es.export_ref IS NOT NULL
            AND es.export_ref = p_sha256
@@ -531,6 +539,14 @@ AS $$
         UNION
         SELECT him.raw_ref FROM public.held_inbound_messages him
          WHERE length(him.raw_ref) = 64 AND him.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT sa.payload->>'prepared_raw_ref' FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT ar.payload->>'p_raw_ref' FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence'
+           AND ar.payload->>'p_raw_ref' ~ '^[0-9a-f]{64}$'
         UNION
         SELECT es.export_ref FROM public.ediscovery_searches es
          WHERE es.export_ref IS NOT NULL
@@ -641,6 +657,18 @@ BEGIN
          WHERE him.raw_ref = p_sha256 AND length(him.raw_ref) = 64 AND him.raw_ref ~ '^[0-9a-f]{64}$'
     ) THEN
         v_sources := array_append(v_sources, 'held_inbound_messages.raw_ref');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing') AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'scheduled_actions.payload');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'approval_requests.payload');
     END IF;
     IF EXISTS (
         SELECT 1 FROM public.ediscovery_searches es

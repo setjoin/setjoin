@@ -26,7 +26,8 @@
 -- GUC, so the strongest honest volatility is STABLE. No table access — row only.
 CREATE OR REPLACE FUNCTION message_to_jmap_email(p_row messages)
 RETURNS JSONB AS $$
-  SELECT jsonb_build_object(
+BEGIN
+  RETURN jsonb_build_object(
     'id', p_row.id::TEXT,
     'blobId', p_row.raw_ref,
     'threadId', p_row.thread_id,
@@ -70,6 +71,8 @@ RETURNS JSONB AS $$
       THEN jsonb_build_array(jsonb_build_object('email', p_row.reply_to)) END,
     'messageId', jsonb_build_array(p_row.message_id),
     'isExternal', p_row.is_external,
+    'sender', CASE WHEN p_row.sender_addr IS NOT NULL THEN
+      jsonb_build_array(jsonb_build_object('email',p_row.sender_addr)) END,
     'senderDisplayName', p_row.sender_display_name,
     'isNameSpoof', p_row.is_name_spoof,
     'isFirstTime', p_row.is_first_time,
@@ -85,4 +88,9 @@ RETURNS JSONB AS $$
     'smimeSignerCn', p_row.smime_signer_cn,
     'smimeIssuerCn', p_row.smime_issuer_cn
   );
-$$ LANGUAGE sql STABLE;
+END;
+$$ LANGUAGE plpgsql STABLE;
+
+-- V017 execution boundary (also enforced after role provisioning).
+REVOKE ALL ON FUNCTION public.message_to_jmap_email(public.messages) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.message_to_jmap_email(public.messages) TO setjoin_app, setjoin_worker;

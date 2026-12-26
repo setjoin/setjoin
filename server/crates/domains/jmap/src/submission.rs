@@ -71,13 +71,6 @@ pub async fn cancel(
         .await
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProcessedSize {
-    pub creation_id: String,
-    pub email_id: i64,
-    pub size_bytes: i64,
-}
-
 fn invalid_submission() -> StatementFailure {
     StatementFailure {
         hint: None,
@@ -136,37 +129,6 @@ pub fn decode_submission_result(rows: &[Row]) -> Result<String, StatementFailure
     row.try_get(0).map_err(|_| invalid_submission())
 }
 
-/// Decode rows produced by [`crate::sql::SUBMISSION_LOCK_DRAFT`].
-pub fn decode_draft_lock(rows: &[Row]) -> Result<Option<(String, i64)>, StatementFailure> {
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let orig_ref: String = row.try_get(0).map_err(|_| StatementFailure {
-        hint: None,
-        sqlstate: None,
-        message: "invalid raw_ref".into(),
-    })?;
-    let orig_size: i64 = row.try_get(1).map_err(|_| StatementFailure {
-        hint: None,
-        sqlstate: None,
-        message: "invalid size_bytes".into(),
-    })?;
-    Ok(Some((orig_ref, orig_size)))
-}
-
-/// Decode rows produced by [`crate::sql::SUBMISSION_SET_WITH_NOT_CREATED`].
-pub fn decode_submission_with_not_created(
-    rows: &[Row],
-) -> Result<(String, Vec<String>), StatementFailure> {
-    let [row] = rows else {
-        return Err(invalid_submission());
-    };
-    let res_text = row.try_get(0).map_err(|_| invalid_submission())?;
-    let not_created_keys = row.try_get(1).map_err(|_| invalid_submission())?;
-    Ok((res_text, not_created_keys))
-}
-
-/// Go's undo_send reducer, including its exact queue and tag behavior.
 pub async fn undo(
     tx_factory: &TxFactory,
     submit: &SubmitCapability,

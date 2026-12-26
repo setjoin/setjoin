@@ -321,6 +321,35 @@ async fn execute(
         owner.query_typed("INSERT INTO feature_toggles (key, enabled) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET enabled = EXCLUDED.enabled", &[(&key, Type::TEXT), (&enabled, Type::BOOL)]).await?;
     }
     cases::seed(owner, fx, spec.seed).await?;
+    if matches!(
+        spec.case,
+        "submission-set"
+            | "submission-set-repeat"
+            | "submission-attachment-deferred"
+            | "submission-attachment-canonical"
+            | "submission-smime-canonical"
+            | "submission-smime-deferred"
+    ) {
+        for id in [fx.a.inbox_only, fx.a.two_labels] {
+            owner.execute(
+                "UPDATE messages SET from_addr=mb.email, to_addrs='[{\"email\":\"receiver@outside.test\"}]',
+                    cc_addrs='[]',bcc_addrs='[]' FROM mailboxes mb
+                  WHERE messages.mailbox_id=mb.id AND mb.id=$1 AND messages.id=$2",
+                &[&fx.a.mailbox,&id]).await?;
+            let evidence=owner.query_one(
+                "SELECT mail_source_fingerprint(mailbox_id,id,received_at),mail_policy_fingerprint(mailbox_id),
+                 encode(sha256(convert_to(raw_ref,'UTF8')),'hex') FROM messages
+                 WHERE mailbox_id=$1 AND id=$2",&[&fx.a.mailbox,&id]).await?;
+            fx.schedule_evidence.insert(
+                id,
+                (
+                    evidence.try_get(0)?,
+                    evidence.try_get(1)?,
+                    evidence.try_get(2)?,
+                ),
+            );
+        }
+    }
     if spec.case == "email-nudge-dismiss-preserves-preferences" {
         owner
             .execute(

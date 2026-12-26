@@ -42,9 +42,9 @@ pub const BLOB_OWNED: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT DISTINCT b.sha256,b.size_bytes,b.content_type FROM blobs b \
           JOIN message_attachments ma ON ma.blob_sha256=b.sha256 \
-          JOIN messages m ON m.id=ma.message_id \
+          JOIN messages m ON m.id=ma.message_id AND m.received_at=ma.received_at \
           JOIN mailboxes mb ON mb.id=m.mailbox_id \
-          WHERE b.sha256=ANY($1) AND mb.user_id=$2",
+          WHERE b.sha256=ANY($1) AND mb.user_id=$2 AND NOT m.is_deleted AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)",
     params: &[Type::TEXT_ARRAY, Type::INT8],
     columns: &[
         ColumnSpec::named("sha256", Type::TEXT),
@@ -314,13 +314,10 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
     domain: "jmap",
     sql: "SELECT q.sha \
           FROM unnest($1::text[]) AS q(sha) \
-          WHERE blob_uploaded_by($2, q.sha) OR EXISTS ( \
-              SELECT 1 FROM message_attachments ma \
-              JOIN messages m ON m.id = ma.message_id \
-              JOIN mailboxes mb ON mb.id = m.mailbox_id \
-              WHERE ma.blob_sha256 = q.sha AND mb.user_id = $2 \
-          )",
-    params: &[Type::TEXT_ARRAY, Type::INT8],
+          WHERE blob_uploaded_by($2, q.sha) OR public.mail_attachment_readable(q.sha,$2,$3) \
+         OR EXISTS (SELECT 1 FROM public.mailboxes own WHERE own.user_id=$2 \
+                    AND public.mail_attachment_readable(q.sha,$2,own.id))",
+    params: &[Type::TEXT_ARRAY, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("sha", Type::TEXT)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -332,7 +329,11 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
 pub const HTTP_BLOB_ACCOUNT_READ: SqlContract = SqlContract {
     id: "jmap.http_blob_account_read",
     domain: "jmap",
-    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2 AND permission IN ('read','send_as','send_on_behalf','full_access'))",
+    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates md \
+          JOIN users actor ON actor.id=md.user_id AND actor.enabled \
+          JOIN mailboxes mb ON mb.id=md.mailbox_id AND mb.enabled \
+          WHERE md.mailbox_id=$1 AND md.user_id=$2 AND public.mailbox_lifecycle_access_allowed(mb.id) \
+          AND md.permission IN ('read','send_as','send_on_behalf','full_access'))",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
@@ -377,7 +378,7 @@ pub const HTTP_BLOB_METADATA: SqlContract = SqlContract {
 pub const HTTP_BLOB_DOWNLOAD_ALLOWED: SqlContract = SqlContract {
     id: "jmap.http_blob_download_allowed",
     domain: "jmap",
-    sql: "SELECT EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE ma.blob_sha256=$1 AND (mb.user_id=$2 OR mb.id=$3))",
+    sql: "SELECT public.mail_attachment_readable($1,$2,$3)",
     params: &[Type::TEXT, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::WorkerBypass,
@@ -435,21 +436,6 @@ pub const IDENTITY_ALIASES: SqlContract = SqlContract {
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT),
-    ],
-    scope: SqlScope::UserScoped,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const IDENTITY_DELEGATED: SqlContract = SqlContract {
-    id: "jmap.identity_delegated",
-    domain: "jmap",
-    sql: "SELECT mb.id,COALESCE(mb.display_name,mb.email)::text,mb.email::text FROM mailboxes mb JOIN mailbox_delegates md ON md.mailbox_id=mb.id WHERE md.user_id=$1 AND md.permission IN ('send_as','full_access') AND mb.user_id<>$1",
-    params: &[Type::INT8],
-    columns: &[
-        ColumnSpec::named("id", Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
     ],
@@ -704,7 +690,7 @@ pub const PUSH_STATE_TASKS: SqlContract = SqlContract {
 pub const SESSION_DELEGATED: SqlContract = SqlContract {
     id: "jmap.session_delegated",
     domain: "jmap",
-    sql: "SELECT * FROM (WITH delegated AS (SELECT md.mailbox_id,array_agg(DISTINCT md.permission::text ORDER BY md.permission::text) AS grants FROM mailbox_delegates md WHERE md.user_id=$1 AND md.permission IN ('read','send_as','send_on_behalf','full_access') AND md.mailbox_id<>$2 GROUP BY md.mailbox_id) SELECT d.mailbox_id,mb.email::text,d.grants,CASE WHEN d.grants && ARRAY['send_as','full_access']::text[] THEN ARRAY(SELECT a.email::text FROM aliases a WHERE a.mailbox_id=d.mailbox_id AND lower(a.email)<>lower(mb.email) ORDER BY lower(a.email),a.id) ELSE ARRAY[]::text[] END FROM delegated d JOIN mailboxes mb ON mb.id=d.mailbox_id WHERE mb.enabled=TRUE ORDER BY lower(mb.email),d.mailbox_id) AS owned_delegates",
+    sql: "SELECT * FROM (WITH delegated AS (SELECT md.mailbox_id,array_agg(DISTINCT md.permission::text ORDER BY md.permission::text) AS grants FROM mailbox_delegates md WHERE md.user_id=$1 AND md.permission IN ('read','send_as','send_on_behalf','full_access') AND md.mailbox_id<>$2 GROUP BY md.mailbox_id) SELECT d.mailbox_id,mb.email::text,d.grants,CASE WHEN d.grants && ARRAY['send_as','full_access']::text[] THEN ARRAY(SELECT a.email::text FROM aliases a WHERE a.mailbox_id=d.mailbox_id AND lower(a.email)<>lower(mb.email) ORDER BY lower(a.email),a.id) ELSE ARRAY[]::text[] END FROM delegated d JOIN mailboxes mb ON mb.id=d.mailbox_id WHERE mb.user_id IS DISTINCT FROM $1 AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id) ORDER BY lower(mb.email),d.mailbox_id) AS owned_delegates",
     params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("mailbox_id", Type::INT8),
@@ -933,57 +919,6 @@ pub const SUBMISSION_SET: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SUBMISSION_LOCK_DRAFT: SqlContract = SqlContract {
-    id: "jmap.submission_lock_draft",
-    domain: "jmap",
-    sql: "SELECT raw_ref, size_bytes FROM messages WHERE id = $1 AND mailbox_id = $2 FOR UPDATE",
-    params: &[Type::INT8, Type::INT8],
-    columns: &[
-        ColumnSpec::named("raw_ref", Type::TEXT),
-        ColumnSpec::named("size_bytes", Type::INT8),
-    ],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const SUBMISSION_UPDATE_DRAFT_SIZE: SqlContract = SqlContract {
-    id: "jmap.submission_update_draft_size",
-    domain: "jmap",
-    sql: "UPDATE messages SET size_bytes = $1 WHERE id = $2 AND mailbox_id = $3",
-    params: &[Type::INT8, Type::INT8, Type::INT8],
-    columns: &[],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const SUBMISSION_SET_WITH_NOT_CREATED: SqlContract = SqlContract {
-    id: "jmap.submission_set_with_not_created",
-    domain: "jmap",
-    sql: "SELECT r.res::text, ARRAY(SELECT jsonb_object_keys(COALESCE(r.res->'notCreated', '{}'::jsonb))) \
-          FROM (SELECT jmap_email_submission_set($1,$2,$3::text::jsonb,$4::text::jsonb,$5::text::jsonb) AS res) r",
-    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
-    columns: &[
-        ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT_ARRAY),
-    ],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const SUBMISSION_RESTORE_DRAFT_SIZE: SqlContract = SqlContract {
-    id: "jmap.submission_restore_draft_size",
-    domain: "jmap",
-    sql: "UPDATE messages SET size_bytes = $1 WHERE id = $2 AND mailbox_id = $3 AND raw_ref = $4",
-    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
-    columns: &[],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SUBMISSION_UNDO: SqlContract = SqlContract {
     id: "jmap.submission_undo",
     domain: "jmap",
@@ -1033,28 +968,6 @@ pub const SUBMISSION_RECALL: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
-pub const SUBMISSION_PRELOCK_USER: SqlContract = SqlContract {
-    id: "jmap.submission_prelock_user",
-    domain: "jmap",
-    sql: "SELECT u.id FROM public.users u JOIN public.mailboxes m ON m.user_id = u.id WHERE m.id = $1 FOR KEY SHARE OF u",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
-pub const SUBMISSION_PRELOCK_MAILBOX: SqlContract = SqlContract {
-    id: "jmap.submission_prelock_mailbox",
-    domain: "jmap",
-    sql: "SELECT id FROM public.mailboxes WHERE id = $1 FOR UPDATE",
-    params: &[Type::INT8],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
-    scope: SqlScope::WorkerBypass,
-    rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::Standard,
-};
-
 pub const SUBMISSION_HAS_ATTACHMENTS: SqlContract = SqlContract {
     id: "jmap.submission_has_attachments",
     domain: "jmap",
@@ -1081,7 +994,7 @@ pub const ACCOUNT_PRIMARY_MAILBOX: SqlContract = SqlContract {
 pub const ACCOUNT_DELEGATE_GRANTS: SqlContract = SqlContract {
     id: "jmap.account.delegate_grants",
     domain: "jmap",
-    sql: "SELECT permission::text FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2",
+    sql: "SELECT DISTINCT md.permission::text FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id JOIN users actor ON actor.id=md.user_id WHERE md.mailbox_id=$1 AND md.user_id=$2 AND actor.enabled AND mb.enabled AND mb.user_id IS DISTINCT FROM $2 AND public.mailbox_lifecycle_access_allowed(mb.id)",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("permission", Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -2306,13 +2219,28 @@ pub const SMIME_DECRYPT_KEYS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const INLINE_PREPARE: SqlContract = SqlContract {
+    id: "jmap.inline_prepare",
+    domain: "jmap",
+    sql: "SELECT public.mail_inline_prepare($1,$2,$3::text::jsonb)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SMIME_DRAFT: SqlContract = SqlContract {
     id: "jmap.smime.draft",
     domain: "jmap",
-    sql: "SELECT COALESCE(from_addr, ''), COALESCE(raw_ref, ''), received_at, COALESCE(has_attachments, FALSE) \
-         FROM messages WHERE id = $1 AND mailbox_id = $2",
-    params: &[Type::INT8, Type::INT8],
-    columns: &[ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TEXT), ColumnSpec::unnamed(Type::TIMESTAMPTZ), ColumnSpec::unnamed(Type::BOOL)],
+    sql: "SELECT COALESCE(i.auth->>'wire_from',''), \
+          m.raw_ref, \
+          m.received_at, COALESCE(m.has_attachments,FALSE), i.auth::text, \
+          public.mail_source_fingerprint(m.mailbox_id,m.id,m.received_at) \
+          FROM messages m CROSS JOIN LATERAL (SELECT public.mail_submit_identity($3,m.mailbox_id,m.from_addr,$4,false) AS auth) i \
+          WHERE m.id=$1 AND m.mailbox_id=$2 AND NOT m.is_deleted",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT),ColumnSpec::unnamed(Type::TEXT),ColumnSpec::unnamed(Type::TIMESTAMPTZ),ColumnSpec::unnamed(Type::BOOL),ColumnSpec::unnamed(Type::TEXT),ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -2423,16 +2351,15 @@ pub const SMIME_RECIPIENT_CERT: SqlContract = SqlContract {
 pub const SMIME_SENDER: SqlContract = SqlContract {
     id: "jmap.smime.sender",
     domain: "jmap",
-    sql: "SELECT COALESCE(m.from_addr, ''), mb.domain_id, \
+    sql: "SELECT mb.domain_id, \
                 COALESCE(m.to_addrs, '[]'::jsonb)::text, \
                 COALESCE(m.cc_addrs, '[]'::jsonb)::text, \
                 COALESCE(m.bcc_addrs, '[]'::jsonb)::text \
          FROM messages m \
          JOIN mailboxes mb ON mb.id = m.mailbox_id \
-         WHERE m.id = $1 AND m.mailbox_id = $2",
-    params: &[Type::INT8, Type::INT8],
+         WHERE m.id = $1 AND m.mailbox_id = $2 AND m.received_at = $3 AND NOT m.is_deleted",
+    params: &[Type::INT8, Type::INT8, Type::TIMESTAMPTZ],
     columns: &[
-        ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),
@@ -2636,7 +2563,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     HTTP_BLOB_TRANSFER_POLICY,
     IDENTITY_PRIMARY,
     IDENTITY_ALIASES,
-    IDENTITY_DELEGATED,
     IDENTITY_STATE,
     IDENTITY_SET,
     MAILBOX_THREAD_GET,
@@ -2674,12 +2600,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     SUBMISSION_QUERY,
     SUBMISSION_CANCEL,
     SUBMISSION_SET,
-    SUBMISSION_PRELOCK_USER,
-    SUBMISSION_PRELOCK_MAILBOX,
-    SUBMISSION_LOCK_DRAFT,
-    SUBMISSION_UPDATE_DRAFT_SIZE,
-    SUBMISSION_SET_WITH_NOT_CREATED,
-    SUBMISSION_RESTORE_DRAFT_SIZE,
+    INLINE_PREPARE,
     SUBMISSION_UNDO,
     SUBMISSION_RECALL_SOURCE,
     SUBMISSION_SENDER_ALIAS,

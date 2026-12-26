@@ -44,7 +44,7 @@ pub trait AttachmentAuthStore: Send + Sync {
     fn attachment_metadata<'a>(
         &'a self,
         hash: &'a str,
-        delegated_account: i64,
+        requested_account: i64,
     ) -> BoxFuture<'a, Option<(i64, String)>>;
 }
 
@@ -130,12 +130,11 @@ pub async fn serve_attachment(
     {
         return problem(409, "Conflict");
     }
-    let delegated = if account != ctx.mailbox_scope_id && db.can_read_mailbox(account).await {
-        account
-    } else {
-        0
-    };
-    let Some((size, content_type)) = db.attachment_metadata(&hash, delegated).await else {
+    let delegated = account != ctx.mailbox_scope_id;
+    if delegated && !db.can_read_mailbox(account).await {
+        return problem(404, "Not Found");
+    }
+    let Some((size, content_type)) = db.attachment_metadata(&hash, account).await else {
         return problem(404, "Not Found");
     };
     // Always stats live S3 metadata, even when a normal blob GET populated the
@@ -179,7 +178,11 @@ pub async fn serve_attachment(
     );
     headers.insert(
         "cache-control",
-        HeaderValue::from_static("private, max-age=31536000, immutable, no-transform"),
+        HeaderValue::from_static(if delegated {
+            "private, no-store"
+        } else {
+            "private, max-age=31536000, immutable, no-transform"
+        }),
     );
     serve_ranges(req, response, store, &hash, size as u64, None)
         .await

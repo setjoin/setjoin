@@ -1705,7 +1705,10 @@ impl SyncWakeupHub {
                 Err(_) => continue,
             };
             self.last_seen_revocation_id.fetch_max(id, Ordering::AcqRel);
-            let target_user: Option<i64> = row.try_get(1).ok().flatten();
+            let Ok(target_user) = row.try_get::<_, Option<i64>>(1) else {
+                self.fail_closed_all_connections("invalid revocation target");
+                return;
+            };
             let scope_kind_str: String = match row.try_get(2) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -1740,16 +1743,29 @@ impl SyncWakeupHub {
         subtree_anchor_id: Option<i64>,
         reason: String,
     ) {
+        let mut unattached = Vec::new();
         let candidates: Vec<(u64, i64, bool, String, u64)> = {
             let reg = self
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(conn_ids) = reg.scope_index.get(&key) else {
-                return;
-            };
-            conn_ids
-                .iter()
+            // A submit-only connection can have an active editor without
+            // a mail-data subscription. Take one disjoint registry snapshot.
+            if let (ScopeKind::Mailbox, Some(uid), None) =
+                (key.kind, target_user, subtree_anchor_id)
+            {
+                if let Some(ids) = reg.user_index.get(&uid) {
+                    unattached.extend(ids.iter().copied().filter(|cid| {
+                        reg.connections.get(cid).is_some_and(|conn| {
+                            conn.user_id == uid && !conn.is_guest && !conn.scopes.contains_key(&key)
+                        })
+                    }));
+                }
+            }
+            reg.scope_index
+                .get(&key)
+                .into_iter()
+                .flatten()
                 .filter_map(|cid| {
                     let conn = reg.connections.get(cid)?;
                     if let Some(uid) = target_user {
@@ -1769,6 +1785,17 @@ impl SyncWakeupHub {
                 .collect()
         };
 
+        for conn_id in unattached {
+            self.send_control_for_conn(
+                conn_id,
+                ControlMessage::ScopeRevoked(ScopeRevokedWire {
+                    scope_kind: key.kind,
+                    scope_id: key.id.to_string(),
+                    subtree_anchor_id: None,
+                    reason: (!reason.is_empty()).then_some(reason.clone()),
+                }),
+            );
+        }
         for (conn_id, user_id, is_guest, alias, gen) in candidates {
             if let Some(anchor) = subtree_anchor_id {
                 let still_has_access = self.check_live_scope_access(user_id, is_guest, key).await;
@@ -1950,7 +1977,10 @@ impl SyncWakeupHub {
                 };
                 cursor = cursor.max(id);
                 self.last_seen_revocation_id.fetch_max(id, Ordering::AcqRel);
-                let target_user: Option<i64> = row.try_get(1).ok().flatten();
+                let Ok(target_user) = row.try_get::<_, Option<i64>>(1) else {
+                    self.fail_closed_all_connections("invalid revocation target");
+                    return;
+                };
                 let Ok(scope_kind_str) = row.try_get::<_, String>(2) else {
                     continue;
                 };
