@@ -79,6 +79,8 @@ const labels = new Map<string, string>([
 	['/meet/caption-sync', 'shell.page.meet_caption_sync'],
 	['/admin/guest-federation', 'shell.page.admin_guest_federation'],
 	['/admin/require-tls', 'shell.page.admin_require_tls'],
+	['/admin/mailflow-loop-depth', 'shell.page.admin_mailflow_loop_depth'],
+	['/admin/spam-verdict-floor', 'shell.page.admin_spam_verdict_floor'],
 	['/drive/git-notes-policy', 'shell.page.drive_git_notes_policy'],
 	['/office/excel/sparkline-budget', 'shell.page.office_excel_sparkline_budget'],
 	['/admin/oof-loop-guard', 'shell.page.admin_oof_loop_guard'],
@@ -131,7 +133,7 @@ export function pageTitle(pathname: string, errorStatus = 0): string {
 	if (!key) return t('shell.view_unknown');
 	if (key === 'shell.page.settings_about') return t(key);
 	const area = path === '/admin' || path.startsWith('/admin/') ? ' · ' + t('app.admin') : '';
-	return (t(key) + area + ' · Setjoin').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+	return (t(key) + area + ' · Setjoin').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').replaceAll('\u034f', '');
 }
 
 export function homeLabelFor(href: string): string {
