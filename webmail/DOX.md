@@ -2361,6 +2361,17 @@ gateway.
 
 ---
 
+### Feature flags and external integrations (W23, #913)
+
+The [pure TypeScript Stage 0 contract](src/lib/acceptance/webmail23FeatureIntegrations.ts)
+and [synthetic cases](src/lib/acceptance/webmail23FeatureIntegrations.test.ts)
+keep rollout OFF by default. They separate saved intent from gateway state,
+Office qualification from activation, and Webhook receipts from delivery logs.
+Explicit confirmations carry synthetic actor and reason references. One-time
+secrets appear only as masked markers. No live settings or audit records change.
+Server receipts and permissions, UI focus and screen reader behavior, localized
+narrow layouts and browser E2E verification remain pending for W23.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
