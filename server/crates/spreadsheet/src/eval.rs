@@ -1094,7 +1094,9 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// Shared evaluation work budget. A single cell evaluation gets its own
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
-    dynamic_reads: Vec<(usize, CellAddr)>,
+    /// First unpublished dynamic target. The scheduler retries after it runs.
+    pub(crate) pending_target: Option<(usize, CellAddr)>,
+    pub(crate) dynamic_depth: usize,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1113,7 +1115,8 @@ impl EvalBudget {
 
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
-            dynamic_reads: Vec::new(),
+            pending_target: None,
+            dynamic_depth: 0,
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -1123,6 +1126,13 @@ impl EvalBudget {
 
     pub(crate) fn remaining(&self) -> usize {
         self.remaining
+    }
+
+    /// A suspended cell keeps its own remaining allowances. Other cells may
+    /// have consumed some of the run budget since the previous attempt.
+    pub(crate) fn restrict_to_run(&mut self, work: usize, elements: usize) {
+        self.remaining = self.remaining.min(work);
+        self.value_elements_remaining = self.value_elements_remaining.min(elements);
     }
 
     pub(crate) fn remaining_value_elements(&self) -> usize {
@@ -1193,6 +1203,7 @@ struct EvalContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
+    dynamic_depths: Option<&'a BTreeMap<(usize, CellAddr), usize>>,
     /// Active live spill ranges for resolving `A1#` references and range reads.
     spill_ranges: &'a BTreeMap<(usize, CellAddr), SpillRange>,
     /// Active blocked spill diagnostics so `A1#` propagates `#SPILL!` only
@@ -1303,7 +1314,7 @@ fn evaluate_expr(
     if ctx.truncated {
         return Value::error(ERR_VALUE);
     }
-    if depth > MAX_FORMULA_DEPTH || functions_x06::dynamic_depth_exceeded(ctx.budget, depth) {
+    if depth > MAX_FORMULA_DEPTH {
         ctx.truncated = true;
         ctx.budget.mark_truncated();
         return Value::error(ERR_VALUE);
@@ -3112,6 +3123,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
         workbook,
         names,
         overlay,
+        dynamic_depths: None,
         spill_ranges: &empty_spills,
         blocked_spills: &empty_blocked,
         current_cell: None,
@@ -3137,16 +3149,19 @@ pub(crate) fn evaluate_for_spill_with_budget(
     workbook: &Workbook,
     names: &ParsedNames,
     overlay: &ResultOverlay,
+    dynamic_depths: Option<&BTreeMap<(usize, CellAddr), usize>>,
     spill_ranges: &BTreeMap<(usize, CellAddr), SpillRange>,
     blocked_spills: &BTreeMap<(usize, CellAddr), SpillDiagnostic>,
     budget: &mut EvalBudget,
 ) -> EvalOutput {
     let sheet_index = location.sheet_index;
     let anchor = location.address;
+    budget.dynamic_depth = usize::from(dynamic_depths.is_some());
     let mut ctx = EvalContext {
         workbook,
         names,
         overlay,
+        dynamic_depths,
         spill_ranges,
         blocked_spills,
         current_cell: Some((sheet_index, anchor)),
@@ -3373,6 +3388,7 @@ pub(crate) fn evaluate_formula_text(
         workbook: wb,
         names: &names,
         overlay: &overlay,
+        dynamic_depths: None,
         spill_ranges: &wb.calc.spill.ranges,
         blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),
@@ -3422,6 +3438,7 @@ pub(crate) fn evaluate_list_source(
         workbook: wb,
         names: &names,
         overlay: &overlay,
+        dynamic_depths: None,
         spill_ranges: &wb.calc.spill.ranges,
         blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),

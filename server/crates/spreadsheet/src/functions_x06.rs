@@ -7,116 +7,24 @@ use crate::pivot::{Item, PivotSnapshot};
 type Outcome<T> = Result<T, String>;
 const UNION: &str = "<union>"; // cannot be spelled as a function identifier
 const MAX_AREAS: usize = 255;
-const MAX_REFERENCE_DEPTH: usize = 32;
-const MAX_DYNAMIC_CELLS: usize = 8;
 
-// A short target formula may itself expand a long chain of defined names.
-pub(super) fn dynamic_depth_exceeded(budget: &EvalBudget, depth: usize) -> bool {
-    budget.dynamic_reads.len() > 1 && depth > MAX_REFERENCE_DEPTH
-}
-
-// A formula referenced only through a dynamic address may have no static
-// consumers. C02 deliberately omits those cells from its result overlay.
-// Re-evaluate such a target under the caller's budget, never from Cell.cached.
+// Only the scheduler publishes formula results. A missing target stays an
+// internal cycle marker until its producer finishes or the queue stalls.
 pub(super) fn read(ctx: &mut EvalContext<'_>, sheet: usize, address: CellAddr) -> Value {
     let value = read_cell_value(ctx.workbook, ctx.overlay, sheet, address);
-    if value.error_literal() != Some(ERR_CYCLE) || ctx.budget.dynamic_reads.is_empty() {
-        return value;
-    }
-    let key = (sheet, address);
-    let stack = &ctx.budget.dynamic_reads;
-    if stack.contains(&key) || stack.len() >= MAX_DYNAMIC_CELLS {
-        return value;
-    }
-    if ctx.blocked_spills.contains_key(&key) {
-        return Value::error(ERR_SPILL);
-    }
-    let Some(formula) = ctx
-        .workbook
-        .cell(sheet, address)
-        .and_then(|c| c.formula.as_deref())
-    else {
-        return value;
-    };
-    if !ctx.charge_text(formula) {
-        return Value::error(ERR_VALUE);
-    }
-    let Ok(expr) = parse_formula(formula) else {
-        return Value::error(ERR_VALUE);
-    };
-    if expr_depth(&expr) > MAX_REFERENCE_DEPTH {
-        return Value::error(ERR_VALUE);
-    }
-    ctx.budget.dynamic_reads.push(key);
-    let output = evaluate_for_spill_with_budget(
-        &expr,
-        CellLocation {
-            sheet_index: sheet,
-            address,
-        },
-        ctx.workbook,
-        ctx.names,
-        ctx.overlay,
-        ctx.spill_ranges,
-        ctx.blocked_spills,
-        ctx.budget,
-    );
-    ctx.budget.dynamic_reads.pop();
-    match output {
-        EvalOutput::Scalar(v) => Value::from_cell_value(&v),
-        EvalOutput::Array { values, .. } => values
-            .first()
-            .map(Value::from_cell_value)
-            .unwrap_or_else(|| Value::error(ERR_CALC)),
-        EvalOutput::BoundaryOverflow { .. } => Value::error(ERR_SPILL),
-        EvalOutput::EmptyArray => Value::error(ERR_CALC),
-    }
-}
-
-/// C02 only sees syntactic precedents. Seed volatile calls and their
-/// downstream closure even when the only change is a pivot refresh.
-pub(crate) mod recalc {
-    pub use crate::recalc_core::*;
-    use crate::{Result, Workbook};
-
-    fn dynamic(formula: &str) -> bool {
-        let upper = formula.to_ascii_uppercase();
-        ["OFFSET(", "INDIRECT(", "GETPIVOTDATA("]
-            .iter()
-            .any(|s| upper.contains(s))
-    }
-
-    pub(crate) fn recalculate(book: &mut Workbook, mode: RecalcMode) -> Result<RecalcReport> {
-        if mode == RecalcMode::Full || !book.calc.has_calculated || book.calc.dirty_all {
-            return crate::recalc_core::recalculate(book, mode);
-        }
-        // Dynamic names can be nested and scoped. Let C02 rebuild all their
-        // consumers instead of duplicating its name expansion logic.
-        if book
-            .all_defined_names()?
-            .iter()
-            .any(|n| dynamic(&n.formula))
-        {
-            return crate::recalc_core::recalculate(book, RecalcMode::Full);
-        }
-        let mut added = Vec::new();
-        for (i, sheet) in book.sheets.iter().enumerate() {
-            for (addr, cell) in sheet.cells() {
-                if cell.formula.as_deref().is_some_and(dynamic)
-                    && book.calc.dirty_cells.insert((i, addr))
-                {
-                    added.push((i, addr));
-                }
+    if let Some(depths) = ctx.dynamic_depths {
+        let key = (sheet, address);
+        if value.error_literal() == Some(ERR_CYCLE) {
+            ctx.budget.pending_target.get_or_insert(key);
+        } else if let Some(depth) = depths.get(&key) {
+            ctx.budget.dynamic_depth = ctx.budget.dynamic_depth.max(depth + 1);
+            if ctx.budget.dynamic_depth > MAX_FORMULA_DEPTH {
+                ctx.budget.mark_truncated();
+                ctx.truncated = true;
             }
         }
-        let result = crate::recalc_core::recalculate(book, mode);
-        if result.is_err() {
-            for seed in added {
-                book.calc.dirty_cells.remove(&seed);
-            }
-        }
-        result
     }
+    value
 }
 
 pub(super) fn parenthesized(parser: &mut Parser<'_>) -> Outcome<Expr> {
@@ -140,13 +48,10 @@ pub(super) fn parenthesized(parser: &mut Parser<'_>) -> Outcome<Expr> {
     })
 }
 
-fn canonical(name: &str) -> &str {
+pub(crate) fn canonical(name: &str) -> &str {
     name.strip_prefix("_XLFN.").unwrap_or(name)
 }
 
-// Geometry-only formulas must not acquire a value dependency on every cell
-// in the range (including themselves in e.g. A1 = ROWS(A:A)). The scanner
-// still retains the original formula for copy, grid edits and FORMULATEXT.
 pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
     // A literal A1 target is known to the graph even before evaluation.
     // This preserves dependency order and C04 ghost/anchor edges.
@@ -156,22 +61,6 @@ pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
         {
             if let Ok(Some(r)) = indirect_ref(text, None) {
                 return Expr::Reference(r);
-            }
-        }
-    }
-    if let [arg] = args.as_slice() {
-        let upper = name.to_ascii_uppercase();
-        if upper == "AREAS"
-            && areas(arg)
-                .iter()
-                .all(|e| matches!(e, Expr::Reference(Reference { sheet: None, .. })))
-        {
-            return Expr::Number(areas(arg).len() as f64);
-        }
-        if let Expr::Reference(Reference { sheet: None, shape }) = arg {
-            let g = Grid::from_shape(0, *shape);
-            if let Some(n) = g.position(&upper) {
-                return Expr::Number(f64::from(n));
             }
         }
     }
@@ -202,9 +91,6 @@ pub(super) fn evaluate(
     };
     if !arity.contains(&args.len()) || (name == "GETPIVOTDATA" && !args.len().is_multiple_of(2)) {
         return Some(malformed_arity_error(args, sheet, ctx, depth));
-    }
-    if depth >= MAX_REFERENCE_DEPTH {
-        return Some(Value::error(ERR_VALUE));
     }
     let mut call = Call {
         sheet,
@@ -385,7 +271,12 @@ impl Call<'_, '_> {
     }
 
     fn grid(&mut self, expr: &Expr) -> Outcome<Grid> {
-        if self.depth >= MAX_REFERENCE_DEPTH || !self.ctx.charge(1) {
+        if self.depth > MAX_FORMULA_DEPTH {
+            self.ctx.budget.mark_truncated();
+            self.ctx.truncated = true;
+            return Err(ERR_VALUE.into());
+        }
+        if !self.ctx.charge(1) {
             return Err(ERR_VALUE.into());
         }
         match expr {
@@ -428,11 +319,13 @@ impl Call<'_, '_> {
             _ => {}
         }
         match self.eval(expr) {
-            Value::RangeRef { origin, .. }
-            | Value::Array {
+            Value::RangeRef { origin, .. } => Ok(Grid::reference(origin)),
+            // Arithmetic arrays retain their source origin for intersection.
+            // Lookup must search the computed elements, including errors.
+            Value::Array {
                 origin: Some(origin),
                 ..
-            } => Ok(Grid::reference(origin)),
+            } if matches!(expr, Expr::SpillRef { .. }) => Ok(Grid::reference(origin)),
             Value::Array {
                 rows, cols, values, ..
             } if rows > 0 && cols > 0 => Ok(Grid {
@@ -556,13 +449,6 @@ impl Call<'_, '_> {
     }
 
     fn resolve(&mut self, name: &str, args: &[Expr]) -> Outcome<Grid> {
-        // Keep the root for the remainder of this cell's budget, including
-        // delayed materialization of a dynamic range by the spill engine.
-        if matches!(name, "INDIRECT" | "OFFSET") && self.ctx.budget.dynamic_reads.is_empty() {
-            if let Some(key) = self.ctx.current_cell {
-                self.ctx.budget.dynamic_reads.push(key);
-            }
-        }
         match name {
             "INDEX" if (2..=4).contains(&args.len()) => {
                 let all = areas(&args[0]);
@@ -726,7 +612,7 @@ fn pivot_item(
     found.ok_or_else(|| ERR_REF.into())
 }
 
-fn areas(expr: &Expr) -> &[Expr] {
+pub(crate) fn areas(expr: &Expr) -> &[Expr] {
     match expr {
         Expr::Call { name, args } if name == UNION => args,
         _ => std::slice::from_ref(expr),
@@ -925,6 +811,79 @@ struct Search {
 }
 
 impl Search {
+    // Preserve physical offsets across holes. Long linear searches need only
+    // explicit key cells and the portions of live spills that cross the axis.
+    fn sparse_positions(&self, o: RangeOrigin, ctx: &mut EvalContext<'_>) -> Outcome<Vec<u32>> {
+        let sheet = ctx.workbook.sheet(o.sheet).ok_or(ERR_REF)?;
+        let mut positions = Vec::new();
+        if self.vertical {
+            for (&r, row) in sheet.rows.range(o.row_start..=o.row_end) {
+                if !ctx.charge(1) {
+                    return Err(ERR_VALUE.into());
+                }
+                if row.cells.contains_key(&o.column_start) {
+                    positions.push(r - o.row_start);
+                }
+            }
+        } else if let Some(row) = sheet.rows.get(&o.row_start) {
+            for &c in row
+                .cells
+                .range(o.column_start..=o.column_end)
+                .map(|(c, _)| c)
+            {
+                if !ctx.charge(1) {
+                    return Err(ERR_VALUE.into());
+                }
+                positions.push(c - o.column_start);
+            }
+        }
+        let explicit = positions.len();
+        let first = CellAddr::new(1, 1).map_err(|_| ERR_REF)?;
+        let last = CellAddr::new(o.row_end, CellAddr::MAX_COLUMN).map_err(|_| ERR_REF)?;
+        for (_, spill) in ctx.spill_ranges.range((o.sheet, first)..=(o.sheet, last)) {
+            if !ctx.charge(1) {
+                return Err(ERR_VALUE.into());
+            }
+            let (base, end, start, stop) = if self.vertical {
+                if !(spill.anchor.column()..=spill.end.column()).contains(&o.column_start) {
+                    continue;
+                }
+                (o.row_start, o.row_end, spill.anchor.row(), spill.end.row())
+            } else {
+                if !(spill.anchor.row()..=spill.end.row()).contains(&o.row_start) {
+                    continue;
+                }
+                (
+                    o.column_start,
+                    o.column_end,
+                    spill.anchor.column(),
+                    spill.end.column(),
+                )
+            };
+            let (lo, hi) = (base.max(start), end.min(stop));
+            if lo <= hi {
+                if !ctx.charge((hi - lo + 1) as usize) {
+                    return Err(ERR_VALUE.into());
+                }
+                positions.extend(lo - base..=hi - base);
+            }
+        }
+        if positions.len() > explicit {
+            positions.sort_unstable();
+            positions.dedup();
+        }
+        Ok(positions)
+    }
+
+    fn probe(&self, table: &Grid, i: u32, ctx: &mut EvalContext<'_>) -> Outcome<Option<Value>> {
+        let (row, col) = if self.vertical { (i, 0) } else { (0, i) };
+        match table.get(row, col, ctx)?.dereference() {
+            Value::Error(e) if e == ERR_CYCLE => Err(e),
+            Value::Error(_) => Ok(None),
+            value => Ok(Some(value)),
+        }
+    }
+
     fn find(&self, table: &Grid, ctx: &mut EvalContext<'_>) -> Outcome<Option<u32>> {
         if !matches!(self.mode, -1..=2)
             || !matches!(self.search, -2 | -1 | 1 | 2)
@@ -936,15 +895,18 @@ impl Search {
             Value::Text(s) if self.mode == 2 => Some(s.to_lowercase().chars().collect::<Vec<_>>()),
             _ => None,
         };
-        let mut low = 0;
-        let mut high = self.len;
-        let mut best: Option<(u32, Value)> = None;
         let binary = self.search.abs() == 2;
+        let blank = matches!(self.key, Value::Empty);
+        let positions = match table.origin {
+            Some(o) if !binary && !blank && self.len > 256 => Some(self.sparse_positions(o, ctx)?),
+            _ => None,
+        };
+        let mut low = 0;
+        let mut high = positions.as_ref().map_or(self.len, |p| p.len() as u32);
+        let mut best: Option<(u32, Value)> = None;
         let cost = value_work_units(&self.key);
-        // Bounded by the Excel grid and the shared evaluation work budget.
-        // Read only the probe cell even for whole-column binary searches.
         while low < high {
-            let i = if binary {
+            let mid = if binary {
                 low + (high - low) / 2
             } else if self.search == -1 {
                 high -= 1;
@@ -953,9 +915,36 @@ impl Search {
                 low += 1;
                 low - 1
             };
-            let (row, col) = if self.vertical { (i, 0) } else { (0, i) };
-            let v = table.get(row, col, ctx)?.scalar()?;
-            if !binary && matches!(v, Value::Empty) != matches!(self.key, Value::Empty) {
+            let mut i = positions.as_ref().map_or(mid, |p| p[mid as usize]);
+            // An error at a binary midpoint gives no ordering information.
+            // Probe right through the error run, excluding that entire run
+            // when narrowing the interval in either direction.
+            let mut probe = self.probe(table, i, ctx)?;
+            while binary && probe.is_none() && i + 1 < high {
+                i += 1;
+                probe = self.probe(table, i, ctx)?;
+            }
+            let Some(v) = probe else {
+                if binary {
+                    high = mid;
+                }
+                continue;
+            };
+            // A real blank is distinct from zero, FALSE and empty text.
+            // Sorted vectors may have a blank tail in either direction.
+            if matches!(v, Value::Empty) {
+                if blank {
+                    return Ok(Some(i));
+                }
+                if binary {
+                    high = mid;
+                }
+                continue;
+            }
+            if blank {
+                if binary {
+                    low = i + 1;
+                }
                 continue;
             }
             if !ctx.charge(cost) {
@@ -974,7 +963,7 @@ impl Search {
                 match (cmp, self.search) {
                     (Ordering::Equal, _) => return Ok(Some(i)),
                     (Ordering::Less, 2) | (Ordering::Greater, -2) => low = i + 1,
-                    _ => high = i,
+                    _ => high = mid,
                 }
             }
             if cmp == Ordering::Equal {

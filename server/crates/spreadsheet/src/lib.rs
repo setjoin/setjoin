@@ -94,9 +94,7 @@ mod model;
 mod names;
 pub mod pivot;
 pub mod print_pdf;
-use eval::functions_x06::recalc;
-#[path = "recalc.rs"]
-mod recalc_core;
+mod recalc;
 mod spill;
 mod styles;
 mod table;

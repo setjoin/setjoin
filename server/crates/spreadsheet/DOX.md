@@ -468,9 +468,9 @@ cells keep their previously computed results. Evaluation reads formula-cell
 values from the run overlay. Dirty results are inserted as they are
 computed and, only for a workbook with `has_calculated` set, clean non-dirty
 formula caches from the prior valid calculation are pre-seeded explicitly.
-`read_cell_value` never falls back to `Cell.cached`. A missing formula entry
-fails closed as `#VALUE!` unless X06 can evaluate a dynamic target directly
-under the caller's budget. A workbook that
+`read_cell_value` never falls back to `Cell.cached`. An unpublished formula
+target keeps its internal cycle marker while the scheduler waits for its
+producer. A workbook that
 has not yet been calculated (including every workbook opened from XLSX) treats
 every formula as dirty on the first run, so stale file caches can never satisfy
 a dependency. `recalculate` always marks every formula cell dirty. Nodes that
@@ -987,23 +987,33 @@ setjoin-spreadsheet --test x06_lookup` from `server/`. Windows Excel LTSC
 | INDIRECT | Single internal A1 reference, direct reference name or absolute/relative R1C1 cell rectangle. Invalid or external text gives `#REF!`. |
 | OFFSET | Shifted reference. Nonpositive dimensions give `#VALUE!` and grid overflow gives `#REF!`. |
 
-The evaluator keeps worksheet bounds and probes individual cells, preserving
-blank positions without expanding whole rows or columns. Classic sorted
-lookups select the last matching duplicate. Exact searches respect scan
-direction. XLOOKUP and XMATCH support exact, next smaller, next larger and
-wildcard modes (`*`, `?`, `~` escape). Binary searches require sorted keys
-in the requested direction and can return any equal probe. Wildcard retries
-and cell reads consume the C02 budget. C04 controls returned arrays.
+Long linear searches for nonblank keys visit explicit key positions and
+intersecting live spills on the referenced sheet. Positions retain their
+original offsets across gaps. A blank key matches the first real blank in
+the scan direction. Zero, empty text and FALSE are distinct from blanks.
+Searches skip ordinary errors in key vectors, including computed arrays.
+Errors in the requested key or the selected result still propagate.
+Classic approximate lookups select the last matching duplicate. XLOOKUP and
+XMATCH support exact, next smaller, next larger and wildcard modes (`*`,
+`?`, `~` escape). Binary searches require sorted keys in the requested
+direction, allow trailing blanks and can return any equal probe. Scans,
+wildcard retries and cell reads consume the C02 budget.
 
-The `lib.rs` recalculation entry point seeds OFFSET, INDIRECT and GETPIVOTDATA
-on incremental runs, including after pivot refresh. Dynamic defined names
-require full calculation. Literal A1 targets enter the graph during parsing.
-Computed addresses may read formulas absent from the overlay by evaluating
-their stored expressions under the same budget, with at most eight active
-cells and a 32-level X06 expression bound. Dynamic cycles give `#VALUE!`.
-Only graph-visible cycles appear in `cycle_cells`. Computed addresses do
-not create C04 spill edges, so use explicit references for ordering reads
-of newly generated spill children.
+`recalc.rs` tracks computed addresses and pivot reads through the parsed
+expressions and expanded names. Incremental runs seed those formulas and
+their dependents even without a cell edit. Literal A1 targets enter the
+graph during parsing. Direct geometry arguments, including qualified areas,
+retain sheet validation without creating value dependencies.
+
+When a computed address is active, the scheduler runs ready static formulas
+first and retains all non-cycle formula results under the cache byte budget.
+This includes final spill errors and clean results from a previous valid
+calculation. A consumer that reads an unpublished formula waits for its
+producer and retries under the remaining per-cell and run budgets. No recursive target evaluation
+is needed. Dynamic chains over `MAX_FORMULA_DEPTH` fail the run atomically.
+Unresolved cycles and their dependents give `#VALUE!` and appear in
+`cycle_cells`. For spill children of other computed-address formulas, use
+explicit references so C04 can order those anchors.
 
 Refresh the pivot and then recalculate its consumers. GETPIVOTDATA locates
 the report by its worksheet rectangle and reads only `current().grid`.

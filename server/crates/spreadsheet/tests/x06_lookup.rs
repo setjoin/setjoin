@@ -155,7 +155,7 @@ fn lookup_modes_duplicates_blanks_and_errors() -> Result<()> {
         ("MATCH(\"a~*b\",Data!D1:D5,0)", num(2)),
         ("MATCH(\"A~?B\",Data!D1:D5,0)", num(3)),
         ("MATCH(5,Data!A1:B3,0)", err("#VALUE!")),
-        ("MATCH(5,Data!A1:A7,0)", err("#DIV/0!")),
+        ("MATCH(5,Data!A1:A7,0)", err("#N/A")),
         ("XLOOKUP(3,Data!A1:A5,Prices)", num(30)),
         ("_xlfn.XLOOKUP(3,Data!A1:A5,Prices,,0,-1)", num(31)),
         ("XLOOKUP(3,Data!A8:E8,Data!A9:E9,1/0)", num(30)),
@@ -164,7 +164,7 @@ fn lookup_modes_duplicates_blanks_and_errors() -> Result<()> {
         ("XLOOKUP(4,Data!C1:C5,Prices,,-1,-2)", num(70)),
         ("XLOOKUP(4,Data!A1:A5,Prices,\"missing\")", text("missing")),
         ("XLOOKUP(4,Data!A1:A5,Prices)", err("#N/A")),
-        ("XLOOKUP(4,Data!A1:A7,Data!B1:B7,42)", err("#DIV/0!")),
+        ("XLOOKUP(4,Data!A1:A7,Data!B1:B7,42)", num(42)),
         ("XLOOKUP(TRUE,Data!B7,Data!A7,42)", err("#DIV/0!")),
         ("XLOOKUP(3,Data!A1:A5,Data!D1:D4)", err("#VALUE!")),
         ("XLOOKUP(,Data!A1:A6,Data!B1:B6)", num(0)),
@@ -442,14 +442,76 @@ fn selected_arrays_spill_and_recalculate() -> Result<()> {
 }
 
 #[test]
+fn binary_probes_distinguish_empty_cells_and_trailing_blanks() -> Result<()> {
+    matrix(&[
+        ("XMATCH(0,Data!A6,0,2)", err("#N/A")),
+        ("XMATCH(FALSE,Data!A6,0,-2)", err("#N/A")),
+        ("XMATCH(\"\",Data!A6,0,2)", err("#N/A")),
+        ("XMATCH(,{0,FALSE,\"\"},0,2)", err("#N/A")),
+        ("XMATCH(,Data!A1:A6,0,-2)", num(6)),
+        ("XMATCH(9,Data!A1:A10,0,2)", num(5)),
+        ("XLOOKUP(3,Data!A:A,Data!B:B,,0,2)", num(31)),
+        ("XMATCH(4,Data!A1:A10,-1,2)", num(3)),
+        ("XLOOKUP(0,Data!A:A,Data!B:B,,0,2)", err("#N/A")),
+        ("XMATCH(1,Data!C1:C10,0,-2)", num(5)),
+        ("XMATCH(6,Data!C1:C10,1,-2)", num(2)),
+    ])
+}
+
+#[test]
+fn skip_error_keys_but_propagate_error_inputs_and_results() -> Result<()> {
+    matrix(&[
+        ("VLOOKUP(3,Data!A1:B7,2,TRUE)", num(31)),
+        ("XLOOKUP(3,Data!A1:A7,Data!B1:B7,,0,-1)", num(31)),
+        ("LOOKUP(2,1/(Data!A1:A5=3),Data!B1:B5)", num(31)),
+        ("HLOOKUP(3,{#N/A,3;1,7},2,FALSE)", num(7)),
+        ("MATCH(3,{#REF!,3},0)", num(2)),
+        ("XMATCH(3,{1,#N/A,3},0,2)", num(3)),
+        ("XMATCH(3,{3,#DIV/0!,1},0,-2)", num(1)),
+        ("XMATCH(4,{1,3,#N/A,#REF!,7},-1,2)", num(2)),
+        ("XMATCH(4,{#N/A,#REF!},0,2)", err("#N/A")),
+        ("XMATCH(#DIV/0!,Data!A1:A7)", err("#DIV/0!")),
+        ("VLOOKUP(1,{1,#NUM!},2,0)", err("#NUM!")),
+        ("XLOOKUP(1,{1,2},{#N/A,2},42)", err("#N/A")),
+    ])
+}
+
+#[test]
+fn sparse_search_includes_spills_and_preserves_gap_positions() -> Result<()> {
+    let mut b = source()?;
+    b.delete_rows(1, 6, 4)?;
+    b.set_formula(1, a1("D20"), "{11,12;13,14}")?;
+    b.set_cell_value(1, a1("H1048576"), num(101))?;
+    let cases = [
+        ("VLOOKUP(3,Data!A:B,2,TRUE)",num(31)),
+        ("VLOOKUP(999,Data!A:B,2,FALSE)",err("#N/A")),
+        ("XLOOKUP(999,Data!A:A,Data!B:B,\"miss\")",text("miss")),
+        ("XMATCH(3,Data!A:A,0,-1)",num(3)),
+        ("SUM(VLOOKUP(3,Data!A:B,2,TRUE),XMATCH(3,Data!A:A,0,-1),XLOOKUP(999,Data!A:A,Data!B:B,8),IFNA(VLOOKUP(999,Data!A:B,2,FALSE),10))",num(52)),
+        ("XMATCH(,Data!A:A,0,-1)",num(1048576)),
+        ("XMATCH(,Data!A:A,0,1)",num(6)),
+        ("XMATCH(14,Data!E:E,0,-1)",num(21)),
+        ("XMATCH(14,Data!21:21,0,1)",num(5)),
+        ("XMATCH(101,Data!H:H)+XMATCH(101,Data!H:H)",num(2097152)),
+        ("XMATCH(,Data!H:H,0,-1)",num(1048575)),
+    ];
+    for (i, (f, _)) in cases.iter().enumerate() {
+        b.set_formula(0, CellAddr::new(i as u32 + 1, 1)?, f)?;
+    }
+    b.recalculate()?;
+    check(&b, &cases);
+    Ok(())
+}
+
+#[test]
 fn depth_area_and_wildcard_work_limits() -> Result<()> {
     let mut b = source()?;
     let deep = format!("{}Data!B1{}", "OFFSET(".repeat(40), ",0,0)".repeat(40));
     let wide = format!("AREAS(({}Data!A1))", "Data!A1,".repeat(255));
-    for (addr, f) in [("A1", deep), ("A2", wide)] {
-        b.set_formula(0, a1(addr), &f)?;
-        assert_eq!(b.evaluate_cell(0, a1(addr))?, err("#VALUE!"));
-    }
+    b.set_formula(0, a1("A1"), &deep)?;
+    assert_eq!(b.evaluate_cell(0, a1("A1"))?, num(10));
+    b.set_formula(0, a1("A2"), &wide)?;
+    assert_eq!(b.evaluate_cell(0, a1("A2"))?, err("#VALUE!"));
     b.set_cell_value(1, a1("D1"), text(&"a".repeat(12000)))?;
     b.set_formula(
         0,
@@ -500,7 +562,9 @@ fn metadata_and_dynamic_targets_do_not_depend_on_import_order() -> Result<()> {
     for (i, (f, _)) in cases.iter().enumerate() {
         b.set_formula(0, CellAddr::new(i as u32 + 1, 1)?, f)?;
     }
-    assert!(!b.recalculate()?.has_cycles());
+    let cycles = b.recalculate()?.cycle_cells;
+    assert_eq!(cycles.len(), 1);
+    assert_eq!(cycles[0].address, a1("A8"));
     check(&b, &cases);
     let bad = replace_part_text(&b.to_bytes()?, "xl/worksheets/sheet2.xml", |xml| {
         assert!(xml.contains("</f><v>11</v>"));
@@ -589,7 +653,7 @@ fn computed_targets_follow_edits_and_bounded_chains() -> Result<()> {
         ("D2", num(22)),
         ("E1", num(33)),
         ("E2", err("#VALUE!")),
-        ("K1", err("#VALUE!")),
+        ("K1", num(31)),
         ("K10", num(31)),
         ("H2", err("#SPILL!")),
     ] {
@@ -613,10 +677,128 @@ fn dynamic_formula_names_share_the_depth_budget() -> Result<()> {
     )?;
     b.set_formula(1, a1("H1"), "DeepTotal")?;
     b.set_formula(0, a1("A1"), "IFERROR(OFFSET(Data!G1,0,1),99)")?;
+    b.recalculate()?;
+    assert_eq!(b.effective_value(0, a1("A1")), Some(&num(1)));
+    for i in 1..=257 {
+        b.set_formula(
+            0,
+            CellAddr::new(i, 2)?,
+            &format!("IFERROR(INDIRECT(\"B\"&{}),99)", i + 1),
+        )?;
+    }
+    b.set_cell_value(0, a1("B258"), num(1))?;
     assert!(matches!(
         b.recalculate(),
         Err(setjoin_spreadsheet::Error::LimitExceeded(_))
     ));
-    assert_eq!(b.cell(0, a1("A1")).and_then(|c| c.cached.as_ref()), None);
+    assert_eq!(b.cell(0, a1("B1")).and_then(|c| c.cached.as_ref()), None);
+    b.set_cell_value(0, a1("B257"), num(5))?;
+    b.recalculate_incremental()?;
+    assert_eq!(b.effective_value(0, a1("B1")), Some(&num(5)));
+    b.set_formula(0, a1("B257"), "IFERROR(INDIRECT(\"B\"&258),99)")?;
+    assert!(matches!(
+        b.recalculate_incremental(),
+        Err(setjoin_spreadsheet::Error::LimitExceeded(_))
+    ));
+    assert_eq!(
+        b.cell(0, a1("B1")).and_then(|c| c.cached.as_ref()),
+        Some(&num(5))
+    );
+    Ok(())
+}
+
+#[test]
+fn qualified_geometry_has_no_value_dependencies() -> Result<()> {
+    let mut b = Workbook::with_sheet_name("Sheet1")?;
+    b.add_sheet("Data")?;
+    for (formula, n) in [
+        ("ROWS(Sheet1!A:A)", 1048576),
+        ("ROW(Sheet1!A1)", 1),
+        ("COLUMN(Sheet1!A1)", 1),
+        ("COLUMNS(Sheet1!1:1)", 16384),
+        ("AREAS(Sheet1!A:A)", 1),
+        ("AREAS((Sheet1!A1,Sheet1!B:B))", 2),
+    ] {
+        b.set_formula(0, a1("A1"), formula)?;
+        assert!(!b.recalculate_incremental()?.has_cycles(), "{formula}");
+        assert_eq!(b.effective_value(0, a1("A1")), Some(&num(n)));
+    }
+    b.set_formula(0, a1("A1"), "ROWS(Data!A:A)")?;
+    b.set_formula(0, a1("B1"), "AREAS((Data!A1,Data!B2))")?;
+    b.set_formula(0, a1("C1"), "ROWS(INDIRECT(\"Missing!A:A\"))")?;
+    b.set_formula(1, a1("A1"), "A1")?;
+    assert_eq!(b.recalculate()?.cycle_cells.len(), 1);
+    assert_eq!(b.effective_value(0, a1("A1")), Some(&num(1048576)));
+    assert_eq!(b.effective_value(0, a1("B1")), Some(&num(2)));
+    assert_eq!(b.effective_value(0, a1("C1")), Some(&err("#REF!")));
+    b.set_cell_value(1, a1("A1"), num(1))?;
+    assert_eq!(b.recalculate_incremental()?.recalculated, 0);
+    Ok(())
+}
+
+#[test]
+fn dynamic_targets_see_final_static_results_in_either_sheet_order() -> Result<()> {
+    for first in ["Data", "Results"] {
+        let mut b = Workbook::with_sheet_name(first)?;
+        b.add_sheet(if first == "Data" { "Results" } else { "Data" })?;
+        let data = b.sheet_index("Data").expect("data sheet");
+        let output = 1 - data;
+        b.set_formula(data, a1("G1"), "1")?;
+        for i in 2..=9 {
+            b.set_formula(data, CellAddr::new(i, 7)?, &format!("G{}+1", i - 1))?;
+        }
+        b.set_formula(data, a1("H1"), "{11,22}")?;
+        b.set_cell_value(data, a1("I1"), num(7))?;
+        b.set_formula(output, a1("A1"), "OFFSET(Data!F9,0,1)")?;
+        b.set_formula(output, a1("A2"), "INDIRECT(\"Data!H\"&1)")?;
+        b.set_formula(output, a1("A3"), "OFFSET(Data!F1,0,2)")?;
+        b.set_formula(output, a1("A4"), "A1+1")?;
+        b.recalculate()?;
+        for _ in 0..2 {
+            assert_eq!(b.effective_value(output, a1("A1")), Some(&num(9)));
+            assert_eq!(b.effective_value(output, a1("A4")), Some(&num(10)));
+            for addr in ["A2", "A3"] {
+                assert_eq!(b.effective_value(output, a1(addr)), Some(&err("#SPILL!")));
+            }
+            assert_eq!(b.recalculate_incremental()?.recalculated, 4);
+        }
+        b.clear_cell(data, a1("I1"))?;
+        b.set_formula(data, a1("G1"), "10")?;
+        b.recalculate_incremental()?;
+        assert_eq!(b.effective_value(output, a1("A1")), Some(&num(18)));
+        assert_eq!(b.effective_value(output, a1("A2")), Some(&num(11)));
+    }
+    Ok(())
+}
+
+#[test]
+fn dynamic_cycles_cannot_be_masked_by_fallbacks() -> Result<()> {
+    let mut b = Workbook::new();
+    for (cell, formula) in [
+        ("A1", "IFERROR(OFFSET(C1,0,-1),999)"),
+        ("B1", "B1"),
+        ("D2", "IFERROR(INDIRECT(\"E\"&2),999)"),
+        ("E2", "IFERROR(INDIRECT(\"D\"&2),999)"),
+        ("F2", "IFERROR(D2,999)"),
+        ("G1", "IFERROR(XMATCH(1,OFFSET(C1,0,-1)),999)"),
+    ] {
+        b.set_formula(0, a1(cell), formula)?;
+    }
+    for _ in 0..2 {
+        assert!(b.recalculate_incremental()?.has_cycles());
+        for addr in ["A1", "B1", "D2", "E2", "F2", "G1"] {
+            assert_eq!(
+                b.effective_value(0, a1(addr)),
+                Some(&err("#VALUE!")),
+                "{addr}"
+            );
+        }
+    }
+    b.set_cell_value(0, a1("B1"), num(1))?;
+    b.set_cell_value(0, a1("E2"), num(1))?;
+    assert!(!b.recalculate_incremental()?.has_cycles());
+    for addr in ["A1", "D2", "F2", "G1"] {
+        assert_eq!(b.effective_value(0, a1(addr)), Some(&num(1)));
+    }
     Ok(())
 }

@@ -18,9 +18,10 @@ use std::rc::Rc;
 use crate::address::CellAddr;
 use crate::error::{Error, Result};
 use crate::eval::{
-    evaluate_for_spill_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
-    EvalOutput, Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
-    MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
+    evaluate_for_spill_with_budget, functions_x06, parse_defined_name_expressions, parse_formula,
+    EvalBudget, EvalOutput, Expr, ParsedNames, RefShape, Reference, ResultOverlay,
+    EVAL_WORK_BUDGET, MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES,
+    RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::model::Workbook;
@@ -385,8 +386,20 @@ const MAX_SPILL_WAVES: usize = 32;
 /// the pending assignments. Exceeding it fails closed before any cache commits.
 const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
+/// Strongest recalculation requirement of a formula and its expanded names.
+/// Pivot refresh can occur without cell edits. Computed addresses additionally
+/// need the results of formulas with no statically known consumers.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum RuntimeDependency {
+    #[default]
+    Static,
+    Pivot,
+    DynamicTarget,
+}
+
 #[derive(Clone, Default)]
 struct NameExpansion {
+    runtime: RuntimeDependency,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -399,6 +412,7 @@ struct NameExpansion {
 
 #[derive(Default)]
 struct Collected {
+    runtime: RuntimeDependency,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -611,6 +625,7 @@ fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Resul
 }
 
 struct GraphNode {
+    runtime: RuntimeDependency,
     key: (usize, CellAddr),
     expression: Option<Expr>,
     name_cycle: bool,
@@ -770,7 +785,24 @@ impl ExpansionContext<'_> {
                 self.collect_expression(left, context_sheet, depth + 1, output)?;
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { name, args } => {
+                let upper = name.to_ascii_uppercase();
+                let name = functions_x06::canonical(&upper);
+                match name {
+                    "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
+                    "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Pivot),
+                    "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
+                        // Direct areas contribute coordinates only. Leave the
+                        // expressions intact so evaluation checks sheet names.
+                        for area in functions_x06::areas(&args[0]) {
+                            if !matches!(area, Expr::Reference(_)) {
+                                self.collect_expression(area, context_sheet, depth + 1, output)?;
+                            }
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 for argument in args {
                     self.collect_expression(argument, context_sheet, depth + 1, output)?;
                 }
@@ -883,6 +915,7 @@ impl ExpansionContext<'_> {
                 None
             };
             let expansion = Rc::new(NameExpansion {
+                runtime: collected.runtime,
                 regions: collected.regions,
                 used_names: collected.used_names,
                 used_tables: collected.used_tables,
@@ -932,6 +965,7 @@ impl ExpansionContext<'_> {
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
         output.name_cycle |= expansion.name_cycle;
+        output.runtime = output.runtime.max(expansion.runtime);
         output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
@@ -988,6 +1022,7 @@ impl DependencyGraph {
                 collector.charge(1)?;
                 let id = nodes.len();
                 nodes.push(GraphNode {
+                    runtime: RuntimeDependency::Static,
                     key: (sheet_index, address),
                     expression: None,
                     name_cycle: false,
@@ -1047,6 +1082,7 @@ impl DependencyGraph {
                     }
                 }
                 node.name_cycle = collected.name_cycle;
+                node.runtime = collected.runtime;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
                     regions,
@@ -1216,6 +1252,11 @@ impl DependencyGraph {
         fn seed(id: usize, dirty: &mut BTreeSet<usize>, queue: &mut VecDeque<usize>) {
             if dirty.insert(id) {
                 queue.push_back(id);
+            }
+        }
+        for (id, node) in self.nodes.iter().enumerate() {
+            if node.runtime != RuntimeDependency::Static {
+                seed(id, &mut dirty, &mut queue);
             }
         }
         let mut range_scan_work = 0usize;
@@ -1663,11 +1704,14 @@ fn recalculate_with_limits(
             .copied()
             .filter(|id| !blocked.contains(id))
             .collect();
-        let has_active_dirty_consumer = |id: usize| {
-            graph
-                .dependents
-                .get(id)
-                .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+        let dynamic = |id: usize| graph.nodes[id].runtime == RuntimeDependency::DynamicTarget;
+        let retain_all = active_dirty.iter().any(|&id| dynamic(id));
+        let retain_result = |id: usize| {
+            retain_all
+                || graph
+                    .dependents
+                    .get(id)
+                    .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
                 || dyn_dependents
                     .get(id)
                     .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
@@ -1713,10 +1757,10 @@ fn recalculate_with_limits(
         // overlay.
         if workbook.calc.has_calculated && !full && !is_full_selection {
             for (id, node) in graph.nodes.iter().enumerate() {
-                if dirty.contains(&id) {
+                if dirty.contains(&id) || blocked.contains(&id) {
                     continue;
                 }
-                if !has_active_dirty_consumer(id) {
+                if !retain_result(id) {
                     continue;
                 }
                 let Some(cell) = workbook.cell(node.key.0, node.key.1) else {
@@ -1773,14 +1817,21 @@ fn recalculate_with_limits(
             }
             indegree.insert(*id, count);
         }
-        let mut ready: BTreeSet<usize> = active_dirty
+        // Complete all ready static nodes (including spill obstruction checks)
+        // before evaluating computed addresses, independent of worksheet order.
+        let priority = |id| (dynamic(id), id);
+        let mut ready: BTreeSet<_> = active_dirty
             .iter()
             .filter(|id| indegree.get(id) == Some(&0))
             .copied()
+            .map(priority)
             .collect();
         let mut evaluated: BTreeSet<usize> = BTreeSet::new();
+        let mut dynamic_depths = BTreeMap::new();
+        let mut waiting: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut suspended = BTreeMap::new();
 
-        while let Some(id) = ready.pop_first() {
+        while let Some((_, id)) = ready.pop_first() {
             let node = &graph.nodes[id];
             let (sheet_index, anchor) = node.key;
             let (result, is_cycle) = if node.name_cycle {
@@ -1797,10 +1848,12 @@ fn recalculate_with_limits(
                         limits.total_work, limits.total_value_elements
                     )));
                 }
-                let node_work_limit = limits.node_work.min(remaining_work);
-                let node_element_limit = limits.node_value_elements.min(remaining_elements);
-                let mut node_budget =
-                    EvalBudget::with_value_limit(node_work_limit, node_element_limit);
+                let mut node_budget = suspended.remove(&id).unwrap_or_else(|| {
+                    EvalBudget::with_value_limit(limits.node_work, limits.node_value_elements)
+                });
+                node_budget.restrict_to_run(remaining_work, remaining_elements);
+                let node_work_limit = node_budget.remaining();
+                let node_element_limit = node_budget.remaining_value_elements();
                 let output = evaluate_for_spill_with_budget(
                     expression,
                     CellLocation {
@@ -1810,6 +1863,7 @@ fn recalculate_with_limits(
                     workbook,
                     &graph.names,
                     &overlay,
+                    dynamic(id).then_some(&dynamic_depths),
                     &next_spill.ranges,
                     &next_spill.blocked,
                     &mut node_budget,
@@ -1842,6 +1896,21 @@ fn recalculate_with_limits(
                         "recalculation exceeded {} work units or {} materialized value elements",
                         limits.total_work, limits.total_value_elements
                     )));
+                }
+                // Wait on at most one unresolved producer per consumer. Retry
+                // work is charged above. Cycles never become ready and follow
+                // the same path as statically blocked nodes below.
+                if let Some(target) = node_budget.pending_target.take() {
+                    if let Some(&producer) = graph.node_by_cell.get(&target) {
+                        if active_dirty.contains(&producer) {
+                            waiting.entry(producer).or_default().push(id);
+                            suspended.insert(id, node_budget);
+                        }
+                    }
+                    continue;
+                }
+                if dynamic(id) {
+                    dynamic_depths.insert(node.key, node_budget.dynamic_depth);
                 }
                 let anchor_value = match output {
                     EvalOutput::Scalar(value) => {
@@ -2046,7 +2115,7 @@ fn recalculate_with_limits(
                 payload_bytes,
                 limits.total_cache_bytes,
             )?;
-            if has_active_dirty_consumer(id) {
+            if retain_result(id) {
                 charge_cache_bytes(
                     &mut total_cache_bytes,
                     payload_bytes,
@@ -2056,6 +2125,9 @@ fn recalculate_with_limits(
             }
             assignments.push((node.key, result));
             evaluated.insert(id);
+            if let Some(consumers) = waiting.remove(&id) {
+                ready.extend(consumers.into_iter().map(priority));
+            }
             if let Some(consumers) = graph.dependents.get(id) {
                 for consumer in consumers {
                     let Some(entry) = indegree.get_mut(consumer) else {
@@ -2064,7 +2136,7 @@ fn recalculate_with_limits(
                     if *entry > 0 {
                         *entry -= 1;
                         if *entry == 0 && active_dirty.contains(consumer) {
-                            ready.insert(*consumer);
+                            ready.insert(priority(*consumer));
                         }
                     }
                 }
@@ -2084,7 +2156,7 @@ fn recalculate_with_limits(
                     if *entry > 0 {
                         *entry -= 1;
                         if *entry == 0 && active_dirty.contains(consumer) {
-                            ready.insert(*consumer);
+                            ready.insert(priority(*consumer));
                         }
                     }
                 }
