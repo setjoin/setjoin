@@ -110,8 +110,19 @@ describe('XlsxPivotCachePanel', () => {
 		}
 	});
 
+	it.each(Object.keys(blocked))('rejects an inherited %s without showing partial results', field => {
+		const report = { ...blocked };
+		Object.setPrototypeOf(report, blocked);
+		Reflect.deleteProperty(report, field);
+		const { container } = setup(report);
+		expect(status()).toHaveTextContent('could not be checked');
+		expect(container.querySelector('dl, button')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it.each([
 		['missing report', null],
+		['array with report fields', Object.assign([], blocked)],
 		['missing source evidence', { ...full, refusedOlapCount: undefined }],
 		['negative count', { ...full, refusedExternalCount: -1 }],
 		['negative zero', { ...full, refusedOdbcCount: -0 }],
@@ -227,6 +238,12 @@ describe('XlsxPivotCachePanel', () => {
 		expect(panel).toHaveTextContent('32.768 / 32.768');
 		expect(button).toHaveAccessibleName('Probleme prüfen');
 		expect(button).toHaveFocus();
+		setLocale('en');
+		await tick();
+		expect(panel).toHaveAttribute('lang', 'en');
+		expect(screen.getByRole('alert')).toHaveTextContent('Please use a range or table in this workbook.');
+		expect(button).toHaveAccessibleName('Review issues');
+		expect(button).toHaveFocus();
 	});
 
 	it('preserves wrapping, touch targets, disabled hover and focus contrast in the CSSOM', () => {
@@ -237,19 +254,22 @@ describe('XlsxPivotCachePanel', () => {
 				rule instanceof CSSMediaRule && rule.conditionText === condition);
 			return Array.from(condition ? media?.cssRules ?? [] : sheet.cssRules)
 				.filter(rule => rule instanceof CSSStyleRule)
-				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+				.find(rule => rule.selectorText.replaceAll("'", '"').split(/,\s*/).includes(selector))?.style;
 		}
 		const target = '.pivot-cache :global(button.sj-btn)';
+		const normal = '(forced-colors: none)';
 		const forced = '(forced-colors: active)';
+		expect(style('.pivot-cache')?.minWidth).toMatch(/^0(px)?$/);
+		expect(style('.pivot-cache')?.gridTemplateColumns).toBe('minmax(0, 1fr)');
 		expect(style(target)).toMatchObject({
 			paddingBlock: 'var(--space-1)', height: 'auto', whiteSpace: 'normal', maxWidth: '100%'
 		});
 		expect(style(target, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
 		});
-		for (const selector of ['h2:focus-visible', '.pivot-cache :global(button.sj-btn:focus-visible)']) {
+		for (const selector of ['h2:focus', '.pivot-cache :global(button.sj-btn:focus-visible)']) {
 			expect(style(selector)).toBeUndefined();
-			expect(style(selector, '(forced-colors: none)')).toMatchObject({
+			expect(style(selector, normal)).toMatchObject({
 				outline: 'none', boxShadow: 'var(--focus-ring)'
 			});
 			expect(style(selector, forced)).toMatchObject({
@@ -258,10 +278,17 @@ describe('XlsxPivotCachePanel', () => {
 		}
 		expect(style(target, forced)?.borderColor).toMatch(/^ButtonBorder$/i);
 		expect(style('.pivot-alert', forced)?.color).toMatch(/^CanvasText$/i);
+		expect(style('.pivot-alert p:first-child::before')?.verticalAlign).toBe('middle');
 		expect(style('.pivot-alert p:first-child::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		for (const state of ['', ':hover', ':active']) {
-			const selector = ".pivot-cache :global(button.sj-btn[aria-disabled='true']" + state + ')';
-			expect(style(selector)).toMatchObject({ cursor: 'not-allowed', borderColor: 'var(--border-disabled)' });
+			const selector = '.pivot-cache :global(button.sj-btn[aria-disabled="true"]' + state + ')';
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, normal)).toMatchObject({
+				cursor: 'not-allowed', opacity: '0.5', color: '',
+				background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+			});
+			expect(style(selector, forced)?.background).toMatch(/^ButtonFace$/i);
+			expect(style(selector, forced)?.opacity).toBe('1');
 			expect(style(selector, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(selector, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}
