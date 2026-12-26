@@ -7,16 +7,17 @@
 	type Reason = (typeof reasons)[number];
 	export type OofLoopGuardSummary = Readonly<Record<Reason, number>>;
 
+	const en = {
+		title: 'Out-of-office loop prevention',
+		counts: 'Suppressed automatic replies by reason',
+		empty: 'No automatic replies were suppressed for these reasons.',
+		cooldownHits: 'Cooldown hits',
+		unavailable: 'Suppression counts are unavailable. Please try again later.',
+		refresh: 'Refresh counts', pending: 'Refreshing counts…', complete: 'Refresh complete.',
+		failed: 'Could not refresh the counts. Please try again.'
+	};
 	const messages = {
-		en: {
-			title: 'Out-of-office loop prevention',
-			counts: 'Suppressed automatic replies by reason',
-			empty: 'No automatic replies were suppressed for these reasons.',
-			cooldownHits: 'Cooldown hits',
-			unavailable: 'Suppression counts are unavailable. Please try again later.',
-			refresh: 'Refresh counts', pending: 'Refreshing counts…', complete: 'Refresh complete.',
-			failed: 'Could not refresh the counts. Please try again.'
-		},
+		en,
 		zh: {
 			title: '外出自动回复循环防护',
 			counts: '按原因统计的自动回复拦截次数',
@@ -35,7 +36,7 @@
 			refresh: 'Zahlen aktualisieren', pending: 'Zahlen werden aktualisiert…', complete: 'Aktualisierung abgeschlossen.',
 			failed: 'Die Zahlen konnten nicht aktualisiert werden. Versuchen Sie es erneut.'
 		}
-	} satisfies Record<Locale, Record<string, string>>;
+	} satisfies Record<Locale, typeof en>;
 
 	function readCounts(summary: OofLoopGuardSummary | null) {
 		if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return null;
@@ -169,7 +170,7 @@
 	.oof-guard :global(button.sj-btn[aria-disabled='true']:active) {
 		cursor: wait;
 		background: var(--surface-disabled);
-		border-color: var(--border-disabled);
+		border-color: var(--border-active);
 		color: var(--text-secondary);
 	}
 
@@ -195,6 +196,9 @@
 		.oof-guard, p, dt { color: CanvasText; }
 		dl { border-color: ButtonBorder; }
 		.oof-dot { border: 1px solid CanvasText; }
+		.oof-guard :global(button.sj-btn:hover:not(:disabled, [aria-disabled='true'])) {
+			border-color: Highlight;
+		}
 		.oof-guard :global(button.sj-btn[aria-disabled='true']),
 		.oof-guard :global(button.sj-btn[aria-disabled='true']:hover),
 		.oof-guard :global(button.sj-btn[aria-disabled='true']:active) {

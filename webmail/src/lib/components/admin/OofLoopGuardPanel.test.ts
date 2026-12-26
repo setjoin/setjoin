@@ -169,14 +169,17 @@ describe('Out-of-office loop prevention', () => {
 		expect(screen.getByText('1,234')).toBeVisible();
 	});
 
-	it('wraps touch targets and preserves focus, dot and disabled hover contrast in the CSSOM', () => {
+	it('checks touch targets, focus, status dots and button contrast in the CSSOM', () => {
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
 		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
 		function style(selector: string, condition?: string) {
 			const rules = condition ? media.find(rule => rule.conditionText === condition)?.cssRules : sheet.cssRules;
 			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
-				.find(rule => rule.selectorText.replaceAll("'", '"').split(/,\s*/).includes(selector))?.style;
+				.find(rule => {
+					const selectors = rule.selectorText.replaceAll("'", '"');
+					return selectors === selector || selectors.split(/,\s*/).includes(selector);
+				})?.style;
 		}
 		const button = '.oof-guard :global(button.sj-btn)';
 		const forced = '(forced-colors: active)';
@@ -201,11 +204,16 @@ describe('Out-of-office loop prevention', () => {
 		}
 		expect(style('p', forced)?.color).toMatch(/^CanvasText$/i);
 		expect(style('.oof-dot', forced)?.border).toMatch(/^1px solid CanvasText$/i);
+		const enabledHover = '.oof-guard :global(button.sj-btn:hover:not(:disabled, [aria-disabled="true"]))';
+		expect(style(enabledHover, forced)?.borderColor).toMatch(/^Highlight$/i);
 		for (const selector of [
 			'.oof-guard :global(button.sj-btn[aria-disabled="true"])',
-			'.oof-guard :global(button.sj-btn[aria-disabled="true"]:hover)'
+			'.oof-guard :global(button.sj-btn[aria-disabled="true"]:hover)',
+			'.oof-guard :global(button.sj-btn[aria-disabled="true"]:active)'
 		]) {
-			expect(style(selector)?.background).toBe('var(--surface-disabled)');
+			expect(style(selector)).toMatchObject({
+				background: 'var(--surface-disabled)', borderColor: 'var(--border-active)'
+			});
 			expect(style(selector, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(selector, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}
