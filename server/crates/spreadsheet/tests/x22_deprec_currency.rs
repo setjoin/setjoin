@@ -90,18 +90,11 @@ fn french_proration_acceleration_and_residuals() {
             168.19672131147541,
         ),
         ("AMORLINC(2400,39679,39813,300,7,0.15,1)", 0.0),
-        ("AMORDEGRC(2400,39679,39813,300,0,0.15,1)", 330.0),
-        ("AMORDEGRC(2400,39679,39813,300,1,0.15,1)", 776.0),
         // Half-year on the 30/360 calendar. Lives 4, 5 and 8.
         ("AMORDEGRC(1000,43831,44013,0,0,0.25)", 188.0),
         ("AMORDEGRC(1000,43831,44013,0,0,0.2)", 200.0),
         ("AMORDEGRC(1000,43831,44013,0,0,0.125)", 156.0),
         ("AMORDEGRC(1000,43831,44013,0,1,0.25)", 305.0),
-        ("AMORDEGRC(1000,43831,44013,0,3,0.2)", 115.0),
-        ("AMORDEGRC(1000,43831,44013,0,4,0.2)", 87.0),
-        ("AMORDEGRC(1000,43831,44013,0,5,0.2)", 86.0),
-        ("AMORDEGRC(1000,43831,44013,0,6,0.2)", 0.0),
-        ("AMORDEGRC(1000,43831,44013,700,1,0.2)", 100.0),
         // End of February to end of March distinguishes the 30/360 bases.
         ("AMORLINC(3600,43524,43555,0,0,0.1,0)", 30.0),
         ("AMORLINC(3600,43524,43555,0,0,0.1,4)", 32.0),
@@ -109,7 +102,6 @@ fn french_proration_acceleration_and_residuals() {
             "AMORLINC(3600,43831.9,44013,0,0,0.1,1)",
             360.0 * 182.0 / 366.0,
         ),
-        ("AMORLINC(3600,43831,44013,0,0,0.1,2)", 182.0),
         (
             "AMORLINC(3600,43831,44013,0,0,0.1,3)",
             360.0 * 182.0 / 365.0,
@@ -120,6 +112,39 @@ fn french_proration_acceleration_and_residuals() {
             360.0 * 730.0 / 365.5,
         ),
     ]);
+}
+
+#[test]
+fn amordegrc_terminal_charge_depends_on_salvage() {
+    let schedule = [330.0, 776.0, 485.0, 303.0, 190.0, 158.0, 0.0, 0.0];
+    for (period, expected) in schedule.into_iter().enumerate() {
+        let formula = format!("AMORDEGRC(2400,39679,39813,300,{period},0.15,1)");
+        close(evaluate(&formula), expected, &formula);
+    }
+    numbers(&[
+        ("AMORDEGRC(1000,43831,44013,700,1,0.2)", 400.0),
+        ("AMORDEGRC(1000,43831,44013,700,2,0.2)", 0.0),
+        // With no salvage threshold, declining charges continue until they round to zero.
+        ("AMORDEGRC(1000,43831,44013,0,3,0.2)", 115.0),
+        ("AMORDEGRC(1000,43831,44013,0,4,0.2)", 69.0),
+        ("AMORDEGRC(1000,43831,44013,0,5,0.2)", 42.0),
+        ("AMORDEGRC(1000,43831,44013,0,6,0.2)", 25.0),
+        ("AMORDEGRC(1000,43831,44013,0,1e9,0.2)", 0.0),
+    ]);
+}
+
+#[test]
+fn french_functions_reject_actual_360() {
+    for formula in [
+        "AMORLINC(3600,43831,44013,0,0,0.1,2)",
+        "AMORDEGRC(3600,43831,44013,0,0,0.1,2)",
+    ] {
+        assert_eq!(
+            evaluate(formula),
+            CellValue::Error("#NUM!".into()),
+            "{formula}"
+        );
+    }
 }
 
 #[test]
@@ -177,6 +202,7 @@ fn fixed_rates_and_triangulation() {
         (r#"EUROCONVERT(1,"eur","dem")"#, 1.96),
         (r#"EUROCONVERT(-1,"EUR","ITL")"#, -1936.0),
         (r#"EUROCONVERT(1,"EUR","BEF")"#, 40.0),
+        (r#"EUROCONVERT(1,"EUR","PTE")"#, 200.0),
         (r#"EUROCONVERT(1,"EUR","HRK")"#, 7.53),
         (r#"EUROCONVERT(1.234,"DEM","DEM")"#, 1.234),
         (r#"EUROCONVERT(100,"DEM","FRF")"#, 335.39),
@@ -185,6 +211,23 @@ fn fixed_rates_and_triangulation() {
         (r#"EUROCONVERT(100,"DEM","FRF",TRUE)"#, 335.3854885138279),
         (r#"EUROCONVERT(100,"DEM","EUR",TRUE,3)"#, 51.12918811962185),
     ]);
+}
+
+#[test]
+fn declining_balance_coercion_precedes_domain_checks() {
+    for (formula, expected) in [
+        ("DDB(-1,0,4,#N/A)", "#N/A"),
+        (r#"DB(-1,0,4,1,"bad")"#, "#VALUE!"),
+        ("VDB(-1,0,4,0,1,2,#REF!)", "#REF!"),
+        ("VDB(1,-1,4,0,#DIV/0!,#N/A)", "#DIV/0!"),
+        ("DDB(1,0,0,1,#REF!)", "#REF!"),
+    ] {
+        assert_eq!(
+            evaluate(formula),
+            CellValue::Error(expected.into()),
+            "{formula}"
+        );
+    }
 }
 
 #[test]

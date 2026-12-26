@@ -69,9 +69,6 @@ fn calculate(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) -> Result<f6
                 salvage: args.number()?,
                 life: args.number()?,
             };
-            if asset.cost < 0.0 || asset.salvage < 0.0 || asset.life <= 0.0 {
-                return Err(ERR_NUM.into());
-            }
             let period = args.number()?;
             match name {
                 "DB" => asset.fixed(period.trunc(), args.optional_number(12.0)?.trunc()),
@@ -96,7 +93,16 @@ struct Asset {
 }
 
 impl Asset {
+    // Validate inside each calculation so all argument coercions happen first.
+    fn validate(&self) -> Result<(), String> {
+        if self.cost < 0.0 || self.salvage < 0.0 || self.life <= 0.0 {
+            return Err(ERR_NUM.into());
+        }
+        Ok(())
+    }
+
     fn fixed(&self, period: f64, months: f64) -> Result<f64, String> {
+        self.validate()?;
         let last = self.life + if months < 12.0 { 1.0 } else { 0.0 };
         if !(1.0..=12.0).contains(&months) || period < 1.0 || period > last {
             return Err(ERR_NUM.into());
@@ -122,6 +128,7 @@ impl Asset {
     }
 
     fn double(&self, period: f64, factor: f64) -> Result<f64, String> {
+        self.validate()?;
         if period < 1.0 || period > self.life || factor <= 0.0 {
             return Err(ERR_NUM.into());
         }
@@ -138,6 +145,7 @@ impl Asset {
         no_switch: bool,
         ctx: &mut EvalContext<'_>,
     ) -> Result<f64, String> {
+        self.validate()?;
         if start < 0.0 || end < start || end > self.life || factor <= 0.0 {
             return Err(ERR_NUM.into());
         }
@@ -205,7 +213,7 @@ fn currency(code: &str) -> Result<(f64, i32), String> {
         "NLG" => (2.20371, 2),
         "BEF" | "LUF" => (40.3399, 0),
         "ATS" => (13.7603, 2),
-        "PTE" => (200.482, 2),
+        "PTE" => (200.482, 0),
         "FIM" => (5.94573, 2),
         "IEP" => (0.787564, 2),
         "GRD" => (340.750, 0),

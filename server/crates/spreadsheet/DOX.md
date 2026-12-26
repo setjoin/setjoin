@@ -395,8 +395,10 @@ budget aborts recalculation before any cache is committed.
   `#DIV/0!` for zero life. `SYD(cost,salvage,life,per)` weights that amount
   by `2*(life-per+1)/(life*(life+1))`. Nonpositive life or period and
   periods past life return `#NUM!` for SYD.
-- DB, DDB and VDB require nonnegative cost and salvage and positive life.
-  Invalid schedules and nonpositive factors return `#NUM!`.
+- DB, DDB and VDB coerce arguments left to right before checking numeric
+  domains, so a later argument error takes precedence over an invalid cost,
+  salvage or life. Negative cost or salvage, nonpositive life or factor
+  and invalid schedules return `#NUM!`.
   `DB(cost,salvage,life,period,[month])` rounds
   `1-(salvage/cost)^(1/life)` to three decimals before applying it to book
   value. Zero cost returns zero. Period and month truncate to integers.
@@ -417,17 +419,20 @@ budget aborts recalculation before any cache is committed.
   periods, nonpositive rates and unsupported bases or coefficient tiers
   return `#NUM!`. Period and basis truncate to integers. Period 0 uses
   the fraction from purchase to first close. Bases are US 30/360 (0,
-  default), actual/actual (1), actual/360 (2), actual/365 (3) and European
-  30/360 (4). Actual/actual uses calendar year length, leap-day inclusion
+  default), actual/actual (1), actual/365 (3) and European 30/360 (4).
+  Both functions reject actual/360 (2) with `#NUM!`.
+  Actual/actual uses calendar year length, leap-day inclusion
   across a year boundary or mean year length for spans over a year.
   Changing `date1904` dirties all formulas and drops caches on save until
   recalculation.
 - AMORLINC uses cost times rate, retaining fractional amounts and limiting
   the last charge to the residual above salvage. AMORDEGRC multiplies rate
   by 1.5 for lives of 3 through 4, 2 for 5 through 6 and 2.5 above 6,
-  using life = 1/rate. It rounds charges to whole units before updating
-  book value, capped at the remaining depreciable amount. The period before
-  ceiling(life) uses half the opening book and the last clears the residual.
+  using life = 1/rate. After period 0, each rounded declining charge
+  reduces the balance above salvage. If the charge would make that balance
+  negative, that period returns half its opening book value rounded to
+  whole units, even if this exceeds the balance. Later periods return zero.
+  With zero salvage, declining charges continue until they round to zero.
 - `DOLLARDE(amount,fraction)` and `DOLLARFR(amount,fraction)` keep the
   integer part and rescale the signed remainder between the truncated
   denominator and the smallest power of ten at least that large. Negative
@@ -442,7 +447,7 @@ budget aborts recalculation before any cache is committed.
   two non-EUR currencies does a supplied precision round the intermediate
   EUR amount to that many decimal places. By default the intermediate stays
   unrounded. Full precision skips final rounding only. Otherwise round to
-  whole units for BEF, LUF, ITL, ESP and GRD and two decimals for all others.
+  whole units for BEF, LUF, ITL, ESP, PTE and GRD and two decimals for all others.
   Rounding uses nearest with ties away from zero.
 
 `tests/x22_deprec_currency.rs` compares numbers within

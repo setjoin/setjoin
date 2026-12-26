@@ -22,7 +22,7 @@ pub(super) fn amortize(
         || purchase > close
         || period < 0.0
         || rate <= 0.0
-        || !(0.0..=4.0).contains(&basis)
+        || !matches!(basis, 0.0 | 1.0 | 3.0 | 4.0)
     {
         return Err(ERR_NUM.into());
     }
@@ -50,39 +50,33 @@ pub(super) fn amortize(
         return Err(ERR_NUM.into());
     };
     let declining = coefficient * rate;
-    let last = life.ceil();
-    if period > last {
-        return Ok(0.0);
-    }
     let first = (cost * declining * fraction).round().min(amount);
     if period == 0.0 {
         return Ok(first);
     }
-    // Each rounded charge changes the next opening balance. A zero charge
-    // stays zero until the last two periods, so skip that entire run.
     let mut book = cost - first;
+    let mut rest = book - salvage;
     let mut current = 1.0;
-    while current <= period && book > salvage {
+    while current <= period && rest > 0.0 {
         if !ctx.charge(1) {
             return Err(ERR_VALUE.into());
         }
-        let charge = if current == last {
-            book - salvage
-        } else if current == last - 1.0 {
-            (book / 2.0).round()
-        } else {
-            (book * declining).round()
+        let charge = (book * declining).round();
+        rest -= charge;
+        // Only the period crossing salvage gets half the opening book.
+        if rest < 0.0 {
+            return Ok(if current == period {
+                (book * 0.5).round()
+            } else {
+                0.0
+            });
         }
-        .min(book - salvage);
-        if current == period {
+        // With zero salvage the charge can round to zero forever.
+        if current == period || charge == 0.0 {
             return Ok(charge);
         }
-        if charge == 0.0 && current < last - 1.0 {
-            current = last - 1.0;
-        } else {
-            book -= charge;
-            current += 1.0;
-        }
+        book -= charge;
+        current += 1.0;
     }
     Ok(0.0)
 }
@@ -96,7 +90,6 @@ fn year_fraction(workbook: &Workbook, start: f64, end: f64, basis: u8) -> Result
     let days = end - start;
     Ok(match basis {
         1 => days / actual_year(from, to),
-        2 => days / 360.0,
         3 => days / 365.0,
         _ => f64::from(days_360(from, to, basis == 4)) / 360.0,
     })
