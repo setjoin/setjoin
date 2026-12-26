@@ -156,6 +156,24 @@ resolver and must check both Notes and mail access for references.
 `tests/e08_ink.rs` covers this in-memory contract. A live OCR engine, canvas
 UI, SQL persistence and native OneNote ink parity remain pending.
 
+## Recording bookmarks (E09, #1112)
+
+`src/audio_marks.rs` models a synthetic recording in memory. The caller
+supplies current access decisions through `Access`. Consent defaults to denied.
+Start, resume and every captured chunk check recording consent. A media-only
+share plan checks separate sharing consent and carries no note content.
+
+Each note anchor keeps one offset in captured milliseconds. Seeking pauses
+capture, resume appends at the end, and reopen starts paused at zero.
+The caller resolves visible text separately for private originals, shared
+copies and mail references on each read. Missing or revoked media blocks
+playback and sharing while visible notes retain their offsets and show
+`Missing` or `Revoked`.
+
+`tests/e09_audio_marks.rs` uses synthetic inputs only. Live authorization,
+device capture, playback, sharing, persistence and isolated OneNote comparison
+remain pending. No SQL or runtime wiring is added. `feature.notes` stays OFF.
+
 ## OneNote preflight and import plan (E11, #1114)
 
 `src/onenote_import.rs` operates on one decoded notebook inventory in memory.
