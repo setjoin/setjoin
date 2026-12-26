@@ -81,10 +81,7 @@ impl Function {
                 let x = scalar(x)?;
                 let mean = scalar(mean)?;
                 let sigma = scalar(sigma)?;
-                if sigma == 0.0 {
-                    return Err(Value::error(ERR_DIV0));
-                }
-                if sigma < 0.0 {
+                if sigma <= 0.0 {
                     return Err(Value::error(ERR_NUM));
                 }
                 let diff = x - mean;
@@ -101,6 +98,9 @@ impl Function {
                 let [data, k] = fixed(args)?;
                 let mut data = numbers(data)?;
                 let k = scalar(k)?;
+                if k < 0.0 {
+                    return Err(Value::error(ERR_NUM));
+                }
                 let p = if quartile { k.trunc() / 4.0 } else { k };
                 sort(&mut data, ctx)?;
                 percentile(&data, p, exclusive)?
@@ -197,7 +197,8 @@ fn collect_a(value: Value, data: &mut Vec<f64>) -> EvalResult<()> {
             }
             Ok(())
         }
-        item => collect_a_item(item.dereference(), data),
+        Value::Reference(inner) => collect_a_item(*inner, data),
+        scalar => collect_plain_numbers(scalar, data),
     }
 }
 
@@ -231,7 +232,7 @@ fn moments(moment: Moment, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> EvalR
     }
     let minimum = match moment {
         Moment::Kurtosis => 4,
-        Moment::Skew { sample: true } => 3,
+        Moment::Skew { .. } => 3,
         Moment::Dispersion { sample: true, .. } => 2,
         _ => 1,
     };
@@ -389,6 +390,9 @@ fn percent_rank(data: &[f64], x: f64, digits: f64, exclusive: bool) -> EvalResul
 }
 
 fn frequency(data: Vec<f64>, bins: Vec<f64>, ctx: &mut EvalContext<'_>) -> EvalResult<Value> {
+    if bins.is_empty() {
+        return Ok(Value::Number(data.len() as f64));
+    }
     let rows = bins.len() + 1;
     if rows > MAX_SPILL_CELLS {
         if check_shape_boundary(rows as u32, 1, ctx) {

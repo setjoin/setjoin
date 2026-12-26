@@ -387,10 +387,11 @@ and C05 `SUBTOTAL` profiles. Unknown functions evaluate to `#NAME?`.
 `src/eval/stats_var.rs` evaluates 23 functions using C02 arguments and C04
 arrays. Names are case-insensitive and accept an imported `_xlfn.` prefix.
 Numeric aggregates ignore referenced and array text, logicals and blanks.
-Direct numeric text and logical arguments use C02 numeric coercion.
-`VARA`, `VARPA`, `STDEVA` and `STDEVPA` include text as zero and logicals as
-1 or 0, including in references and arrays. Blanks stay excluded. Errors
-propagate in argument order. Non-finite numeric results give `#NUM!`.
+`VARA`, `VARPA`, `STDEVA` and `STDEVPA` count referenced and array text as
+zero and logicals as 1 or 0, skipping blanks. Direct scalar arguments follow
+C02 numeric coercion across both groups. Numeric text is parsed, other text
+gives `#VALUE!`, logicals become 1 or 0 and omitted arguments count as zero.
+Errors propagate in argument order. Non-finite numeric results give `#NUM!`.
 
 - `VAR.S`, `VARA`, `STDEV.S` and `STDEVA` divide the sum of squared deviations
   by `n-1`. `VAR.P`, `VARPA`, `STDEV.P` and `STDEVPA` divide by `n`. Standard
@@ -402,14 +403,15 @@ propagate in argument order. Non-finite numeric results give `#NUM!`.
   returns `m3 / m2^(3/2)`. `SKEW` multiplies this by `sqrt(n*(n-1))/(n-2)`.
   `KURT` returns adjusted excess kurtosis
   `(n-1)*((n+1)*m4/m2^2 - 3*(n-1))/((n-2)*(n-3))`.
-  Minimum counts are 1, 3 and 4 respectively. Insufficient counts or zero
-  variance give `#DIV/0!`. `STANDARDIZE(x,mean,sigma)` returns `(x-mean)/sigma`,
-  with `#DIV/0!` for zero sigma and `#NUM!` for negative sigma.
+  Both skew functions require at least three values and `KURT` requires four.
+  Insufficient counts or zero variance give `#DIV/0!`.
+  `STANDARDIZE(x,mean,sigma)` returns `(x-mean)/sigma` for positive sigma
+  and `#NUM!` for zero or negative sigma.
 - `PERCENTILE.INC` linearly interpolates at one-based position `1+(n-1)*k`
   for `0 <= k <= 1`. `PERCENTILE.EXC` uses `(n+1)*k` for `0 < k < 1`.
   `QUARTILE.INC` and `QUARTILE.EXC` use the corresponding rule with
-  `k = trunc(quart)/4`. Empty data, invalid fractions and positions outside
-  `[1,n]` give `#NUM!`.
+  `k = trunc(quart)/4`. Negative quartiles give `#NUM!` before truncation.
+  Empty data, invalid fractions and positions outside `[1,n]` give `#NUM!`.
 - `PERCENTRANK.INC` uses zero-based position divided by `n-1` (zero for a
   singleton match). `PERCENTRANK.EXC` divides one-based position by `n+1`.
   Both take the first exact tie and interpolate in gaps. Outside values give
@@ -424,8 +426,9 @@ propagate in argument order. Non-finite numeric results give `#NUM!`.
 - `FREQUENCY(data,bins)` returns one column with one row per numeric bin
   plus a final row for values above all bins. Each observation goes to the
   smallest inclusive upper bound that contains it. Results follow input bin
-  order and the first duplicate gets the count. Empty data gives zeros,
-  empty bins give the numeric count. C04 owns the 65,536-cell spill limit,
+  order and the first duplicate gets the count. Empty data gives zeros.
+  With no numeric bins the result is a scalar count of numeric observations,
+  including in nested calls. C04 owns the 65,536-cell spill limit,
   obstructions, recovery, ghost cells and `#` consumers.
 
 `tests/x15_stats_var.rs` checks numeric results within

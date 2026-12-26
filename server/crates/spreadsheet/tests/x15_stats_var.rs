@@ -236,7 +236,7 @@ fn references_arrays_and_direct_arguments_keep_distinct_coercion_rules() {
             ("STDEVA(A1:A8)", (77_f64 / 30.).sqrt()),
             ("STDEVPA(A1:A8)", (77_f64 / 36.).sqrt()),
             ("VARA({TRUE,FALSE,\"text\"})", 1. / 3.),
-            ("VARPA(TRUE,FALSE,\"text\")", 2. / 9.),
+            ("VARPA(TRUE,FALSE,A5)", 2. / 9.),
             ("LARGE(A1:A8,1)", 4.),
             ("PERCENTILE.INC(A1:A8,0.5)", 3.),
             ("_xlfn.var.s(A1:A8)", 2.),
@@ -272,7 +272,35 @@ fn references_arrays_and_direct_arguments_keep_distinct_coercion_rules() {
 }
 
 #[test]
-fn sample_sizes_constant_samples_and_zero_sigma() {
+fn a_variants_coerce_direct_text_and_omitted_arguments() {
+    let mut wb = Workbook::new();
+    check_numbers(
+        &mut wb,
+        &[
+            ("VARA(2,4,\"9\")", 13.),
+            ("VARA(2,,4)", 4.),
+            ("VARPA(2,4,\"9\")", 26. / 3.),
+            ("VARPA(2,,4)", 8. / 3.),
+            ("STDEVA(2,4,\"9\")", 13_f64.sqrt()),
+            ("STDEVA(2,,4)", 2.),
+            ("STDEVPA(2,4,\"9\")", (26_f64 / 3.).sqrt()),
+            ("STDEVPA(2,,4)", (8_f64 / 3.).sqrt()),
+        ],
+    );
+    check_errors(
+        &mut wb,
+        "#VALUE!",
+        &[
+            "VARA(\"text\")",
+            "VARPA(TRUE,FALSE,\"text\")",
+            "STDEVA(2,\"text\")",
+            "STDEVPA(2,\"text\")",
+        ],
+    );
+}
+
+#[test]
+fn sample_sizes_and_constant_samples() {
     let mut wb = Workbook::new();
     check_numbers(
         &mut wb,
@@ -281,7 +309,7 @@ fn sample_sizes_constant_samples_and_zero_sigma() {
             ("STDEV.P(42)", 0.),
             ("STDEVPA(TRUE)", 0.),
             ("VAR.S(2,2)", 0.),
-            ("SKEW.P(2,9)", 0.),
+            ("SKEW.P(2,5,8)", 0.),
             ("KURT(1,2,3,4)", -1.2),
         ],
     );
@@ -292,21 +320,28 @@ fn sample_sizes_constant_samples_and_zero_sigma() {
             "VAR.S(2)",
             "STDEV.S(2)",
             "STDEVA(TRUE)",
-            "VARA(\"text\")",
             "VAR.P(A1:A4)",
             "VAR.S({})",
             "VARPA(A1)",
             "STDEV.P(A1:A4)",
             "SKEW(1,2)",
             "SKEW.P(1)",
+            "SKEW.P(2,9)",
             "KURT(1,2,3)",
             "SKEW(4,4,4)",
             "SKEW.P(4,4,4)",
             "KURT(4,4,4,4)",
-            "STANDARDIZE(5,5,0)",
         ],
     );
-    check_errors(&mut wb, "#NUM!", &["STANDARDIZE(1,2,-1)"]);
+}
+
+#[test]
+fn standardize_rejects_nonpositive_sigma() {
+    check_errors(
+        &mut Workbook::new(),
+        "#NUM!",
+        &["STANDARDIZE(5,5,0)", "STANDARDIZE(1,2,-1)"],
+    );
 }
 
 #[test]
@@ -346,6 +381,7 @@ fn inclusive_exclusive_interpolation_and_order_statistic_boundaries() {
             "QUARTILE.EXC({1,2},1)",
             "QUARTILE.EXC({1,2},3)",
             "QUARTILE.EXC({1,2,3},4)",
+            "QUARTILE.INC({4,2,9,8},-0.5)",
             "QUARTILE.INC({1,2},5)",
             "SMALL({1,2},0.9)",
             "LARGE({1,2},0)",
@@ -399,6 +435,23 @@ fn percent_ranks_truncate_and_ranks_respect_ties_and_order() {
             "RANK.EQ(3,{1,2})",
             "RANK.AVG(0,{1,2})",
         ],
+    );
+}
+
+#[test]
+fn frequency_without_bins_is_scalar_in_nested_calls() {
+    let mut wb = Workbook::new();
+    check_numbers(
+        &mut wb,
+        &[
+            ("IF(TRUE,FREQUENCY({1,3},{}),0)", 2.),
+            ("ABS(FREQUENCY({1,3},{}))", 2.),
+            ("STANDARDIZE(FREQUENCY({1,3},{}),1,2)", 0.5),
+        ],
+    );
+    assert_eq!(
+        evaluate(&mut wb, "ISERROR(FREQUENCY({1,3},{}))"),
+        CellValue::Boolean(false)
     );
 }
 
