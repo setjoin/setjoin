@@ -16,7 +16,7 @@ function expectDenied() {
 	expect(screen.queryByRole('link')).toBeNull();
 	expect(screen.getByRole('alert')).toHaveTextContent('You cannot access these settings with this account.');
 	const status = screen.getByRole('status');
-	expect(status).toHaveAttribute('aria-busy', 'false');
+	expect(status).not.toHaveAttribute('aria-busy');
 	expect(status).toBeEmptyDOMElement();
 }
 
@@ -44,7 +44,7 @@ describe('/settings/impersonation-policy', () => {
 		const alert = screen.getByRole('alert');
 		expect(heading).toHaveTextContent('Exchange impersonation policy');
 		expect(status).toHaveAttribute('aria-atomic', 'true');
-		expect(status).toHaveAttribute('aria-busy', 'true');
+		expect(status).not.toHaveAttribute('aria-busy');
 		expect(status).toHaveTextContent('Loading...');
 		expect(alert).toHaveAttribute('aria-atomic', 'true');
 		expect(alert).toBeEmptyDOMElement();
@@ -57,7 +57,7 @@ describe('/settings/impersonation-policy', () => {
 		const previous = panel();
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
 		expect(screen.getByRole('status')).toBe(status);
-		expect(status).toHaveAttribute('aria-busy', 'false');
+		expect(status).not.toHaveAttribute('aria-busy');
 		expect(status).toBeEmptyDOMElement();
 		expect(screen.getAllByRole('alert')).toContain(alert);
 		expect(alert).toBeEmptyDOMElement();
@@ -102,19 +102,31 @@ describe('/settings/impersonation-policy', () => {
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
-	it('remounts the panel on account, authentication and discovery changes', async () => {
-		const { authUser } = await renderAsUser(Page, {}, member);
+	it('retires the login listener on each owner change and on unmount', async () => {
+		const listen = vi.spyOn(login.mailLoginSignal(), 'addEventListener');
+		const { authUser, unmount } = await renderAsUser(Page, {}, member);
+		function listenerLifetime() {
+			const options = listen.mock.calls.at(-1)?.[2];
+			return typeof options === 'object' ? options.signal : undefined;
+		}
 		for (const change of [
 			() => user.set({ ...authUser, userId: 2 }),
 			() => authGeneration.update(value => value + 1),
 			() => jmapSession.update(session => session && { ...session })
 		]) {
 			const previous = panel();
+			const lifetime = listenerLifetime();
+			expect(lifetime?.aborted).toBe(false);
 			change();
 			await tick();
+			expect(lifetime?.aborted).toBe(true);
 			expect(previous).not.toBeInTheDocument();
 			expect(panel()).toBeVisible();
 		}
+		const lifetime = listenerLifetime();
+		expect(lifetime?.aborted).toBe(false);
+		unmount();
+		expect(lifetime?.aborted).toBe(true);
 	});
 
 	it('ignores the previous login ending and revokes the current login before discovery updates', async () => {

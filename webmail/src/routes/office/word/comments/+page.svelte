@@ -51,7 +51,7 @@
 
 <div class="comments" lang={$locale}>
 	<h1>{labels.title}</h1>
-	<p role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+	<p role="status" aria-atomic="true">
 		{#if !$sessionResolved}{labels.checking}{:else if active}{labels.guidance}{/if}
 	</p>
 	<p role="alert" aria-atomic="true">{#if $sessionResolved && !active}{labels.denied}{/if}</p>
