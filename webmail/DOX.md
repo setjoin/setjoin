@@ -2973,6 +2973,25 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP stock confirmation and RFQ comparison (T10.c)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpStockConfirmedRfq.ts)
+defaults OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpStockConfirmedRfq.test.ts) compare zero, one or
+multiple stock rows against a preregistered outcome. The fixture uses whole
+units and a fixed date. Each reservation increase advances its row revision
+once. Matching totals cannot conceal an owner swap or a missing zero row.
+
+Confirmation requires the scoped grant, complete order lines, lock order,
+transaction receipt, job lease, commit and acceptance by the isolated receiver
+before the final stock read. The subsequent request for quotation (RFQ) must repeat the order lines
+and confirmed balances. Lost contention and constraint failures require
+unchanged rows and no job or RFQ. Scheduling and production oversell decisions
+remain outside this comparison.
+
+No live server, UI, database, Odoo or migration execution occurs. Fixtures
+cannot supply the same-build T07 and T08 host evidence required for acceptance.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
