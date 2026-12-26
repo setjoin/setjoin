@@ -1,0 +1,195 @@
+// J02 Stage 0. Original numbers are opaque keys, including any leading zeroes.
+export type FamilyCandidate = Readonly<{
+	originalId: string;
+	title: string;
+	sourceRef: string;
+	kind: 'feature' | 'version-note' | 'license-note' | 'duplicate' | 'unclassified';
+	duplicateOf?: string;
+	requiresDevice: boolean;
+}>;
+
+export type DowngradeProposal = Readonly<{
+	originalId: string;
+	sourceRef: string;
+	impact: 'reduce-scope' | 'defer' | 'exclude';
+	proposal: string;
+	rationale: string;
+}>;
+
+type OwnerDecision = Readonly<{
+	ownerId: string;
+	decision: 'approve' | 'return';
+	receiptRef: string;
+	target: string;
+}>;
+
+export type FamilyReview = Readonly<{
+	originalId: string;
+	scope: string;
+	evidenceKind: 'source-comparison' | 'installation' | 'screenshot' | 'mock' | 'missing';
+	evidenceRef: string;
+	expected: string;
+	actual: string;
+	difference: string;
+	rationale: string;
+	dispute?: string;
+	resolutionRef?: string;
+	recommendation: 'adopt' | 'accept-downgrade' | 'decline';
+	ownerDecision?: OwnerDecision;
+}>;
+
+type Checklist = Readonly<{ sourceRef: string; originalIds: readonly string[] }>;
+
+export type TwelveRoundDossier = Readonly<{
+	ownerId: string;
+	// The candidate extract of the original table. The checklists may cover other rows too.
+	originals: readonly FamilyCandidate[];
+	firstRound: Checklist;
+	stillUnverified: Checklist;
+	downgrades: readonly DowngradeProposal[];
+	reviews: readonly FamilyReview[];
+}>;
+
+function present(value: string | undefined): boolean {
+	return typeof value === 'string' && value.trim().length > 0;
+}
+
+function validIds(ids: readonly string[]): boolean {
+	return ids.every(id => present(id) && id === id.trim()) && new Set(ids).size === ids.length;
+}
+
+function checklistIds(list: Checklist): ReadonlySet<string> | null {
+	return present(list.sourceRef) && validIds(list.originalIds) ? new Set(list.originalIds) : null;
+}
+
+function snapshotReview({ ownerDecision, ...review }: FamilyReview) {
+	return Object.freeze({
+		...review,
+		ownerDecision: ownerDecision ? Object.freeze({ ...ownerDecision }) : null
+	});
+}
+
+function checkReview(review: ReturnType<typeof snapshotReview>, proposal?: DowngradeProposal) {
+	const blockers: string[] = [];
+	if (review.evidenceKind !== 'source-comparison' || !present(review.evidenceRef)) {
+		blockers.push('comparison-required');
+	}
+	for (const field of ['scope', 'expected', 'actual', 'difference', 'rationale'] as const) {
+		if (!present(review[field])) blockers.push(`missing:${field}`);
+	}
+	if (present(review.dispute) && !present(review.resolutionRef)) blockers.push('open-dispute');
+	if (review.recommendation === 'accept-downgrade' && !proposal) blockers.push('no-downgrade');
+	if (!['adopt', 'accept-downgrade', 'decline'].includes(review.recommendation)) {
+		blockers.push('unknown-recommendation');
+	}
+	return blockers;
+}
+
+function checkCandidate(
+	candidate: FamilyCandidate,
+	originals: ReadonlyMap<string, FamilyCandidate>,
+	firstRound: ReadonlySet<string> | null,
+	downgrade?: DowngradeProposal
+) {
+	const blockers: string[] = [];
+	const { kind, duplicateOf } = candidate;
+	if (!present(candidate.sourceRef) || !present(candidate.title)) blockers.push('missing-original');
+	if (kind === 'unclassified') blockers.push('classification-required');
+	if (kind === 'duplicate') {
+		const canonical = duplicateOf ? originals.get(duplicateOf) : undefined;
+		if (!duplicateOf || !(canonical ? canonical.kind === 'feature' : firstRound?.has(duplicateOf))) {
+			blockers.push('invalid-duplicate-link');
+		}
+	} else if (duplicateOf !== undefined) {
+		blockers.push('conflicting-duplicate-link');
+	}
+	if (candidate.requiresDevice !== false) blockers.push('device-pending');
+	if (downgrade && (!present(downgrade.sourceRef) || !present(downgrade.rationale) ||
+		!present(downgrade.proposal) || !['reduce-scope', 'defer', 'exclude'].includes(downgrade.impact))) {
+		blockers.push('incomplete-downgrade');
+	}
+	return blockers;
+}
+
+function approvedStatus(recommendation: FamilyReview['recommendation'], downgrade?: DowngradeProposal) {
+	if (recommendation === 'decline') return 'declined';
+	if (recommendation === 'adopt') return 'adopted';
+	if (downgrade?.impact === 'reduce-scope') return 'reduced';
+	if (downgrade?.impact === 'defer') return 'deferred';
+	if (downgrade?.impact === 'exclude') return 'excluded';
+	return 'pending';
+}
+
+/** Compare synthetic records by original number. A target binds a decision to the
+ * exact material reviewed locally. Authenticating the owner requires a server. */
+export function adjudicateTwelveRoundFamilies(input: TwelveRoundDossier) {
+	const { originals, firstRound, stillUnverified, ownerId } = input;
+	const ids = originals.map(row => row.originalId);
+	const originalById = new Map(originals.map(row => [row.originalId, row]));
+	const firstRoundIds = checklistIds(firstRound);
+	const unverifiedIds = checklistIds(stillUnverified);
+	const problems: string[] = [];
+	if (ids.length !== 65 || !validIds(ids)) problems.push('expected-65-unique-originals');
+	if (!firstRoundIds) problems.push('invalid-first-round');
+	if (!unverifiedIds) problems.push('invalid-unverified-list');
+
+	const downgrades = Object.freeze(input.downgrades.map(proposal => Object.freeze({
+		...proposal,
+		matched: originalById.has(proposal.originalId),
+		stillUnverified: unverifiedIds?.has(proposal.originalId) ?? null
+	})));
+	if (downgrades.length !== 17 || !validIds(downgrades.map(row => row.originalId))) {
+		problems.push('expected-17-unique-downgrades');
+	}
+	if (downgrades.some(row => !row.matched)) problems.push('unmatched-downgrade');
+	const reviews = Object.freeze(input.reviews.map(snapshotReview));
+	if (!validIds(reviews.map(row => row.originalId))) problems.push('invalid-review-ids');
+	if (reviews.some(row => !originalById.has(row.originalId))) problems.push('unmatched-review');
+
+	const rows = originals.map(original => {
+		const candidate = Object.freeze({ ...original });
+		const { originalId, kind } = candidate;
+		const inFirstRound = firstRoundIds?.has(originalId) ?? null;
+		const unverified = unverifiedIds?.has(originalId) ?? null;
+		const downgrade = downgrades.find(row => row.originalId === originalId);
+		const review = reviews.find(row => row.originalId === originalId) ?? null;
+		const blockers = checkCandidate(candidate, originalById, firstRoundIds, downgrade);
+		if (problems.length) blockers.push('invalid-dossier');
+		if (unverified) blockers.push('still-unverified');
+
+		const eligible = kind === 'feature' && inFirstRound === false;
+		if (review) blockers.push(...checkReview(review, downgrade));
+		else if (eligible) blockers.push('missing-review');
+		if (eligible && !present(ownerId)) blockers.push('missing-owner');
+
+		// Project fields in a fixed order. A changed proposal, dispute or outcome needs fresh approval.
+		const ownerTarget = eligible && review && !blockers.length ? JSON.stringify([
+			ownerId, originalId, candidate.title, candidate.sourceRef, firstRound.sourceRef,
+			stillUnverified.sourceRef, downgrade?.sourceRef, downgrade?.impact, downgrade?.proposal,
+			downgrade?.rationale, review.scope, review.evidenceRef, review.expected, review.actual,
+			review.difference, review.rationale, review.dispute, review.resolutionRef, review.recommendation
+		]) : null;
+		const decision = review?.ownerDecision;
+		const approved = ownerTarget !== null && decision?.decision === 'approve' &&
+			decision.ownerId === ownerId && present(decision.receiptRef) && decision.target === ownerTarget;
+		if (ownerTarget && !approved) blockers.push('owner-approval-required');
+		const status = approved && review ? approvedStatus(review.recommendation, downgrade)
+			: blockers.length ? 'pending' : 'reference-only';
+		return Object.freeze({
+			candidate, inFirstRound, unverified, downgrade, review, ownerTarget, status,
+			blockers: Object.freeze(blockers)
+		});
+	});
+
+	const commitments = rows.flatMap(({ candidate, status, review, downgrade }) => {
+		const scope = status === 'adopted' ? review?.scope : status === 'reduced' ? downgrade?.proposal : null;
+		return scope ? [Object.freeze({ originalId: candidate.originalId, scope })] : [];
+	});
+	return Object.freeze({
+		ownerId, firstRoundRef: firstRound.sourceRef, unverifiedRef: stillUnverified.sourceRef,
+		problems: Object.freeze(problems), rows: Object.freeze(rows), downgrades, reviews,
+		devicePendingIds: Object.freeze(originals.filter(row => row.requiresDevice).map(row => row.originalId)),
+		commitments: Object.freeze(commitments),
+		enabled: false, comparison: 'untested', productPassed: false
+	} as const);
+}
