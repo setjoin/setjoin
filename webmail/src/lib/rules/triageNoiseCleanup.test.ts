@@ -26,7 +26,10 @@ function event(messageId: string, changes: Partial<TriageEvent> = {}): TriageEve
 }
 
 function replay(subject: SuggestionSubject, changes: Partial<ReplayEvidence> = {}): ReplayEvidence {
-	return { subject, action: archive, asOfMs: nowMs, windowDays: 90, hurtCount: 0, ...changes };
+	return {
+		subject, action: archive, asOfMs: nowMs, windowDays: 90, readOnly: true, complete: true,
+		matchCount: 5, hurtCount: 0, ...changes,
+	};
 }
 
 function message(messageId: string, changes: Partial<NoiseMessage> = {}): NoiseMessage {
@@ -102,15 +105,32 @@ describe('SR4 manual triage', () => {
 		const unrelated = rows.map(row => ({ ...row, fromAddr: row.messageId + '@example.org' }));
 		expect(probe({ events: unrelated })).toEqual([]);
 	});
+});
 
-	it('rejects missing, stale, wrong-scope, invalid or conflicting evidence', () => {
-		const hurt = replay(list, { hurtCount: 1 });
+describe('SR4 replay requirements', () => {
+	const clear = replay(list);
+	const hurt = replay(list, { hurtCount: 1 });
+	const incomplete = replay(list, { complete: false });
+	const differentCount = replay(list, { matchCount: 6 });
+
+	it('requires a clear replay for both proposals and rechecks archive on confirmation', () => {
+		const input = { ...fixture, enabled: true, replays: [clear] };
+		const cleanup = suggestTriageNoiseCleanup(input).find(item => item.kind === 'cleanup');
+		if (!cleanup) throw new Error('Expected a cleanup proposal');
+		const request = { id: cleanup.id, choice: 'auto-archive-rule', confirmed: true } as const;
+		expect(confirmHygieneChoice(input, request)?.choice).toBe('auto-archive-rule');
 		for (const reports of [
 			[], [replay(list, { asOfMs: nowMs - 1 })], [replay(list, { windowDays: 89 })],
-			[replay({ ...list, mailboxId: 'other' })], [replay(list, { hurtCount: NaN })],
-			[replay(list, { hurtCount: -1 })], [replay(list), hurt], [hurt, replay(list)],
+			[replay({ ...list, mailboxId: 'other' })], [replay(list, { action: move })],
+			[replay(list, { hurtCount: NaN })], [replay(list, { hurtCount: -1 })],
+			[replay(list, { matchCount: 0 })], [replay(list, { matchCount: 1.5 })],
+			[replay(list, { readOnly: false })], [incomplete], [hurt],
+			[clear, hurt], [hurt, clear], [clear, incomplete], [incomplete, clear],
+			[clear, differentCount], [differentCount, clear],
 		]) {
-			expect(probe({ replays: reports })).toEqual([]);
+			const current = { ...input, replays: reports };
+			expect(suggestTriageNoiseCleanup(current)).toEqual([]);
+			expect(confirmHygieneChoice(current, request)).toBeUndefined();
 		}
 	});
 });
@@ -119,6 +139,24 @@ describe('SR4 low-engagement cleanup', () => {
 	function cleanup(rows: readonly NoiseMessage[]) {
 		return suggestions({ events: [], messages: rows });
 	}
+
+	it('requires the exact cleanup subject even when broader archive replays are clear', () => {
+		const bulk = messages.map(row => ({ ...row, listId: null, bulk: true }));
+		expect(suggestions({ events: [], replays: [replay(address), replay(domain)] })).toEqual([]);
+		expect(suggestions({ events: [], messages: bulk, replays: [replay(domain)] })).toEqual([]);
+	});
+
+	it('honors sender domain opt-outs for bulk addresses and entire mixed-domain lists', () => {
+		const bulk = messages.map(row => ({ ...row, listId: null, bulk: true }));
+		const mixed = [...messages, message('6', { fromAddr: 'guest@example.net' })];
+		for (const rows of [bulk, messages, mixed]) {
+			const input = { events: [], messages: rows };
+			expect(suggestions({ ...input, suppressed: [{ ...domain, mailboxId: 'other' }] })).toHaveLength(1);
+			expect(suggestions({ ...input, suppressed: [domain] })).toEqual([]);
+		}
+		const guest = { ...domain, value: 'EXAMPLE.NET' };
+		expect(suggestions({ events: [], messages: mixed, suppressed: [guest] })).toEqual([]);
+	});
 
 	it('needs five distinct in-scope messages through the inclusive 30-day boundary', () => {
 		const four = messages.slice(0, 4);
