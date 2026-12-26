@@ -307,6 +307,9 @@ fn field(tag: Tag, text: &str) -> Result<Node<'_>, Error> {
     if text.len() > MAX_FIELD_BYTES {
         return Err(Error::InvalidResults);
     }
+    if tag == SUBJECT && text.trim().is_empty() {
+        return Ok(node(SUBJECT, vec![]));
+    }
     Ok(value(tag, check_text(text)?))
 }
 
@@ -335,11 +338,7 @@ impl<'a> SearchRequest<'a> {
                 })
             }
             (Query::Mailbox(_), Matches::Mailbox(entries)) => self.page(entries.iter(), |entry| {
-                let subject = if entry.subject.is_empty() {
-                    node(SUBJECT, vec![])
-                } else {
-                    field(SUBJECT, entry.subject)?
-                };
+                let subject = field(SUBJECT, entry.subject)?;
                 Ok(vec![
                     value(CLASS, "Email"),
                     field(LONG_ID, entry.long_id)?,
@@ -676,7 +675,22 @@ mod tests {
             subject: "",
             ..entry
         };
-        assert!(req.encode_response(Matches::Mailbox(&[untitled])).is_ok());
+        let empty = req.encode_response(Matches::Mailbox(&[untitled])).unwrap();
+        for subject in ["   ", "\t \u{2003}"] {
+            let blank = MailboxEntry { subject, ..entry };
+            assert_eq!(
+                req.encode_response(Matches::Mailbox(&[blank])).unwrap(),
+                empty
+            );
+        }
+        let oversized = MailboxEntry {
+            subject: &" ".repeat(MAX_FIELD_BYTES + 1),
+            ..entry
+        };
+        assert_eq!(
+            req.encode_response(Matches::Mailbox(&[oversized])),
+            Err(Error::InvalidResults)
+        );
         let bad = MailboxEntry {
             subject: "alpha\r",
             ..entry

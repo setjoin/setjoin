@@ -7,6 +7,7 @@ import { createOfflineStatusEvents, type OfflineStatusSender } from "./offlineSt
 import { OfflineSyncCoordinator, type OfflineSyncDependencies } from "./offlineSyncCoordinator";
 
 type Flush = OfflineSyncDependencies["flushOutbox"];
+type CloseMode = "purge" | "dispose";
 type Outbox = Pick<
 	ReturnType<typeof createMailOutbox>,
 	"peekDue" | "markSending" | "markSent" | "markRetry"
@@ -215,7 +216,7 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 				throw failure("Offline network update failed");
 			}
 			checkActive();
-			if (!online) events.emit({ app: "mail", status: "offline" });
+			if (online !== true) events.emit({ app: "mail", status: "offline" });
 		},
 		subscribe(send: OfflineStatusSender) {
 			return guarded(() => {
@@ -228,7 +229,10 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 		},
 	};
 
-	async function close() {
+	// A later quit must not turn a failed revocation into a successful cache-preserving close.
+	let closeMode: CloseMode | undefined;
+	async function close(mode: CloseMode) {
+		closeMode ??= mode;
 		for (const unsubscribe of listeners) unsubscribe();
 		listeners.clear();
 		const retry = [...failedCleanup];
@@ -236,8 +240,9 @@ function openEpoch(id: string, deps: OfflineIpcDependencies, revoke: () => void)
 		// Invoke every cancellation synchronously, even when a sibling throws.
 		const actions = [
 			() => lifetime.abort(),
-			() => sync.purgeAccount(id),
-			() => deps.notes.wipeAccount(Number(id)),
+			...(closeMode === "dispose"
+				? [() => sync.dispose()]
+				: [() => sync.purgeAccount(id), () => deps.notes.wipeAccount(Number(id))]),
 			...[...handoffs].map((handoff) => () => handoff.revoke()),
 			...retry.map(cleanup),
 		];
@@ -259,10 +264,12 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 	let retiring: Epoch | null = null;
 	let target: { id: string | null } = { id: null };
 	let transition: Promise<Epoch | null> | null = null;
+	let disposed = false;
 
 	/** Only the latest target can be admitted. Superseded requests receive no session. */
 	async function switchAccount(next: string | null): Promise<OfflineIpcSession | null> {
 		if (next !== null) checkAccount(next);
+		if (disposed && next !== null) return null;
 		if (active && active.id === next) return active.session;
 		if (!transition || target.id !== next) target = { id: next };
 		const request = target;
@@ -296,7 +303,7 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 					transition = null;
 				}
 			});
-			sweep = retiring?.close();
+			sweep = retiring?.close(disposed ? "dispose" : "purge");
 		}
 		const epoch = await transition;
 		return target === request && epoch === active ? epoch?.session ?? null : null;
@@ -308,5 +315,11 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 		else if (retiring?.id === id) await (transition ?? switchAccount(null));
 	}
 
-	return { switchAccount, revokeAccount };
+	/** Before quit, drain work and preserve the active cache. Prior revocations still apply. */
+	async function dispose(): Promise<void> {
+		disposed = true;
+		await switchAccount(null);
+	}
+
+	return { switchAccount, revokeAccount, dispose };
 }
