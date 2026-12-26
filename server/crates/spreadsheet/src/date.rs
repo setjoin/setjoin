@@ -1,6 +1,8 @@
 //! Excel serial dates. Calendar constructors default to the 1900 system.
 //!
-//! For raw 1904-system serials use `Workbook::serial_day` for calendar conversion.
+//! Calendar conversions here use the 1900 epoch. For workbook serials use
+//! [`Workbook::serial_day`](crate::Workbook::serial_day). Worksheet functions
+//! apply the same workbook date system in `functions_x13`.
 //! Serial 60 is Excel's fictitious 1900-02-29: it stays representable as a
 //! serial but has no calendar date, so `to_ymd` returns `None`.
 
@@ -153,7 +155,7 @@ fn is_leap(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
+pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,

@@ -1,7 +1,7 @@
 //! Workbook calculation policy, reproducible volatile inputs and bounded iteration.
 
 use std::collections::BTreeSet;
-use std::time::{SystemTime, UNIX_EPOCH};
+
 
 use crate::{CellAddr, CellLocation, CellValue, Error, ExcelDate, RecalcReport, Result, Workbook};
 
@@ -94,27 +94,6 @@ impl VolatileContext {
         }
     }
 
-    pub(crate) fn sample(self, date1904: bool) -> Sample {
-        let now = self.fixed.map_or_else(
-            || {
-                let seconds = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or_else(|e| -e.duration().as_secs_f64(), |d| d.as_secs_f64());
-                25_569.0 + seconds / 86_400.0 - if date1904 { 1462.0 } else { 0.0 }
-            },
-            |date| date.in_system(date1904).serial(),
-        );
-        Sample { now }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Sample {
-    pub now: f64,
-}
-
-pub(crate) fn volatile_function(name: &str) -> bool {
-    matches!(name.to_ascii_uppercase().as_str(), "NOW" | "TODAY")
 }
 
 impl Workbook {
@@ -153,13 +132,13 @@ impl Workbook {
     }
 
     pub fn set_volatile_context(&mut self, context: VolatileContext) -> Result<()> {
-        let previous = std::mem::replace(&mut self.calc.volatile, context);
+        let previous = std::mem::replace(&mut self.calc.local_clock, context.fixed);
         let seed = std::mem::replace(
             &mut self.calc.random_seed,
             context.fixed.map(|_| context.seed),
         );
         if let Err(error) = self.invalidate_calculation() {
-            self.calc.volatile = previous;
+            self.calc.local_clock = previous;
             self.calc.random_seed = seed;
             return Err(error);
         }

@@ -1133,6 +1133,66 @@ edits the source, compares incremental and full results, then saves, reopens
 and recalculates. **Native Windows Excel LTSC 2024 applicability, locale
 parity and independent reopen remain pending** for all 19 functions.
 
+## Date and time functions (X13, #1087)
+
+`src/functions_x13.rs` evaluates the following scalar worksheet functions,
+including case-insensitive names and the OOXML `_xlfn.` prefix. Each returns
+a numeric value or an Excel error. Formatting stays with the cell.
+
+| Functions | Result and boundaries |
+| --- | --- |
+| DATE, DATEVALUE, YEAR, MONTH, DAY | Whole serial or component. DATE adds 1900 to years 0–1899 and normalizes months and days. DATEVALUE validates calendar fields. |
+| TIME, TIMEVALUE, HOUR, MINUTE, SECOND | Fraction of a day or component. TIME wraps nonnegative totals at midnight. Components use the nearest whole second. |
+| TODAY, NOW | Whole day or day plus time from one clock sample. |
+| WEEKDAY, WEEKNUM, ISOWEEKNUM | Weekday or week number. Types 1, 2 and 11–17 select week starts. WEEKDAY also supports zero-based type 3. WEEKNUM type 21 uses ISO weeks. |
+| NETWORKDAYS, NETWORKDAYS.INTL | Signed inclusive count. Reversing endpoints negates the count. |
+| WORKDAY, WORKDAY.INTL | Serial after a signed workday shift excluding the starting day. Zero keeps the starting day. |
+| DATEDIF, DAYS, DAYS360 | Complete intervals (Y, M, D, YD, YM, MD), signed calendar days or US/European 30/360 days. DATEDIF rejects reversed inputs and borrows from the previous month for MD. |
+| EDATE, EOMONTH | Shift by truncated months and clamp to the target month or select its last day. |
+| YEARFRAC | Nonnegative year fraction for bases 0–4. Actual/actual uses the average year length across the calendar years touched for spans over a year. |
+
+**Epoch and parsing.** `Workbook::with_date_system(DateSystem::Excel1904)`
+creates a 1904 workbook. `date_system()` reports the epoch, including the
+validated `workbookPr@date1904` flag preserved on save. Date-formatted
+literal cells carry raw workbook serials. Standalone `ExcelDate` calendar
+methods use the 1900 epoch, so subtract 1,462 when converting a civil
+`ExcelDate` to a 1904 cell serial and add it back before Gregorian conversion.
+The formula evaluator treats serial zero as January day zero in 1900 and
+1904-01-01 in 1904. Only the 1900 system includes 1900-02-29 (serial 60)
+and the continuous Excel weekday sequence through that day. Serial inputs
+outside zero through the end of 9999-12-31 produce `#NUM!`.
+
+Parsing is locale-independent. Supported forms include year-first or
+US month-first numeric dates with four-digit years, English month names
+(`29-Feb-2024`, `February 29, 2024`), and `h:mm[:ss[.fraction]]` with optional
+AM/PM. Date and time may be joined with a space or `T`. Invalid text and
+wrong arity return `#VALUE!`. Host locale inference is outside this profile.
+
+**Work limits.** Default weekends are Saturday and Sunday. INTL accepts
+codes 1–7 and 11–17 or seven Monday-first bits (1 means weekend). Invalid
+codes yield `#NUM!`. Invalid strings including `1111111` yield `#VALUE!`.
+Holiday ranges and arrays are limited to 65,536 positions per call
+(`#NUM!` above that), subject to the evaluator's work and materialization
+budgets. Blank cells, duplicate dates and weekend holidays do not reduce
+the count. Whole weeks and two searches in sorted holidays leave at most
+six individual days per count. WORKDAY searches at most 22 times.
+
+**Volatility.** Every full or incremental recalculation samples the clock
+once for all TODAY and NOW calls, including defined names and spill retries.
+These formulas and their dependents recalculate even without edits. Cached
+values stay unchanged between calls. The default civil timezone is UTC.
+For another local timezone, the caller resolves timezone and daylight saving
+rules and supplies `set_local_clock(Some(local_date_time))` using a civil
+`ExcelDate::from_ymd_hms` reading before calculation.
+The reading is fixed until replaced or reset with
+`None`. It is never serialized. No background timer runs.
+
+`tests/x13_dates_workdays.rs` checks all 25 functions in both systems with
+synthetic inputs, poisoned caches, incremental edits, full recalculation and
+save/reopen. Types, errors and whole numbers are exact. Fractional results
+use absolute tolerance 1e-10 and zero relative tolerance. Native Windows
+Excel LTSC 2024 comparison, including locale and clock behavior, remains pending.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

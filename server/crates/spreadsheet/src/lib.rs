@@ -130,6 +130,7 @@ pub use conditional_format::{
 };
 pub use date::ExcelDate;
 pub use error::{Error, Result};
+pub use eval::functions_x13::DateSystem;
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
 pub use formula::{
     quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,

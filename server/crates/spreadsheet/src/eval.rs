@@ -42,6 +42,8 @@ pub(crate) mod functions_x06;
 mod lambda;
 #[path = "functions_x12.rs"]
 mod functions_x12;
+#[path = "functions_x13.rs"]
+pub(crate) mod functions_x13;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -1043,10 +1045,10 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// Shared evaluation work budget. A single cell evaluation gets its own
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
-    pub(crate) sample: Option<crate::calc_mode::Sample>,
     /// First unpublished dynamic target. The scheduler retries after it runs.
     pub(crate) pending_target: Option<(usize, CellAddr)>,
     pub(crate) dynamic_depth: usize,
+    pub(crate) clock_sample: Option<f64>,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1065,9 +1067,9 @@ impl EvalBudget {
 
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
-            sample: None,
             pending_target: None,
             dynamic_depth: 0,
+            clock_sample: None,
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -2526,17 +2528,6 @@ fn malformed_arity_error<'a>(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
-    if crate::calc_mode::volatile_function(name) {
-        let sample = ctx
-            .budget
-            .sample
-            .get_or_insert_with(|| ctx.workbook.calc.volatile.sample(ctx.workbook.date1904()));
-        return match (name, args.as_slice()) {
-            ("NOW", []) => Value::Number(sample.now),
-            ("TODAY", []) => Value::Number(sample.now.floor()),
-            _ => Value::error(ERR_VALUE),
-        };
-    }
     if let Some(function) = crate::functions_x04::lookup(name) {
         return match function(args, ctx) {
             Ok(value) | Err(value) => value,
@@ -2678,6 +2669,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name),"TODAY"|"NOW"|"DAY"|"MONTH"|"YEAR"|"DATEVALUE"|"HOUR"|"MINUTE"|"SECOND"|"TIMEVALUE"|"ISOWEEKNUM"|"WEEKDAY"|"WEEKNUM"|"DAYS"|"EDATE"|"EOMONTH"|"DAYS360"|"YEARFRAC"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|"DATE"|"TIME"|"DATEDIF") => functions_x13::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "T" | "BAHTTEXT" | "VALUE" | "ARRAYTOTEXT" | "VALUETOTEXT" | "DOLLAR" | "FIXED" | "NUMBERVALUE" | "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "TEXTAFTER" | "TEXTBEFORE" | "TEXTSPLIT" | "REPLACE" | "REPLACEB" | "SUBSTITUTE" | "REPT" | "TEXT") => functions_x12::evaluate(name, args, ctx),
         "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE" | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error),
         _ if array_shape::arity(name).is_some() => {

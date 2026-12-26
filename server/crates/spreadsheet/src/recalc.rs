@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::address::CellAddr;
-use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings, VolatileContext};
+use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings};
 use crate::error::{Error, Result};
 use crate::eval::random_seq::{Generator, RandomStream};
 use crate::eval::{
@@ -76,9 +76,9 @@ pub(crate) struct CalcState {
     pub(crate) mode: Option<CalcMode>,
     pub(crate) last_report: Option<RecalcReport>,
     pub(crate) iteration: Option<IterationSettings>,
-    pub(crate) volatile: VolatileContext,
     /// Explicit replay state only. XLSX never supplies or persists a seed.
     pub(crate) random_seed: Option<u64>,
+    pub(crate) local_clock: Option<crate::ExcelDate>,
     /// False until the engine has calculated every formula at least once. A
     /// workbook opened from XLSX starts false, so stale `<v>` caches can never
     /// satisfy an incremental calculation on their own.
@@ -853,7 +853,7 @@ impl ExpansionContext<'_> {
                     _ => {}
                 }
                 output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
-                output.volatile |= calc_mode::volatile_function(name);
+                output.volatile |= crate::eval::functions_x13::is_volatile(name);
                 // Only the arguments of this aggregate can introduce implicit
                 // table-filter dependencies, never sibling expressions.
                 let filters = if self.workbook.tables.is_empty() {
@@ -1889,6 +1889,11 @@ fn calculate(
         .calc
         .random_seed
         .unwrap_or_else(RandomStream::fresh_seed);
+    let clock_sample = graph
+        .nodes
+        .iter()
+        .any(|node| node.volatile)
+        .then(|| workbook.clock_sample());
     let total_formulas = graph.nodes.len();
     let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
         workbook.sheets.iter().map(parse_merge_ranges).collect();
@@ -1926,11 +1931,6 @@ fn calculate(
 
     let mut final_assignments: Vec<((usize, CellAddr), CellValue)> = Vec::new();
     let settings = workbook.iteration_settings();
-    let sample = graph
-        .nodes
-        .iter()
-        .any(|node| node.volatile)
-        .then(|| workbook.calc.volatile.sample(workbook.date1904()));
     let mut iteration_budget = calc_mode::MAX_ITERATION_EVALUATIONS;
     let mut final_iterations = Vec::new();
     let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
@@ -2119,7 +2119,7 @@ fn calculate(
             node_budget.restrict_to_run(node_work_limit, node_element_limit);
             let node_work_limit = node_budget.remaining();
             let node_element_limit = node_budget.remaining_value_elements();
-            node_budget.sample = sample;
+            node_budget.clock_sample = clock_sample;
             let output = evaluate_for_spill_with_budget(
                 expression,
                 CellLocation {
