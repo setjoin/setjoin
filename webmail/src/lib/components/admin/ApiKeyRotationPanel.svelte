@@ -64,13 +64,17 @@
 
 	function snapshot(summary: ApiKeyRotationSummary | null) {
 		try {
-			if (!summary || typeof summary !== 'object' || Array.isArray(summary)
-				|| !Object.hasOwn(summary, 'overlapWindows')
-				|| !metrics.every(key => Object.hasOwn(summary, key))) return null;
+			if (!summary || typeof summary !== 'object' || Array.isArray(summary)) return null;
 
-			// Read allowed fields once. Never enumerate the source or retain key metadata.
-			const { overlapWindows, expiringKeys, scopeEscalationDenials, revokedKeys } = summary;
-			const counts = { expiringKeys, scopeEscalationDenials, revokedKeys };
+			// Check own-property presence at the exact point of each single read.
+			const readOwn = <T extends object, K extends keyof T>(obj: T, key: K) =>
+				Object.hasOwn(obj, key) ? obj[key] : undefined;
+			const overlapWindows = readOwn(summary, 'overlapWindows');
+			const counts = {
+				expiringKeys: readOwn(summary, 'expiringKeys') as number,
+				scopeEscalationDenials: readOwn(summary, 'scopeEscalationDenials') as number,
+				revokedKeys: readOwn(summary, 'revokedKeys') as number
+			};
 			if (metrics.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0)
 				|| !Array.isArray(overlapWindows)) return null;
 			const length = overlapWindows.length;
@@ -80,14 +84,14 @@
 			for (let i = 0; i < length; i++) {
 				if (!Object.hasOwn(overlapWindows, i)) return null;
 				const row: ApiKeyOverlapWindow = overlapWindows[i];
-				if (!row || typeof row !== 'object' || Array.isArray(row)
-					|| !Object.hasOwn(row, 'startsAtMs') || !Object.hasOwn(row, 'endsAtMs')
-					|| !Object.hasOwn(row, 'count')) return null;
-				const { startsAtMs, endsAtMs, count } = row;
+				if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+				const startsAtMs = readOwn(row, 'startsAtMs') as number;
+				const endsAtMs = readOwn(row, 'endsAtMs') as number;
+				const count = readOwn(row, 'count') as number;
 				if (!Number.isSafeInteger(startsAtMs) || startsAtMs < 0
 					|| !Number.isSafeInteger(endsAtMs) || endsAtMs > 8.64e15 || endsAtMs <= startsAtMs
 					|| !Number.isSafeInteger(count) || count < 1) return null;
-				windows.push({ startsAtMs, endsAtMs, count });
+				windows.push({ startsAtMs: startsAtMs || 0, endsAtMs, count });
 			}
 			windows.sort((a, b) => a.endsAtMs - b.endsAtMs || a.startsAtMs - b.startsAtMs);
 			if (windows.some((row, i) => row.endsAtMs === windows[i - 1]?.endsAtMs

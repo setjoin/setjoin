@@ -120,6 +120,35 @@ describe('API key rotation', () => {
 		expect(get).toHaveBeenCalledTimes(2);
 	});
 
+	it('rejects prototype fallback when an earlier getter deletes a later own property', async () => {
+		const topProto = { revokedKeys: 999 };
+		const mutatingTop = Object.assign(Object.create(topProto), summary);
+		Object.defineProperty(mutatingTop, 'overlapWindows', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				delete mutatingTop.revokedKeys;
+				return [];
+			}
+		});
+		const rowProto = { count: 777 };
+		const mutatingRow = Object.assign(Object.create(rowProto), early);
+		Object.defineProperty(mutatingRow, 'startsAtMs', {
+			enumerable: true,
+			configurable: true,
+			get() {
+				delete mutatingRow.count;
+				return start;
+			}
+		});
+		const { container, rerender } = render(Panel, { props: { summary, onRefresh: vi.fn() } });
+		for (const invalid of [mutatingTop, { ...summary, overlapWindows: [mutatingRow] }]) {
+			await rerender({ summary: invalid as ApiKeyRotationSummary });
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(container.querySelector('button, dl, ul')).toBeNull();
+		}
+	});
+
 	it('keeps revocation feedback and focus through duplicate refreshes, redacted failure and retry', async () => {
 		const request = Promise.withResolvers<void>();
 		const onRefresh = vi.fn<() => Promise<void>>().mockReturnValueOnce(request.promise).mockResolvedValue(undefined);
