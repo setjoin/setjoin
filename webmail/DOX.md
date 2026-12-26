@@ -3014,6 +3014,28 @@ changes. Denials expose no partial membership. No selection cache or business
 transaction changes. There is no live server, UI, database, Odoo or migration
 execution. Host verification and acceptance remain pending.
 
+#### ERP company discovery and switching without a mailbox (T03.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpNoMailCompanySwitch.ts)
+and [synthetic tests](src/lib/erp/erpNoMailCompanySwitch.test.ts) cover T03.AC2
+and T03.AC3. The model stays OFF by default (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). No live server, UI, database, Odoo or migration
+execution occurs. Host verification and acceptance remain pending.
+
+Discovery consumes a formal employee session and a matching eligibility
+projection. It creates no memberships and requires no mailbox. Denial reveals
+no entries. An eligible employee can see zero, one or multiple company and
+entry ID pairs. Selection is explicit even for one company.
+
+The fixture supplies a current receipt and membership revision for the complete
+grant set, fresh revisions on withdrawal and regrant, and a fresh session
+generation on login. Each selection advances the selection generation.
+Selection, denial and logout discard prior page state. Responses, drafts,
+pagination, subscriptions and offline work require a current grant and an
+exact match on source, organization, subject, device, member key, company,
+receipt, revision and both generations. Returning to A after B cannot reuse
+the first A selection.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
