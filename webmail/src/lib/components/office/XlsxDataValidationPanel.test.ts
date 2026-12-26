@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick, type ComponentProps } from 'svelte';
 import { locale } from '$lib/i18n';
 import Panel, { type XlsxDataValidationRule as Rule } from './XlsxDataValidationPanel.svelte';
+import panelSource from './XlsxDataValidationPanel.svelte?raw';
 
 afterEach(() => {
 	cleanup();
@@ -113,6 +114,26 @@ describe('worksheet snapshots', () => {
 });
 
 describe('validation rule editor', () => {
+	it('announces dialog triggers and includes the close button in the mobile touch targets', async () => {
+		setup();
+		for (const name of ['Add rule', 'Edit rule B2:B12', 'Delete rule B2:B12']) {
+			expect(button(name)).toHaveAttribute('aria-haspopup', 'dialog');
+		}
+		await edit();
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const touch = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(pointer: coarse), (max-width: 767px)');
+		const target = Array.from(touch!.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText.startsWith('.dv-panel :global('));
+		const selector = target!.selectorText.replace(/:global\((.*)\)$/, '$1');
+		for (const control of [button('Close'), button('Save'), field('Applies to'), field('Rule type')]) {
+			expect(control.matches(selector)).toBe(true);
+		}
+		expect(target?.style.minWidth).toBe('var(--touch-target-min)');
+		expect(target?.style.minHeight).toBe('var(--touch-target-min)');
+	});
+
 	it('adds a unique key, respects Excel grid limits and waits for the parent snapshot', async () => {
 		const { onChange, rerender } = setup();
 		await fireEvent.click(button('Add rule'));
@@ -244,6 +265,25 @@ describe('validation rule editor', () => {
 });
 
 describe('editor lifecycle', () => {
+	it('focuses Add rule when the host publishes the deletion before resolving', async () => {
+		const { onChange, rerender } = setup();
+		const pending = Promise.withResolvers<void>();
+		onChange.mockImplementationOnce(async next => {
+			await rerender({ rules: next });
+			await pending.promise;
+		});
+		const trigger = button('Delete rule B2:B12');
+		trigger.focus();
+		await fireEvent.click(trigger);
+		await fireEvent.click(button('Delete rule'));
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([]);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(trigger).not.toBeInTheDocument();
+		expect(button('Add rule')).toBeDisabled();
+		pending.resolve();
+		await vi.waitFor(() => expect(button('Add rule')).toHaveFocus());
+	});
+
 	it('discards cancelled edits and confirms deletion without mutating the source', async () => {
 		const other = { ...original, key: 'other', range: 'D1' };
 		const { onChange } = setup({ rules: [original, other] });

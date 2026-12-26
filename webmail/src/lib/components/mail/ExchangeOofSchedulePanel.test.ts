@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import ExchangeOofSchedulePanel, { type ExchangeOofSettings } from './ExchangeOofSchedulePanel.svelte';
+import panelSource from './ExchangeOofSchedulePanel.svelte?raw';
 
 const off: ExchangeOofSettings = {
 	state: 'Disabled', startUtc: null, endUtc: null,
@@ -38,6 +39,33 @@ afterEach(() => {
 });
 
 describe('ExchangeOofSchedulePanel', () => {
+	it('sizes all touch controls and keeps ordinary borders out of forced colors', () => {
+		mountPanel(scheduled);
+		expect(screen.getByRole('form')).toHaveClass('oof-form');
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		function styles(query: string) {
+			const media = rules.find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === query);
+			return Array.from(media?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		}
+		const controls = (state = '') => `.oof-form :global(:is(input, select, textarea, button)${state})`;
+		const touch = styles('(pointer: coarse), (max-width: 767px)').find(rule => rule.selectorText === controls());
+		expect(touch?.style.minWidth).toBe('var(--touch-target-min)');
+		expect(touch?.style.minHeight).toBe('var(--touch-target-min)');
+		const normal = styles('(forced-colors: none)');
+		expect(normal.some(rule => rule.style.borderColor === 'var(--border-hover)')).toBe(true);
+		const forced = styles('(forced-colors: active)');
+		expect(forced.some(rule => rule.style.borderColor === 'buttonborder')).toBe(true);
+		const focus = forced.find(rule => rule.selectorText === controls(':focus-visible'));
+		expect(focus?.style.outlineColor).toBe('highlight');
+		expect(focus?.style.borderColor).toBe('highlight');
+		const disabled = forced.find(rule => rule.selectorText === controls(':disabled'));
+		expect(disabled?.style.color).toBe('graytext');
+		expect(disabled?.style.borderColor).toBe('graytext');
+	});
+
 	it('removes the entire editor when settings become unavailable and forgets the draft', async () => {
 		const { rerender, onChange } = mountPanel(enabled);
 		await input(internal(), 'Unsaved');

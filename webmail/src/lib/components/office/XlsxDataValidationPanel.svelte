@@ -235,7 +235,7 @@
 	let { rules, diagnostics, locale, readOnly = false, revoked = false, onChange }: Props = $props();
 	const uid = $props.id();
 	const language = $derived(locale ?? $appLocale);
-	const column = $derived(({ en: 0, zh: 1, de: 2 } as const)[language]);
+	const column = $derived(({ en: 0, zh: 1, de: 2 } as const)[language] ?? 0);
 	function label(key: Message) {
 		return copy[key][column];
 	}
@@ -333,14 +333,15 @@
 		request = session;
 		try {
 			await onChange(next);
+			if (request !== session || locked) return;
 		} catch {
 			if (editor === session) failed = true;
 			return;
 		} finally {
 			if (request === session) request = null;
 		}
-		if (editor !== session) return;
-		close();
+		// Publishing the new rules can close the dialog before onChange resolves.
+		if (editor === session) close();
 		if (deleting) {
 			await tick();
 			document.getElementById(uid + '-add')?.focus();
@@ -348,11 +349,11 @@
 	}
 </script>
 
-<section lang={language} aria-labelledby="{uid}-title">
+<section class="dv-panel" lang={language} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">{label('title')}</h2>
 		{#if !locked}
-			<Button id="{uid}-add" disabled={pending || rules?.length === maxRules} onclick={() => open()}>
+			<Button id="{uid}-add" aria-haspopup="dialog" disabled={pending || rules?.length === maxRules} onclick={() => open()}>
 				{label('add')}
 			</Button>
 		{/if}
@@ -379,9 +380,9 @@
 						</div>
 						{#if !locked}
 							<div class="actions">
-								<Button variant="secondary" disabled={pending} onclick={() => open(index)}
+								<Button variant="secondary" aria-haspopup="dialog" disabled={pending} onclick={() => open(index)}
 									aria-label={label('edit') + ' ' + rule.range}>{label('edit')}</Button>
-								<Button variant="ghost" disabled={pending} onclick={() => open(index, true)}
+								<Button variant="ghost" aria-haspopup="dialog" disabled={pending} onclick={() => open(index, true)}
 									aria-label={label('remove') + ' ' + rule.range}>{label('remove')}</Button>
 							</div>
 						{/if}
@@ -495,25 +496,26 @@
 	code { font-family: var(--font-mono); white-space: pre-wrap; }
 	p { color: var(--text-secondary); }
 	[role='alert'] { color: var(--danger-fg); }
-	section :global(:is(button, input, select):focus-visible) {
+	.dv-panel :global(:is(button, input, select):focus-visible) {
 		box-shadow: var(--focus-ring);
 		outline: solid var(--space-0-5) var(--accent);
 		outline-offset: var(--space-0-5);
 	}
 
-	@media (pointer: coarse), (max-width: 48rem) {
-		section :global(:is(button, select, input:not([type='checkbox']), .sj-check)) {
+	@media (pointer: coarse), (max-width: 767px) {
+		.dv-panel :global(:is(button, select, input:not([type='checkbox']), .sj-check)) {
 			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: active) {
 		section, li { border-color: CanvasText; }
-		section :global(:is(button, input, select):focus-visible) {
+		.dv-panel :global(:is(button, input, select):focus-visible) {
 			box-shadow: none;
 			outline: solid var(--space-0-5) Highlight;
 			outline-offset: var(--space-0-5);
 		}
-		section :global(:disabled) { color: GrayText; border-color: GrayText; }
+		.dv-panel :global(:is(button, input, select):disabled) { color: GrayText; border-color: GrayText; }
 	}
 </style>

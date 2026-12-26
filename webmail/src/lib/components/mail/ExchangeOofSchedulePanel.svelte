@@ -178,7 +178,7 @@
 	{#if !draft}
 		<p role="status">{text.unavailable}</p>
 	{:else}
-		<form aria-labelledby="{id}-title" aria-busy={busy} novalidate
+		<form class="oof-form" aria-labelledby="{id}-title" aria-busy={busy} novalidate
 			onsubmit={event => { event.preventDefault(); void save(); }}
 			oninput={edited} onchange={edited}>
 			{#if !draft.writable}<p role="status">{text.readOnly}</p>{/if}
@@ -241,22 +241,31 @@
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--datetime-picker-min-width)), 1fr));
 	}
 	.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
-	form :global(:is(input, select, textarea):not([aria-invalid="true"], :disabled, :focus-visible)) {
-		border-color: var(--border-hover);
-	}
-	form :global(:is(input, select, textarea):disabled) { color: var(--text-secondary); }
-	form :global(:is(input, select, textarea, button):focus-visible) {
+	.oof-form :global(:is(input, select, textarea, button):focus-visible) {
 		outline: var(--space-0-5) solid var(--accent);
 		outline-offset: var(--space-0-5);
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		form :global(:is(input, select, textarea, button)) { min-height: var(--touch-target-min); }
+		.oof-form :global(:is(input, select, textarea, button)) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: none) {
+		.oof-form :global(:is(input, select, textarea):not([aria-invalid="true"], :disabled, :focus-visible)) {
+			border-color: var(--border-hover);
+		}
+		.oof-form :global(:is(input, select, textarea):disabled) { color: var(--text-secondary); }
 	}
 
 	@media (forced-colors: active) {
-		form :global(:is(input, select, textarea, button)) { border-color: ButtonBorder; }
-		form :global(:is(input, select, textarea, button):focus-visible) { outline-color: Highlight; }
-		form :global(:disabled) { color: GrayText; border-color: GrayText; }
+		.oof-form :global(:is(input, select, textarea):not([aria-invalid="true"])) { border-color: ButtonBorder; }
+		.oof-form :global(:is(input, select, textarea, button):focus-visible) {
+			outline-color: Highlight;
+			border-color: Highlight;
+		}
+		.oof-form :global(:is(input, select, textarea, button):disabled) { color: GrayText; border-color: GrayText; }
 	}
 </style>

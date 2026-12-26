@@ -3,6 +3,7 @@ import { tick, type ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import MeetBreakoutRoomsPanel, { type BreakoutRoomsState } from './MeetBreakoutRoomsPanel.svelte';
+import panelSource from './MeetBreakoutRoomsPanel.svelte?raw';
 
 type Props = ComponentProps<typeof MeetBreakoutRoomsPanel>;
 const alice = { identity: 'u:1', displayName: 'Alice' };
@@ -43,6 +44,28 @@ afterEach(() => {
 });
 
 describe('Meet breakout room snapshots', () => {
+	it('preserves primary and focused borders and keeps the card and status visible in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const media = (query: string) => rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === query);
+		const normal = Array.from(media('(forced-colors: none)')?.cssRules ?? []);
+		const border = normal.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.style.borderColor === 'var(--text-caption)');
+		expect(border?.selectorText).toContain("input:enabled:not([aria-invalid='true'], :focus-visible)");
+		expect(border?.selectorText).toContain('button:enabled:not(.sj-btn--primary, :focus-visible)');
+		const forced = Array.from(media('(forced-colors: active)')?.cssRules ?? []);
+		const style = (selector: string) => forced.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
+		expect(style('section')?.border).toBe('1px solid buttonborder');
+		expect(style("[role='status']::before")?.border).toBe('1px solid canvastext');
+		const disabled = style('.controls :global(:is(button, input):disabled)');
+		expect(disabled?.color).toBe('graytext');
+		expect(disabled?.borderColor).toBe('graytext');
+		expect(style('.controls :global(:is(button, input):focus-visible)')?.outline).toMatch(/2px solid Highlight/i);
+	});
+
 	it('fails closed on null at mount and clears a live roster and draft on loss of state', async () => {
 		const { rerender, onBroadcast } = setup(null);
 		expectUnavailable();

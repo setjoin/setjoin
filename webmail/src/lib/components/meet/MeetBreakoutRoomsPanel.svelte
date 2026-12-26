@@ -268,7 +268,6 @@
 	}
 	.people { color: var(--text-secondary); }
 	.controls :global(.sj-field) { flex-basis: 100%; min-width: 0; }
-	.controls :global(input:enabled:not([aria-invalid='true'])) { border-color: var(--text-caption); }
 	.controls :global(button) {
 		flex: 1 1 auto;
 		max-width: 100%;
@@ -276,8 +275,7 @@
 		min-height: var(--control-height);
 		white-space: normal;
 	}
-	.controls :global(button:enabled) { border-color: var(--text-caption); }
-	.controls :global(:focus-visible) { box-shadow: var(--focus-ring); }
+	.controls :global(:is(button, input):focus-visible) { box-shadow: var(--focus-ring); }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.controls :global(button), .controls :global(input) {
@@ -286,10 +284,20 @@
 		}
 	}
 
+	@media (forced-colors: none) {
+		.controls :global(input:enabled:not([aria-invalid='true'], :focus-visible)),
+		.controls :global(button:enabled:not(.sj-btn--primary, :focus-visible)) {
+			border-color: var(--text-caption);
+		}
+	}
+
 	@media (forced-colors: active) {
+		section { border: 1px solid ButtonBorder; }
+		[role='status']::before { border: 1px solid CanvasText; }
 		li { border-color: CanvasText; }
-		.controls :global(:disabled) { color: GrayText; border-color: GrayText; }
-		.controls :global(:focus-visible) {
+		.controls :global(:is(button, input):disabled) { color: GrayText; border-color: GrayText; }
+		.controls :global(:is(button, input):focus-visible) {
+			box-shadow: none;
 			outline: 2px solid Highlight;
 			outline-offset: var(--space-0-5);
 		}
