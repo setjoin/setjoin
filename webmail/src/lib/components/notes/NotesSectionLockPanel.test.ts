@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import NotesSectionLockPanel, { type NotesSectionLock } from './NotesSectionLockPanel.svelte';
+import panelSource from './NotesSectionLockPanel.svelte?raw';
 
 const start = Date.UTC(2026, 0, 1);
 const locked = {
@@ -33,6 +34,20 @@ afterEach(() => {
 });
 
 describe('Protected section metadata', () => {
+	it('uses the system highlight outline for both focus targets in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const forced = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const styles = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		for (const selector of ['h2:focus-visible', 'li :global(.sj-btn:focus-visible)']) {
+			const focus = styles.find(rule => rule.selectorText.split(', ').includes(selector));
+			expect(focus?.style).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+	});
+
 	it('distinguishes unavailable from empty and returns focus when a row disappears', async () => {
 		const { rerender, container } = setup([open]);
 		const heading = screen.getByRole('heading', { level: 2 });
@@ -219,6 +234,8 @@ describe('Idle lock and backoff', () => {
 
 	it('keeps formal recovery copy and focus through live locale changes', async () => {
 		const { onUnlock, container } = setup([locked]);
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		const button = screen.getByRole('button');
 		button.focus();
 		onUnlock.mockRejectedValueOnce(new Error('private detail'));
@@ -227,10 +244,12 @@ describe('Idle lock and backoff', () => {
 		expect(container.innerHTML).not.toContain('private detail');
 		setLocale('zh');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'zh');
 		expect(button).toHaveAccessibleName('解锁 分区 1');
 		expect(screen.getByRole('alert')).toHaveTextContent('请您');
 		setLocale('de');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'de');
 		expect(button).toHaveAccessibleName('Entsperren Abschnitt 1');
 		expect(screen.getByRole('alert')).toHaveTextContent('Prüfen Sie');
 		expect(button).toHaveFocus();

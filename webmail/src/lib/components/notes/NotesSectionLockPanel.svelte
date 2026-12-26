@@ -165,7 +165,7 @@
 <svelte:window onpageshow={refreshTime} />
 <svelte:document onvisibilitychange={refreshTime} />
 
-<section bind:this={panel} aria-labelledby="{uid}-heading">
+<section bind:this={panel} aria-labelledby="{uid}-heading" lang={$locale}>
 	<h2 bind:this={heading} id="{uid}-heading" tabindex="-1">{text.title}</h2>
 	{#if !rows || !sections}
 		<p role="status">{text.unavailable}</p>
@@ -276,7 +276,7 @@
 		.status::before { forced-color-adjust: none; background: CanvasText; }
 		li :global(.sj-btn[aria-disabled="true"]) { color: GrayText; border-color: GrayText; }
 		h2:focus-visible, li :global(.sj-btn:focus-visible) {
-			outline: 2px solid CanvasText;
+			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;
 		}

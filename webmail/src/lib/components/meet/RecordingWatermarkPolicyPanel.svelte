@@ -96,9 +96,13 @@
 
 	let pending = $state<symbol | null>(null);
 	let failed = $state(false);
+	let panel: HTMLElement;
+	let heading: HTMLHeadingElement;
 
 	// Revocation detaches late replies even if the same snapshot is later restored.
 	$effect.pre(() => {
+		const active = document.activeElement;
+		if (!onDownload && active instanceof HTMLButtonElement && panel?.contains(active)) heading.focus();
 		if (!allowed || !onDownload) {
 			pending = null;
 			failed = false;
@@ -120,8 +124,8 @@
 	}
 </script>
 
-<section aria-labelledby="{id}-title">
-	<h2 id="{id}-title">{copy.title}</h2>
+<section bind:this={panel} aria-labelledby="{id}-title">
+	<h2 bind:this={heading} id="{id}-title" tabindex="-1">{copy.title}</h2>
 	<div role="status" aria-atomic="true" id="{id}-status">
 		<span class="clearance" class:locked={!allowed}>
 			<Icon name={allowed ? 'Unlock' : 'Lock'} size={16} aria-hidden="true" />
@@ -238,7 +242,7 @@
 
 	@media (forced-colors: none) {
 		section :global(button) { border-color: var(--text-caption); }
-		section :global(button:focus-visible) {
+		h2:focus-visible, section :global(button:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -248,7 +252,7 @@
 		section, .clearance, figure, figure svg { border-color: CanvasText; color: CanvasText; }
 		section :global(button) { border-color: ButtonBorder; box-shadow: none; }
 		section :global(button[aria-disabled='true']) { border-color: GrayText; color: GrayText; }
-		section :global(button:focus-visible) {
+		h2:focus-visible, section :global(button:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
