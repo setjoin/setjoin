@@ -910,6 +910,22 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
 
+#### Personal contacts and calendar sync (#1016)
+
+The [pure planner](src/lib/contacts/pimClientSyncContract.ts) and
+[synthetic cases](src/lib/contacts/pimClientSyncContract.test.ts) cover one
+existing personal resource. Loss of approval or a change of account, device
+or login requires discarding the old replica. An unconfirmed base sync token
+blocks reads and writes. CTag drift calls for a collection refresh. Competing
+edits require review, writes require a strong matching ETag and confirmed
+deletions block replay. Only collection sync may advance the cursor.
+
+The sample fields cover up to 128 group IDs, UTC instants with a named zone,
+counted repeats (366 occurrences, interval 1–30, five nominal years maximum)
+and a reminder up to one day before start. These are synthetic bounds.
+Live DAV integration, UI, persistent device wipe, revocation enforcement
+and isolated Outlook Classic and native client comparisons remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
