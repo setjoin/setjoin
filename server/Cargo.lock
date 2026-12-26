@@ -6803,6 +6803,7 @@ dependencies = [
  "setjoin-identity",
  "setjoin-imap",
  "setjoin-jmap",
+ "setjoin-ldap",
  "setjoin-mail-security",
  "setjoin-mailboxes",
  "setjoin-meet",
