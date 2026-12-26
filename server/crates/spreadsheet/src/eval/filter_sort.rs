@@ -110,12 +110,33 @@ impl Grid {
                 values.push(std::mem::replace(&mut self.cells[offset], Value::Empty));
             }
         }
-        Ok(Value::Array {
+        Ok(Self {
             rows,
             cols,
-            values,
+            cells: values,
+        }
+        .into_output())
+    }
+
+    // Apply spill semantics only after comparisons, including when FILTER
+    // returns a fallback range. Nested consumers must see the same zeros.
+    fn into_output(mut self) -> Value {
+        for cell in &mut self.cells {
+            if matches!(cell, Value::Empty) {
+                *cell = Value::Number(0.0);
+            }
+        }
+        if let [single] = self.cells.as_mut_slice() {
+            // Scalar operators dereference this, while aggregates still
+            // treat text, logicals and errors as items from a range.
+            return Value::Reference(Box::new(std::mem::replace(single, Value::Empty)));
+        }
+        Value::Array {
+            rows: self.rows,
+            cols: self.cols,
+            values: self.cells,
             origin: None,
-        })
+        }
     }
 }
 
@@ -137,11 +158,19 @@ pub(super) fn filter(
         return invalid();
     }
     match filter_matches(array, mask, ctx) {
-        Ok(Some(result)) => result,
-        Ok(None) => match args.get(2) {
-            None | Some(Expr::Missing) => Value::error(ERR_CALC),
-            Some(fallback) => evaluate_expr(fallback, sheet, ctx, depth + 1),
-        },
+        Ok(Some(result)) => return result,
+        Err(error) => return error,
+        Ok(None) => {}
+    }
+    let value = match args.get(2) {
+        None | Some(Expr::Missing) => return Value::error(ERR_CALC),
+        Some(fallback) => evaluate_expr(fallback, sheet, ctx, depth + 1),
+    };
+    if !super::is_array_like(&value) && !matches!(value, Value::Reference(_)) {
+        return value;
+    }
+    match Grid::read(Some(value), ctx) {
+        Ok(grid) => grid.into_output(),
         Err(error) => error,
     }
 }

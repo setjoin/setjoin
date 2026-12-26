@@ -77,6 +77,122 @@ fn filter_rows_columns_mask_errors_and_lazy_fallback() {
 }
 
 #[test]
+fn single_results_work_as_scalars_and_retain_reference_aggregate_rules() {
+    for (formula, expected) in [
+        (r#"=IFERROR(FILTER({#N/A;2},{1;0}),"safe")"#, text("safe")),
+        (
+            r#"=IFNA(FILTER({#N/A;2},{1;0}),"missing")"#,
+            text("missing"),
+        ),
+        ("=ISERROR(FILTER({#N/A;2},{1;0}))", B(true)),
+        ("=ISNA(UNIQUE({#N/A;#N/A}))", B(true)),
+        (r#"=IF(FILTER({5;6},{1;0})=5,"yes","no")"#, text("yes")),
+        (r#"=LEN(UNIQUE({"Écho";"éCHO"}))"#, N(4.)),
+        ("=ABS(FILTER({-5;2},{1;0}))", N(5.)),
+        ("=ABS(FILTER({1;2},{0;0},{-5}))", N(5.)),
+        ("=ISBLANK(FILTER({1;2},{0;0},A1))", B(false)),
+        (r#"=UPPER(SORT({"abc"}))"#, text("ABC")),
+        ("=-SORTBY({4},{1})+2", N(-2.)),
+        ("=ISBLANK(FILTER(A1:A2,{1;0}))", B(false)),
+        ("=COUNT(FILTER(A1:A2,{1;0}))", N(1.)),
+        (r#"=SUM(FILTER({"5";"6"},{1;0}))"#, N(0.)),
+        ("=COUNT(FILTER({#N/A;2},{1;0}))", N(0.)),
+        (r#"=AVERAGE(UNIQUE({"5";"5"}),10)"#, N(10.)),
+        (r#"=AND(TRUE,SORT({"ignored"}))"#, B(true)),
+        (r#"=OR(FALSE,SORTBY({"ignored"},{1}))"#, B(false)),
+    ] {
+        check(formula, 1, &[expected]);
+    }
+    check(
+        "=SORT({1,4;2,3},FILTER({1;2},{0;1}))",
+        2,
+        &[N(2.), N(3.), N(1.), N(4.)],
+    );
+}
+
+#[test]
+fn validation_and_conditional_formatting_accept_single_results() {
+    use setjoin_spreadsheet::{
+        CfRuleKind, CfStyle, ConditionalFormatRule, DataValidationRule, ValidationErrorStyle,
+        ValidationOperator, ValidationType,
+    };
+
+    let mut wb = workbook();
+    let addr = a1("A1");
+    let formula = "=FILTER({TRUE;FALSE},{1;0}=A1)";
+    wb.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(addr, addr)],
+            kind: ValidationType::CustomFormula,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some(formula.to_owned()),
+            formula2: None,
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        },
+    )
+    .unwrap();
+    wb.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(addr, addr)],
+            1,
+            false,
+            CfRuleKind::Expression {
+                formula: formula.to_owned(),
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .unwrap();
+    for (number, allowed) in [(1., true), (0., false)] {
+        assert_eq!(
+            wb.validate_cell_input(0, addr, &N(number))
+                .unwrap()
+                .is_allowed(),
+            allowed
+        );
+        wb.set_cell_value(0, addr, N(number)).unwrap();
+        let result = wb.evaluate_conditional_formatting(0, addr).unwrap();
+        assert_eq!(result.matched_rules.len(), usize::from(allowed));
+    }
+}
+
+#[test]
+fn nested_blank_results_match_spill_references() {
+    let mut wb = workbook();
+    for (addr, value) in [("A2", 10.), ("A3", -5.), ("B2", 0.), ("B3", 1.)] {
+        wb.set_cell_value(0, a1(addr), N(value)).unwrap();
+    }
+    for (inner, outer, expected) in [
+        ("UNIQUE(A1:A3)", "COUNTA", vec![N(3.)]),
+        ("UNIQUE(A1:A3)", "COUNT", vec![N(3.)]),
+        ("FILTER(A1:A2,{TRUE;TRUE})", "AVERAGE", vec![N(5.)]),
+        ("FILTER({1;2},{0;0},A1:A2)", "AVERAGE", vec![N(5.)]),
+        ("UNIQUE(A1:A3)", "SORT", vec![N(-5.), N(0.), N(10.)]),
+        ("FILTER(B1:B3,{1;1;1})", "UNIQUE", vec![N(0.), N(1.)]),
+        ("SORT(A1:A3)", "COUNT", vec![N(3.)]),
+        ("SORTBY(A1:A3,B1:B3)", "COUNT", vec![N(3.)]),
+    ] {
+        wb.set_formula(0, a1("C1"), inner).unwrap();
+        wb.set_formula(0, a1("E1"), &format!("={outer}({inner})"))
+            .unwrap();
+        wb.set_formula(0, a1("G1"), &format!("={outer}(C1#)"))
+            .unwrap();
+        wb.recalculate().unwrap();
+        assert_result(&wb, "G1", 1, &expected);
+        assert_result(&wb, "E1", 1, &expected);
+    }
+}
+
+#[test]
 fn unique_compares_typed_records_and_preserves_original_cells() {
     check(
         r#"=UNIQUE({"Écho";"éCHO";1;"1";TRUE;1;FALSE})"#,
