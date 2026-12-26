@@ -2127,6 +2127,20 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Rule advisor policy (SR0, #754)
+
+[`ruleAdvisorPolicy.ts`](src/lib/rules/ruleAdvisorPolicy.ts) is a pure,
+default-OFF Stage 0 model for synthetic, pre-grouped evidence and read-only
+replay counts. Triage and noise suggestions require matches with zero HURT
+collisions. Deliberate reviews retain collision warnings. Only the same user
+can confirm the current candidate. Confirmation never activates a rule or
+changes a grant. The frozen audit projection contains only actor, time, object,
+change kind and review outcome. It records no successful write.
+
+Cleanup, agent advice and rule health remain post-GA (#768, #770, #804).
+Live server enforcement, audit persistence, UI integration and end-to-end
+verification of this advisor are pending. Existing previews are unchanged.
+
 ### Admin console (`src/routes/admin/`)
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
