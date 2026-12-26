@@ -2973,6 +2973,21 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Special delivery tracking (ERP T15, US015)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT15.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Its [synthetic cases](src/lib/erp/erpCardT15.test.ts) pin one `stock_delivery`
+special view of `stock.picking` within the original 24 samples. A current T12
+sample-owner receipt must cover that sample, shipping actor, company and revision.
+Pauses and redirects retain their destination. Ordinary picking, missing or
+custom-only controls and carrier calls stop the assessment.
+
+Save, cancel and error each require a distinct receipt and a matching GRID
+reread. Only save changes the tracking value and advances the revision.
+Execution stays on hold. No live server, UI, database, Odoo, migration or
+carrier operation runs. Synthetic alignment grants no acceptance or rollout.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
