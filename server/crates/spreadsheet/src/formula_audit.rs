@@ -109,11 +109,12 @@ pub fn parse_range(text: &str) -> Result<(CellRef, CellRef), AuditError> {
     Ok((start, end))
 }
 
-const VOLATILE: [&str; 8] = [
+const VOLATILE: [&str; 9] = [
     "NOW",
     "TODAY",
     "RAND",
     "RANDBETWEEN",
+    "RANDARRAY",
     "OFFSET",
     "INDIRECT",
     "INFO",
@@ -135,8 +136,8 @@ pub fn volatile_function(name: &str) -> Option<&'static str> {
 pub struct FormulaInfo {
     /// Distinct canonical names of volatile calls made directly by this formula.
     pub volatile_functions: BTreeSet<&'static str>,
-    /// Names, structured references, spill extents, broken references and
-    /// computed addresses may require additional dependencies at runtime.
+    /// Names (including named calls), structured references, spill extents,
+    /// broken references and computed addresses may hide dependencies.
     pub unresolved: bool,
 }
 
@@ -181,12 +182,15 @@ fn inspect(
                 )?;
             }
             Expr::Call { name, args } => {
+                // A workbook-defined LAMBDA can hide references and volatile calls.
+                info.unresolved |= !crate::eval::is_builtin(&name.to_ascii_uppercase());
                 info.call(name);
                 stack.extend(args);
             }
             Expr::Invoke { callee, args } => {
                 // Whitespace before '(' parses as application of a name.
                 if let Expr::Name(name) = callee.as_ref() {
+                    info.unresolved = true;
                     info.call(name);
                 } else {
                     stack.push(callee);
@@ -544,7 +548,7 @@ mod tests {
         );
         assert!(info.unresolved);
         let quiet = classify_formula(
-            r#"="NOW(""RAND()"")"&NOW&'TODAY()'!B3&BRAND()&my.CELL()&RANDARRAY(2)"#,
+            r#"="NOW(""RAND()"")"&NOW&'TODAY()'!B3&BRAND()&my.CELL()&SEQUENCE(2)"#,
         )
         .unwrap();
         assert!(quiet.volatile_functions.is_empty());
@@ -553,6 +557,27 @@ mod tests {
             classify_formula("=SUM("),
             Err(AuditError::InvalidFormula(_))
         ));
+    }
+
+    #[test]
+    fn randarray_is_volatile_with_or_without_the_ooxml_prefix() {
+        for formula in ["RANDARRAY(2)", "_xlfn.RANDARRAY(2)"] {
+            let info = classify_formula(formula).unwrap();
+            assert_eq!(
+                info.volatile_functions,
+                BTreeSet::from(["RANDARRAY"]),
+                "{formula}"
+            );
+            assert!(!info.unresolved, "{formula}");
+        }
+    }
+
+    #[test]
+    fn non_builtin_calls_and_invoked_names_are_unresolved() {
+        assert!(!classify_formula("sUm(A1)").unwrap().unresolved);
+        for formula in ["MyLambda(A1)", "MyLambda (A1)", "SUM (A1)"] {
+            assert!(classify_formula(formula).unwrap().unresolved, "{formula}");
+        }
     }
 
     #[test]
