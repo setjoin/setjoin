@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, I01)
+# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, I01–I02)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -698,7 +698,7 @@ coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
-C04–C09, C11–C14, C16, X01–X29 and I01 suites under 	ests/) and deterministic proptest
+C04–C09, C11–C14, C16, X01–X29 and I01–I02 suites under `tests/`) and deterministic proptest
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
@@ -1146,6 +1146,43 @@ SQL or runtime integration. Live server wiring and native Excel LTSC 2024
 and Outlook Classic parity remain **pending**. Run
 `cargo test --locked -p setjoin-spreadsheet --test i01_monthly_report`
 from `server/` for the synthetic poisoned-cache, PDF and lifecycle cases.
+
+## Monthly report recovery (I02, #1185)
+
+[`monthly_report_recovery`](src/monthly_report_recovery.rs) splits I01
+generation into four steps. Use `RunInputs::start` to bind a run in the
+personal `MonthlyReportStore`. Keep that store and the returned run ID across
+interruptions. The ID is also the final draft key. It binds I01's workbook
+SHA-256 and revision, day, ordered recipients, layout, totals and pages to
+the initiating actor, policy revision, one PDF and one personal draft.
+An optional lowercase `expected_pdf_sha256` pins the exact export. Changed
+inputs return `NewRunRequired` on recovery. Only an explicit start can create
+a run. Identical starts preserve the existing record. I01's one-call
+`prepare` uses a separate key and cannot resume an I02 run.
+
+Supply fresh caller-verified `Access` on every operation. Stale credentials,
+expired tokens, revoked permissions and B11/B12 batch approvals stop the
+operation before lookup. The caller owns authentication and live policy
+checks. The library retains no credentials.
+
+After a timeout, `read_back` inspects the committed output without advancing.
+`resume` reads that same record and performs at most one missing step.
+
+| Stored state | What the next successful resume does |
+| --- | --- |
+| `Bound` | Open the pinned XLSX under I01 limits and refresh calculations. |
+| `SourceAdmitted` | Export and verify the PDF, including any digest pin. |
+| `PdfExported` | Attach those bytes to a private message for all recipients. |
+| `ArtifactAttached` | Publish the single personal draft with `send_allowed: false`. |
+| `Confirmed` | Return the same stored draft without rebuilding it. |
+
+Failed steps keep their previous output. Taking edit access blocks replay
+with `DraftModified`. Deleted and sent tombstones also block recreation.
+Recovery is in memory only. Losing the store loses its checkpoints. There
+is no SQL, transport or send operation. Live server wiring and native Excel
+LTSC 2024 and Outlook Classic parity remain **pending**.
+Run `cargo test --locked -p setjoin-spreadsheet --test i02_monthly_report_recovery`
+from `server/` for interruption, refusal and replay coverage.
 
 ## Worksheet functions
 
