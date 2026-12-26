@@ -1,12 +1,13 @@
 //! Merge decoded, single-instance RFC 5545 exceptions for one timed series.
 //! The caller supplies the authenticated organizer's current master and scopes
-//! replay state to that organizer and calendar. Persist the returned state
+//! replay state to that organizer and calendar. Persist [ReplayState::export]
 //! atomically with the decision, including cancellations and orphan revisions.
+//! After restart, use [ReplayState::rehydrate] before accepting more updates.
 //! Floating times, DATE values and RANGE=THISANDFUTURE are outside this model.
 #![forbid(unsafe_code)]
 
 use crate::recurrence_dst::{
-    resolve_local, DstPolicy, ExpansionError, Occurrence, Series, MAX_OCCURRENCES,
+    resolve_local, DstPolicy, ExpansionError, Occurrence, Series, MAX_OCCURRENCES, MAX_WINDOW_DAYS,
 };
 use jiff::{civil::DateTime, tz::TimeZone, SignedDuration, Timestamp};
 use std::collections::{BTreeMap, BTreeSet};
@@ -71,9 +72,79 @@ pub struct ReplayState {
     revisions: BTreeMap<Timestamp, Revision>,
 }
 
+/// Persist all rows with their header, preserving UTC nanoseconds. A list
+/// keeps duplicate original starts detectable when reading back the rows.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplaySnapshot {
+    pub uid: String,
+    pub master_sequence: i32,
+    pub revisions: Vec<(Timestamp, Revision)>,
+}
+
 impl ReplayState {
     pub fn revision(&self, recurrence_id: Timestamp) -> Option<&Revision> {
         self.revisions.get(&recurrence_id)
+    }
+
+    /// Export every retained revision in original start order, even when
+    /// there are no visible occurrences in the last query window.
+    pub fn export(&self) -> ReplaySnapshot {
+        ReplaySnapshot {
+            uid: self.uid.clone(),
+            master_sequence: self.master_sequence,
+            revisions: self
+                .revisions
+                .iter()
+                .map(|(&id, r)| (id, r.clone()))
+                .collect(),
+        }
+    }
+
+    /// Restore a complete snapshot from the same organizer and calendar.
+    /// On error, do not fall back to an empty history. The next merge checks
+    /// the current master, recurrence membership and effective start collisions.
+    pub fn rehydrate(snapshot: &ReplaySnapshot) -> Result<Self, MergeError> {
+        validate_master(&snapshot.uid, snapshot.master_sequence)?;
+        if snapshot.revisions.len() > MAX_OCCURRENCES {
+            return Err(MergeError::Expansion(ExpansionError::ExceptionLimit));
+        }
+        let mut revisions = BTreeMap::new();
+        for (id, revision) in &snapshot.revisions {
+            if revision.sequence < snapshot.master_sequence {
+                return Err(MergeError::InvalidSequence);
+            }
+            if revision.replacement.as_ref().is_some_and(Range::is_empty) {
+                return Err(MergeError::Expansion(ExpansionError::InvalidDuration));
+            }
+            if revisions.insert(*id, revision.clone()).is_some() {
+                return Err(MergeError::Expansion(ExpansionError::DuplicateOverride));
+            }
+        }
+        let state = Self {
+            uid: snapshot.uid.clone(),
+            master_sequence: snapshot.master_sequence,
+            revisions,
+        };
+        // Every persisted ID and move destination must fit in one scan.
+        if let Some((&first, _)) = state.revisions.first_key_value() {
+            let scan = state.scan_window(first..first)?;
+            if scan.end.duration_since(scan.start)
+                > SignedDuration::from_hours(MAX_WINDOW_DAYS * 24)
+            {
+                return Err(MergeError::Expansion(ExpansionError::InvalidWindow));
+            }
+        }
+        Ok(state)
+    }
+
+    fn scan_window(&self, mut scan: Range<Timestamp>) -> Result<Range<Timestamp>, MergeError> {
+        for (&id, revision) in &self.revisions {
+            include(&mut scan, id)?;
+            if let Some(span) = &revision.replacement {
+                include(&mut scan, span.start)?;
+            }
+        }
+        Ok(scan)
     }
 }
 
@@ -102,6 +173,16 @@ pub enum MergeError {
     Expansion(ExpansionError),
 }
 
+fn validate_master(uid: &str, sequence: i32) -> Result<(), MergeError> {
+    if uid.len() > MAX_UID_BYTES || uid.trim().is_empty() || uid.chars().any(char::is_control) {
+        return Err(MergeError::InvalidUid);
+    }
+    if sequence < 0 {
+        return Err(MergeError::InvalidSequence);
+    }
+    Ok(())
+}
+
 impl MeetingSeries<'_> {
     /// Apply a batch in SEQUENCE order per original instant. Older revisions
     /// are ignored, identical replays are harmless, and contradictory payloads
@@ -119,15 +200,7 @@ impl MeetingSeries<'_> {
         window: Range<Timestamp>,
         limit: usize,
     ) -> Result<MergeResult, MergeError> {
-        if self.uid.len() > MAX_UID_BYTES
-            || self.uid.trim().is_empty()
-            || self.uid.chars().any(char::is_control)
-        {
-            return Err(MergeError::InvalidUid);
-        }
-        if self.sequence < 0 {
-            return Err(MergeError::InvalidSequence);
-        }
+        validate_master(self.uid, self.sequence)?;
         if updates.len() > MAX_OCCURRENCES || self.exdates.len() > MAX_OCCURRENCES {
             return Err(MergeError::Expansion(ExpansionError::ExceptionLimit));
         }
@@ -144,16 +217,9 @@ impl MeetingSeries<'_> {
             .iter()
             .map(|date| date.resolve(self.policy))
             .collect::<Result<BTreeSet<_>, _>>()?;
-        let mut scan = window.clone();
-        for &id in excluded.iter().chain(state.revisions.keys()) {
+        let mut scan = state.scan_window(window.clone())?;
+        for &id in &excluded {
             include(&mut scan, id)?;
-        }
-        for span in state
-            .revisions
-            .values()
-            .filter_map(|r| r.replacement.as_ref())
-        {
-            include(&mut scan, span.start)?;
         }
 
         // Expand before applying EXDATE or moves. This preserves COUNT and
@@ -342,6 +408,111 @@ mod tests {
     }
 
     #[test]
+    fn restart_retains_moves_cancellations_orphans_and_replay_fences() -> Result<(), MergeError> {
+        let orphan = "2026-06-04T09:00:00.000000001Z";
+        let changes = [
+            cancel(orphan, 5),
+            moved(SECOND, 2, "2026-06-02T10:00:00.123456789Z", THIRD),
+            cancel(FIRST, 4),
+        ];
+        let prior = master().merge(None, &changes, window(), 3)?;
+        let mut snapshot = prior.state.export();
+        assert_eq!(snapshot.uid, UID);
+        assert_eq!(snapshot.master_sequence, 2);
+        assert_eq!(
+            snapshot
+                .revisions
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            [ts(FIRST), ts(SECOND), ts(orphan)]
+        );
+        snapshot.revisions.reverse();
+        let restored = ReplayState::rehydrate(&snapshot)?;
+        let stale = [
+            moved(FIRST, 3, SECOND, THIRD),
+            moved(orphan, 4, FIRST, SECOND),
+        ];
+        assert_eq!(master().merge(Some(&restored), &stale, window(), 3)?, prior);
+        assert_eq!(
+            master().merge(Some(&restored), &[cancel(SECOND, 2)], window(), 3),
+            Err(MergeError::ConflictingRevision {
+                recurrence_id: ts(SECOND),
+                sequence: 2,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rehydration_rejects_invalid_headers_and_rows() -> Result<(), MergeError> {
+        let empty = master().merge(None, &[], window(), 3)?.state;
+        let mut snapshot = empty.export();
+        assert_eq!(ReplayState::rehydrate(&snapshot)?, empty);
+        for uid in [" ", "a\nb", &"x".repeat(MAX_UID_BYTES + 1)] {
+            snapshot.uid = uid.to_owned();
+            assert_eq!(
+                ReplayState::rehydrate(&snapshot),
+                Err(MergeError::InvalidUid)
+            );
+        }
+        snapshot.uid = UID.to_owned();
+        snapshot.master_sequence = -1;
+        assert_eq!(
+            ReplayState::rehydrate(&snapshot),
+            Err(MergeError::InvalidSequence)
+        );
+        snapshot.master_sequence = 2;
+        let row = (
+            ts(FIRST),
+            Revision {
+                sequence: 2,
+                replacement: None,
+            },
+        );
+        snapshot.revisions = vec![row; MAX_OCCURRENCES + 1];
+        assert_eq!(
+            ReplayState::rehydrate(&snapshot),
+            Err(Expansion(ExpansionError::ExceptionLimit))
+        );
+        snapshot.revisions.truncate(2);
+        assert_eq!(
+            ReplayState::rehydrate(&snapshot),
+            Err(Expansion(ExpansionError::DuplicateOverride))
+        );
+        let mut restore = |id, sequence, replacement| {
+            snapshot.revisions = vec![(
+                id,
+                Revision {
+                    sequence,
+                    replacement,
+                },
+            )];
+            ReplayState::rehydrate(&snapshot)
+        };
+        assert_eq!(
+            restore(ts(FIRST), 1, None),
+            Err(MergeError::InvalidSequence)
+        );
+        for end in [FIRST, SECOND] {
+            assert_eq!(
+                restore(ts(FIRST), 2, Some(ts(SECOND)..ts(end))),
+                Err(Expansion(ExpansionError::InvalidDuration))
+            );
+        }
+        let far = ts("2050-01-01T00:00Z")..Timestamp::MAX;
+        assert_eq!(
+            restore(ts(FIRST), 2, Some(far)),
+            Err(Expansion(ExpansionError::InvalidWindow))
+        );
+        assert_eq!(
+            restore(Timestamp::MAX, 2, None),
+            Err(Expansion(ExpansionError::OutOfRange))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn detached_move_wins_over_exdate_and_preserves_original_identity_and_count() {
         let dates = [Utc(ts(FIRST)), Utc(ts(FIRST)), Utc(ts(SECOND))];
         let series = MeetingSeries {
@@ -465,8 +636,9 @@ mod tests {
         assert!(next.state.revision(ts(FIRST)).is_none());
         assert_eq!(next.occurrences[0].start, ts(FIRST));
         assert_eq!(next.occurrences[1].start, ts(THIRD));
+        let restored = ReplayState::rehydrate(&next.state.export()).unwrap();
         assert_eq!(
-            master().merge(Some(&next.state), &[], window(), 3),
+            master().merge(Some(&restored), &[], window(), 3),
             Err(MergeError::StaleMaster)
         );
     }
@@ -665,6 +837,10 @@ mod tests {
             });
         }
         let prior = master().merge(None, &full, window(), 3).unwrap();
+        assert_eq!(
+            ReplayState::rehydrate(&prior.state.export()).unwrap(),
+            prior.state
+        );
         assert_eq!(
             master().merge(Some(&prior.state), &[cancel(SECOND, 3)], window(), 3),
             too_many

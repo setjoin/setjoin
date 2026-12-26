@@ -1,8 +1,10 @@
 //! Read-only LDAP GAL protocol listener. Transport is owned here; ldap3_proto
 //! is solely the BER codec. Each request is handled in this process.
 pub mod abp_directory_engine;
+pub mod account_lockout_eval;
 pub mod ad_schema_map;
 pub mod address_list_eval;
+pub mod anr_gal_ranker;
 pub mod anr_resolver;
 pub mod attr_redaction_acl;
 mod cancel;

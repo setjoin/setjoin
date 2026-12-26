@@ -139,6 +139,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bookmark_ref_integrity;
 pub mod branch_merge;
 pub mod captions;
 pub mod comment_threads;
@@ -147,6 +148,7 @@ mod error;
 pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
+pub mod footnote_ref_integrity;
 pub mod header_footer_sections;
 pub mod mail_merge;
 pub mod mail_merge_eval;

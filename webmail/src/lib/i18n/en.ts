@@ -1841,6 +1841,7 @@ const en: Record<string, string> = {
   "shell.page.settings_impersonation_policy": "Exchange impersonation policy",
   "shell.page.admin_public_folders": "Exchange public folders",
   "shell.page.office_word_comments": "Word comments",
+  "shell.page.settings_mobile_devices": "Mobile devices",
   "shell.page.admin_server_updates": "Server updates",
   "shell.page.admin_identity_audit": "Identity audit",
   "shell.page.admin_identity_conflicts": "Identity conflicts",

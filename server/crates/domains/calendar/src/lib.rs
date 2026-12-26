@@ -26,6 +26,7 @@ pub mod recurrence_dst;
 pub mod reminder_planner;
 pub mod resource_auto_accept;
 pub mod resource_booking_itip;
+pub mod room_equipment_buffer;
 pub mod room_policy;
 pub mod rsvp_authority_guard;
 pub mod scheduling_engine;
@@ -34,6 +35,7 @@ pub mod task_dependency_dag;
 pub mod vcard_merge;
 pub mod vtimezone_validator;
 pub mod worker;
+pub mod working_hours_plan;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};
