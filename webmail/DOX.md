@@ -2018,6 +2018,21 @@ explicit retries. An outage retains the last imported vector. Neither an import
 nor reconnection establishes continuous sync. Live server authorization, durable
 replay, UI and device wiring, and isolated Outlook Classic comparison remain pending.
 
+#### Outlook Classic send/receive and incremental sync (#1014)
+
+The [pure contract](src/lib/mail/classicSyncContract.ts) and [tests](src/lib/mail/classicSyncContract.test.ts)
+use synthetic mailbox epochs and contiguous watermarks. A failed delta stops
+that mailbox at the last applied change. Moves preserve message and attachment
+IDs, and tombstones prevent stale resurrection. An uncertain send requires
+receipt reconciliation before retry. Server persistence, UI and device wiring
+remain pending.
+
+Direct Windows Outlook Classic verification awaits approval and isolated
+reference and candidate environments. Record existing profiles and cache
+redownloads separately. Compare identities, deltas and counts after reconnect
+before classifying support, required admin action or unsupported behavior.
+IMAP, standalone EWS and proxy results cannot establish direct compatibility.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
