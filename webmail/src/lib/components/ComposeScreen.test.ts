@@ -3280,11 +3280,11 @@ describe('ComposeScreen — organization templates', () => {
 		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
 		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
 		render(ComposeScreen);
-		await fireEvent.click(await screen.findByText('More'));
-		await fireEvent.click(screen.getByText('Plain text only'));
 		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
 		quote.resolve([draftEmail('original', 'Update', 'One <two>\nThree')]);
 		await waitFor(() => expect(editor).toHaveTextContent('One <two>'));
+		await fireEvent.click(await screen.findByText('More'));
+		await fireEvent.click(screen.getByText('Plain text only'));
 		const dialog = await openPicker();
 		expect(within(dialog).getByRole('switch')).toBeChecked();
 		expect(dialog).toHaveTextContent('Example & Co');
