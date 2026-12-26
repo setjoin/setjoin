@@ -1088,6 +1088,22 @@ pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/exten
 use synthetic inputs only. Rollout remains off. Live policy and identity
 checks, gateway enforcement, host integration and product acceptance are pending.
 
+### Assist and external processing (#1008)
+
+[`prepareAssist`](src/lib/extensions/assistGovernance.ts) builds a local preview
+of the action, object revision, exact text range, processor, location, retention
+and exit mechanism. Explicit consent to that preview releases only the scoped
+payload. The host assigns a unique request ID and supplies fresh identity,
+approval, access, time and connectivity at each step. Authorize immediately
+before handoff. Offline, expired, revoked or mismatched requests have no fallback.
+Writeback requires confirmation of the exact plain-text result and retains its
+request, approval and result trace.
+
+[Synthetic tests](src/lib/extensions/assistGovernance.test.ts) target the pure
+module. It performs no transport, storage or edits. Existing Assist callers
+do not use this flow yet. Server enforcement, human review UI and live egress
+verification remain pending. This work does not enable rollout.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
