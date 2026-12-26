@@ -518,9 +518,11 @@ are not represented by `cell_format` and are not set by `CellFormat`.
 ## Calculation modes (C03, #1075)
 
 `src/calc_mode.rs` owns the policy and limits. `Workbook::set_calc_mode`
-selects a mode that also survives save and reopen. Switching between manual
-and automatic calculation refreshes `INFO("recalc")` and its dependents
-before publishing the change.
+selects a mode that also survives save and reopen. Switching to `Automatic`
+or `AutomaticExceptTables` recalculates and refreshes `INFO("recalc")`
+immediately before publishing the change. Switching to `Manual` marks
+`INFO("recalc")` and its dependents stale without triggering recalculation
+or consuming volatile draws.
 
 - `Automatic` (`auto`) and `AutomaticExceptTables` (`autoNoTable`) calculate
   immediately on selection and on subsequent cell, formula, name, table,

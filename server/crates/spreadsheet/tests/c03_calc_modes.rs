@@ -669,24 +669,53 @@ fn info_uses_the_mode_being_published_in_both_directions() -> Result<()> {
     book.set_formula(0, a1("A1"), r#"INFO("recalc")"#)?;
     book.set_formula(0, a1("B1"), "A1")?;
     book.recalculate()?;
-    for (mode, expected) in [
-        (CalcMode::Manual, "Manual"),
-        (CalcMode::Automatic, "Automatic"),
-        (CalcMode::Manual, "Manual"),
-        (CalcMode::AutomaticExceptTables, "Automatic"),
-    ] {
+    for mode in [CalcMode::Automatic, CalcMode::AutomaticExceptTables] {
+        book.set_calc_mode(CalcMode::Manual)?;
+        for addr in ["A1", "B1"] {
+            assert_eq!(
+                book.effective_value(0, a1(addr)),
+                Some(&CellValue::Text("Automatic".into()))
+            );
+            assert!(book.is_stale(0, a1(addr)));
+        }
+        book.calculate_now()?;
+        for addr in ["A1", "B1"] {
+            assert_eq!(
+                book.effective_value(0, a1(addr)),
+                Some(&CellValue::Text("Manual".into()))
+            );
+            assert!(!book.is_stale(0, a1(addr)));
+        }
+        book = Workbook::from_bytes(&book.to_bytes()?)?;
+        book.calculate_now()?;
+        assert_eq!(
+            book.effective_value(0, a1("A1")),
+            Some(&CellValue::Text("Manual".into()))
+        );
         book.set_calc_mode(mode)?;
         for addr in ["A1", "B1"] {
             assert_eq!(
                 book.effective_value(0, a1(addr)),
-                Some(&CellValue::Text(expected.into()))
+                Some(&CellValue::Text("Automatic".into()))
             );
             assert!(!book.is_stale(0, a1(addr)));
         }
-        // On the next pass the imported calcPr still describes this pass.
-        book = Workbook::from_bytes(&book.to_bytes()?)?;
-        book.calculate_now()?;
     }
+    let mut volatile = Workbook::new();
+    volatile.set_random_seed(42);
+    volatile.set_formula(0, a1("A1"), "RAND()")?;
+    volatile.set_formula(0, a1("B1"), r#"INFO("recalc")"#)?;
+    volatile.set_calc_mode(CalcMode::Manual)?;
+    assert_eq!(volatile.effective_value(0, a1("A1")), None);
+    assert_eq!(volatile.effective_value(0, a1("B1")), None);
+    assert!(volatile.is_stale(0, a1("A1")));
+    volatile.calculate_now()?;
+    let first = number(&volatile, 0, "A1");
+    let mut control = Workbook::new();
+    control.set_random_seed(42);
+    control.set_formula(0, a1("A1"), "RAND()")?;
+    control.recalculate()?;
+    assert_eq!(first, number(&control, 0, "A1"));
     Ok(())
 }
 

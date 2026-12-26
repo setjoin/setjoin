@@ -103,14 +103,18 @@ impl Workbook {
 
     pub fn set_calc_mode(&mut self, mode: CalcMode) -> Result<()> {
         let was_manual = self.calc_mode() == CalcMode::Manual;
-        if was_manual && mode == CalcMode::Manual {
+        if mode == CalcMode::Manual {
+            self.calc.mode = Some(CalcMode::Manual);
+            if !was_manual {
+                self.calc.sheet_layout_changed = true;
+            }
             return Ok(());
         }
         // INFO("recalc") must see the new policy during evaluation. Only
         // publish the mode, caches and chart projections together on success.
         let mut candidate = self.clone_without_undo();
         candidate.calc.mode = Some(mode);
-        candidate.calc.sheet_layout_changed |= was_manual != (mode == CalcMode::Manual);
+        candidate.calc.sheet_layout_changed |= was_manual;
         candidate.recalculate_incremental()?;
         candidate.undo = std::mem::take(&mut self.undo);
         *self = candidate;
