@@ -50,6 +50,8 @@
 
 	function snapshot(policy: RequireTlsPolicy | null) {
 		if (!policy || typeof policy !== 'object' || Array.isArray(policy)) return null;
+		if (!Object.hasOwn(policy, 'enforced') || !Object.hasOwn(policy, 'mtaStsBacked')
+			|| !Object.hasOwn(policy, 'daneBacked') || !Object.hasOwn(policy, 'refusedConflicts')) return null;
 		const { enforced, mtaStsBacked, daneBacked, refusedConflicts } = policy;
 		if (typeof enforced !== 'boolean' || typeof mtaStsBacked !== 'boolean'
 			|| typeof daneBacked !== 'boolean' || !Number.isSafeInteger(refusedConflicts)
@@ -74,28 +76,31 @@
 	const view = $derived(snapshot(policy));
 	const count = $derived(view && new Intl.NumberFormat($locale, { signDisplay: 'never' })
 		.format(view.refusedConflicts).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ''));
-	const canRefresh = $derived(view !== null && typeof onRefresh === 'function');
-	let request = $state.raw<{ source: RequireTlsPolicy; state: 'pending' | 'requested' | 'failed' }>();
-	const result = $derived(busy !== false ? 'pending' : request?.source === view ? request.state : undefined);
+	// A new snapshot or callback gets fresh feedback, even if a previous request is still pending.
+	class RefreshRequest {
+		state = $state<'pending' | 'requested' | 'failed'>();
+	}
+	const request = $derived(view && typeof onRefresh === 'function' ? new RefreshRequest() : null);
+	const result = $derived(busy !== false ? 'pending' : request?.state);
 	const disabled = $derived(result === 'pending');
 	let panel: HTMLElement;
 	let heading: HTMLHeadingElement;
 
 	$effect.pre(() => {
-		if (canRefresh && !disabled) return;
+		if (request && !disabled) return;
 		const active = document.activeElement;
 		if (active instanceof HTMLButtonElement && panel?.contains(active)) heading.focus();
 	});
 
 	async function refresh() {
-		if (!view || disabled || typeof onRefresh !== 'function') return;
-		const current = { source: view, state: 'pending' } as const;
-		request = current;
+		const current = request;
+		if (!current || disabled || typeof onRefresh !== 'function') return;
+		current.state = 'pending';
 		try {
 			await onRefresh();
-			if (request === current) request = { ...current, state: 'requested' };
+			current.state = 'requested';
 		} catch {
-			if (request === current) request = { ...current, state: 'failed' };
+			current.state = 'failed';
 		}
 	}
 </script>
@@ -107,7 +112,7 @@
 <section class="requiretls-panel" lang={$locale} aria-labelledby="{uid}-title" bind:this={panel}>
 	<header>
 		<h2 id="{uid}-title" tabindex="-1" bind:this={heading}>{copy.title}</h2>
-		{#if canRefresh}
+		{#if request}
 			<Button variant="secondary" {disabled} onclick={() => void refresh()}>{copy.refresh}</Button>
 		{/if}
 	</header>

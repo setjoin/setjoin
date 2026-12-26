@@ -39,8 +39,9 @@ impl std::error::Error for Error {}
 
 /// Accept absolute HTTP(S) targets or a single mailto recipient with optional
 /// subject and body. Hosts must be dotted ASCII names without IDN A-labels,
-/// canonical IPv4 addresses or bracketed IPv6 addresses. Unicode text is
-/// allowed in paths, queries and fragments. Use %20 for spaces.
+/// canonical IPv4 addresses or bracketed IPv6 addresses. Reject unspecified
+/// and IPv4-mapped addresses and require decimal ports without leading zeros.
+/// Unicode text is allowed in paths, queries and fragments. Use %20 for spaces.
 pub fn validate_hyperlink_target(target: &str) -> Result<HyperlinkScheme, Error> {
     if target.len() > MAX_TARGET_BYTES {
         return Err(Error::TooLong);
@@ -80,8 +81,9 @@ fn unsafe_character(c: char) -> bool {
         || (c.is_whitespace() && c != ' ')
         || matches!(
             c,
-            '\\' | '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+            '\\' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
                 | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -91,7 +93,8 @@ fn check_escapes(raw: &str) -> Result<(), Error> {
     if !raw.contains('%') {
         return Ok(());
     }
-    let mut decoded = Vec::with_capacity(raw.len());
+    let mut decoded = Vec::new();
+    decoded.try_reserve(raw.len()).map_err(|_| Error::TooLong)?;
     let mut remaining = raw;
     while let Some((plain, escape)) = remaining.split_once('%') {
         let (hex, tail) = escape.split_at_checked(2).ok_or(Error::InvalidEscape)?;
@@ -118,8 +121,12 @@ fn validate_authority(authority: &str) -> Result<(), Error> {
     }
     let port = if let Some(literal) = authority.strip_prefix('[') {
         let (host, suffix) = literal.split_once(']').ok_or(Error::InvalidAuthority)?;
-        host.parse::<Ipv6Addr>()
+        let address = host
+            .parse::<Ipv6Addr>()
             .map_err(|_| Error::InvalidAuthority)?;
+        if address.is_unspecified() || address.to_ipv4_mapped().is_some() {
+            return Err(Error::InvalidAuthority);
+        }
         if suffix.is_empty() {
             return Ok(());
         }
@@ -127,8 +134,13 @@ fn validate_authority(authority: &str) -> Result<(), Error> {
     } else {
         let mut parts = authority.splitn(2, ':');
         let host = parts.next().ok_or(Error::InvalidAuthority)?;
-        if !valid_domain(host) && host.parse::<Ipv4Addr>().is_err() {
-            return Err(Error::InvalidAuthority);
+        if !valid_domain(host) {
+            let address = host
+                .parse::<Ipv4Addr>()
+                .map_err(|_| Error::InvalidAuthority)?;
+            if address.is_unspecified() {
+                return Err(Error::InvalidAuthority);
+            }
         }
         let Some(port) = parts.next() else {
             return Ok(());
@@ -136,8 +148,9 @@ fn validate_authority(authority: &str) -> Result<(), Error> {
         port
     };
     if port.len() > 5
+        || port.starts_with('0')
         || !port.bytes().all(|b| b.is_ascii_digit())
-        || !port.parse::<u16>().is_ok_and(|n| n != 0)
+        || port.parse::<u16>().is_err()
     {
         return Err(Error::InvalidAuthority);
     }
@@ -147,9 +160,9 @@ fn validate_authority(authority: &str) -> Result<(), Error> {
 fn valid_domain(host: &str) -> bool {
     // Require a named suffix to avoid ambiguous legacy numeric address forms.
     host.len() <= 253
-        && host
-            .rsplit_once('.')
-            .is_some_and(|(_, suffix)| suffix.bytes().all(|b| b.is_ascii_alphabetic()))
+        && host.rsplit_once('.').is_some_and(|(_, suffix)| {
+            suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+        })
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -207,6 +220,7 @@ mod tests {
     fn accepts_absolute_targets_and_preserves_component_boundaries() {
         for (target, scheme) in [
             ("https://example.test", HyperlinkScheme::Https),
+            ("https://example.eu:1", HyperlinkScheme::Https),
             (
                 "HtTp://docs.example.test:8080/a@b?q=x#top",
                 HyperlinkScheme::Http,
@@ -281,6 +295,12 @@ mod tests {
             "//example..test",
             "//-bad.test",
             "//bad-.test",
+            "//example.x",
+            "//0.0.0.0",
+            "//[::]",
+            "//[0:0:0:0:0:0:0:0]:443",
+            "//[::ffff:192.0.2.1]",
+            "//[::FFFF:c000:201]:80",
             "//192.0.2.999",
             "//[2001:db8::1]extra",
             "//[broken]",
@@ -288,6 +308,8 @@ mod tests {
             "//example.test:",
             "//example.test:+80",
             "//example.test:0",
+            "//example.test:0443",
+            "//[2001:db8::1]:080",
             "//example.test:65536",
             "//example.test:80:90",
         ] {
@@ -331,10 +353,12 @@ mod tests {
         for c in ('\0'..='\u{1f}')
             .chain('\u{7f}'..='\u{9f}')
             .chain([
-                '\u{061c}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{feff}',
+                '\u{034f}', '\u{061c}', '\u{180e}', '\u{200b}', '\u{200e}', '\u{200f}', '\u{2028}',
+                '\u{2029}', '\u{feff}',
             ])
             .chain('\u{202a}'..='\u{202e}')
             .chain('\u{2066}'..='\u{2069}')
+            .chain('\u{e0000}'..='\u{e007f}')
         {
             let encoded: String = c.to_string().bytes().map(|b| format!("%{b:02X}")).collect();
             for text in [c.to_string(), encoded] {
@@ -372,6 +396,7 @@ mod tests {
             "a",
             "@example.test",
             "a@",
+            "a@example.x",
             "a@b@example.test",
             "a:b@example.test",
             "a..b@example.test",

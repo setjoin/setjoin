@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { setLocale } from '$lib/i18n';
 import Panel, { type RequireTlsPolicy } from './RequireTlsPolicyPanel.svelte';
 import panelSource from './RequireTlsPolicyPanel.svelte?raw';
@@ -30,6 +31,16 @@ describe('REQUIRETLS policy status', () => {
 		expect(values()).toEqual(['Not enforced', 'Inactive', 'Active', '0']);
 		await rerender({ policy: { ...policy, mtaStsBacked: false } });
 		expect(values()).toEqual(['Enforced', 'Inactive', 'Inactive', '1,234']);
+	});
+
+	it.each(Object.keys(policy))('rejects inherited %s even when its value is valid', field => {
+		const inherited = { ...policy };
+		Object.setPrototypeOf(inherited, policy);
+		Reflect.deleteProperty(inherited, field);
+		render(Panel, { props: { policy: inherited, onRefresh: vi.fn() } });
+		expect(screen.getByRole('status')).toHaveTextContent('Policy status unavailable.');
+		expect(screen.queryByRole('definition')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
 	});
 
 	it.each([
@@ -145,6 +156,37 @@ describe('Refresh callback', () => {
 		expect(button).toBeEnabled();
 		expect(screen.getByText('42')).toBeVisible();
 		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+	});
+
+	it.each(['resolve', 'reject'] as const)('ignores late refresh results after a callback change (%s)', async settle => {
+		const pending = Promise.withResolvers<void>();
+		const original = vi.fn(() => pending.promise);
+		const replacement = vi.fn();
+		// A full rerender also invalidates the policy snapshot. Change only the callback.
+		const callback = fromStore(writable<() => void | Promise<void>>(original));
+		render(Panel, { props: { policy, get onRefresh() { return callback.current; } } });
+		const button = screen.getByRole('button');
+		const live = screen.getByRole('status');
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		callback.current = replacement;
+		await tick();
+		expect(button).toBeEnabled();
+		expect(live).toBeEmptyDOMElement();
+		callback.current = original;
+		await tick();
+		expect(button).toBeEnabled();
+		pending[settle]();
+		await tick();
+		expect(live).toBeEmptyDOMElement();
+		callback.current = replacement;
+		await tick();
+		await fireEvent.click(button);
+		expect(replacement).toHaveBeenCalledExactlyOnceWith();
+		expect(live).toHaveTextContent('Refresh requested.');
+		callback.current = original;
+		await tick();
+		expect(live).toBeEmptyDOMElement();
 	});
 
 	it('moves focus before external disable or removal and leaves another panel alone', async () => {

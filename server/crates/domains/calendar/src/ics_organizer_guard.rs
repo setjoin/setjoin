@@ -8,7 +8,10 @@
 //! and series ownership atomically with the write.
 #![forbid(unsafe_code)]
 
-use crate::ical_uid_dedup::{MAX_ORGANIZER_BYTES, MAX_UID_BYTES};
+use crate::ical_uid_dedup::MAX_UID_BYTES;
+
+// RFC 5321 §4.5.3.1.3 allows 256 octets for the path, including '<' and '>'.
+const MAX_ORGANIZER_BYTES: usize = 254;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CalendarScope {
@@ -421,6 +424,33 @@ mod tests {
             check_invite(DELIVERY, invite, VACANT),
             Err(GuardError::DelegationUnsupported)
         );
+    }
+
+    #[test]
+    fn smtp_path_limit_includes_both_brackets() {
+        let label = "a".repeat(63);
+        let domain = format!("{label}.{label}.{}", "b".repeat(62));
+        for (size, expected) in [
+            (254, Ok(Decision::Create)),
+            (255, Err(GuardError::InvalidOrganizer)),
+        ] {
+            let mailbox = format!("{}@{domain}", "x".repeat(size - domain.len() - 1));
+            let delivery = Delivery {
+                target: SCOPE,
+                verified_from: Some(&mailbox),
+                dmarc_pass_domain: Some(&domain),
+                dkim_pass_domain: Some(&domain),
+                external_domain: Some(&domain),
+            };
+            let invite = Invite {
+                organizers: &[Organizer {
+                    mailbox: &mailbox,
+                    sent_by: None,
+                }],
+                ..INVITE
+            };
+            assert_eq!(check_invite(delivery, invite, VACANT), expected);
+        }
     }
 
     #[test]

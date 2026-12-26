@@ -19,6 +19,7 @@ pub mod pin_limit_guard;
 pub mod pinned_msg_quota_guard;
 pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
+pub mod reaction_rate_guard;
 pub mod retention_purge_fence;
 pub mod retention_purge_plan;
 pub mod slash_rate_guard;

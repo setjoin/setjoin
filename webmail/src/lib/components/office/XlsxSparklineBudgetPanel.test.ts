@@ -18,7 +18,10 @@ const action = () => screen.getByRole('button');
 const status = () => screen.getByRole('status');
 const heading = () => screen.getByRole('heading', { level: 2 });
 
-afterEach(() => setLocale('en'));
+afterEach(() => {
+	vi.restoreAllMocks();
+	setLocale('en');
+});
 
 describe('XlsxSparklineBudgetPanel', () => {
 	it('keeps budgets per group and allows the exact limits, including empty ranges', () => {
@@ -89,6 +92,40 @@ describe('XlsxSparklineBudgetPanel', () => {
 		expect(screen.getByText('Line')).toHaveAttribute('dir', 'auto');
 		expect(container.innerHTML).not.toMatch(/private|Data!A1|img|secret|[\p{Cf}\p{Zl}\p{Zp}]/u);
 		expect(screen.queryByRole('link')).toBeNull();
+	});
+
+	it('strips controls, format characters and separators from counts and meter text', () => {
+		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
+		const format = new Intl.NumberFormat('en').format;
+		vi.spyOn(prototype, 'format', 'get').mockReturnValue((n: number) =>
+			'\u2066\u0000' + (n === 0.5 ? '50%' : format(n)) + '\u0085\u2028\u2029\u2069');
+		setup();
+		const values = screen.getByRole('region').querySelectorAll('bdi[dir="auto"]');
+		expect(Array.from(values, node => node.textContent)).toEqual([
+			'1', '3', 'Line', '2 / 64', '10,000 / 16,384', '16,384 / 32,768', '50%'
+		]);
+		expect(screen.getByRole('meter')).toHaveAttribute('aria-valuetext', '50%');
+	});
+
+	function inherited<T extends object>(record: T, field: string) {
+		const input = { ...record };
+		Object.setPrototypeOf(input, record);
+		Reflect.deleteProperty(input, field);
+		return input;
+	}
+
+	const sparseGroups = new Array<typeof group>(1);
+	Object.setPrototypeOf(sparseGroups, summary.groups);
+	it.each([
+		['group entry', { ...summary, groups: sparseGroups }],
+		...Object.keys(summary).map(field => [field, inherited(summary, field)] as const),
+		...Object.keys(group).map(field => [field, { ...summary, groups: [group, inherited(group, field)] }] as const)
+	] as const)('rejects inherited %s without showing partial results', (_, input) => {
+		setup(input);
+		expect(status()).toHaveTextContent(/unavailable/);
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByRole('meter')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
 	});
 
 	it.each([
@@ -215,6 +252,15 @@ describe('XlsxSparklineBudgetPanel', () => {
 		expect(style(target, forced)?.borderColor).toMatch(/^ButtonBorder$/i);
 		expect(style('.sparkline-alert', forced)?.color).toMatch(/^CanvasText$/i);
 		expect(style('.sparkline-alert p:first-child::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
-		expect(style('.sparkline-budget :global(button.sj-btn[aria-disabled="true"])', forced)?.color).toMatch(/^GrayText$/i);
+		for (const state of ['', ':hover', ':active']) {
+			const selector = '.sparkline-budget :global(button.sj-btn[aria-disabled="true"]' + state + ')';
+			expect(style(selector, '(forced-colors: none)')).toMatchObject({
+				cursor: 'not-allowed', opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+			});
+			const disabled = style(selector, forced);
+			expect(disabled?.color).toMatch(/^GrayText$/i);
+			expect(disabled?.borderColor).toMatch(/^GrayText$/i);
+			expect(disabled?.opacity).toBe('1');
+		}
 	});
 });

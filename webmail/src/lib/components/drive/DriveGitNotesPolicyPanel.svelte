@@ -54,7 +54,9 @@
 	}
 
 	function project(status: DriveGitNotesPolicyStatus | null) {
-		if (!status) return null;
+		if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+		if (!Object.hasOwn(status, 'allowedNamespaces') || !Object.hasOwn(status, 'auditNotesLocked')
+			|| !Object.hasOwn(status, 'usedObjects') || !Object.hasOwn(status, 'objectQuota')) return null;
 		const { allowedNamespaces, auditNotesLocked, usedObjects, objectQuota } = status;
 		if (!Array.isArray(allowedNamespaces) || allowedNamespaces.length > 256
 			|| typeof auditNotesLocked !== 'boolean'
@@ -62,11 +64,13 @@
 			|| !Number.isSafeInteger(objectQuota) || objectQuota < 0) return null;
 
 		const names = new SvelteSet<string>();
-		for (const ref of allowedNamespaces) {
+		for (let i = 0; i < allowedNamespaces.length; i++) {
+			if (!Object.hasOwn(allowedNamespaces, i)) return null;
+			const ref = allowedNamespaces[i];
 			if (!validNamespace(ref) || names.has(ref)) return null;
 			names.add(ref);
 		}
-		return { names: [...names], auditNotesLocked, usedObjects, objectQuota };
+		return { names: [...names], auditNotesLocked, usedObjects: usedObjects || 0, objectQuota: objectQuota || 0 };
 	}
 </script>
 
@@ -85,6 +89,10 @@
 	const labels = $derived(copy[$locale]);
 	const number = $derived(new Intl.NumberFormat($locale));
 	const policy = $derived(project(status));
+
+	function formatCount(value: number) {
+		return number.format(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+	}
 
 	// Scope feedback to the current snapshot and callback, including late failures.
 	class Refresh {
@@ -141,7 +149,11 @@
 			<div>
 				<dt>{labels.usage}</dt>
 				<dd>
-					<span>{number.format(policy.usedObjects)} {labels.of} {number.format(policy.objectQuota)}</span>
+					<span>
+						<bdi dir="auto">{formatCount(policy.usedObjects)}</bdi>
+						{labels.of}
+						<bdi dir="auto">{formatCount(policy.objectQuota)}</bdi>
+					</span>
 					{#if policy.usedObjects >= policy.objectQuota}
 						<strong class="notes-quota-warning">
 							{policy.usedObjects > policy.objectQuota ? labels.over : labels.full}
