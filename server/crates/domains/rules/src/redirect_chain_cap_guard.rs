@@ -65,7 +65,7 @@ fn require_direct_user(
     impersonator: Option<ActorId>,
     grant: Option<&str>,
 ) -> Result<(), Denial> {
-    if user.1.0 == 0 || user != admin || guest || impersonator.is_some() || grant.is_some() {
+    if user.1 .0 == 0 || user != admin || guest || impersonator.is_some() || grant.is_some() {
         return Err(Denial::Forbidden);
     }
     Ok(())

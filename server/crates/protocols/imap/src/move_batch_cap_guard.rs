@@ -298,11 +298,7 @@ impl Snapshot<'_> {
         if moving && source.legal_hold {
             return Err(Error::LegalHold);
         }
-        if target.read_only
-            || source.locked
-            || target.locked
-            || (moving && source.read_only)
-        {
+        if target.read_only || source.locked || target.locked || (moving && source.read_only) {
             return Err(Error::AccessDenied);
         }
         if target.used_bytes > target.limit_bytes {
