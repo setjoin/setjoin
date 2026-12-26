@@ -3,6 +3,7 @@ import { tick, type ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import DriveSyncConflictDialog from './DriveSyncConflictDialog.svelte';
+import dialogSource from './DriveSyncConflictDialog.svelte?raw';
 
 type Props = ComponentProps<typeof DriveSyncConflictDialog>;
 
@@ -25,6 +26,14 @@ const button = (name: string) => screen.getByRole('button', { name });
 afterEach(() => setLocale('en'));
 
 describe('DriveSyncConflictDialog', () => {
+	it('keeps the pending primary background stable over shared hover and active styles', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(dialogSource.split('<style>')[1].split('</style>')[0]);
+		const pending = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === ".actions :global(button.sj-btn--primary[aria-disabled='true'])");
+		expect(pending?.style.background).toBe('var(--accent)');
+	});
+
 	it.each([
 		['RenameConflictCopy', 'Keep both versions?', 'Save a copy', /separate copy/],
 		['ThreeWayMerge', 'Merge changes?', 'Merge changes', /last synced version/],
@@ -92,6 +101,7 @@ describe('DriveSyncConflictDialog', () => {
 		save.focus();
 		await fireEvent.click(save);
 		expect(save).toHaveFocus();
+		expect(save).toHaveClass('sj-btn--primary');
 		expect(save).toHaveAttribute('aria-disabled', 'true');
 		expect(screen.getByRole('status')).toHaveTextContent('Applying your choice');
 		await fireEvent.click(save);

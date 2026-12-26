@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { writable } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { setLocale } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import { rotateLoginActivity } from '$lib/offline/mailLogin';
 import ConflictsPage, { driveConflictQueue, type DriveConflictSnapshot } from './+page.svelte';
 
@@ -48,6 +48,52 @@ function mountQueue(kind: Conflict['kind'] = 'RenameConflictCopy') {
 }
 
 describe('/drive/conflicts', () => {
+	it('withdraws a synchronous queue publication and unsubscribes once if subscribe ends the login', async () => {
+		const unsubscribe = vi.fn();
+		const subscribe = vi.fn((publish: (value: DriveConflictSnapshot) => void) => {
+			publish({ ...scope, current: { kind: 'ThreeWayMerge', fileName: 'Notes.txt', onResolve: vi.fn() } });
+			rotateLoginActivity()(2);
+			return unsubscribe;
+		});
+		const { unmount } = render(ConflictsPage, { context: new Map([[driveConflictQueue, { subscribe }]]) });
+		expect(unsubscribe).toHaveBeenCalledOnce();
+		expect(screen.getByRole('alert')).toBeVisible();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		subscribe.mock.calls[0][0]({ ...scope, current: null });
+		await tick();
+		expect(screen.queryByRole('status')).toBeNull();
+		unmount();
+		expect(unsubscribe).toHaveBeenCalledOnce();
+	});
+
+	it('does not track reactive reads made by the queue during subscription', async () => {
+		const subscribe = vi.fn(() => {
+			t('common.loading');
+			return vi.fn();
+		});
+		render(ConflictsPage, { context: new Map([[driveConflictQueue, { subscribe }]]) });
+		setLocale('de');
+		await tick();
+		expect(subscribe).toHaveBeenCalledOnce();
+	});
+
+	it('remounts the trigger and drops focus and dialog state when a new session reuses the conflict', async () => {
+		const { queue, current } = mountQueue();
+		const back = screen.getByRole('link');
+		const review = button('Review conflict');
+		review.focus();
+		await fireEvent.click(review);
+		expect(screen.getByRole('dialog')).toHaveFocus();
+		stores.authGeneration.set(2);
+		queue.set({ ...scope, authGeneration: 2, current });
+		await tick();
+		expect(screen.getByRole('link')).not.toBe(back);
+		expect(review).not.toBeInTheDocument();
+		expect(button('Review conflict')).not.toHaveFocus();
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
 	it('waits for session discovery before subscribing and keeps one hidden heading', async () => {
 		stores.sessionResolved.set(false);
 		const { subscribe } = mountQueue();
@@ -145,6 +191,10 @@ describe('/drive/conflicts', () => {
 			if (event === 'unmount') unmount();
 			await tick();
 			expect(signal.aborted).toBe(true);
+			if (event === 'logout') {
+				expect(screen.getByRole('alert')).toBeVisible();
+				expect(screen.queryByRole('link')).toBeNull();
+			}
 			pending.resolve();
 			await pending.promise;
 			await tick();
@@ -158,7 +208,8 @@ describe('/drive/conflicts', () => {
 		const { queue, current, onResolve } = mountQueue('LockHeldDefer');
 		const pending = Promise.withResolvers<void>();
 		onResolve.mockReturnValueOnce(pending.promise);
-		await fireEvent.click(button('Review conflict'));
+		const trigger = button('Review conflict');
+		await fireEvent.click(trigger);
 		await fireEvent.click(button('Sync later'));
 		const signal = onResolve.mock.calls[0][1];
 		setLocale('de');
@@ -167,6 +218,7 @@ describe('/drive/conflicts', () => {
 		queue.set({ ...scope, current: { ...current } });
 		await tick();
 		expect(signal.aborted).toBe(true);
+		expect(trigger).not.toBeInTheDocument();
 		await fireEvent.click(button('Konflikt prüfen'));
 		pending.resolve();
 		await pending.promise;

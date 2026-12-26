@@ -24,9 +24,10 @@
 </script>
 
 <script lang="ts">
-	import { getContext, untrack } from 'svelte';
+	import { getAbortSignal, getContext, untrack } from 'svelte';
 	import { EmptyState } from '$lib/components/ui';
 	import { locale } from '$lib/i18n';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 
@@ -57,13 +58,25 @@
 	const owner = $derived(allowed && $user
 		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
 		: null);
-	let view = $state.raw<RecordingView | null>(null);
+	// Undefined until the host publishes. A published null withdraws access.
+	let view = $state.raw<RecordingView | null>();
+	let loginEnded = $state(false);
 
 	$effect.pre(() => {
 		const scope = owner;
-		if (!scope || !host) return;
+		view = undefined;
+		if (!scope) return;
+		const login = mailLoginSignal();
+		loginEnded = login.aborted;
+		if (login.aborted) return;
 		const controller = new AbortController();
 		const { signal } = controller;
+		login.addEventListener('abort', () => {
+			controller.abort();
+			loginEnded = true;
+			view = null;
+		}, { once: true, signal: getAbortSignal() });
+		if (!host) return;
 		try {
 			untrack(() => host(scope, signal, (next) => {
 				if (!signal.aborted && owner === scope) view = next;
@@ -72,10 +85,7 @@
 			controller.abort();
 			view = null;
 		}
-		return () => {
-			controller.abort();
-			view = null;
-		};
+		return () => controller.abort();
 	});
 
 	const active = $derived.by(() => {
@@ -89,10 +99,22 @@
 			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
 		return view;
 	});
+	const denied = $derived($sessionResolved && (!allowed || loginEnded || (view !== undefined && !active)));
 </script>
 
 <h1 class="sr-only">{copy.title}</h1>
 <div class="recordings">
+	<div role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+		{#if !active && !denied}
+			<EmptyState icon="Video" title={$sessionResolved ? copy.unavailable : copy.checking}
+				description={allowed ? copy.detail : undefined} />
+		{/if}
+	</div>
+	<div role="alert" aria-atomic="true">
+		{#if denied}
+			<EmptyState icon="Video" title={copy.unavailable} />
+		{/if}
+	</div>
 	{#if active}
 		{#key owner}
 			{#key active.recordingId}
@@ -100,13 +122,8 @@
 				<MeetRecordingCueTimeline {...active.timeline} />
 			{/key}
 		{/key}
-	{:else}
-		<div role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
-			<EmptyState icon="Video" title={$sessionResolved ? copy.unavailable : copy.checking}
-				description={allowed ? copy.detail : undefined} />
-		</div>
 	{/if}
-	{#if allowed}
+	{#if allowed && !loginEnded}
 		<a href="/meet">{copy.back}</a>
 	{/if}
 </div>

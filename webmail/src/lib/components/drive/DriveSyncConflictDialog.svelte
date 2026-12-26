@@ -234,6 +234,10 @@
 		opacity: 0.5;
 	}
 
+	.actions :global(button.sj-btn--primary[aria-disabled='true']) {
+		background: var(--accent);
+	}
+
 	@media (forced-colors: active) {
 		.actions :global(button.sj-btn--primary[aria-disabled='true']) {
 			opacity: 1;

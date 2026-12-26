@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte/svelt
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale, t } from '$lib/i18n';
+import * as login from '$lib/offline/mailLogin';
 import type { JmapResponse } from '$lib/types/jmap';
 import ResourcesPage from './+page.svelte';
 
@@ -52,9 +53,87 @@ beforeEach(() => {
 	});
 });
 
-afterEach(() => setLocale('en'));
+afterEach(() => {
+	vi.restoreAllMocks();
+	setLocale('en');
+});
 
 describe('/calendar/resources', () => {
+	it('does not start a read for an already ended login', () => {
+		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(AbortSignal.abort());
+		render(ResourcesPage);
+		expect(mocks.jmapCall).not.toHaveBeenCalled();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('link')).toBeNull();
+	});
+
+	it('aborts an in-flight read on login rotation and never offers retry for its failure', async () => {
+		const pending = Promise.withResolvers<JmapResponse>();
+		mocks.jmapCall.mockReturnValueOnce(pending.promise);
+		render(ResourcesPage);
+		const [, , signal, current] = mocks.jmapCall.mock.calls[0];
+		login.rotateLoginActivity()(1);
+		expect(signal?.aborted).toBe(true);
+		expect(current?.()).toBe(false);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		pending.reject(new Error('retired request'));
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it('withdraws a rendered directory when only the login signal changes', async () => {
+		render(ResourcesPage);
+		await screen.findByRole('region', { name: 'Cedar' });
+		login.rotateLoginActivity()(2);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('region')).toBeNull();
+		expect(screen.queryByRole('link')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+	});
+
+	it('does not let an already queued retry borrow the next login', async () => {
+		mocks.jmapCall.mockRejectedValueOnce(new Error('unavailable'));
+		render(ResourcesPage);
+		const retry = await screen.findByRole('button', { name: 'Retry' });
+		retry.click();
+		login.rotateLoginActivity()(3);
+		await tick();
+		expect(mocks.jmapCall).toHaveBeenCalledOnce();
+		expect(screen.getByRole('alert')).toHaveTextContent('Calendar resources are unavailable.');
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each([
+		['identity', () => mocks.user.set({ userId: 2, accountType: 'member' })],
+		['auth', () => mocks.authGeneration.set(1)],
+		['discovery', () => mocks.discoveryRevision.set(1)]
+	] as const)('remounts the directory for the same room ID after %s replacement', async (_, replace) => {
+		render(ResourcesPage);
+		const card = await screen.findByRole('region', { name: 'Cedar' });
+		const back = screen.getByRole('link');
+		const finishOldLogin = login.rotateLoginActivity();
+		replace();
+		await tick();
+		finishOldLogin(3);
+		expect(await screen.findByRole('region', { name: 'Cedar' })).not.toBe(card);
+		expect(screen.getByRole('link')).not.toBe(back);
+		expect(mocks.jmapCall).toHaveBeenCalledTimes(2);
+	});
+
+	it('strips direction controls and trims the displayed and accessible resource name', async () => {
+		mocks.jmapCall.mockResolvedValueOnce(reply([{ ...room, name: '\u202e  غرفة \u2066A\u2069  \u202c' }]));
+		render(ResourcesPage);
+		const region = await screen.findByRole('region', { name: 'غرفة A' });
+		expect(region).toHaveAttribute('aria-label', 'غرفة A');
+		expect(within(region).getByRole('heading').textContent).toBe('غرفة A');
+	});
+
 	it('waits for discovery and removes the directory immediately on revocation', async () => {
 		mocks.sessionResolved.set(false);
 		render(ResourcesPage);
@@ -128,6 +207,7 @@ describe('/calendar/resources', () => {
 
 	it.each([
 		reply([room], '99'), reply([room, room]), reply([room, null]),
+		reply([{ ...room, name: ' \u2066 \u2069 ' }]),
 		reply([{ ...room, bookingPolicy: 'unknown' }]), reply([{ ...room, capacity: -1 }]),
 		{ methodResponses: [] },
 		{ methodResponses: [['CalendarEvent/resourceList', { accountId: '42' }, '0']] },

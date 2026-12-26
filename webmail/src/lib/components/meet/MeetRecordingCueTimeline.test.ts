@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerEscapeLayer } from '$lib/actions/focusTrap';
 import { setLocale } from '$lib/i18n';
 import MeetRecordingCueTimeline, { type RecordingCue } from './MeetRecordingCueTimeline.svelte';
+import timelineSource from './MeetRecordingCueTimeline.svelte?raw';
 
 type Props = ComponentProps<typeof MeetRecordingCueTimeline>;
 const cues = [
@@ -30,6 +31,21 @@ afterEach(() => {
 });
 
 describe('Meet recording cue timeline', () => {
+	it('overrides the desktop cue button height at equal specificity on touch and narrow screens', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(timelineSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const desktop = rules.findIndex(rule => rule instanceof CSSStyleRule && rule.selectorText === '.track :global(button)');
+		const touch = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(pointer: coarse), (max-width: 767px)');
+		expect(desktop).toBeGreaterThanOrEqual(0);
+		expect(touch && rules.indexOf(touch)).toBeGreaterThan(desktop);
+		const targets = touch && Array.from(touch.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === 'input, .track :global(button)');
+		expect(targets?.style.minHeight).toBe('var(--touch-target-min)');
+		expect(targets?.style.minWidth).toBe('var(--touch-target-min)');
+	});
+
 	it('tracks both lanes at exact cue boundaries, including backward playback', async () => {
 		const { slider, rerender, onSeek } = setup();
 		expect(screen.getByRole('region', { name: 'Recording timeline' })).toBeVisible();
@@ -90,6 +106,25 @@ describe('Meet recording cue timeline', () => {
 		await press('Enter');
 		expect(onSeek.mock.calls).toEqual([[8_000_000], [20_000_000], [0]]);
 		expect(slider).toHaveFocus();
+	});
+
+	it('previews bounded page steps without a native seek until Enter', async () => {
+		const { slider, onSeek } = setup({ durationUs: 50_000_000 });
+		const press = (key: string) => fireEvent.keyDown(slider, { key });
+		expect(await press('PageDown')).toBe(false);
+		expect(slider).toHaveValue('0');
+		await press('Escape');
+		expect(slider).toHaveValue('3000000');
+		expect(await press('PageUp')).toBe(false);
+		expect(slider).toHaveValue('33000000');
+		await press('PageUp');
+		expect(slider).toHaveValue('50000000');
+		await press('PageDown');
+		expect(slider).toHaveValue('20000000');
+		expect(onSeek).not.toHaveBeenCalled();
+		await press('Enter');
+		expect(onSeek).toHaveBeenCalledExactlyOnceWith(20_000_000);
+		expect(slider).toHaveValue('3000000');
 	});
 
 	it('consumes Escape only while cancelling a preview inside an overlay', async () => {

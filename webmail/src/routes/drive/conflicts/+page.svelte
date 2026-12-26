@@ -17,7 +17,7 @@
 </script>
 
 <script lang="ts">
-	import { getContext } from 'svelte';
+	import { getAbortSignal, getContext, untrack } from 'svelte';
 	import { Button, ListSkeleton } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
@@ -56,26 +56,35 @@
 	} : null);
 	let snapshot = $state.raw<DriveConflictSnapshot | null>(null);
 	let reviewing = $state(false);
+	let revoked = $state(false);
 
 	$effect.pre(() => {
 		snapshot = null;
 		reviewing = false;
 		const login = session?.login;
-		if (!queue || !login || login.aborted) return;
+		revoked = !!login?.aborted;
+		if (!login || login.aborted) return;
 
-		const unsubscribe = queue.subscribe(value => {
+		const signal = getAbortSignal();
+		const unsubscribe = untrack(() => queue?.subscribe(value => {
+			if (login.aborted || signal.aborted) return;
 			snapshot = value;
 			reviewing = false;
-		});
+		}));
 		function revoke() {
-			unsubscribe();
+			revoked = true;
 			snapshot = null;
 			reviewing = false;
+			unsubscribe?.();
 		}
-		login.addEventListener('abort', revoke, { once: true });
+		// A synchronous first publication can also end the login.
+		if (login.aborted) {
+			revoke();
+			return;
+		}
+		login.addEventListener('abort', revoke, { once: true, signal });
 		return () => {
-			login.removeEventListener('abort', revoke);
-			if (!login.aborted) unsubscribe();
+			if (!login.aborted) unsubscribe?.();
 		};
 	});
 
@@ -89,31 +98,35 @@
 	<h1 class="sr-only">{copy.title}</h1>
 	{#if !$sessionResolved}
 		<ListSkeleton label={t('common.loading')} />
-	{:else if !session}
+	{:else if !session || revoked}
 		<p role="alert">{t('drive.errors.BZ140')}</p>
 	{:else}
-		<a href="/drive">{t('shell.error_go_to_drive')}</a>
-		{#if !current}
-			<p role="status">{current === null ? copy.empty : copy.unavailable}</p>
-		{:else}
-			<Button aria-haspopup="dialog" onclick={() => reviewing = true}>{copy.review}</Button>
-			{#if reviewing}
-				{@const shown = current}
-				<DriveSyncConflictDialog
-					open
-					kind={shown.kind}
-					fileName={shown.fileName}
-					copyName={shown.copyName}
-					onResolve={(resolution, cancel) => {
-						if (!session || shown !== current || !reviewing) return;
-						const signal = AbortSignal.any([session.login, cancel]);
-						signal.throwIfAborted();
-						return shown.onResolve(resolution, signal);
-					}}
-					onClose={() => reviewing = false}
-				/>
+		{#key session}
+			<a href="/drive">{t('shell.error_go_to_drive')}</a>
+			{#if !current}
+				<p role="status">{current === null ? copy.empty : copy.unavailable}</p>
+			{:else}
+				{#key current}
+					<Button aria-haspopup="dialog" onclick={() => reviewing = true}>{copy.review}</Button>
+					{#if reviewing}
+						{@const shown = current}
+						<DriveSyncConflictDialog
+							open
+							kind={shown.kind}
+							fileName={shown.fileName}
+							copyName={shown.copyName}
+							onResolve={(resolution, cancel) => {
+								if (!session || shown !== current || !reviewing) return;
+								const signal = AbortSignal.any([session.login, cancel]);
+								signal.throwIfAborted();
+								return shown.onResolve(resolution, signal);
+							}}
+							onClose={() => reviewing = false}
+						/>
+					{/if}
+				{/key}
 			{/if}
-		{/if}
+		{/key}
 	{/if}
 </div>
 
@@ -138,6 +151,18 @@
 		align-self: flex-start;
 		display: inline-flex;
 		align-items: center;
+	}
+
+	a:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
+
+	@media (forced-colors: active) {
+		a:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {

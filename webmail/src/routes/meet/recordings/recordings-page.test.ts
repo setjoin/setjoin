@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
+import * as login from '$lib/offline/mailLogin';
 import type { AuthUser } from '$lib/stores/auth';
 import Page, { MEET_RECORDINGS, type MeetRecordingsHost, type RecordingView } from './+page.svelte';
 
@@ -72,6 +73,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	cleanup();
+	vi.restoreAllMocks();
 	setLocale('en');
 });
 
@@ -82,13 +84,71 @@ describe('Meet recordings route', () => {
 		['guest account', () => stores.user.set({ ...member, accountType: 'guest' })],
 		['guest session', () => stores.isGuestSession.set(true)],
 		['Meet disabled', () => stores.effectiveCaps.set({ enabledApps: ['mail'] })]
-	] as const)('does not subscribe or offer actions for %s', async (_, deny) => {
+	] as const)('does not subscribe or offer actions for %s', async (mode, deny) => {
 		deny();
 		const { host } = mountHost();
 		await tick();
 		expectClosed();
 		expect(screen.queryByRole('link')).toBeNull();
+		if (mode !== 'unresolved session') {
+			expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+		}
 		expect(host).not.toHaveBeenCalled();
+	});
+
+	it('does not connect a host for an already ended login', () => {
+		vi.spyOn(login, 'mailLoginSignal').mockReturnValue(AbortSignal.abort());
+		const { host } = mountHost();
+		expect(host).not.toHaveBeenCalled();
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+		expect(screen.queryByRole('link')).toBeNull();
+	});
+
+	it('aborts on login rotation, announces revocation in place and rejects late publications', async () => {
+		const { host } = mountHost();
+		const [, signal, publish] = host.mock.calls[0];
+		const alert = screen.getByRole('alert');
+		publish(recording());
+		await tick();
+		expect(screen.getByRole('slider')).toBeVisible();
+		expect(alert).toBeEmptyDOMElement();
+		login.rotateLoginActivity()(2);
+		expect(signal.aborted).toBe(true);
+		await tick();
+		expectClosed();
+		expect(screen.getByRole('alert')).toBe(alert);
+		expect(alert).toHaveTextContent('Recordings unavailable');
+		expect(screen.queryByRole('link')).toBeNull();
+		publish(recording());
+		await tick();
+		expectClosed();
+		expect(host).toHaveBeenCalledOnce();
+	});
+
+	it('withdraws a synchronous publication if the host ends the login while connecting', async () => {
+		const { host } = mountHost(vi.fn<MeetRecordingsHost>((_, _signal, publish) => {
+			publish(recording());
+			login.rotateLoginActivity()(3);
+			publish(recording());
+		}));
+		await tick();
+		expect(host.mock.calls[0][1].aborted).toBe(true);
+		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
+	});
+
+	it('ignores a delayed abort for the previous owner', async () => {
+		const { host } = mountHost();
+		const finishOldLogin = login.rotateLoginActivity();
+		stores.authGeneration.set(2);
+		await tick();
+		const [, signal, publish] = host.mock.calls[1];
+		publish(recording());
+		finishOldLogin(3);
+		await tick();
+		expect(signal.aborted).toBe(false);
+		expect(screen.getByRole('slider')).toBeVisible();
 	});
 
 	it('localizes the unavailable page without a mounted host', async () => {
@@ -129,6 +189,7 @@ describe('Meet recordings route', () => {
 		publish(null);
 		await tick();
 		expectClosed();
+		expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
 	});
 
 	it('withholds both surfaces for a missing checkpoint, revocation or unavailable player', async () => {
@@ -145,7 +206,7 @@ describe('Meet recordings route', () => {
 			publish({ ...view, ...update });
 			await tick();
 			expectClosed();
-			expect(screen.getByRole('status')).toHaveTextContent('Recordings unavailable');
+			expect(screen.getByRole('alert')).toHaveTextContent('Recordings unavailable');
 		}
 	});
 
