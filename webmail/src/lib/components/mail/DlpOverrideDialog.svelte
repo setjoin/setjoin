@@ -36,7 +36,7 @@
 
 	let justification = $state('');
 	let touched = $state(false);
-	let state = $state<'idle' | 'pending' | 'submitted' | 'failed'>('idle');
+	let submitState = $state<'idle' | 'pending' | 'submitted' | 'failed'>('idle');
 	const decision = $derived(evaluateDlpOverridePolicy(input));
 	const restriction = $derived.by(() => {
 		if (decision.reason === 'policy-disabled' || findings.some(finding => finding.hardBlock)) {
@@ -74,7 +74,7 @@
 		generation += 1;
 		justification = '';
 		touched = false;
-		state = 'idle';
+		submitState = 'idle';
 	}
 	$effect.pre(() => {
 		if (previous !== draftKey) {
@@ -87,8 +87,8 @@
 	const error = $derived(!trimmed ? 'Enter a justification.'
 		: trimmed.length < minimum ? `Use at least ${minimum} characters after trimming spaces.`
 		: justification.length > maximum ? `Use at most ${maximum} characters.` : '');
-	const busy = $derived(state === 'pending');
-	const locked = $derived(!draftKey || busy || state === 'submitted');
+	const busy = $derived(submitState === 'pending');
+	const locked = $derived(!draftKey || busy || submitState === 'submitted');
 
 	function cancel() {
 		if (busy) return;
@@ -99,15 +99,15 @@
 	async function requestReview() {
 		if (locked || error || !input.policy) return;
 		const attempt = generation;
-		state = 'pending';
+		submitState = 'pending';
 		try {
 			await onConfirm({ ...input.request, justification: trimmed }, input.policy.revision);
 			if (attempt !== generation) return;
 			justification = '';
 			touched = false;
-			state = 'submitted';
+			submitState = 'submitted';
 		} catch {
-			if (attempt === generation) state = 'failed';
+			if (attempt === generation) submitState = 'failed';
 		}
 	}
 </script>
@@ -122,7 +122,7 @@
 						{restriction}
 					{:else if busy}
 						Requesting review…
-					{:else if state === 'submitted'}
+					{:else if submitState === 'submitted'}
 						Review requested. The message has not been sent.
 					{:else}
 						An authorized reviewer must assess your request. Requesting review keeps this message blocked.
@@ -142,20 +142,20 @@
 					{/each}
 				</ul>
 			{/if}
-			{#if !restriction && state !== 'submitted'}
+			{#if !restriction && submitState !== 'submitted'}
 				<Textarea label="Business justification" required rows={4} maxlength={maximum}
 					bind:value={justification} disabled={busy} oninput={() => { touched = true; }}
 					error={touched ? error : ''}
 					hint={`Explain why an exception is needed. ${justification.length} of ${maximum} characters, minimum ${minimum}.`} />
 			{/if}
-			{#if state === 'failed'}
+			{#if submitState === 'failed'}
 				<p class="error" role="alert">Could not request review. Check your justification and try again.</p>
 			{/if}
 		</div>
 	{/snippet}
 	{#snippet footer()}
 		<Button variant="secondary" disabled={busy} onclick={cancel}>
-			{state === 'submitted' ? 'Done' : 'Cancel'}
+			{submitState === 'submitted' ? 'Done' : 'Cancel'}
 		</Button>
 		<Button variant="primary" disabled={locked || Boolean(error)} onclick={() => void requestReview()}>
 			Request override
