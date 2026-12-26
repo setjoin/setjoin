@@ -37,6 +37,7 @@ pub mod recurrence_depth_cap;
 pub mod recurrence_dst;
 pub mod recurrence_expansion_cap;
 pub mod reminder_planner;
+pub mod reminder_snooze_cap_guard;
 pub mod resource_auto_accept;
 pub mod resource_book_window;
 pub mod resource_booking_itip;

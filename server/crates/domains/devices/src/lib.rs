@@ -17,6 +17,7 @@ pub mod eas_cert_enroll_guard;
 pub mod eas_contacts_sync_cap;
 pub mod eas_folder_sync_cap;
 pub mod eas_ping_backoff_guard;
+pub mod eas_policy_ack_guard;
 pub mod eas_policykey_guard;
 pub mod eas_provision_nonce;
 pub mod eas_sync_folder_cap;
