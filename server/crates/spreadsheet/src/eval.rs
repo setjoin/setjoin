@@ -30,6 +30,8 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+mod finance;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -2805,6 +2807,11 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 return Value::error(ERR_VALUE);
             }
             Value::Bool(name == "TRUE")
+        }
+        "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
+        | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
+        | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {
+            finance::evaluate(name, args, ctx)
         }
         _ => Value::error(ERR_NAME),
     }
