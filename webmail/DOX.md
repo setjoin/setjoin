@@ -289,6 +289,16 @@ that key always use the dedicated `/api/admin/dengbao/sod-mode` endpoint. Its ro
 assignment preflight is authoritative; the generic feature endpoint intentionally
 rejects the key so the separation-of-duty invariant cannot be bypassed.
 
+### Web collaboration pilot (G04, #1152)
+
+`src/lib/collab/pilotAllowlist.ts` models synthetic SP-A checks only. Each page,
+direct request and subscription requires explicit enablement, separate SP-A approval
+and one current user grant for the exact tenant and internal member. Groups and
+guests confer no access. Only internal chat is in scope. Rechecking a fresh snapshot
+signals session removal on expiry, revocation or account replacement and returns
+minimal audit metadata. Live server enforcement, UI and device integration, session
+teardown, audit persistence and isolated Teams comparison remain pending.
+
 ### Native bridge (C0)
 
 `src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser and the Electron desktop shell.
@@ -456,6 +466,34 @@ distinguish overlapping addresses. Learned recipients belong to the signed-in
 owner and selected mailbox. An alias within a mailbox shares its history.
 See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
 
+#### Independent online archive search (#1021)
+
+[`onlineArchiveSearch.ts`](src/lib/mail/onlineArchiveSearch.ts) is a pure
+[synthetic model](src/lib/mail/onlineArchiveSearch.test.ts). Online archive
+requires a distinct mailbox linked to the member's primary. Neither the
+Inbox Archive filter nor storage tiering qualifies. Search excludes foreign,
+held, redacted and unreadable rows before matching, counting or producing
+plain-text snippets. Cursors stay in memory and bind the scope, generation,
+policy, revision and filter. Replace the whole page on revalidation so stale
+or unavailable access clears hits, count and cursor. Restore eligibility
+is advisory. Live discovery, server authorization, search, reading and restore,
+UI and device revocation handling, and isolated Outlook Classic / Exchange
+and native protocol comparisons remain pending.
+
+#### Mail security checks (#982, A16)
+
+[Security checks](src/lib/mail/securityChecks.ts) is a pure evaluator for
+[synthetic metadata](src/lib/mail/securityChecks.test.ts). It returns frozen
+decisions without message content or identifiers. Missing attachment evidence,
+denied access, blocked scans, damaged parts and MIME conflicts withhold the
+body. S/MIME, DKIM, DMARC and ARC verdicts stay separate. Sender warnings or
+inconclusive authentication require manual consent before sending a receipt.
+Requests, local refusal, delivery reports and reported display stay distinct.
+
+Live server evidence and enforcement, UI and device wiring, and isolated
+Outlook Classic comparisons with test certificates and attachment digests
+remain pending. This helper performs no scanning, verification or delivery.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
@@ -556,6 +594,22 @@ The coordinator uses three components in `src/lib/components/mail/`.
 `c` compose · `r` reply · `a` reply-all · `f` forward · `e` archive · `#` delete · `s` star · `z` snooze/undo · `i` mark read · `u` mark unread · `j`/`k` next/prev · `/` search · `Ctrl+K` command palette.
 
 ---
+
+### Cross-terminal notifications and accessibility (#984)
+
+[A18](src/lib/mail/notificationA11yMatrix.ts) defines pure synthetic checks
+for reading, sending and meeting responses in zh/en/de on Windows, macOS,
+Web, iOS and Android. Record keyboard completion and exit, focus, localized
+announcements, reflow at 200% zoom, reduced motion and contrast separately
+from visual and spoken previews, duplicate delivery, reconnect and click
+access. Missing observations stay pending. Lock or sharing uncertainty
+requires redaction. Do Not Disturb suppresses the alert.
+
+No server, UI, service worker or native device wiring changes here. Live
+delivery, second-terminal replay, revocation and the isolated Outlook Classic
+and Windows screen reader comparison remain pending. Keep sample digests,
+builds, role, locale, region, settings, steps and redacted reference and
+candidate results with the eventual review. Unexplained differences cannot pass.
 
 ### Deleted mail recovery
 
@@ -665,6 +719,35 @@ admin-client and i18n Vitest suites on hosted runners. Exercise direct and
 in-app navigation, partial receipts, permission loss, focus return, narrow
 screens and overlapping operations with isolated synthetic fixtures. These
 checks provide no authorization to purge real mail or change release settings.
+
+### Policy archive and controlled export (#1017)
+
+The [pure TypeScript preflight](src/lib/mail/policyArchiveExport.ts) and
+[synthetic tests](src/lib/mail/policyArchiveExport.test.ts) model a scoped
+grant for an exact message list and a UTC date range with an exclusive end.
+Preview reports bytes, attachment counts and overlapping hold and retention
+counts. Confirmation rechecks the current grant and selection. Archive plans
+preserve originals on the server. Export requires explicit sensitivity and
+DLP clearance for every message. Cancellation or revocation invalidates
+the review and manifest when supplied in the current snapshot.
+
+SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
+byte verification, UI and device wiring, and isolated Outlook Classic comparison
+remain pending. This helper performs no mail changes, downloads or PST moves.
+
+### Mail governance review (#983)
+
+The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
+separate visible, archived, trashed and recoverable mail from policy expiry.
+An active hold overrides expiry. Incomplete evidence preserves originals.
+Dates include both UTC boundary days. Export review requires a distinct
+authorized approver, an active case, the approved scope and ordered items,
+and permission and audit evidence for each item. The restricted review receipt
+records redactions and withheld exemptions. Logs contain only counts or refusal
+codes. Recheck the receipt against fresh evidence after permission or case changes.
+
+This model performs no deletion or export. Live server evidence, admin UI and
+device integration, and isolated Outlook Classic comparison remain unverified.
 
 ---
 
@@ -889,8 +972,15 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact CRUD**: create/edit/detail modal with displayName, firstName, lastName, company, jobTitle, department, multi-value email array, multi-value phone array, notes, avatar.
 - **Contact photo render**: the list/grid card, the detail modal, and the duplicate-merge cards render the stored contact photo via the `Avatar` `src` prop (blob at `/api/blobs/{blobId}`). The editor saves the verified upload hash and previews the selected file through a local object URL. Replacing the file, closing the editor or unmounting it releases that URL. Local `avatarSrc(c)` helper narrows `ContactCard.avatar` (`string` bare-blobId | `{blobId}`) to the URL; empty/dead/non-image blob → Avatar's initials fallback. (The `SenderCard` avatar is deliberately NOT wired — it needs a sender→contact resolve that carries the photo; see the ponytail note in `SenderCard.svelte`.)
 - **Saving contacts** requires an acknowledgement for the exact creation key or contact ID. Per-item failures keep edits and photo previews in the dialog. Updates omit unchanged photos, including older stored hashes. Only a new selection needs upload verification.
-- **vCard import**: import button → `fetch('/carddav/.../import')`.
-- **Contact import — CSV + vCard (A4)**: "Import CSV" topbar button opens `CsvImportModal.svelte`, which handles **both** `.csv` and `.vcf` (file `accept=".csv,.vcf,text/csv,text/vcard"`; it branches on the chosen file's extension via a `format` state). **CSV** is the 3-step wizard: step 1 POSTs the file to `/contacts/import/csv/preview` (multipart) for `{headers, mapping, sample}`; step 2 lets the user correct the auto-mapping per target field (firstName/lastName/fullName/email/company/jobTitle/phone/notes, index `-1` = not imported) + a dedupe `strategy` (`skip`/`overwrite`); step 3 POSTs file+`addressBookId`+`strategy`+`mapping` JSON to `/contacts/import/csv`. **vCard** is self-describing → it SKIPS the preview/column-map step (no `mapping`), reusing the same `map` step for just the strategy picker (+ a `contacts.vcf.hint` line), then POSTs file+`addressBookId`+`strategy` to `/contacts/import/vcf`. Both show `{imported, skipped, errors}` and emit `onDone` so ContactsApp refreshes. Backend (Go `internal/contacts` handler → `internal/migration` `ImportCSV`/`ImportVCF`) owns parsing + address-book ownership checks; on `imported>0` the handler bumps the contact state token (`notify_contact_state`) so other sessions / `Contact/changes` see the new rows. Keys: `contacts.import.{title,choose_file}`, `contacts.vcf.hint`.
+- **Contact import — CSV + vCard (A4)** opens `CsvImportModal.svelte` from Import CSV.
+  CSV posts the file to `/api/contacts/import/csv/preview` for headers, mapping and a
+  sample. Users can adjust the field mapping (index `-1` skips a column) and choose
+  skip or overwrite before posting the file, address book, strategy and mapping to
+  `/api/contacts/import/csv`. A `.vcf` file skips preview and mapping. The dialog
+  posts the file, address book and strategy to `/api/contacts/import/vcf`.
+  Both display imported, skipped and error counts and emit `onDone` to refresh contacts.
+  The [Rust handler](../server/crates/domains/calendar/src/http/contacts.rs) checks
+  address book ownership, parses cards and notifies other sessions after successful imports.
 - **Personal contact groups (A4)**: a "Groups" sidebar section (non-directory view) lists user-created groups with member counts; "New group" + per-group edit/delete open `ContactGroupModal.svelte` (name + member picker over the `contacts` store list + a free-email input; computes an add/remove member delta on save). Selecting a group filters the main pane to its expanded recipients via `expandGroup`. Backed by the `contactGroups` store and the `ContactGroup/*` JMAP methods. Distinct from admin/SCIM org distribution lists — these are strictly per-mailbox.
 - **Find and merge duplicates** shows a cluster of contacts sharing an address.
   Review one keeper and one removed entry at a time. A changed cluster or
@@ -909,6 +999,45 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **OrgChart** (`OrgChart.svelte`): organizational chart component.
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
+
+#### vCard preview and exchange (#1018)
+
+[Pure TypeScript](src/lib/contacts/vcardExchange.ts) and [synthetic cases](src/lib/contacts/vcardExchange.test.ts)
+cover one UTF-8 vCard 3.0 or 4.0 at a time. Limits are 64 KiB per card, 4 KiB per
+unfolded line, 128 properties and 16 entries per list. Select public names, company,
+department, title, phones, emails and HTTPS references for export. Notes stay out.
+Preview returns plain text and photo alt text without loading resources. Review
+all email or phone matches before choosing fields. No merge writes occur.
+UI, live server and device integration, photo loading policy and the isolated
+Outlook Classic comparison remain pending. Existing import and forwarding are unchanged.
+
+#### Organization address maps (#1019)
+
+`src/lib/contacts/orgAddressMap.ts` is a pure helper with synthetic cases in
+`orgAddressMap.test.ts`. It performs no lookup or navigation. On click, show
+only the approved HTTPS host and whether the service receives the postal
+address (`{address}`) or coordinates (`{lat}` and `{lon}`) in query values.
+Keep the address local for copying. Only explicit confirmation with current
+connectivity, availability and unchanged approved template yields a link.
+Cancel, missing or disabled configuration and invalid inputs yield no link.
+Live server policy and postal fields, localized UI, browser and device
+handoff, and isolated provider and Outlook Classic comparisons remain pending.
+
+#### Personal contacts and calendar sync (#1016)
+
+The [pure planner](src/lib/contacts/pimClientSyncContract.ts) and
+[synthetic cases](src/lib/contacts/pimClientSyncContract.test.ts) cover one
+existing personal resource. Loss of approval or a change of account, device
+or login requires discarding the old replica. An unconfirmed base sync token
+blocks reads and writes. CTag drift calls for a collection refresh. Competing
+edits require review, writes require a strong matching ETag and confirmed
+deletions block replay. Only collection sync may advance the cursor.
+
+The sample fields cover up to 128 group IDs, UTC instants with a named zone,
+counted repeats (366 occurrences, interval 1–30, five nominal years maximum)
+and a reminder up to one day before start. These are synthetic bounds.
+Live DAV integration, UI, persistent device wipe, revocation enforcement
+and isolated Outlook Classic and native client comparisons remain pending.
 
 ---
 
@@ -962,6 +1091,19 @@ A fresh list summary can withdraw one list and restore another together.
 - **Container-responsive**: extracts to `<TasksApp>` for split-view slot (M6).
 - **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: available within the existing Tasks route. The service enforces current membership and role for each operation. `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update; a failed status change rolls back and is announced once by its `role="alert"` banner, no toast). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List creation and rename use a focused `Dialog`. A separate list deletion dialog confirms revoking members' access and returning tasks to personal lists. `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). The Tasks SyncCoordinator refresh handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
 
+#### Native My Day planner (U07, #1020)
+
+`src/lib/tasks/myDayPlanner.ts` is a pure, in-memory model with synthetic cases in
+`myDayPlanner.test.ts`. Frozen snapshots hold ordered task IDs for one account.
+Moving or removing an ID leaves the source task intact. Completion updates its
+synthetic source status. The first action or explicit rollover on a later day
+in the supplied time zone carries open members forward in order. Foreign
+accounts and earlier days cannot change the snapshot.
+
+The model needs no cloud connection. Live server writes, UI and device
+persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
+are pending. No Microsoft To Do sync is implemented or claimed.
+
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
@@ -973,6 +1115,18 @@ keep a way back to the tree. See the [directory tests](src/routes/directory/dire
 
 - Standalone directory browser; org-chart + member list view of the company directory.
 - Uses `DirectorySidebar` + `DirectoryMemberList` components and `src/lib/stores/directory.ts`.
+
+#### Outlook Classic directory and delegation (#1057)
+
+`src/lib/mail/classicDirectoryContract.ts` is a pure model for synthetic
+fixtures. Select visible GAL matches by mailbox ID within the organization.
+Check the actor, login and grant revision on each use. Revocation and
+regrant must advance the revision. Mailbox read, send as, send on behalf,
+calendar management and calendar visibility are separate. Free/busy exposes
+only merged intervals from complete windows of expanded occurrences.
+Live server enforcement, UI wiring and approved Windows Outlook Classic
+device checks remain pending, including recipient identities, room and
+recurrence behavior, and rejection of old sessions.
 
 ---
 
@@ -1016,6 +1170,61 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
   refreshes access and re-runs the bounded impact preview before confirmation.
 - **P3 — the secure-vault ContentStore + in-app viewer (ARCH-017).** `sync/vaultstore.ts`'s `VaultStore` implements `ContentStore` (not the desktop-only `MirrorContentStore`) over `window.setjoinNative.drive` (the offline-core byte plane) + the generic `db` bridge: `fetchChunk`/`pushChunk`/`hasChunk` are thin native calls (a `tls:`-prefixed rejection is re-thrown as `DriveTlsError`, grill G's last hop before a localized hint); `putLocal` fetches only missing chunks (idempotent) and records a `dc_manifests` row (TS-owned metadata — Rust owns only `dc_chunks` bytes, never a raw `DELETE` from here); `pin`/`unpin`/`enforceQuota` implement pin-exempt LRU eviction against the space's device-side `vault_quota_mb` (distinct from the server's `quota_bytes`), evicting via `drive.deleteChunks` — never a direct SQL delete of chunk rows. `sync/nativeToken.ts`'s `getNativeToken()` mints/caches (re-mints ~60s before expiry) the same `POST /api/drive/native-token` bearer P2's `mirrorBridge` mints, via `nativeToken.ts`'s cache, never a second auth path. `src/lib/drive/opener.svelte.ts` is the spec §8.1 `SecureOpener` R4 seam — ONE v1 impl (`inAppRenderer`): reactive state (no imperative "mount a component" convention exists in this codebase — every dialog/sheet here is state-driven from its host), so `DriveApp.svelte` watches `inAppRenderer.current` and renders `SecureViewer.svelte` against it. `SecureViewer.svelte` (`src/lib/components/drive/`) dispatches by content-type: image → RAM-blob `<img>`; SVG **never** via `<img>` (routes through `sanitize.ts` + a `sandbox=""` `srcdoc` iframe instead, reusing `MessageCard.svelte`'s precedent — SVG can carry script/`foreignObject`); pdf / a `ready` office rendition → `<embed type="application/pdf">` (the browser's own PDF viewer — native feature over a pdf.js dependency); html/eml → the same sandboxed iframe; text → escaped `<pre>`; AV → a RAM blob, or (vault-mode AV, or any content over the 512 MiB RAM cap) the native loopback ticket URL (`http://127.0.0.1:<port>/t/<hex>` from `drive.serveStart`/`serveGrant`, revoked on close) — no plaintext temp file either way. Office renditions always re-ask the server (`GET /api/drive/versions/{id}/preview`, parsing a 404 problem's `detail` for the live `status=` word) rather than trusting the viewer's snapshotted `previewStatus` prop, since `getPreview` (Go) is the single source of truth and also owns the lazy `'none'→'pending'` flip. Currently only `{kind:'online'}` sources are wired from the UI (`VaultStore`'s `{kind:'vault'}` path is exercised at the unit level only — no "pin for offline" action exists yet to populate the vault from this screen). i18n: `drive.viewer.*` + `drive.version.view`, en/de/zh. CSP: the gateway header, the SvelteKit meta CSP, and Electron's `SESSION_CSP` all carry the `media-src http://127.0.0.1:*` / `connect-src`+`img-src blob:` / **`object-src 'self' blob:`** delta the viewer needs (`mailserver/internal/middleware/security.go`, `svelte.config.js`, `clients/desktop/electron/src/security/session-lockdown.ts`) — script-src is untouched everywhere. **object-src is the pdf/office `<embed>`'s own gate** (not img-src/media-src — `<object>`/`<embed>`/`<applet>` resource loading is object-src's job specifically), so a bare `'none'` there silently blanked every ready pdf/office preview with no error (B5, 2026-07-11 codebase review, fixed). Tests: `sync/vaultstore.test.ts` (node:sqlite-backed, real SQL), `sync/nativeToken.test.ts`, `components/drive/SecureViewer.test.ts`, `e2e/drive-secure.spec.ts` (I-11(b): blob/loopback-only render + the server secure gate + G3 view-audit dedupe — I-11(a) no-plaintext-on-disk is the Rust marker-scan gate in `offline-core/tests/drive_test.rs`, I-11(c) downloadURL-never-invoked is the Electron `session-lockdown.test.ts` spy).
 
+#### Share link audience and reissue (#1001)
+
+`src/lib/drive/shareAudience.ts` and `shareAudience.test.ts` are a pure model
+with synthetic fixtures for one node and link. Owner, direct, inherited and
+link paths keep separate limits. Each link action checks the current revision,
+verified member or external identity, expiry and permissions. Reissue must fit
+both the previous link and the owner's current rights. Reissue and revocation
+invalidate the old revision. Stale reads return no audience.
+
+Live UI and service wiring, authoritative access checks on every request and
+isolated OneDrive comparison remain pending. Revocation cannot recall plaintext
+copies already downloaded.
+
+#### Drive discovery views (#1002, synthetic only)
+
+`src/lib/drive/discoveryViews.ts` projects Recent, Shared with me, Shares,
+Favorites and scoped name search from candidate IDs and a fresh account-bound
+lookup on each read. Rows, totals and suggestions use the same visible nodes.
+The current parent supports return navigation. Thumbnails and previews both
+require preview access to a file with a current version. Reset pagination on
+scope or ordering changes and replace earlier pages when `restarted` is true.
+
+`discoveryViews.test.ts` uses synthetic inputs. Live data, UI invalidation on
+revocation, server checks at open time and isolated OneDrive comparison remain
+pending. The projection cannot recall downloaded plaintext copies.
+
+### Drive retention and disposition preview (#1003)
+
+[`retentionLifecycle.ts`](src/lib/drive/retentionLifecycle.ts) and its
+[synthetic tests](src/lib/drive/retentionLifecycle.test.ts) model per-file and
+per-version decisions with an explicit clock. Each action needs a fresh,
+scoped policy and effective hold lookup. Holds block destructive actions.
+Review approval requires a separate disposition check. Trash, admin-bin
+purge and history pruning have distinct effects. Export checks each item
+and source retirement requires coverage of every listed governance rule.
+The pure preview emits minimal audit metadata and proves no destruction or
+recall of downloaded copies. Live server enforcement and receipts, UI and
+device integration, and isolated OneDrive comparison remain pending.
+
+### Controlled Drive file API and change notifications (#1042)
+
+[`fileApiWebhooks.ts`](src/lib/drive/fileApiWebhooks.ts) is a pure TypeScript
+model with [synthetic tests](src/lib/drive/fileApiWebhooks.test.ts). The trusted
+host supplies current object rights and a fresh grant ID per authorization.
+List, download and version writes require independent grants. Signed cursors
+and deltas bind tenant, space, principal, app, grant, node and purpose.
+Revocation, credential failure or throttling retires the grant immediately.
+
+Only verified subscriptions can send or accept bounded HMAC hints. Unsubscribe
+blocks queued hints too. Poll from the last confirmed delta even if hints are
+lost, and restart listing after token expiry. Replay tracking is in memory.
+Rollout stays off. Live server enforcement, key custody, durable replay checks,
+UI and device wiring, and isolated OneDrive comparison remain pending.
+Downloaded plaintext copies cannot be recalled.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
@@ -1055,6 +1264,72 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Collaborative file conflicts (F13, #1120)
+
+[`collabLockConflict.ts`](src/lib/drive/collabLockConflict.ts) is a pure
+[synthetic model](src/lib/drive/collabLockConflict.test.ts) for DOCX, XLSX
+and PPTX. Desktop and cloud edits require a current base, an allowed editor,
+edit access and a confirmed checkout for this user, session and ref. Expiry
+allows a reclaim request. A stale base or lost checkout leaves the draft
+with its caller. Explicit Save As requires separate permission and plans a
+create-only sibling linked to the source, base, observed head and draft.
+Revocation blocks writes. Downloaded plaintext remains outside remote control.
+
+Live editor and Drive wiring, server-confirmed session and lock generations,
+atomic save checks, durable copy history and isolated OneDrive/Office
+comparison remain pending. The model neither stores edits nor changes rollout.
+
+### Legacy macro and add-in inventory (#1007)
+
+[`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
+synthetic descriptions of macros, VBA modules, XLM, Office Scripts, COM, VSTO,
+Office.js, connectors and workflows with separate static reviews. Supply
+plain data and record automatic triggers in `events`. A denial blocks the
+item. Missing evidence, approval, capabilities or an exact sample match
+leaves review pending. A reviewed null action means no native equivalent.
+Events, permissions, external dependencies or side effects require separate
+approval before a mapped workflow can be a native rebuild candidate.
+
+The [synthetic tests](src/lib/extensions/macroInventory.test.ts) cover these
+decisions and English, Chinese and German summaries. Retaining originals
+inactive is a recommendation. Original compatibility remains unverified.
+The pure model opens no files, loads no add-ins and executes or migrates
+nothing. Live inventory, approval and UI wiring and host validation remain pending.
+
+### Windows COM/VSTO boundary (#1051)
+
+[`comVstoBoundary.ts`](src/lib/extensions/comVstoBoundary.ts) compares synthetic
+metadata with an independent review and an isolated Windows Office profile.
+Only an exact approved sample with trusted signature evidence, scoped permissions,
+matching Office build, process bitness, dependencies, user registration and a
+restore point can be a trial candidate. Browser and Electron always refuse
+native loading and execution. Ribbon commands and task panes are possible web
+replacements. They provide no evidence of original compatibility.
+
+The [pure tests](src/lib/extensions/comVstoBoundary.test.ts) cover refusal and
+exit decisions. Exit records describe required cleanup without performing it.
+Rollout remains off. Live inventory, signature and approval checks, UI wiring,
+isolated Office comparison and verified restoration remain pending. Production
+Office stays untouched.
+
+### Scripts, cloud connectors and Python in Excel (#1052)
+
+[`assessScriptsConnectors`](src/lib/extensions/scriptsConnectorsAssessment.ts)
+is a pure assessment of synthetic metadata. Only a workbook-only Office Script
+rewrite without secrets or egress is a local candidate. Cloud paths require
+a matching script service, connector provider or Python compute service,
+isolated processing of selected inputs and separate transfer approval. Other
+paths are unsupported. For authorized samples the model compares redacted
+trigger, input, output, return type, retry, offline, replay and revocation
+labels for the same operation. Missing evidence,
+uncertain reproducibility or an unavailable required service keeps review
+pending. Differences, denials and revocations block it.
+
+[Synthetic tests](src/lib/extensions/scriptsConnectorsAssessment.test.ts) cover
+these rules and English, Chinese and German summaries. Keep the original tool.
+Nothing runs, uploads a workbook or requests system access. Live UI, approval
+and service wiring and authorized comparisons with originals remain pending.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
@@ -1075,6 +1350,151 @@ invalidate the session and require fresh approval, even for a version-only
 change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
+
+### Outlook mailbox actions (#1156)
+
+[`officeJsOutlook.ts`](src/lib/extensions/officeJsOutlook.ts) is a pure model
+for one approved Outlook add-in and item revision. The trusted shell supplies
+the exact build, verified mailbox service, APIs, mailbox kind and effective
+grants. Read, compose, attachment access, delegated or shared use and
+`OnMessageSend` require separate grants. Missing evidence blocks the action.
+Call `changeContext` on sender, item, mailbox or login changes (`null` on
+sign-out) and `revoke` on permission loss. Bind work to the abort signal and
+check `finish` against the current context before using a result. Send review
+cancels pending edits and accepts one explicit verdict. No mail is sent.
+
+[Tests](src/lib/extensions/officeJsOutlook.test.ts) use synthetic inputs only.
+Rollout stays off. Live host and gateway wiring, event delivery and comparison
+with an approved original add-in in isolated Outlook Classic remain pending.
+
+### Office.js document operations (#1155)
+
+[`officeJsDocSheet.ts`](src/lib/extensions/officeJsDocSheet.ts) binds one
+approved review and one document object to exactly one of `ReadDocument`,
+`WriteDocument` or `ReadWriteDocument`. The trusted shell opens entries with
+an authoritative snapshot. Word supports range text, Excel a zero-based
+rectangle of literal scalar values, and PowerPoint slide shape text. Only
+readers can read content or subscribe to `selected` and `changed` events.
+Only a matching save receipt with a newer revision publishes a change.
+Failed, conflicting or uncertain saves require reopening on fresh state.
+Closing or revoking an entry aborts pending work and clears listeners
+synchronously. The host must enforce authorization, atomic revision checks
+and durable request deduplication across approvals and terminals.
+
+[Synthetic tests](src/lib/extensions/officeJsDocSheet.test.ts) cover the
+adapter. No live bridge or rollout is enabled. Original add-in verification
+remains pending separately for Word, Excel and PowerPoint. Record each
+package digest and version, host builds, role, locale, selection, event order,
+saved and reopened values, failures and permission changes independently.
+
+### VSTO runtime and events (#1126)
+
+[`vstoAddinBoundary.ts`](src/lib/extensions/vstoAddinBoundary.ts) is a pure
+TypeScript model for one synthetic document run. The trusted shell supplies
+the approved package ID, version and digest, both manifest checks, signature
+and publisher trust, and the isolated managed Windows Office profile. Exact
+Office, CLR and VSTO runtime versions, event support and capability grants
+gate startup. Dispatch the reviewed sequence by position and name. Bind work
+to its abort signal and revoke on policy changes. Teardown retires the session
+before abort listeners run. Record uninstall recovery separately.
+
+[Synthetic tests](src/lib/extensions/vstoAddinBoundary.test.ts) load no plugin.
+Live server, UI and device integration and comparison with an approved original
+on isolated Windows Office remain pending. COM, Office.js and rewrites cannot
+establish VSTO parity. Rollout stays off.
+
+### Original COM add-in boundary (#1125)
+
+[`inspectComAddinBoundary`](src/lib/extensions/comAddinBoundary.ts) compares
+redacted synthetic traces for one command, from discovery and load through
+object calls, ordered events, release and unload. It checks the original
+package, signer, Office bitness, isolation and per-member grants against
+supplied evidence. Browser and Electron hosts are blocked. A crash or denial
+stops comparison at that step and preserves the observed session state.
+Office.js mappings describe separate web capabilities only.
+
+The [pure tests](src/lib/extensions/comAddinBoundary.test.ts) exercise fixture
+policy and trace differences. No code loads a plugin or verifies a signature.
+Native compatibility remains unverified. Live server policy, UI and device
+wiring and comparison with the approved original in isolated Windows Office
+remain pending.
+
+### Self-hosted extension approval (#1050)
+
+[`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
+in-memory model for the trusted shell. Each frozen review binds organization,
+account, extension ID, HTTPS source, host, version and requested permissions.
+Admins select scopes for reading or editing documents and sending content.
+Users can consent only within that selection. Manifest replacement invalidates
+both decisions. Organization denial persists until a new admin decision.
+
+Bind work to its scope's abort signal. Revocation removes access before abort
+listeners run. Call `changeIdentity` on organization or account changes and
+pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/extensionApproval.test.ts)
+use synthetic inputs only. Rollout remains off. Live policy and identity
+checks, gateway enforcement, host integration and product acceptance are pending.
+
+### Assist and external processing (#1008)
+
+[`prepareAssist`](src/lib/extensions/assistGovernance.ts) builds a local preview
+of the action, object revision, exact text range, processor, location, retention
+and exit mechanism. Explicit consent to that preview releases only the scoped
+payload. The host assigns a unique request ID and supplies fresh identity,
+approval, access, time and connectivity at each step. Authorize immediately
+before handoff. Offline, expired, revoked or mismatched requests have no fallback.
+Writeback requires confirmation of the exact plain-text result and retains its
+request, approval and result trace.
+
+[Synthetic tests](src/lib/extensions/assistGovernance.test.ts) target the pure
+module. It performs no transport, storage or edits. Existing Assist callers
+do not use this flow yet. Server enforcement, human review UI and live egress
+verification remain pending. This work does not enable rollout.
+
+### Native macro outcomes (#1048, synthetic only)
+
+[`nativeMacroActions.ts`](src/lib/extensions/nativeMacroActions.ts) models two
+sample workflows. `PostExpenseTotal` sums 1–1000 nonnegative integer cent
+amounts and replaces one report total. `PostAndNotifyExpenseTotal` also
+stages a notification for one recipient. Show the input, calculation, previous
+total and each effect’s scope and approver before explicit confirmation.
+The trusted caller must retain the latest returned state per tenant and actor,
+pass current grants at preview and execution, and confirm the exact pending
+review. Failure discards staged changes and requires a fresh preview. Only
+success reserves a key. Repeating the same input returns the existing receipt
+in state and changed input conflicts. Audit entries omit individual amounts.
+
+[Synthetic tests](src/lib/extensions/nativeMacroActions.test.ts) cover this
+in-memory model. It has no UI binding, durable authorization, persistence or
+delivery. It runs no legacy code and makes no compatibility claim. Comparison
+with approved samples in isolated original Office remains pending.
+
+### Named VBA and XLM4 migration assessment (#1049)
+
+[`assessVbaModules`](src/lib/extensions/vbaAssessment.ts) inventories uniquely
+named VBA exports and XLM4 sheet text. It keeps exact source and one-based
+line evidence for syntax, Office objects, functions, events and external
+dependencies. API, COM, process, network, filesystem and XLM4 findings take
+precedence (`Blocked`). Dynamic or unrecognized code needs `ManualReview`.
+Only direct numeric wrappers for Abs, Sqr, Sgn or Int can be
+`NativeReplacement` candidates. Other recognized code needs `RewriteRequired`.
+
+These heuristics neither resolve the full call graph nor run macros.
+English, Chinese and German summaries keep the original environment pending
+approved isolated comparisons of parameters, return values and trigger order.
+[Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
+only. Windows Excel and Word comparisons and external dependencies remain unverified.
+
+#### Photo timeline and scans (F15, #1004)
+
+`src/lib/drive/photoScanTimeline.ts` is a pure presentation module with synthetic
+fixtures only. Album references grant no access. Each call checks the current
+owner/share snapshot and exact version digest before grouping or counting.
+Days use the recorded offset, with upload time labeled only when capture data
+is absent. Ambiguous times and scans with inaccessible pages fail closed.
+Scan order and local deskew/OCR metadata preserve original page references
+on processing failure. No location data or media leaves the module.
+Live authorization, preview UI, device capture, PDF generation, OCR and
+isolated OneDrive comparison remain pending. F15 stays off.
 
 ### Guest G4 Drive view-only behavior
 
@@ -1573,6 +1993,37 @@ gateway.
 
 ---
 
+### Cross-app applicability evidence (J04, #1013)
+
+The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
+rows by app, feature, platform, version and workflow. Business outcome, file round
+trip, legacy client compatibility, permissions and history each need a current,
+approved live result for full availability. A version, build hash, configuration
+digest, policy, role or key revision change invalidates prior evidence. Withdrawal
+and expiry (including exception expiry) also make it stale. Active exceptions
+remain restricted. Missing, ambiguous or synthetic evidence cannot establish a pass.
+
+Only authorized viewers receive rows with reason codes, expected and actual outcomes
+and evidence IDs. Raw materials stay out of the projection. The
+[fixtures](src/lib/admin/applicabilityEvidence.test.ts) are synthetic. Server-side
+authorization and evidence validation, admin UI integration and live device checks
+remain pending. No rollout or product acceptance is implied.
+
+### Platform deployment comparisons (#1055)
+
+[`buildPlatformDeployMatrix`](src/lib/admin/platformDeployMatrix.ts) and its
+[tests](src/lib/admin/platformDeployMatrix.test.ts) use synthetic inputs only.
+Profiles describe planned OS, client, browser and screen reader combinations.
+Supply redacted observations from separate copies of the same fixture. Evidence
+must match the device, builds and configuration. The matrix separates installation,
+workload, entitlement and license blocks from missing prerequisites. Local checks
+cannot establish server, second-device, peripheral, license or revocation results.
+Intentional differences require an approved decision reference.
+
+The pure helper grants no access and performs no cache cleanup. Live status stays
+unverified. Rollout remains off pending approval, server and admin UI integration,
+and isolated comparisons with licensed originals on each device and assistive setup.
+
 ### Exchange replacement assessment
 
 A new discovery session retires open mailbox dialogs and assessment
@@ -1779,6 +2230,43 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Notes dual-endpoint reconciliation (#1115)
+
+[The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
+cover one item with contiguous Classic and Setjoin revisions. Grants match the
+exact mailbox, item and surface (private original, shared copy or mail reference).
+Revocation halts replay and hides all results. Concurrent edits and tombstones
+remain available for review. Keep the input journal for rejected changes and
+explicit retries. An outage retains the last imported vector. Neither an import
+nor reconnection establishes continuous sync. Live server authorization, durable
+replay, UI and device wiring, and isolated Outlook Classic comparison remain pending.
+
+#### Outlook Classic send/receive and incremental sync (#1014)
+
+The [pure contract](src/lib/mail/classicSyncContract.ts) and [tests](src/lib/mail/classicSyncContract.test.ts)
+use synthetic mailbox epochs and contiguous watermarks. A failed delta stops
+that mailbox at the last applied change. Moves preserve message and attachment
+IDs, and tombstones prevent stale resurrection. An uncertain send requires
+receipt reconciliation before retry. Server persistence, UI and device wiring
+remain pending.
+
+Direct Windows Outlook Classic verification awaits approval and isolated
+reference and candidate environments. Record existing profiles and cache
+redownloads separately. Compare identities, deltas and counts after reconnect
+before classifying support, required admin action or unsupported behavior.
+IMAP, standalone EWS and proxy results cannot establish direct compatibility.
+
+#### Collaboration acceptance evidence (#1122)
+
+`src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
+fixtures only. Frozen submissions, independent signed reviews and withdrawals
+retain coded outcomes and digests. The latest submission per scenario, role and
+locale supersedes earlier records. Changes to version, build, policy, flags,
+artifact digest or expected outcome require a rerun. Expiry starts on the named
+UTC day. Even a reviewed match leaves the product unverified and the pilot closed.
+Live server authorization, signature and artifact verification, persistence,
+UI integration and device checks remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
@@ -1845,6 +2333,22 @@ the exact claimed operation, target and receipt. An uncertain outcome
 stays in `awaiting_receipt`. Never retry it automatically or clear personal
 dirty fields on a delegated acknowledgement. The hosted HTTPS transport
 is still required. The packaged mail bridge remains read-only.
+
+##### Shared mailbox offline policy (#1015)
+
+The [pure evaluator](src/lib/mail/sharedMailboxOfflinePolicy.ts) and
+[synthetic cases](src/lib/mail/sharedMailboxOfflinePolicy.test.ts) model
+read eligibility per tenant, device, member, primary and shared mailbox,
+and content class. Both opt-ins, separate offline approval and delegated
+read access are required. The earlier of grant expiry and the last verified
+time plus TTL bounds offline reads. Reconnect hides copies during revalidation.
+Revocation, expiry and remote wipe request scoped eviction. The reported
+count describes observed copies before cleanup. Pending actions always
+need fresh authorization.
+
+This enables no offline access. Live server grants, UI status, device cache
+and wipe enforcement, replay integration and the isolated Outlook Classic
+comparison remain pending.
 
 ##### Device cleanup and sign-in
 

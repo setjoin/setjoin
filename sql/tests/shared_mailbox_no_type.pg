@@ -47,7 +47,7 @@ SELECT lives_ok(
   $$ SELECT send(
        108002,
        8003,
-       'ref_shared_1', '<msg-shared-1@shared.test>',
+       E'From: old@local.test\nSender: old@local.test\nBcc: old@local.test\n\nbody', '<msg-shared-1@shared.test>',
        'shared@shared.test',
        '[{"email":"ext@ext.shared.test"}]'::JSONB,
        '[]'::JSONB,

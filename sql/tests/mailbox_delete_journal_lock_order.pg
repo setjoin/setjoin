@@ -375,10 +375,10 @@ SELECT ok(
 --    calendar batch pre-lock assertions.
 -- ───────────────────────────────────────────────────────────────────────────
 SELECT ok(
-  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)) > 0
-  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure))
-      < position('IF NOT check_quota(v_mailbox.id' IN pg_get_functiondef('deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone)'::regprocedure)),
-  'deliver_internal pre-locks mailboxes FOR UPDATE before check_quota'
+  position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)) > 0
+  AND position('PERFORM 1 FROM mailboxes WHERE id = v_mailbox.id FOR UPDATE' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure))
+      < position('IF NOT check_quota(v_mailbox.id' IN pg_get_functiondef('mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamp with time zone,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamp with time zone,bigint,text)'::regprocedure)),
+  'mail_deliver_attributed pre-locks mailboxes FOR UPDATE before check_quota'
 );
 
 SELECT ok(

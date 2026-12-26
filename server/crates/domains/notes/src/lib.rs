@@ -9,11 +9,15 @@
 //! with [`feature_enabled`] + [`app_entitled`] before any resource lookup.
 #![forbid(unsafe_code)]
 
+pub mod audio_marks;
 pub mod canonical;
+pub mod canvas;
+pub mod capture;
 pub mod ink;
 pub mod onenote_import;
 #[cfg(test)]
 mod proptest_test;
+pub mod recovery;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]
