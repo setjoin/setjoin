@@ -22,11 +22,12 @@ pub(crate) const DOCUMENT_RELS_PART: &str = "word/_rels/document.xml.rels";
 pub(crate) const SETTINGS_PART: &str = "word/settings.xml";
 
 const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-const PACKAGE_RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+pub(crate) const PACKAGE_RELS_NS: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships";
 const NORMAL_DOCUMENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 
-const OFFICE_DOCUMENT_REL: &str =
+pub(crate) const OFFICE_DOCUMENT_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 const CORE_PROPERTIES_REL: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
@@ -160,13 +161,13 @@ fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
 /// Shared actual-decompressed-bytes budget for every part read during one
 /// package inspection. Central-directory sizes can be forged, so each bounded
 /// read consumes its real decompressed length from the same package budget.
-struct DecompressionBudget {
+pub(crate) struct DecompressionBudget {
     remaining: u64,
     limit: u64,
 }
 
 impl DecompressionBudget {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         let limit = limit as u64;
         Self {
             remaining: limit,
@@ -174,7 +175,7 @@ impl DecompressionBudget {
         }
     }
 
-    fn read_part(
+    pub(crate) fn read_part(
         &mut self,
         archive: &mut ZipArchive<Cursor<&[u8]>>,
         name: &str,
@@ -237,12 +238,13 @@ fn image_part(name: &str) -> bool {
     })
 }
 
-/// Only the mixed-body editor opts in to internal raster image relationships.
-pub(crate) fn inspect_parts(
-    bytes: &[u8],
+pub(crate) type CheckedArchive<'a> = (ZipArchive<Cursor<&'a [u8]>>, BTreeSet<String>);
+
+/// Validate the ZIP envelope before applying an editor's part policy.
+pub(crate) fn checked_archive<'a>(
+    bytes: &'a [u8],
     limits: &Limits,
-    images: Option<&mut BTreeSet<String>>,
-) -> Result<PackageInspection, OpenError> {
+) -> Result<CheckedArchive<'a>, OpenError> {
     if bytes.len() > limits.max_package_bytes {
         return Err(OpenError::PackageTooLarge {
             bytes: bytes.len(),
@@ -274,7 +276,6 @@ pub(crate) fn inspect_parts(
     }
 
     let mut names = BTreeSet::new();
-    let mut reasons: Vec<ReadOnlyReason> = Vec::new();
     let mut declared_total: u64 = 0;
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(|error| {
@@ -302,17 +303,32 @@ pub(crate) fn inspect_parts(
                 limit: limits.max_total_uncompressed_bytes as u64,
             });
         }
-        if images.is_some() && (name == "word/media/" || image_part(&name)) {
-            continue;
-        }
-        if let Some(reason) = entry_read_only_reason(&name) {
-            push_reason(&mut reasons, reason);
-        }
     }
 
     for required in [CONTENT_TYPES_PART, PACKAGE_RELS_PART, DOCUMENT_PART] {
         if !names.contains(required) {
             return Err(OpenError::MissingPart(required.to_string()));
+        }
+    }
+
+    Ok((archive, names))
+}
+
+/// Only the mixed-body editor opts in to internal raster image relationships.
+pub(crate) fn inspect_parts(
+    bytes: &[u8],
+    limits: &Limits,
+    images: Option<&mut BTreeSet<String>>,
+) -> Result<PackageInspection, OpenError> {
+    let (mut archive, names) = checked_archive(bytes, limits)?;
+    let mut reasons = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if images.is_some() && (name == "word/media/" || image_part(&name)) {
+            continue;
+        }
+        if let Some(reason) = entry_read_only_reason(&name) {
+            push_reason(&mut reasons, reason);
         }
     }
 
@@ -323,7 +339,11 @@ pub(crate) fn inspect_parts(
         let content_types = budget
             .read_part(&mut archive, CONTENT_TYPES_PART, usize::MAX)?
             .ok_or_else(|| OpenError::MissingPart(CONTENT_TYPES_PART.to_string()))?;
-        inspect_content_types(part_text(CONTENT_TYPES_PART, &content_types)?, &mut reasons)?;
+        let doc = parse_xml(
+            CONTENT_TYPES_PART,
+            part_text(CONTENT_TYPES_PART, &content_types)?,
+        )?;
+        inspect_content_types(&doc, &mut reasons)?;
     }
 
     {
@@ -352,7 +372,8 @@ pub(crate) fn inspect_parts(
     }
 
     if let Some(settings) = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)? {
-        inspect_settings(part_text(SETTINGS_PART, &settings)?, &mut reasons)?;
+        let doc = parse_xml(SETTINGS_PART, part_text(SETTINGS_PART, &settings)?)?;
+        inspect_settings(&doc, &mut reasons)?;
     }
 
     let document_xml = if reasons.is_empty() {
@@ -366,8 +387,10 @@ pub(crate) fn inspect_parts(
     })
 }
 
-fn inspect_content_types(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
-    let document = parse_xml(CONTENT_TYPES_PART, text)?;
+pub(crate) fn inspect_content_types(
+    document: &XmlDocument<'_>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(CONTENT_TYPES_NS) || root.tag_name().name() != "Types" {
         return Err(OpenError::InvalidXml {
@@ -554,7 +577,7 @@ fn inspect_relationships(
     Ok(())
 }
 
-fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
     let target = target.trim();
     if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
         return None;
@@ -583,8 +606,10 @@ fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> 
     Some(components.join("/"))
 }
 
-fn inspect_settings(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
-    let document = parse_xml(SETTINGS_PART, text)?;
+pub(crate) fn inspect_settings(
+    document: &XmlDocument<'_>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "settings" {
         return Err(OpenError::InvalidXml {

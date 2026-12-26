@@ -12,6 +12,8 @@ Save As to an explicit new path.
 The B01 package editor and [B02 fixed-font pagination](#b02-deterministic-cjklatin-pagination-engine-1024)
 share parsing and layout primitives with the opt-in [B03 mixed body editor](#b03-tables-and-pictures-1069).
 The text-only B01 and B02 entry points retain their original contracts.
+For grouped shapes, text boxes, equations and embedded resources, use the
+separate [B15 inventory and editor](#b15-complex-objects-1132).
 
 ## Contract
 
@@ -334,6 +336,63 @@ shift, raw ZIP part identity, reopen and subsequent edits, all four wrap
 modes, inline reading order, malformed input and resource ceilings.
 `src/proptest_test.rs` checks generated grid admission and layout after
 reopen. Native Word LTSC 2024 comparison remains pending isolated review.
+
+## B15 complex objects (#1132)
+
+`complex_objects::ObjectDocument::open(&bytes)` accepts a bounded DOCX copy.
+Use `objects()` to present each object's `kind`, `editability` and `reason`.
+The inventory lists package markers and relationships in part-name order,
+then the main document in XML preorder, followed by conventional header,
+footer, footnote, endnote and comment parts. A payload part, a relationship
+and its visible reference can have separate entries. IDs are document-local
+indices stable across B15 edits. Never reuse them across unrelated packages
+or structural changes. Each entry records its part, native and relationship
+IDs when available, parent and ordered children. Anchors include the enclosing
+paragraph ordinal and optional ID, inline or floating placement, drawing IDs,
+extent, position bases, offsets in EMUs and alignment when present.
+
+- `Editable` exposes existing `values` in source order. `ShapeName` replaces
+  the local nonvisual name or the enclosing drawing name for a top-level
+  group or shape. `TextRuns` replaces individual plain `w:p/w:r/w:t` leaves
+  inside `w:txbxContent`. The surrounding `wps:txbx` counts as the same box.
+  `MathRuns` replaces direct `m:r/m:t` leaves in `m:oMath`. For
+  `EditableChildren`, follow the child IDs of a group, shape or
+  `m:oMathPara` to the editable leaves.
+- `PreservedReadOnly` covers unsupported structures such as fractions,
+  rich text boxes, alternate-content branches, other stories, protected
+  contexts and internal chart or picture data. B15 does not edit geometry,
+  layout, formula structure, relationships or payloads.
+- `NativeOnly` flags items requiring native tooling, including embedded
+  objects, OLE, ActiveX, field instructions (including DDE), unresolved or
+  external references and macros. No helper launches, field evaluation,
+  network access, disk extraction or external file reads occur. Relationship
+  lookup uses only package keys, including chart parts with external links.
+  The original payloads remain untrusted in every output. Native-only status
+  grants no permission to open or activate them.
+
+Pass `ObjectEdit { id, slot, value }` entries to `apply`. The slot indexes
+`values`. A batch replaces distinct ranges in the original main XML with
+escaped strings. Values must be nonempty single-line XML text without edge
+whitespace. The editor raw-copies other ZIP entries, reopens the candidate,
+and compares the entire main XML and expected inventory including edited
+values before publishing the new state. Any error leaves the previous copy
+intact. `save()` returns those verified bytes or the exact unedited input.
+Malformed packages, DTDs, duplicate relationship IDs, ambiguous labels and
+limit violations fail closed. B01 and B03 admission policies are unchanged.
+
+B15 applies the default ZIP limits above and charges all entries against
+the actual decompression budget. Each inspected XML part is limited to
+8 MiB, 262,144 nodes and depth 64. A conservative lexical check caps tag
+fragments at 64 KiB, 128 equals signs per fragment and 256 occurrences of
+`xmlns` across fragments. Metadata fields are capped at 256 bytes. Package
+limits are 8,192 relationships, 4,096 inventory entries and 16,384 editable
+values. A batch accepts up to 256 edits of at most 16 KiB each.
+
+`tests/b15_complex_objects.rs` uses synthetic packages for two successive
+edit and reopen cycles, byte preservation, inert resources, rollback and
+resource limits. The fixed-seed parser properties also exercise B15.
+Native Word LTSC 2024 reopen, re-editing and rendering parity remain
+**pending**. No runtime integration or rollout is included.
 
 ## Dual-author review slice (B04 / #1025)
 
