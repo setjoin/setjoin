@@ -21,12 +21,10 @@ describe('REQUIRETLS policy status', () => {
 		const panel = screen.getByRole('region', { name: 'REQUIRETLS policy (RFC 8689)' });
 		expect(panel).toHaveAttribute('lang', 'en');
 		expect(screen.queryByRole('button')).toBeNull();
-		const status = within(panel).getByRole('status');
-		expect(status).toHaveAttribute('aria-atomic', 'true');
-		expect(within(status).getAllByRole('term').map(term => term.textContent)).toEqual([
+		expect(within(panel).getAllByRole('term').map(term => term.textContent)).toEqual([
 			'REQUIRETLS', 'MTA-STS backing', 'DANE backing', 'Refused conflicts with TLS-Required: No'
 		]);
-		const values = () => within(status).getAllByRole('definition').map(value => value.textContent);
+		const values = () => within(panel).getAllByRole('definition').map(value => value.textContent);
 		expect(values()).toEqual(['Enforced', 'Active', 'Inactive', '1,234']);
 		await rerender({ policy: { enforced: false, mtaStsBacked: false, daneBacked: true, refusedConflicts: 0 } });
 		expect(values()).toEqual(['Not enforced', 'Inactive', 'Active', '0']);
@@ -49,13 +47,22 @@ describe('REQUIRETLS policy status', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
-	it('keeps the same live region through initial unavailability, recovery and withdrawal', async () => {
+	it('keeps one atomic live region for feedback only through recovery, refresh and withdrawal', async () => {
 		const { rerender } = render(Panel, { props: { policy: null, onRefresh: vi.fn() } });
 		const status = screen.getByRole('status');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
 		expect(status).toHaveTextContent('Policy status unavailable.');
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ policy });
-		expect(status).toHaveTextContent('Enforced');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toBeEmptyDOMElement();
+		expect(screen.getByText('Enforced')).toBeVisible();
+		await rerender({ busy: true });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status.querySelector('dl')).toBeNull();
+		expect(status).toHaveTextContent(/^Refreshing policy status…$/);
+		await rerender({ busy: false });
+		expect(status).toBeEmptyDOMElement();
 		screen.getByRole('button').focus();
 		await rerender({ policy: null });
 		expect(screen.getByRole('heading')).toHaveFocus();
@@ -71,7 +78,7 @@ describe('REQUIRETLS policy status', () => {
 		vi.spyOn(prototype, 'format', 'get')
 			.mockReturnValue(() => '\u20661,\u00002\u00853\u20284\u2029\u202e\u2069');
 		render(Panel, { props: { policy } });
-		const count = screen.getByRole('status').querySelector('bdi[dir="auto"]');
+		const count = screen.getByRole('region').querySelector('dl bdi[dir="auto"]');
 		expect(count?.textContent).toBe('1,234');
 	});
 
@@ -110,13 +117,13 @@ describe('Refresh callback', () => {
 		expect(button).toHaveAttribute('type', 'button');
 		await fireEvent.click(button);
 		expect(onRefresh).toHaveBeenCalledExactlyOnceWith();
-		expect(screen.getByRole('status')).toHaveTextContent('Refresh failed. Please try again.');
+		expect(screen.getByRole('status')).toHaveTextContent(/^Refresh failed\. Please try again\.$/);
 		expect(container.innerHTML).not.toContain(extra.recipient);
 		expect(container.innerHTML).not.toContain(extra.body);
 		expect(button).toBeEnabled();
 		await fireEvent.click(button);
-		expect(screen.getByRole('status')).toHaveTextContent('Refresh requested.');
-		expect(screen.getByRole('status')).toHaveTextContent('1,234');
+		expect(screen.getByRole('status')).toHaveTextContent(/^Refresh requested\.$/);
+		expect(screen.getByText('1,234')).toBeVisible();
 	});
 
 	it('blocks repeated requests and discards late failures after policy replacement', async () => {
@@ -136,8 +143,8 @@ describe('Refresh callback', () => {
 		reject();
 		await tick();
 		expect(button).toBeEnabled();
-		expect(screen.getByRole('status')).toHaveTextContent('42');
-		expect(screen.getByRole('status')).not.toHaveTextContent(/failed|Refreshing/);
+		expect(screen.getByText('42')).toBeVisible();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
 	});
 
 	it('moves focus before external disable or removal and leaves another panel alone', async () => {

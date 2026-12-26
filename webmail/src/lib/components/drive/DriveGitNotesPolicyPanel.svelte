@@ -134,7 +134,7 @@
 			<div>
 				<dt>{labels.audit}</dt>
 				<dd>
-					<LockIcon size="var(--space-4)" strokeWidth={1.75} aria-hidden="true" />
+					<LockIcon size={16} strokeWidth={1.75} aria-hidden="true" />
 					{policy.auditNotesLocked ? labels.locked : labels.unlocked}
 				</dd>
 			</div>
@@ -212,6 +212,11 @@
 		margin-top: var(--space-1);
 		font-weight: var(--weight-medium);
 		font-variant-numeric: tabular-nums;
+	}
+	dd :global(svg) {
+		width: var(--space-4);
+		height: var(--space-4);
+		flex: none;
 	}
 	.notes-quota-warning {
 		color: var(--danger-fg);

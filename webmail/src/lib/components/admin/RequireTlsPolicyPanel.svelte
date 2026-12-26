@@ -112,7 +112,7 @@
 		{/if}
 	</header>
 	<p>{copy.description}</p>
-	<div role="status" aria-atomic="true">
+	<div>
 		{#if view}
 			<dl>
 				<div>
@@ -132,10 +132,14 @@
 					<dd><bdi dir="auto">{count}</bdi></dd>
 				</div>
 			</dl>
-			{#if result}<p>{copy[result]}</p>{/if}
-		{:else}
-			<p>{copy.unavailable}</p>
 		{/if}
+		<div role="status" aria-atomic="true">
+			{#if !view}
+				{copy.unavailable}
+			{:else if result}
+				{copy[result]}
+			{/if}
+		</div>
 	</div>
 </section>
 
@@ -154,7 +158,7 @@
 	}
 	h2, p, dl, dd { margin: 0; }
 	h2 { font-size: var(--text-xl); }
-	p { color: var(--text-secondary); }
+	p, [role='status'] { color: var(--text-secondary); }
 	header, dl > div {
 		display: flex;
 		flex-wrap: wrap;

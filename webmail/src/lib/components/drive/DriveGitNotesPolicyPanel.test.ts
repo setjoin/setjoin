@@ -24,10 +24,18 @@ describe('DriveGitNotesPolicyPanel', () => {
 			.toEqual(status.allowedNamespaces);
 		const [audit, quota] = screen.getAllByRole('definition');
 		expect(audit).toHaveTextContent('Locked');
-		expect(audit.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 		expect(quota).toHaveTextContent('1,234 of 2,000');
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(container.innerHTML).not.toContain('private-');
+	});
+
+	it.each([true, false])('uses numeric SVG dimensions when auditNotesLocked is %s', auditNotesLocked => {
+		render(DriveGitNotesPolicyPanel, { status: { ...status, auditNotesLocked } });
+		const [audit] = screen.getAllByRole('definition');
+		const icon = audit.querySelector('svg');
+		expect(icon).toHaveAttribute('aria-hidden', 'true');
+		expect(icon).toHaveAttribute('width', '16');
+		expect(icon).toHaveAttribute('height', '16');
 	});
 
 	it('distinguishes an empty allowlist, a zero quota, and usage above a reduced quota', async () => {
