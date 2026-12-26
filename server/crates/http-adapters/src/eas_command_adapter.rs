@@ -6,7 +6,9 @@
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
+use hyper::header::{
+    HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE,
+};
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::{
     eas_folder_sync as folder, eas_meeting_response as meeting,
@@ -127,6 +129,9 @@ fn header<'a, B>(request: &'a Request<B>, name: &str) -> Option<&'a str> {
 fn command<B>(request: &Request<B>) -> Result<String> {
     if request.method() != Method::POST {
         return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if request.headers().contains_key(CONTENT_ENCODING) {
+        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     if !matches!(
         header(request, "ms-asprotocolversion"),
@@ -555,6 +560,23 @@ mod tests {
         let reply = ON.handle(request(), None, unexpected).await;
         assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
         body(reply, 401).await;
+    }
+
+    #[tokio::test]
+    async fn rejects_any_content_encoding_before_device_verification() {
+        let mut device = active();
+        let before = device.state();
+        for value in ["gzip", "identity", ""] {
+            let mut request = post("Search", GAL);
+            request
+                .headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static(value));
+            let mut context = session(&mut device);
+            context.evidence.failed_attempts = Some(POLICY.provision.max_failed_attempts);
+            let reply = ON.handle(request, Some(context), unexpected).await;
+            assert!(body(reply, 415).await.is_empty());
+            assert_eq!(device.state(), before);
+        }
     }
 
     #[tokio::test]

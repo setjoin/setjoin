@@ -1,6 +1,7 @@
 //! Run the selected setjoind listeners and supervised tasks under one shutdown deadline.
 
 mod ldap;
+mod ldap_paged_signer;
 pub mod routes;
 pub mod workers;
 
