@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attach_quota_guard;
+pub mod audio_clip_guard;
 pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
