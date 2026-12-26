@@ -16,6 +16,7 @@ pub mod input;
 pub mod mapi_http;
 pub mod mapi_rop;
 pub mod mapi_rop_codec;
+pub mod oab_binpatch;
 #[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;
