@@ -13,6 +13,7 @@ pub mod eas_provision;
 pub mod eas_search;
 pub mod eas_session_engine;
 pub mod eas_sync;
+pub mod eas_wbxml_vectors;
 pub mod ews_availability;
 pub mod ews_conversation;
 pub mod ews_create_item;
