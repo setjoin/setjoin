@@ -12,6 +12,7 @@ pub mod header_stamp_guard;
 pub mod health;
 pub mod hygiene;
 pub mod input;
+pub mod keyword_scan_budget;
 pub mod mail_rule_conflict_lint;
 pub mod rule_action_throttle;
 pub mod rule_eval_budget;
