@@ -1646,6 +1646,18 @@ and an approved comparison with Teams and a controlled file service in isolation
 
 ---
 
+### Guest history scope (G17, #1182)
+
+`src/lib/collab/guestHistoryScope.ts` and its synthetic tests are a pure
+Stage 0 design, default OFF. Accepting an invitation grants no membership.
+Only a unique guest with a current grant for an explicitly listed, guest-eligible
+channel can see content from the latest join. The model exposes no directory.
+Revocation, departure or either expiry immediately signals eviction across
+history, files, search, realtime and meetings.
+
+Live server enforcement and session eviction, invitation UI, second-device
+checks and an approved isolated Teams comparison remain unverified.
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
