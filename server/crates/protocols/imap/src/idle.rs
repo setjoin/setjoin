@@ -75,7 +75,7 @@ async fn wait(
         tokio::select! {
             biased;
             line = conn.read_line() => {
-                if line?.trim_ascii() == b"DONE" {
+                if line?.trim_ascii().eq_ignore_ascii_case(b"DONE") {
                     return Ok(());
                 }
             }
@@ -174,6 +174,22 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn lowercase_done_exits_idle_and_preserves_the_next_command() {
+        let (mut conn, mut client) = pair().await;
+        client
+            .get_mut()
+            .write_all(b"done later\r\ndone\r\nx NOOP\r\n")
+            .await
+            .unwrap();
+        client.get_mut().shutdown().await.unwrap();
+        assert!(wait(&mut conn, None, false).await.is_ok());
+        assert_eq!(
+            conn.read_line().await.ok().as_deref(),
+            Some(&b"x NOOP\r\n"[..])
+        );
     }
 
     #[tokio::test]

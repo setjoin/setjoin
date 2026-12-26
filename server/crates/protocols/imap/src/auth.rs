@@ -296,7 +296,11 @@ async fn credentials(
     };
     let Some(user) = verified else {
         if let Some(gate) = &gate {
-            gate.record_result(&meta, false, 0).await;
+            if matches!(credential, Credential::Bearer(_)) && meta.username.is_empty() {
+                gate.record_ip_failure(&meta).await;
+            } else {
+                gate.record_result(&meta, false, 0).await;
+            }
         }
         log_event(
             s,
@@ -314,6 +318,23 @@ async fn credentials(
     // supplies the account used for authorization and principal minting.
     let email = if matches!(credential, Credential::Bearer(_)) {
         meta.username.clone_from(&user.email);
+        // With no authzid, intercept could only check the IP. Check the
+        // resolved account before any success event or lockout reset.
+        if let Some(gate) = &gate {
+            if email.is_empty() && gate.check_account_lockout(&meta).await.0 != ThreatAction::Allow
+            {
+                log_event(
+                    s,
+                    Some(user.user_id),
+                    "login_failed",
+                    "threat",
+                    &user.email,
+                    audit_ip.as_deref(),
+                )
+                .await;
+                return Err("NO Authentication temporarily unavailable".into());
+            }
+        }
         user.email.as_str()
     } else {
         email

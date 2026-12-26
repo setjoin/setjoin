@@ -1,9 +1,11 @@
 //! Bounded SASL frames. Only SOH field delimiters may contain control bytes.
 use crate::{AuthHooks, BearerIdentity};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use std::time::Duration;
 
 pub(crate) const MAX_ENCODED: usize = 16 * 1024;
 const MAX_TOKEN: usize = 8 * 1024;
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mechanism {
@@ -144,7 +146,9 @@ pub(crate) async fn verify(
     requested: &str,
     token: &str,
 ) -> Option<BearerIdentity> {
-    let identity = hooks?.verify_bearer(token).await?;
+    let identity = tokio::time::timeout(VERIFY_TIMEOUT, hooks?.verify_bearer(token))
+        .await
+        .ok()??;
     (identity.user_id > 0
         && valid_identity(&identity.email)
         && (requested.is_empty() || requested == identity.email))
