@@ -1145,6 +1145,24 @@ module. It performs no transport, storage or edits. Existing Assist callers
 do not use this flow yet. Server enforcement, human review UI and live egress
 verification remain pending. This work does not enable rollout.
 
+### Native macro outcomes (#1048, synthetic only)
+
+[`nativeMacroActions.ts`](src/lib/extensions/nativeMacroActions.ts) models two
+sample workflows. `PostExpenseTotal` sums 1–1000 nonnegative integer cent
+amounts and replaces one report total. `PostAndNotifyExpenseTotal` also
+stages a notification for one recipient. Show the input, calculation, previous
+total and each effect’s scope and approver before explicit confirmation.
+The trusted caller must retain the latest returned state per tenant and actor,
+pass current grants at preview and execution, and confirm the exact pending
+review. Failure discards staged changes and requires a fresh preview. Only
+success reserves a key. Repeating the same input returns the existing receipt
+in state and changed input conflicts. Audit entries omit individual amounts.
+
+[Synthetic tests](src/lib/extensions/nativeMacroActions.test.ts) cover this
+in-memory model. It has no UI binding, durable authorization, persistence or
+delivery. It runs no legacy code and makes no compatibility claim. Comparison
+with approved samples in isolated original Office remains pending.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
