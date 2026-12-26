@@ -167,7 +167,9 @@ pub(crate) struct WorkbookMeta {
     pub root_attrs: Vec<(String, String)>,
     /// Raw `<fileVersion .../>` element.
     pub file_version: Option<String>,
-    /// Raw `<workbookPr .../>` element (validated: not 1904-date).
+    pub date_1904: bool,
+    pub pivots: Vec<crate::pivot::PivotTable>,
+    /// Raw `<workbookPr .../>` element.
     pub workbook_pr: Option<String>,
     /// Raw empty `<workbookProtection/>` element (non-empty protection refused).
     pub workbook_protection: Option<String>,
@@ -602,6 +604,7 @@ impl Workbook {
             },
         };
         self.sheets.insert(index, sheet);
+        self.invalidate_pivots();
         self.ensure_sheet_rule_vecs();
         self.data_validations.insert(index, Vec::new());
         self.conditional_formats.insert(index, Vec::new());
@@ -783,6 +786,7 @@ impl Workbook {
             }
         }
         self.sheets.insert(insert_at, copy);
+        self.invalidate_pivots();
         self.ensure_sheet_rule_vecs();
         self.data_validations.insert(insert_at, cloned_dv);
         self.conditional_formats.insert(insert_at, cloned_cf);
@@ -852,6 +856,7 @@ impl Workbook {
         }
         let sheet = self.sheets.remove(from);
         self.sheets.insert(to, sheet);
+        self.invalidate_pivots();
         self.ensure_sheet_rule_vecs();
         let dv = self.data_validations.remove(from);
         self.data_validations.insert(to, dv);
@@ -983,6 +988,9 @@ impl Workbook {
                 }
             }
         }
+        self.meta
+            .pivots
+            .retain(|p| !sheet_names_equal(&p.definition().sheet, &deleted_name));
         self.sheets.remove(index);
         self.ensure_sheet_rule_vecs_len(self.sheets.len() + 1);
         self.data_validations.remove(index);
@@ -1001,6 +1009,7 @@ impl Workbook {
         } else if index < self.active {
             self.active -= 1;
         }
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(())
@@ -1154,6 +1163,7 @@ impl Workbook {
         };
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let names_before = names::parse_defined_names(self.meta.defined_names.as_deref())?;
+        self.shift_pivots(sheet_index, edit)?;
         transform_dirty_for_grid_edit(&mut self.calc, sheet_index, edit);
 
         // Move rows and cells first, so formula text can be translated at the
@@ -1459,6 +1469,7 @@ impl Workbook {
 
         // Any structural edit can invalidate caches; the consuming application
         // must recalculate on open.
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(())
@@ -1521,6 +1532,7 @@ impl Workbook {
         cell.formula = None;
         cell.cached = None;
         cell.style = new_style;
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         self.calc.array_anchors.remove(&(sheet_index, addr));
@@ -1567,6 +1579,7 @@ impl Workbook {
         cell.formula = Some(normalized.to_owned());
         cell.cached = None;
         cell.style = existing_style;
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         self.calc.array_anchors.remove(&(sheet_index, addr));
@@ -1616,6 +1629,7 @@ impl Workbook {
             sheet.rows.remove(&addr.row());
         }
         if removed {
+            self.invalidate_pivots();
             self.drop_caches_on_save = true;
             self.full_calc_on_load = true;
             self.calc.array_anchors.remove(&(sheet_index, addr));
@@ -1650,6 +1664,7 @@ impl Workbook {
             .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
         let row = sheet.rows.entry(addr.row()).or_default();
         row.cells.insert(addr.column(), cell);
+        self.invalidate_pivots();
         Ok(())
     }
 
@@ -1977,6 +1992,7 @@ impl Workbook {
         };
         self.meta.defined_names = names::serialize_defined_names(&entries);
         self.calc.mark_name(&canonical);
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(())
@@ -2006,6 +2022,7 @@ impl Workbook {
         let removed = entries.remove(position);
         self.meta.defined_names = names::serialize_defined_names(&entries);
         self.calc.mark_name(&removed.name);
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(true)
@@ -2122,6 +2139,7 @@ impl Workbook {
         table::validate_tables(&candidate_tables, self.sheets.len())?;
         self.tables = candidate_tables;
         self.calc.mark_table(name);
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(id)
@@ -2138,6 +2156,7 @@ impl Workbook {
         };
         let removed = self.tables.remove(pos);
         self.calc.mark_table(&removed.name);
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         true
@@ -2186,6 +2205,7 @@ impl Workbook {
             self.set_formula(sheet_index, CellAddr::new(row, col_addr)?, &formula)?;
         }
         self.calc.mark_table(&canonical_table);
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(())
@@ -2221,6 +2241,7 @@ impl Workbook {
         table.columns[col_offset].calculated_column_formula = Some(normalized.to_owned());
         let name = table.name.clone();
         self.calc.mark_table(&name);
+        self.invalidate_pivots();
         Ok(())
     }
 
@@ -2360,6 +2381,7 @@ impl Workbook {
         let saved_undo = std::mem::take(&mut self.undo);
         *self = staged;
         self.undo = saved_undo;
+        self.invalidate_pivots();
         self.drop_caches_on_save = true;
         self.full_calc_on_load = true;
         Ok(new_row)
@@ -2853,6 +2875,7 @@ impl Workbook {
             copied.id = next_id;
             list.push(copied);
         }
+        candidate.invalidate_pivots();
         candidate.drop_caches_on_save = true;
         candidate.full_calc_on_load = true;
         let saved_undo = std::mem::take(&mut self.undo);

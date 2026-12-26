@@ -22,6 +22,7 @@ use crate::limits::Limits;
 use crate::model::{
     Cell, ExtraPart, Row, Sheet, SheetLayout, Workbook, WorkbookMeta, MAX_FORMULA_CHARS,
 };
+use crate::pivot::package as pivots;
 use crate::styles::StyleTable;
 use crate::table::{parse_table_xml, validate_tables, TableDef};
 use crate::validation::{parse_data_validations, DataValidationRule};
@@ -177,6 +178,7 @@ struct RawSheet {
 }
 
 struct WorkbookRels {
+    caches: BTreeMap<String, String>,
     worksheets: BTreeMap<String, String>,
     styles: Option<(String, String)>,
     shared_strings: Option<(String, String)>,
@@ -193,6 +195,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         )));
     }
     let mut worksheets: BTreeMap<String, String> = BTreeMap::new();
+    let mut caches = BTreeMap::new();
     let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
     let mut styles: Option<(String, String)> = None;
     let mut shared_strings: Option<(String, String)> = None;
@@ -233,6 +236,9 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
         let resolved = resolve_target("xl", target)?;
         match rel_type {
+            pivots::CACHE_REL => {
+                caches.insert(id, resolved);
+            }
             REL_TYPE_WORKSHEET => {
                 if !is_canonical_worksheet_part(&resolved) {
                     return Err(Error::Unsupported(format!(
@@ -293,6 +299,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
     }
     Ok(WorkbookRels {
+        caches,
         worksheets,
         styles,
         shared_strings,
@@ -661,13 +668,15 @@ fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
                 )));
             }
         }
-        if rel_type != REL_TYPE_TABLE {
+        if rel_type != REL_TYPE_TABLE && rel_type != pivots::TABLE_REL {
             return Err(Error::Unsupported(format!(
                 "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
             )));
         }
         let resolved = resolve_target("xl/worksheets", target)?;
-        if !is_table_part(&resolved) {
+        if (rel_type == REL_TYPE_TABLE && !is_table_part(&resolved))
+            || (rel_type == pivots::TABLE_REL && !pivots::table_path(&resolved))
+        {
             return Err(Error::Unsupported(format!(
                 "{part}: non-canonical table part {resolved:?} is not supported"
             )));
@@ -1443,12 +1452,7 @@ fn parse_workbook_xml(
                 for attribute in child.attributes() {
                     if attribute.name() == "date1904" && attribute.namespace().is_none() {
                         match parse_bool_attr(attribute.value()) {
-                            Some(true) => {
-                                return Err(Error::Unsupported(
-                                    "the 1904 date system is not supported".to_owned(),
-                                ));
-                            }
-                            Some(false) => {}
+                            Some(enabled) => meta.date_1904 = enabled,
                             None => {
                                 return Err(Error::Invalid(format!(
                                     "{WORKBOOK_PART}: invalid date1904 value {:?}",
@@ -1663,6 +1667,7 @@ fn parse_workbook_xml(
                 }
                 meta.calc_pr = Some(attrs);
             }
+            "pivotCaches" => {} // Resolved with the package relationships below.
             "externalReferences" => {
                 return Err(Error::Unsupported(
                     "external workbook references are not supported".to_owned(),
@@ -1820,7 +1825,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     validate_content_types(read_part_utf8(&entries, CONTENT_TYPES_PART)?)?;
     let root_rels = parse_root_rels(read_part_utf8(&entries, ROOT_RELS_PART)?)?;
     let workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
-    let (meta, raw_sheets, active) = parse_workbook_xml(
+    let (mut meta, raw_sheets, active) = parse_workbook_xml(
         read_part_utf8(&entries, WORKBOOK_PART)?,
         &workbook_rels.worksheets,
         limits,
@@ -1849,13 +1854,22 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     .into_iter()
     .collect();
     let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut reports = Vec::new();
     let mut seen_table_parts: BTreeSet<String> = BTreeSet::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
         if let Some(rels_path) = sheet_rels_part(&sheet.part) {
             if entries.contains_key(&rels_path) {
                 let rels_xml = read_part_utf8(&entries, &rels_path)?;
-                let table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
+                let mut table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
+                table_rels.retain(|_, path| {
+                    if pivots::table_path(path) {
+                        reports.push((sheet.name.clone(), path.clone()));
+                        false
+                    } else {
+                        true
+                    }
+                });
                 expected.insert(rels_path);
                 for table_path in table_rels.values() {
                     if !seen_table_parts.insert(table_path.clone()) {
@@ -1869,6 +1883,13 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             }
         }
     }
+    meta.pivots = pivots::read(
+        &entries,
+        &mut expected,
+        &workbook_rels.caches,
+        reports,
+        meta.date_1904,
+    )?;
     if let Some((_, path)) = &workbook_rels.styles {
         expected.insert(path.clone());
     }
@@ -2057,7 +2078,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         })
     });
 
-    Ok(Workbook {
+    let mut book = Workbook {
         sheets,
         active,
         meta,
@@ -2077,7 +2098,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         data_validations,
         conditional_formats,
         undo: crate::undo::UndoHistory::default(),
-    })
+    };
+    crate::pivot::display::quarantine(&mut book)?;
+    Ok(book)
 }
 
 #[cfg(test)]
@@ -3609,10 +3632,6 @@ mod tests {
             (
                 workbook_xml("<workbookPr/><workbookPr/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
                 format!("{WORKBOOK_PART}: duplicate <workbookPr>"),
-            ),
-            (
-                workbook_xml("<workbookPr date1904=\"1\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
-                "the 1904 date system is not supported".to_owned(),
             ),
             (
                 workbook_xml("<workbookPr date1904=\"maybe\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),

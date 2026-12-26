@@ -114,6 +114,55 @@ fn complete_catalog_round_trips_direct_and_compatibility_forms() {
 }
 
 #[test]
+fn shared_variants_reopen_with_both_compositors() {
+    let patterns = pattern_transition_variant_catalog();
+    let mut shared = 0;
+    for item in complex_transition_variant_catalog() {
+        let authored = SlideTransition {
+            effect: item.effect.clone(),
+            ..SlideTransition::none()
+        };
+        let raw = authored.to_xml().unwrap();
+        let doc = editable(fixture(&raw));
+        let parsed = doc.slide_transition(ID).unwrap().unwrap();
+        let expected = item.effect.as_complex().unwrap();
+        assert_eq!(parsed.effect.as_complex(), Some(expected));
+        assert_eq!(parsed.to_xml().unwrap(), raw);
+        let mid = evaluate_transition_frame(&parsed.effect, 0.375);
+        assert_eq!(mid.complex_frame(), Some(expected.frame(0.375)));
+        let mask = |frame: TransitionFrameDescriptor| {
+            let old = SlideSurface {
+                pixels: &[[255, 0, 0, 255]; 256],
+                background: [0; 3],
+            };
+            let new = SlideSurface {
+                pixels: &[[0, 0, 255, 255]; 256],
+                background: [0; 3],
+            };
+            let mut pixels = [[0; 4]; 256];
+            frame
+                .composite_pattern(16, 16, old, new, &mut pixels)
+                .then_some(pixels)
+        };
+        let direct = evaluate_transition_frame(&item.effect, 0.375);
+        if let Some(pattern) = patterns
+            .iter()
+            .find(|p| p.family == item.family && p.variant_key == item.variant_key)
+        {
+            shared += 1;
+            assert_eq!(parsed.effect, pattern.effect);
+            assert_eq!(pattern.is_default, item.is_default);
+            assert_eq!(pattern.namespace_uri, item.namespace_uri);
+            assert_eq!(mask(direct).unwrap(), mask(mid).unwrap());
+        } else {
+            assert_eq!(parsed.effect, item.effect);
+            assert!(mask(mid).is_none());
+        }
+    }
+    assert_eq!(shared, 26);
+}
+
+#[test]
 fn omitted_parameters_follow_ms_pptx_defaults() {
     use ComplexTransition::*;
     use SplitDirection::{In, Out};
@@ -160,8 +209,12 @@ fn omitted_parameters_follow_ms_pptx_defaults() {
         let block = format!("<p:transition>{xml}</p:transition>");
         let doc = editable(fixture(&block));
         assert_eq!(
-            doc.slide_transition(ID).unwrap().unwrap().effect,
-            TransitionEffect::Complex(expected),
+            doc.slide_transition(ID)
+                .unwrap()
+                .unwrap()
+                .effect
+                .as_complex(),
+            Some(expected),
             "{xml}"
         );
     }

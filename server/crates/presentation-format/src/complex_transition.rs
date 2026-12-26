@@ -4,11 +4,11 @@
 use roxmltree::Node;
 
 use crate::model::{ro, ReadOnlyCode, ReadOnlyReason};
-use crate::ooxml::{P14_NS, P15_NS, PM_NS};
-use crate::transition::is_only_known_attrs;
+use crate::ooxml::{P14_NS, PM_NS};
 use crate::{
-    CardinalDirection, OrdinalDirection, PresentationSnapshot, SlideId, SlideTransition,
-    SlideshowDeck, SplitDirection, TransitionEffect, TransitionVariantDescriptor,
+    CardinalDirection, GlitterPattern, OrdinalDirection, PresentationSnapshot, ShredPattern,
+    SlideId, SlideTransition, SlideshowDeck, SplitDirection, TextureEffect, TransitionEffect,
+    TransitionVariantDescriptor,
 };
 
 pub(crate) const MAX_TRANSITION_BYTES: usize = 128 * 1024;
@@ -30,8 +30,14 @@ pub(crate) fn check_transition_bounds(
                 i >= 256
                     || el.attributes().len() > 32
                     || el.attributes().any(|a| {
+                        // Long wheel tokens are opaque under the D07 32-byte
+                        // token gate. They remain subject to the block limit.
+                        let spokes = a.name() == "spokes"
+                            && a.namespace().is_none()
+                            && (el.has_tag_name((PM_NS, "wheel"))
+                                || el.has_tag_name((P14_NS, "wheelReverse")));
                         a.name().len() > MAX_ATTRIBUTE_BYTES
-                            || a.value().len() > MAX_ATTRIBUTE_BYTES
+                            || (!spokes && a.value().len() > MAX_ATTRIBUTE_BYTES)
                     })
                     || el
                         .namespaces()
@@ -51,27 +57,6 @@ pub(crate) fn check_transition_bounds(
 pub enum RippleOrigin {
     Center,
     Corner(OrdinalDirection),
-}
-
-impl RippleOrigin {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Center => "center",
-            Self::Corner(dir) => dir.as_str(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ShredPattern {
-    Strip,
-    Rectangle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum GlitterPattern {
-    Diamond,
-    Hexagon,
 }
 
 /// Directions follow the same motion convention as Push and Wipe. Ripple
@@ -126,16 +111,6 @@ impl ComplexTransition {
         }
     }
 
-    pub(crate) const fn extension(self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::Newsflash | Self::Random => None,
-            Self::Fracture | Self::Crush | Self::FallOver | Self::Curtains | Self::Wind => {
-                Some(("p15", P15_NS))
-            }
-            _ => Some(("p14", P14_NS)),
-        }
-    }
-
     const fn tag(self) -> &'static str {
         match self {
             Self::Ripple { .. } => "p14:ripple",
@@ -153,85 +128,69 @@ impl ComplexTransition {
         }
     }
 
-    pub(crate) fn xml(self) -> String {
-        let tag = self.tag();
-        let attrs = match self {
-            Self::Ripple { origin } => format!(" dir=\"{}\"", origin.as_str()),
-            Self::Vortex { dir } => format!(" dir=\"{}\"", dir.as_str()),
-            Self::Warp { dir } => format!(" dir=\"{}\"", dir.as_str()),
-            Self::Shred { pattern, dir } => {
-                let name = match pattern {
-                    ShredPattern::Strip => "strip",
-                    ShredPattern::Rectangle => "rectangle",
-                };
-                format!(" pattern=\"{name}\" dir=\"{}\"", dir.as_str())
-            }
-            Self::Glitter { pattern, dir } => {
-                let name = match pattern {
-                    GlitterPattern::Diamond => "diamond",
-                    GlitterPattern::Hexagon => "hexagon",
-                };
-                format!(" pattern=\"{name}\" dir=\"{}\"", dir.as_str())
-            }
-            Self::Honeycomb | Self::Newsflash | Self::Random | Self::Flash => String::new(),
-            Self::Fracture | Self::Crush | Self::FallOver | Self::Curtains | Self::Wind => {
-                format!(" prst=\"{}\"", self.label())
+    // OOXML carries the effect parameters, not a choice of compositor.
+    pub(crate) const fn into_effect(self) -> TransitionEffect {
+        let texture = match self {
+            Self::Ripple { origin } => TextureEffect::Ripple {
+                origin: match origin {
+                    RippleOrigin::Center => None,
+                    RippleOrigin::Corner(dir) => Some(dir),
+                },
+            },
+            Self::Vortex { dir } => TextureEffect::Vortex { dir },
+            Self::Shred { pattern, dir } => TextureEffect::Shred { pattern, dir },
+            Self::Glitter { pattern, dir } => TextureEffect::Glitter { pattern, dir },
+            Self::Honeycomb => TextureEffect::Honeycomb,
+            Self::Fracture => TextureEffect::Fracture,
+            Self::Crush => TextureEffect::Crush,
+            Self::Curtains => TextureEffect::Curtains,
+            Self::Newsflash => return TransitionEffect::Newsflash,
+            Self::FallOver | Self::Wind | Self::Flash | Self::Warp { .. } | Self::Random => {
+                return TransitionEffect::Complex(self);
             }
         };
-        format!("<{tag}{attrs}/>")
+        TransitionEffect::Texture(texture)
     }
 
-    // Called only for leaf elements. Never coerce an explicit unrecognized
-    // value to the default or infer an effect from its local name alone.
-    pub(crate) fn parse(node: Node<'_, '_>) -> Option<Self> {
-        let dir = node.attribute("dir");
-        let pattern = node.attribute("pattern");
-        let dir_only = || is_only_known_attrs(node, &[("dir", None)]);
-        let patterned = || is_only_known_attrs(node, &[("dir", None), ("pattern", None)]);
-        let bare = || node.attributes().len() == 0;
-        match (node.tag_name().namespace()?, node.tag_name().name()) {
-            (P14_NS, "ripple") if dir_only() => Some(Self::Ripple {
-                origin: match dir {
-                    None | Some("center") => RippleOrigin::Center,
-                    Some(value) => RippleOrigin::Corner(OrdinalDirection::parse(value)?),
-                },
-            }),
-            (P14_NS, "vortex") if dir_only() => Some(Self::Vortex {
-                dir: CardinalDirection::parse(dir.unwrap_or("l"))?,
-            }),
-            (P14_NS, "shred") if patterned() => Some(Self::Shred {
-                pattern: match pattern.unwrap_or("strip") {
-                    "strip" => ShredPattern::Strip,
-                    "rectangle" => ShredPattern::Rectangle,
-                    _ => return None,
-                },
-                dir: SplitDirection::parse(dir.unwrap_or("in"))?,
-            }),
-            (P14_NS, "glitter") if patterned() => Some(Self::Glitter {
-                pattern: match pattern.unwrap_or("diamond") {
-                    "diamond" => GlitterPattern::Diamond,
-                    "hexagon" => GlitterPattern::Hexagon,
-                    _ => return None,
-                },
-                dir: CardinalDirection::parse(dir.unwrap_or("l"))?,
-            }),
-            (P14_NS, "honeycomb") if bare() => Some(Self::Honeycomb),
-            (P14_NS, "flash") if bare() => Some(Self::Flash),
-            (P14_NS, "warp") if dir_only() => Some(Self::Warp {
-                dir: SplitDirection::parse(dir.unwrap_or("out"))?,
-            }),
-            (PM_NS, "newsflash") if bare() => Some(Self::Newsflash),
-            (PM_NS, "random") if bare() => Some(Self::Random),
-            (P15_NS, "prstTrans") if is_only_known_attrs(node, &[("prst", None)]) => {
-                match node.attribute("prst")? {
-                    "fracture" => Some(Self::Fracture),
-                    "crush" => Some(Self::Crush),
-                    "fallOver" => Some(Self::FallOver),
-                    "curtains" => Some(Self::Curtains),
-                    "wind" => Some(Self::Wind),
-                    _ => None,
-                }
-            }
+    pub(crate) fn append_xml(self, children: &mut String) {
+        if let TransitionEffect::Texture(texture) = self.into_effect() {
+            texture.append_xml(children);
+            return;
+        }
+        let tag = self.tag();
+        let attrs = match self {
+            Self::Warp { dir } => format!(" dir=\"{}\"", dir.as_str()),
+            Self::FallOver | Self::Wind => format!(" prst=\"{}\"", self.label()),
+            _ => String::new(),
+        };
+        children.push_str(&format!("<{tag}{attrs}/>"));
+    }
+}
+
+impl From<TextureEffect> for ComplexTransition {
+    fn from(texture: TextureEffect) -> Self {
+        match texture {
+            TextureEffect::Ripple { origin } => Self::Ripple {
+                origin: origin.map_or(RippleOrigin::Center, RippleOrigin::Corner),
+            },
+            TextureEffect::Vortex { dir } => Self::Vortex { dir },
+            TextureEffect::Shred { pattern, dir } => Self::Shred { pattern, dir },
+            TextureEffect::Glitter { pattern, dir } => Self::Glitter { pattern, dir },
+            TextureEffect::Honeycomb => Self::Honeycomb,
+            TextureEffect::Fracture => Self::Fracture,
+            TextureEffect::Crush => Self::Crush,
+            TextureEffect::Curtains => Self::Curtains,
+        }
+    }
+}
+
+impl TransitionEffect {
+    /// Recover the complex parameters from either catalog or a reopened slide.
+    pub fn as_complex(&self) -> Option<ComplexTransition> {
+        match self {
+            Self::Complex(effect) => Some(*effect),
+            Self::Texture(texture) => Some((*texture).into()),
+            Self::Newsflash => Some(ComplexTransition::Newsflash),
             _ => None,
         }
     }
@@ -245,7 +204,9 @@ pub fn complex_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
         catalog.push(TransitionVariantDescriptor {
             family: effect.label(),
             ooxml_element: effect.tag(),
-            namespace_uri: effect.extension().map_or(PM_NS, |(_, uri)| uri),
+            namespace_uri: TransitionEffect::Complex(effect)
+                .extension_ns()
+                .map_or(PM_NS, |(_, uri)| uri),
             variant_key,
             is_default,
             thru_blk: false,

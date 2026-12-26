@@ -15,10 +15,11 @@ layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
 object model slice, the D04 (#1034) pure slideshow controller and
 dual-screen privacy state machine, the D05 (#1104) slide transition,
 sound metadata, timing, unknown preservation and unified preview/playback
-timeline, and the D06 (#1141) basic/directional variant catalog
+timeline, the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
-compositing model (`src/transition_render.rs`), and the D09 (#1144)
+compositing model (`src/transition_render.rs`), the D07 (#1142) pattern
+catalog and mask compositor, and the D09 (#1144)
 [complex transitions and gap inventory](#complex-transitions-and-gap-inventory-1144)
 are implemented and tested
 **inside this library only**. Native
@@ -290,7 +291,7 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   optional `name`, `loop_sound` — no binary `ppt/media/*` payload decoding),
   and advance timing (`advClick` bool, `advTm`: 0..=86,400,000 ms).
 - **Unknown preservation.** Unknown `<p:transition>` effect elements (such as
-  `p159:morph`), `<mc:AlternateContent>` blocks wrapping `p:transition`,
+  `p159:morph`), noncanonical `<mc:AlternateContent>` blocks wrapping `p:transition`,
   extension namespaces (`p14`, `p15`, `p159`, custom), unknown attributes,
   extension children or unrecognized values are preserved **verbatim** in
   `TransitionEffect::Unknown { raw_xml, namespace_hints }` and are never
@@ -370,9 +371,42 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   single-rect geometry; `Unknown` falls back safely to a neutral cross-fade
   without touching stored OOXML.
 - **Unverified / out of scope (D06).** Visual parity against PowerPoint LTSC
-  2024 rendered frames, exact motion easing/drift curves, multi-region mask
-  geometry (blinds/checker/comb/strips/randomBar/dissolve), ±100 ms start-time
+  2024 rendered frames, exact motion easing/drift curves, ±100 ms start-time
   accuracy and host UI wiring remain **未验 / UNVERIFIED**.
+
+### Mask, pattern and texture transitions (#1142)
+
+`pattern_transition_variant_catalog()` exposes 59 choices. It reuses the 13
+D06 entries for blinds, checker, comb and random bars (horizontal or vertical),
+four diagonal strips and dissolve. Input accepts `horiz` as an alias for the
+canonical `horz`. Additional choices are circle, diamond, plus, wedge,
+newsflash, wheel and reverse wheel (1 to 8 spokes each), shred (strip or
+rectangle, in or out), glitter (hexagon or diamond, four directions),
+ripple (center or four corners), vortex (four directions), honeycomb,
+fracture, crush and curtains. The catalog describes library support. Native
+menu availability and extension interoperability remain unverified.
+
+`src/transition_patterns.rs` owns texture parameters. New extension effects
+use a locally bound choice and matching fade fallback. Fracture, crush and
+curtains use `p15:prstTrans` with the corresponding `prst` value and
+`Requires="p15"`. Explicit durations still use `p14:dur`. Other extension
+effects use `p14`. Shred defaults to strip/in and glitter to diamond/left.
+Unknown presets, enabled inversions, extra attributes and mismatched fallbacks
+remain verbatim. Effect parameters are limited to 32 bytes each, with up to
+three attributes for presets (`prst`, `invX`, `invY`) and two otherwise.
+
+For D07 mask frames from preview or `current_transition_frame()`,
+call `TransitionFrameDescriptor::composite_pattern` with two audience-only
+`SlideSurface` buffers. It selects each opaque page pixel after source-over
+on that page's RGB background. Incoming descriptor opacity is the fallback
+fade progress and must not multiply the result. Sampling uses pixel centers,
+fixed-seed cell ordering and constant auxiliary space. Dimensions are limited
+to 8192 per axis and 16 Mi pixels total. Invalid sizes leave output untouched.
+Notes parts remain read-only and the compositor has no presenter input.
+Synthetic coverage in `src/tests/transition_patterns.rs` checks variant identity,
+scaling, opacity, timing edits and preview/playback after reopening. The texture
+masks are procedural approximations. Frame-by-frame visual and timing comparison
+against PowerPoint LTSC 2024 in an isolated environment remains pending.
 
 ### Complex transitions and gap inventory (#1144)
 
@@ -380,20 +414,27 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
 32 typed `TransitionEffect::Complex` variants for inspection, editing and
 playback through the existing slide transition API.
 
+The two catalogs share 26 choices with identical OOXML. `SlideTransition::new`
+and the reader use `TransitionEffect::Texture` or `TransitionEffect::Newsflash`
+for these choices. `TransitionEffect::as_complex()` recovers the D09 parameters
+from either representation. Shared frames support both `composite_pattern`
+and `complex_frame()` during playback. The six D09-only variants use the RGB
+sampler and `composite_pattern` returns false without writing.
+
 | XML | Options |
 | --- | --- |
 | `p14:ripple` | `dir` of `center`, `lu`, `ru`, `ld` or `rd` |
 | `p14:vortex` | `dir` of `l`, `r`, `u` or `d` |
-| `p14:shred` | `strip` or `rectangle` × `in` or `out` |
+| `p14:shred` | `strip` or `rectangle` × `in` or `out` (default `strip` and `in`) |
 | `p14:glitter` | `diamond` or `hexagon` × `l`, `r`, `u` or `d` |
-| `p14:warp` | `in` or `out` |
+| `p14:warp` | `in` or `out` (default `out`) |
 | `p14:honeycomb`, `p14:flash`, `p:newsflash`, `p:random` | No attributes |
 | `p15:prstTrans` | `prst` of `fracture`, `crush`, `fallOver`, `curtains` or `wind` |
 
 Direct elements and canonical compatibility wrappers preserve sound references,
 advance settings and explicit `p14:dur`. The choice must require the namespace
 of its effect and have a matching fade fallback. Other presets, unsupported
-options (including preset inversion flags), unknown effects in any namespace
+options (including enabled preset inversions), unknown effects in any namespace
 (including `p159:morph`) and mismatched wrappers remain verbatim D05 unknowns.
 `PresentationSnapshot::transition_inventory()` and the same method on
 `SlideshowDeck` return one borrowed `UnknownTransitionRecord` per opaque
@@ -402,7 +443,9 @@ slide, complete raw XML and namespace hints. Any gap blocks whole-group
 acceptance through `blocks_group_pass()`. An empty list gives no native parity
 verdict. Transition blocks exceeding 128 KiB, 256 elements, 32 attributes or
 64 in-scope namespaces per element, or 4096-byte attribute names, values or
-namespace URIs leave the package read-only with original bytes.
+namespace URIs leave the package read-only with original bytes. The D07
+wheel and reverse wheel `spokes` tokens over 32 bytes remain opaque within
+the block limit, including tokens longer than 4096 bytes.
 
 `TransitionFrameDescriptor::complex_frame()` supplies the same seeded sampler
 for preview and playback between endpoints. `ComplexTransition::frame(t)`

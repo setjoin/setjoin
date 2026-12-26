@@ -1,6 +1,6 @@
 //! Excel 1900-system serial dates for the narrow C01 slice.
 //!
-//! The 1904 date system is rejected by the reader instead of being guessed.
+//! For raw 1904-system serials use `Workbook::serial_day` for calendar conversion.
 //! Serial 60 is Excel's fictitious 1900-02-29: it stays representable as a
 //! serial but has no calendar date, so `to_ymd` returns `None`.
 

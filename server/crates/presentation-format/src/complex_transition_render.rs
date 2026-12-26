@@ -48,10 +48,16 @@ impl TransitionFrameDescriptor {
     /// The live sampler exists only between endpoints. At either endpoint
     /// the ordinary stationary layer is the entire frame.
     pub fn complex_frame(&self) -> Option<ComplexTransitionFrame> {
-        match self.pattern_param {
-            Some(TransitionPatternParam::Complex(effect)) => Some(effect.frame(self.progress)),
-            _ => None,
+        if !(self.progress > 0.0 && self.progress < 1.0) {
+            return None;
         }
+        let effect = match self.pattern_param {
+            Some(TransitionPatternParam::Complex(effect)) => effect,
+            Some(TransitionPatternParam::Texture(texture)) => texture.into(),
+            None if self.effect_label == "newsflash" => ComplexTransition::Newsflash,
+            _ => return None,
+        };
+        Some(effect.frame(self.progress))
     }
 }
 
