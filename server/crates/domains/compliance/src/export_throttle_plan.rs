@@ -152,7 +152,7 @@ impl ExportThrottlePlan {
         })
     }
 
-    // Even an unsuccessful poll establishes a high-water mark across tenants.
+    // Valid polls advance the clock even when empty or rate limited.
     fn observe(&mut self, now_ms: u64) -> Result<(), PlanError> {
         if now_ms < self.clock_ms {
             return Err(PlanError::ClockRegression);
@@ -162,7 +162,6 @@ impl ExportThrottlePlan {
     }
 
     pub fn enqueue(&mut self, job: ExportJob, now_ms: u64) -> Result<Ticket, PlanError> {
-        self.observe(now_ms)?;
         if job.tenant_id <= 0
             || job.case_id <= 0
             || job.export_id <= 0
@@ -179,6 +178,7 @@ impl ExportThrottlePlan {
         }) {
             return Err(PlanError::DuplicateJob);
         }
+        self.observe(now_ms)?;
         self.jobs.try_reserve(1).map_err(|_| PlanError::Capacity)?;
         if !self.buckets.contains_key(&job.tenant_id) {
             if self.buckets.len() >= MAX_TENANTS {
@@ -222,8 +222,8 @@ impl ExportThrottlePlan {
     /// holds precede standard exports without preemption. Within each class,
     /// bypass blocked jobs in FIFO order without moving them in the queue.
     pub fn dispatch(&mut self, now_ms: u64, max_bytes: u64) -> Result<Option<Grant>, PlanError> {
-        self.observe(now_ms)?;
         check_chunk(max_bytes)?;
+        self.observe(now_ms)?;
         // Derive both counts from the same live set so cancellation and
         // completion cannot leave stale counters behind.
         let mut tenants = BTreeMap::new();
@@ -275,16 +275,16 @@ impl ExportThrottlePlan {
         now_ms: u64,
         max_bytes: u64,
     ) -> Result<Grant, PlanError> {
-        self.observe(now_ms)?;
         check_chunk(max_bytes)?;
-        let entry = self
-            .jobs
-            .iter_mut()
-            .find(|j| Arc::ptr_eq(&j.ticket.0, &ticket.0))
-            .ok_or(PlanError::StaleTicket)?;
+        let (index, entry) = self.lookup(ticket)?;
         if !entry.running {
             return Err(PlanError::NotRunning);
         }
+        if entry.remaining == 0 {
+            return Err(PlanError::Exhausted);
+        }
+        self.observe(now_ms)?;
+        let entry = self.jobs.get_mut(index).ok_or(PlanError::StaleTicket)?;
         let bucket = self
             .buckets
             .get_mut(&ticket.job().tenant_id)
@@ -309,13 +309,16 @@ impl ExportThrottlePlan {
         self.remove(ticket, false)
     }
 
-    fn remove(&mut self, ticket: &Ticket, completed: bool) -> Result<(), PlanError> {
-        let (index, entry) = self
-            .jobs
+    fn lookup(&self, ticket: &Ticket) -> Result<(usize, &Job), PlanError> {
+        self.jobs
             .iter()
             .enumerate()
             .find(|(_, j)| Arc::ptr_eq(&j.ticket.0, &ticket.0))
-            .ok_or(PlanError::StaleTicket)?;
+            .ok_or(PlanError::StaleTicket)
+    }
+
+    fn remove(&mut self, ticket: &Ticket, completed: bool) -> Result<(), PlanError> {
+        let (index, entry) = self.lookup(ticket)?;
         if completed && !entry.running {
             return Err(PlanError::NotRunning);
         }
@@ -598,6 +601,28 @@ mod tests {
         assert_eq!(start(&mut plan, 0, &other), 1);
         assert!(plan.dispatch(333, 1).unwrap().is_none());
         assert_eq!(start(&mut plan, 334, &held), 1);
+    }
+
+    #[test]
+    fn invalid_requests_cannot_advance_the_shared_clock() {
+        let mut plan = ExportThrottlePlan::new(POLICY).unwrap();
+        let request = job(1, 1, 1, Standard);
+        let stale = plan.enqueue(request, 1).unwrap();
+        plan.cancel(&stale).unwrap();
+        let ticket = plan.enqueue(request, 2).unwrap();
+        let future = u64::MAX;
+        assert_eq!(
+            plan.enqueue(job(0, 1, 1, Standard), future).err(),
+            Some(InvalidJob)
+        );
+        assert_eq!(plan.enqueue(request, future).err(), Some(DuplicateJob));
+        assert_eq!(plan.dispatch(future, 0).err(), Some(InvalidChunk));
+        assert_eq!(plan.reserve(&stale, future, 1).err(), Some(StaleTicket));
+        assert_eq!(plan.reserve(&ticket, future, 1).err(), Some(NotRunning));
+        assert_eq!(start(&mut plan, 3, &ticket), 1);
+        assert_eq!(plan.reserve(&ticket, future, 0).err(), Some(InvalidChunk));
+        assert_eq!(plan.reserve(&ticket, future, 1).err(), Some(Exhausted));
+        assert!(plan.dispatch(4, 1).unwrap().is_none());
     }
 
     #[test]

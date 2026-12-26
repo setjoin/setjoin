@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub use crate::reaction_pin_policy::{Actor, Channel, Membership, Role};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 pub const MAX_COMMANDS: usize = 64;
@@ -116,26 +116,32 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn parse(line: &str) -> Result<(&str, &str), Denial> {
-    if line.len() > MAX_LINE_BYTES {
+    let rest = line.strip_prefix('/').ok_or(Denial::InvalidCommand)?;
+    // Bound the separator search even for arbitrarily long, space-free input.
+    if rest
+        .as_bytes()
+        .get(..=MAX_NAME_BYTES)
+        .is_some_and(|prefix| !prefix.contains(&b' '))
+    {
         return Err(Denial::InvalidCommand);
     }
-    let rest = line.strip_prefix('/').ok_or(Denial::InvalidCommand)?;
     let (name, args) = rest.split_once(' ').unwrap_or((rest, ""));
-    if !valid_name(name) {
+    if args.len() > MAX_ARGUMENT_BYTES {
+        return Err(Denial::InvalidArguments);
+    }
+    if line.len() > MAX_LINE_BYTES || !valid_name(name) {
         return Err(Denial::InvalidCommand);
     }
     // Reject the entire input before any trimming or normalization. Include
     // Unicode line separators, directional marks, overrides and isolates.
-    if args.len() > MAX_ARGUMENT_BYTES
-        || args.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-                )
-        })
-    {
+    if args.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                    | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            )
+    }) {
         return Err(Denial::InvalidArguments);
     }
     Ok((name, args))
@@ -151,15 +157,16 @@ fn resolve<'a>(
         return Err(Denial::InvalidPolicy);
     }
     let mut selected = None;
+    let mut names = HashSet::with_capacity(commands.len());
     for command in commands {
-        if command.channel != channel || command.bot_id <= 0 || !valid_name(command.name) {
+        if command.channel != channel
+            || command.bot_id <= 0
+            || !valid_name(command.name)
+            || !names.insert(command.name)
+        {
             return Err(Denial::InvalidPolicy);
         }
-        // Never resolve a role or bot conflict by list order.
         if command.name == name {
-            if selected.is_some() {
-                return Err(Denial::InvalidPolicy);
-            }
             selected = Some(*command);
         }
     }
@@ -474,6 +481,13 @@ mod tests {
                 );
             }
         }
+        let unrelated_duplicate = [ADMIN, HELP, Command { bot_id: 6, ..ADMIN }];
+        assert_eq!(
+            guard
+                .admit(caller, ROOM, &unrelated_duplicate, "/help", 0)
+                .unwrap_err(),
+            Denial::InvalidPolicy
+        );
         let oversized = [ADMIN; MAX_COMMANDS + 1];
         assert_eq!(
             guard
@@ -509,7 +523,7 @@ mod tests {
         let args = "é".repeat(MAX_ARGUMENT_BYTES / 2);
         let line = format!("/{name} {args}");
         assert_eq!(parse(&line), Ok((name.as_str(), args.as_str())));
-        assert!(parse(&format!("{line}x")).is_err());
+        assert_eq!(parse(&format!("{line}x")), Err(Denial::InvalidArguments));
         assert_eq!(
             parse(&format!("/help {args}x")),
             Err(Denial::InvalidArguments)
