@@ -140,6 +140,10 @@ describe(path, () => {
 		['guest discovery', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['impersonation', () => impersonating.set(true)],
 		['missing discovery', () => jmapSession.set(null)],
+		['inherited capabilities', () => jmapSession.update(s => s && Object.create(s))],
+		['inherited apps', () => jmapSession.update(s => s && {
+			...s, effectiveCapabilities: Object.create({ apps: s.effectiveCapabilities?.apps })
+		})],
 		['revoked drive grant', () => jmapSession.update(s => s && {
 			...s, effectiveCapabilities: { apps: { drive: false }, features: {} }
 		})]
@@ -283,7 +287,8 @@ describe(path, () => {
 		expect(style(disabled + ')')?.cursor).toBe('wait');
 		for (const suffix of [')', ':hover)', ':active)']) {
 			expect(style(disabled + suffix, normal)).toMatchObject({
-				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+				opacity: '', background: 'var(--surface-disabled)',
+				borderColor: 'var(--border-active)', color: 'var(--text-secondary)'
 			});
 			expect(style(disabled + suffix, forced)?.background).toMatch(/^ButtonFace$/i);
 			expect(style(disabled + suffix, forced)?.opacity).toBe('1');

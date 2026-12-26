@@ -11,7 +11,10 @@
 
 	const id = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const apps = $derived($jmapSession?.effectiveCapabilities?.apps);
+	const caps = $derived($jmapSession && Object.hasOwn($jmapSession, 'effectiveCapabilities')
+		? $jmapSession.effectiveCapabilities : undefined);
+	const apps = $derived(caps && typeof caps === 'object' && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')
+		? caps.apps : undefined);
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
@@ -135,9 +138,9 @@
 		.online-archive-search-page :global(button.sj-btn[aria-disabled='true']),
 		.online-archive-search-page :global(button.sj-btn[aria-disabled='true']:hover),
 		.online-archive-search-page :global(button.sj-btn[aria-disabled='true']:active) {
-			opacity: 0.5;
-			background: var(--surface-card);
-			border-color: var(--border-default);
+			background: var(--surface-disabled);
+			border-color: var(--border-active);
+			color: var(--text-secondary);
 		}
 		h1:focus, a:focus-visible,
 		.online-archive-search-page :global(button.sj-btn:focus-visible) {

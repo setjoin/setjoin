@@ -143,6 +143,10 @@ describe(path, () => {
 		['guest discovery', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['impersonation', () => impersonating.set(true)],
 		['missing discovery', () => jmapSession.set(null)],
+		['inherited capabilities', () => jmapSession.update(s => s && Object.create(s))],
+		['inherited apps', () => jmapSession.update(s => s && {
+			...s, effectiveCapabilities: Object.create({ apps: s.effectiveCapabilities?.apps })
+		})],
 		['revoked tasks grant', () => jmapSession.update(s => s && {
 			...s, effectiveCapabilities: { apps: { tasks: false }, features: {} }
 		})]

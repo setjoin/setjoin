@@ -149,6 +149,10 @@ describe(path, () => {
 		['impersonation', () => impersonating.set(true)],
 		['missing mailbox', () => user.update(u => u && { ...u, hasMailbox: false })],
 		['missing discovery', () => jmapSession.set(null)],
+		['inherited capabilities', () => jmapSession.update(s => s && Object.create(s))],
+		['inherited apps', () => jmapSession.update(s => s && {
+			...s, effectiveCapabilities: Object.create({ apps: s.effectiveCapabilities?.apps })
+		})],
 		['revoked mail grant', () => jmapSession.update(s => s && {
 			...s, effectiveCapabilities: { apps: { mail: false }, features: {} }
 		})]
@@ -292,7 +296,8 @@ describe(path, () => {
 		expect(style(disabled + ')')?.cursor).toBe('wait');
 		for (const suffix of [')', ':hover)', ':active)']) {
 			expect(style(disabled + suffix, normal)).toMatchObject({
-				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+				opacity: '', background: 'var(--surface-disabled)',
+				borderColor: 'var(--border-active)', color: 'var(--text-secondary)'
 			});
 			expect(style(disabled + suffix, forced)?.background).toMatch(/^ButtonFace$/i);
 			expect(style(disabled + suffix, forced)?.opacity).toBe('1');

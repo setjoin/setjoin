@@ -248,9 +248,10 @@ describe('DriveGitRefDeletePanel styles', () => {
 		expect(style(sheet.cssRules, disabled).cursor).toBe('wait');
 		const selector = disabled.slice(0, -1) + state + ')';
 		const regular = style(media('(forced-colors: none)'), selector);
-		expect(regular.opacity).toBe('0.5');
-		expect(regular.background).toBe('var(--surface-card)');
-		expect(regular.borderColor).toBe('var(--border-default)');
+		expect(regular.opacity).toBe('');
+		expect(regular.background).toBe('var(--surface-disabled)');
+		expect(regular.borderColor).toBe('var(--border-active)');
+		expect(regular.color).toBe('var(--text-secondary)');
 		const forced = style(media('(forced-colors: active)'), selector);
 		expect(forced.opacity).toBe('1');
 		expect(forced.background).toMatch(/^ButtonFace$/i);

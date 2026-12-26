@@ -135,7 +135,10 @@ describe('DocxSectionsPartPanel', () => {
 		const status = screen.getByRole('status');
 		const action = screen.getByRole('button', { name: 'Check sections again' });
 		expect(action).toHaveAttribute('type', 'button');
-		expect(action.querySelector('svg')).toHaveAttribute('width', '16');
+		const icon = action.querySelector('svg');
+		expect(icon).toHaveAttribute('width', '16');
+		expect(icon).toHaveAttribute('height', '16');
+		expect(icon).toHaveAttribute('aria-hidden', 'true');
 		action.focus();
 		await fireEvent.click(action);
 		await fireEvent.click(action);
@@ -283,7 +286,8 @@ describe('DocxSectionsPartPanel', () => {
 		for (const state of ['', ':hover', ':active']) {
 			const disabled = '.sections-part :global(button.sj-btn[aria-disabled="true"]' + state + ')';
 			expect(style(disabled, normal)).toMatchObject({
-				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+				opacity: '', background: 'var(--surface-disabled)',
+				borderColor: 'var(--border-active)', color: 'var(--text-secondary)'
 			});
 			expect(style(disabled, forced)).toMatchObject({
 				opacity: '1', background: expect.stringMatching(/^ButtonFace$/i),
@@ -298,7 +302,7 @@ describe('DocxSectionsPartPanel', () => {
 			expect(style(focus)).toBeUndefined();
 			expect(style(focus, normal)).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
 			expect(style(focus, forced)).toMatchObject({
-				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+				outline: 'var(--space-0-5) solid Highlight', outlineOffset: 'var(--space-0-5)', boxShadow: 'none'
 			});
 		}
 	});

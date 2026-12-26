@@ -13,7 +13,10 @@
 	const unavailable = { accountId: '', timeZone: '', day: '', sourceTasks: [], taskIds: [] };
 	const id = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
-	const apps = $derived($jmapSession?.effectiveCapabilities?.apps);
+	const caps = $derived($jmapSession && Object.hasOwn($jmapSession, 'effectiveCapabilities')
+		? $jmapSession.effectiveCapabilities : undefined);
+	const apps = $derived(caps && typeof caps === 'object' && !Array.isArray(caps) && Object.hasOwn(caps, 'apps')
+		? caps.apps : undefined);
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && !$impersonating
 		&& ($jmapSession?.isGuest === undefined || $jmapSession.isGuest === false)
