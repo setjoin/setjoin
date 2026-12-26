@@ -1605,6 +1605,18 @@ Leaving ends one session and preserves chat membership and invitations.
 Live server enforcement, media eviction, UI and second-device checks, and
 isolated Skype for Business and Teams comparisons remain pending.
 
+### Channel meeting roles (G10, #1179)
+
+[Channel meeting roles](src/lib/collab/channelMeetingRoles.ts) and its
+[synthetic cases](src/lib/collab/channelMeetingRoles.test.ts) are a pure Stage 0
+model, default OFF. Only the organizer invites, locks and removes. Presenters
+can present, attendees can publish media and observers can only receive media
+and read live updates. Channel loss leaves only independently granted rights.
+Losing the last grant stops both live paths in the model. Meeting removal
+blocks both sources and old links. These roles have no live Meet API mapping.
+Server enforcement and eviction, UI, second-device checks and approved
+Teams comparison in isolation remain pending.
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
