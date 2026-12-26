@@ -17,6 +17,15 @@ function count(label: string) {
 	return screen.getByText(label, { selector: 'dt' }).nextElementSibling;
 }
 
+function inheritedFields<T extends object>(input: T) {
+	return Object.keys(input).map(key => {
+		const value = { ...input };
+		Reflect.deleteProperty(value, key);
+		Object.setPrototypeOf(value, input);
+		return value;
+	});
+}
+
 afterEach(() => {
 	cleanup();
 	vi.restoreAllMocks();
@@ -66,6 +75,9 @@ describe('ActiveSync access summary', () => {
 		} });
 		const status = screen.getByRole('status');
 		for (const invalid of [
+			Object.assign([], summary), Object.assign(() => {}, summary), ...inheritedFields(summary),
+			...[Object.assign([], valid), Object.assign(() => {}, valid), ...inheritedFields(valid)]
+				.map(entry => ({ ...summary, overrides: [entry] })),
 			null, { ...summary, allow: -1 }, { ...summary, block: 1.5 }, { ...summary, quarantine: NaN },
 			{ ...summary, revoked: Number.MAX_SAFE_INTEGER + 1 }, { ...summary, wiped: '0' },
 			{ ...summary, overrides: null }, { ...summary, overrides: [valid, null] },
@@ -116,6 +128,25 @@ describe('ActiveSync access summary', () => {
 		expect(count('Allow')).toHaveTextContent('1,234');
 		expect(count('Block')).toHaveTextContent('12');
 		expect(onRefresh).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it('uses one timer for staggered second boundaries regardless of expiry order', async () => {
+		vi.useFakeTimers();
+		const overrides = [group(1800), group(3100, 'block'), group(4000, 'quarantine')];
+		render(Panel, { props: { summary: { ...summary, overrides } } });
+		const times = () => screen.getAllByRole('timer').map(timer => timer.textContent);
+		await vi.advanceTimersByTimeAsync(99);
+		expect(times()).toEqual(['2 sec', '4 sec', '4 sec']);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(times()).toEqual(['2 sec', '3 sec', '4 sec']);
+		await vi.advanceTimersByTimeAsync(700);
+		expect(times()).toEqual(['1 sec', '3 sec', '4 sec']);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(times()).toEqual(['1 sec', '3 sec', '3 sec']);
+		expect(vi.getTimerCount()).toBe(1);
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(screen.getAllByText('Expired')).toHaveLength(3);
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
@@ -270,6 +301,13 @@ describe('Panel styles', () => {
 		});
 	});
 
+	it('strengthens the enabled hover border in both color modes', () => {
+		const hover = '.abq-panel :global(button.sj-btn:hover:not([aria-disabled="true"]))';
+		expect(style(button)?.borderColor).toBe('var(--border-hover)');
+		expect(style(hover)?.borderColor).toBe('var(--border-active)');
+		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
+	});
+
 	it('uses system boundaries and focus outlines and restricts GrayText to disabled controls', () => {
 		for (const selector of ['h2:focus', '.abq-panel :global(button.sj-btn:focus-visible)']) {
 			expect(style(selector)).toBeUndefined();
@@ -288,6 +326,7 @@ describe('Panel styles', () => {
 		for (const suffix of ['', ':hover', ':active']) {
 			const disabled = '.abq-panel :global(button.sj-btn[aria-disabled="true"]' + suffix + ')';
 			expect(style(disabled)?.background).toBe('var(--surface-disabled)');
+			expect(style(disabled)?.borderColor).toBe('var(--border-disabled)');
 			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}

@@ -243,15 +243,17 @@ describe('XlsxPrintAreaBudgetPanel', () => {
 	it('keeps wrapping, touch targets, disabled hover and focus rules in the component stylesheet', () => {
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
-		function style(selector: string, condition?: string) {
+		function style(selector: string, condition?: string, property?: string) {
 			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
 				rule instanceof CSSMediaRule && rule.conditionText === condition);
 			return Array.from(condition ? media?.cssRules ?? [] : sheet.cssRules)
 				.filter(rule => rule instanceof CSSStyleRule)
-				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+				.find(rule => rule.selectorText.replaceAll("'", '"').split(/,\s*/).includes(selector)
+					&& (!property || rule.style.getPropertyValue(property)))?.style;
 		}
 		const button = '.print-budget :global(button.sj-btn)';
-		const disabledHover = ".print-budget :global(button.sj-btn[aria-disabled='true']:hover)";
+		const hover = '.print-budget :global(button.sj-btn:hover:not([aria-disabled="true"]))';
+		const disabledHover = '.print-budget :global(button.sj-btn[aria-disabled="true"]:hover)';
 		const forced = '(forced-colors: active)';
 		expect(style(button)).toMatchObject({
 			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)', maxWidth: '100%'
@@ -259,15 +261,25 @@ describe('XlsxPrintAreaBudgetPanel', () => {
 		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
 		});
+		expect(style(button)?.borderColor).toBe('var(--border-hover)');
+		expect(style(hover)?.borderColor).toBe('var(--border-active)');
+		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
 		expect(style(disabledHover)?.background).toBe('var(--surface-disabled)');
+		expect(style(disabledHover)?.borderColor).toBe('var(--border-disabled)');
 		expect(style(disabledHover, forced)?.color).toMatch(/^GrayText$/i);
 		expect(style(disabledHover, forced)?.borderColor).toMatch(/^GrayText$/i);
 		expect(style(button, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
 		expect(style(button, forced)?.boxShadow).toBe('none');
-		for (const dot of ["[role='alert'] p::before", "p[role='alert']::before", "[role='status']:not(:empty)::before"]) {
+		for (const [dot, token] of [
+			['[role="alert"] p::before', 'var(--danger-solid)'],
+			['p[role="alert"]::before', 'var(--warning-solid)'],
+			['[role="status"]:not(:empty)::before', 'var(--info-solid)']
+		]) {
+			expect(style(dot)?.verticalAlign).toBe('middle');
+			expect(style(dot, undefined, 'background')?.background).toBe(token);
 			expect(style(dot, forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		}
-		for (const focus of ['h2:focus-visible', '.print-budget :global(button.sj-btn:focus-visible)']) {
+		for (const focus of ['h2:focus', '.print-budget :global(button.sj-btn:focus-visible)']) {
 			expect(style(focus)).toBeUndefined();
 			expect(style(focus, '(forced-colors: none)')).toMatchObject({
 				outline: 'none', boxShadow: 'var(--focus-ring)'

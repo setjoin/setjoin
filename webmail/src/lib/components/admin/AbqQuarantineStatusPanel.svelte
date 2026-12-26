@@ -23,16 +23,17 @@
 		overrides: readonly AbqOverrideGroup[];
 	}
 
+	const en = {
+		title: 'ActiveSync device access', unavailable: 'ActiveSync status is unavailable.',
+		allow: 'Allow', block: 'Block', quarantine: 'Quarantine', wiped: 'Wiped', revoked: 'Revoked',
+		wipePriority: 'A wipe takes precedence over revocation. Overrides cannot restore access in either case.',
+		revokePriority: 'Overrides cannot restore revoked access.',
+		overrides: 'Time left on overrides', empty: 'No temporary overrides.',
+		expired: 'Expired', stale: 'Some overrides have expired. Please check the latest counts.',
+		refresh: 'Refresh status', pending: 'Refreshing status…', failed: 'Refresh failed. Please try again.'
+	};
 	const messages = {
-		en: {
-			title: 'ActiveSync device access', unavailable: 'ActiveSync status is unavailable.',
-			allow: 'Allow', block: 'Block', quarantine: 'Quarantine', wiped: 'Wiped', revoked: 'Revoked',
-			wipePriority: 'A wipe takes precedence over revocation. Overrides cannot restore access in either case.',
-			revokePriority: 'Overrides cannot restore revoked access.',
-			overrides: 'Time left on overrides', empty: 'No temporary overrides.',
-			expired: 'Expired', stale: 'Some overrides have expired. Please check the latest counts.',
-			refresh: 'Refresh status', pending: 'Refreshing status…', failed: 'Refresh failed. Please try again.'
-		},
+		en,
 		zh: {
 			title: 'ActiveSync 设备访问权限', unavailable: '暂时无法获取 ActiveSync 状态。',
 			allow: '允许', block: '阻止', quarantine: '隔离', wiped: '已擦除', revoked: '已撤销访问权限',
@@ -51,23 +52,28 @@
 			expired: 'Abgelaufen', stale: 'Ausnahmen sind abgelaufen. Prüfen Sie die aktuellen Gerätezahlen.',
 			refresh: 'Status aktualisieren', pending: 'Status wird aktualisiert…', failed: 'Aktualisierung fehlgeschlagen. Versuchen Sie es erneut.'
 		}
-	} satisfies Record<Locale, Record<string, string>>;
+	} satisfies Record<Locale, typeof en>;
 
 	function cleanText(value: string) {
 		return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 	}
 
 	function snapshot(summary: AbqQuarantineSummary | null) {
-		if (!summary || !Array.isArray(summary.overrides) || summary.overrides.length > 256) return null;
+		if (!summary || typeof summary !== 'object' || Array.isArray(summary)
+			|| !Object.hasOwn(summary, 'overrides') || !Array.isArray(summary.overrides)
+			|| summary.overrides.length > 256 || states.some(state => !Object.hasOwn(summary, state))) return null;
 		const counts = states.map(state => ({ state, count: summary[state] }));
 		if (counts.some(({ count }) => !Number.isSafeInteger(count) || count < 0)) return null;
 
 		const groups: AbqOverrideGroup[] = [];
 		for (const group of summary.overrides) {
-			if (typeof group?.decision !== 'string' || group.decision.length > 32) return null;
+			if (!group || typeof group !== 'object' || Array.isArray(group)
+				|| !Object.hasOwn(group, 'decision') || !Object.hasOwn(group, 'expiresAtMs')
+				|| !Object.hasOwn(group, 'count')) return null;
 			const { decision, expiresAtMs, count }: AbqOverrideGroup = group;
 			// Never turn a contaminated policy token into a valid Allow decision.
-			if (cleanText(decision) !== decision || !decisions.includes(decision)
+			if (typeof decision !== 'string' || decision.length > 32
+				|| cleanText(decision) !== decision || !decisions.includes(decision)
 				|| !Number.isSafeInteger(count) || count < 1
 				|| !Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0 || expiresAtMs > 8.64e15) return null;
 			groups.push({ decision, expiresAtMs, count });
@@ -107,7 +113,7 @@
 
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
-	const numbers = $derived(new Intl.NumberFormat($locale, { signDisplay: 'never' }));
+	const numbers = $derived(new Intl.NumberFormat($locale));
 	const duration = $derived(durationFormatter($locale));
 	const view = $derived(snapshot(summary));
 	let now = $state(Date.now());
@@ -117,17 +123,21 @@
 		if (view?.groups.length) now = Date.now();
 	});
 
-	// A single clock wakes at the next second boundary of the earliest active group.
+	// Deadlines have independent millisecond offsets. Wake once at the next display change.
 	$effect(() => {
-		const groups = view?.groups;
-		if (!groups?.length) return;
+		const groups = view?.groups ?? [];
+		if (!groups.length) return;
 		let timer: ReturnType<typeof setTimeout>;
 		function update() {
 			const time = Date.now();
 			now = time;
-			const next = groups?.find(group => group.expiresAtMs > time);
+			let delay = Infinity;
+			for (const group of groups) {
+				const remaining = group.expiresAtMs - time;
+				if (remaining > 0) delay = Math.min(delay, (remaining - 1) % 1000 + 1);
+			}
 			// Re-arm even if a short timeout fired before the wall clock advanced.
-			if (next) timer = setTimeout(update, (next.expiresAtMs - time - 1) % 1000 + 1);
+			if (delay !== Infinity) timer = setTimeout(update, delay);
 		}
 		update();
 		return () => clearTimeout(timer);
@@ -179,7 +189,7 @@
 			{#each view.counts as { state, count } (state)}
 				<div>
 					<dt data-state={state}>{copy[state]}</dt>
-					<dd><bdi dir="auto">{cleanText(numbers.format(count))}</bdi></dd>
+					<dd><bdi dir="auto">{cleanText(numbers.format(count || 0))}</bdi></dd>
 				</div>
 			{/each}
 		</dl>
@@ -262,6 +272,9 @@
 		padding-block: var(--space-1);
 		white-space: normal;
 		overflow-wrap: anywhere;
+		border-color: var(--border-hover);
+	}
+	.abq-panel :global(button.sj-btn:hover:not([aria-disabled='true'])) {
 		border-color: var(--border-active);
 	}
 	.abq-panel :global(button.sj-btn[aria-disabled='true']),
@@ -294,6 +307,9 @@
 		}
 		.abq-counts, li + li { border-color: CanvasText; }
 		dt::before { border: 1px solid CanvasText; }
+		.abq-panel :global(button.sj-btn:hover:not([aria-disabled='true'])) {
+			border-color: Highlight;
+		}
 		.abq-panel :global(button.sj-btn[aria-disabled='true']),
 		.abq-panel :global(button.sj-btn[aria-disabled='true']:hover),
 		.abq-panel :global(button.sj-btn[aria-disabled='true']:active) {

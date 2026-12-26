@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import type { Locale } from '$lib/i18n';
+
 	// spreadsheet::print_area_cap allows tighter page and cell limits than PrintSettings defaults.
 	const maxPages = 10_000;
 	const maxCells = 1_000_000;
@@ -42,22 +44,23 @@
 		return { ...counts, overPages, overCells, overHeaders, blocked };
 	}
 
+	const en = {
+		title: 'Excel print area for PDF',
+		unavailable: 'Print area check unavailable. Please wait for a new check before exporting.',
+		clear: 'The print area is within the PDF limits.',
+		blocked: 'PDF export blocked.',
+		overPages: 'Too many pages. Please reduce the print area or adjust the scaling.',
+		overCells: 'Too many cells. Please reduce the print area or repeat fewer rows and columns.',
+		overHeaders: 'Please reduce the number of repeated rows or columns to the limits shown below.',
+		external: 'External sheets refused', localOnly: 'Please select a print area in this workbook.',
+		pages: 'Pages', cells: 'Cells across all pages', limit: 'Limit',
+		rows: 'Repeated rows per page', columns: 'Repeated columns per page',
+		hint: 'These estimates include hidden and blank cells and repeated headers on each page.',
+		recheck: 'Check print area again', pending: 'Checking the print area…',
+		failed: 'Could not check the print area. Please try again before exporting.'
+	};
 	const copy = {
-		en: {
-			title: 'Excel print area for PDF',
-			unavailable: 'Print area check unavailable. Please wait for a new check before exporting.',
-			clear: 'The print area is within the PDF limits.',
-			blocked: 'PDF export blocked.',
-			overPages: 'Too many pages. Please reduce the print area or adjust the scaling.',
-			overCells: 'Too many cells. Please reduce the print area or repeat fewer rows and columns.',
-			overHeaders: 'Please reduce the number of repeated rows or columns to the limits shown below.',
-			external: 'External sheets refused', localOnly: 'Please select a print area in this workbook.',
-			pages: 'Pages', cells: 'Cells across all pages', limit: 'Limit',
-			rows: 'Repeated rows per page', columns: 'Repeated columns per page',
-			hint: 'These estimates include hidden and blank cells and repeated headers on each page.',
-			recheck: 'Check print area again', pending: 'Checking the print area…',
-			failed: 'Could not check the print area. Please try again before exporting.'
-		},
+		en,
 		zh: {
 			title: 'Excel 导出为 PDF 的打印区域',
 			unavailable: '暂时无法检查打印区域。请您等待重新检查后再导出。',
@@ -88,7 +91,7 @@
 			recheck: 'Druckbereich erneut prüfen', pending: 'Druckbereich wird geprüft…',
 			failed: 'Der Druckbereich konnte nicht geprüft werden. Versuchen Sie es vor dem Export erneut.'
 		}
-	};
+	} satisfies Record<Locale, typeof en>;
 </script>
 
 <script lang="ts">
@@ -207,12 +210,14 @@
 	[role='alert'] p::before, p[role='alert']::before, [role='status']:not(:empty)::before {
 		content: '';
 		display: inline-block;
+		vertical-align: middle;
 		width: var(--badge-dot-size);
 		height: var(--badge-dot-size);
 		margin-inline-end: var(--space-2);
 		border-radius: var(--radius-full);
-		background: var(--warning-solid);
 	}
+	[role='alert'] p::before { background: var(--danger-solid); }
+	p[role='alert']::before { background: var(--warning-solid); }
 	[role='status']:not(:empty)::before { background: var(--info-solid); }
 	ul { padding-inline-start: var(--space-5); }
 	li { margin-block-start: var(--space-1); }
@@ -235,6 +240,10 @@
 		height: auto;
 		white-space: normal;
 		overflow-wrap: anywhere;
+		border-color: var(--border-hover);
+	}
+	.print-budget :global(button.sj-btn:hover:not([aria-disabled='true'])) {
+		border-color: var(--border-active);
 	}
 	.print-budget :global(button.sj-btn[aria-disabled='true']),
 	.print-budget :global(button.sj-btn[aria-disabled='true']:hover),
@@ -253,7 +262,7 @@
 	}
 
 	@media (forced-colors: none) {
-		h2:focus-visible, .print-budget :global(button.sj-btn:focus-visible) {
+		h2:focus, .print-budget :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -269,6 +278,9 @@
 		[role='alert'] p::before, p[role='alert']::before, [role='status']:not(:empty)::before {
 			border: 1px solid CanvasText;
 		}
+		.print-budget :global(button.sj-btn:hover:not([aria-disabled='true'])) {
+			border-color: Highlight;
+		}
 		.print-budget :global(button.sj-btn[aria-disabled='true']),
 		.print-budget :global(button.sj-btn[aria-disabled='true']:hover),
 		.print-budget :global(button.sj-btn[aria-disabled='true']:active) {
@@ -276,7 +288,7 @@
 			border-color: GrayText;
 			color: GrayText;
 		}
-		h2:focus-visible, .print-budget :global(button.sj-btn:focus-visible) {
+		h2:focus, .print-budget :global(button.sj-btn:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;
