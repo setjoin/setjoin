@@ -370,6 +370,22 @@ extent, position bases, offsets in EMUs and alignment when present.
   The original payloads remain untrusted in every output. Native-only status
   grants no permission to open or activate them.
 
+An external relationship can also carry a VBA or ActiveX marker. The
+inventory retains both signals. Legacy VML pictures expose `r:pict` and
+`o:relid` IDs and flag `o:href` as a link. VBA parts and macro
+relationships block all edits regardless of target mode.
+Macro and ActiveX content type declarations also block editing. A quarantined
+shape retains its claim to the drawing name, so a sibling cannot edit it.
+
+Relationship parts must use the exact `_rels` directory and `.rels` suffix.
+The package uses `_rels/.rels`. A source file uses `_rels/<file>.rels` in
+its own directory, including at the package root. Repeated suffixes are
+invalid. Source and target part names compare without regard to ASCII
+case, while relationship IDs remain case-sensitive. Complex field boundaries
+are local to each story, including nested text boxes. Field delimiters in
+deleted text, fallback branches or content controls cannot change the
+surrounding field state.
+
 Pass `ObjectEdit { id, slot, value }` entries to `apply`. The slot indexes
 `values`. A batch replaces distinct ranges in the original main XML with
 escaped strings. Values must be nonempty single-line XML text without edge

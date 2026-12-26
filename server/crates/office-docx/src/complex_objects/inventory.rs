@@ -130,7 +130,11 @@ fn quarantine(n: Node<'_, '_>, object: &Object, context: &parts::Context) -> Opt
                 },
             )
         }
-        Picture | Chart if n.has_attribute((R, "link")) || n.has_attribute("src") => {
+        Picture | Chart
+            if n.has_attribute((R, "link"))
+                || n.has_attribute("src")
+                || n.has_attribute((O, "href")) =>
+        {
             Some(Reason::LinkedResource)
         }
         _ => object
@@ -202,7 +206,13 @@ fn slots<'a>(
             // roxmltree truncates unusually long whitespace around '='.
             let raw = node.document().input_text();
             if attr.value().len() > MAX_VALUE_BYTES
-                || !matches!(raw.as_bytes().get(range.start - 1), Some(b'\'' | b'"'))
+                || !matches!(
+                    range
+                        .start
+                        .checked_sub(1)
+                        .and_then(|i| raw.as_bytes().get(i)),
+                    Some(b'\'' | b'"')
+                )
             {
                 return None;
             }
@@ -245,12 +255,19 @@ pub(super) fn scan(
     let mut drawings = Vec::new();
     let mut parents: Vec<(usize, (ObjectId, bool))> = Vec::new();
     let mut paragraph_count = 0;
-    let mut fields = 0usize;
+    let mut story_fields = vec![(root.range().end, 0usize)];
     for n in root.descendants().filter(Node::is_element) {
         let range = n.range();
         close_finished(&mut paragraphs, range.start);
         close_finished(&mut drawings, range.start);
         close_finished(&mut parents, range.start);
+        close_finished(&mut story_fields, range.start);
+        if n.has_tag_name((W, "txbxContent")) {
+            story_fields.push((range.end, 0));
+        }
+        let (_, fields) = story_fields
+            .last_mut()
+            .ok_or(Invalid("missing field scope"))?;
         if n.has_tag_name((W, "p")) {
             paragraphs.push((
                 range.end,
@@ -259,10 +276,15 @@ pub(super) fn scan(
             paragraph_count += 1;
         } else if n.has_tag_name((WP, "anchor")) || n.has_tag_name((WP, "inline")) {
             drawings.push((range.end, (drawing(n)?, child(n, WP, "docPr"))));
-        } else if n.has_tag_name((W, "fldChar")) {
+        } else if n.has_tag_name((W, "fldChar"))
+            && n.ancestors()
+                .skip(1)
+                .take_while(|p| *p != root && !p.has_tag_name((W, "txbxContent")))
+                .all(transparent)
+        {
             match n.attribute((W, "fldCharType")) {
-                Some("begin") => fields += 1,
-                Some("end") => fields = fields.saturating_sub(1),
+                Some("begin") => *fields += 1,
+                Some("end") => *fields = fields.saturating_sub(1),
                 _ => {}
             }
         }
@@ -295,6 +317,13 @@ pub(super) fn scan(
             if local.next().is_some() {
                 return Err(Invalid("ambiguous shape properties"));
             }
+            // Even a locked shape owns its drawing label. A sibling must
+            // never acquire an editable slot for the same attribute.
+            if let Some(name) = candidate.and_then(|p| p.attribute_node("name")) {
+                if !names.insert(name.range().start) {
+                    return Err(Invalid("shared shape label"));
+                }
+            }
             candidate
         } else {
             None
@@ -307,7 +336,9 @@ pub(super) fn scan(
         object.relationship_id = metadata(
             n.attribute((R, "link"))
                 .or_else(|| n.attribute((R, "id")))
-                .or_else(|| n.attribute((R, "embed"))),
+                .or_else(|| n.attribute((R, "embed")))
+                .or_else(|| n.attribute((R, "pict")))
+                .or_else(|| n.attribute((O, "relid"))),
         )?;
 
         let mut container = false;
@@ -316,12 +347,12 @@ pub(super) fn scan(
             object.reason = reason;
         } else if let Some(reason) = context.blocked {
             object.reason = reason;
-            if reason == Reason::Macro {
+            if matches!(reason, Reason::Macro | Reason::ActiveX) {
                 object.editability = Editability::NativeOnly;
             }
         } else if part != DOCUMENT_PART {
             object.reason = Reason::OtherStory;
-        } else if fields != 0
+        } else if *fields != 0
             || parents.last().is_some_and(|(_, (_, container))| !container)
             || !n.ancestors().any(|p| p.has_tag_name((W, "body")))
             || !n
@@ -343,9 +374,6 @@ pub(super) fn scan(
                 object.editability = Editability::Editable;
                 object.reason = reason;
                 for (range, value) in slots {
-                    if reason == Reason::ShapeName && !names.insert(range.start) {
-                        return Err(Invalid("shared shape label"));
-                    }
                     inventory.slots.insert(
                         (ObjectId(inventory.objects.len()), object.values.len()),
                         range,

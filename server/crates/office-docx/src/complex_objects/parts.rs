@@ -20,7 +20,11 @@ pub(super) struct Context {
 
 impl Context {
     pub fn link_reason(&self, source: &str, id: &str) -> Option<Reason> {
-        match self.links.get(source).and_then(|map| map.get(id)) {
+        match self
+            .links
+            .get(&source.to_ascii_lowercase())
+            .and_then(|map| map.get(id))
+        {
             None => Some(Reason::MissingRelationship),
             Some(None) => Some(Reason::LinkedResource),
             Some(Some(part)) if self.external_sources.contains(part) => {
@@ -41,7 +45,13 @@ impl Context {
         if !root.has_tag_name((PACKAGE_RELS_NS, "Relationships")) {
             return Err(Invalid("relationships root"));
         }
-        let source = part.trim_end_matches(".rels").replace("/_rels/", "/");
+        let (dir, name) =
+            package::relationship_source(part).ok_or(Invalid("relationship part path"))?;
+        let source = if dir.is_empty() {
+            name.to_ascii_lowercase()
+        } else {
+            format!("{dir}/{name}").to_ascii_lowercase()
+        };
         let mut main = false;
         let mut links = BTreeMap::new();
         let mut ids = BTreeSet::new();
@@ -70,29 +80,31 @@ impl Context {
                 && !target.trim().starts_with("//");
             let local = internal
                 .then(|| package::resolve_relationship_target(part, target))
-                .flatten();
+                .flatten()
+                .map(|target| target.to_ascii_lowercase());
             if part == PACKAGE_RELS_PART && ty == package::OFFICE_DOCUMENT_REL {
                 if main || local.as_deref() != Some(DOCUMENT_PART) {
                     return Err(Invalid("main relationship"));
                 }
                 main = true;
             }
-            let lower = ty.to_ascii_lowercase();
-            let marker = if local.is_none() {
-                self.external_sources.insert(source.clone());
-                Some((ObjectKind::ExternalRelationship, Reason::LinkedResource))
-            } else if lower.contains("vba") || lower.contains("macro") {
-                self.blocked = Some(Reason::Macro);
-                Some((ObjectKind::Macro, Reason::Macro))
-            } else if lower.contains("activex") || lower.ends_with("/control") {
-                Some((ObjectKind::ActiveX, Reason::ActiveX))
-            } else {
-                None
-            };
-            if let Some((kind, reason)) = marker {
+            // Target mode and active content are independent quarantine signals.
+            let mut record = |kind, reason| {
                 let mut object = Object::new(part, kind, Editability::NativeOnly, reason);
                 object.relationship_id = Some(id.to_owned());
-                inventory.push(object)?;
+                inventory.push(object)
+            };
+            let lower = ty.to_ascii_lowercase();
+            if lower.contains("vba") || lower.contains("macro") {
+                self.blocked = Some(Reason::Macro);
+                record(ObjectKind::Macro, Reason::Macro)?;
+            }
+            if lower.contains("activex") || lower.ends_with("/control") {
+                record(ObjectKind::ActiveX, Reason::ActiveX)?;
+            }
+            if local.is_none() {
+                self.external_sources.insert(source.clone());
+                record(ObjectKind::ExternalRelationship, Reason::LinkedResource)?;
             }
             if let Some(target) = local.as_ref() {
                 if !names.contains(target) {
@@ -170,12 +182,13 @@ pub(super) fn read(bytes: &[u8]) -> Result<(String, Inventory)> {
     let mut context = Context::default();
     let mut inventory = Inventory::default();
     let mut stories = BTreeMap::new();
-    let mut unique = BTreeSet::new();
+    // Resolve against the complete set, including targets sorted after their links.
+    let unique: BTreeSet<_> = names.iter().map(|name| name.to_ascii_lowercase()).collect();
+    if unique.len() != names.len() {
+        return Err(Invalid("ambiguous part names"));
+    }
     for part in &names {
         let lower = part.to_ascii_lowercase();
-        if !unique.insert(lower.clone()) {
-            return Err(Invalid("ambiguous part names"));
-        }
         if lower == SETTINGS_PART && part != SETTINGS_PART {
             return Err(Invalid("noncanonical settings name"));
         }
@@ -201,20 +214,22 @@ pub(super) fn read(bytes: &[u8]) -> Result<(String, Inventory)> {
             .read_part(&mut archive, part, cap)
             .map_err(ObjectError::Open)?
             .ok_or(Invalid("missing entry"))?;
-        if !inspect {
-            let marker = if lower.contains("/vba") {
+        if !part.ends_with('/') {
+            let marker = if package::vba_part(&lower) {
                 context.blocked = Some(Reason::Macro);
                 Some((ObjectKind::Macro, Reason::Macro))
-            } else if lower.contains("/activex/") {
+            } else if lower.contains("activex") {
                 Some((ObjectKind::ActiveX, Reason::ActiveX))
             } else if lower.starts_with("word/embeddings/") {
                 Some((ObjectKind::EmbeddedObject, Reason::EmbeddedContent))
             } else {
                 None
             };
-            if let Some((kind, reason)) = marker.filter(|_| !part.ends_with('/')) {
+            if let Some((kind, reason)) = marker {
                 inventory.push(Object::new(part, kind, Editability::NativeOnly, reason))?;
             }
+        }
+        if !inspect {
             if lower.starts_with("_xmlsignatures/") {
                 context.blocked.get_or_insert(Reason::ProtectedContext);
             }
@@ -230,14 +245,32 @@ pub(super) fn read(bytes: &[u8]) -> Result<(String, Inventory)> {
         match part.as_str() {
             CONTENT_TYPES_PART => {
                 package::inspect_content_types(&doc, &mut reasons).map_err(ObjectError::Open)?;
-                if doc
+                let mut macros = false;
+                let mut active_x = false;
+                for ty in doc
                     .root_element()
                     .children()
                     .filter_map(|n| n.attribute("ContentType"))
-                    .any(|ty| {
-                        let ty = ty.to_ascii_lowercase();
-                        ty.contains("macroenabled") || ty.contains("vba")
-                    })
+                {
+                    let ty = ty.to_ascii_lowercase();
+                    macros |= ty.contains("macroenabled") || ty.contains("vba");
+                    active_x |= ty.contains("activex");
+                }
+                if active_x {
+                    inventory.push(Object::new(
+                        part,
+                        ObjectKind::ActiveX,
+                        Editability::NativeOnly,
+                        Reason::ActiveX,
+                    ))?;
+                }
+                // The shared policy includes ActiveX in MacroEnabled. Preserve
+                // its specific reason unless a VBA declaration is also present.
+                if macros
+                    || (!active_x
+                        && reasons
+                            .iter()
+                            .any(|r| matches!(r, crate::ReadOnlyReason::MacroEnabled(_))))
                 {
                     context.blocked = Some(Reason::Macro);
                     inventory.push(Object::new(
@@ -246,11 +279,13 @@ pub(super) fn read(bytes: &[u8]) -> Result<(String, Inventory)> {
                         Editability::NativeOnly,
                         Reason::Macro,
                     ))?;
+                } else if active_x {
+                    context.blocked.get_or_insert(Reason::ActiveX);
                 } else if reasons
                     .iter()
                     .any(|r| matches!(r, crate::ReadOnlyReason::UnsupportedContentType(_)))
                 {
-                    context.blocked = Some(Reason::ProtectedContext);
+                    context.blocked.get_or_insert(Reason::ProtectedContext);
                 }
             }
             SETTINGS_PART => {
@@ -259,7 +294,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(String, Inventory)> {
                     context.blocked.get_or_insert(Reason::ProtectedContext);
                 }
             }
-            _ => context.relationships(part, &doc, &names, &mut inventory)?,
+            _ => context.relationships(part, &doc, &unique, &mut inventory)?,
         }
     }
     let xml = stories

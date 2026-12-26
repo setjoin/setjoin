@@ -48,6 +48,10 @@ fn package(body: &str, extras: &[(&str, &[u8])]) -> Vec<u8> {
         parts.retain(|(name, _)| name != part);
         parts.push((part.to_owned(), data.to_vec()));
     }
+    build_package(parts)
+}
+
+fn build_package(parts: Vec<(String, Vec<u8>)>) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default()
         .last_modified_time(DateTime::from_date_and_time(2024, 6, 15, 0, 0, 0).unwrap());
@@ -276,9 +280,18 @@ fn macro_packages_and_editing_restrictions_are_inert() {
         "ms-word.document.macroEnabled.main",
     );
     let macro_link = rels(r#"<Relationship Id="vb" Type="urn:vbaProject" Target="custom.bin"/>"#);
+    let template = support::content_types().replace(
+        "wordprocessingml.document.main",
+        "wordprocessingml.template.main",
+    );
     let settings = support::settings_xml("<w:writeProtection/>");
     for (part, data, reason) in [
         ("[Content_Types].xml", types.as_bytes(), Reason::Macro),
+        (
+            "[Content_Types].xml",
+            template.as_bytes(),
+            Reason::ProtectedContext,
+        ),
         (RELS, macro_link.as_bytes(), Reason::Macro),
         ("word/vbaProject.bin", &b"opaque"[..], Reason::Macro),
         (
@@ -356,6 +369,224 @@ fn refuses(bytes: &[u8]) -> ObjectError {
     let error = ObjectDocument::open(bytes).err().expect("must reject");
     assert!(!error.to_string().is_empty());
     error
+}
+
+#[test]
+fn active_relationships_keep_both_quarantine_and_external_markers() {
+    let links = rels(
+        r#"
+        <Relationship Id="vb" Type="urn:vbaProject" TargetMode="External" Target="macro.bin"/>
+        <Relationship Id="ax" Type="urn:activeX" TargetMode="External" Target="control.bin"/>
+        <Relationship Id="ctl" Type="urn:office/control" Target="file:///inert"/>"#,
+    );
+    let bytes = package(MATH, &[(RELS, links.as_bytes())]);
+    let mut doc = ObjectDocument::open(&bytes).unwrap();
+    for (id, kind, reason) in [
+        ("vb", Macro, Reason::Macro),
+        ("ax", ActiveX, Reason::ActiveX),
+        ("ctl", ActiveX, Reason::ActiveX),
+    ] {
+        for (kind, reason) in [
+            (kind, reason),
+            (ExternalRelationship, Reason::LinkedResource),
+        ] {
+            assert!(
+                doc.objects().iter().any(|o| o.part == RELS
+                    && o.relationship_id.as_deref() == Some(id)
+                    && (o.kind, o.reason, o.editability) == (kind, reason, NativeOnly)),
+                "{id} {kind:?}"
+            );
+        }
+    }
+    let math = find(&doc, Equation).id;
+    assert_eq!(
+        doc.apply(&[edit(math, 0, "blocked")]),
+        Err(ObjectError::Locked(math, Reason::Macro))
+    );
+    assert_eq!(doc.save(), bytes);
+}
+
+#[test]
+fn active_parts_and_content_types_are_classified_independently() {
+    for part in [
+        "vbaProject.bin",
+        "VBAextra.bin",
+        "word/otherVbaData.xml",
+        "custom/oldVBAProject.bin",
+    ] {
+        let bytes = package(MATH, &[(part, b"opaque")]);
+        let doc = ObjectDocument::open(&bytes).unwrap();
+        assert!(doc.objects().iter().any(|o| o.part == part
+            && (o.kind, o.reason, o.editability) == (Macro, Reason::Macro, NativeOnly)));
+        assert_eq!(find(&doc, Equation).reason, Reason::Macro);
+        assert_eq!(doc.save(), bytes);
+    }
+    for part in ["activeX/control1.xml", "word/legacyActiveX.bin"] {
+        let bytes = package(MATH, &[(part, b"opaque")]);
+        let doc = ObjectDocument::open(&bytes).unwrap();
+        assert!(doc.objects().iter().any(|o| o.part == part
+            && (o.kind, o.reason, o.editability) == (ActiveX, Reason::ActiveX, NativeOnly)));
+        assert_eq!(doc.save(), bytes);
+    }
+    let active = r#"<Override PartName="/controls/a.xml" ContentType="application/vnd.ms-office.activeX+xml"/>"#;
+    let vba =
+        r#"<Override PartName="/custom.bin" ContentType="application/vnd.ms-office.vbaProject"/>"#;
+    for extra in ["", vba] {
+        let types =
+            support::content_types().replace("</Types>", &format!("{active}{extra}</Types>"));
+        let bytes = package(MATH, &[("[Content_Types].xml", types.as_bytes())]);
+        let doc = ObjectDocument::open(&bytes).unwrap();
+        assert!(doc.objects().iter().any(|o| o.part == "[Content_Types].xml"
+            && (o.kind, o.reason, o.editability) == (ActiveX, Reason::ActiveX, NativeOnly)));
+        let equation = find(&doc, Equation);
+        assert_eq!(equation.editability, NativeOnly);
+        if !extra.is_empty() {
+            assert!(doc.objects().iter().any(|o| o.kind == Macro));
+            assert_eq!(equation.reason, Reason::Macro);
+        } else {
+            assert_eq!(equation.reason, Reason::ActiveX);
+        }
+        assert_eq!(doc.save(), bytes);
+    }
+}
+
+#[test]
+fn reject_non_opc_relationship_paths_without_a_canonical_twin() {
+    for path in [
+        "word/charts/_RELS/chart1.xml.rels",
+        "word/document.xml.rels",
+        "word/_rels/document.xml.rels.rels",
+        "word/_rels/document.xml.RELS",
+        "_rels/custom.RELS.rels",
+        "word/_rels/.rels",
+        "_rels/sub/custom.xml.rels",
+        "word/_rels/sub/document.xml.rels",
+        "word//_rels/doc.xml.rels",
+    ] {
+        let mut parts = support::base_parts();
+        parts.retain(|(name, _)| name != RELS);
+        parts.push((MAIN.into(), xml(MATH).into_bytes()));
+        parts.push((path.into(), support::document_rels().into_bytes()));
+        assert!(
+            matches!(refuses(&build_package(parts)), ObjectError::Invalid(_)),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn source_keys_fold_case_but_relationship_ids_do_not() {
+    let links = rels(
+        r#"<Relationship Id="chart" Type="urn:chart" Target="charts/CHART1.xml"/>
+        <Relationship Id="custom" Type="urn:chart" Target="../Custom.XML"/>"#,
+    );
+    let external = rels(
+        r#"<Relationship Id="e" Type="urn:activeX" TargetMode="External" Target="external.xml"/>"#,
+    );
+    let mut parts = support::base_parts();
+    parts.retain(|(name, _)| name != RELS);
+    parts.push((
+        MAIN.into(),
+        xml(r#"<c:chart r:id="chart"/><c:chart r:id="custom"/><c:chart r:id="Chart"/>"#)
+            .into_bytes(),
+    ));
+    parts.push(("WORD/_rels/Document.xml.rels".into(), links.into_bytes()));
+    for (name, path) in [
+        (
+            "word/charts/chart1.xml",
+            "Word/Charts/_rels/Chart1.xml.rels",
+        ),
+        ("custom.xml", "_rels/custom.xml.rels"),
+    ] {
+        parts.push((name.into(), b"<opaque/>".to_vec()));
+        parts.push((path.into(), external.as_bytes().to_vec()));
+    }
+    let bytes = build_package(parts);
+    let doc = ObjectDocument::open(&bytes).unwrap();
+    let reasons: Vec<_> = doc
+        .objects()
+        .iter()
+        .filter(|o| o.kind == Chart)
+        .map(|o| o.reason)
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            Reason::LinkedResource,
+            Reason::LinkedResource,
+            Reason::MissingRelationship
+        ]
+    );
+    assert_eq!(doc.save(), bytes);
+}
+
+#[test]
+fn hidden_and_nested_field_delimiters_cannot_change_body_fields() {
+    let begin = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
+    let end = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+    for tag in ["w:del", "mc:Fallback", "w:sdt", "w:txbxContent"] {
+        let prefix = format!("{begin}<{tag}>{end}</{tag}>{MATH}{end}<{tag}>{begin}</{tag}>");
+        let body = format!("{prefix}{MATH}");
+        let mut doc = open(&body);
+        let mut equations = doc.objects().iter().filter(|o| o.kind == Equation);
+        let locked = equations.next().unwrap();
+        let free = equations.next().unwrap();
+        assert_eq!(
+            (locked.editability, locked.reason),
+            (PreservedReadOnly, Reason::ProtectedContext),
+            "{tag}"
+        );
+        assert_eq!(free.editability, Editable, "{tag}");
+        let (locked, free) = (locked.id, free.id);
+        assert_eq!(
+            doc.apply(&[edit(locked, 0, "no")]),
+            Err(ObjectError::Locked(locked, Reason::ProtectedContext))
+        );
+        doc.apply(&[edit(free, 0, "yes")]).unwrap();
+        assert_eq!(
+            support::document_text(&doc.save()),
+            xml(&format!("{prefix}{}", MATH.replace(">x<", ">yes<")))
+        );
+    }
+}
+
+#[test]
+fn legacy_picture_links_are_inert() {
+    let links = rels(
+        r#"<Relationship Id="remote" Type="image" TargetMode="External" Target="image.png"/>"#,
+    );
+    let bytes = package(
+        r#"<v:imagedata o:href="file:///inert"/><v:imagedata r:pict="remote"/><v:imagedata o:relid="remote"/>"#,
+        &[(RELS, links.as_bytes())],
+    );
+    let doc = ObjectDocument::open(&bytes).unwrap();
+    let pictures: Vec<_> = doc.objects().iter().filter(|o| o.kind == Picture).collect();
+    assert_eq!(pictures.len(), 3);
+    for (picture, id) in pictures.iter().zip([None, Some("remote"), Some("remote")]) {
+        assert_eq!(
+            (
+                picture.reason,
+                picture.editability,
+                picture.relationship_id.as_deref()
+            ),
+            (Reason::LinkedResource, NativeOnly, id)
+        );
+    }
+    assert_eq!(doc.save(), bytes);
+}
+
+#[test]
+fn a_quarantined_shape_retains_its_label_in_either_sibling_order() {
+    for siblings in [
+        "<wps:wsp macro='inert'/><wps:wsp/>",
+        "<wps:wsp/><wps:wsp macro='inert'/>",
+    ] {
+        let body = format!("<wp:inline><wp:docPr id='4' name='locked'/>{siblings}</wp:inline>");
+        assert_eq!(
+            refuses(&package(&body, &[])),
+            ObjectError::Invalid("shared shape label")
+        );
+    }
 }
 
 #[test]

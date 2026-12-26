@@ -142,17 +142,19 @@ fn is_allowed_entry(name: &str) -> bool {
     name.ends_with('/') && ALLOWED_PARTS.iter().any(|part| part.starts_with(name))
 }
 
+pub(crate) fn vba_part(lower: &str) -> bool {
+    lower.contains("vbaproject")
+        || lower.contains("vbadata")
+        || lower.contains("/vba")
+        || lower.starts_with("vba")
+}
+
 fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
     if is_allowed_entry(name) {
         return None;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("vbaproject")
-        || lower.contains("vbadata")
-        || lower.contains("activex")
-        || lower.contains("/vba")
-        || lower.starts_with("vba")
-    {
+    if vba_part(&lower) || lower.contains("activex") {
         return Some(ReadOnlyReason::MacroEnabled(name.to_string()));
     }
     Some(ReadOnlyReason::UnsupportedPart(name.to_string()))
@@ -577,17 +579,42 @@ fn inspect_relationships(
     Ok(())
 }
 
+/// An OPC relationship part names its source directory and file. Only the
+/// package itself has an empty source filename.
+pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
+    if part == PACKAGE_RELS_PART {
+        return Some(("", ""));
+    }
+    let (dir, file) = if let Some(file) = part.strip_prefix("_rels/") {
+        ("", file)
+    } else {
+        let (dir, file) = part.rsplit_once("/_rels/")?;
+        if dir
+            .split('/')
+            .any(|s| s.is_empty() || s.eq_ignore_ascii_case("_rels"))
+        {
+            return None;
+        }
+        (dir, file)
+    };
+    let name = file.strip_suffix(".rels")?;
+    if name.is_empty() || name.contains('/') || name.to_ascii_lowercase().ends_with(".rels") {
+        return None;
+    }
+    Some((dir, name))
+}
+
 pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+    let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
     if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {
         stripped.to_string()
-    } else if rels_part == PACKAGE_RELS_PART {
-        target.trim_start_matches("./").to_string()
+    } else if base.is_empty() {
+        target.to_string()
     } else {
-        let base = rels_part.split("/_rels/").next()?;
         format!("{base}/{target}")
     };
     let mut components: Vec<&str> = Vec::new();
@@ -681,7 +708,25 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    use super::{DecompressionBudget, OpenError};
+    use super::{resolve_relationship_target, DecompressionBudget, OpenError};
+
+    #[test]
+    fn relationship_targets_use_the_source_directory() {
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "media/a.png").as_deref(),
+            Some("media/a.png")
+        );
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "../a"),
+            None
+        );
+        for target in ["media/a.png", "/media/a.png"] {
+            assert_eq!(
+                resolve_relationship_target("word/document.xml.rels", target),
+                None
+            );
+        }
+    }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());
