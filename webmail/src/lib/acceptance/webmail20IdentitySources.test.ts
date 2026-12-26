@@ -206,6 +206,15 @@ describe('W20 T43/T44 lists and source review', () => {
 		expect(identityList('sources', '', 0, true, false)).toMatchObject({ canAdd: false, showSetup: false });
 	});
 
+	it('treats invalid loaded counts as incomplete and accepts the largest safe count', () => {
+		for (const loaded of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(identityList('sources', '', loaded, true, true)).toMatchObject({
+				status: 'incomplete', showSetup: false
+			});
+		}
+		expect(identityList('sources', '', Number.MAX_SAFE_INTEGER, false, true).status).toBe('rows');
+	});
+
 	const document = {
 		apiVersion: 'setjoin.io/v1', kind: 'IdentitySource',
 		metadata: { sourceKey: 'east', displayName: 'Eastern directory' }, spec: { type: 'ldap' }
@@ -229,10 +238,22 @@ describe('W20 T43/T44 lists and source review', () => {
 		expect(sourcePlanReview(restored, { ...plan, request: restored }, reason, true).canSave).toBe(true);
 		expect(sourcePlanReview(editor, plan, reason, false).canSave).toBe(false);
 		expect(sourcePlanReview(editor, plan, ' ', true).canSave).toBe(false);
-		for (const wrong of [null, { ...plan, sourceKey: 'west' }, { ...plan, currentGeneration: '' }]) {
+		for (const wrong of [null, { ...plan, sourceKey: 'west' }]) {
 			expect(sourcePlanReview(editor, wrong, reason, true).canSave).toBe(false);
 		}
 		expect(Object.isFrozen(editor)).toBe(true);
+	});
+
+	it('normalizes blank generations to null and only allows creation without a generation', () => {
+		for (const currentGeneration of ['', '  ']) {
+			const update = { ...plan, currentGeneration };
+			expect(sourcePlanReview(editor, update, 'Update', true)).toEqual({
+				current: false, canSave: false, generation: null
+			});
+			expect(sourcePlanReview(editor, { ...update, create: true }, 'Create', true)).toEqual({
+				current: true, canSave: true, generation: null
+			});
+		}
 	});
 
 	it('retains invalid document text and identifies the correction without restoring an old plan', () => {
@@ -319,6 +340,22 @@ describe('W20 T44 transition preview and browser handoff', () => {
 		expect(transitionReview(request, { ...preview }, handoff, true, now)).toBe('verification-required');
 		expect(transitionReview(request, preview, handoff, true, Date.parse(preview.previewExpiresAt)))
 			.toBe('preview-required');
+	});
+
+	it('requires a valid UTC timestamp for both preview and handoff expiry', () => {
+		for (const expiresAt of [
+			'2024-06-16', '2024-06-16T11:00:00', '2024-06-16T11:00:00+00:00',
+			'2024-06-16 11:00:00Z', '2024-06-16T11:00Z', '2024-06-16T24:00:00Z',
+			'2025-02-29T11:00:00Z', '2024-06-16T11:60:00Z'
+		]) {
+			const invalid = { ...preview, previewExpiresAt: expiresAt };
+			expect(transitionReview(request, invalid, 'pending', true, now)).toBe('preview-required');
+			expect(transitionReview(request, preview, { ...handoff, expiresAt }, true, now))
+				.toBe('verification-required');
+		}
+		const fresh = { ...preview, previewExpiresAt: '2028-02-29T11:00:00.123456Z' };
+		const verified = { ...handoff, preview: fresh, expiresAt: '2024-06-15T10:00:00.001Z' };
+		expect(transitionReview(request, fresh, verified, true, now)).toBe('reviewed');
 	});
 
 	it('requires completed, fresh verification and a matching live recheck after return', () => {

@@ -107,7 +107,7 @@ function blocked(reason: Blocker, seq: number | null = null, referenceId: string
 }
 
 function present(id: string): boolean {
-	return typeof id === 'string' && id.length > 0 && id === id.trim();
+	return typeof id === 'string' && id.length > 0 && id === id.trim() && !/\p{Cc}/u.test(id);
 }
 
 function matches(lock: Snapshot, snapshot: Snapshot): boolean {
@@ -158,6 +158,7 @@ function checkChanges(batch: TeamBatchScenario, writers: ReadonlyMap<string, Wri
 		const row = results.get(seq);
 		if (!row || !Number.isSafeInteger(seq) || seq <= 0 || seq > locked.throughSeq
 			|| !writers.has(writerId) || ![channelId, messageId, authorId, membershipWindowId].every(present)
+			|| (operation !== 'create' && operation !== 'edit' && operation !== 'delete')
 			|| row.writerId !== writerId || row.operation !== operation || row.channelId !== channelId
 			|| row.messageId !== messageId || row.authorId !== authorId
 			|| row.membershipWindowId !== membershipWindowId) return blocked('change-mismatch', seq);

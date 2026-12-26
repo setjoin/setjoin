@@ -1,6 +1,11 @@
 // H10 synthetic rehearsal only. One run identifies one isolated source/target pair.
 import { canonicalStableId, isSafeWindowsSegment } from '../drive/sync/rootSelection';
 
+export const FILE_POST_CUTOVER_DELTA_POSTURE = Object.freeze({
+	enabledByDefault: false,
+	liveVerification: 'pending',
+} as const);
+
 export interface FileScope {
 	readonly runId: string;
 	readonly fileId: string;

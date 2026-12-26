@@ -113,7 +113,7 @@ export function assessDirectoryRead(
 		if (query.trim()) return Object.freeze({ ...context, state: 'no-match', next: 'clear-search' } as const);
 		return Object.freeze({ ...context, state: 'empty' } as const);
 	}
-	return Object.freeze({ ...context, state: 'ready', first: offset + 1, last: offset + reply.rows.length,
+	return Object.freeze({ ...context, state: 'ready', first: offset + 1, last: offset + rows.length,
 		rows: Object.freeze(rows) } as const);
 }
 
@@ -316,7 +316,8 @@ export function assessPolicyPreview(
 	if (policy.dirty || !sameIdentity(operator, preview) || preview.id !== policy.id
 		|| preview.userId !== sample.id || preview.mailboxId !== sample.mailboxId
 		|| !policy.updatedAt.trim() || preview.updatedAt !== policy.updatedAt
-		|| preview.template !== policy.template || preview.conditions !== policy.conditions) {
+		|| preview.template !== policy.template || preview.conditions !== policy.conditions
+		|| !preview.primary.trim()) {
 		return Object.freeze({ state: 'preview-stale' } as const);
 	}
 	return Object.freeze({ state: 'ready', policyId: policy.id, updatedAt: policy.updatedAt,

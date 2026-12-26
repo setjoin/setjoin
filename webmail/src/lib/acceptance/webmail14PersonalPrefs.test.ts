@@ -183,6 +183,19 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 		expect(submit(forever).pending?.submitted).toEqual(review(forever));
 	});
 
+	it('skips saves when review clears the only changes to inactive dates', () => {
+		const indefinite: AutoReply = { ...reply, duration: 'indefinite', start: '', end: '' };
+		const disabled: Delegation = { ...delegation, enabled: false, delegate: null, start: '', end: '' };
+		for (const form of [
+			edit(loaded(indefinite), { ...indefinite, start: reply.start, end: reply.end }),
+			edit(loaded(disabled), { ...disabled, start: delegation.start, end: delegation.end })
+		]) {
+			expect(dirty(form)).toBe(true);
+			expect(review(form)).toEqual(form.baseline);
+			expect(submit(form)).toBe(form);
+		}
+	});
+
 	for (const [initial, sent, later] of [
 		[delegation, { ...delegation, end: '2024-06-17T09:00' }, { ...delegation, end: '2024-06-18T09:00' }],
 		[reply, { ...reply, internal: 'Submitted' }, { ...reply, internal: 'New draft' }],
@@ -213,6 +226,18 @@ describe('W14 T29 and T33 — reviewed versions and mailbox isolation', () => {
 });
 
 describe('W14 T33 — independent device, account and privacy state', () => {
+	it('accepts empty DND times and requires HH:MM for each populated field', () => {
+		expect(invalidFields({ ...prefs, dndStart: '', dndEnd: '00:00' })).toEqual([]);
+		expect(invalidFields({ ...prefs, dndStart: '23:59', dndEnd: '' })).toEqual([]);
+		expect(invalidFields({ ...prefs, dndStart: '9:00' })).toEqual(['dndStart']);
+		expect(invalidFields({ ...prefs, dndEnd: '07:00:00' })).toEqual(['dndEnd']);
+		const invalid = { ...prefs, dndStart: '24:00', dndEnd: '12:60' };
+		expect(invalidFields(invalid)).toEqual(['dndStart', 'dndEnd']);
+		expect(loaded(invalid).status).toBe('read-failed');
+		const edited = edit(loaded(prefs), invalid);
+		expect(submit(edited)).toBe(edited);
+	});
+
 	it('uses entry defaults only for a successful empty read and scopes undo to one discard', () => {
 		const read = openForm('box-a', 'notifications');
 		const first = finishRead(read, read, 'absent');

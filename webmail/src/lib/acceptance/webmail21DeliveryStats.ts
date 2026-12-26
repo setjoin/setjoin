@@ -133,6 +133,7 @@ export function domainForm(
 
 export function confirmedDomain(form: ReturnType<typeof domainForm>, savedId: number, read: Read<DomainRow>) {
 	return !form.nameProblem && form.bytes !== null && read.state === 'verified'
+		&& Number.isSafeInteger(savedId) && savedId > 0
 		&& (form.editingId === null || form.editingId === savedId) && read.data.id === savedId
 		&& canonicalDomainName(read.data.name) === form.name && read.data.maxMessageBytes === form.bytes;
 }
@@ -201,8 +202,12 @@ function checkedTotal(days: readonly VolumeDay[], category: (typeof volume)[numb
 	let complete = true;
 	for (const day of days) {
 		const value = count(day[category]);
-		if (value === null) complete = false;
-		else sum += value;
+		if (value === null) {
+			complete = false;
+			continue;
+		}
+		sum += value;
+		if (!Number.isSafeInteger(sum)) return metric({ state: 'unverified' });
 	}
 	const reported = count(total);
 	if (reported === null || reported < sum || (complete && reported !== sum)) {
