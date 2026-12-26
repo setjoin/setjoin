@@ -163,6 +163,7 @@ pub mod macro_activex_guard;
 pub mod mail_merge;
 pub mod mail_merge_eval;
 pub mod mail_merge_sanitizer;
+pub mod media_embed_budget_guard;
 mod model;
 pub mod numbering_depth_cap;
 pub mod numbering_list_plan;
