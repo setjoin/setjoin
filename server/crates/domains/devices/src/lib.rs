@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 pub mod activesync_cert_pinning;
 pub mod client_version_policy;
+pub mod eas_app_allowlist_guard;
 pub mod eas_attach_policy;
 pub mod eas_cert_enroll_guard;
 pub mod eas_policykey_guard;

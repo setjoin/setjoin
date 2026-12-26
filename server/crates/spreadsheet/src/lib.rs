@@ -108,6 +108,7 @@ pub mod cond_fmt_budget;
 pub mod conditional_format;
 pub mod data_model;
 pub mod data_validation_eval;
+pub mod data_validation_guard;
 mod date;
 mod error;
 mod eval;

@@ -175,7 +175,11 @@ pub fn check_pack_deltas(
         if object.scope != scope {
             return Err(DeltaError::InvalidScope);
         }
-        if std::mem::discriminant(&object.oid) != format {
+        if std::mem::discriminant(&object.oid) != format
+            || object
+                .delta
+                .is_some_and(|delta| std::mem::discriminant(&delta.base) != format)
+        {
             return Err(DeltaError::MixedObjectFormats);
         }
         compressed = compressed
@@ -361,6 +365,23 @@ mod tests {
             check(&[base, delta(2, 1, 1, 20), delta(3, 2, 10, 2)]),
             Err(BaseSizeMismatch)
         );
+    }
+
+    #[test]
+    fn mismatched_base_format_is_distinct_from_a_missing_base() {
+        let sha1 = ObjectId::Sha1([1; 20]);
+        for (oid, base) in [(id(2), sha1), (sha1, id(2))] {
+            let object = PackObject {
+                oid,
+                delta: Some(Delta {
+                    base,
+                    base_bytes: 1,
+                    result_bytes: 2,
+                }),
+                ..whole(2, 20, 10)
+            };
+            assert_eq!(check(&[object]), Err(MixedObjectFormats));
+        }
     }
 
     #[test]

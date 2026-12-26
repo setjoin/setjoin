@@ -17,6 +17,7 @@ const notified: MailTransportRuleDlpHit = {
 	id: 'opaque-44', policyName: 'Contracts', matchCount: 1, confidence: 'low', action: 'notify'
 };
 const report = { hits: [held, blocked, notified] };
+const css = source.split('<style>')[1].split('</style>')[0];
 
 afterEach(() => {
 	cleanup();
@@ -26,7 +27,10 @@ afterEach(() => {
 describe('Transport rule DLP reports', () => {
 	it('pairs the three action badges with their policy, match count and confidence', () => {
 		render(Panel, { props: { report } });
-		const panel = within(screen.getByRole('region', { name: 'Transport rule DLP hits' }));
+		const region = screen.getByRole('region', { name: 'Transport rule DLP hits' });
+		expect(region).toHaveClass('panel');
+		expect(region).not.toHaveClass('card');
+		const panel = within(region);
 		expect(panel.getByText(/Matched content is hidden/)).toBeVisible();
 		const rows = panel.getAllByRole('listitem');
 		expect(rows).toHaveLength(3);
@@ -67,6 +71,13 @@ describe('Transport rule DLP reports', () => {
 
 	it('withdraws stale results on null and distinguishes a valid empty report', async () => {
 		const view = render(Panel, { props: { report, onReviewQuarantine: vi.fn() } });
+		const style = document.createElement('style');
+		style.textContent = css;
+		view.container.append(style);
+		const status = screen.getByRole('status');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		expect(status).toBeEmptyDOMElement();
+		expect(status).toBeVisible();
 		const button = screen.getByRole('button');
 		button.focus();
 		await view.rerender({ report: null });
@@ -74,9 +85,16 @@ describe('Transport rule DLP reports', () => {
 		expect(screen.getByRole('heading')).toHaveFocus();
 		expect(screen.queryByRole('list')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toBeEmptyDOMElement();
 		await view.rerender({ report: { hits: [] } });
-		expect(screen.getByRole('status')).toHaveTextContent('No DLP policies matched.');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent('No DLP policies matched.');
 		expect(screen.queryByRole('alert')).toBeNull();
+		await view.rerender({ report });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toBeEmptyDOMElement();
+		expect(status).toBeVisible();
 	});
 
 	it.each([
@@ -130,6 +148,20 @@ describe('Transport rule DLP reports', () => {
 });
 
 describe('Quarantine review', () => {
+	it('forgets a removed action even if its blur handler never runs', async () => {
+		const { container, rerender } = render(Panel, { props: { report, onReviewQuarantine: vi.fn() } });
+		const outside = document.createElement('button');
+		container.append(outside);
+		const action = screen.getByRole('button', { name: 'Review quarantine Payroll' });
+		action.addEventListener('blur', event => event.stopImmediatePropagation(), { capture: true });
+		action.focus();
+		await rerender({ report: null });
+		expect(screen.getByRole('heading')).toHaveFocus();
+		outside.focus();
+		await rerender({ report: { hits: [blocked] } });
+		expect(outside).toHaveFocus();
+	});
+
 	it('keeps review failures local and follows the focused policy when the report changes', async () => {
 		const second = { ...held, id: 'second', policyName: 'Planning' };
 		const onReviewQuarantine = vi.fn((id: string) => {
@@ -156,19 +188,24 @@ describe('Quarantine review', () => {
 		const onReviewQuarantine = vi.fn(() => request);
 		const view = render(Panel, { props: { report, onReviewQuarantine } });
 		const button = screen.getByRole('button');
+		const status = screen.getByRole('status');
 		expect(button).toHaveAttribute('type', 'button');
 		button.focus();
 		await fireEvent.click(button);
 		expect(button).toHaveFocus();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
-		expect(screen.getByRole('status')).toHaveTextContent('Opening quarantine');
+		expect(button).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent('Opening quarantine');
 		await view.rerender({ report: { hits: [{ ...held }] } });
 		await fireEvent.click(button);
 		expect(onReviewQuarantine.mock.calls).toEqual([[held.id]]);
 		finish();
 		await waitFor(() => expect(button).toHaveAttribute('aria-disabled', 'false'));
 		expect(button).toHaveFocus();
-		expect(screen.queryByRole('status')).toBeNull();
+		expect(button).toHaveAttribute('aria-busy', 'false');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toBeEmptyDOMElement();
 	});
 
 	it.each(['report withdrawal', 'handler swap'])('retires a pending review on %s, even for a reused ID', async change => {
@@ -189,7 +226,7 @@ describe('Quarantine review', () => {
 		}
 		const button = screen.getByRole('button');
 		expect(button).toHaveAttribute('aria-disabled', 'false');
-		expect(screen.queryByRole('status')).toBeNull();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
 		await fireEvent.click(button);
 		expect(review).toHaveBeenLastCalledWith(held.id);
 		first.reject(new Error('retired review'));
@@ -219,7 +256,7 @@ describe('Quarantine review', () => {
 		await fireEvent.click(button);
 		await view.rerender({ report: { hits: [{ ...held, matchCount: 9 }] } });
 		reject(reason);
-		await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+		await waitFor(() => expect(screen.getByRole('status')).toBeEmptyDOMElement());
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.getByText('9')).toBeVisible();
 		expect(button).toHaveFocus();
@@ -229,18 +266,39 @@ describe('Quarantine review', () => {
 	});
 
 	it('wraps controls, sizes both touch dimensions and uses system colors for high contrast', () => {
-		const css = source.split('<style>')[1].split('</style>')[0];
-		const [base, media] = css.split('@media (pointer: coarse), (max-width: 767px)');
-		const [touch, focus] = media.split('@media (forced-colors: none)');
-		const [normal, forced] = focus.split('@media (forced-colors: active)');
-		expect(base).toMatch(/\.review :global\(button\)\s*\{[^}]*height: auto;\s*white-space: normal;/);
-		expect(touch).toContain('min-width: var(--touch-target-min)');
-		expect(touch).toContain('min-height: var(--touch-target-min)');
-		expect(normal).toContain('button:focus-visible');
-		expect(normal).toMatch(/outline: none;\s*box-shadow: var\(--focus-ring\);/);
-		expect(normal).not.toContain('outline-offset');
-		expect(forced).toContain('ButtonBorder');
-		expect(forced).toContain('GrayText');
-		expect(forced).toMatch(/button:focus-visible[^}]*outline: 2px solid CanvasText;[^}]*box-shadow: none;/);
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(css);
+		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
+		function style(selector: string, condition?: string) {
+			const rules = condition ? media.find(rule => rule.conditionText === condition)?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		const button = '.review :global(button)';
+		const forced = '(forced-colors: active)';
+		expect(style('.panel')).toMatchObject({
+			background: 'var(--surface-card)', border: '1px solid var(--border-default)',
+			borderRadius: 'var(--radius-md)', padding: 'var(--space-5)'
+		});
+		expect(style(button)).toMatchObject({ height: 'auto', whiteSpace: 'normal' });
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		for (const selector of ['h2:focus-visible', '.review :global(button:focus-visible)']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, '(forced-colors: none)')).toMatchObject({
+				outline: 'none', boxShadow: 'var(--focus-ring)'
+			});
+			expect(style(selector, forced)).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		for (const selector of ['.panel', button]) {
+			expect(style(selector, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
+			expect(style(selector, forced)?.boxShadow).toBe('none');
+		}
+		const disabled = style('.review :global(button[aria-disabled="true"])', forced);
+		expect(disabled?.color).toMatch(/^GrayText$/i);
+		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
 	});
 });

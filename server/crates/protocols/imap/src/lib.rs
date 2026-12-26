@@ -3,6 +3,7 @@
 //! scoped principal and selected mailbox.
 pub mod acl_rights_matrix;
 mod append;
+pub mod appendlimit_guard;
 mod auth;
 pub mod compress_deflate_budget;
 pub mod condstore_sync_guard;

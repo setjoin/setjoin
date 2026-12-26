@@ -119,7 +119,7 @@ impl LivePolicy<'_> {
         use Denial::*;
 
         if !(1..=MAX_HOPS).contains(&self.max_hops)
-            || self.internal_domains.len() > MAX_DOMAINS
+            || !(1..=MAX_DOMAINS).contains(&self.internal_domains.len())
             || self.approved_domains.len() > MAX_DOMAINS
             || !self
                 .internal_domains
@@ -321,6 +321,15 @@ mod tests {
         ] {
             assert_eq!(check(to(destination), POLICY), Err(DomainNotApproved));
         }
+    }
+
+    #[test]
+    fn empty_internal_domains_invalidate_the_policy_before_source_checks() {
+        let policy = LivePolicy {
+            internal_domains: &[],
+            ..POLICY
+        };
+        assert_eq!(check(REQUEST, policy), Err(InvalidPolicy));
     }
 
     #[test]
