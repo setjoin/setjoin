@@ -23,6 +23,7 @@ pub mod dmarc_rua_parser;
 pub mod exchange_smime_facade;
 pub mod http;
 pub mod mtasts_cache_guard;
+pub mod phish_url_rewrite_guard;
 pub mod quarantine;
 pub mod quarantine_ttl_guard;
 pub mod queue;
