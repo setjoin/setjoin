@@ -1277,6 +1277,21 @@ Lab status stays pending even when all observations match. Live server capture,
 review UI, two real Windows devices and an approved isolated OneDrive comparison
 with pinned builds, event order and reviewer findings remain pending.
 
+### Single file batch freeze and cutover (H08, #1154)
+
+The [Stage 0 model](src/lib/migration/fileBatchFreezeCutover.ts) and
+[tests](src/lib/migration/fileBatchFreezeCutover.test.ts) use pure TypeScript
+and synthetic evidence only. File migration stays default OFF and requires
+separate approval from mail migration. Both sides stay read-only during review.
+Old client, offline or browser writes pause the batch. An unreliable delta
+requires a complete full scan. Only matching approved files, version histories
+and grants can switch together. Retained files need approved read-only locations.
+
+Cancellation keeps source authority. After handoff the model rejects stale
+writes and permits rollback only at unchanged, fenced snapshot revisions.
+Live server enforcement and snapshot retention, admin UI, device replay and
+an approved isolated OneDrive comparison remain unverified.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
