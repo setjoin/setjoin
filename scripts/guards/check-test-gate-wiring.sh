@@ -309,8 +309,10 @@ if [[ "${1:-}" == "--self-test" ]]; then
   browser_mutant "$BROWSER_WORKFLOW" '/if: always()/d'
   for source in "$PR_WORKFLOW" "$BROWSER_WORKFLOW"; do
     browser_mutant "$source" 's/persist-credentials: false/persist-credentials: true/'
-    browser_mutant "$source" '/^  browser-complete:$/a\    if: false'
-    browser_mutant "$source" '/^  browser-complete:$/a\    continue-on-error: true'
+    browser_mutant "$source" '/^  browser-complete:$/a\
+    if: false'
+    browser_mutant "$source" '/^  browser-complete:$/a\
+    continue-on-error: true'
   done
   for required in "${client_commands[@]}"; do
     # Retain the literal in a different job. Downgrade strict mode in place.
