@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { stubFetchRoutes } from '$lib/test-utils';
 import { tick } from 'svelte';
-import { t } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import type { emailSubmissionSet, MailWriteResult } from '$lib/jmap/offline-client';
 import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
 import { readFileSync } from 'node:fs';
@@ -3152,6 +3152,170 @@ describe('ComposeScreen — plain-text-only send (Task 7)', () => {
 			expect(msg).toBeDefined();
 			expect(msg!.bodyValues?.html).toBeUndefined();
 			expect(msg!.bodyValues?.text).toBeDefined();
+		});
+	});
+});
+
+describe('ComposeScreen — organization templates', () => {
+	const title = 'Organization templates';
+	const member = {
+		branding: { name: 'Example & Co', logoUrl: 'https://remote.test/logo' },
+		effectiveCapabilities: { apps: { mail: true }, features: {} },
+	};
+	const followUp = 'Next steps\nThank you for your time today.\n' +
+		'Please send us any corrections to the meeting notes.\nBest regards,\nExample & Co';
+
+	beforeEach(() => {
+		closeCompose();
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', 'true');
+		jmapSession.set(member as never);
+		emailSetMock.mockClear();
+		emailSubmissionSetMock.mockClear();
+		vi.stubGlobal('fetch', vi.fn(async (url: string) => ({
+			ok: true, status: 200, text: async () => '',
+			json: async () => url === '/api/settings/signatures-list' ? [] : { delegates: [], email: 'me@corp.test' },
+		})));
+	});
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		vi.unstubAllGlobals();
+		jmapSession.set(null);
+		setLocale('en');
+	});
+
+	async function openPicker() {
+		const trigger = await screen.findByRole('button', { name: title });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		return screen.getByRole('dialog', { name: title });
+	}
+
+	it('hides the picker without rollout, member status or mail access', async () => {
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', undefined);
+		openCompose();
+		render(ComposeScreen);
+		await waitFor(() => expect(document.querySelector('.ProseMirror')).toBeTruthy());
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+		vi.stubEnv('VITE_ORG_MAIL_TEMPLATES', 'true');
+		jmapSession.set({ ...member, isGuest: true } as never);
+		await tick();
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+		jmapSession.set({ effectiveCapabilities: { apps: {}, features: {} } } as never);
+		await tick();
+		expect(screen.queryByRole('button', { name: title })).toBeNull();
+	});
+
+	it('traps keyboard focus, previews both formats and returns focus on Escape without editing', async () => {
+		openCompose();
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		expect(dialog).toHaveFocus();
+		const picker = within(dialog);
+		const select = picker.getByRole('combobox', { name: 'Choose a template' });
+		const preview = picker.getByRole('region', { name: 'Template preview' });
+		expect(select).toHaveAttribute('aria-controls', preview.id);
+		expect(preview).toHaveAttribute('aria-live', 'polite');
+		expect(picker.getByRole('heading', { name: 'Next steps', level: 2 })).toBeTruthy();
+		await fireEvent.change(select, { target: { value: 'confirmation' } });
+		expect(preview).toHaveTextContent('Font family: Georgia, serif');
+		expect(preview).toHaveTextContent('Signature: Best regards, Example & Co');
+		expect(picker.getByRole('list', { name: 'Accessibility' }).children).toHaveLength(3);
+		expect(preview.querySelector('img')).toBeNull();
+		await fireEvent.click(picker.getByRole('switch', { name: 'Preview as plain text' }));
+		expect(preview.textContent).toContain('We received your message\nThank you for contacting us.');
+		await fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
+		const insert = picker.getByRole('button', { name: 'Insert at start' });
+		expect(insert).toHaveFocus();
+		await fireEvent.keyDown(insert, { key: 'Tab' });
+		expect(picker.getByRole('button', { name: 'Close' })).toHaveFocus();
+		await fireEvent.keyDown(select, { key: 'Escape' });
+		expect(screen.getByRole('button', { name: title })).toHaveFocus();
+		expect(document.querySelector('.ProseMirror')?.textContent).toBe('');
+		await fireEvent.keyDown(screen.getByTestId('compose-screen'), { key: 'Escape' });
+		expect(screen.queryByTestId('compose-screen')).toBeNull();
+	});
+
+	it('inserts the previewed heading, font and signature ahead of existing text and keeps both mail parts', async () => {
+		openCompose({ to: 'x@corp.test', subject: 'Existing', body: '<p>Keep me<br>Last line</p>' });
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		expect(screen.getByLabelText('Subject')).toHaveValue('Existing');
+		expect(document.querySelector('.ProseMirror h2')?.textContent).toBe('Next steps');
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		const parts = lastEmailCreatePayload()?.bodyValues;
+		expect(parts?.text).toMatchObject({ value: followUp + '\nKeep me\nLast line' });
+		expect(parts?.html).toMatchObject({ value: expect.stringContaining('font-family: Arial, sans-serif') });
+		expect(parts?.html).toMatchObject({ value: expect.stringContaining('Example &amp; Co') });
+	});
+
+	it('updates a selected preview on locale changes and inserts literal branding without loading resources', async () => {
+		const name = '<img src="//remote.test/tracker" onerror="bad()">';
+		jmapSession.set({ ...member, branding: { name, logoUrl: '' } } as never);
+		openCompose();
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		const select = within(dialog).getByRole('combobox');
+		await fireEvent.change(select, { target: { value: 'confirmation' } });
+		select.focus();
+		for (const lang of ['de', 'zh'] as const) {
+			setLocale(lang);
+			await tick();
+			expect(select).toHaveFocus();
+			expect(select).toHaveAccessibleName(t('orgTemplates.choose'));
+			expect(within(dialog).getByRole('heading')).toHaveTextContent(t('orgTemplates.received'));
+			expect(dialog.querySelector('img')).toBeNull();
+		}
+		await fireEvent.click(within(dialog).getByRole('button', { name: t('orgTemplates.insert') }));
+		const editor = document.querySelector('.ProseMirror');
+		expect(editor?.querySelector('img')).toBeNull();
+		expect(editor?.textContent).toContain(name);
+		expect(editor?.textContent).toContain('已收到您的邮件');
+		expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('remote.test'))).toBe(false);
+	});
+
+	it('keeps edits and a late plain-text quote after insertion, including literal markup and hard breaks', async () => {
+		const quote = deferred<Awaited<ReturnType<typeof emailGet>>>();
+		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		await fireEvent.click(await screen.findByText('More'));
+		await fireEvent.click(screen.getByText('Plain text only'));
+		const dialog = await openPicker();
+		expect(within(dialog).getByRole('switch')).toBeChecked();
+		expect(dialog).toHaveTextContent('Example & Co');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
+		const paragraph = document.createElement('p');
+		paragraph.textContent = 'Additional notes';
+		editor.append(paragraph);
+		await fireEvent.input(editor);
+		quote.resolve([draftEmail('original', 'Update', 'One <two>\nThree')]);
+		await waitFor(() => expect(editor).toHaveTextContent('One <two>'));
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		expect(lastEmailCreatePayload()?.bodyValues).toEqual({
+			text: { partId: 'text', value: followUp + '\nAdditional notes\n\n--- Original message ---\nOne <two>\nThree' },
+		});
+	});
+
+	it('switches a templated reply to plain text with the complete signature and quote in reading order', async () => {
+		vi.mocked(emailGet).mockResolvedValueOnce([{
+			id: 'original', bodyHTML: '<p>Original &amp; complete<br>Line two</p><p>Last paragraph</p>',
+		} as never]);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		await waitFor(() => expect(document.querySelector('.ProseMirror blockquote')).toHaveTextContent('Last paragraph'));
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		expect(document.querySelector('blockquote h2')).toBeNull();
+		await fireEvent.click(screen.getByText('More'));
+		await fireEvent.click(screen.getByText('Plain text only'));
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
+		expect(lastEmailCreatePayload()?.bodyValues).toEqual({
+			text: { partId: 'text', value: followUp + '\n\nOriginal & complete\nLine two\nLast paragraph' },
 		});
 	});
 });

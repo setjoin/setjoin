@@ -783,6 +783,24 @@ download access clears cached content and cancels pending reads.
 These local controls provide no DRM, Purview or OME
 guarantees and cannot protect copies outside webmail.
 
+#### Organization templates
+
+The U02 candidate is off by default. Only builds with `VITE_ORG_MAIL_TEMPLATES=true`
+show the picker to members with explicit Mail access in an editable compose window.
+`stores/organizationTemplates.ts` owns the read-only, localized catalog packaged
+with webmail. The signature uses the session's organization name as plain text.
+Personal Quick Parts remain separate. There is no organization publishing API.
+
+The Options button opens `OrganizationTemplatePicker.svelte` in the shared Dialog.
+Previewing either format leaves the draft alone. `sanitizeTemplateFragment` parses
+inert content, discards supplied styles and resource attributes, and replaces
+images with alt text. `mail/organizationTemplates.ts` applies a local font from
+the allowlist and derives the preview, heading and accessibility hints from the
+editor document. Insert prepends the same blocks before existing text or a reply
+quote. The signature is part of those blocks. Subsequent edits regenerate the
+plain part from live text blocks and hard breaks. Plain text only omits the HTML
+part. Verify with `organizationTemplates.test.ts` and `ComposeScreen.test.ts`.
+
 ---
 
 ### Calendar (`src/routes/calendar/+page.svelte`)
