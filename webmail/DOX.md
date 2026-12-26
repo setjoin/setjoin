@@ -2714,6 +2714,21 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Offline note edits and reconnect conflicts (#1110)
+
+The [pure Stage 0 model](src/lib/notes/offlineConflictRecovery.ts) and
+[synthetic tests](src/lib/notes/offlineConflictRecovery.test.ts) are default-OFF.
+Cold opens require an unexpired account, device and source grant. Check private
+pages, shared copies and mail references separately. Recheck access before
+showing either version or proposing a write. Compare the original revision,
+local draft and current head before choosing merged text, a separate copy or
+either version. A changed comparison invalidates the choice. Unknown receipts
+pause replay. Confirmed retries propose no second write.
+
+Live server authorization, atomic revision checks and durable receipts, recovery
+UI, device cache invalidation and the approved isolated OneNote comparison
+with two independent offline devices remain unverified.
+
 #### Notes dual-endpoint reconciliation (#1115)
 
 [The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
