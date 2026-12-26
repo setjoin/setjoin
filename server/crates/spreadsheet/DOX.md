@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X27)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted 23 December 2026 in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -338,9 +338,9 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. C04 extends this scalar profile with spill and explicit intersection.
+X27 scalar arguments reject multi-cell ranges with `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -379,9 +379,66 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. X27 extends this core as described below. Unknown
+functions evaluate to `#NAME?`.
+
+### Legacy statistics and rounding (X27, #1101)
+
+`eval/legacy.rs` dispatches these compatibility names after normal argument
+evaluation. The successor names below identify the intended semantics.
+The implementation does not require those functions to exist on this branch.
+
+| Legacy signature | Successor and compatibility behavior |
+| --- | --- |
+| `BETADIST(x,alpha,beta,[A],[B])` | `BETA.DIST` with cumulative fixed to TRUE. Arguments four and five are bounds, defaulting to 0 and 1. There is no PDF flag. |
+| `BETAINV(p,alpha,beta,[A],[B])` | `BETA.INV` on the same optional interval. |
+| `BINOMDIST(k,n,p,cumulative)` | `BINOM.DIST` with integer successes and trials. FALSE selects mass and TRUE selects cumulative probability. |
+| `CRITBINOM(n,p,alpha)` | `BINOM.INV`, the smallest success count whose CDF reaches alpha. |
+| `EXPONDIST(x,lambda,cumulative)` | `EXPON.DIST` with rate lambda and a required density/CDF flag. |
+| `GAMMADIST(x,alpha,beta,cumulative)`, `GAMMAINV(p,alpha,beta)` | `GAMMA.DIST` and `GAMMA.INV` with shape alpha and scale beta. Only the forward call takes a density/CDF flag. |
+| `HYPGEOMDIST(sample_s,number_sample,pop_s,number_pop)` | Four arguments only. `HYPGEOM.DIST` with cumulative fixed to FALSE (mass). |
+| `NEGBINOMDIST(number_f,number_s,prob_s)` | Three arguments only. `NEGBINOM.DIST` with cumulative fixed to FALSE (mass). |
+| `POISSON(x,mean,cumulative)` | `POISSON.DIST` with the required mass/CDF flag. |
+| `LOGINV(p,mean,sd)`, `LOGNORMDIST(x,mean,sd)` | `LOGNORM.INV` and CDF-only `LOGNORM.DIST`. Mean and SD describe the logarithm. |
+| `NORMDIST(x,mean,sd,cumulative)`, `NORMINV(p,mean,sd)` | `NORM.DIST` with a required density/CDF flag and `NORM.INV` for the lower-tail quantile. |
+| `NORMSDIST(z)`, `NORMSINV(p)` | One argument each. Standard normal CDF only (`NORM.S.DIST` with TRUE) and `NORM.S.INV`. |
+| `WEIBULL(x,alpha,beta,cumulative)` | `WEIBULL.DIST` with shape, scale and a required density/CDF flag. |
+| `CHIDIST(x,df)`, `CHIINV(p,df)` | Right-tail `CHISQ.DIST.RT` and `CHISQ.INV.RT`. |
+| `FDIST(x,df1,df2)`, `FINV(p,df1,df2)` | Right-tail `F.DIST.RT` and `F.INV.RT` in numerator/denominator order. |
+| `TDIST(x,df,tails)` | Negative x gives `#NUM!`. One tail means `T.DIST.RT`, two means `T.DIST.2T`. |
+| `TINV(p,df)` | `T.INV.2T`, with `0 < p <= 1` and nonnegative result. `T.INV` uses a different tail. |
+| `CONFIDENCE(alpha,sd,size)` | `CONFIDENCE.NORM`, the normal interval half-width using population SD. |
+| `CHITEST(actual,expected)`, `FTEST(a,b)` | `CHISQ.TEST` uses rectangular dimensions for degrees of freedom. `F.TEST` compares sample variances with a two-sided probability. |
+| `TTEST(a,b,tails,type)` | `T.TEST` with one or two tails. Types 1, 2 and 3 select paired, pooled and Welch tests respectively. |
+| `ZTEST(array,x,[sigma])` | `Z.TEST` gives a one-sided upper-tail probability and defaults to sample SD. |
+| `COVAR(a,b)` | `COVARIANCE.P` divides by the number of numeric pairs. |
+| `MODE(values...)` | `MODE.SNGL` returns the first tied mode or `#N/A` without repeats. |
+| `PERCENTILE(array,k)`, `QUARTILE(array,quart)` | `PERCENTILE.INC` and `QUARTILE.INC` interpolate with both endpoints included. |
+| `PERCENTRANK(array,x,[significance])` | `PERCENTRANK.INC` uses the first matching position and truncates to three decimals by default. |
+| `RANK(number,ref,[order])` | `RANK.EQ` gives ties the same rank. Default or zero order ranks largest first. |
+| `STDEV(values...)`, `VAR(values...)` | `STDEV.S` and `VAR.S` use the sample divisor n−1. |
+| `STDEVP(values...)`, `VARP(values...)` | `STDEV.P` and `VAR.P` use the population divisor n. |
+| `CEILING(number,significance)`, `FLOOR(number,significance)` | Two required arguments. The sign of significance controls direction, unlike `.PRECISE` and the optional mode of `.MATH`. |
+
+The rounding profile returns zero for a zero number, including (0,0).
+For nonzero numbers, zero significance gives zero for `CEILING` and
+`#DIV/0!` for `FLOOR`. Positive numbers with negative significance give
+`#NUM!`. For −3 and +2, ceiling gives −2 and floor gives −4. For −3 and
+−2, ceiling gives −4 and floor gives −2.
+
+Counts and worksheet degrees of freedom truncate toward zero. Array
+statistics use the evaluator's numeric reference filtering. Paired operations
+materialize both rectangles under the existing array limits to retain blank
+positions. The incomplete beta and gamma routines have a 4,096-step limit.
+Inverse searches bisect ordered positive floats in at most 63 steps.
+Nonconvergence and nonfinite results give `#NUM!`. After X14–X20 merge,
+consolidate shared numerical kernels and sample handling with their owners
+while preserving these signature and tail checks.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test x27_legacy_compat`
+for synthetic clean and forged XLSX caches, edits to A1, incremental and full
+recalculation and save/reopen. **Native Windows Excel LTSC 2024 parity is
+pending**, including rounding at zero, distribution boundaries and test errors.
 
 ### Defined-name API
 
@@ -620,9 +677,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The X27 tests exercise all 40 legacy names. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -967,12 +1022,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 covers spill and explicit intersection. X27 adds the legacy statistical
+  and rounding functions to the C02 core. Volatile functions, locale/date
+  formatting parity, Excel's General-format text rendering for numbers and
+  complex-currency/accounting rounding remain outside this profile.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
@@ -1019,6 +1073,6 @@ Excel LTSC 2024 on the approved isolated reference environment with poisoned
 caches, row insertion, cross-sheet names and copy-paste; (2) decide whether to
 keep the append-only style table and cache-handoff contract; (3) wire a Drive
 version writer around `save_new` only in a separately approved slice; (4) add
-the next explicit unsupported object families (and the X-series function
-library) based on real qualification evidence; (5) qualify grid-edit/copy
+the next explicit unsupported object families and remaining X-series functions
+based on real qualification evidence; (5) qualify grid-edit/copy
 reference rules and dynamic-array/spill behaviour against native Excel.
