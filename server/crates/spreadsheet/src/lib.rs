@@ -105,6 +105,7 @@ mod functions_x11;
 mod grid;
 mod limits;
 mod model;
+pub mod monthly_report;
 mod names;
 pub mod pivot;
 pub mod print_pdf;

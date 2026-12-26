@@ -985,7 +985,7 @@ enum NumericText {
     Decimal(f64),
 }
 
-fn parse_iso_date(raw: &str) -> Option<ExcelDate> {
+pub(crate) fn parse_iso_date(raw: &str) -> Option<ExcelDate> {
     let bytes = raw.as_bytes();
     let parse_digits = |range: std::ops::Range<usize>| -> Option<u32> {
         let slice = bytes.get(range)?;
@@ -2889,16 +2889,27 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Lowercase SHA-256 of the exact input bytes, without any workbook normalization.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hex_lower(&hash.finalize())
+}
+
 const SOURCE_DIGEST_VERSION: &[u8] = b"setjoin-spreadsheet-print-pdf-source-v1";
 
-struct CanonicalHasher {
+pub(crate) struct CanonicalHasher {
     hasher: Sha256,
 }
 
 impl CanonicalHasher {
     fn new() -> Self {
+        Self::with_domain(SOURCE_DIGEST_VERSION)
+    }
+
+    pub(crate) fn with_domain(domain: &[u8]) -> Self {
         let mut hasher = Sha256::new();
-        hasher.update(SOURCE_DIGEST_VERSION);
+        hasher.update(domain);
         Self { hasher }
     }
 
@@ -2914,20 +2925,20 @@ impl CanonicalHasher {
         self.hasher.update(&value.to_le_bytes());
     }
 
-    fn u64(&mut self, value: u64) {
+    pub(crate) fn u64(&mut self, value: u64) {
         self.hasher.update(&value.to_le_bytes());
     }
 
-    fn f64(&mut self, value: f64) {
+    pub(crate) fn f64(&mut self, value: f64) {
         self.u64(value.to_bits());
     }
 
-    fn string(&mut self, value: &str) {
+    pub(crate) fn string(&mut self, value: &str) {
         self.u64(value.len() as u64);
         self.hasher.update(value.as_bytes());
     }
 
-    fn opt_string(&mut self, value: Option<&str>) {
+    pub(crate) fn opt_string(&mut self, value: Option<&str>) {
         match value {
             Some(value) => {
                 self.tag(1);
@@ -2967,7 +2978,7 @@ impl CanonicalHasher {
         }
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         hex_lower(&self.hasher.finalize())
     }
 }
@@ -3033,18 +3044,13 @@ struct SourceDigestInput<'a> {
     column_breaks: &'a BTreeSet<u32>,
 }
 
-fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
-    let SourceDigestInput {
-        workbook,
-        sheet_name,
-        settings,
-        print_area,
-        hidden_rows,
-        hidden_columns,
-        row_breaks,
-        column_breaks,
-    } = input;
-    let mut hasher = CanonicalHasher::new();
+pub(crate) fn hash_layout<'a>(
+    hasher: &mut CanonicalHasher,
+    sheet_name: &str,
+    settings: &PrintSettings,
+    print_area: CellRange,
+    axis_breaks: [impl ExactSizeIterator<Item = &'a u32>; 2],
+) {
     hasher.string(sheet_name);
     hasher.tag(match settings.paper {
         PaperSize::A4 => 0,
@@ -3080,7 +3086,7 @@ fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
             hasher.opt_u32(tall);
         }
     }
-    for breaks in [row_breaks, column_breaks] {
+    for breaks in axis_breaks {
         hasher.u64(breaks.len() as u64);
         for &item in breaks {
             hasher.u32(item);
@@ -3109,6 +3115,27 @@ fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
     hasher.f64(settings.font_size);
     hasher.u64(settings.max_pages as u64);
     hasher.u64(settings.max_printed_cells as u64);
+}
+
+fn compute_source_digest(input: SourceDigestInput<'_>) -> String {
+    let SourceDigestInput {
+        workbook,
+        sheet_name,
+        settings,
+        print_area,
+        hidden_rows,
+        hidden_columns,
+        row_breaks,
+        column_breaks,
+    } = input;
+    let mut hasher = CanonicalHasher::new();
+    hash_layout(
+        &mut hasher,
+        sheet_name,
+        settings,
+        print_area,
+        [row_breaks.iter(), column_breaks.iter()],
+    );
     for hidden in [hidden_rows, hidden_columns] {
         hasher.u64(hidden.len() as u64);
         for &item in hidden {
