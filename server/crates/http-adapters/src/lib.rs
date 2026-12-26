@@ -62,6 +62,7 @@ pub mod http_gate;
 pub mod jmap;
 pub mod link_protect;
 pub mod mailboxes;
+pub mod mapi_emsmdb_adapter;
 pub mod mapi_http_handler;
 pub mod meet;
 pub mod metrics;
