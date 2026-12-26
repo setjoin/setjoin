@@ -735,6 +735,22 @@ SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
 byte verification, UI and device wiring, and isolated Outlook Classic comparison
 remain pending. This helper performs no mail changes, downloads or PST moves.
 
+### Post-GA DLP override evaluation (#852)
+
+The [pure Stage-0 model](src/lib/mail/dlpOverridePolicy.ts) and
+[synthetic tests](src/lib/mail/dlpOverridePolicy.test.ts) explore a required
+filing blocked by DLP. Overrides stay OFF under
+[ARCH-042](../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md).
+First Core GA rejects blocked mail before ordinary review and rechecks policy
+at dispatch. Neither external-send approval nor administrator preview qualifies.
+
+A hypothetical candidate requires justification, explicit policy permission
+and a separate authorized DLP reviewer. Expiry or a change to the request,
+submission or policy invalidates review. The frozen audit snapshot omits free
+text. The model persists nothing, adds no switch and never authorizes sending.
+The post-GA decision owner, validated need and architecture decision remain
+open. Live server, UI and E2E verification are pending.
+
 ### Mail governance review (#983)
 
 The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
