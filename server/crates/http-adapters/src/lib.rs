@@ -49,6 +49,7 @@ pub mod eas_handler;
 pub mod ews_handler;
 pub mod exchange;
 pub mod exchange_deletion;
+pub mod exchange_protocol_router;
 pub mod f15;
 pub mod f16;
 pub mod federation_typing;
