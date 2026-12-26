@@ -17,6 +17,7 @@ pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod exchange_governance_engine;
 pub mod export;
+pub mod export_chain_guard;
 pub mod export_throttle_plan;
 pub mod hold_audit_chain;
 pub mod hold_expiry_alerts;
