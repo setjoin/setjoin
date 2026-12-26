@@ -6,6 +6,7 @@ pub mod exchange_transport_rules;
 pub mod health;
 pub mod hygiene;
 pub mod input;
+pub mod mail_rule_conflict_lint;
 pub mod sql;
 macro_rules! encode_or_rollback {
     ($json:expr) => {
