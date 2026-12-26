@@ -4,6 +4,7 @@
 pub mod acl_rights_matrix;
 mod append;
 mod auth;
+pub mod compress_deflate_budget;
 mod conn;
 pub mod exchange_idle_bridge;
 pub mod exchange_extensions;
@@ -20,6 +21,7 @@ pub mod quota_move;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
+pub mod search_ast_planner;
 mod session;
 pub mod shared_namespace;
 pub mod sort_thread;

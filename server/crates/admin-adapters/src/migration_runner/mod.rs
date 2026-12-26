@@ -24,6 +24,7 @@ pub mod cutover_readiness;
 pub mod delta_checkpoint;
 pub mod ews;
 pub mod ews_batch_plan;
+pub mod ews_oof_rule_migrator;
 pub mod ews_throttle_budget;
 mod ews_xml;
 pub mod exchange_migration_engine;
@@ -33,6 +34,7 @@ pub mod imap;
 pub mod m365;
 mod microsoft;
 pub mod parity_diff_report;
+pub mod pst_chunk_ledger;
 pub mod pst_export_plan;
 pub mod public_folder_planner;
 

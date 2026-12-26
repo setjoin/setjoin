@@ -213,10 +213,18 @@
 	dt, p { color: var(--text-secondary); }
 	dd { font-family: var(--font-mono); }
 	p[role="alert"] { color: var(--danger-fg); }
+	.actions :global(button) {
+		height: auto;
+		min-height: var(--control-height);
+		white-space: normal;
+	}
 	.actions :global(button:focus-visible) { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (pointer: coarse), (max-width: 767px) {
-		.actions :global(button) { min-height: var(--touch-target-min); }
+		.actions :global(button) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 
 	@media (forced-colors: active) {

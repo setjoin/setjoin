@@ -16,11 +16,13 @@ use crate::quick_capture_parser::{
     normalize_quick_capture, NormalizedCapture, QuickCapture, Visibility,
 };
 use crate::recovery::{
-    LiveAccess, PageHistory, PageId, PageKey, PageView, RecoveryError, Revision,
+    Grants, LiveAccess, PageHistory, PageId, PageKey, PageView, Policy, RecoveryError, Revision,
+    Role,
 };
 use crate::search_tokenizer::{OwnerPrivateIndexDoc, SharedIndexDoc, MAX_INPUT_BYTES};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 /// A bounded working set, including revisions appended by restore. Reload a
 /// smaller window from trusted storage when full. Never evict a restore source.
@@ -69,7 +71,15 @@ pub struct OutlookBatch {
 
 pub struct NotesWorkspace {
     history: PageHistory,
-    remaining: usize,
+    restore_checks: BTreeMap<i64, RestoreChecks>,
+}
+
+// PageView hides historical grants, policy and unreadable mail references.
+// Keep only the metadata needed to check a restore without appending it.
+struct RestoreChecks {
+    grants: Grants,
+    policy: Policy,
+    mail_ref_count: usize,
 }
 
 impl NotesWorkspace {
@@ -94,9 +104,9 @@ impl NotesWorkspace {
 
     /// Bound decoded trees before cloning them for the recovery codec.
     pub fn load(key: PageKey, revisions: &[Revision]) -> Result<Self, WorkspaceError> {
-        let remaining = MAX_REVISIONS
-            .checked_sub(revisions.len())
-            .ok_or(WorkspaceError::HistoryFull)?;
+        if revisions.len() > MAX_REVISIONS {
+            return Err(WorkspaceError::HistoryFull);
+        }
         for revision in revisions {
             if revision.title.len() > TITLE_MAX * 4
                 || revision.attachments.len() > FILES_MAX
@@ -117,7 +127,17 @@ impl NotesWorkspace {
         }
         Ok(Self {
             history: PageHistory::load(key, revisions.to_vec())?,
-            remaining,
+            restore_checks: revisions
+                .iter()
+                .map(|r| {
+                    let checks = RestoreChecks {
+                        grants: r.grants.clone(),
+                        policy: r.policy,
+                        mail_ref_count: r.mail_refs.len(),
+                    };
+                    (r.number, checks)
+                })
+                .collect(),
         })
     }
 
@@ -203,13 +223,56 @@ impl NotesWorkspace {
         source: i64,
     ) -> Result<RecoveryCheckpoint, WorkspaceError> {
         check_access_size(access)?;
-        let Some(remaining) = self.remaining.checked_sub(1) else {
-            // Never reveal even the size of a locked or inaccessible history.
-            self.history.compare(access, expected_head, source)?;
+        let original = self
+            .restore_checks
+            .get(&source)
+            .ok_or(RecoveryError::Unavailable)?;
+        if self.restore_checks.len() >= MAX_REVISIONS {
+            // Match PageHistory::restore before disclosing capacity. Compare
+            // against the actual head, including when it has been deleted.
+            let (&number, head) = self
+                .restore_checks
+                .last_key_value()
+                .ok_or(RecoveryError::Unavailable)?;
+            let versions = self.history.compare(access, number, source)?;
+            if expected_head != number {
+                return Err(RecoveryError::StaleRevision.into());
+            }
+            if source == number && !versions.before.deleted {
+                return Err(RecoveryError::AlreadyCurrent.into());
+            }
+            for grants in [&access.grants, &head.grants, &original.grants] {
+                if access.actor != access.key.owner
+                    && grants.get(&access.actor) != Some(&Role::Editor)
+                {
+                    return Err(RecoveryError::Forbidden.into());
+                }
+            }
+            for policy in [access.policy, head.policy, original.policy] {
+                if policy != Policy::Clear {
+                    return Err(RecoveryError::PolicyBlocked(policy).into());
+                }
+            }
+            for (id, role) in &access.grants {
+                if head.grants.get(id) < Some(role) || original.grants.get(id) < Some(role) {
+                    return Err(RecoveryError::AccessExpansion.into());
+                }
+            }
+            if versions.after.mail_refs.len() != original.mail_ref_count {
+                return Err(RecoveryError::Forbidden.into());
+            }
+            number
+                .checked_add(1)
+                .ok_or(RecoveryError::RevisionOverflow)?;
             return Err(WorkspaceError::HistoryFull);
-        };
+        }
         let revision = self.history.restore(access, expected_head, source)?;
-        self.remaining = remaining;
+        let checks = RestoreChecks {
+            grants: access.grants.clone(),
+            policy: access.policy,
+            mail_ref_count: original.mail_ref_count,
+        };
+        self.restore_checks.insert(revision, checks);
         Ok(RecoveryCheckpoint {
             key: access.key,
             revision,
@@ -385,7 +448,7 @@ mod tests {
     };
     use crate::onenote_import::{Origin, Outcome, PlannedContent, SourceItem, SourceState};
     use crate::quick_capture_parser::MailRef;
-    use crate::recovery::{Grants, Policy, Protection, Role};
+    use crate::recovery::Protection;
 
     const REFERENCE: [u8; 16] = [3; 16];
     const LINK: MailRef = MailRef {
@@ -559,6 +622,54 @@ mod tests {
     }
 
     #[test]
+    fn full_window_requires_a_current_editable_unrestricted_restore() {
+        let mut live = access(PageId::SharedCopy([1; 16]));
+        live.actor = 9;
+        live.grants.insert(9, Role::Editor);
+        let head = i64::try_from(MAX_REVISIONS).unwrap();
+        let mut pages: Vec<_> = (1..=head)
+            .map(|number| {
+                let mut page = revision(number, draft(Visibility::Shared, "Retained"));
+                page.grants.clone_from(&live.grants);
+                page
+            })
+            .collect();
+        pages[1].grants.insert(9, Role::Reader);
+        pages[2].policy = Policy::Retention;
+        let mut workspace = NotesWorkspace::load(live.key, &pages).unwrap();
+        let before = workspace.checkpoint(&live).unwrap();
+        live.grants.insert(9, Role::Reader);
+        assert_eq!(
+            workspace.restore(&live, head, 1),
+            Err(RecoveryError::Forbidden.into())
+        );
+        live.grants.insert(9, Role::Editor);
+        assert_eq!(
+            workspace.restore(&live, head, 2),
+            Err(RecoveryError::Forbidden.into())
+        );
+        assert_eq!(
+            workspace.restore(&live, 1, 1),
+            Err(RecoveryError::StaleRevision.into())
+        );
+        assert_eq!(
+            workspace.restore(&live, head, 3),
+            Err(RecoveryError::PolicyBlocked(Policy::Retention).into())
+        );
+        live.policy = Policy::LegalHold;
+        assert_eq!(
+            workspace.restore(&live, head, 1),
+            Err(RecoveryError::PolicyBlocked(Policy::LegalHold).into())
+        );
+        live.policy = Policy::Clear;
+        assert_eq!(
+            workspace.restore(&live, head, 1),
+            Err(WorkspaceError::HistoryFull)
+        );
+        assert_eq!(workspace.checkpoint(&live), Ok(before));
+    }
+
+    #[test]
     fn recovery_window_never_evicts_or_advances_on_failure() {
         let mut live = access(PageId::PrivateOriginal([1; 16]));
         let mut page = revision(1, draft(Visibility::Private, "Retained"));
@@ -575,6 +686,11 @@ mod tests {
             Err(WorkspaceError::HistoryFull)
         );
         assert_eq!(workspace.checkpoint(&live), Ok(before));
+        live.readable_mail.clear();
+        assert_eq!(
+            workspace.restore(&live, before.revision, 2),
+            Err(RecoveryError::Forbidden.into())
+        );
         live.protection = Protection::Locked;
         assert_eq!(
             workspace.restore(&live, before.revision, 1),

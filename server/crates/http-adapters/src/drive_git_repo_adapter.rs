@@ -243,6 +243,9 @@ impl DriveGitRepoAdapter {
         if !self.enabled {
             return refusal(StatusCode::NOT_FOUND, "GET");
         }
+        if self.authenticated.is_none() {
+            return refusal(StatusCode::UNAUTHORIZED, "GET");
+        }
         let Some(route) = endpoint(request.uri().path(), repo.mount()) else {
             return refusal(StatusCode::NOT_FOUND, "GET");
         };
@@ -281,7 +284,7 @@ impl DriveGitRepoAdapter {
                 }
             }
             let media = match route {
-                Endpoint::Info => return discovery(&request.map(|_| &[][..]), repo, grant),
+                Endpoint::Info => return discovery(&request.map(|_| b"".as_slice()), repo, grant),
                 Endpoint::Gc => return export_gc(repo),
                 Endpoint::Upload => UPLOAD,
                 Endpoint::Receive => RECEIVE,
@@ -385,7 +388,13 @@ impl DriveGitRepoAdapter {
         ours: &str,
         theirs: &str,
     ) -> Result<merge::MergePlan, StatusCode> {
-        if !self.enabled || !valid_mount(mount) || mount != repo.mount() {
+        if !self.enabled {
+            return Err(StatusCode::NOT_FOUND);
+        }
+        if self.authenticated.is_none() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !valid_mount(mount) || mount != repo.mount() {
             return Err(StatusCode::NOT_FOUND);
         }
         self.check(repo, Permission::Write)?;
@@ -856,6 +865,34 @@ mod tests {
         if expected != 200 {
             assert!(reply.body().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_handle_hides_mount_mismatch() {
+        let repo = Repo::default();
+        let mut handler = adapter();
+        handler.authenticated = None;
+        let request = Request::get(format!("/git/team/Other.git{REFS}"))
+            .body(Full::default())
+            .unwrap();
+        let reply = handler.handle(request, &repo).await;
+        check(&reply, 401);
+        assert_eq!(reply.headers()[WWW_AUTHENTICATE], "Bearer");
+        assert_eq!(repo.reads.get(), 0);
+    }
+
+    #[test]
+    fn unauthenticated_plan_merge_hides_mount_mismatch() {
+        let repo = Repo::default();
+        let mut handler = adapter();
+        handler.authenticated = None;
+        for mount in [MOUNT, "/git/team/Other.git"] {
+            assert_eq!(
+                handler.plan_merge(&repo, mount, MAIN, "refs/heads/side"),
+                Err(StatusCode::UNAUTHORIZED)
+            );
+        }
+        assert_eq!(repo.reads.get(), 0);
     }
 
     #[tokio::test]

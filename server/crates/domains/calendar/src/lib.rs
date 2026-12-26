@@ -19,6 +19,7 @@ pub mod http;
 pub mod ical_uid_dedup;
 mod ical_wire;
 pub mod imip;
+pub mod meeting_series_exceptions;
 pub mod org_freebusy;
 pub mod recurrence_dst;
 pub mod reminder_planner;
@@ -29,6 +30,7 @@ pub mod scheduling_engine;
 pub mod sql;
 pub mod task_dependency_dag;
 pub mod vcard_merge;
+pub mod vtimezone_validator;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 

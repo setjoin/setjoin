@@ -8,6 +8,7 @@
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
 pub mod certificate;
+pub mod dkim_key_rotation_plan;
 pub mod dlp;
 pub mod dmarc;
 pub mod exchange_smime_facade;

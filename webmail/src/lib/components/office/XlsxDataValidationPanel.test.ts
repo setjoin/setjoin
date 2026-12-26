@@ -106,6 +106,23 @@ describe('worksheet snapshots', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
+	it('isolates each bound and strips bidi controls from displayed workbook text only', async () => {
+		const rule: Rule = {
+			key: 'custom', range: 'C2', kind: 'Custom', formula1: '=C2="\u202Eنعم\u202C"',
+			errorStyle: 'Stop', allowBlank: false, errorMessage: '\u2067خطأ\u2069'
+		};
+		const { container, onChange } = setup({
+			rules: [original, rule],
+			diagnostics: [{ address: 'C2', errorStyle: 'Stop', message: '\u061CCheck\u200F C2' }]
+		});
+		const isolated = container.querySelectorAll('bdi[dir="auto"]');
+		expect(Array.from(isolated, node => node.textContent)).toEqual(['1', '10', '=C2="نعم"', 'خطأ', 'Check C2']);
+		expect(container.textContent).not.toMatch(/\p{Bidi_Control}/u);
+		await fireEvent.click(button('Edit rule C2'));
+		await save();
+		expect(onChange).toHaveBeenCalledExactlyOnceWith([original, rule]);
+	});
+
 	it('has no edit actions without a callback', () => {
 		setup({ onChange: undefined });
 		expect(screen.getByRole('status')).toHaveTextContent('Read only');

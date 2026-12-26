@@ -4,6 +4,7 @@
 
 pub mod dial_in_pstn_policy;
 pub mod http;
+pub mod live_caption_policy;
 pub mod livekit;
 pub mod lobby_guest_policy;
 pub mod rtc;

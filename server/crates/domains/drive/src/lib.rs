@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod core;
 pub mod git_blob_gc_plan;
+pub mod git_lfs_lock_table;
 pub mod git_merge_trees;
 pub mod git_pack_index;
 pub mod git_reflog_audit;
@@ -13,6 +14,7 @@ pub mod lfs_multipart_plan;
 pub mod lfs_pointer;
 pub mod part_b;
 pub mod part_c;
+pub mod quota_ledger_plan;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod watch;

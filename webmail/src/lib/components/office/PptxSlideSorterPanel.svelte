@@ -14,6 +14,10 @@
 	// Matches the presentation-format slide sorter. Hidden slides occupy normal positions.
 	const maxSlides = 1000;
 
+	function displayText(value: string) {
+		return value.replace(/\p{Bidi_Control}/gu, '').trim();
+	}
+
 	function groupSlides(slides: readonly SorterSlide[]): Section[] | null {
 		if (slides.length > maxSlides) return null;
 		const sections: Section[] = [];
@@ -139,17 +143,17 @@
 		<p role="status">{labels.empty}</p>
 	{:else}
 		{#each sections as group (group.start)}
-			<h3 id="{uid}-section-{group.start}">{group.name || labels.ungrouped}</h3>
+			<h3 id="{uid}-section-{group.start}"><bdi dir="auto">{displayText(group.name) || labels.ungrouped}</bdi></h3>
 			<ol start={group.start + 1} aria-labelledby="{uid}-section-{group.start}">
 				{#each group.slides as slide, offset (slide.id)}
 					{@const index = group.start + offset}
-					{@const title = slide.title.trim() || labels.untitled}
+					{@const title = displayText(slide.title) || labels.untitled}
 					{@const name = `${labels.slide} ${index + 1}, ${title}`}
 					{@const visibility = slide.hidden ? labels.unhide : labels.hide}
 					{@const handleKey = (event: KeyboardEvent) => reorder(event, index)}
 					<li data-slide={slide.id}>
 						<div class="row">
-							<strong>{title}</strong>
+							<strong><bdi dir="auto">{title}</bdi></strong>
 							{#if slide.hidden}<Badge dot label={labels.hidden} />{/if}
 							<div class="actions" role="group" aria-label={name}>
 								<Button variant="secondary" aria-label="{labels.up}, {name}" onkeydown={handleKey}
@@ -209,6 +213,11 @@
 	li + li { border-top: 1px solid var(--border-default); }
 	.row { padding-block: var(--space-2); }
 	strong { font-weight: var(--weight-semibold); }
+	section :global(.badge) {
+		height: auto;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
 	.actions { margin-inline-start: auto; }
 	.actions :global(button) {
 		white-space: normal;
