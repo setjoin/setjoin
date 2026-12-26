@@ -54,6 +54,7 @@ const labels = new Map<string, string>([
 	['/settings/impersonation-policy', 'shell.page.settings_impersonation_policy'],
 	['/admin/public-folders', 'shell.page.admin_public_folders'],
 	['/office/word/comments', 'shell.page.office_word_comments'],
+	['/settings/mobile-devices', 'shell.page.settings_mobile_devices'],
 	['/admin/updates/server', 'shell.page.admin_server_updates'],
 	['/admin/identity/audit', 'shell.page.admin_identity_audit'],
 	['/admin/identity/conflicts', 'shell.page.admin_identity_conflicts'],
