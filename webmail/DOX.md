@@ -456,6 +456,20 @@ distinguish overlapping addresses. Learned recipients belong to the signed-in
 owner and selected mailbox. An alias within a mailbox shares its history.
 See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
 
+#### Independent online archive search (#1021)
+
+[`onlineArchiveSearch.ts`](src/lib/mail/onlineArchiveSearch.ts) is a pure
+[synthetic model](src/lib/mail/onlineArchiveSearch.test.ts). Online archive
+requires a distinct mailbox linked to the member's primary. Neither the
+Inbox Archive filter nor storage tiering qualifies. Search excludes foreign,
+held, redacted and unreadable rows before matching, counting or producing
+plain-text snippets. Cursors stay in memory and bind the scope, generation,
+policy, revision and filter. Replace the whole page on revalidation so stale
+or unavailable access clears hits, count and cursor. Restore eligibility
+is advisory. Live discovery, server authorization, search, reading and restore,
+UI and device revocation handling, and isolated Outlook Classic / Exchange
+and native protocol comparisons remain pending.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
