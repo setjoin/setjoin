@@ -368,7 +368,7 @@ guest app list includes Meet. Denied or unresolved access after discovery uses
 the ordinary guest fallback. This changes neither the anonymous lobby nor the
 separate creation policy. See [layout cases](src/routes/layout.test.ts).
 
-- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, four consoles); theme toggle; settings gear; avatar/sign-out button.
+- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, five consoles); theme toggle; settings gear; avatar/sign-out button.
 - **App visibility gating**: rail, mobile drawer, launcher tiles, and command palette all render from the per-user effective-access list in `/.well-known/jmap`. A blocked app does not appear anywhere. Guest identity adds an independent, fail-closed shell projection: even while capabilities are absent, loading, or errored, a guest sees only the current guest-safe app set (Chat and, since G3, entitlement-backed Meet) plus theme/sign-out — never Settings, admin rows, mail/PIM navigation, compose surfaces, reminders, the welcome tour, or member palette actions. The backend remains authoritative; this client projection prevents fallback-capability flashes.
 - **52px per-app topbar**: title, search (where relevant), contextual actions.
 - **Responsive breakpoints**: `<768` — hamburger drawer (no rail, 44px touch rows, Escape/backdrop close, `role="dialog"`); `768–1279` — rail and two panes with folders in a drawer. At `≥1280`, folders stay visible in the three-pane view.
@@ -389,6 +389,15 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - **TermsAcceptance** (`src/lib/components/TermsAcceptance.svelte`, CA-3b): scroll-gated end-user Terms-of-Use acceptance modal. Props `{pending: Tou[], onAllAccepted}`; steps the queue one doc at a time, enables Accept only after scroll-to-bottom (when `require_scroll`), POSTs `/terms/accept` per doc and logs out (`POST /auth/logout`) on decline; a polite live region announces queue advance + final acceptance. The pending list comes from authserver `GET /terms/pending`. **Built + tested (`TermsAcceptance.test.ts`) but not yet mounted in the authenticated shell** — client-side ToU enforcement is not wired; the server-side `require_terms` CA verb is the actual gate.
 - **DeviceNotApprovedBanner** (`src/lib/components/DeviceNotApprovedBanner.svelte`, CA-2): thin `role="alert"` warning banner mounted once in the authenticated shell (`+layout.svelte`). Renders only when `lockedDown && !approved` (derives from `$effectiveCaps.deviceLockdown`). Warning-fg/bg palette; Lucide `ShieldAlert`; i18n key `device_lockdown.report_only_banner`. Purely informational — the hard block is the `/blocked` route.
 - **RiskRemediation** (`src/lib/components/RiskRemediation.svelte`, CA-3b): full-screen fixed overlay (`z-index 1001`) mounted in the authenticated shell (`+layout.svelte`), activated when the runtime CA middleware returns a `require_risk_remediation` 403 response. Props: `signals[]`, `correlationId`, `onVerified`, `initialState` (test seam). States: `idle → loading → success → error → locked` (423 = too many attempts). POSTs `POST /auth/mfa/reauth`; on success calls `onVerified()` after 1.8 s delay. Trust copy contract: never says "high risk" or "suspicious" — maps `impossible_travel`/`failed_auth_velocity` signals to reassuring copy. "What clears this?" `aria-expanded` disclosure. Correlation-ID chip with clipboard copy. Focus-trapped via `focusTrap` action; `aria-live="polite"` announcer; `prefers-reduced-motion` guards all animations. Built + tested (`RiskRemediation.test.ts`).
+
+#### Global navigation and admin menus (W03, #893)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail03NavMenu.ts)
+and [synthetic tests](src/lib/acceptance/webmail03NavMenu.test.ts) keep rollout
+OFF by default. Fixture grants, feature flags and entitlements determine visible
+destinations, title keys and permitted badge reads. Supplied measurements and
+focus records cover drawers, touch targets, headings, wide tables and Assist.
+Live server authorization, rendered UI and browser E2E verification remain pending.
 
 ---
 
