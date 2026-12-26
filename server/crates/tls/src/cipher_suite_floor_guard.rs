@@ -380,8 +380,7 @@ mod tests {
         let (mut server, _client) = configs(provider);
         server.ticketer = Ticketer::new().unwrap();
         server.send_tls13_tickets = 0;
-        let zero_floor =
-            CipherSuiteFloorGuard::new(TLSv1_2, Mode::Standard, 0, &[]).unwrap();
+        let zero_floor = CipherSuiteFloor::new(TLSv1_2, Mode::Standard, 0).unwrap();
         assert_eq!(
             zero_floor.check_server_config(&server),
             Err(FloorError::InvalidTicketLifetime)
