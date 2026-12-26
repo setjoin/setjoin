@@ -1009,6 +1009,19 @@ Live UI and service wiring, authoritative access checks on every request and
 isolated OneDrive comparison remain pending. Revocation cannot recall plaintext
 copies already downloaded.
 
+#### Drive discovery views (#1002, synthetic only)
+
+`src/lib/drive/discoveryViews.ts` projects Recent, Shared with me, Shares,
+Favorites and scoped name search from candidate IDs and a fresh account-bound
+lookup on each read. Rows, totals and suggestions use the same visible nodes.
+The current parent supports return navigation. Thumbnails and previews both
+require preview access to a file with a current version. Reset pagination on
+scope or ordering changes and replace earlier pages when `restarted` is true.
+
+`discoveryViews.test.ts` uses synthetic inputs. Live data, UI invalidation on
+revocation, server checks at open time and isolated OneDrive comparison remain
+pending. The projection cannot recall downloaded plaintext copies.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
