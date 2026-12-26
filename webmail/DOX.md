@@ -3317,6 +3317,30 @@ No live server, UI, database, Odoo, migration or T47 execution occurs. The model
 provides no durable replay protection or cross-company transaction. Same-scope
 T10 and T27 integration evidence and separate approval remain pending.
 
+#### ERP upgrade failure recovery (T30.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpUpgradeFailureRecovery.ts)
+and [synthetic tests](src/lib/erp/erpUpgradeFailureRecovery.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Preflight checks independent host operations approval, isolated copy and company
+scope, load budget, pinned program, schema, storage and permission versions,
+and the legacy switch. Major and destructive upgrades require a host recovery
+point strictly before the stop and at most 24 hours old. Platform snapshots
+are recorded separately and cannot supply a recovery point.
+
+After a simulated failure, `restored_access` compares the original release
+and host point with the restored copy. The fixture supplies the latest
+same-scope file and job inventories. Reads require both host and business
+grants after the latest revocation. The copy must preserve denials, queued
+effects, authorization and lease revisions, channel receipts, external
+acceptances and the receipt watermark. Active leases, dispatch and unresolved
+effects block a match.
+
+A match grants no permission to deploy, roll back, disable or reopen the app.
+There is no live server, UI, database, Odoo or migration execution. T08 queue
+and receipt evidence and T09 version, backfill, reference and failure evidence
+still require same-scope live verification.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
