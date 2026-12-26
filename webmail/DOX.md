@@ -2973,6 +2973,27 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP rule evidence and rollback (T17)
+
+The [T17 model](src/lib/erp/erpCardT17.ts) and [fixtures](src/lib/erp/erpCardT17.test.ts)
+form a Stage-0 pure synthetic TypeScript ERP boundary model. It defaults OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The synthetic T16 owner grant fixes the company, administrator, reviewer,
+source receipts, rule revisions, strata, populations and sample stopping counts.
+Expiry excludes the named day. Unsampled configurations remain explicit gaps.
+
+For each enabled rule, the comparison checks create and update threshold hits,
+a condition miss, access denial, the last allowed recursion depth and first
+overflow, dependency invalidation and failure on the final ordered action.
+Only hits may retain effects. Disabled rules record inactive triggers, a miss
+and a denial and stay unknown. Each evidence batch needs a separate original-team
+decision of covered, needs a primitive, needs a dedicated action, suspected code
+or unknown. Invalid or incomplete evidence blocks the whole report.
+
+Receipts and decisions are synthetic inputs. T17 remains on hold pending
+authorized verification. No live server, UI, database, Odoo or migration runs.
+The model loads no plugins, executes no rule source and supplies no T81 runtime.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
