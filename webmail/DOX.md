@@ -1522,6 +1522,19 @@ No marketplace, live installation or rollout change. Server enforcement and
 subscription cancellation, admin and user UI, second-device checks and an
 approved isolated Teams and app directory comparison remain unverified.
 
+### Collaboration retention and legal holds (G21, #1153)
+
+[`policyLegalHold.ts`](src/lib/collab/policyLegalHold.ts) and its
+[synthetic tests](src/lib/collab/policyLegalHold.test.ts) are a pure Stage 0
+design, default OFF. Active holds block deletion and automatic expiry without
+changing member visibility. History requires current membership and membership
+at send time. Case access is separate, excludes subjects and limits reports to
+approved fields. Export requires a distinct reviewer for the same case and
+record revision. Unverified preservation stops migration.
+
+Live server enforcement and audit, admin and member UI, second-device checks
+and approved isolated Teams comparison remain pending. No rollout changed.
+
 ### Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appForPath` route guard in `+layout.svelte`, `'chat'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.chat` (DEFAULT OFF, enforced server-side at the reducer/route layer — the client guard here is UX only).
