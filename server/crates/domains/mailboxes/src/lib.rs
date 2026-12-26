@@ -42,6 +42,7 @@ pub mod recovery_deleted_items;
 pub mod retention_tag_assign;
 pub mod send_recipient_quota;
 pub mod sent_copy_policy;
+pub mod shared_automap_guard;
 pub mod shared_mailbox_automap;
 pub mod sql;
 pub mod three_way_reconcile;
