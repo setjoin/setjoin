@@ -145,6 +145,18 @@ describe('J03 rolling audit adjudication', () => {
 		}
 	});
 
+	it('keeps only declared candidate and review fields in snapshots', () => {
+		const signed = reviewed(candidate(1), 'propose');
+		const input = {
+			...signed,
+			extraRow: { note: 'internal' },
+			review: { ...signed.review, extraReview: { note: 'private' } }
+		};
+		const result = adjudicateRollingAudit([input, { ...input, slot: 69 }], period);
+		expect(result.rows[0].submissions).toStrictEqual([signed]);
+		expect(result.outsideScope).toStrictEqual([{ ...signed, slot: 69 }]);
+	});
+
 	it('freezes detached snapshots including reviews, issue lists and out-of-scope entries', () => {
 		const input = reviewed(candidate(1), 'propose');
 		const result = adjudicateRollingAudit([input, candidate(69)], period);
