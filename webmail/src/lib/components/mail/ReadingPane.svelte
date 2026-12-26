@@ -23,6 +23,7 @@
 	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
 	import { printMessage } from '$lib/mail/printMessage';
+	import { blocks, messagePolicy, threadContext, withKnownSensitivity } from '$lib/mail/sensitivity';
 	import { t, locale } from '$lib/i18n';
 	import { assistComplete } from '$lib/jmap/client';
 	import type { Email, Mailbox, QuickStep } from '$lib/types/jmap';
@@ -151,6 +152,8 @@
 	// The conversation to stack — the full thread when supplied, else the single
 	// context message (so a one-message thread renders exactly one card).
 	const cards = $derived(emails && emails.length ? emails : [email]);
+	const contextMessage = $derived(threadContext(email, cards));
+	const policy = $derived(messagePolicy(contextMessage));
 
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
@@ -603,7 +606,7 @@
 				...(featureAssist
 					? [{ id: 'assist', label: t('mail.assist'), kind: 'menu' as const, priority: 5, width: 30, align: 'end' as const, icon: iconAssist, menuItems: assistMenuItems, onMenuSelect: (id: string) => runAssist(id === 'translate' ? 'translation' : 'summary') }]
 					: []),
-				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, onclick: () => printMessage(email) },
+				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, disabled: blocks(policy, 'print'), onclick: () => printMessage(contextMessage) },
 				{ id: 'star', label: isStarred ? 'Unstar' : 'Star', kind: 'icon', pinned: true, priority: 10, width: 26, align: 'end', active: isStarred, icon: iconStar, onclick: onStar }
 			]}
 		/>
@@ -731,14 +734,15 @@
 		<div class="sj-reading-pane__cards">
 			{#each cards as m (m.id)}
 				<MessageCard
-					email={m}
+					email={withKnownSensitivity(m, email)}
 					expanded={expandedIds.has(m.id)}
 					onToggle={() => toggleCard(m.id)}
 					accountId={accountId}
 					onReply={onReply}
 					onReplyAll={onReplyAll}
 					onForward={onForward}
-					onResend={onResend}
+					contextForwardBlocked={blocks(policy, 'forward')}
+					onResend={policy.kind === 'advisory' ? onResend : undefined}
 					onVoteResponse={onVoteResponse}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
@@ -747,7 +751,8 @@
 		</div>
 
 		<!-- Quick Steps (A2) -->
-		{#if quickSteps.length > 0 && onApplyQuickStep}
+		<!-- A macro can forward mail and its server-side definition can change. -->
+		{#if quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

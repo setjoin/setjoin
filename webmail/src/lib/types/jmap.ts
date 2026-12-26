@@ -320,6 +320,8 @@ export interface Email {
   textBody?: { partId: string; type: string }[];
   priority?: number;
   sensitivity?: string;
+  /** Optional local action policy. No server enforcement is implied. */
+  sensitivityPolicy?: import('$lib/mail/sensitivity').SensitivityPolicy;
   readReceiptRequested?: boolean;
   deliveryReceiptRequested?: boolean;
   voteOptions?: string[];

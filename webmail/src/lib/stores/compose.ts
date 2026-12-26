@@ -1,6 +1,7 @@
 import { mailLoginGeneration } from '$lib/offline/mailLogin';
 import { mailTeardownPending } from '$lib/offline/personalSession';
 import { writable, get } from 'svelte/store';
+import type { SensitivityChoice } from '$lib/mail/sensitivity';
 
 export interface ComposeAttachment {
 	name: string;
@@ -23,9 +24,11 @@ export interface ComposeOpts {
 	subject?: string;
 	body?: string;
 	replyTo?: string;
+	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
+	omitReplyQuote?: boolean;
 	expanded?: boolean;
 	priority?: 'high' | 'normal' | 'low';
-	sensitivity?: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity?: SensitivityChoice;
 	categories?: string[];
 	attachments?: ComposeAttachment[];
 	scheduledAt?: string;
@@ -52,7 +55,7 @@ export interface ComposeLiveSnapshot {
 	subject: string;
 	body: string;
 	priority: 'high' | 'normal' | 'low';
-	sensitivity: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity: SensitivityChoice;
 	categories: string[];
 	scheduledAt: string;
 	readReceipt: boolean;

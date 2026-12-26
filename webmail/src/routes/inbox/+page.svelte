@@ -20,7 +20,8 @@
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { selectionFromUrl, replyAllRecipients, resendPrefill } from '$lib/stores/inboxModel';
+	import { selectionFromUrl, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -348,6 +349,9 @@
 		);
 	});
 
+	const selectedSource = $derived(store.selectedEmail && composeSource(store.selectedEmail.id, store));
+	const selectedPolicy = $derived(selectedSource && messagePolicy(selectedSource));
+
 	// The SINGLE compose-open gate: every compose entry point (Compose button,
 	// reply/reply-all/forward/resend/schedule-reply/vote, the 'c'/'r'/'a'/'f'
 	// keyboard shortcuts) routes through this function, so the read-only DANGER
@@ -356,6 +360,7 @@
 	// bypass a merely-disabled toolbar button).
 	function openComposeInContext(opts: ComposeOpts = {}) {
 		if (sharedReadOnly) return;
+		opts = withReplySensitivity(opts, store);
 		// Multi-compose cap (QoL #18): open() returns null when 3 windows are already
 		// open — toast and ask the user to close one rather than silently no-op.
 		const id =
@@ -562,7 +567,7 @@
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
 		try {
 			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, store.workspaceSignal, store.accountOverride);
-			if (full && current()) store.selectedEmail = full;
+			if (full && current()) store.selectedEmail = withKnownSensitivity(full, email);
 		} catch { /* keep the list item on fetch failure */ }
 		// Conversation-view depth: stack the whole thread as collapsible cards.
 		if (current()) store.loadThread(email);
@@ -787,19 +792,20 @@
 	}
 
 	function forwardEmail() {
-		if (!store.selectedEmail) return;
-		openComposeInContext({
-			subject: 'Fwd: ' + (store.selectedEmail.subject || ''),
-			body: store.selectedEmail.preview || '',
-		});
+		if (!selectedSource || !selectedPolicy) return;
+		if (blocks(selectedPolicy, 'forward')) {
+			showToast(t('sensitivity.noForward'));
+			return;
+		}
+		openComposeInContext(forwardPrefill(selectedSource));
 	}
 
 	// Resend after NDR/bounce: a FRESH compose seeded with the original
 	// recipients/subject/body (resendPrefill carries no id — brand-new submission,
 	// never a reuse of the immutable bounced queue row / its Message-ID).
 	function resendEmail() {
-		if (!store.selectedEmail) return;
-		openComposeInContext(resendPrefill(store.selectedEmail));
+		if (!selectedSource || selectedPolicy?.kind !== 'advisory') return;
+		openComposeInContext(resendPrefill(selectedSource));
 	}
 
 	// Reply All (A2): original sender → To; all other to+cc → Cc; self removed.
@@ -855,7 +861,7 @@
 	// Apply a Quick Step macro to the selected message (A2). Plain confirmation
 	// toast (no undo) — a macro runs multiple actions, so a partial revert misleads.
 	async function applyQuickStepTo(id: string) {
-		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep) return;
+		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep || selectedPolicy?.kind !== 'advisory') return;
 		const current = workspace();
 		if (!current()) return;
 		store.applyingQuickStep = id;
@@ -938,7 +944,7 @@
 	}
 
 	async function sendReply(text: string): Promise<ReplyOutcome> {
-		const email = store.selectedEmail;
+		const email = selectedSource;
 		const epoch = paneEpoch;
 		const owner = workspace(true);
 		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
@@ -1709,8 +1715,8 @@
 				{#key JSON.stringify([mbxParam ?? accountIdVal, store.selectedEmail.id])}
 					<svelte:boundary>
 						<ReadingPane
-							email={store.selectedEmail}
-							emails={store.threadEmails.length ? store.threadEmails : [store.selectedEmail]}
+							email={selectedSource ?? store.selectedEmail}
+							emails={threadWithListSensitivity(store.threadEmails, store.emails)}
 							mailboxes={store.mailboxes}
 							currentRole={store.selectedRole}
 							quickSteps={inSharedContext ? [] : store.quickSteps}

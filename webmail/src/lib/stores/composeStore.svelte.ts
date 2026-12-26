@@ -41,6 +41,7 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib/mail/sensitivity';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
@@ -215,7 +216,18 @@ export class ComposeStore {
 	voteResponse = $state('');
 	useVoting = $state(false);
 	priority = $state<ComposePriority>('normal');
-	sensitivity = $state<'normal' | 'personal' | 'private' | 'confidential'>('normal');
+	sensitivity = $state<SensitivityChoice>('normal');
+	get sensitivityRefusal() {
+		const policy = requestedPolicy(this.sensitivity);
+		if (policy.kind === 'advisory') return null;
+		// Neither GAL membership nor S/MIME availability grants usage rights.
+		return submissionRefusal(policy, [this.to, this.cc, this.bcc].flatMap((raw) => this.parseAddrList(raw)));
+	}
+	#checkSensitivity() {
+		if (this.sensitivityRefusal) {
+			throw new MailWriteIssue('unavailable', 'Protected submission is unavailable', 'sensitivity');
+		}
+	}
 	sendTags = $state<string[]>([]);
 	plainTextOnly = $state(false);
 	smimeEncrypt = $state(false);
@@ -341,6 +353,7 @@ export class ComposeStore {
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
 	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
+		this.#checkSensitivity();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
@@ -432,6 +445,7 @@ export class ComposeStore {
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
+		this.#checkSensitivity();
 		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
@@ -526,6 +540,7 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
+		this.#checkSensitivity();
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
 		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
 		let staged: string | null = null;
@@ -1366,6 +1381,7 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
+		if (this.sensitivityRefusal) return 'skipped';
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {
