@@ -727,10 +727,7 @@ mod tests {
                 },
                 ..LIVE
             };
-            assert_eq!(
-                g.check(invalid, BUDGET, Inspect, 0),
-                Err(Denial::InvalidPolicy)
-            );
+            assert_eq!(g.check(invalid, BUDGET, Inspect, 0), Err(Denial::InvalidPolicy));
             assert!(g.check(grown, BUDGET, Inspect, 0)?.held);
             assert_eq!(g.check(LIVE, BUDGET, Inspect, 0), Err(Denial::LegalHold));
         }
