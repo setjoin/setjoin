@@ -1331,6 +1331,18 @@ approved isolated comparisons of parameters, return values and trigger order.
 [Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
 only. Windows Excel and Word comparisons and external dependencies remain unverified.
 
+#### Photo timeline and scans (F15, #1004)
+
+`src/lib/drive/photoScanTimeline.ts` is a pure presentation module with synthetic
+fixtures only. Album references grant no access. Each call checks the current
+owner/share snapshot and exact version digest before grouping or counting.
+Days use the recorded offset, with upload time labeled only when capture data
+is absent. Ambiguous times and scans with inaccessible pages fail closed.
+Scan order and local deskew/OCR metadata preserve original page references
+on processing failure. No location data or media leaves the module.
+Live authorization, preview UI, device capture, PDF generation, OCR and
+isolated OneDrive comparison remain pending. F15 stays off.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
