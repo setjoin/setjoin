@@ -3,6 +3,7 @@
 mod admission;
 mod delivery;
 mod envelope;
+pub mod dsn_generator;
 mod framing;
 pub mod inbound;
 pub mod mail_auth;
