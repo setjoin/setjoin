@@ -91,7 +91,8 @@ impl SpfGuard {
     /// Supply the effective envelope sender (postmaster@HELO for a null
     /// reverse path). The sender domain is the root of this evaluation.
     /// This profile accepts ASCII dot-separated local parts containing
-    /// letters, digits, hyphens, underscores and plus signs.
+    /// letters, digits, hyphens, underscores and plus signs. Each segment
+    /// must fit the 1..=63 byte label limit for %{l} and %{s} expansion.
     pub fn new(sender: &str, client: IpAddr) -> Result<Self, SpfError> {
         if sender.len() > 254 {
             return Err(PermError(Violation::InvalidSender));
@@ -101,7 +102,7 @@ impl SpfGuard {
             .ok_or(PermError(Violation::InvalidSender))?;
         if local.len() > 64
             || !local.split('.').all(|atom| {
-                !atom.is_empty()
+                (1..=63).contains(&atom.len())
                     && atom
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
@@ -528,6 +529,22 @@ mod tests {
             v6.expand_local("%{i}.%{v}")?,
             "2.0.0.1.0.d.b.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.a.b.c.d.ip6"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn sender_segments_must_fit_local_macro_labels() -> Result<(), SpfError> {
+        for local in ["a".repeat(63), format!("{}.b", "a".repeat(62))] {
+            let sender = format!("{local}@example.org");
+            let mut guard = SpfGuard::new(&sender, CLIENT)?;
+            assert_eq!(guard.expand_local("%{l}")?, local);
+            assert_eq!(guard.expand_local("%{s}")?, sender);
+        }
+        let oversized = format!("{}@example.org", "a".repeat(64));
+        assert!(matches!(
+            SpfGuard::new(&oversized, CLIENT),
+            Err(PermError(Violation::InvalidSender))
+        ));
         Ok(())
     }
 

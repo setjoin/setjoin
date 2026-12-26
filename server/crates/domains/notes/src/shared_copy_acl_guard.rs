@@ -6,8 +6,11 @@
 
 use crate::canonical::{normalize_categories, NotesError};
 use crate::notes_workspace_facade::MAX_GRANTS;
-use crate::page_tag_acl_index::{Id, PageTags, MAX_TAGS, MAX_TAG_BYTES};
+use crate::page_tag_acl_index::{Id, PageTags, TagIndex, MAX_TAGS};
 use crate::recovery::{LiveAccess, PageId, PageKey, Protection, Role as MemberRole};
+
+/// Maximum lifetime from issuance, in seconds (30 days).
+pub const MAX_SHARE_LINK_TTL_SECS: i64 = 30 * 86_400;
 
 /// Only direct access by the verified notebook owner can satisfy Owner.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -103,10 +106,19 @@ pub fn plan_shared_copy(
 
     // Never inspect or even count personal tags or mail references. A hidden
     // field must not influence validation, truncation or the projected result.
-    if page.page_tags.len() > MAX_TAGS || page.page_tags.iter().any(|s| s.len() > MAX_TAG_BYTES) {
+    if page.page_tags.len() > MAX_TAGS {
         return Err(NotesError::InvalidCategory);
     }
-    let tags: Vec<_> = page.page_tags.iter().map(|s| (*s).to_owned()).collect();
+    // Lookup validates the same bounded paths as indexing. An empty index
+    // needs no private data and preserves the original display spelling.
+    let index = TagIndex::default();
+    let mut tags = Vec::with_capacity(page.page_tags.len());
+    for &tag in page.page_tags {
+        index
+            .pages_for_tag(tag)
+            .map_err(|_| NotesError::InvalidCategory)?;
+        tags.push(tag.to_owned());
+    }
     if normalize_categories(&tags)? != tags {
         return Err(NotesError::InvalidCategory);
     }
@@ -188,9 +200,13 @@ pub fn authorize(
             || link.actor != access.actor
             || link.copy != copy
             || link.role == Role::Owner
-            || link.issued_at < 0
+            || link.issued_at <= 0
             || now < link.issued_at
             || now >= link.expires_at
+            || link
+                .expires_at
+                .checked_sub(link.issued_at)
+                .is_none_or(|ttl| ttl > MAX_SHARE_LINK_TTL_SECS)
         {
             return Err(NotesError::NotFound);
         }
@@ -206,6 +222,7 @@ pub fn authorize(
 mod tests {
     use super::*;
     use crate::canonical::CATEGORY_LEN_MAX;
+    use crate::page_tag_acl_index::{MAX_TAG_BYTES, MAX_TAG_DEPTH};
     use crate::recovery::Policy;
 
     const OWNER: i64 = 7;
@@ -414,6 +431,23 @@ mod tests {
         for tags in invalid {
             assert_eq!(project(tags), Err(NotesError::InvalidCategory));
         }
+        let deep = format!("{}b", "a/".repeat(MAX_TAG_DEPTH));
+        for tag in [
+            "a\u{1f}b",
+            "a\u{9f}b",
+            "a\u{202e}b",
+            "a\u{2066}b",
+            "a\\b",
+            "/a",
+            "a/",
+            "a//b",
+            "a/ /b",
+            "a/./b",
+            "a/../b",
+            &deep,
+        ] {
+            assert_eq!(project(&["Work", tag]), Err(NotesError::InvalidCategory));
+        }
     }
 
     #[test]
@@ -503,6 +537,24 @@ mod tests {
                 Err(NotesError::NotFound)
             );
         }
+    }
+
+    #[test]
+    fn links_require_positive_issuance_and_bounded_original_lifetime() {
+        let access = live(MEMBER);
+        let check = |issued_at, expires_at| {
+            let link = ShareLink {
+                issued_at,
+                expires_at,
+                ..LINK
+            };
+            authorize(COPY, &access, via(link, expires_at - 1), Role::Read)
+        };
+        assert_eq!(check(0, 100), Err(NotesError::NotFound));
+        let limit = LINK.issued_at + MAX_SHARE_LINK_TTL_SECS;
+        assert_eq!(check(LINK.issued_at, limit), Ok(Role::Write));
+        assert_eq!(check(LINK.issued_at, limit + 1), Err(NotesError::NotFound));
+        assert_eq!(check(LINK.issued_at, i64::MAX), Err(NotesError::NotFound));
     }
 
     #[test]

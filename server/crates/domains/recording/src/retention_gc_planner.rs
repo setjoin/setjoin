@@ -107,19 +107,20 @@ impl RecordingSnapshot<'_> {
         if self.consent == ArchiveConsent::Unknown {
             return Err(PlanError::UnknownConsent);
         }
-        if self.state != RecordingState::Ready {
-            return Ok(false);
+        if matches!(self.retention, Retention::Days(..=0)) {
+            return Err(PlanError::InvalidRetention);
         }
-        let end = self
-            .ended_at_secs
-            .filter(|end| (0..=now_secs).contains(end))
-            .ok_or(PlanError::InvalidTime)?;
+        // An unfinished recording may lack an end time. Any supplied time
+        // must still be valid before its references can protect the batch.
+        let end = match self.ended_at_secs {
+            Some(end) if !(0..=now_secs).contains(&end) => return Err(PlanError::InvalidTime),
+            _ if self.state != RecordingState::Ready => return Ok(false),
+            Some(end) => end,
+            None => return Err(PlanError::InvalidTime),
+        };
         let Retention::Days(days) = self.retention else {
             return Ok(false);
         };
-        if days <= 0 {
-            return Err(PlanError::InvalidRetention);
-        }
         let sweep_at = days
             .checked_mul(SECONDS_PER_DAY)
             .and_then(|duration| end.checked_add(duration))
@@ -494,6 +495,30 @@ mod tests {
                 index: 1
             }))
         );
+    }
+
+    #[test]
+    fn malformed_non_ready_record_aborts_the_whole_plan() {
+        let media: &[&[Segment]] = &[&[segment(0, 1)]];
+        let expired = snapshot(1, media);
+        let mut pending = snapshot(2, media);
+        pending.state = RecordingState::Active;
+        pending.ended_at_secs = None;
+        for days in [-1, 0] {
+            pending.retention = Retention::Days(days);
+            assert_eq!(
+                plan(&[expired, pending], DEADLINE).err(),
+                Some(PlanError::InvalidRetention)
+            );
+        }
+        pending.retention = Retention::Indefinite;
+        for end in [-1, DEADLINE + 1] {
+            pending.ended_at_secs = Some(end);
+            assert_eq!(
+                plan(&[expired, pending], DEADLINE).err(),
+                Some(PlanError::InvalidTime)
+            );
+        }
     }
 
     #[test]
