@@ -9,6 +9,7 @@
 //! with [`feature_enabled`] + [`app_entitled`] before any resource lookup.
 #![forbid(unsafe_code)]
 
+pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
 pub mod ink;
