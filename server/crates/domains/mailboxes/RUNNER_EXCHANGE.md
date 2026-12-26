@@ -88,6 +88,25 @@ A repeated create returns the saved result with `replayed: true`. The audited
 reducer treats that request as a no-op and leaves the original idempotency
 record, audit entries and notifications unchanged.
 
+### Exchange assessment claim checks
+
+`src/exchange_claim.rs` checks decision and resolution results before the
+audited transaction commits. It uses the V1 capability ceilings compiled from
+`config/exchange-replacement/registry-v1.json`. Mapping strength increases from
+`none` through `alternative` and `transformed` to `native`. An invalid decision
+rolls back with `BZ316`. Both the requested and stored waiver expiry must be
+strictly later than the decision time and the current time.
+
+An invalid claim rolls back the entire snapshot with `BZ320`, preserving the
+reducer's digest contract. A waiver can justify at most `experimental` within
+both ceilings. The current SQL resolver omits `waiverExpiresAt` from claim
+rows, so Rust rejects positive waived claims even for a still-live waiver.
+Direct SQL callers do not pass through these checks. Run
+`cargo test --locked -p setjoin-mailboxes --lib exchange::claim::tests` in
+`server/` for the validator cases.
+
+### Exchange authorization and artifacts
+
 Every sensitive Exchange permission (including the audit GET) requires fresh AAL2.
 A valid assertion includes signed `iat` within five minutes, at most 30 seconds future,
 `acr=aal2`, a nonempty JTI, `mfa` and two distinct known factors, at most 16 distinct
