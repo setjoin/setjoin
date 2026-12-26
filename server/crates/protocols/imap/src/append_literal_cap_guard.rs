@@ -1101,7 +1101,7 @@ mod tests {
         };
         assert_eq!(guard.observe(revoked), Err(Error::Fenced));
         let mut foreign = live(&rights);
-        foreign.binding.tenant_id = 999;
+        foreign.binding.folder.tenant_id = 999;
         assert_eq!(guard.observe(foreign), Err(Error::AccessDenied));
         Ok(())
     }
