@@ -4,6 +4,7 @@
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod eas_sync;
+pub mod ews_soap;
 #[cfg(feature = "wire")]
 pub mod input;
 pub mod mapi_http;
