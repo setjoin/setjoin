@@ -557,6 +557,22 @@ The coordinator uses three components in `src/lib/components/mail/`.
 
 ---
 
+### Cross-terminal notifications and accessibility (#984)
+
+[A18](src/lib/mail/notificationA11yMatrix.ts) defines pure synthetic checks
+for reading, sending and meeting responses in zh/en/de on Windows, macOS,
+Web, iOS and Android. Record keyboard completion and exit, focus, localized
+announcements, reflow at 200% zoom, reduced motion and contrast separately
+from visual and spoken previews, duplicate delivery, reconnect and click
+access. Missing observations stay pending. Lock or sharing uncertainty
+requires redaction. Do Not Disturb suppresses the alert.
+
+No server, UI, service worker or native device wiring changes here. Live
+delivery, second-terminal replay, revocation and the isolated Outlook Classic
+and Windows screen reader comparison remain pending. Keep sample digests,
+builds, role, locale, region, settings, steps and redacted reference and
+candidate results with the eventual review. Unexplained differences cannot pass.
+
 ### Deleted mail recovery
 
 The personal Trash view links to `/recover`. The link stays out of delegated
