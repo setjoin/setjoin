@@ -289,6 +289,16 @@ that key always use the dedicated `/api/admin/dengbao/sod-mode` endpoint. Its ro
 assignment preflight is authoritative; the generic feature endpoint intentionally
 rejects the key so the separation-of-duty invariant cannot be bypassed.
 
+### Web collaboration pilot (G04, #1152)
+
+`src/lib/collab/pilotAllowlist.ts` models synthetic SP-A checks only. Each page,
+direct request and subscription requires explicit enablement, separate SP-A approval
+and one current user grant for the exact tenant and internal member. Groups and
+guests confer no access. Only internal chat is in scope. Rechecking a fresh snapshot
+signals session removal on expiry, revocation or account replacement and returns
+minimal audit metadata. Live server enforcement, UI and device integration, session
+teardown, audit persistence and isolated Teams comparison remain pending.
+
 ### Native bridge (C0)
 
 `src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser and the Electron desktop shell.
