@@ -3,7 +3,95 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
-	import { locale, localeCode } from '$lib/i18n';
+	import { formatNumber, locale, localeCode, t, type Locale } from '$lib/i18n';
+
+	// Keep names in <bdi> while allowing each language to place them within a sentence.
+	type NamedMessage = readonly [before: string, after: string];
+	interface PanelCopy {
+		title: string;
+		internal: string;
+		external: string;
+		domainUnavailable: string;
+		federated: string;
+		guest: string;
+		invitations: (count: string) => string;
+		sharing: (domains: string[]) => string;
+		history: string;
+		historyUnavailable: string;
+		noDownloads: string;
+		noExports: string;
+		noDownloadsOrExports: string;
+		retention: string;
+		revoke: string;
+		revokeLabel: (name: string, domain: string) => string;
+		question: NamedMessage;
+		consequence: NamedMessage;
+		confirm: string;
+		revoking: NamedMessage;
+		revoked: NamedMessage;
+		failure: string;
+	}
+
+	const labels: Record<Locale, PanelCopy> = {
+		en: {
+			title: 'Room access', internal: 'Internal', external: 'External domains',
+			domainUnavailable: 'Domain unavailable', federated: 'Federated', guest: 'Guest',
+			invitations: count => `Pending invitations (${count})`,
+			sharing: domains => `Check your sharing policy before granting access to ${domains.join(', ')}.`,
+			history: 'History only since joining on', historyUnavailable: 'History start unavailable',
+			noDownloads: 'Downloads are disabled by policy.',
+			noExports: 'Exports are disabled by policy.',
+			noDownloadsOrExports: 'Downloads and exports are disabled by policy.',
+			retention: 'Federated organizations keep their own copies of messages under their own retention policies.',
+			revoke: 'Revoke access',
+			revokeLabel: (name, domain) => `Revoke access for ${name} at ${domain}`,
+			question: ['Revoke access for ', '?'],
+			consequence: ['They will lose access to ', ' immediately.'],
+			confirm: 'Confirm revocation',
+			revoking: ['Revoking access for ', '…'],
+			revoked: ['Access revoked for ', '.'],
+			failure: 'Could not revoke access. Check the room membership and try again.',
+		},
+		zh: {
+			title: '房间访问权限', internal: '仅限内部', external: '外部域名',
+			domainUnavailable: '域名不可用', federated: '联合', guest: '访客',
+			invitations: count => `待处理的邀请（${count}）`,
+			sharing: domains => `向 ${domains.join('、')} 授予访问权限前，请先检查共享策略。`,
+			history: '仅可查看加入后的消息，加入时间为', historyUnavailable: '无法获取历史消息的起始时间',
+			noDownloads: '策略禁止下载。',
+			noExports: '策略禁止导出。',
+			noDownloadsOrExports: '策略禁止下载和导出。',
+			retention: '联合组织会根据各自的保留策略保存消息副本。',
+			revoke: '撤销访问权限',
+			revokeLabel: (name, domain) => `撤销访问权限（${name}，${domain}）`,
+			question: ['要撤销 ', ' 的访问权限吗？'],
+			consequence: ['该访客将立即失去对 ', ' 的访问权限。'],
+			confirm: '确认撤销',
+			revoking: ['正在撤销 ', ' 的访问权限…'],
+			revoked: ['已撤销 ', ' 的访问权限。'],
+			failure: '无法撤销访问权限。请检查房间成员列表后重试。',
+		},
+		de: {
+			title: 'Raumzugriff', internal: 'Intern', external: 'Externe Domains',
+			domainUnavailable: 'Domain nicht verfügbar', federated: 'Föderiert', guest: 'Gast',
+			invitations: count => `Ausstehende Einladungen (${count})`,
+			sharing: domains => `Prüfen Sie Ihre Freigaberichtlinie, bevor Sie ${domains.join(', ')} Zugriff gewähren.`,
+			history: 'Verlauf nur seit dem Beitritt am', historyUnavailable: 'Beginn des Verlaufs nicht verfügbar',
+			noDownloads: 'Downloads sind durch die Richtlinie deaktiviert.',
+			noExports: 'Exporte sind durch die Richtlinie deaktiviert.',
+			noDownloadsOrExports: 'Downloads und Exporte sind durch die Richtlinie deaktiviert.',
+			retention: 'Föderierte Organisationen speichern eigene Nachrichtenkopien gemäß ihren Aufbewahrungsrichtlinien.',
+			revoke: 'Zugriff entziehen',
+			revokeLabel: (name, domain) => `Zugriff entziehen für ${name} bei ${domain}`,
+			question: ['Zugriff für ', ' entziehen?'],
+			consequence: ['Der Gast verliert sofort den Zugriff auf ', '.'],
+			confirm: 'Entzug bestätigen',
+			revoking: ['Zugriff für ', ' wird entzogen…'],
+			revoked: ['Zugriff für ', ' wurde entzogen.'],
+			failure: 'Der Zugriff konnte nicht entzogen werden. Prüfen Sie die Mitgliederliste des Raums und versuchen Sie es erneut.',
+		},
+	};
+	const copy = $derived(labels[$locale]);
 
 	// Only active, server-classified memberships belong here. Domains are display data.
 	interface Guest {
@@ -131,24 +219,28 @@
 	}
 </script>
 
+{#snippet named(message: NamedMessage, name: string)}
+	{message[0]}<bdi>{name}</bdi>{message[1]}
+{/snippet}
+
 {#snippet revokeFailure()}
-	<p role="alert">Could not revoke access. Check the room membership and try again.</p>
+	<p role="alert">{copy.failure}</p>
 {/snippet}
 
 <section aria-labelledby={panelId}>
 	<header>
-		<h2 id={panelId} tabindex="-1" bind:this={heading}>Room access · <bdi>{channelName}</bdi></h2>
+		<h2 id={panelId} tabindex="-1" bind:this={heading}>{copy.title} · <bdi>{channelName}</bdi></h2>
 		{#if domains.size === 0}
 			<span class="badge internal">
 				<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3 4 6v6q0 6 8 10 8-4 8-10V6zM8 12l3 3 5-6" /></svg>
-				Internal
+				{copy.internal}
 			</span>
 		{/if}
 	</header>
 	<div role="status">
 		{#if selection && selection.channelId === channelId}
-			{#if phase === 'pending'}Revoking access for <bdi>{selection.displayName}</bdi>…
-			{:else if phase === 'complete'}Access revoked for <bdi>{selection.displayName}</bdi>.{/if}
+			{#if phase === 'pending'}{@render named(copy.revoking, selection.displayName)}
+			{:else if phase === 'complete'}{@render named(copy.revoked, selection.displayName)}{/if}
 		{/if}
 	</div>
 
@@ -158,24 +250,24 @@
 
 	{#if pending.length}
 		<div class="warning" role="alert">
-			<strong>Pending invitations ({pendingInviteDomains.length})</strong>
-			<p>Check your sharing policy before granting access to {pending.join(', ')}.</p>
+			<strong>{copy.invitations(formatNumber(pendingInviteDomains.length))}</strong>
+			<p>{copy.sharing(pending)}</p>
 		</div>
 	{/if}
 
 	{#if domains.size}
-		<h3>External domains</h3>
-		<ul aria-label="External domains">
+		<h3>{copy.external}</h3>
+		<ul aria-label={copy.external}>
 			{#each domains as [domain, members] (domain)}
 				<li>
 					<div class="row">
-						<strong><bdi dir="ltr">{domain || 'Domain unavailable'}</bdi></strong>
+						<strong><bdi dir="ltr">{domain || copy.domainUnavailable}</bdi></strong>
 						{#if partners.has(domain)}
 							<span class="badge federated">
 								<svg aria-hidden="true" viewBox="0 0 24 24">
 									<circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" /><path d="M3 12h18" />
 								</svg>
-								Federated
+								{copy.federated}
 							</span>
 						{/if}
 					</div>
@@ -188,7 +280,7 @@
 									<svg aria-hidden="true" viewBox="0 0 24 24">
 										<circle cx="10" cy="7" r="4" /><path d="M3 21v-2a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v2M20 7v6m-3-3h6" />
 									</svg>
-									Guest
+									{copy.guest}
 								</span>
 								<bdi>{guest.displayName}</bdi>
 								{#if onRevokeGuest}
@@ -196,33 +288,33 @@
 										type="button"
 										hidden={selected}
 										disabled={!!selection && phase === 'pending'}
-										aria-label={`Revoke access for ${guest.displayName} at ${domain}`}
+										aria-label={copy.revokeLabel(guest.displayName, domain)}
 										onclick={(event) => begin(guest, event.currentTarget)}
-									>Revoke access</button>
+									>{copy.revoke}</button>
 								{/if}
 							</div>
 							<p>
 								{#if guest.sinceJoinedAt && Number.isFinite(joined)}
-									History only since joining on
+									{copy.history}
 									<time datetime={guest.sinceJoinedAt}>{timestamp.format(joined)} UTC</time>
 								{:else}
-									History start unavailable
+									{copy.historyUnavailable}
 								{/if}
 							</p>
 							{#if !guest.canDownload && !guest.canExport}
-								<p>Downloads and exports are disabled by policy.</p>
+								<p>{copy.noDownloadsOrExports}</p>
 							{:else if !guest.canDownload || !guest.canExport}
-								<p>{guest.canDownload ? 'Exports' : 'Downloads'} are disabled by policy.</p>
+								<p>{guest.canDownload ? copy.noExports : copy.noDownloads}</p>
 							{/if}
 							{#if selected && phase !== 'complete'}
 								<fieldset>
-									<legend>Revoke access for <bdi>{guest.displayName}</bdi>?</legend>
-									<p>They will lose access to <bdi>{channelName}</bdi> immediately.</p>
+									<legend>{@render named(copy.question, guest.displayName)}</legend>
+									<p>{@render named(copy.consequence, channelName)}</p>
 									<div class="row">
 										<button type="button" bind:this={cancelButton} disabled={phase === 'pending'}
-											onclick={() => void cancel()} onkeydown={handleKey}>Cancel</button>
+											onclick={() => void cancel()} onkeydown={handleKey}>{t('common.cancel')}</button>
 										<button type="button" class="danger" aria-disabled={phase === 'pending'}
-											onclick={() => void revoke()} onkeydown={handleKey}>Confirm revocation</button>
+											onclick={() => void revoke()} onkeydown={handleKey}>{copy.confirm}</button>
 									</div>
 									{#if phase === 'failed'}
 										{@render revokeFailure()}
@@ -235,7 +327,7 @@
 			{/each}
 		</ul>
 		{#if partners.size}
-			<p>Federated organizations keep their own copies of messages under their own retention policies.</p>
+			<p>{copy.retention}</p>
 		{/if}
 	{/if}
 </section>
@@ -278,7 +370,7 @@
 		width: var(--space-4);
 		height: var(--space-4);
 		fill: none;
-		stroke: currentColor;
+		stroke: currentcolor;
 		stroke-width: 1.75;
 		stroke-linecap: round;
 		stroke-linejoin: round;
@@ -306,7 +398,7 @@
 	button:hover { background: var(--surface-hover); }
 	button:active { background: var(--surface-pressed); }
 	.danger, p[role='alert'] { color: var(--danger-fg); }
-	.danger { border-color: currentColor; }
+	.danger { border-color: currentcolor; }
 	button:disabled, button[aria-disabled='true'] {
 		background: var(--surface-disabled);
 		color: var(--text-disabled);
@@ -314,9 +406,11 @@
 		cursor: not-allowed;
 	}
 	:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
 	@media (pointer: coarse), (max-width: 767px) {
 		button { min-block-size: var(--touch-target-min); min-inline-size: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		section, fieldset, .badge, button { border-color: ButtonBorder; }
 		button:disabled, button[aria-disabled='true'] { color: GrayText; border-color: GrayText; }

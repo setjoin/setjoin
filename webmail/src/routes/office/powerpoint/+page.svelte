@@ -1,0 +1,318 @@
+<svelte:options runes={true} />
+
+<script lang="ts">
+	import { page } from '$app/state';
+	import OfficeWorkspaceShell from '$lib/components/office/OfficeWorkspaceShell.svelte';
+	import PptxSlideWorkspace from '$lib/components/office/PptxSlideWorkspace.svelte';
+	import PptxTransitionInspector from '$lib/components/office/PptxTransitionInspector.svelte';
+	import PptxAnimationTimeline from '$lib/components/office/PptxAnimationTimeline.svelte';
+	import PptxPresenterConsole from '$lib/components/office/PptxPresenterConsole.svelte';
+	import PptxMediaNarrationPanel from '$lib/components/office/PptxMediaNarrationPanel.svelte';
+	import { Button, Select } from '$lib/components/ui';
+	import { getNodesMeta } from '$lib/drive/api';
+	import { editorErrorKey } from '$lib/drive/errors';
+	import { t } from '$lib/i18n';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
+	import {
+		exportOfficePdf, OfficeApiError, openOfficeDocument, type OfficeVersion
+	} from '$lib/office/nativeOfficeApi';
+	import type { PptxSlide } from '$lib/office/pptxEditorStore.svelte';
+	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+	import { downloadBlob } from '$lib/utils/downloadBlob';
+
+	type Slide = PptxSlide & { transition: boolean; timing: boolean; media: boolean };
+	type Deck = {
+		name: string;
+		pin: OfficeVersion;
+		slides: Slide[];
+		signal: AbortSignal;
+	};
+
+	function queryId(key: string) {
+		const values = page.url.searchParams.getAll(key);
+		if (!values.length) return undefined;
+		const id = Number(values[0]);
+		return values.length === 1 && /^[1-9]\d*$/.test(values[0]) && Number.isSafeInteger(id) ? id : null;
+	}
+
+	function bytesOf(encoded: string) {
+		const binary = atob(encoded);
+		const bytes = new Uint8Array(binary.length);
+		for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+		return bytes;
+	}
+
+	// The native API supplies package bytes, not an editable slide model. Read only
+	// the XML parts needed for a bounded text preview. Never serialize this lossy view.
+	function xmlReader(encoded: string, signal: AbortSignal) {
+		if (encoded.length > 64 * 1024 * 1024) throw new RangeError();
+		const bytes = bytesOf(encoded);
+		const zip = new DataView(bytes.buffer);
+		const word = (at: number) => zip.getUint16(at, true);
+		const dword = (at: number) => zip.getUint32(at, true);
+		const utf8 = new TextDecoder('utf-8', { fatal: true });
+		const entries: Record<string, number> = Object.create(null);
+		// Classic ZIP central directory, without multi-disk or ZIP64 extensions.
+		let end = bytes.length - 22;
+		const earliest = Math.max(0, end - 0xffff);
+		while (end >= earliest && dword(end) !== 0x06054b50) end--;
+		if (end < earliest || end + 22 + word(end + 20) !== bytes.length || dword(end + 4) !== 0
+			|| word(end + 8) !== word(end + 10) || word(end + 10) > 8192) throw new RangeError();
+		const directory = dword(end + 16);
+		let offset = directory;
+		for (let i = 0; i < word(end + 10); i++) {
+			if (dword(offset) !== 0x02014b50) throw new RangeError();
+			const length = word(offset + 28);
+			const name = utf8.decode(bytes.subarray(offset + 46, offset + 46 + length));
+			if (Object.hasOwn(entries, name)) throw new RangeError();
+			entries[name] = offset;
+			offset += 46 + length + word(offset + 30) + word(offset + 32);
+		}
+		if (offset !== end) throw new RangeError();
+
+		let remaining = 8 * 1024 * 1024;
+		return async (name: string) => {
+			signal.throwIfAborted();
+			const entry = entries[name];
+			if (entry === undefined || (word(entry + 8) & 1) !== 0) throw new RangeError();
+			const local = dword(entry + 42);
+			const start = local + 30 + word(local + 26) + word(local + 28);
+			const size = dword(entry + 24);
+			const stop = start + dword(entry + 20);
+			const method = word(entry + 10);
+			if (dword(local) !== 0x04034b50 || word(local + 8) !== method || stop > directory
+				|| utf8.decode(bytes.subarray(local + 30, local + 30 + word(local + 26))) !== name
+				|| size > remaining || stop - start > 2 * 1024 * 1024
+				|| size > 1024 * 1024 || (method !== 0 && method !== 8)) throw new RangeError();
+			remaining -= size;
+			let data = bytes.subarray(start, stop);
+			if (method === 8) {
+				const output = new Uint8Array(size);
+				let written = 0;
+				const stream = new Response(data).body;
+				if (!stream) throw new RangeError();
+				await stream.pipeThrough(new DecompressionStream('deflate-raw')).pipeTo(new WritableStream({
+					write(chunk) {
+						output.set(chunk, written);
+						written += chunk.length;
+					}
+				}), { signal });
+				if (written !== size) throw new RangeError();
+				data = output;
+			}
+			if (data.length !== size) throw new RangeError();
+			const xml = utf8.decode(data);
+			if (xml.includes('<!DOCTYPE')) throw new RangeError();
+			const doc = new DOMParser().parseFromString(xml, 'application/xml');
+			if (doc.querySelector('parsererror')) throw new RangeError();
+			return doc;
+		};
+	}
+
+	async function previewSlides(encoded: string, signal: AbortSignal): Promise<Slide[]> {
+		const read = xmlReader(encoded, signal);
+		const presentation = await read('ppt/presentation.xml');
+		const relationships = await read('ppt/_rels/presentation.xml.rels');
+		const ppt = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+		const rel = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+		const paths: Record<string, string> = Object.create(null);
+		for (const link of relationships.getElementsByTagNameNS('*', 'Relationship')) {
+			if (link.getAttribute('Type') !== rel + '/slide') continue;
+			const key = link.getAttribute('Id');
+			const path = link.getAttribute('Target')?.replace(/^\/ppt\//, '');
+			if (!key || paths[key] || !path || !/^slides\/slide\d+\.xml$/.test(path)
+				|| link.getAttribute('TargetMode') === 'External') throw new RangeError();
+			paths[key] = 'ppt/' + path;
+		}
+		const list = presentation.getElementsByTagNameNS(ppt, 'sldIdLst')[0];
+		if (!list || list.parentNode !== presentation.documentElement) throw new RangeError();
+		const ids = list.getElementsByTagNameNS(ppt, 'sldId');
+		if (ids.length > 512) throw new RangeError();
+		const slides: Slide[] = [];
+		for (const ref of ids) {
+			const id = ref.getAttribute('id');
+			const path = paths[ref.getAttributeNS(rel, 'id') ?? ''];
+			if (!id || !/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))
+				|| slides.some(slide => slide.id === id) || !path) throw new RangeError();
+			const slide = (await read(path)).documentElement;
+			if (slide.namespaceURI !== ppt || slide.localName !== 'sld') throw new RangeError();
+			// The workspace slideshow cannot skip hidden slides. Omit them entirely.
+			if (['0', 'false', 'off'].includes(slide.getAttribute('show') ?? '')) continue;
+			const tree = slide.getElementsByTagNameNS(ppt, 'spTree')[0];
+			if (!tree) throw new RangeError();
+			const paragraphs = tree.getElementsByTagNameNS('http://schemas.openxmlformats.org/drawingml/2006/main', 'p');
+			if (paragraphs.length > 1024) throw new RangeError();
+			const lines = Array.from(paragraphs, p =>
+				Array.from(p.getElementsByTagNameNS(p.namespaceURI, 't'), run => run.textContent).join('')
+			).filter(line => line.trim());
+			const has = (tag: string) => slide.getElementsByTagNameNS('*', tag).length > 0;
+			slides.push({
+				id, title: lines[0] ?? '', elements: lines.slice(1), layout: 'PPTX',
+				transition: has('transition'), timing: has('timing'),
+				media: has('audioFile') || has('videoFile') || has('media') || has('wavAudioFile')
+			});
+		}
+		return slides;
+	}
+
+	const fileId = $derived(queryId('fileId'));
+	const versionId = $derived(queryId('versionId'));
+	const allowed = $derived(!$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	let attempt = $state(0);
+	let deck = $state.raw<Deck>();
+	let errorKey = $state('');
+	let detailId = $derived(deck?.slides[0]?.id ?? '');
+
+	function refuse(): never {
+		throw new OfficeApiError('invalid-input');
+	}
+
+	async function loadDeck(nodeId: number, requested: number | undefined, signal: AbortSignal) {
+		try {
+			const rows = await getNodesMeta([nodeId]);
+			signal.throwIfAborted();
+			const file = rows[0];
+			if (rows.length !== 1 || file.nodeId !== nodeId || file.kind !== 'file' || file.deletedAt !== null
+				|| file.traverseOnly || !/\.pptx$/i.test(file.name) || !file.capabilities.includes('download')) {
+				throw new OfficeApiError('revoked');
+			}
+			const pin = requested ?? file.headVersionId;
+			if (!pin || !Number.isSafeInteger(pin) || pin < 1) {
+				errorKey = 'drive.office.noVersion';
+				return;
+			}
+			const { contentBase64, ...version } = await openOfficeDocument(
+				{ nodeId, versionId: pin, family: 'pptx' }, signal
+			);
+			signal.throwIfAborted();
+			const slides = await previewSlides(contentBase64, signal).catch(() => []);
+			if (!signal.aborted) deck = { name: file.name, pin: version, slides, signal };
+		} catch (error) {
+			if (signal.aborted) return;
+			errorKey = error instanceof OfficeApiError && error.code === 'revoked'
+				? 'drive.errors.BZ323' : editorErrorKey(error, 'drive.viewer.loadFailed');
+		}
+	}
+
+	$effect.pre(() => {
+		void attempt;
+		deck = undefined;
+		errorKey = '';
+		if (!fileId || versionId === null || !allowed) return;
+		const controller = new AbortController();
+		const login = mailLoginSignal();
+		const revoke = () => {
+			controller.abort();
+			deck = undefined;
+			errorKey = 'drive.errors.BZ323';
+		};
+		if (login.aborted) return revoke();
+		login.addEventListener('abort', revoke, { once: true });
+		void loadDeck(fileId, versionId, controller.signal);
+		return () => {
+			login.removeEventListener('abort', revoke);
+			controller.abort();
+		};
+	});
+
+	async function exportPdf(source: Deck, baseVersionId: number) {
+		if (source !== deck || source.pin.versionId !== baseVersionId || !allowed) refuse();
+		try {
+			const pdf = await exportOfficePdf(source.pin, source.signal);
+			source.signal.throwIfAborted();
+			downloadBlob(new Blob([bytesOf(pdf.pdfBase64)], { type: 'application/pdf' }),
+				source.name.replace(/\.pptx$/i, '.pdf'));
+		} catch (error) {
+			if (source === deck && error instanceof OfficeApiError && error.code === 'revoked') {
+				deck = undefined;
+				errorKey = 'drive.errors.BZ323';
+			}
+			throw error;
+		}
+	}
+</script>
+
+<h1 class="sr-only">{t('drive.office.pptx')}</h1>
+{#if !fileId || versionId === null}
+	<p class="notice" role="alert">{t('drive.errors.BZ322')}</p>
+{:else if !allowed && $sessionResolved}
+	<p class="notice" role="alert">{t('drive.errors.BZ323')}</p>
+{:else if errorKey}
+	<div class="notice">
+		<p role="alert">{t(errorKey)}</p>
+		<Button variant="secondary" onclick={() => attempt++}>{t('common.retry')}</Button>
+	</div>
+{:else if deck && allowed}
+	{@const source = deck}
+	{@const slides = source.slides}
+	<OfficeWorkspaceShell title={source.name} family="presentation" baseVersionId={source.pin.versionId}
+		readOnly revoked={false} onExport={pin => exportPdf(source, pin)}>
+		{#snippet preview()}
+			{#if slides.length}
+				{@const item = slides.find(slide => slide.id === detailId)}
+				<div class="preview">
+					<PptxSlideWorkspace title={t('compose.plainTextOnly')} initialSlides={slides} readOnly />
+					<details>
+						<summary>{t('drive.history.tab.details')}</summary>
+						<Select label={t('drive.office.pptx')} bind:value={detailId}
+							options={slides.map((slide, i) => ({ value: slide.id, label: `${i + 1}. ${slide.title}` }))} />
+						{#if item}
+							<PptxTransitionInspector slideId={item.id} readOnly
+								value={item.transition ? 'unknown' : undefined} onSave={refuse} />
+							{#if item.timing}
+								<p>{t('meet.presentation.warningAnimation')}</p>
+							{:else}
+								<PptxAnimationTimeline steps={[]} targets={[]} readOnly />
+							{/if}
+							{#if item.media}
+								<p>{t('meet.presentation.warningMedia')}</p>
+							{:else}
+								<PptxMediaNarrationPanel slideId={Number(item.id)} clips={[]} readOnly
+									onSave={refuse} onRecord={refuse} onExport={refuse} />
+							{/if}
+						{/if}
+						<PptxPresenterConsole displayMode="single-screen" elapsedSeconds={0} readOnly
+							slides={slides.map(slide => ({ id: slide.id, lines: [slide.title, ...slide.elements] }))} />
+					</details>
+				</div>
+			{:else}
+				<p class="notice" role="status">{t('drive.viewer.previewUnsupported')}</p>
+			{/if}
+		{/snippet}
+	</OfficeWorkspaceShell>
+{:else}
+	<p class="notice" role="status" aria-busy="true">{t('common.loading')}</p>
+{/if}
+
+<style>
+	.notice, .preview {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: var(--space-3);
+		padding: var(--space-4);
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+	}
+	.notice {
+		justify-items: start;
+	}
+	details {
+		padding: var(--space-3);
+		background: var(--surface-card);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+	}
+	summary {
+		padding-block: var(--space-3);
+		cursor: pointer;
+		font-weight: var(--weight-semibold);
+	}
+	summary:focus-visible {
+		box-shadow: var(--focus-ring);
+	}
+
+	@media (forced-colors: active) {
+		summary:focus-visible { outline: 2px solid Highlight; }
+		details { border-color: CanvasText; }
+	}
+</style>
