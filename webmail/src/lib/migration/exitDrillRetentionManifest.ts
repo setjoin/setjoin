@@ -77,7 +77,7 @@ function validDay(day: string): boolean {
 }
 
 function timestamp(value: string | undefined, asOf: string): number | null {
-	if (!value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return null;
+	if (!validDay(asOf) || !value || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(value)) return null;
 	const time = Date.parse(value);
 	if (!Number.isFinite(time) || new Date(time).toISOString() !== value.slice(0, -1) + '.000Z'
 		|| value.slice(0, 10) > asOf) return null;
@@ -111,7 +111,7 @@ function retentionRow(row: SourceRetentionEntry, asOf: string) {
 		|| readOnly !== true) issues.push('unapproved-read-only-path');
 	if (permissionsExpanded !== false) issues.push('unsafe-permissions');
 	if (!identifier(ownerId)) issues.push('missing-owner');
-	if (!validDay(renewOn) || renewOn < asOf) issues.push('invalid-or-overdue-renewal');
+	if (!validDay(asOf) || !validDay(renewOn) || renewOn < asOf) issues.push('invalid-or-overdue-renewal');
 	return Object.freeze({
 		objectId, evidencePath, approvalRef, readOnly, permissionsExpanded, ownerId, renewOn,
 		issues: Object.freeze(issues)
@@ -147,6 +147,41 @@ function assessDrill(drill: Partial<ExitDrill>, asOf: string) {
 	return Object.freeze({ rollbackSeconds, issues: Object.freeze(issues) });
 }
 
+// Bind only declared evidence in a fixed key order, preserving the order of each list.
+function reviewTargetFor(batch: ExitDrillBatch, asOf: string): string {
+	const { scope, drill } = batch;
+	const projected: ExitDrillBatch = {
+		scope: {
+			batchId: scope.batchId, environmentId: scope.environmentId,
+			migrationAuthorizationId: scope.migrationAuthorizationId,
+			adminId: scope.adminId, memberId: scope.memberId,
+			sampleId: scope.sampleId, sampleSha256: scope.sampleSha256,
+			referenceBuild: scope.referenceBuild, candidateBuild: scope.candidateBuild,
+			referenceCopyId: scope.referenceCopyId, candidateCopyId: scope.candidateCopyId,
+			stepsRef: scope.stepsRef, locale: scope.locale, region: scope.region,
+			configurationRef: scope.configurationRef
+		},
+		sourceIds: [...batch.sourceIds],
+		verifiedExportIds: [...batch.verifiedExportIds],
+		migratedIds: [...batch.migratedIds],
+		unmigrated: Array.from(batch.unmigrated, row => ({
+			objectId: row.objectId, evidencePath: row.evidencePath, approvalRef: row.approvalRef,
+			readOnly: row.readOnly, permissionsExpanded: row.permissionsExpanded,
+			ownerId: row.ownerId, renewOn: row.renewOn
+		})),
+		drill: {
+			stoppedAt: drill.stoppedAt, stopReceipt: drill.stopReceipt,
+			restoredAt: drill.restoredAt, restoreReceipt: drill.restoreReceipt,
+			maxRollbackSeconds: drill.maxRollbackSeconds, oldDeviceWriteAt: drill.oldDeviceWriteAt,
+			oldDeviceWriteReceipt: drill.oldDeviceWriteReceipt, oldDeviceWrite: drill.oldDeviceWrite,
+			historicalPermissionsRef: drill.historicalPermissionsRef,
+			historicalPermissions: drill.historicalPermissions
+		},
+		decision: batch.decision
+	};
+	return JSON.stringify({ asOf, batch: projected });
+}
+
 function signed(review: ExitDrillReview | undefined, reviewerId: string, target: string | null): boolean {
 	if (!review || target === null) return false;
 	return review.target === target && review.reviewerId === reviewerId
@@ -168,7 +203,9 @@ export function buildExitDrillRetentionManifest(batch: ExitDrillBatch, asOf: str
 		...batch.migratedIds, ...unmigrated.map(row => row.objectId)
 	]);
 	const drill = assessDrill(batch.drill, asOf);
+	const validReviewDay = validDay(asOf);
 	const exitBlockers: string[] = [];
+	if (!validReviewDay) exitBlockers.push('invalid-review-day');
 	if (!exportComplete) exitBlockers.push('incomplete-export');
 	if (!accountedFor) exitBlockers.push('unreconciled-inventory');
 	if (unmigrated.some(row => row.issues.length)) exitBlockers.push('unsafe-retention');
@@ -176,10 +213,10 @@ export function buildExitDrillRetentionManifest(batch: ExitDrillBatch, asOf: str
 
 	// Failed exit checks must still be reviewable for continued observation or rollback.
 	const reviewBlockers: string[] = [];
-	if (!validDay(asOf) || !validScope(scope)) reviewBlockers.push('invalid-review-scope');
+	if (!validReviewDay || !validScope(scope)) reviewBlockers.push('invalid-review-scope');
 	const reviewable = decision === 'observe' || decision === 'rollback'
 		|| (decision === 'request-source-exit' && exitBlockers.length === 0);
-	const reviewTarget = reviewable && !reviewBlockers.length ? JSON.stringify({ asOf, batch }) : null;
+	const reviewTarget = reviewable && !reviewBlockers.length ? reviewTargetFor(batch, asOf) : null;
 	if (!signed(reviews.admin, scope.adminId, reviewTarget)) reviewBlockers.push('admin-review-required');
 	if (!signed(reviews.member, scope.memberId, reviewTarget)) reviewBlockers.push('member-review-required');
 	if (reviews.admin && reviews.admin.receiptRef === reviews.member?.receiptRef) {
