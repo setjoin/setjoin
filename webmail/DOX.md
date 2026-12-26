@@ -1352,6 +1352,20 @@ when the admission or reconnect reports an active recording.
 
 ---
 
+### Window sharing and control (G11, #1186)
+
+[`screenShareControl.ts`](src/lib/collab/screenShareControl.ts) is a pure,
+default-OFF Stage 0 model. [Synthetic cases](src/lib/collab/screenShareControl.test.ts)
+cover ordinary calls and channel meetings separately. Telephony is out of scope.
+The presenter selects one granted window and explicitly approves one eligible
+requester at a time. Reclaim or pause clears control. Stop, window loss,
+disconnect and grant revocation clear both sharing and control. Reconnecting
+or switching presenters requires a fresh grant and explicit start.
+
+Live server authorization and revocation, UI, capture and input enforcement
+on devices, and isolated two-device comparisons with Teams and Skype for
+Business remain pending. The existing Meet screen-share toggle is unchanged.
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
