@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::result_unit_err)]
 mod addr;
+pub mod attachment_filename_guard;
 mod bytes;
 mod date;
 pub mod journal_envelope;
