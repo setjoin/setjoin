@@ -6,6 +6,7 @@
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DISCLAIMER_CHARS: usize = 5_000;
 const MAX_HEADER_BYTES: usize = 998; // Excludes terminating CRLF.
+const MAX_UNFOLDED_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 256;
 const MAX_ACTIONS: usize = 64;
 
@@ -255,6 +256,8 @@ fn protected(name: &str) -> bool {
             | "x-received"
             | "received-spf"
             | "authentication-results"
+            | "original-authentication-results"
+            | "x-original-authentication-results"
             | "dkim-signature"
             | "domainkey-signature"
             | "x-antiphish"
@@ -263,6 +266,8 @@ fn protected(name: &str) -> bool {
             | "disposition-notification-to"
             | "auto-submitted"
             | "x-auto-response-suppress"
+            | "x-loop"
+            | "precedence"
     ) || [
         "arc-",
         "resent-",
@@ -275,28 +280,39 @@ fn protected(name: &str) -> bool {
     .any(|prefix| key.starts_with(prefix))
 }
 
-fn validate_field(name: &str, value: &str) -> Result<(), StampError> {
-    // Reserve two bytes for ": " on each unfolded single-line field.
+enum FieldSource {
+    Existing,
+    Action,
+}
+
+fn validate_field(name: &str, value: &str, source: FieldSource) -> Result<(), StampError> {
+    // Existing fields may span multiple wire lines. Reserve two bytes for ": ".
+    let limit = match source {
+        FieldSource::Existing => MAX_UNFOLDED_HEADER_BYTES,
+        FieldSource::Action => MAX_HEADER_BYTES,
+    };
     if name
         .len()
         .checked_add(value.len())
-        .is_none_or(|n| n > MAX_HEADER_BYTES - 2)
+        .is_none_or(|n| n > limit - 2)
     {
         return Err(StampError::LimitExceeded);
     }
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':') {
         return Err(StampError::InvalidHeaderName);
     }
-    if value
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
+    if value.chars().any(|c| match c {
+        '\t' => matches!(source, FieldSource::Action),
+        '\u{2028}' | '\u{2029}' => true,
+        _ => c.is_control(),
+    }) {
         return Err(StampError::InvalidHeaderValue);
     }
     Ok(())
 }
 
-/// Apply up to 64 ordered actions to at most 256 single-line fields. Set
+/// Apply up to 64 ordered actions to at most 256 unfolded fields (16 KiB each).
+/// Action fields must fit on a single 998-byte line without tabs. Set
 /// replaces the first occurrence in place and drops duplicates. Append adds
 /// a distinct value at the end. Remove drops all occurrences. Names compare
 /// case-insensitively. A failed batch never publishes intermediate edits.
@@ -308,7 +324,7 @@ pub fn apply_headers(
         return Err(StampError::LimitExceeded);
     }
     for (name, value) in headers.iter() {
-        validate_field(name, value)?;
+        validate_field(name, value, FieldSource::Existing)?;
     }
     let mut edited = headers.clone();
     for &action in actions {
@@ -318,7 +334,7 @@ pub fn apply_headers(
             }
             HeaderAction::Remove { name } => (name, ""),
         };
-        validate_field(name, value)?;
+        validate_field(name, value, FieldSource::Action)?;
         if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(StampError::InvalidHeaderName);
         }
@@ -622,6 +638,10 @@ mod tests {
             "Return-Path",
             "Received-SPF",
             "Authentication-Results",
+            "Original-Authentication-Results",
+            "X-Original-Authentication-Results",
+            "X-Loop",
+            "Precedence",
             "DKIM-Signature",
             "ARC-Seal",
             "MIME-Version",
@@ -643,6 +663,37 @@ mod tests {
                 assert_eq!(headers, [field("X-Keep", "ok")]);
             }
         }
+    }
+
+    #[test]
+    fn edits_preserve_long_unfolded_headers_and_bound_their_size() {
+        let original: Vec<_> = [
+            "DKIM-Signature",
+            "Authentication-Results",
+            "Received",
+            "References",
+        ]
+        .into_iter()
+        .map(|name| field(name, &"x\t".repeat(600)))
+        .collect();
+        let mut headers = original.clone();
+        let tag = Set {
+            name: "X-Tag",
+            value: "ok",
+        };
+        assert_eq!(apply_headers(&mut headers, &[tag]), Ok(()));
+        assert_eq!(headers.pop(), Some(field("X-Tag", "ok")));
+        assert_eq!(headers, original);
+
+        let name = "References";
+        let value = "x".repeat(MAX_UNFOLDED_HEADER_BYTES - name.len() - 2);
+        let mut headers = vec![field(name, &value)];
+        assert_eq!(apply_headers(&mut headers, &[]), Ok(()));
+        headers[0].1.push('x');
+        assert_eq!(
+            apply_headers(&mut headers, &[tag]),
+            Err(StampError::LimitExceeded)
+        );
     }
 
     #[test]

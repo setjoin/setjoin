@@ -63,7 +63,9 @@ describe("offline IPC account lifetime", () => {
 		vi.restoreAllMocks();
 	});
 
-	async function fixture(overrides: Pick<OfflineIpcDependencies, "networkCost" | "office"> = {}) {
+	async function fixture(
+		overrides: Pick<OfflineIpcDependencies, "networkCost" | "office" | "onPurgeError"> = {},
+	) {
 		const notes = new NotesOfflineCache({
 			dbExec: (_, sql, params) =>
 				Number(db.prepare(sql).run(...(JSON.parse(params) as SQLInputValue[])).changes),
@@ -245,6 +247,40 @@ describe("offline IPC account lifetime", () => {
 		expect(() => f.session.handlers.offline_mail_peek()).toThrow(/revoked/);
 		if (work === "flushOutbox") expect(f.readMail).not.toHaveBeenCalled();
 	});
+
+	it.each(["purgeAccount", "wipeAccount", "handoff.revoke"])(
+		"reports background %s failure once and keeps the account fenced even if reporting throws",
+		async (source) => {
+			const onPurgeError = vi.fn(() => {
+				throw new Error("Observer failed");
+			});
+			const f = await fixture({ onPurgeError });
+			let failedOpen: Promise<void> | undefined;
+			if (source === "purgeAccount") {
+				f.purgeAccount.mockRejectedValueOnce(new Error(privateText));
+			} else if (source === "wipeAccount") {
+				f.wipe.mockImplementationOnce(() => {
+					throw new Error(privateText);
+				});
+			} else {
+				const handoff = editor();
+				handoff.wipeTemp.mockRejectedValueOnce(new Error(privateText));
+				f.office.mockReturnValueOnce(handoff.deps);
+				const open = f.session.handlers.offline_office_open(1, 2, "libreoffice");
+				failedOpen = expect(open).rejects.toThrow(/^Offline Office operation failed$/);
+				await handoff.editing;
+			}
+			f.readMail.mockResolvedValueOnce("revoked");
+			await f.session.updateNetwork(true);
+			await vi.advanceTimersByTimeAsync(0);
+			await failedOpen;
+			expect(onPurgeError.mock.calls).toEqual([["7"]]);
+			expect(() => f.session.handlers.offline_mail_peek()).toThrow(/revoked/);
+			await f.facade.revokeAccount("7");
+			expect(f.wipe.mock.calls).toEqual([[7], [7]]);
+			expect(await f.facade.switchAccount("8")).not.toBeNull();
+		},
+	);
 
 	it("joins every editor wipe even after a synchronous failure", async () => {
 		const { facade, session, office, wipe, purgeAccount } = await fixture();

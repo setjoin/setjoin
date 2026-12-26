@@ -279,7 +279,14 @@ export function createOfflineIpcFacade(deps: OfflineIpcDependencies) {
 					if (id === null) return null;
 					const epoch = openEpoch(id, deps, () => {
 						// A failed background purge leaves retiring in place for explicit retry.
-						if (active === epoch) void revokeAccount(id).catch(() => {});
+						if (active !== epoch) return;
+						void revokeAccount(id).catch(async () => {
+							try {
+								await deps.onPurgeError?.(id);
+							} catch {
+								// A failed observer must not reject the background task.
+							}
+						});
 					});
 					active = epoch;
 					return epoch;

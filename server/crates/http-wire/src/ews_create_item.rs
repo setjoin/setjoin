@@ -468,10 +468,21 @@ fn mailbox(node: Element<'_>) -> Result<Mailbox, Error> {
 
 fn header(mut node: Element<'_>) -> Result<(String, String), Error> {
     let name = node.attrs.remove("HeaderName").ok_or(InvalidHeader)?;
-    // EWS custom headers cannot override routing or MIME fields.
     if !(3..=78).contains(&name.len())
         || !(name.starts_with("X-") || name.starts_with("x-"))
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(InvalidHeader);
+    }
+    // Reserve internal, routing and loop-protection fields for the transport.
+    let key = name.to_ascii_lowercase();
+    if key.starts_with("x-ms-exchange-")
+        || key.starts_with("x-setjoin-")
+        || key.starts_with("x-envelope-")
+        || matches!(
+            key.as_str(),
+            "x-original-to" | "x-received" | "x-antiphish" | "x-auto-response-suppress" | "x-loop"
+        )
     {
         return Err(InvalidHeader);
     }
@@ -1083,6 +1094,38 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn custom_headers_cannot_impersonate_transport_fields() {
+        let with_header = |name: &str| {
+            create(
+                "SaveOnly",
+                &format!(
+                    "<t:InternetMessageHeaders><t:InternetMessageHeader HeaderName='{name}'>\
+                     note</t:InternetMessageHeader></t:InternetMessageHeaders>"
+                ),
+            )
+        };
+        for name in [
+            "X-Ms-Exchange-Organization-AuthAs",
+            "x-SetJoin-Trace",
+            "X-Envelope-From",
+            "x-Original-To",
+            "X-Received",
+            "X-AntiPhish",
+            "x-Auto-Response-Suppress",
+            "X-LOOP",
+        ] {
+            assert_eq!(with_header(name), Err(InvalidHeader), "{name}");
+        }
+        let Request::CreateItem { messages, .. } = with_header("X-Client-Note").unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            messages[0].headers,
+            [("X-Client-Note".into(), "note".into())]
+        );
     }
 
     #[test]

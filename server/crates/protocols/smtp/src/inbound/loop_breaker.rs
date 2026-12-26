@@ -52,6 +52,9 @@ impl LoopBreaker {
         headers: &[(&str, &str)],
         recipient: &str,
     ) -> Result<Assessment, Rejection> {
+        if recipient.contains('\t') {
+            return Err(Rejection::InvalidRecipient);
+        }
         let recipient = mailbox(recipient).ok_or(Rejection::InvalidRecipient)?;
         let matches_recipient = |value: &str| {
             mailbox(value).is_some_and(|address| address.eq_ignore_ascii_case(recipient))
@@ -62,7 +65,7 @@ impl LoopBreaker {
                 || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
                 || value
                     .chars()
-                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                    .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
             {
                 return Err(Rejection::InvalidHeader);
             }
@@ -84,10 +87,10 @@ impl LoopBreaker {
     }
 }
 
-// Strip only outer spaces and one balanced path wrapper. Reject controls
-// even at the edges, and preserve plus tags and every dot in the local part.
+// Strip outer horizontal whitespace and one balanced path wrapper.
+// Preserve plus tags and every dot in the local part.
 fn mailbox(value: &str) -> Option<&str> {
-    let value = value.trim_matches(' ');
+    let value = value.trim_matches([' ', '\t']);
     let address = match value.strip_prefix('<') {
         Some(inner) => inner.strip_suffix('>')?,
         None => value,
@@ -127,11 +130,11 @@ impl Suppression {
             // RFC 3834 permits parameters after the keyword. Only "no"
             // explicitly identifies a manually submitted message.
             let keyword = value.split_once(';').map_or(value, |(word, _)| word);
-            if !keyword.trim_matches(' ').eq_ignore_ascii_case("no") {
+            if !keyword.trim_matches([' ', '\t']).eq_ignore_ascii_case("no") {
                 *self = Self::ALL;
             }
         } else if name.eq_ignore_ascii_case("Precedence") {
-            let value = value.trim_matches(' ');
+            let value = value.trim_matches([' ', '\t']);
             if ["bulk", "list", "junk", "auto_reply"]
                 .iter()
                 .any(|token| value.eq_ignore_ascii_case(token))
@@ -139,7 +142,7 @@ impl Suppression {
                 *self = Self::ALL;
             }
         } else if name.eq_ignore_ascii_case("X-Auto-Response-Suppress") {
-            for token in value.split(',').map(|part| part.trim_matches(' ')) {
+            for token in value.split(',').map(|part| part.trim_matches([' ', '\t'])) {
                 if token.eq_ignore_ascii_case("All") {
                     *self = Self::ALL;
                     break;
@@ -220,6 +223,33 @@ mod tests {
     }
 
     #[test]
+    fn unfolded_tabs_preserve_hops_cycles_and_suppression_tokens() {
+        let fields = [
+            ("Received", "from example.org\tby mx.example.org"),
+            ("Auto-Submitted", "\tno\t; x=y"),
+            (SUPPRESS, "None,\tOOF\t"),
+        ];
+        assert_eq!(
+            check(&fields),
+            Ok(Assessment {
+                hop_count: 1,
+                suppress: Suppression {
+                    oof: true,
+                    ..Default::default()
+                },
+            })
+        );
+        assert_eq!(
+            check(&[("Delivered-To", "\t<a.b+tag@example.org>\t")]),
+            Err(Rejection::DeliveredToCycle)
+        );
+        assert_eq!(
+            check(&[("Precedence", "\tbulk\t")]).unwrap().suppress,
+            Suppression::ALL
+        );
+    }
+
+    #[test]
     fn invalid_inputs_cannot_be_trimmed_into_a_match() {
         for recipient in [
             "",
@@ -228,6 +258,8 @@ mod tests {
             "a@@example.org",
             "ü@example.org",
             "a..b@example.org",
+            "\ta.b+tag@example.org",
+            "a.b+tag@example.org\t",
         ] {
             assert_eq!(
                 LoopBreaker::default().check(&[], recipient),
@@ -239,10 +271,10 @@ mod tests {
             "\n",
             "\r\nX-Loop: ",
             "\0",
-            "\t",
             "\x7f",
             "\u{0085}",
             "\u{2028}",
+            "\u{2029}",
         ] {
             let value = format!("{RCPT}{control}");
             assert_eq!(
