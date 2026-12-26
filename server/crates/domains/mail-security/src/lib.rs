@@ -20,6 +20,7 @@ pub mod dane_tlsa_guard;
 pub mod dkim_body_hash_cap_guard;
 pub mod dkim_key_rotation_plan;
 pub mod dkim_rotation_ledger;
+pub mod dkim_selector_expiry_guard;
 pub mod dkim_selector_guard;
 pub mod dlp;
 pub mod dmarc;
