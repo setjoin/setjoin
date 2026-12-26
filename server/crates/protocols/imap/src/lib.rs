@@ -41,6 +41,7 @@ pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
 pub mod quota_root_guard;
+pub mod quota_root_policy_guard;
 pub mod quota_status_acl_guard;
 pub mod quota_tree_guard;
 mod registry {

@@ -3,6 +3,7 @@ mod denylist;
 pub mod quarantine_release_sod_guard;
 pub mod registry;
 pub mod tracker;
+pub mod url_detonation_quota_guard;
 pub use denylist::AuthDenylist;
 mod watchers;
 pub use watchers::Watchers;
