@@ -248,7 +248,7 @@ describe('Panel styles', () => {
 		for (const state of ['', ':hover', ':active']) {
 			const selector = `.bimi-verify :global(button.sj-btn[aria-disabled="true"]${state})`;
 			expect(style(selector, normal)).toMatchObject({
-				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+				opacity: '', background: 'var(--surface-disabled)', borderColor: 'var(--border-active)', color: 'var(--text-secondary)'
 			});
 			expect(style(selector, forced)?.background).toMatch(/^ButtonFace$/i);
 			expect(style(selector, forced)?.color).toMatch(/^GrayText$/i);
@@ -262,7 +262,7 @@ describe('Panel styles', () => {
 			expect(style(selector)).toBeUndefined();
 			expect(style(selector, normal)).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
 			expect(style(selector, forced)).toMatchObject({
-				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+				outline: 'var(--space-0-5) solid Highlight', outlineOffset: 'var(--space-0-5)', boxShadow: 'none'
 			});
 		}
 		for (const selector of ['.bimi-verify', button]) {

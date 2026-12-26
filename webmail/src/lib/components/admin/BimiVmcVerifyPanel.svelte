@@ -213,9 +213,9 @@
 		.bimi-verify :global(button.sj-btn[aria-disabled='true']),
 		.bimi-verify :global(button.sj-btn[aria-disabled='true']:hover),
 		.bimi-verify :global(button.sj-btn[aria-disabled='true']:active) {
-			opacity: 0.5;
-			background: var(--surface-card);
-			border-color: var(--border-default);
+			background: var(--surface-disabled);
+			border-color: var(--border-active);
+			color: var(--text-secondary);
 		}
 		h2:focus, .bimi-verify :global(button.sj-btn:focus-visible) {
 			outline: none;
@@ -243,8 +243,8 @@
 			border-color: GrayText;
 		}
 		h2:focus, .bimi-verify :global(button.sj-btn:focus-visible) {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}
 	}
