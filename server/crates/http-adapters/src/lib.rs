@@ -47,6 +47,7 @@ pub mod drive_git_handler;
 pub mod drive_native;
 pub mod eas_handler;
 pub mod ews_handler;
+pub mod ews_oof_adapter;
 pub mod exchange;
 pub mod exchange_deletion;
 pub mod exchange_protocol_router;
