@@ -17,9 +17,11 @@ use tokio::sync::watch;
 
 mod auxiliary;
 pub mod ews;
+mod ews_xml;
 mod folder_i18n;
 pub mod imap;
 pub mod m365;
+mod microsoft;
 
 pub use imap::{ImapConfig, ImapConnector};
 
@@ -58,10 +60,13 @@ impl Change {
 }
 
 /// Initial mail state, excluded from the raw version and operation identity.
+/// Microsoft dates are independent instants. IMAP does not supply them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MailFlags {
     pub is_read: bool,
     pub is_flagged: bool,
+    pub received_at: Option<jiff::Timestamp>,
+    pub sent_at: Option<jiff::Timestamp>,
 }
 
 /// Go's `SourceObject`.
@@ -76,6 +81,7 @@ pub struct SourceItem {
     pub ics: String,
     pub vcf: String,
     pub folder_path: Vec<String>,
+    /// Primary folder tag followed by the source's categories, in wire order.
     pub tags: Vec<String>,
     pub flags: MailFlags,
     pub uid: u32,
@@ -1627,7 +1633,10 @@ impl Inner {
             .await
             .map_err(|e| format!("minio upload: {e}"))?;
         let mut tag: Option<i64> = None;
-        if let Some(name) = item.tags.first() {
+        if item.flags.received_at.is_some() || item.flags.sent_at.is_some() {
+            let path = microsoft::tag_path(&item.folder_path);
+            tag = Some(self.ensure_tag_path(db, mailbox, &path).await?);
+        } else if let Some(name) = item.tags.first() {
             let found = db
                 .query(
                     "SELECT id FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
@@ -1774,13 +1783,11 @@ impl Inner {
                     "SELECT id FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
                     &[(&mailbox, Type::INT8), (segment, Type::TEXT)],
                 )
-                .await;
-            if let Ok(rows) = rows {
-                if let Some(r) = rows.first() {
-                    leaf = r.get(0);
-                    parent = Some(leaf);
-                    continue;
-                }
+                .await?;
+            if let Some(r) = rows.first() {
+                leaf = r.get(0);
+                parent = Some(leaf);
+                continue;
             }
             let color = hash_color(segment);
             let order = (path.len() * 10) as i32;
@@ -1841,6 +1848,7 @@ mod tests {
         source.flags = MailFlags {
             is_read: true,
             is_flagged: true,
+            ..Default::default()
         };
         assert_eq!(operation_id(7, &source), original);
         for change in [Change::Upsert, Change::Move] {
