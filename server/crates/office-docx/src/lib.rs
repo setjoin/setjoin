@@ -152,6 +152,7 @@ mod error;
 pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
+pub mod font_table_part_guard;
 pub mod footnote_integrity_guard;
 pub mod footnote_ref_guard;
 pub mod footnote_ref_integrity;
