@@ -11,6 +11,7 @@ pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod exchange_governance_engine;
 pub mod export;
+pub mod hold_scope_resolver;
 pub mod journal_rule;
 pub mod kql;
 pub mod mailbox_audit_log;
