@@ -47,6 +47,7 @@ pub mod recovery;
 
 pub mod webauthn;
 
+pub mod oauth_pkce_binding_guard;
 pub mod oidc;
 pub mod possession;
 
