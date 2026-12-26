@@ -357,6 +357,21 @@ enum Phase {
     Rcpt,
     Data,
 }
+
+// DATA and BDAT LAST consume the transaction even when line validation fails.
+fn finish_message(
+    phase: &mut Phase,
+    envelope: &mut Envelope,
+    body: &framing::Body,
+) -> Result<Envelope, String> {
+    *phase = Phase::Ehlo;
+    let mail = std::mem::take(envelope);
+    match body.line_error(mail.binary()) {
+        Some(error) => Err(error),
+        None => Ok(mail),
+    }
+}
+
 trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
 type BoxStream = Box<dyn Stream>;
@@ -450,7 +465,10 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                 )
                 .await;
                 if command == "EHLO" {
-                    let capabilities = framing::ehlo(!upgraded && server.has_starttls(), false);
+                    let capabilities = framing::ehlo(
+                        !upgraded && server.has_starttls(),
+                        framing::AuthCapabilities::None,
+                    );
                     io.get_mut().write_all(capabilities.as_bytes()).await?;
                     continue;
                 }
@@ -586,31 +604,31 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     framing::Received::Complete(body) => body,
                 };
                 bytes_received = bytes_received.saturating_add(body.bytes.len() as i64);
-                if let Some(error) = body.line_error(envelope.binary()) {
-                    io.get_mut().write_all(error.as_bytes()).await?;
-                    continue;
-                }
-                let service = delivery::Delivery {
-                    auth: eff.auth.clone(),
-                    flags: server.flags.clone(),
-                    inbound: server.inbound.clone(),
-                    spam_batch: spam_batch.clone(),
-                    recipients: std::mem::take(&mut envelope.to),
-                    spf,
-                    db: server.db.clone(),
-                    features: eff.features.clone(),
-                    events: server.events.clone(),
-                    blobs: server.blobs.clone(),
+                let completed = finish_message(&mut phase, &mut envelope, &body);
+                let reply = match completed {
+                    Err(ref error) => error.as_str(),
+                    Ok(mail) => {
+                        let service = delivery::Delivery {
+                            auth: eff.auth.clone(),
+                            flags: server.flags.clone(),
+                            inbound: server.inbound.clone(),
+                            spam_batch: spam_batch.clone(),
+                            recipients: mail.to,
+                            spf,
+                            db: server.db.clone(),
+                            features: eff.features.clone(),
+                            events: server.events.clone(),
+                            blobs: server.blobs.clone(),
+                        };
+                        let result = service
+                            .deliver_all(&mail.from, &helo, &ip, &body.bytes)
+                            .await;
+                        result
+                            .as_ref()
+                            .map(|_| "250 OK\r\n")
+                            .unwrap_or_else(|error| delivery::failure(error))
+                    }
                 };
-                let result = service
-                    .deliver_all(&envelope.from, &helo, &ip, &body.bytes)
-                    .await;
-                let reply = result
-                    .as_ref()
-                    .map(|_| "250 OK\r\n")
-                    .unwrap_or_else(|error| delivery::failure(error));
-                envelope = Envelope::default();
-                phase = Phase::Ehlo;
                 admission::update(
                     &server,
                     session_id,
@@ -623,7 +641,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     bytes_received,
                 )
                 .await;
-                reply
+                io.get_mut().write_all(reply.as_bytes()).await?;
+                continue;
             }
             "RSET" => {
                 envelope = Envelope::default();
@@ -817,6 +836,46 @@ mod proptest_test;
 mod tests {
     use super::*;
     use setjoin_pg::WorkerSkipGuc;
+
+    #[tokio::test]
+    async fn line_rejection_ends_data_and_bdat_last_transactions() {
+        for (command, arg) in [("DATA", ""), ("BDAT", "1001 LAST")] {
+            let mut mail = Envelope::mail("FROM:<sender@example.test> SIZE=1001 SMTPUTF8").unwrap();
+            mail.accept(mail.rcpt("TO:<user@example.test>").unwrap());
+            let mut phase = Phase::Data;
+            let mut input = format!("{}\r\n", "x".repeat(999));
+            if command == "DATA" {
+                input.push_str(".\r\n");
+            }
+            input.push_str("MAIL FROM:<>\r\n");
+            let (mut peer, stream) = tokio::io::duplex(2048);
+            peer.write_all(input.as_bytes()).await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let transfer = framing::Transfer::parse(command, arg, &mail, None).unwrap();
+            let framing::Received::Complete(body) = transfer
+                .receive(
+                    &mut reader,
+                    Arc::new(tokio::sync::Semaphore::new(1)),
+                    &mut None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected a complete message")
+            };
+            let result = finish_message(&mut phase, &mut mail, &body);
+            assert!(matches!(result, Err(error) if error.starts_with("550 Line too long")));
+            assert!(phase == Phase::Ehlo);
+            assert!(
+                mail.from.is_empty()
+                    && mail.to.is_empty()
+                    && !mail.smtp_utf8
+                    && mail.size.is_none()
+            );
+            assert!(matches!(framing::command(&mut reader).await.unwrap(),
+                framing::Line::Command(line) if line == "MAIL FROM:<>"));
+        }
+    }
 
     struct StaticFlags(bool);
     impl submission::Flags for StaticFlags {

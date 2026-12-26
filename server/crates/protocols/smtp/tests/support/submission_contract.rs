@@ -306,7 +306,7 @@ async fn run_with_post_locked<F>(
             Greeting => peer.reply(220, "mailserver ESMTP submission ready").await,
             Ehlo => {
                 peer.ehlo(if secured {
-                    Some("AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER")
+                    Some("AUTH LOGIN PLAIN")
                 } else {
                     case.cert.then_some("STARTTLS")
                 })

@@ -655,7 +655,12 @@ async fn syntax_server() -> (
     let (stop, rx) = watch::channel(false);
     let server = Arc::new(server);
     let task = tokio::spawn(server.clone().serve(listener, rx));
-    (Peer::submission(addr).await, server, stop, task)
+    (
+        Peer::submission(addr, "AUTH LOGIN PLAIN").await,
+        server,
+        stop,
+        task,
+    )
 }
 
 #[tokio::test]
@@ -770,7 +775,7 @@ async fn verified_bearer_submission_delivers_only_on_last_and_failed_reauth_clea
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
-    let mut peer = Peer::submission(addr).await;
+    let mut peer = Peer::submission(addr, "AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER").await;
     let initial = STANDARD.encode(b"user=alice@smtp5.test\x01auth=Bearer accepted\x01\x01");
     peer.send(format!("AUTH XOAUTH2 {initial}\r\n").as_bytes())
         .await;
@@ -803,6 +808,24 @@ async fn verified_bearer_submission_delivers_only_on_last_and_failed_reauth_clea
     peer.reply(334, "").await;
     let denied = STANDARD.encode(b"n,,\x01auth=Bearer refused\x01\x01");
     peer.send(format!("{denied}\r\n").as_bytes()).await;
+    peer.reply(
+        334,
+        &STANDARD.encode(r#"{"status":"invalid_token","schemes":"bearer"}"#),
+    )
+    .await;
+    peer.send(b"AQ==\r\n").await;
+    peer.reply(535, "Authentication failed").await;
+    peer.send(b"MAIL FROM:<alice@smtp5.test>\r\n").await;
+    peer.reply(530, "Authentication required").await;
+    let denied = STANDARD.encode(b"user=alice@smtp5.test\x01auth=Bearer refused\x01\x01");
+    peer.send(format!("AUTH XOAUTH2 {denied}\r\n").as_bytes())
+        .await;
+    peer.reply(
+        334,
+        &STANDARD.encode(r#"{"status":"401","schemes":"bearer"}"#),
+    )
+    .await;
+    peer.send(b"\r\n").await;
     peer.reply(535, "Authentication failed").await;
     peer.send(b"MAIL FROM:<alice@smtp5.test>\r\n").await;
     peer.reply(530, "Authentication required").await;
@@ -842,7 +865,7 @@ async fn invalid_message_text_is_refused_and_binary_data_is_kept_exactly() {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
-    let mut peer = Peer::submission(addr).await;
+    let mut peer = Peer::submission(addr, "AUTH LOGIN PLAIN").await;
     let login = STANDARD.encode(b"\0alice@smtp5.test\0IMAP1-correct-password!");
     peer.send(format!("AUTH PLAIN {login}\r\n").as_bytes())
         .await;

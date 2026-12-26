@@ -11,7 +11,12 @@
 //! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
 //! credential/rate-limit bookkeeping run on `WorkerPool`.
 pub use crate::oauth::{OAuthIdentity, OAuthVerifier};
-use crate::{envelope::Envelope, framing, message, oauth::Bearer, reducer_reply};
+use crate::{
+    envelope::Envelope,
+    framing, message,
+    oauth::{Bearer, BearerMechanism},
+    reducer_reply,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -242,21 +247,11 @@ impl Submission {
     async fn session(self: Arc<Self>, socket: TcpStream) -> io::Result<()> {
         let peer = socket.peer_addr()?;
         let (close_tx, mut close_rx) = watch::channel(false);
-        let mut state = State {
-            ip: peer.ip().to_canonical().to_string(),
-            io: BufReader::new(Box::new(socket)),
-            tls: false,
-            authed: false,
-            authorized: None,
-            user_principal: None,
-            submit_cap: None,
-            mail_grant: None,
-            envelope: Envelope::default(),
-            partial: None,
-            slot: None,
-            registry_release: None,
-            closer: Arc::new(close_tx),
-        };
+        let mut state = State::new(
+            peer.ip().to_canonical().to_string(),
+            Box::new(socket),
+            Arc::new(close_tx),
+        );
         // A registry revocation drops the whole session future, closing the socket.
         tokio::select! {
             r = self.commands(&mut state) => r,
@@ -295,7 +290,8 @@ impl Submission {
             match command.to_ascii_uppercase().as_str() {
                 "EHLO" => {
                     c.reset();
-                    let text = framing::ehlo(self.starttls.is_some() && !c.tls, c.tls);
+                    let auth = framing::AuthCapabilities::submission(c.tls, self.oauth.is_some());
+                    let text = framing::ehlo(self.starttls.is_some() && !c.tls, auth);
                     c.write(text.as_bytes()).await?;
                 }
                 "STARTTLS" => {
@@ -555,7 +551,10 @@ impl Submission {
             return c.reply(421, TOO_MANY).await;
         }
 
-        let is_bearer = matches!(credential, Credential::Bearer(_));
+        let oauth = match credential {
+            Credential::Bearer(bearer) => Some(bearer.mechanism),
+            Credential::Password(_) => None,
+        };
         let verified = match credential {
             Credential::Bearer(bearer) => {
                 // An absent gate or verifier must never authorize a token.
@@ -569,7 +568,7 @@ impl Submission {
                     None => None,
                 };
                 let (Some(gate), Some(id)) = (&self.gate, identity) else {
-                    return self.auth_failed(c, &meta, "jwt").await;
+                    return self.auth_failed(c, &meta, oauth).await;
                 };
                 // RFC 7628 permits an omitted authzid. Only the verifier can
                 // supply this account for rate limiting and lockout checks.
@@ -606,7 +605,7 @@ impl Submission {
                         account.user_id
                     }
                     setjoin_authz::basic::Verdict::Refused => {
-                        return self.auth_failed(c, &meta, "bcrypt").await;
+                        return self.auth_failed(c, &meta, oauth).await;
                     }
                 }
             }
@@ -627,7 +626,7 @@ impl Submission {
                 )
                 .await;
                 return c
-                    .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
+                    .reject_auth(oauth, &format!("5.7.0 Access blocked by policy: {reason}"))
                     .await;
             }
         }
@@ -635,9 +634,9 @@ impl Submission {
             self.webhook(true, &meta.username, "app_password", &ip)
                 .await;
         }
-        self.admit(c, verified, &meta.username, authenticated_at)
+        self.admit(c, verified, &meta.username, authenticated_at, oauth)
             .await?;
-        if c.authed && is_bearer {
+        if c.authed && oauth.is_some() {
             self.log_event(c, Some(verified), "login", "jwt", &meta.username, &ip)
                 .await;
             self.webhook(true, &meta.username, "jwt", &ip).await;
@@ -663,8 +662,9 @@ impl Submission {
         &self,
         c: &mut State,
         meta: &ConnectionMeta,
-        provider: &str,
+        oauth: Option<BearerMechanism>,
     ) -> io::Result<()> {
+        let provider = if oauth.is_some() { "jwt" } else { "bcrypt" };
         self.log_event(
             c,
             None,
@@ -683,7 +683,7 @@ impl Submission {
                 gate.record_result(meta, false, 0).await;
             }
         }
-        c.reply(535, "Authentication failed").await
+        c.reject_auth(oauth, "Authentication failed").await
     }
 
     /// Unified PolicyGate post-auth checks, sealed `UserPrincipal` /
@@ -695,6 +695,7 @@ impl Submission {
         user: i64,
         email: &str,
         authenticated_at: std::time::SystemTime,
+        oauth: Option<BearerMechanism>,
     ) -> io::Result<()> {
         let client_ip = c.ip.clone();
         let (authorized, user_principal) = match self
@@ -704,7 +705,7 @@ impl Submission {
             Ok(principals) => principals,
             Err(reason) => {
                 c.clear_auth();
-                return c.reply(535, reason).await;
+                return c.reject_auth(oauth, reason).await;
             }
         };
         // Wave 1.4 (#542) security fix: release any previous slot on re-AUTH
@@ -1224,6 +1225,24 @@ struct State {
 }
 
 impl State {
+    fn new(ip: String, stream: BoxStream, closer: Closer) -> Self {
+        Self {
+            ip,
+            io: BufReader::new(stream),
+            tls: false,
+            authed: false,
+            authorized: None,
+            user_principal: None,
+            submit_cap: None,
+            mail_grant: None,
+            envelope: Envelope::default(),
+            partial: None,
+            slot: None,
+            registry_release: None,
+            closer,
+        }
+    }
+
     fn clear_auth(&mut self) {
         self.reset();
         self.authed = false;
@@ -1246,6 +1265,28 @@ impl State {
     async fn reply(&mut self, code: u16, text: &str) -> io::Result<()> {
         self.write(format!("{code} {text}\r\n").as_bytes()).await
     }
+
+    async fn reject_auth(
+        &mut self,
+        oauth: Option<BearerMechanism>,
+        reason: &str,
+    ) -> io::Result<()> {
+        if let Some(mechanism) = oauth {
+            let json = match mechanism {
+                BearerMechanism::OAuthBearer => r#"{"status":"invalid_token","schemes":"bearer"}"#,
+                BearerMechanism::XOAuth2 => r#"{"status":"401","schemes":"bearer"}"#,
+            };
+            // RFC 7628 and XOAUTH2 finish the failed SASL exchange with one
+            // client response. Never dispatch that line as an SMTP command.
+            match self.continuation(&STANDARD.encode(json)).await?.as_deref() {
+                Some("AQ==" | "") => {}
+                Some("*") => return self.reply(501, "Authentication cancelled").await,
+                _ => return self.reply(501, "Invalid bearer acknowledgement").await,
+            }
+        }
+        self.reply(535, reason).await
+    }
+
     /// Continuations use the same command bound and framing as AUTH.
     async fn continuation(&mut self, challenge: &str) -> io::Result<Option<String>> {
         self.reply(334, challenge).await?;
@@ -1296,6 +1337,84 @@ fn local_hostname() -> String {
 mod tests {
     use super::*;
     use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn bearer_failure_waits_for_one_ack_before_535() {
+        for (mechanism, frame, status, ack) in [
+            (
+                "OAUTHBEARER",
+                "n,,\x01auth=Bearer refused\x01\x01",
+                "invalid_token",
+                "AQ==",
+            ),
+            (
+                "XOAUTH2",
+                "user=u\x01auth=Bearer refused\x01\x01",
+                "401",
+                "",
+            ),
+        ] {
+            let bearer = Bearer::parse(mechanism, frame.as_bytes()).unwrap();
+            let (client, stream) = tokio::io::duplex(1024);
+            let mut peer = BufReader::new(client);
+            let mut state = State::new(
+                String::new(),
+                Box::new(stream),
+                Arc::new(watch::channel(false).0),
+            );
+            {
+                let mut rejection = std::pin::pin!(
+                    state.reject_auth(Some(bearer.mechanism), "Authentication failed")
+                );
+                assert!(futures_util::poll!(&mut rejection).is_pending());
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let encoded = line
+                    .strip_prefix("334 ")
+                    .unwrap()
+                    .strip_suffix("\r\n")
+                    .unwrap();
+                let json: Value =
+                    serde_json::from_slice(&STANDARD.decode(encoded).unwrap()).unwrap();
+                assert_eq!(
+                    json,
+                    serde_json::json!({"status": status, "schemes": "bearer"})
+                );
+                assert!(peer.buffer().is_empty());
+                peer.get_mut()
+                    .write_all(format!("{ack}\r\nNOOP\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                rejection.await.unwrap();
+            }
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "535 Authentication failed\r\n");
+            assert!(matches!(framing::command(&mut state.io).await.unwrap(),
+                framing::Line::Command(command) if command == "NOOP"));
+        }
+    }
+
+    #[tokio::test]
+    async fn password_failure_sends_535_without_a_continuation() {
+        let (client, stream) = tokio::io::duplex(1024);
+        let mut peer = BufReader::new(client);
+        let mut state = State::new(
+            String::new(),
+            Box::new(stream),
+            Arc::new(watch::channel(false).0),
+        );
+        peer.get_mut().write_all(b"NOOP\r\n").await.unwrap();
+        state
+            .reject_auth(None, "Authentication failed")
+            .await
+            .unwrap();
+        let mut line = String::new();
+        peer.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "535 Authentication failed\r\n");
+        assert!(matches!(framing::command(&mut state.io).await.unwrap(),
+            framing::Line::Command(command) if command == "NOOP"));
+    }
 
     #[tokio::test]
     async fn pre_tls_bearer_auth_is_refused_before_sasl_and_database_access() {

@@ -14,9 +14,16 @@ pub trait OAuthVerifier: Send + Sync {
     fn verify<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<OAuthIdentity>>;
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum BearerMechanism {
+    XOAuth2,
+    OAuthBearer,
+}
+
 pub(crate) struct Bearer<'a> {
     pub authzid: Option<String>,
     pub token: &'a str,
+    pub mechanism: BearerMechanism,
 }
 
 impl<'a> Bearer<'a> {
@@ -24,10 +31,11 @@ impl<'a> Bearer<'a> {
         let frame = std::str::from_utf8(data).ok()?.strip_suffix("\x01\x01")?;
         let (header, fields) = frame.split_once('\x01')?;
         let mut auth = None;
-        let authzid = match mechanism {
+        let (authzid, mechanism) = match mechanism {
             "XOAUTH2" => {
                 auth = Some(fields.strip_prefix("auth=")?);
-                Some(header.strip_prefix("user=")?.to_owned())
+                let user = header.strip_prefix("user=")?;
+                (Some(user.to_owned()), BearerMechanism::XOAuth2)
             }
             "OAUTHBEARER" => {
                 let mut seen = std::collections::HashSet::new();
@@ -36,19 +44,19 @@ impl<'a> Bearer<'a> {
                     if key.is_empty()
                         || !key.bytes().all(|b| b.is_ascii_alphabetic())
                         || !seen.insert(key)
-                        || value.chars().any(char::is_control)
+                        || !value.bytes().all(|b| (b' '..=b'~').contains(&b))
                     {
                         return None;
                     }
                     match key {
                         "auth" => auth = Some(value),
-                        "port" if value.parse::<u16>().ok()? != 587 => return None,
+                        "port" if !valid_port(value) => return None,
                         "host" if value.is_empty() || value.contains(' ') => return None,
                         _ => {}
                     }
                 }
                 let id = header.strip_prefix("n,")?.strip_suffix(',')?;
-                if id.is_empty() {
+                let authzid = if id.is_empty() {
                     None
                 } else {
                     let name = id.strip_prefix("a=")?;
@@ -61,7 +69,8 @@ impl<'a> Bearer<'a> {
                         return None;
                     }
                     Some(name.replace("=2C", ",").replace("=3D", "="))
-                }
+                };
+                (authzid, BearerMechanism::OAuthBearer)
             }
             _ => return None,
         };
@@ -78,7 +87,11 @@ impl<'a> Bearer<'a> {
         {
             return None;
         }
-        Some(Self { authzid, token })
+        Some(Self {
+            authzid,
+            token,
+            mechanism,
+        })
     }
 
     pub async fn verify(&self, verifier: Option<&dyn OAuthVerifier>) -> Option<OAuthIdentity> {
@@ -96,8 +109,16 @@ impl<'a> Bearer<'a> {
     }
 }
 
+fn valid_port(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<u16>().is_ok_and(|port| port >= 1)
+}
+
 fn valid_identity(value: &str) -> bool {
-    !value.is_empty() && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+    !value.is_empty()
+        && value.len() <= 512
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
 #[cfg(test)]
@@ -134,6 +155,49 @@ mod tests {
         )
         .unwrap();
         assert!(mismatch.verify(Some(&Verified)).await.is_none());
+    }
+
+    #[test]
+    fn oauthbearer_port_is_a_nonzero_decimal_u16() {
+        for port in ["1", "465", "587", "2525", "65535"] {
+            let frame = format!("n,,\x01port={port}\x01auth=Bearer abc\x01\x01");
+            assert!(Bearer::parse("OAUTHBEARER", frame.as_bytes()).is_some());
+        }
+        for port in ["", "0", "+587", "-1", "58a", " 587", "65536"] {
+            let frame = format!("n,,\x01port={port}\x01auth=Bearer abc\x01\x01");
+            assert!(Bearer::parse("OAUTHBEARER", frame.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn oauthbearer_fields_require_printable_ascii() {
+        for field in ["host=mail.example", "extra= !~"] {
+            let frame = format!("n,,\x01{field}\x01auth=Bearer abc\x01\x01");
+            assert!(Bearer::parse("OAUTHBEARER", frame.as_bytes()).is_some());
+        }
+        for field in [
+            "host=",
+            "host=a b",
+            "host=\u{e9}",
+            "x=\u{e9}",
+            "x=\t",
+            "x=\x7f",
+        ] {
+            let frame = format!("n,,\x01{field}\x01auth=Bearer abc\x01\x01");
+            assert!(Bearer::parse("OAUTHBEARER", frame.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn authorization_identities_are_bounded_in_bytes() {
+        let id = "\u{e9}".repeat(256);
+        for (mechanism, prefix, suffix) in [("XOAUTH2", "user=", ""), ("OAUTHBEARER", "n,a=", ",")]
+        {
+            for (name, valid) in [(&id, true), (&format!("{id}a"), false)] {
+                let frame = format!("{prefix}{name}{suffix}\x01auth=Bearer abc\x01\x01");
+                assert_eq!(Bearer::parse(mechanism, frame.as_bytes()).is_some(), valid);
+            }
+        }
     }
 
     #[test]

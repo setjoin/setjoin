@@ -64,7 +64,24 @@ pub struct Body {
     pub bytes: Vec<u8>,
     large_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
-pub fn ehlo(starttls: bool, submission_tls: bool) -> String {
+
+pub enum AuthCapabilities {
+    None,
+    Password,
+    PasswordAndOAuth,
+}
+
+impl AuthCapabilities {
+    pub fn submission(tls: bool, oauth: bool) -> Self {
+        match (tls, oauth) {
+            (false, _) => Self::None,
+            (true, false) => Self::Password,
+            (true, true) => Self::PasswordAndOAuth,
+        }
+    }
+}
+
+pub fn ehlo(starttls: bool, auth: AuthCapabilities) -> String {
     let mut text = String::from(
         "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n\
          250-SMTPUTF8\r\n250-DSN\r\n250-CHUNKING\r\n250-BINARYMIME\r\n",
@@ -72,8 +89,12 @@ pub fn ehlo(starttls: bool, submission_tls: bool) -> String {
     if starttls {
         text.push_str("250-STARTTLS\r\n");
     }
-    if submission_tls {
-        text.push_str("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER\r\n");
+    match auth {
+        AuthCapabilities::None => {}
+        AuthCapabilities::Password => text.push_str("250-AUTH LOGIN PLAIN\r\n"),
+        AuthCapabilities::PasswordAndOAuth => {
+            text.push_str("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER\r\n")
+        }
     }
     text.push_str(&format!("250 SIZE {MAX_MESSAGE}\r\n"));
     text
@@ -403,14 +424,28 @@ mod tests {
 
     #[test]
     fn capabilities_only_offer_auth_on_secure_submission() {
-        for text in [ehlo(true, false), ehlo(false, false), ehlo(false, true)] {
+        use AuthCapabilities as Auth;
+        for (text, expected) in [
+            (ehlo(true, Auth::None), None),
+            (ehlo(false, Auth::None), None),
+            (ehlo(true, Auth::submission(false, false)), None),
+            (ehlo(true, Auth::submission(false, true)), None),
+            (
+                ehlo(false, Auth::submission(true, false)),
+                Some("250-AUTH LOGIN PLAIN"),
+            ),
+            (
+                ehlo(false, Auth::submission(true, true)),
+                Some("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER"),
+            ),
+        ] {
             for name in ["SMTPUTF8", "DSN", "CHUNKING", "BINARYMIME"] {
                 assert!(text.contains(&format!("250-{name}\r\n")));
             }
+            let mut auth = text.lines().filter(|line| line.contains("AUTH"));
+            assert_eq!(auth.next(), expected);
+            assert_eq!(auth.next(), None);
         }
-        assert!(!ehlo(true, false).contains("AUTH"));
-        assert!(!ehlo(false, false).contains("AUTH"));
-        assert!(ehlo(false, true).contains("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER\r\n"));
     }
 
     #[test]

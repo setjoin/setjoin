@@ -117,7 +117,7 @@ impl Peer {
         names.push("SIZE 157286400");
         self.reply(250, &names.join("\n")).await;
     }
-    pub async fn submission(addr: SocketAddr) -> Self {
+    pub async fn submission(addr: SocketAddr, auth: &str) -> Self {
         let mut peer = Self::connect(addr).await;
         peer.reply(220, "mailserver ESMTP submission ready").await;
         peer.send(b"EHLO c\r\n").await;
@@ -126,8 +126,7 @@ impl Peer {
         peer.reply(220, "Ready to start TLS").await;
         let mut peer = peer.tls().await;
         peer.send(b"EHLO c\r\n").await;
-        peer.ehlo(Some("AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER"))
-            .await;
+        peer.ehlo(Some(auth)).await;
         peer
     }
 }

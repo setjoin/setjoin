@@ -219,6 +219,25 @@ async fn inbound_bdat_requires_admission_and_preserves_the_complete_message() {
     peer.reply(220, "mailserver ESMTP").await;
     peer.send(b"EHLO peer.test\r\n").await;
     peer.ehlo(None).await;
+    for command in ["DATA", "BDAT 1001 LAST"] {
+        peer.send(b"MAIL FROM:<>\r\nRCPT TO:<alice@smtp1.test>\r\n")
+            .await;
+        peer.reply(250, "OK").await;
+        peer.reply(250, "OK").await;
+        peer.send(format!("{command}\r\n").as_bytes()).await;
+        if command == "DATA" {
+            peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                .await;
+        }
+        peer.send(format!("{}\r\n", "x".repeat(999)).as_bytes())
+            .await;
+        if command == "DATA" {
+            peer.send(b".\r\n").await;
+        }
+        peer.reply(550, "Line too long: line 1 exceeds 998 characters (999)")
+            .await;
+        // The following MAIL must work without RSET or another EHLO.
+    }
     peer.send(
         "MAIL FROM:<发件人@remote.test> SMTPUTF8 BODY=BINARYMIME RET=FULL ENVID=abc+2B\r\n"
             .as_bytes(),

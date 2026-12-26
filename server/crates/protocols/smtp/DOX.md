@@ -67,6 +67,8 @@ a chunk. A rejected BDAT command or incomplete read closes the connection
 to keep payload out of command parsing. DATA during chunking or with
 BODY=BINARYMIME returns 503. Binary payloads are exempt from line limits
 after the header separator. RSET releases buffered chunks and permits.
+After a complete DATA or BDAT LAST, a 550 line rejection discards the
+envelope and retains the greeting so a new MAIL can start immediately.
 
 Check both header bytes and decoded text metadata. Invalid UTF-8, NUL or a
 malformed supported encoded word in indexed metadata returns 554 5.6.0 before
@@ -136,9 +138,14 @@ mailbox lifecycle. Refuse guest app passwords and TOTP account passwords.
 dummy verification for unknown, disabled, hash-less or TOTP-ineligible accounts.
 Reauthentication releases the previous connection slot before acquiring one.
 
-After TLS, XOAUTH2 and OAUTHBEARER accept an initial response or a 334
-continuation. [OAuthVerifier](src/oauth.rs) is supplied through
-`Submission::with_oauth_verifier`. The verifier must bind a valid SMTP
+After TLS, advertise XOAUTH2 and OAUTHBEARER only when
+`Submission::with_oauth_verifier` supplies an [OAuthVerifier](src/oauth.rs).
+Both accept an initial response or a 334 continuation. OAUTHBEARER field
+values must be printable ASCII and any supplied port must be decimal digits
+in the range 1 through 65535. Limit identities to 512 bytes. Before a 535
+bearer refusal, send a 334 Base64 JSON challenge and consume one bounded
+response (`AQ==` for OAUTHBEARER or an empty line for XOAUTH2).
+The verifier must bind a valid SMTP
 access token to an active local account. Missing verifier or threat gate,
 invalid token, mismatched authorization identity and failed policy checks
 deny access. A new AUTH clears the prior login and transaction. Never send
