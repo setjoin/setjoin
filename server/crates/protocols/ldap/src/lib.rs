@@ -3,6 +3,7 @@
 pub mod abp_directory_engine;
 pub mod ad_schema_map;
 pub mod address_list_eval;
+pub mod anr_gal_ranker;
 pub mod anr_resolver;
 pub mod attr_redaction_acl;
 mod cancel;

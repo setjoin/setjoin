@@ -26,6 +26,7 @@ pub mod search_ast_planner;
 mod session;
 pub mod shared_namespace;
 pub mod sort_thread;
+pub mod thread_references_plan;
 mod tls;
 mod tracker {
     pub use setjoin_threat::tracker::*;

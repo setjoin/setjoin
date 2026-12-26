@@ -7,6 +7,7 @@
 use ldap3_proto::proto::LdapResultCode::{
     self, AdminLimitExceeded, InsufficentAccessRights, ProtocolError, UnavailableCriticalExtension,
 };
+use std::fmt;
 
 pub const PAGED_RESULTS_OID: &str = "1.2.840.113556.1.4.319";
 pub const SERVER_SIDE_SORT_OID: &str = "1.2.840.113556.1.4.473";
@@ -41,7 +42,7 @@ pub struct AdmittedControl<'a> {
     pub control: GalControl<'a>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub enum GalControl<'a> {
     PagedResults {
         size: u32,
@@ -57,6 +58,32 @@ pub enum GalControl<'a> {
     ShowDeleted,
 }
 
+impl fmt::Debug for GalControl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PagedResults { size, .. } => f
+                .debug_struct("PagedResults")
+                .field("size", size)
+                .finish_non_exhaustive(),
+            Self::ServerSideSort(keys) => {
+                f.debug_tuple("ServerSideSort").field(&keys.len()).finish()
+            }
+            Self::VirtualListView {
+                before_count,
+                after_count,
+                target,
+                ..
+            } => f
+                .debug_struct("VirtualListView")
+                .field("before_count", before_count)
+                .field("after_count", after_count)
+                .field("target", target)
+                .finish_non_exhaustive(),
+            Self::ShowDeleted => f.write_str("ShowDeleted"),
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct SortKey<'a> {
     pub attribute: &'a str,
@@ -64,10 +91,26 @@ pub struct SortKey<'a> {
     pub reverse: bool,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub enum VlvTarget<'a> {
     ByOffset { offset: u32, content_count: u32 },
     GreaterThanOrEqual(&'a [u8]),
+}
+
+impl fmt::Debug for VlvTarget<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ByOffset {
+                offset,
+                content_count,
+            } => f
+                .debug_struct("ByOffset")
+                .field("offset", offset)
+                .field("content_count", content_count)
+                .finish(),
+            Self::GreaterThanOrEqual(_) => f.write_str("GreaterThanOrEqual(..)"),
+        }
+    }
 }
 
 /// Decode the complete optional LDAPMessage controls field (implicit `[0]`).
@@ -381,6 +424,34 @@ mod tests {
             fields.extend(tlv(4, bytes));
         }
         tlv(0x30, &fields)
+    }
+
+    #[test]
+    fn debug_redacts_cookies_context_ids_and_assertions() {
+        let page = AdmittedControl {
+            criticality: true,
+            control: GalControl::PagedResults {
+                size: 10,
+                cookie: &[251],
+            },
+        };
+        let window = AdmittedControl {
+            criticality: false,
+            control: GalControl::VirtualListView {
+                before_count: 1,
+                after_count: 2,
+                target: VlvTarget::GreaterThanOrEqual(&[252]),
+                context_id: Some(&[253]),
+            },
+        };
+        let controls = [page, window];
+        for output in [format!("{controls:?}"), format!("{controls:#?}")] {
+            assert!(output.contains("PagedResults"));
+            assert!(output.contains("GreaterThanOrEqual"));
+            for byte in ["251", "252", "253"] {
+                assert!(!output.contains(byte));
+            }
+        }
     }
 
     #[test]
