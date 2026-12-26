@@ -1569,6 +1569,62 @@ save/reopen comparisons require identical formula text, types and values.
 **Native Windows Excel LTSC 2024 parity remains pending**, including
 reopen, edge-domain errors and recalculation against the same inputs.
 
+### Discrete distributions and probability (X19, #1093)
+
+`src/eval/discrete.rs` accepts case-insensitive names with an optional
+`_xlfn.` prefix and returns scalar results. Scalar arguments use C02 number
+and boolean coercion. Negative counts, including negative fractions, give
+`#NUM!`. Nonnegative counts truncate toward zero before further checks.
+Wrong arity and failed coercion give `#VALUE!`, input errors propagate,
+and invalid domains and numeric overflow give `#NUM!`. Probabilities lie
+in [0, 1] except for the stricter `BINOM.INV` bounds below. A false cumulative
+flag requests the mass at the given count. A true flag sums through that count
+inclusively. An omitted optional upper bound defaults to the lower bound.
+
+- `BINOM.DIST(k,n,p,cumulative)` requires `0 <= k <= n`.
+  `BINOM.DIST.RANGE(n,p,lo,[hi])` sums the inclusive interval with
+  `0 <= lo <= hi <= n`. The mass is concentrated at zero when `n=0`
+  or `p=0`, and at `n` when `p=1`.
+- `BINOM.INV(n,p,alpha)` requires `n >= 0`, `0 < p < 1` and `0 < alpha < 1`.
+  Binary search returns the smallest count whose computed CDF is at
+  least alpha, with no tolerance added to the comparison.
+- `POISSON.DIST(x,mean,cumulative)` requires nonnegative x and mean.
+  For zero mean, the mass is 1 at x=0 and 0 at x>0. The cumulative
+  probability is 1 for every nonnegative x.
+- `HYPGEOM.DIST(k,m,s,n,cumulative)` draws m items from a population of
+  n containing s successes. Both m and s must be in [1, n]. Even for a
+  CDF, k must lie between `max(0,m+s-n)` and `min(m,s)` inclusive.
+- `NEGBINOM.DIST(f,s,p,cumulative)` counts `f >= 0` failures before
+  `s >= 1` successes. At p=0 every finite count has zero probability.
+  At p=1 all mass is at zero failures.
+- `PERMUT(n,k)` multiplies k descending factors for `0 <= k <= n`.
+  `PERMUTATIONA(n,k)` computes `n^k` for nonnegative counts, including
+  k greater than n. Both return 1 for zero choices, including `0^0`.
+- `PROB(xs,ps,lo,[hi])` pairs numeric ranges or arrays in row order.
+  Dimensions must match exactly (`#N/A`). Scalars count as 1 by 1.
+  Blanks and nonnumeric items give `#VALUE!`. Every probability is checked
+  even outside the selected interval. The compensated total must satisfy
+  `abs(sum(ps) - 1) <= 1e-12` or the result is `#NUM!`. The result sums
+  all matching probabilities without normalization, including duplicates
+  and both endpoints. Reversed or empty selections return zero.
+
+Distribution counts through `2^53 - 1` are supported (including f+s).
+Binomials with `n <= 50` and `1e-5 <= p <= 1 - 1e-5` use integer
+coefficients and direct powers. Other nondegenerate binomials,
+Poisson, hypergeometric and negative binomial use log masses, a Stirling
+expansion and compensated log-sum-exp starting at the largest included
+mass. Each side stops at a log mass more than 50 below that peak. A peak
+below -800 rounds the entire sum to zero. Upper binomial CDFs use the
+complementary tail. Distribution sums exceeding 100,000 terms across all
+probes in one call return `#NUM!`. Counts beyond the supported limit also give
+`#NUM!`. The existing per-cell and recalculation budgets apply independently.
+
+`tests/x19_dist_discrete.rs` checks numerical references at 5e-12 relative
+tolerance (exact integer and error checks), bounds, cache poisoning, A1
+edits, incremental and full calculation, and XLSX save/reopen. **Native
+Windows Excel LTSC 2024 parity remains pending**, including the zero-mean
+case, coercion, numerical rounding and file interchange.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

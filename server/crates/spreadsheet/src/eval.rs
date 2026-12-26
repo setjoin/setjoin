@@ -54,6 +54,7 @@ pub(crate) mod functions_x13;
 mod stats_var;
 mod regression;
 mod statistics;
+mod discrete;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2659,6 +2660,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "BINOM.DIST" | "BINOM.DIST.RANGE" | "BINOM.INV" | "POISSON.DIST" | "NEGBINOM.DIST" | "HYPGEOM.DIST" | "PERMUT" | "PERMUTATIONA" | "PROB") => discrete::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CHISQ.TEST" | "F.TEST" | "T.TEST" | "Z.TEST" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.RT" | "T.DIST.2T" | "T.INV" | "T.INV.2T") => statistics::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "BETA.DIST" | "BETA.INV" | "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE" | "GAMMA.DIST" | "GAMMA.INV" | "WEIBULL.DIST" | "NORM.DIST" | "LOGNORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "LOGNORM.INV" | "NORM.S.INV" | "PHI" | "GAUSS" | "EXPON.DIST" | "FISHER" | "FISHERINV") => continuous::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CORREL" | "COVARIANCE.P" | "COVARIANCE.S" | "PEARSON" | "RSQ" | "INTERCEPT" | "SLOPE" | "STEYX" | "FORECAST" | "FORECAST.LINEAR" | "LINEST" | "LOGEST" | "TREND" | "GROWTH" | "FORECAST.ETS" | "FORECAST.ETS.STAT" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY") => regression::evaluate(name, args, ctx).unwrap_or_else(|error| error),
