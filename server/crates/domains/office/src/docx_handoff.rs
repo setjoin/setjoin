@@ -12,7 +12,8 @@ use setjoin_contracts::ids::{ActorId, VersionId};
 use setjoin_office_docx::{Document, EditError, Limits, OpenError, ReadOnlyReason, SaveError};
 use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, StatementFailure, UserTx};
 
-const MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+pub(super) const MIME: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const CHUNK: usize = 4 * 1024 * 1024;
 const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const MAX_PREFIX_BYTES: usize = 64;

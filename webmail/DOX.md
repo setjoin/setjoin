@@ -954,7 +954,7 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
 - **Upload**: `$lib/drive/upload.ts` — `splitManifest` hashes a file in ≤4 MiB chunks (per-chunk: one-shot `crypto.subtle.digest`; whole-file: incremental `@noble/hashes/sha2.js` `sha256.create()`, since `crypto.subtle` cannot stream and a 6 GiB file can never be buffered whole — spec §12-2, Locked resolution R6). `uploadFile` is the idempotent HEAD-then-PUT loop (a chunk that already exists — I-4 proof-of-possession — is skipped) followed by `putVersion`. `$lib/drive/uploadOrchestrator.svelte.ts` (arch-hardening C7, singleton `uploadOrchestrator`) is the single owner of upload-tray bookkeeping (push a progress entry, wire `uploadFile`'s `onProgress`, settle the entry to done/error, map the error via `driveErrorMessage`) that 2 of `DriveApp`'s 5 `uploadFile` call sites each re-implemented near-identically; the other 3 (restore-as-of-version, save-as-branch, restore-as-new-version) never pushed a tray entry and stay direct `uploadFile` calls. `$lib/drive/versionSave.svelte.ts` (arch-hardening C7, `VersionSaveFlow`) is the version-save state machine `DriveApp` used to own inline: the gxp change-note gate (spec §2.1) and the BZ149 save-as-branch offer share one shape (intercept save → collect input via a prompt → resume) so they're one unit; `DriveApp` keeps only the dialog markup + the getters/callbacks for its own concerns.
 - **Version manifest contract:** every chunk reaches `putVersion` as lossless `{sha256,size}` data. The reducer validates the size sum and fixed-size boundaries; the typed API and `upload.test.ts` guard prevent browser uploads from silently dropping `size` and turning every non-empty upload into BZ141/HTTP 422.
 - **Watches**: `$lib/drive/watches.svelte.ts` (arch-hardening C7, singleton `driveWatches`) is the single reactive cache of the caller's own change-subscriptions (§5.6) — replaces `DriveApp`/`VersionDrawer`/`SubscriptionsSheet` each running a private `api.listWatches()` fetch into its own local cache, which meant toggling a watch in one (e.g. the VersionDrawer bell) never updated the other two until their own next mount/open.
-- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload error in the `aria-live="polite"` banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
+- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload alert outside the persistent polite banner, pending storage lock notice in the banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
 - **P2 — the shared sync engine + desktop sync-status UI.** `src/lib/drive/sync/` (`types.ts`/`names.ts`/`schema.ts`/`protocol.ts`/`engine.ts`) is a **pure, adapter-pure TS package** consumed by BOTH this webmail's vitest suite (the only place it's exercised in-browser-toolchain) AND the Electron desktop shell's main process (`clients/desktop/electron/src/drive/`, five `../` up, `.js`-suffixed relative imports so both the Vite and esbuild toolchains resolve the same source) — zero Svelte/SvelteKit/Node/Electron imports anywhere in the directory; the only mode-varying seam is the `ContentStore`/`MirrorContentStore` interface FolderMirror (desktop) implements — **P3's `VaultStore` (`sync/vaultstore.ts`) is the second implementation**, see below. `src/lib/drive/mirrorBridge.svelte.ts` — a runes store over `window.setjoinNative.driveMirror` (absent on a plain browser/mobile shell; degrades via its own `DRIVE_MIRROR_VERSION` check, same pattern as `vault`/`VAULT_VERSION`), polling `status()` and owning the auth handoff: mints a drive-scoped bearer token via `POST /api/drive/native-token` (the SPA's own cookie session) and hands it to the Electron main process via `driveMirror.refreshToken` — once at startup and again whenever any space reports `'auth-expired'`. `SyncStatusPill.svelte` (icon+text badge, `aria-live="polite"`, mounted in `DriveApp.svelte`'s toolbar) + `SelectiveSyncSheet.svelte` (per-space mirror toggle, top-level-folder excludes, issue ledger, pause/resume/resync/open-folder — built on the existing `Dialog` primitive, the `MembersSheet.svelte` precedent). i18n: `drive.sync.*` flat keys, en/de/zh, same commit as the UI (per this repo's i18n-in-commit rule). Known gap: no nested `role="tree"` sub-folder exclude picker yet (top-level folders only — the server-side exclude match already prefix-matches, so this stays correct when a deeper picker lands). **Windows root selection/preflight (candidate, #1000, not wired into `MirrorService`):** `src/lib/drive/sync/rootSelection.ts` + `rootSelection.test.ts` add a pure, adapter-free policy over one native observation + epoch-consistent visibility snapshot: canonical `(serverOrigin, accountId, spaceId, rootObject)` binding with an identity-derived `rootDirectoryName` and on-disk `.setjoin-sync-root.json` marker, foreign sync-marker / known-root nesting / same-path identity+manager conflict refusal (blocked decisions preserve existing data), explicit-`download`-only allowlist (missing capabilities, traverse-only, deleted, contentless and unsafe-name files excluded with a ledger), and `requiredBytes`/shortfall/affected-file reporting. Reserved sync-control names (the marker and foreign sync markers) are excluded from remote materialization at every path segment (root and nested) so the allowlist cannot poison the next preflight or materialize a nested marker, malformed observations fail closed, and an overflowing byte total is unconfirmed instead of a zero shortfall. The policy never touches disk; a blocked decision returns no marker and no allowlist. Wiring still needs marker-write-after-ok, watcher/mirror ignore handling for the marker, the persisted root registry + other sync-root observations, and per-pass enforcement before enabling.
 - **Drive ACL/access-governance UI and sync (V184–V193).** `NodeAccessDrawer.svelte` self-fetches the exact access projection and is the only grant/inheritance/request interaction owner; presets remain bounded and every mutation is epoch-fenced. `DriveQuickView.svelte`/`SpaceList` expose Shared with me, Shares, and Requests as virtual views without inventing folders. The UI distinguishes path-only ancestors, configured/inherited sources, request-only state, stale impact, and disabled governance in en/de/zh. `sync/engine.ts` keeps content cursor, opaque invalidation cursor, and ACL epoch separate; it consumes revocation first, runs an epoch-consistent full visibility snapshot on unknown/pruned cursors, and removes unauthorized mirror/vault bytes before exposure. `SelectiveSyncSheet` reports quarantine/full-reconcile state. Unit, contract, Electron fake-server, and `drive-acl.visual.spec.ts` pixel tests pin desktop/mobile, light/dark, keyboard, and mismatch behavior.
 - **Drive ACL mutation recovery.** Grant/request wrappers send the same UUID in
@@ -973,21 +973,34 @@ conflict branches and replays separately. A timeout or an unknown commit
 outcome triggers a refresh without resubmitting the change. Keep these
 behaviors covered by DriveApp, VersionDrawer, CompareView and versionSave tests.
 
-In Drive, activate the file button to enter version history. The inline
-drawer focuses the file heading. Overlay drawers and nested prompts use the
-shared focus stack. Escape dismisses the innermost field or prompt first.
-Closing version history returns focus to the file button. Keep that keyed
-button mounted during version and label refreshes.
+In Drive, Enter or Space on a file opens version history. The inline drawer
+focuses the file heading. Overlay drawers and nested prompts use the shared
+focus stack. Tab and Shift+Tab reach the editor choices, save actions and
+version controls. Check out and Check in share one button to preserve focus.
+Escape dismisses the innermost field or prompt first. Cancelling a change
+note or branch prompt returns to Save. A refused launch leaves the editor
+button available for retry. Closing history returns to the keyed file
+button, or to Search or Back when the original result has disappeared.
+If session expiry or lost file or folder access removes the row, dismiss
+pending save prompts before focusing the alert's Close button. Keep the
+file button mounted during version and label refreshes.
 
-Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file
-and whether editing opens a tab or a desktop app. Provider discovery and
-launch still depend on existing grants. The drawer announces Drive version
-saves and submitted change notes politely, and failures and conflicts
-assertively. The upload tray handles errors after the author leaves the
-file. Typing stays quiet. External editor saves and document comments
-are outside the current handoff API. OfficeEntry.test.ts covers the three
-Drive paths separately. Native editor and OS screen-reader comparison
-requires a separate isolated run for each family.
+Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file,
+the web or desktop destination and applicable restrictions. Provider discovery
+and launch still depend on existing grants. Keep focus outlines visible in
+forced colors and wrap actions and scroll short dialogs at high zoom.
+The drawer announces save receipts, recoverable conflicts and label changes
+politely. Label feedback stays out of the Save button's description.
+Blocking refusals and failures use an alert linked to the affected control.
+Typing and save progress stay quiet. Drive announces closure of its editing
+options after the drawer unmounts. The upload tray handles errors after the
+author leaves. The handoff API cannot observe external editor closure,
+external saves or document comments.
+
+`OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
+with mocked handoffs. Cross-family parity verification with native Windows
+Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
+pending for Word, Excel and PowerPoint (#1064).
 
 ### Guest G4 Drive view-only behavior
 

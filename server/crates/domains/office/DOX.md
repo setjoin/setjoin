@@ -22,6 +22,65 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## Desktop handoff (#1062)
+
+[`desktop_handoff`](src/desktop_handoff.rs) is a pure P04 library contract.
+It borrows bytes and performs no file copy, launch, write or database call.
+The [Electron launcher](../../../../clients/DOX.md#office-local-open-boundary-default-off)
+is unchanged. Real Windows Office LTSC 2024 launch, edit and reopen parity
+remain **pending**.
+
+Before copying or opening, call `admit` with the sealed P02 projection, the
+independent Drive head, trusted time and current policy. Only supply a grant
+for confirmed read, download, desktop edit and lock ownership. Resolve the
+installed suite, editor family, file identity and path containment in trusted
+code. Treat unknown classification as `UnclassifiedRestricted`. Only controlled
+destinations qualify for restricted, sensitive or unclassified-restricted files.
+The projection, grant and mirror must agree on the actor, space, node and base.
+Check the observed lock digest and expiry, name, size and SHA-256. Both legs
+require an editable [P01 package](../../mime/DOX.md#office-package-preflight-992)
+whose bytes, MIME and extension agree on DOCX, XLSX or PPTX.
+
+Retain the original `Handoff`. Call `verify_return` with fresh facts and the
+digest captured with the returned bytes. A changed head, concurrent online
+edits, revoked grant, changed session or fence, or expired lock refuses the
+return. Both outcomes record the original binding, observed head and SHA-256
+of the source, local copy and actual returned bytes. Preserve refused edits
+for recovery. A verified result still requires an atomic authority and base
+check before saving a new version. Never overwrite the original.
+
+Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
+
+## Offline recovery (#1065)
+
+[`offline::OfflineCopy`](src/offline.rs) models one document in memory.
+The trusted host supplies the active user and account, time and current
+offline policy on every call. Never source these from the document or renderer.
+Use `Denied` if permission is unknown. Admission requires an explicit grant
+for that owner, space, node and version, plus a writable P02 `Launch` matching
+the actor, file, version, byte count and SHA-256. P02 alone grants no offline
+access. The host must bind the account to the authenticated session.
+
+The original grant and confirmed bytes stay pinned. An owner mismatch
+blocks access before reporting any document state. Revocation and reaching
+the expiry timestamp permanently close that copy, including preview and
+upload. Revalidate policy on reconnect and discard borrowed views when
+the session changes. The engine cannot discover remote revocation offline.
+
+`stage` reserves simulated free space for a separate temporary write.
+`commit` verifies its digest before replacing the previous local edit.
+`recover` discards uncommitted bytes. A full disk or interrupted write
+leaves both committed slots intact. With a fresh writable projection,
+`reconnect` offers a modified edit only against its exact base. A changed
+version freezes both copies and returns both SHA-256 digests and version
+IDs. Use authorized `preview` to recover them. Only P02 can accept a save
+and resolve a race after the check.
+
+Run `cargo test --locked -p setjoin-office --lib offline::` in `server/`.
+The [tests](src/offline/offline_tests.rs) simulate failures. There is no
+filesystem, upload, SQL or desktop integration here. Feature defaults stay
+OFF. Real Windows desktop crash, disk-full and reconnect parity remain **pending**.
+
 ## PPTX version handoff (#1068)
 
 `pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.

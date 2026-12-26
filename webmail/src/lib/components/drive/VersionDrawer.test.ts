@@ -161,6 +161,25 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(document.querySelector('form[action="https://office.test/browser/editor.html"]')).toBeNull();
 	});
 
+	it('explains why editing is unavailable without a head or a write grant', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const { rerender } = render(VersionDrawer, {
+			node: node({ headVersionId: undefined }), versions: [], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		const launch = await screen.findByRole('button', { name: 'Edit in Writer' });
+		expect(launch).toHaveAttribute('aria-disabled', 'true');
+		expect(launch).toHaveAccessibleDescription(/Online editing requires a saved version/);
+		await fireEvent.click(launch);
+		expect(officeLaunch).not.toHaveBeenCalled();
+		await rerender({ canWrite: false });
+		expect(launch).not.toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 2 })).toHaveAccessibleDescription(/View only/);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('surfaces web launch errors and keeps the existing version actions available', async () => {
 		listBranches.mockResolvedValue([]);
 		officeChoices.mockResolvedValue({
@@ -356,8 +375,33 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(openForEdit).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check out' }));
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkout);
 		expect(checkOut).toHaveBeenCalled();
+	});
+
+	it('ignores an old checkout rejection after write access returns on the same file', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		openForEdit.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		await rerender({ canWrite: false });
+		await rerender({ canWrite: true });
+		expect(openForEdit).toHaveBeenCalledTimes(2);
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		old.reject({ status: 403 });
+		// Let the stale catch/finally and Svelte's DOM update both settle.
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(checkout).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		current.resolve();
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
 	});
 
 	it('keeps a hard checkout through a head refresh', async () => {
@@ -388,7 +432,9 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check in' }));
+		const checkin = screen.getByRole('button', { name: 'Check in' });
+		await vi.waitFor(() => expect(checkin).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkin);
 		expect(closeLock).toHaveBeenCalled();
 	});
 
