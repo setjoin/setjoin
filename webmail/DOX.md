@@ -666,6 +666,20 @@ in-app navigation, partial receipts, permission loss, focus return, narrow
 screens and overlapping operations with isolated synthetic fixtures. These
 checks provide no authorization to purge real mail or change release settings.
 
+### Mail governance review (#983)
+
+The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
+separate visible, archived, trashed and recoverable mail from policy expiry.
+An active hold overrides expiry. Incomplete evidence preserves originals.
+Dates include both UTC boundary days. Export review requires a distinct
+authorized approver, an active case, the approved scope and ordered items,
+and permission and audit evidence for each item. The restricted review receipt
+records redactions and withheld exemptions. Logs contain only counts or refusal
+codes. Recheck the receipt against fresh evidence after permission or case changes.
+
+This model performs no deletion or export. Live server evidence, admin UI and
+device integration, and isolated Outlook Classic comparison remain unverified.
+
 ---
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
