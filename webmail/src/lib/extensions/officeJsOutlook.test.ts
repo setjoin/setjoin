@@ -43,7 +43,10 @@ function running(
 	return { host, ...session };
 }
 
-function started<T extends { readonly ok: true }>(result: T | { readonly ok: false; readonly reason: string }): T {
+type StartResult = ReturnType<ReturnType<typeof running>['begin' | 'reviewSend']>;
+
+function started<T extends StartResult>(result: T): Extract<T, { readonly ok: true }>;
+function started(result: StartResult) {
 	if (!result.ok) throw new Error(result.reason);
 	return result;
 }
