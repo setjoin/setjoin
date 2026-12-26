@@ -264,6 +264,9 @@ pub fn validate_category_filter(raw: Option<&str>) -> Result<Option<String>, Not
                 return Err(NotesError::InvalidCategory);
             }
             let normalized = collapse_ws(&nfc(value));
+            if normalized.is_empty() {
+                return Ok(None);
+            }
             if normalized.chars().count() > CATEGORY_LEN_MAX {
                 return Err(NotesError::InvalidCategory);
             }
@@ -289,6 +292,30 @@ pub fn normalize_search_query(raw: &str) -> Result<String, NotesError> {
         return Err(NotesError::InvalidQuery);
     }
     Ok(q.to_owned())
+}
+
+pub fn normalize_optional_search_query(raw: &str) -> Result<String, NotesError> {
+    if raw.contains('\u{0000}') {
+        return Err(NotesError::InvalidQuery);
+    }
+    let q = trim_ws(raw);
+    if q.chars().count() > SEARCH_QUERY_MAX {
+        return Err(NotesError::InvalidQuery);
+    }
+    Ok(q.to_owned())
+}
+
+pub fn validate_mail_source(
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: &str,
+) -> Result<String, NotesError> {
+    if mailbox_id < 1 || message_id < 1 || received_at.contains('\u{0000}') {
+        return Err(NotesError::InvalidRequest);
+    }
+    let trimmed = received_at.trim();
+    let _ = setjoin_contracts::rfc3339::parse_strict(trimmed).ok_or(NotesError::InvalidRequest)?;
+    Ok(trimmed.to_owned())
 }
 
 /// Search cursors are server-minted `v1|<timestamp>|<uuid>` tokens. Reject

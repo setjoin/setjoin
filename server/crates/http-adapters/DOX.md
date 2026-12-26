@@ -15,7 +15,7 @@ and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
 
-[Notes](src/notes.rs) serves the 15 `/api/notes/*` routes (family 23) behind
+[Notes](src/notes.rs) serves the 21 `/api/notes/*` routes (family 23) behind
 `feature.notes` (missing/off -> 404) and the explicit fail-closed `notes`
 entitlement (403 + best-effort `app_blocked` audit; a lookup error returns
 503 without an audit). Writes require an

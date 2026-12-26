@@ -5,7 +5,7 @@
 -- Notes ownership/structure FK into users(id) is ON DELETE RESTRICT, so a
 -- missed purge fails closed at user deletion.
 --
--- Deletion order: pages → sections → notebooks → operation receipts. The
+-- Deletion order: mail refs → pages → sections → notebooks → operation receipts. The
 -- append-only notes_audit_log is intentionally retained (no FK to users).
 -- audit: EXEMPT account erasure purge is called inside audited user deletion.
 CREATE OR REPLACE FUNCTION public.notes_purge_user(p_user_id BIGINT)
@@ -46,6 +46,16 @@ BEGIN
          END
    WHERE p.conflict_of_page_id IN (SELECT id FROM doomed)
       OR p.parent_page_id IN (SELECT id FROM doomed);
+  DELETE FROM public.notes_page_email_refs r
+   WHERE r.owner_user_id = p_user_id
+      OR r.page_id IN (
+           SELECT x.id
+             FROM public.notes_pages x
+            WHERE x.owner_user_id = p_user_id
+               OR x.notebook_id IN (
+                    SELECT n.id FROM public.notes_notebooks n WHERE n.owner_user_id = p_user_id
+                  )
+         );
   DELETE FROM public.notes_pages p
    WHERE p.owner_user_id = p_user_id
       OR p.notebook_id IN (
