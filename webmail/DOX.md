@@ -1641,6 +1641,21 @@ when the admission or reconnect reports an active recording.
 
 - **MEET-DP1 — presentation session lifetime:** the existing `PresentationStore` captures the original Meeting identity and retires superseded asynchronous work on cancellation, replacement, suspension and teardown. Checkpoint/manifest/text/mutation success, rejection and finally paths cannot promote departed work; source/page/presenter text checks and monotone checkpoint promotion preserve current authorized state. The store owns the frozen refresher's injected timers (cancelled on retirement) and rendition polling timers. A late accepted preparation drains through the existing authorized end transport using its ORIGINAL Meeting/presentation IDs; no credentials are retained. One attempt runs per cancellation or explicit retry, duplicate attempts coalesce, and failures survive session reset separately from current presentation state. `MeetApp` renders the existing persistent Retry toast for those retained cleanup failures; retry uses current server authorization and success removes the record. The room effect suspends while whiteboard/breakout mode is active and reauthorizes on connected main-stage return even without an existing live session; local checkpoint promotion does not retrigger that effect. Picker dismissal cancels initial pending preparation and PREPARING/READY work, while preserving an already ACTIVE session. An authorized ACTIVE checkpoint finishes preview immediately even when the start reply is still pending; an older reply cannot replace the checkpoint or announce stale state. Controlled deferred transport and actual dialog Close/Escape tests cover cancellation, reordered results, old errors/finally, timer teardown and original-identity retry; they do not qualify the still-absent manifest route or admit rollout. Reducer, frozen-envelope and transport contracts remain required.
 
+#### Media quality and capacity (G14, #1193)
+
+[The Stage 0 contract](src/lib/acceptance/mediaQualityCapacity.ts) checks one
+synthetic SP-B case per reference product, build pair, negotiated codec pair,
+device, network, load and sampling window. Register limits before sampling.
+Available bandwidth is a minimum. Other limits are maxima. Weak networks,
+device hotplug, audio/video switching and excess load need separate records.
+Keep the candidate result separate from paired differences and review.
+Even a consistent refusal or degradation leaves support **unverified**.
+
+Meet stays default OFF. This pure check collects no media and grants no approval.
+Live server enforcement, admin UI, second endpoints, cameras and peripherals,
+and licensed, authorized isolated Teams and Skype for Business comparisons
+with independent review are pending. No capacity is claimed.
+
 ---
 
 ### Apps launcher (`src/routes/apps/+page.svelte`)
