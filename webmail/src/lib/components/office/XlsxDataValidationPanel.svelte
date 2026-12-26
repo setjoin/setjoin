@@ -349,6 +349,10 @@
 	}
 </script>
 
+{#snippet workbookText(value: string)}
+	<bdi dir="auto">{value.replace(/\p{Bidi_Control}/gu, '')}</bdi>
+{/snippet}
+
 <section class="dv-panel" lang={language} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">{label('title')}</h2>
@@ -373,10 +377,10 @@
 							<strong><code>{rule.range}</code> · {label(rule.kind)}</strong>
 							<p>
 								{#if rule.operator}{label(rule.operator)}{/if}
-								<code>{rule.formula1}{#if rule.formula2}&nbsp;– {rule.formula2}{/if}</code>
+								<code>{@render workbookText(rule.formula1)}{#if rule.formula2}&nbsp;– {@render workbookText(rule.formula2)}{/if}</code>
 							</p>
 							<p>{label(rule.errorStyle)} · {label(rule.allowBlank ? 'optional' : 'required')}</p>
-							{#if rule.errorMessage}<p>{rule.errorMessage}</p>{/if}
+							{#if rule.errorMessage}<p>{@render workbookText(rule.errorMessage)}</p>{/if}
 						</div>
 						{#if !locked}
 							<div class="actions">
@@ -403,7 +407,7 @@
 							<li>
 								<div>
 									<strong>{diagnostic.address} · {label(diagnostic.errorStyle)}</strong>
-									<p>{diagnostic.message}</p>
+									<p>{@render workbookText(diagnostic.message)}</p>
 									<p>{label(diagnostic.errorStyle === 'Stop' ? 'blocked' : 'allowed')}</p>
 								</div>
 							</li>

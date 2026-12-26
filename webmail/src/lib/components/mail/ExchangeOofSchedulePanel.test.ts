@@ -39,12 +39,17 @@ afterEach(() => {
 });
 
 describe('ExchangeOofSchedulePanel', () => {
-	it('sizes all touch controls and keeps ordinary borders out of forced colors', () => {
+	it('wraps the save label, sizes all touch controls and keeps ordinary borders out of forced colors', () => {
 		mountPanel(scheduled);
 		expect(screen.getByRole('form')).toHaveClass('oof-form');
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
 		const rules = Array.from(sheet.cssRules);
+		const button = rules.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.oof-form :global(button)');
+		expect(button?.style.height).toBe('auto');
+		expect(button?.style.minHeight).toBe('var(--control-height)');
+		expect(button?.style.whiteSpace).toBe('normal');
 		function styles(query: string) {
 			const media = rules.find((rule): rule is CSSMediaRule =>
 				rule instanceof CSSMediaRule && rule.conditionText === query);
@@ -106,6 +111,12 @@ describe('ExchangeOofSchedulePanel', () => {
 		}
 		await fireEvent.submit(screen.getByRole('form'));
 		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('uses formal Chinese for the read-only notice', () => {
+		setLocale('zh');
+		render(ExchangeOofSchedulePanel, { settings: enabled, readOnly: true });
+		expect(screen.getByRole('status')).toHaveTextContent('您只能查看这些设置，无法更改。');
 	});
 
 	it('discards unsaved changes when edit access is revoked', async () => {
