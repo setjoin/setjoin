@@ -3,6 +3,7 @@
 mod admission;
 mod delivery;
 mod envelope;
+pub mod dsn_delivery_status;
 pub mod dsn_generator;
 pub mod exchange_transport_policy;
 mod framing;
