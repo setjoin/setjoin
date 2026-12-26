@@ -109,13 +109,12 @@ impl VolatileContext {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Sample { pub now: f64 }
+pub(crate) struct Sample {
+    pub now: f64,
+}
 
 pub(crate) fn volatile_function(name: &str) -> bool {
-    matches!(
-        name.to_ascii_uppercase().as_str(),
-        "NOW" | "TODAY"
-    )
+    matches!(name.to_ascii_uppercase().as_str(), "NOW" | "TODAY")
 }
 
 impl Workbook {
@@ -155,7 +154,10 @@ impl Workbook {
 
     pub fn set_volatile_context(&mut self, context: VolatileContext) -> Result<()> {
         let previous = std::mem::replace(&mut self.calc.volatile, context);
-        let seed = std::mem::replace(&mut self.calc.random_seed, context.fixed.map(|_| context.seed));
+        let seed = std::mem::replace(
+            &mut self.calc.random_seed,
+            context.fixed.map(|_| context.seed),
+        );
         if let Err(error) = self.invalidate_calculation() {
             self.calc.volatile = previous;
             self.calc.random_seed = seed;

@@ -11,7 +11,7 @@ fn invalid() -> Value {
     Value::error(ERR_VALUE)
 }
 
-pub(super) fn arity(name:&str)->Option<std::ops::RangeInclusive<usize>>{
+pub(super) fn arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     let name = name.strip_prefix("_XLFN.").unwrap_or(name);
     let arity = match name {
         "CHOOSECOLS" | "CHOOSEROWS" => 2..=255,
@@ -22,7 +22,7 @@ pub(super) fn arity(name:&str)->Option<std::ops::RangeInclusive<usize>>{
         "TRANSPOSE" => 1..=1,
         _ => return None,
     };
-Some(arity)
+    Some(arity)
 }
 
 pub(super) fn evaluate(
@@ -137,7 +137,10 @@ fn array(rows: usize, cols: usize, values: Vec<Value>) -> Value {
     if rows == 1 && cols == 1 {
         // Scalar consumers can dereference the cell. Aggregates retain reference
         // semantics and an explicit blank stays distinct from an omitted argument.
-        return Value::Reference(Box::new(values.into_iter().next().unwrap_or(Value::Empty)));
+        return Value::Reference(
+            Box::new(values.into_iter().next().unwrap_or(Value::Empty)),
+            None,
+        );
     }
     Value::Array {
         rows,

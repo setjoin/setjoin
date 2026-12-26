@@ -173,7 +173,10 @@ impl<'a> Grid<'a> {
                 addresses,
                 items,
             ),
-            Value::Reference(inner, sheet, address) => (
+            Value::Reference(inner, None) => {
+                ((1, 1), None, &[], std::slice::from_ref(inner.as_ref()))
+            }
+            Value::Reference(inner, Some((sheet, address))) => (
                 (1, 1),
                 Some(RangeOrigin {
                     sheet: *sheet,

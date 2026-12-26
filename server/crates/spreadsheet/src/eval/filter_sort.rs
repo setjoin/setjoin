@@ -129,7 +129,7 @@ impl Grid {
         if let [single] = self.cells.as_mut_slice() {
             // Scalar operators dereference this, while aggregates still
             // treat text, logicals and errors as items from a range.
-            return Value::Reference(Box::new(std::mem::replace(single, Value::Empty)));
+            return Value::Reference(Box::new(std::mem::replace(single, Value::Empty)), None);
         }
         Value::Array {
             rows: self.rows,
@@ -140,10 +140,10 @@ impl Grid {
     }
 }
 
-pub(super) fn filter(
-    args: &[Expr],
+pub(super) fn filter<'a>(
+    args: &'a [Expr],
     sheet: usize,
-    ctx: &mut EvalContext<'_>,
+    ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Value {
     if !(2..=3).contains(&args.len()) {
@@ -166,7 +166,7 @@ pub(super) fn filter(
         None | Some(Expr::Missing) => return Value::error(ERR_CALC),
         Some(fallback) => evaluate_expr(fallback, sheet, ctx, depth + 1),
     };
-    if !super::is_array_like(&value) && !matches!(value, Value::Reference(_)) {
+    if !super::is_array_like(&value) && !matches!(value, Value::Reference(..)) {
         return value;
     }
     match Grid::read(Some(value), ctx) {

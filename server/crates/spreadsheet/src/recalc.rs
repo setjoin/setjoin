@@ -20,9 +20,9 @@ use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings, V
 use crate::error::{Error, Result};
 use crate::eval::random_seq::{Generator, RandomStream};
 use crate::eval::{
-    evaluate_for_spill_with_budget, functions_x01, functions_x06, EvalBudget, EvalOutput, Expr, ParsedNames, RefShape, Reference,
-    ResultOverlay, EVAL_WORK_BUDGET, MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH,
-    MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
+    evaluate_for_spill_with_budget, functions_x01, functions_x06, EvalBudget, EvalOutput, Expr,
+    ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET, MAX_EVAL_VALUE_ELEMENTS,
+    MAX_FORMULA_DEPTH, MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
 };
 use crate::grid::GridEdit;
 use crate::limits::{LimitKind, RecalcError, RecalcRun};
@@ -474,19 +474,10 @@ impl NameInterner {
 }
 
 impl Collected {
-    fn record_cycle(&mut self, stack_index: usize) {
-        self.name_cycle = true;
-        self.min_cycle_stack = Some(match self.min_cycle_stack {
-            Some(current) => current.min(stack_index),
-            None => stack_index,
-        });
-    }
-
     fn merge_cycle(&mut self, index: Option<usize>) {
         let Some(index) = index else {
             return;
         };
-        self.name_cycle = true;
         self.min_cycle_stack = Some(match self.min_cycle_stack {
             Some(current) => current.min(index),
             None => index,
@@ -557,6 +548,10 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
                     stack.push(argument);
                 }
             }
+            Expr::Invoke { callee, args } => {
+                stack.push(callee);
+                stack.extend(args);
+            }
             Expr::Array { values, .. } => {
                 for value in values {
                     stack.push(value);
@@ -586,12 +581,14 @@ struct LocalTaintedExpansion {
 }
 
 struct ExpansionContext<'a> {
+    locals: Vec<String>,
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     expansions: &'a mut BTreeMap<(usize, u32), Rc<NameExpansion>>,
     local_tainted_cache: BTreeMap<(usize, u32), LocalTaintedExpansion>,
     interner: &'a mut NameInterner,
-    name_stack: Vec<u32>,
+    /// Active (name ID, is a LAMBDA definition) frames.
+    name_stack: Vec<(u32, bool)>,
     caller_cell: Option<CellAddr>,
     collector: &'a mut Collector,
 }
@@ -706,6 +703,10 @@ fn resolve_reference_region(
 }
 
 impl ExpansionContext<'_> {
+    fn has_ordinary_frame_from(&self, index: usize) -> bool {
+        self.name_stack[index..].iter().any(|(_, lambda)| !lambda)
+    }
+
     fn collect_expression(
         &mut self,
         expression: &Expr,
@@ -797,7 +798,43 @@ impl ExpansionContext<'_> {
                 self.collect_expression(left, context_sheet, depth + 1, output)?;
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
+            Expr::Call { name, args }
+                if name.eq_ignore_ascii_case("LET") || name.eq_ignore_ascii_case("LAMBDA") =>
+            {
+                let base = self.locals.len();
+                if let Some((body, bindings)) = args.split_last() {
+                    let stride = if name.eq_ignore_ascii_case("LET") {
+                        2
+                    } else {
+                        1
+                    };
+                    for binding in bindings.chunks_exact(stride) {
+                        self.collector.charge(1)?;
+                        if let Some(value) = binding.get(1) {
+                            self.collect_expression(value, context_sheet, depth + 1, output)?;
+                        }
+                        if let Expr::Name(local) = &binding[0] {
+                            self.locals.push(local.to_lowercase());
+                        }
+                    }
+                    self.collect_expression(body, context_sheet, depth + 1, output)?;
+                }
+                self.locals.truncate(base);
+                Ok(())
+            }
+            // ISOMITTED inspects the parameter slot, never an external value.
+            Expr::Call { name, .. } if name.eq_ignore_ascii_case("ISOMITTED") => Ok(()),
+            Expr::Invoke { callee, args } => {
+                self.collect_expression(callee, context_sheet, depth + 1, output)?;
+                for argument in args {
+                    self.collect_expression(argument, context_sheet, depth + 1, output)?;
+                }
+                Ok(())
+            }
             Expr::Call { name, args } => {
+                if !crate::eval::is_builtin(&name.to_ascii_uppercase()) {
+                    self.collect_name(name, context_sheet, depth, output)?;
+                }
                 let upper = name.to_ascii_uppercase();
                 let name = functions_x06::canonical(&upper);
                 match name {
@@ -869,7 +906,10 @@ impl ExpansionContext<'_> {
         output: &mut Collected,
     ) -> Result<()> {
         let folded = name.to_lowercase();
-        self.collector.charge(1)?;
+        self.collector.charge(1 + self.locals.len())?;
+        if self.locals.contains(&folded) {
+            return Ok(());
+        }
         let name_id = self.interner.intern(&folded, self.collector)?;
         output.used_names.insert(name_id);
         let names = self.names;
@@ -879,8 +919,12 @@ impl ExpansionContext<'_> {
         else {
             return Ok(());
         };
-        if let Some(stack_index) = self.name_stack.iter().position(|entry| *entry == name_id) {
-            output.record_cycle(stack_index);
+        if let Some(stack_index) = self.name_stack.iter().position(|(id, _)| *id == name_id) {
+            // Only a loop entirely through already constructed closures is
+            // recursive invocation. An ordinary name in the loop needs its
+            // own unfinished value, regardless of which name closed the loop.
+            output.merge_cycle(Some(stack_index));
+            output.name_cycle |= self.has_ordinary_frame_from(stack_index);
             return Ok(());
         }
         let Some(program) = definition else {
@@ -900,15 +944,23 @@ impl ExpansionContext<'_> {
         if !self.name_stack.is_empty() {
             if let Some(cached) = self.local_tainted_cache.get(&key) {
                 self.collector.charge(self.name_stack.len().max(1))?;
-                let deps_match = cached
-                    .stack_deps
-                    .iter()
-                    .all(|(idx, id)| self.name_stack.get(*idx) == Some(id));
-                if deps_match {
+                let deps_match = cached.stack_deps.iter().all(|(idx, id)| {
+                    self.name_stack
+                        .get(*idx)
+                        .is_some_and(|(active, _)| active == id)
+                });
+                // A sibling path can insert an ordinary frame between the
+                // same recursive target and this call without changing IDs
+                // in stack_deps. Re-evaluate that formerly lambda-only loop.
+                let mixed_path = !cached.expansion.name_cycle
+                    && cached.expansion.min_cycle_stack.is_some_and(|index| {
+                        index < self.name_stack.len() && self.has_ordinary_frame_from(index)
+                    });
+                if deps_match && !mixed_path {
                     let overlap_count = self
                         .name_stack
                         .iter()
-                        .filter(|active| cached.expansion.used_names.contains(active))
+                        .filter(|(active, _)| cached.expansion.used_names.contains(active))
                         .count();
                     if overlap_count == cached.stack_deps.len() {
                         reusable = Some(Rc::clone(&cached.expansion));
@@ -916,24 +968,15 @@ impl ExpansionContext<'_> {
                 }
             }
         }
-        // A cached cyclic expansion can reach a defined name that is active on
-        // the current caller's stack. Reusing it there would hide the cycle
-        // from the caller and charge the expansion's full depth again, so
-        // fall through and re-expand against the active stack instead.
+        // Even a previously cycle-free expansion must be revisited if it
+        // depends on an ordinary name currently being evaluated.
         if reusable.is_none() {
-            let cached_hit = self.expansions.get(&key).cloned();
-            if let Some(cached) = cached_hit {
-                if cached.name_cycle {
-                    self.collector.charge(self.name_stack.len().max(1))?;
-                    if !self
-                        .name_stack
-                        .iter()
-                        .any(|active| cached.used_names.contains(active))
-                    {
-                        reusable = Some(cached);
-                    }
-                } else {
-                    reusable = Some(cached);
+            if let Some(cached) = self.expansions.get(&key) {
+                self.collector.charge(self.name_stack.len())?;
+                if !self.name_stack.iter().any(|(active, lambda)| {
+                    (cached.name_cycle || !lambda) && cached.used_names.contains(active)
+                }) {
+                    reusable = Some(Rc::clone(cached));
                 }
             }
         }
@@ -941,10 +984,14 @@ impl ExpansionContext<'_> {
             cached
         } else {
             let stack_base = self.name_stack.len();
-            self.name_stack.push(name_id);
+            let is_lambda =
+                matches!(program, Expr::Call { name, .. } if name.eq_ignore_ascii_case("LAMBDA"));
+            self.name_stack.push((name_id, is_lambda));
             let mut collected = Collected::default();
             let program_base = depth + 1;
+            let caller = std::mem::take(&mut self.locals);
             self.collect_expression(program, context_sheet, program_base, &mut collected)?;
+            self.locals = caller;
             self.name_stack.pop();
             let relative_max_depth = collected.max_depth.saturating_sub(program_base);
             let combined_depth_exceeded =
@@ -986,8 +1033,8 @@ impl ExpansionContext<'_> {
                         .name_stack
                         .iter()
                         .enumerate()
-                        .filter(|(_, id)| expansion.used_names.contains(id))
-                        .map(|(idx, id)| (idx, *id))
+                        .filter(|(_, (id, _))| expansion.used_names.contains(id))
+                        .map(|(idx, (id, _))| (idx, *id))
                         .collect();
                     self.local_tainted_cache.insert(
                         key,
@@ -1114,6 +1161,7 @@ impl DependencyGraph {
         let mut reverse_entries = 0usize;
         {
             let mut context = ExpansionContext {
+                locals: Vec::new(),
                 workbook,
                 names: &names,
                 expansions: &mut expansions,
@@ -1519,6 +1567,7 @@ impl DependencyGraph {
         let interner = &mut self.interner;
         let mut collector = Collector::new();
         let mut context = ExpansionContext {
+            locals: Vec::new(),
             workbook,
             names,
             expansions,
@@ -2043,7 +2092,9 @@ fn calculate(
                             overlay: &ResultOverlay,
                             next_spill: &SpillState,
                             run: &mut RecalcRun<'_>,
-                            total_cache_bytes: usize, resume: Option<EvalBudget>, depths: Option<&BTreeMap<(usize,CellAddr),usize>>|
+                            total_cache_bytes: usize,
+                            resume: Option<EvalBudget>,
+                            depths: Option<&BTreeMap<(usize, CellAddr), usize>>|
          -> std::result::Result<(EvalOutput, EvalBudget), RecalcError> {
             run.poll()?;
             let remaining_work = limits.total_work.saturating_sub(total_work);
@@ -2062,10 +2113,12 @@ fn calculate(
                 limits.node_work.min(remaining_work),
                 limits.node_value_elements.min(remaining_elements),
             );
-            let mut node_budget = resume.unwrap_or_else(|| EvalBudget::with_value_limit(node_work_limit, node_element_limit));
-node_budget.restrict_to_run(node_work_limit,node_element_limit);
-let node_work_limit=node_budget.remaining();
-let node_element_limit=node_budget.remaining_value_elements();
+            let mut node_budget = resume.unwrap_or_else(|| {
+                EvalBudget::with_value_limit(node_work_limit, node_element_limit)
+            });
+            node_budget.restrict_to_run(node_work_limit, node_element_limit);
+            let node_work_limit = node_budget.remaining();
+            let node_element_limit = node_budget.remaining_value_elements();
             node_budget.sample = sample;
             let output = evaluate_for_spill_with_budget(
                 expression,
@@ -2076,7 +2129,8 @@ let node_element_limit=node_budget.remaining_value_elements();
                 workbook,
                 &graph.names,
                 overlay,
-                depths, next_spill,
+                depths,
+                next_spill,
                 run_seed,
                 &mut node_budget,
             );
@@ -2116,7 +2170,7 @@ let node_element_limit=node_budget.remaining_value_elements();
                 ))
                 .into());
             }
-            Ok((output,node_budget))
+            Ok((output, node_budget))
         };
         let mut iterations = Vec::new();
         let mut residual = if settings.iterate && !blocked.is_empty() {
@@ -2135,7 +2189,7 @@ let node_element_limit=node_budget.remaining_value_elements();
 
         loop {
             run.poll()?;
-            let id = if let Some((_,id)) = ready.pop_first() {
+            let id = if let Some((_, id)) = ready.pop_first() {
                 id
             } else if let Some(members) = residual.next() {
                 let id = members[0];
@@ -2163,13 +2217,15 @@ let node_element_limit=node_budget.remaining_value_elements();
                             let node = &graph.nodes[members[index]];
                             if let Some(expr) = &node.expression {
                                 if !node.name_cycle {
-                                    if let (EvalOutput::Scalar(value),_) = evaluate(
+                                    if let (EvalOutput::Scalar(value), _) = evaluate(
                                         expr,
                                         node.key,
                                         overlay,
                                         &next_spill,
                                         run,
-                                        total_cache_bytes, None, None,
+                                        total_cache_bytes,
+                                        None,
+                                        None,
                                     )? {
                                         return Ok(value);
                                     }
@@ -2211,7 +2267,9 @@ let node_element_limit=node_budget.remaining_value_elements();
                     &overlay,
                     &next_spill,
                     run,
-                    total_cache_bytes, suspended.remove(&id), dynamic(id).then_some(&dynamic_depths),
+                    total_cache_bytes,
+                    suspended.remove(&id),
+                    dynamic(id).then_some(&dynamic_depths),
                 )?;
                 // Wait on at most one unresolved producer per consumer. Retry
                 // work is charged above. Cycles never become ready and follow

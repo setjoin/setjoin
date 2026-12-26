@@ -77,7 +77,7 @@ fn shape(value: &Value) -> Calc<(usize, usize)> {
             (origin.column_end - origin.column_start + 1) as usize,
         )),
         Value::Array { rows, cols, .. } => Ok((*rows, *cols)),
-        Value::Reference(inner) => shape(inner),
+        Value::Reference(inner, ..) => shape(inner),
         Value::Error(_) => Err(value.clone()),
         _ => Ok((1, 1)),
     }
@@ -349,7 +349,7 @@ fn aggregate(args: Vec<Value>, ctx: &mut EvalContext<'_>, kind: Aggregate) -> Ca
     let mut coefficient = 1.0;
     let mut seen = false;
     for mut arg in args {
-        while let Value::Reference(inner) = arg {
+        while let Value::Reference(inner, ..) = arg {
             arg = *inner;
         }
         let (rows, cols) = shape(&arg)?;

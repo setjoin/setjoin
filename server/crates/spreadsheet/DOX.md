@@ -957,6 +957,71 @@ the edit. Evaluator unit tests enforce branch laziness with a constrained
 work budget and cover every supported error and the argument limits.
 **Native Windows Excel LTSC 2024 parity remains pending** for these cases.
 
+## Lexical functions and array callbacks (X10, #1138)
+
+`src/eval/lambda.rs` evaluates closures in memory for one formula. The parser
+accepts immediate and chained application such as
+`LAMBDA(x,LAMBDA(y,x+y))(2)(3)`. A closure captures its lexical bindings at
+construction. It can be passed, called by name or returned by another call.
+Returning an unapplied closure to a cell gives `#CALC!`.
+
+- `LET` takes 1–126 name/value pairs and a final expression. It evaluates
+  each value once in order. Bindings are case-insensitive and shadow earlier
+  ones. A defined name starts with a fresh lexical scope on the caller's
+  sheet. Built-in calls retain priority over workbook names.
+- `LAMBDA` takes 0–253 distinct parameters and a body. Both binders use the
+  defined-name validator and reject R1C1 identifiers. A cell reference such
+  as `A1` in a declaration, duplicate parameters and arity errors yield
+  `#VALUE!`. Invalid identifier strings give `#NAME?`. LET reserves `r` and
+  `c`. Parameters permit those index names and reject periods.
+- An explicit empty slot counts toward arity, as in
+  `LAMBDA(x,y,ISOMITTED(y))(1,)`. Only a reference to an omitted parameter
+  yields true. A blank cell, empty string, LET binding or unrelated
+  expression yields false. Too few or too many slots give `#VALUE!`.
+- `BYROW` and `BYCOL` pass a single horizontal or vertical slice and return
+  one column or row respectively. Each callback must produce a scalar,
+  single-cell reference or 1×1 array. The engine unwraps 1×1 arrays, keeps
+  individual error values and rejects empty or larger arrays, multi-cell
+  ranges and closures with `#CALC!` for the whole call. The same rule
+  applies to each output position of `MAKEARRAY`, `MAP` and `SCAN`.
+- `MAKEARRAY` accepts positive integral row and column counts and calls a
+  two-parameter function with one-based row and column indices. Invalid
+  dimensions give `#VALUE!`. `MAP` accepts 1–253 inputs and one parameter
+  per input. Each axis must match or have extent one for broadcasting.
+  Incompatible shapes give `#VALUE!`. Dense range inputs include blanks.
+- `REDUCE` and `SCAN` pass the accumulator and current value in row-major
+  order. With a missing leading slot or the two-argument form, the first
+  item seeds the fold and becomes the first prefix. An explicit seed starts
+  processing at the first item. REDUCE returns the final value, including
+  a rectangular accumulator. SCAN returns all prefixes in the input shape.
+  Empty matrices give `#CALC!`.
+
+`src/recalc.rs` tracks named callees, free names and cell references in
+arguments and bodies. Declaration sites and shadowed locals add no external
+edges. Only loops made entirely of `LAMBDA` definitions use the recursion
+budget. A loop through any ordinary name retains C02 cycle reporting, even
+when another caller already expanded the same names. Referenced callback
+errors keep their literals. Unused bindings, arguments, fold seeds and array
+inputs cannot hide an internal cycle from error handlers.
+Each formula allows 32 simultaneous invocations, 64 expression levels for
+X10 calls and active callback evaluation, 1,024 closures and 65,536 retained
+parameter and capture entries. Exhaustion stops evaluation with `#NUM!`
+even under `IFERROR`. Closure indices avoid recursive ownership. Generated
+matrices check the 65,536-cell C04 ceiling before allocation (`#VALUE!` on
+excess). Calls, scope copies, input reads and output allocation also consume
+C02 work and element budgets. Exhausting those aborts recalculation with
+`Error::LimitExceeded` before committing partial results.
+
+Array outputs use C04 placement, `#SPILL!` diagnostics, recovery and ghost
+invalidation. Formula parsing recognizes `_xlfn.` on calls and `_xlpm.` on
+identifiers and callable parameters. The writer preserves authored spellings
+and adds no compatibility prefixes or Excel metadata parts.
+`cargo test --locked --offline -p setjoin-spreadsheet --test x10_lambda`
+covers the nine functions, recursion, limits, blocking, clean and poisoned
+XLSX caches, incremental A1 and name edits, full recalculation and save/reopen.
+**Native Windows Excel LTSC 2024 parity remains pending**, including the
+error, omission, broadcasting, prefix and dynamic-array round-trip cases.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

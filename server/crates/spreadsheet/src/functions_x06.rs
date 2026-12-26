@@ -28,7 +28,7 @@ pub(super) fn read(ctx: &mut EvalContext<'_>, sheet: usize, address: CellAddr) -
 }
 
 pub(super) fn parenthesized(parser: &mut Parser<'_>) -> Outcome<Expr> {
-    let first = parser.parse_comparison()?;
+    let first = parser.parse_binary(1)?;
     parser.skip_whitespace();
     if parser.peek() != Some(',') {
         return Ok(first);
@@ -39,7 +39,7 @@ pub(super) fn parenthesized(parser: &mut Parser<'_>) -> Outcome<Expr> {
             return Err("too many reference areas".into());
         }
         parser.pos += 1;
-        args.push(parser.parse_comparison()?);
+        args.push(parser.parse_binary(1)?);
         parser.skip_whitespace();
     }
     Ok(Expr::Call {
@@ -67,11 +67,11 @@ pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
     Expr::Call { name, args }
 }
 
-pub(super) fn evaluate(
+pub(super) fn evaluate<'a>(
     name: &str,
-    args: &[Expr],
+    args: &'a [Expr],
     sheet: usize,
-    ctx: &mut EvalContext<'_>,
+    ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Option<Value> {
     let name = canonical(name);
@@ -236,19 +236,19 @@ impl Grid {
     }
 }
 
-impl Call<'_, '_> {
-    fn eval(&mut self, expr: &Expr) -> Value {
+impl<'b> Call<'_, 'b> {
+    fn eval(&mut self, expr: &'b Expr) -> Value {
         evaluate_expr(expr, self.sheet, self.ctx, self.depth)
     }
 
-    fn int(&mut self, args: &[Expr], i: usize, default: i32) -> Outcome<i32> {
+    fn int(&mut self, args: &'b [Expr], i: usize, default: i32) -> Outcome<i32> {
         match args.get(i) {
             None | Some(Expr::Missing) => Ok(default),
             Some(expr) => Ok(self.eval(expr).coerce_number()? as i32),
         }
     }
 
-    fn flag(&mut self, args: &[Expr], i: usize) -> Outcome<bool> {
+    fn flag(&mut self, args: &'b [Expr], i: usize) -> Outcome<bool> {
         match args.get(i) {
             None | Some(Expr::Missing) => Ok(true),
             Some(expr) => self.eval(expr).coerce_bool(),
@@ -270,7 +270,7 @@ impl Call<'_, '_> {
         Ok(Grid::from_shape(sheet, reference.shape))
     }
 
-    fn grid(&mut self, expr: &Expr) -> Outcome<Grid> {
+    fn grid(&mut self, expr: &'b Expr) -> Outcome<Grid> {
         if self.depth > MAX_FORMULA_DEPTH {
             self.ctx.budget.mark_truncated();
             self.ctx.truncated = true;
@@ -339,7 +339,7 @@ impl Call<'_, '_> {
         }
     }
 
-    fn run(&mut self, name: &str, args: &[Expr]) -> Outcome<Value> {
+    fn run(&mut self, name: &str, args: &'b [Expr]) -> Outcome<Value> {
         match name {
             "GETPIVOTDATA" => self.pivot(args),
             "ADDRESS" => self.address(args),
@@ -390,7 +390,7 @@ impl Call<'_, '_> {
         }
     }
 
-    fn position(&mut self, name: &str, args: &[Expr]) -> Outcome<Value> {
+    fn position(&mut self, name: &str, args: &'b [Expr]) -> Outcome<Value> {
         let row = name.starts_with("ROW");
         let Some(arg) = args.first() else {
             let a = self.caller()?;
@@ -401,7 +401,7 @@ impl Call<'_, '_> {
         )))
     }
 
-    fn address(&mut self, args: &[Expr]) -> Outcome<Value> {
+    fn address(&mut self, args: &'b [Expr]) -> Outcome<Value> {
         let r = self.int(args, 0, 0)?;
         let c = self.int(args, 1, 0)?;
         let style = self.int(args, 2, 1)?;
@@ -448,7 +448,7 @@ impl Call<'_, '_> {
         Ok(Value::Text(text))
     }
 
-    fn resolve(&mut self, name: &str, args: &[Expr]) -> Outcome<Grid> {
+    fn resolve(&mut self, name: &str, args: &'b [Expr]) -> Outcome<Grid> {
         match name {
             "INDEX" if (2..=4).contains(&args.len()) => {
                 let all = areas(&args[0]);
@@ -525,7 +525,7 @@ impl Call<'_, '_> {
         }
     }
 
-    fn pivot(&mut self, args: &[Expr]) -> Outcome<Value> {
+    fn pivot(&mut self, args: &'b [Expr]) -> Outcome<Value> {
         let measure = self.eval(&args[0]).coerce_text()?;
         let o = self.grid(&args[1])?.area()?;
         let book = self.ctx.workbook;
@@ -698,8 +698,8 @@ fn r1c1(text: &str, caller: CellAddr) -> Option<RefShape> {
     })
 }
 
-impl Call<'_, '_> {
-    fn lookup(&mut self, name: &str, args: &[Expr]) -> Outcome<Value> {
+impl<'b> Call<'_, 'b> {
+    fn lookup(&mut self, name: &str, args: &'b [Expr]) -> Outcome<Value> {
         let key = self.eval(&args[0]).scalar()?;
         let table = self.grid(&args[1])?;
         let vertical = match name {
