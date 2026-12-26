@@ -2046,6 +2046,19 @@ with independent review are pending. No capacity is claimed.
 
 ---
 
+### Cross-system references and link reissue (H07, #1190)
+
+The [pure Stage 0 model](src/lib/migration/crossSystemRefReissue.ts) and
+[synthetic cases](src/lib/migration/crossSystemRefReissue.test.ts) are default OFF.
+Each review maps imported messages to one pinned file version and previews at
+most one named link. Broken references, unknown or active old links, incomplete
+identity checks, wider rights or expiry, and client/readback differences block
+reissue. The model writes nothing and sends no links.
+
+Live server enforcement, UI and second-device checks, approved read-only
+destinations for unresolved records and an authorized isolated Teams/OneDrive
+comparison remain pending.
+
 ### Personal migration
 
 [Migration settings](src/routes/settings/migration/+page.svelte) first reads the
