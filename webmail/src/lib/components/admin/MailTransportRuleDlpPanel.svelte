@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
-	import { SvelteSet } from 'svelte/reactivity';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import type { Locale } from '$lib/i18n';
 
 	const tiers = ['low', 'medium', 'high'] as const;
@@ -87,16 +87,25 @@
 	const uid = $props.id();
 	const copy = $derived(messages[$locale]);
 	const numbers = $derived(new Intl.NumberFormat($locale));
-	// Errors belong to one snapshot. A pending review still guards its ID across refreshes.
+	// Keep pending IDs across valid refreshes only while the same reviewer is available.
 	const snapshot = $derived({ rows: readHits(report), failed: new SvelteSet<string>() });
 	const rows = $derived(snapshot.rows);
-	const pending = new SvelteSet<string>();
+	const pending = new SvelteMap<string, symbol>();
+	let reviewHandler: typeof onReviewQuarantine;
 	let focusedId = $state<string | null>(null);
 	let heading: HTMLHeadingElement;
 
 	function canReview(hit: MailTransportRuleDlpHit) {
 		return hit.action === 'quarantine' && typeof onReviewQuarantine === 'function';
 	}
+
+	$effect.pre(() => {
+		if (!rows || reviewHandler !== onReviewQuarantine) {
+			pending.clear();
+			snapshot.failed.clear();
+		}
+		reviewHandler = onReviewQuarantine;
+	});
 
 	$effect.pre(() => {
 		if (focusedId !== null && !rows?.some(hit => hit.id === focusedId && canReview(hit))) {
@@ -107,14 +116,15 @@
 	async function review(hit: MailTransportRuleDlpHit) {
 		if (!rows?.includes(hit) || !canReview(hit) || !onReviewQuarantine || pending.has(hit.id)) return;
 		const { failed } = snapshot;
-		pending.add(hit.id);
+		const token = Symbol();
+		pending.set(hit.id, token);
 		failed.delete(hit.id);
 		try {
 			await onReviewQuarantine(hit.id);
 		} catch {
-			failed.add(hit.id);
+			if (pending.get(hit.id) === token) failed.add(hit.id);
 		} finally {
-			pending.delete(hit.id);
+			if (pending.get(hit.id) === token) pending.delete(hit.id);
 		}
 	}
 </script>
@@ -216,8 +226,7 @@
 
 	@media (forced-colors: none) {
 		h2:focus-visible, .review :global(button:focus-visible) {
-			outline: 2px solid var(--accent);
-			outline-offset: 2px;
+			outline: none;
 			box-shadow: var(--focus-ring);
 		}
 	}

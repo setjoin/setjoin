@@ -25,6 +25,7 @@ const button = (name: string) => screen.getByRole('button', { name });
 const message = () => screen.getByRole('textbox');
 const enter = (input: HTMLElement, value: string) => fireEvent.input(input, { target: { value } });
 const close = () => button('Close all rooms');
+const liveStatus = () => screen.getAllByRole('status').find(node => node.getAttribute('aria-live') === 'polite');
 
 afterEach(() => {
 	cleanup();
@@ -35,7 +36,7 @@ afterEach(() => {
 describe('Breakout room snapshots', () => {
 	it('fails closed on missing or inconsistent session data', async () => {
 		const { rerender } = setup(null);
-		expect(screen.getByRole('status')).toHaveTextContent('Breakout timer unavailable');
+		expect(screen.getByText('Breakout timer unavailable')).toHaveAttribute('role', 'status');
 		for (const change of [
 			{ sessionId: '' }, { isHost: 'true' }, { phase: 'Unknown' }, { phase: 'Ready' },
 			{ remainingSeconds: 0 }, { remainingSeconds: 1.5 }, { remainingSeconds: NaN },
@@ -45,7 +46,7 @@ describe('Breakout room snapshots', () => {
 			{ rooms: [{ ...room, breakoutId: 0 }] }, { rooms: [{ ...room, title: '\u202e' }] },
 		]) {
 			await rerender({ session: { ...running, ...change } as unknown as BreakoutTimerSession });
-			expect(screen.getByRole('status')).toHaveTextContent('Breakout timer unavailable');
+			expect(screen.getByText('Breakout timer unavailable')).toHaveAttribute('role', 'status');
 			for (const role of ['list', 'timer', 'button', 'textbox']) expect(screen.queryByRole(role)).toBeNull();
 		}
 	});
@@ -71,6 +72,27 @@ describe('Breakout room snapshots', () => {
 		await rerender({ session: { ...ready, isHost: false }, onStart: vi.fn() });
 		expect(screen.queryByRole('spinbutton')).toBeNull();
 		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('keeps the polite status exposed while empty and announces updates in the same element', async () => {
+		const { container, rerender } = setup(null);
+		// Vitest omits component CSS. Apply it so a display rule on :empty is observable.
+		const style = document.createElement('style');
+		style.textContent = panelSource.split('<style>')[1].split('</style>')[0];
+		container.append(style);
+		const status = liveStatus();
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		expect(status).toBeEmptyDOMElement();
+		expect(status).toBeVisible();
+		await rerender({ session: running });
+		expect(liveStatus()).toBe(status);
+		await enter(message(), 'Hello');
+		await fireEvent.click(button('Broadcast'));
+		expect(status).toHaveTextContent('Message sent');
+		await enter(message(), 'Next');
+		expect(liveStatus()).toBe(status);
+		expect(status).toBeEmptyDOMElement();
+		expect(status).toBeVisible();
 	});
 
 	it('keeps mobile targets and high-contrast focus independent of theme shadows', () => {
@@ -136,11 +158,79 @@ describe('Host countdown', () => {
 		expect(screen.queryByRole('textbox')).toBeNull();
 		await rerender({ session: { ...ready, phase: 'Returned', rooms: [] } });
 		expect(screen.queryByRole('timer')).toBeNull();
-		expect(screen.getByRole('status')).toHaveTextContent('Timer ended');
+		expect(screen.getByText('Timer ended')).toHaveAttribute('role', 'status');
 		expect(onCloseAll).not.toHaveBeenCalled();
 		await rerender({ session: running });
 		unmount();
 		expect(vi.getTimerCount()).toBe(0);
+	});
+});
+
+describe('Host callback changes', () => {
+	it('unlocks a replacement start handler and drops late failures and retired waiting feedback', async () => {
+		const { onStart, rerender } = setup(ready);
+		const first = Promise.withResolvers<void>();
+		onStart.mockReturnValueOnce(first.promise);
+		await fireEvent.click(button('Start timer'));
+		const replacement = vi.fn();
+		await rerender({ onStart: replacement });
+		expect(liveStatus()).toBeEmptyDOMElement();
+		await fireEvent.click(button('Start timer'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith(600, 30);
+		first.reject(new Error('retired start'));
+		await expect(first.promise).rejects.toThrow('retired start');
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(liveStatus()).toHaveTextContent('Waiting for an update');
+		await rerender({ onStart: undefined });
+		expect(liveStatus()).toBeEmptyDOMElement();
+	});
+
+	it('keeps a broadcast locked across unrelated changes and protects a replacement draft and request', async () => {
+		const { onBroadcast, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		onBroadcast.mockReturnValueOnce(first.promise);
+		await enter(message(), 'Original');
+		await fireEvent.click(button('Broadcast'));
+		await rerender({ onCloseAll: vi.fn() });
+		expect(message()).toHaveAttribute('readonly');
+		const replacement = vi.fn(() => next.promise);
+		await rerender({ onBroadcast: replacement });
+		expect(message()).not.toHaveAttribute('readonly');
+		await enter(message(), 'Replacement');
+		await fireEvent.click(button('Broadcast'));
+		expect(replacement).toHaveBeenCalledExactlyOnceWith('Replacement');
+		first.resolve();
+		await first.promise;
+		await tick();
+		expect(message()).toHaveValue('Replacement');
+		expect(liveStatus()).toHaveTextContent('Sending request');
+		expect(close()).toHaveAttribute('aria-disabled', 'true');
+		next.resolve();
+		await next.promise;
+		await tick();
+		expect(liveStatus()).toHaveTextContent('Message sent');
+		await rerender({ onBroadcast: undefined });
+		expect(liveStatus()).toBeEmptyDOMElement();
+	});
+
+	it('allows broadcasts immediately when a pending close is revoked', async () => {
+		const { onCloseAll, onBroadcast, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		onCloseAll.mockReturnValueOnce(first.promise);
+		await fireEvent.click(close());
+		await fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Close all rooms' }));
+		expect(onCloseAll).toHaveBeenCalledOnce();
+		await rerender({ onCloseAll: undefined });
+		expect(message()).not.toHaveAttribute('readonly');
+		await enter(message(), 'Still open');
+		await fireEvent.click(button('Broadcast'));
+		expect(onBroadcast).toHaveBeenCalledExactlyOnceWith('Still open');
+		first.resolve();
+		await first.promise;
+		await tick();
+		expect(liveStatus()).toHaveTextContent('Message sent');
 	});
 });
 

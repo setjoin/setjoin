@@ -180,9 +180,10 @@ describe('ExchangeImpersonationPolicyPanel', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(1);
 	});
 
-	it('keeps one scope under review and blocks other rows across a refresh until completion', async () => {
+	it.each(['read-only', 'handler', 'snapshot'])('retires a pending revocation on a %s change', async change => {
 		const { onRevoke, props, rerender } = mountPanel();
 		const pending = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
 		onRevoke.mockReturnValueOnce(pending.promise);
 		const other = screen.getByRole('button', { name: /assignment-1/ });
 		await fireEvent.click(trigger());
@@ -191,20 +192,33 @@ describe('ExchangeImpersonationPolicyPanel', () => {
 		await fireEvent.click(confirmButton());
 		expect(onRevoke).toHaveBeenCalledExactlyOnceWith(filter.id);
 
-		const replacement = vi.fn();
-		await rerender({ ...props, scopes: [ou], onRevoke: replacement });
 		expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'true');
-		expect(screen.getByRole('button')).toBeDisabled();
-		await fireEvent.click(screen.getByRole('button'));
-		expect(screen.queryByRole('dialog')).toBeNull();
+		const replacement = change === 'handler' ? vi.fn() : onRevoke;
+		replacement.mockReturnValueOnce(next.promise);
+		if (change === 'read-only') {
+			await rerender({ ...props, readOnly: true });
+			expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'false');
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		await rerender({ ...props, onRevoke: replacement, scopes: change === 'snapshot' ? [filter] : props.scopes });
+		expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'false');
+		expect(screen.queryByRole('status')).toBeNull();
+		expect(trigger()).toBeEnabled();
+		await fireEvent.click(trigger());
+		await fireEvent.click(confirmButton());
+		expect(replacement).toHaveBeenCalledTimes(change === 'handler' ? 1 : 2);
+		expect(replacement).toHaveBeenLastCalledWith(filter.id);
 		pending.resolve();
 		await pending.promise;
 		await tick();
-		expect(screen.getByRole('button')).toBeEnabled();
-		expect(screen.queryByRole('status')).toBeNull();
-		await fireEvent.click(screen.getByRole('button'));
-		await fireEvent.click(confirmButton());
-		expect(replacement).toHaveBeenCalledExactlyOnceWith(ou.id);
+		expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'true');
+		expect(trigger()).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Requesting revocation');
+		next.resolve();
+		await next.promise;
+		await tick();
+		expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'false');
+		expect(screen.getByRole('status')).toHaveTextContent('Revocation requested');
 	});
 
 	it('retires confirmation on scope replacement, invalid data, handler changes and lost access', async () => {

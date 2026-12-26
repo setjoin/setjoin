@@ -171,6 +171,39 @@ describe('Quarantine review', () => {
 		expect(screen.queryByRole('status')).toBeNull();
 	});
 
+	it.each(['report withdrawal', 'handler swap'])('retires a pending review on %s, even for a reused ID', async change => {
+		const first = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		const onReviewQuarantine = vi.fn().mockReturnValueOnce(first.promise);
+		const { rerender } = render(Panel, { props: { report, onReviewQuarantine } });
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('button')).toHaveAttribute('aria-disabled', 'true');
+
+		const review = change === 'handler swap' ? vi.fn() : onReviewQuarantine;
+		review.mockReturnValueOnce(next.promise);
+		if (change === 'report withdrawal') {
+			await rerender({ report: null });
+			await rerender({ report: { hits: [{ ...held }] } });
+		} else {
+			await rerender({ onReviewQuarantine: review });
+		}
+		const button = screen.getByRole('button');
+		expect(button).toHaveAttribute('aria-disabled', 'false');
+		expect(screen.queryByRole('status')).toBeNull();
+		await fireEvent.click(button);
+		expect(review).toHaveBeenLastCalledWith(held.id);
+		first.reject(new Error('retired review'));
+		await expect(first.promise).rejects.toThrow('retired review');
+		await tick();
+		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.getByRole('status')).toHaveTextContent('Opening quarantine');
+		next.resolve();
+		await next.promise;
+		await tick();
+		expect(button).toHaveAttribute('aria-disabled', 'false');
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('uses a generic error and never carries a rejected review into a replacement report', async () => {
 		let reject!: (error: Error) => void;
 		const request = new Promise<void>((_, fail) => { reject = fail; });
@@ -204,7 +237,8 @@ describe('Quarantine review', () => {
 		expect(touch).toContain('min-width: var(--touch-target-min)');
 		expect(touch).toContain('min-height: var(--touch-target-min)');
 		expect(normal).toContain('button:focus-visible');
-		expect(normal).toContain('var(--focus-ring)');
+		expect(normal).toMatch(/outline: none;\s*box-shadow: var\(--focus-ring\);/);
+		expect(normal).not.toContain('outline-offset');
 		expect(forced).toContain('ButtonBorder');
 		expect(forced).toContain('GrayText');
 		expect(forced).toMatch(/button:focus-visible[^}]*outline: 2px solid CanvasText;[^}]*box-shadow: none;/);

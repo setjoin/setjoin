@@ -144,9 +144,16 @@
 	let grace = $state('30');
 	let message = $state('');
 	let confirming = $state(false);
-	let pending = $state<symbol | null>(null);
-	let feedback = $state<'sent' | 'waiting' | 'failed' | null>(null);
-	const locked = $derived(pending !== null || feedback === 'waiting');
+	const callbacks = $derived({ onStart, onBroadcast, onCloseAll });
+	type Action = keyof typeof callbacks;
+	let request = $state.raw<{
+		action: Action;
+		handler: Props[Action];
+		status: 'pending' | 'sent' | 'waiting' | 'failed';
+	} | null>(null);
+	const feedback = $derived(request?.status);
+	const pending = $derived(feedback === 'pending');
+	const locked = $derived(pending || feedback === 'waiting');
 	const validDuration = $derived(/^\d{1,5}$/.test(duration) && Number(duration) >= 1 && Number(duration) <= maxDuration);
 	const validGrace = $derived(/^\d{1,3}$/.test(grace) && Number(grace) <= maxGrace);
 	const messageError = $derived.by(() => {
@@ -163,8 +170,11 @@
 		message = '';
 		duration = '600';
 		grace = '30';
-		pending = null;
-		feedback = null;
+		request = null;
+	});
+
+	$effect.pre(() => {
+		if (request && callbacks[request.action] !== request.handler) request = null;
 	});
 
 	$effect.pre(() => {
@@ -180,44 +190,41 @@
 		}
 	});
 
-	async function run(action: () => Result, broadcast = false) {
+	async function run(action: Action, send: () => Result) {
 		if (locked) return;
-		const request = Symbol();
-		pending = request;
-		feedback = null;
+		const started = { action, handler: callbacks[action], status: 'pending' } as const;
+		request = started;
 		try {
-			await action();
-			if (pending !== request) return;
-			if (broadcast) {
+			await send();
+			if (request !== started) return;
+			if (action === 'onBroadcast') {
 				if (panel?.querySelector('[data-broadcast]') === document.activeElement) {
 					panel.querySelector<HTMLInputElement>('[data-message]')?.focus();
 				}
 				message = '';
 			}
-			feedback = broadcast ? 'sent' : 'waiting';
+			request = { ...started, status: action === 'onBroadcast' ? 'sent' : 'waiting' };
 		} catch {
-			if (pending === request) feedback = 'failed';
-		} finally {
-			if (pending === request) pending = null;
+			if (request === started) request = { ...started, status: 'failed' };
 		}
 	}
 
 	function start() {
 		const send = onStart;
 		if (hostPhase !== 'Ready' || !validDuration || !validGrace || typeof send !== 'function') return;
-		void run(() => send(Number(duration), Number(grace)));
+		void run('onStart', () => send(Number(duration), Number(grace)));
 	}
 
 	function broadcast() {
 		const send = onBroadcast;
 		if (hostPhase !== 'Running' || performance.now() >= deadline || confirming || messageError || typeof send !== 'function') return;
-		void run(() => send(message.trim()), true);
+		void run('onBroadcast', () => send(message.trim()));
 	}
 
 	function closeAll() {
 		if (!confirming || locked || hostPhase !== 'Running' || performance.now() >= deadline || typeof onCloseAll !== 'function') return;
 		confirming = false;
-		void run(onCloseAll);
+		void run('onCloseAll', onCloseAll);
 	}
 </script>
 
@@ -233,7 +240,7 @@
 	</div>
 	{#if current}
 		{#if !current.isHost}<p>{copy.hostOnly}</p>{/if}
-		<div class="controls" aria-busy={pending !== null}>
+		<div class="controls" aria-busy={pending}>
 			{#if hostPhase === 'Ready' && typeof onStart === 'function'}
 				<Input label={copy.duration} type="number" min={1} max={maxDuration} step={1} bind:value={duration}
 					readonly={locked} error={validDuration ? undefined : copy.durationRange} />
@@ -244,7 +251,7 @@
 				{#if typeof onBroadcast === 'function'}
 					<Input data-message label={copy.message} bind:value={message} dir="auto" maxlength={maxBytes} readonly={locked}
 						hint={copy.hint} error={message ? messageError : undefined}
-						oninput={() => { if (!locked) feedback = null; }} />
+						oninput={() => { if (!locked) request = null; }} />
 					<Button data-broadcast disabled={!!messageError} aria-disabled={locked || undefined} onclick={broadcast}>{copy.broadcast}</Button>
 				{/if}
 				{#if typeof onCloseAll === 'function'}
@@ -263,14 +270,16 @@
 		{#if feedback === 'failed'}
 			<p role="alert">{copy.failed}</p>
 		{/if}
-		<p aria-live="polite">{pending ? copy.busy : feedback && feedback !== 'failed' ? copy[feedback] : ''}</p>
-		{#if current.rooms.length}
-			<ul aria-labelledby={id}>
-				{#each current.rooms as room (room.breakoutId)}
-					<li><bdi dir="auto">{room.title === null ? t('meet.breakouts.defaultName', { n: room.idx }) : clean(room.title)}</bdi></li>
-				{/each}
-			</ul>
-		{/if}
+	{/if}
+	<p role="status" aria-live="polite" aria-atomic="true">
+		{#if feedback === 'pending'}{copy.busy}{:else if feedback && feedback !== 'failed'}{copy[feedback]}{/if}
+	</p>
+	{#if current?.rooms.length}
+		<ul aria-labelledby={id}>
+			{#each current.rooms as room (room.breakoutId)}
+				<li><bdi dir="auto">{room.title === null ? t('meet.breakouts.defaultName', { n: room.idx }) : clean(room.title)}</bdi></li>
+			{/each}
+		</ul>
 	{/if}
 </section>
 
@@ -296,7 +305,7 @@
 		justify-content: space-between;
 		gap: var(--space-2);
 	}
-	[role='status']::before {
+	.clock [role='status']::before {
 		content: '';
 		display: inline-block;
 		vertical-align: middle;
@@ -312,7 +321,8 @@
 	[role='alert'] { color: var(--danger-fg); }
 	ul { padding: 0; list-style: none; }
 	li { padding-block: var(--space-2); border-block-start: 1px solid var(--border-subtle); }
-	.controls:empty, p:empty { display: none; }
+	.controls:empty { display: none; }
+	p[role='status']:empty { position: absolute; }
 	.controls :global(.sj-dialog__footer) { flex-wrap: wrap; }
 	.controls :global(.sj-btn) {
 		height: auto;
@@ -340,7 +350,7 @@
 
 	@media (forced-colors: active) {
 		section, .controls :global(.sj-dialog) { border: 1px solid ButtonBorder; box-shadow: none; }
-		li, [role='status']::before { border: 1px solid CanvasText; }
+		li, .clock [role='status']::before { border: 1px solid CanvasText; }
 		.controls :global(:is(button, input)) { border-color: ButtonBorder; box-shadow: none; }
 		.controls :global(button:is(:disabled, [aria-disabled='true'])) {
 			forced-color-adjust: auto;

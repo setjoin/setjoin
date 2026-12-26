@@ -112,14 +112,13 @@
 
 	const headingId = $props.id();
 	const text = $derived(copy[$locale]);
-	// Keep all rows locked across snapshot and handler changes until the request settles.
-	let busy = $state(false);
 
-	// A new snapshot or change in authority retires both the dialog and late feedback.
+	// A new snapshot or authority retires the dialog, request lock and feedback together.
 	function createView(rows: typeof scopes, revoke: Revoke | undefined) {
 		if (!validScopes(rows)) return null;
 		const interaction = $state({
 			selected: null as ExchangeImpersonationScope | null,
+			pending: null as symbol | null,
 			requested: [] as string[],
 			stale: false,
 			failed: false
@@ -130,6 +129,7 @@
 		scopes, readOnly === false && typeof onRevoke === 'function' ? onRevoke : undefined
 	));
 	const selected = $derived(view?.interaction.selected);
+	const busy = $derived(!!view?.interaction.pending);
 
 	function openDialog(row: ExchangeImpersonationScope) {
 		if (!view?.revoke || busy || selected || view.interaction.stale || row.status !== 'active'
@@ -158,14 +158,16 @@
 			context.interaction.stale = true;
 			return;
 		}
-		busy = true;
+		const token = Symbol();
+		context.interaction.pending = token;
+		const isCurrent = () => view === context && context.interaction.pending === token;
 		try {
 			await context.revoke(reviewed.id);
-			context.interaction.requested.push(reviewed.id);
+			if (isCurrent()) context.interaction.requested.push(reviewed.id);
 		} catch {
-			context.interaction.failed = true;
+			if (isCurrent()) context.interaction.failed = true;
 		} finally {
-			busy = false;
+			if (isCurrent()) context.interaction.pending = null;
 		}
 	}
 </script>
