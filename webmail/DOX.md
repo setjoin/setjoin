@@ -3229,6 +3229,30 @@ remain outside this comparison.
 No live server, UI, database, Odoo or migration execution occurs. Fixtures
 cannot supply the same-build T07 and T08 host evidence required for acceptance.
 
+#### ERP purchase workbench line editing (T26)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpPurchaseWorkbenchEdit.ts)
+and [synthetic tests](src/lib/erp/erpPurchaseWorkbenchEdit.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`). Replay
+requires the original P2 sample key shared with T13 and a matching T26 retest
+receipt. It leaves the G0 sample and history unchanged. Execution remains on hold.
+
+Every form, query, action and download checks the current buyer, organization,
+device, company, order, view, language, revisions, selection generation and
+full grid field grant. Grants expire at the start of the supplied expiry day.
+Business controls without a generic fallback remain pending support.
+
+The draft uses whole quantities, integer minor units and calendar dates.
+Sections contribute no amount. Only the latest matching line edit can receive
+a linked price and warning. A save needs a scoped receipt, a newer revision,
+one persistent key per temporary key and exact ordered readback with matching
+values and total. Failed saves retain the draft. Cancel restores the last
+accepted snapshot. Refresh cannot replace unsaved edits.
+
+There is no live server, UI, database, Odoo or migration execution. T09 field
+integration and live control verification remain pending. T42 receiving,
+rollout approval and changes to G0 sampling are outside this boundary.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
