@@ -25,7 +25,7 @@
 		onClose,
 	}: {
 		emailId: string;
-		rawUrl: string;
+		rawUrl?: string;
 		open: boolean;
 		/** Resend after NDR — fresh compose seeded from the original message. Shown only when a recipient bounced. */
 		onResend?: () => void;
@@ -59,18 +59,22 @@
 	let rawLoading = $state(false);
 	let rawError = $state<string | null>(null);
 	let rawText = $state<string | null>(null);
+	let rawAccess: AbortController | null = null;
 
 	async function ensureRaw() {
-		if (rawText !== null || rawLoading) return;
+		if (!rawAccess || !rawUrl || rawText !== null || rawLoading) return;
+		const { signal } = rawAccess;
 		rawLoading = true;
 		rawError = null;
 		try {
-			const res = await httpRequest(rawUrl, { method: 'GET' });
-			rawText = await res.text();
+			const res = await httpRequest(rawUrl, { method: 'GET', signal });
+			if (signal.aborted) return;
+			const text = await res.text();
+			if (!signal.aborted) rawText = text;
 		} catch (e) {
-			rawError = e instanceof Error ? e.message : 'Unknown error';
+			if (!signal.aborted) rawError = e instanceof Error ? e.message : 'Unknown error';
 		} finally {
-			rawLoading = false;
+			if (!signal.aborted) rawLoading = false;
 		}
 	}
 
@@ -84,9 +88,19 @@
 			count: trace?.direction === 'outbound' ? (trace?.recipients?.length ?? undefined) : (trace?.hopCount ?? undefined),
 		},
 		{ id: 'auth', label: 'Auth' },
-		{ id: 'headers', label: 'Headers' },
-		{ id: 'raw', label: 'Raw' },
+		...(rawUrl ? [{ id: 'headers', label: 'Headers' }, { id: 'raw', label: 'Raw' }] : []),
 	]);
+
+	$effect(() => {
+		// Each grant has its own lifetime, even when the same URL is restored.
+		const access = open && rawUrl ? new AbortController() : null;
+		rawAccess = access;
+		rawText = null;
+		rawError = null;
+		rawLoading = false;
+		activeTab = 'flow';
+		return () => access?.abort();
+	});
 
 	function handleTabChange(id: string) {
 		activeTab = id as typeof activeTab;
@@ -290,7 +304,7 @@
 					{/if}
 				{:else if activeTab === 'auth'}
 					<AuthResults auth={trace?.auth} />
-				{:else if activeTab === 'headers'}
+				{:else if rawUrl && activeTab === 'headers'}
 					{#if rawLoading}
 						<div class="dp__center">
 							<Spinner label="Loading headers…" />
@@ -304,7 +318,7 @@
 							<Spinner label="Loading headers…" />
 						</div>
 					{/if}
-				{:else if activeTab === 'raw'}
+				{:else if rawUrl && activeTab === 'raw'}
 					{#if rawLoading}
 						<div class="dp__center">
 							<Spinner label="Loading raw message…" />

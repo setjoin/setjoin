@@ -37,6 +37,26 @@ describe('draftRecovery store', () => {
 		sessionStorage.clear();
 	});
 
+	it('keeps a refused restriction separate from another editor’s advisory label on recovery', () => {
+		const now = Date.parse('2024-06-15');
+		composeStore.open({ subject: 'First', sensitivity: 'restricted' });
+		composeStore.open({ subject: 'Second', sensitivity: 'private' });
+		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts).toEqual([
+			{ subject: 'First', sensitivity: 'restricted' },
+			{ subject: 'Second', sensitivity: 'private' },
+		]);
+	});
+
+	it('keeps the encryption request in owner-fenced recovery', () => {
+		const now = Date.parse('2024-06-15');
+		composeStore.open({ subject: 'Encrypted', encryptionMode: 'smime' });
+		expect(captureDraftSnapshotBeforeRedirect(now)).toBe(true);
+		expect(readValidDraftSnapshotForOwner('user:10', now)?.drafts).toEqual([
+			{ subject: 'Encrypted', encryptionMode: 'smime' },
+		]);
+	});
+
 	it('captures non-empty live drafts with identity fence, TTL, blob stripping, and credential/binary exclusion', () => {
 		const id = composeStore.open({ subject: 'ignored initial' })!;
 		const unreg = composeStore.registerSnapshotReader(id, () => ({

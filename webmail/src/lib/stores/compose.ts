@@ -1,4 +1,8 @@
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
+import { mailTeardownPending } from '$lib/offline/personalSession';
 import { writable, get } from 'svelte/store';
+import type { EncryptionMode } from '$lib/mail/protectedMail';
+import type { SensitivityChoice } from '$lib/mail/sensitivity';
 
 export interface ComposeAttachment {
 	name: string;
@@ -21,9 +25,12 @@ export interface ComposeOpts {
 	subject?: string;
 	body?: string;
 	replyTo?: string;
+	/** Preserve the source restriction even if a fresh reply fetch lacks metadata. */
+	omitReplyQuote?: boolean;
 	expanded?: boolean;
 	priority?: 'high' | 'normal' | 'low';
-	sensitivity?: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity?: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories?: string[];
 	attachments?: ComposeAttachment[];
 	scheduledAt?: string;
@@ -50,7 +57,8 @@ export interface ComposeLiveSnapshot {
 	subject: string;
 	body: string;
 	priority: 'high' | 'normal' | 'low';
-	sensitivity: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories: string[];
 	scheduledAt: string;
 	readReceipt: boolean;
@@ -106,6 +114,7 @@ function createComposeStore() {
 			body: opts.body ?? '',
 			priority: opts.priority ?? 'normal',
 			sensitivity: opts.sensitivity ?? 'normal',
+			encryptionMode: opts.encryptionMode,
 			categories: opts.categories ? [...opts.categories] : [],
 			scheduledAt: opts.scheduledAt ?? '',
 			readReceipt: opts.readReceipt ?? false,
@@ -142,6 +151,7 @@ function createComposeStore() {
 		 * user to close one.
 		 */
 		open(opts: ComposeOpts = {}): number | null {
+			if (mailTeardownPending()) return null;
 			let newId: number | null = null;
 			update((s) => {
 				if (s.sessions.length >= MAX_COMPOSE_SESSIONS) return s; // capped — no-op
@@ -221,6 +231,8 @@ function createComposeStore() {
 }
 
 export const composeStore = createComposeStore();
+// Retire minimized editors and their live snapshot callbacks synchronously.
+mailLoginGeneration.subscribe(() => composeStore.reset());
 
 export function reset() {
 	composeStore.reset();

@@ -1,5 +1,6 @@
 //! Package admission and versioned, cooperative recalculation limits.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -324,6 +325,8 @@ impl Workbook {
 }
 
 pub(crate) struct RecalcRun<'a> {
+    /// Comparison only. Never published as a spill, cache or diagnostic.
+    pub(crate) comparison_shapes: Option<BTreeMap<CellLocation, (u32, u32)>>,
     // C02 and grid-edit dependency discovery retain their engine-only caps.
     profile: Option<&'a LimitProfile>,
     cancel: Option<&'a CancelToken>,
@@ -339,6 +342,7 @@ pub(crate) struct RecalcRun<'a> {
 impl Default for RecalcRun<'_> {
     fn default() -> Self {
         Self {
+            comparison_shapes: None,
             profile: None,
             cancel: None,
             progress: None,
@@ -353,6 +357,13 @@ impl Default for RecalcRun<'_> {
 }
 
 impl RecalcRun<'_> {
+    pub(crate) fn for_comparison() -> Self {
+        Self {
+            comparison_shapes: Some(BTreeMap::new()),
+            ..Self::default()
+        }
+    }
+
     // Compatibility entry points still report cycles and syntax as cell
     // errors. The controlled API returns diagnostics without committing.
     pub(crate) fn strict(&self) -> bool {
@@ -442,7 +453,9 @@ impl RecalcRun<'_> {
 
     pub(crate) fn parse(&mut self, text: &str) -> Result<Option<Expr>, RecalcError> {
         let Some(profile) = self.profile else {
-            return Ok(parse_formula(text).ok());
+            return Ok(
+                crate::eval::parse_with_bindings(text, self.comparison_shapes.is_none()).ok(),
+            );
         };
         self.poll()?;
         let (expr, bytes) = profile.parse(text)?;

@@ -34,10 +34,10 @@ export type VersionStatus = { message: string; urgent?: boolean; saving?: boolea
 export function versionReceipt(result: PutVersionResult, success: string): VersionStatus {
 	if (result.replayed) {
 		return result.conflict
-			? { message: 'drive.version.conflictReplay', urgent: true }
+			? { message: 'drive.version.conflictReplay' }
 			: { message: 'drive.version.replayed' };
 	}
-	return result.conflict ? { message: 'drive.office.fork', urgent: true } : { message: success };
+	return { message: result.conflict ? 'drive.office.fork' : success };
 }
 
 export interface VersionSaveDeps {
@@ -158,7 +158,7 @@ export class VersionSaveFlow {
 				// A hard lock: drop the tray entry (it's not a real error — the
 				// user gets the save-as-branch prompt instead) and offer it.
 				uploadOrchestrator.remove(outcome.id);
-				this.deps.onStatus?.({ message: 'drive.office.conflict', urgent: true });
+				this.deps.onStatus?.({ message: 'drive.office.conflict' });
 				this.saveAsBranchPrompt = {
 					note,
 					file,
@@ -190,7 +190,7 @@ export class VersionSaveFlow {
 		this.saveAsBranchPrompt = null;
 		let result: PutVersionResult;
 		try {
-			const branchName = `web ${new Date().toISOString().slice(0, 10)}`;
+			const branchName = t('drive.office.branchName', { date: new Date().toISOString().slice(0, 10) });
 			const { branchId } = await api.createBranch(nodeId, branchName, node.headVersionId ?? 0);
 			if (!this.current(spaceId, nodeId)) return;
 			result = await uploadFile(spaceId, nodeId, file, {

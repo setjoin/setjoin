@@ -44,7 +44,9 @@
 		rows={4}
 	/>
 	{#snippet footer()}
-		<Button variant="primary" disabled={!valid} onclick={submit}>{t('drive.version.changeNoteSave')}</Button>
-		<Button variant="secondary" onclick={cancel}>{t('common.cancel')}</Button>
+		<div class="drive-save-actions">
+			<Button variant="primary" disabled={!valid} onclick={submit}>{t('drive.version.changeNoteSave')}</Button>
+			<Button variant="secondary" onclick={cancel}>{t('common.cancel')}</Button>
+		</div>
 	{/snippet}
 </Dialog>

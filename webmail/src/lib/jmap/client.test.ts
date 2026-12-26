@@ -1,3 +1,5 @@
+import { readMail } from '$lib/mail/protectedMail';
+import { withKnownSensitivity } from '$lib/mail/sensitivity';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -17,6 +19,7 @@ import {
 	emailQuery,
 	emailChanges,
 	emailGetWithState,
+	FULL_EMAIL_PROPS,
 	mailboxState,
 	searchSnippetGet,
 	type MailReadOptions,
@@ -371,7 +374,7 @@ describe('jmap client', () => {
 			{
 				method: 'Email/get',
 				read: (options: MailReadOptions) => emailGetWithState(['7'], ['id', 'subject'], undefined, options),
-				args: { ids: ['7'], properties: ['id', 'subject'] },
+				args: { ids: ['7'], properties: ['id', 'subject', 'cryptoType'] },
 				result: messages,
 			},
 			{
@@ -577,6 +580,53 @@ describe('jmap client', () => {
 		] as const)('rejects %s without manufacturing an empty page', async (_case, fields) => {
 			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/query', fields)));
 			await expect(page()).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('keeps hosted decryption out of partial and unconfirmed reads', async () => {
+			const list = [{ id: '7', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
+				bodyText: 'secret', preview: 'secret', attachments: [{ blobId: 'secret' }] }];
+			const fetch = vi.fn().mockResolvedValue(response('Email/get', { list }));
+			vi.stubGlobal('fetch', fetch);
+			const workspace = new AbortController();
+			for (const key of [undefined, 'preview', 'attachments', 'subject', 'hasAttachment', 'inlineImages', 'smimeStatus', 'bodyText']) {
+				const props = key ? ['id', key] : undefined;
+				const [row] = await emailGet(['7'], props, workspace.signal, '42');
+				expect(JSON.parse(fetch.mock.calls.at(-1)?.[1].body).methodCalls[0][1].properties).toContain('cryptoType');
+				expect(JSON.stringify(row)).not.toContain('secret');
+				expect(readMail(row, '42', 'preview').error?.code).toBe('unauthorized');
+			}
+			const [full] = await emailGet(['7'], FULL_EMAIL_PROPS, workspace.signal, '42');
+			expect(readMail(full, '42', 'preview').email.bodyText).toBe('secret');
+			fetch.mockResolvedValueOnce(response('Email/get', { list, accountId: undefined }));
+			const [unconfirmed] = await emailGet(['7'], FULL_EMAIL_PROPS, workspace.signal, '42');
+			expect(readMail(unconfirmed, '42', 'preview').error?.code).toBe('unauthorized');
+			workspace.abort();
+			expect(readMail(full, '42', 'preview').error?.code).toBe('unauthorized');
+		});
+
+		it('keeps a full S/MIME read unlocked when the list projection reports a decryption error', async () => {
+			const encrypted = { id: '7', cryptoType: 'smime-encrypted', decryptState: 'error' };
+			const content = { subject: 'Private subject', bodyText: 'Private body', smimeStatus: 'valid',
+				smimeSignerCn: 'Alice', smimeSignerEmail: 'alice@example.test' };
+			const fetch = vi.fn()
+				.mockResolvedValueOnce(response('Email/get', { list: [encrypted] }))
+				.mockResolvedValueOnce(response('Email/get', { list: [
+					{ ...encrypted, ...content, blobId: 'ciphertext', decryptState: 'decrypted' },
+				] }));
+			vi.stubGlobal('fetch', fetch);
+			const workspace = new AbortController();
+			const [row] = await emailGet(['7'], undefined, workspace.signal, live);
+			expect(row.decryptState).toBeUndefined();
+			expect(readMail(row, '42', 'preview').error?.code).toBe('unauthorized');
+			const [full] = await emailGet(['7'], FULL_EMAIL_PROPS, workspace.signal, live);
+			expect(JSON.parse(fetch.mock.calls[1][1].body).methodCalls[0][1].properties).toEqual(
+				expect.arrayContaining(['blobId', 'smimeStatus', 'smimeSignerCn', 'smimeSignerEmail']),
+			);
+			expect(full).not.toHaveProperty('blobId');
+			const merged = withKnownSensitivity(full, row);
+			expect(readMail(merged, '42', 'preview')).toMatchObject({ email: content, error: null });
+			workspace.abort();
+			expect(readMail(merged, '42', 'preview').error?.code).toBe('unauthorized');
 		});
 
 		it('accepts partial, reordered hydration with an explicitly vanished message', async () => {

@@ -34,6 +34,8 @@ mod functions_x12;
 pub(crate) mod functions_x13;
 #[path = "functions_x14.rs"]
 mod functions_x14;
+#[path = "functions_x31.rs"]
+pub(crate) mod functions_x31;
 mod info;
 mod lambda;
 mod legacy;
@@ -223,9 +225,18 @@ fn detach_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
 
 /// Parse a formula (with or without its leading `=`) into an AST.
 pub(crate) fn parse_formula(text: &str) -> std::result::Result<Expr, String> {
+    parse_with_bindings(text, true)
+}
+
+/// Comparison must see authored INDIRECT calls before X06 folds literal targets.
+pub(crate) fn parse_with_bindings(
+    text: &str,
+    bind_calls: bool,
+) -> std::result::Result<Expr, String> {
     let trimmed = text.trim();
     let formula = trimmed.strip_prefix('=').unwrap_or(trimmed);
     let mut parser = Parser {
+        bind_calls,
         formula,
         pos: 0,
         depth: 0,
@@ -293,6 +304,7 @@ fn expr_depth(expr: &Expr) -> usize {
 }
 
 struct Parser<'a> {
+    bind_calls: bool,
     formula: &'a str,
     pos: usize,
     depth: usize,
@@ -504,7 +516,12 @@ impl<'a> Parser<'a> {
                     if name.eq_ignore_ascii_case("SUMIF") {
                         functions_x01::align_sum_range(&mut args);
                     }
-                    return Ok(functions_x06::bind_call(name, args));
+                    return Ok(if self.bind_calls {
+                        functions_x31::bind_aggregate(&name, &mut args);
+                        functions_x06::bind_call(name, args)
+                    } else {
+                        Expr::Call { name, args }
+                    });
                 }
                 if self.formula.as_bytes().get(run_end) == Some(&b'[') {
                     let table_name = self.formula[self.pos..run_end].to_owned();
@@ -1065,6 +1082,8 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 pub(crate) struct EvalBudget {
     /// First unpublished dynamic target. The scheduler retries after it runs.
     pub(crate) pending_target: Option<(usize, CellAddr)>,
+    /// Top-level error handler array before X09 applies its scalar result rule.
+    pub(crate) branch_shape: Option<(u32, u32)>,
     pub(crate) dynamic_depth: usize,
     pub(crate) clock_sample: Option<f64>,
     remaining: usize,
@@ -1086,6 +1105,7 @@ impl EvalBudget {
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
             pending_target: None,
+            branch_shape: None,
             dynamic_depth: 0,
             clock_sample: None,
             remaining: limit,
@@ -2290,6 +2310,7 @@ pub(crate) fn is_builtin(upper: &str) -> bool {
 }
 
 enum Builtin {
+    Microsoft365,
     Reference(std::ops::RangeInclusive<usize>),
     Lambda,
     Filter,
@@ -2305,6 +2326,7 @@ fn resolve_call(upper: &str) -> Option<Builtin> {
         return Some(Builtin::Reference(arity));
     }
     Some(match upper {
+        _ if functions_x31::is_function(canonical) => Builtin::Microsoft365,
         _ if lambda::is_function(canonical) => Builtin::Lambda,
         "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => Builtin::Filter,
         "IF" | "IFS" | "SWITCH" | "_XLFN.IFS" | "_XLFN.SWITCH" => Builtin::Conditional,
@@ -2367,15 +2389,27 @@ fn evaluate_call<'a>(
                 Some(literal) => name == "IFERROR" || literal == ERR_NA,
                 None => false,
             };
-            if !should_fallback {
+            let selected = if should_fallback {
+                // A caught boundary error must not leak onto the fallback.
+                ctx.boundary_overflow = saved_boundary;
+                evaluate_expr(fallback, sheet_index, ctx, depth + 1)
+            } else {
                 if ctx.boundary_overflow.is_none() {
                     ctx.boundary_overflow = saved_boundary;
                 }
-                return branch_value(value, ctx);
+                value
+            };
+            if depth == 0 {
+                ctx.budget.branch_shape = match &selected {
+                    Value::Array { rows, cols, .. } => Some((*rows as u32, *cols as u32)),
+                    Value::RangeRef { origin, .. } => Some((
+                        origin.row_end - origin.row_start + 1,
+                        origin.column_end - origin.column_start + 1,
+                    )),
+                    _ => None,
+                };
             }
-            // The boundary error was caught; do not leak it onto fallback results.
-            ctx.boundary_overflow = saved_boundary;
-            return evaluate_branch(fallback, sheet_index, ctx, depth);
+            return branch_value(selected, ctx);
         }
         None if lambda::is_bound(name, sheet_index, ctx) => {
             if !ctx.lambdas.enter(depth) {
@@ -2430,6 +2464,10 @@ fn evaluate_call<'a>(
         evaluated.push(value);
     }
     let result = match call {
+        Some(Builtin::Microsoft365) => {
+            functions_x31::evaluate(canonical, evaluated, sheet_index, ctx, depth)
+                .unwrap_or_else(|error| error)
+        }
         Some(Builtin::Generate(generator)) => generator
             .evaluate(args, evaluated, ctx)
             .unwrap_or_else(Value::Error),

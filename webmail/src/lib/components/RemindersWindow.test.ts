@@ -8,6 +8,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { settled } from 'svelte';
 import RemindersWindow from './RemindersWindow.svelte';
+import { endMailLogin, updateMailIdentity } from '$lib/offline/personalSession';
+import { RemindersStore } from '$lib/stores/reminders.svelte';
 import { offline } from '$lib/offline/state.svelte';
 
 const h = vi.hoisted(() => ({
@@ -59,6 +61,49 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		offline.capsAllowed = false;
 		offline.workOffline = false;
 		offline.setLockState('unlocked');
+	});
+
+	it.each(['switch', 'sign-out'])('withdraws flagged mail and live text on %s despite a late refresh', async boundary => {
+		const flag = {
+			id: '7', sourceType: 'flag', sourceId: '8', fireAt: '2024-06-15T09:00:00Z',
+			firedAt: '2024-06-15T09:00:00Z', title: 'Private flag', body: 'Old mailbox'
+		};
+		h.reminderGet.mockResolvedValue([flag]);
+		const store = new RemindersStore();
+		await store.load();
+		expect(store.list).toEqual([flag]);
+		const view = render(RemindersWindow);
+		await screen.findByText(flag.title);
+		await settled();
+		const live = screen.getByRole('status');
+		expect(live).toHaveTextContent(flag.body);
+		const late = Promise.withResolvers<typeof flag[]>();
+		h.reminderGet.mockReturnValue(late.promise);
+		const reads = [store.load(), h.refresh!()];
+		const signal = h.reminderGet.mock.calls.at(-1)![0] as AbortSignal;
+		expect(signal.aborted).toBe(false);
+		if (boundary === 'switch') {
+			updateMailIdentity({ email: 'next@example.test', userId: 42, hasMailbox: true }, true, false);
+		} else endMailLogin();
+		expect(signal.aborted).toBe(true);
+		expect(store.list).toEqual([]);
+		expect(store.loading).toBe(false);
+		await settled();
+		expect(live.textContent).toBe('');
+		expect(view.queryByText(flag.title)).toBeNull();
+
+		h.reminderGet.mockRejectedValueOnce(new Error('new mailbox unavailable'));
+		const next = new RemindersStore();
+		await next.load();
+		late.resolve([flag]);
+		await Promise.all(reads);
+		await settled();
+		expect(store.list).toEqual([]);
+		expect(next.list).toEqual([]);
+		expect(live.textContent).toBe('');
+		expect(view.queryByText(flag.title)).toBeNull();
+		next.dispose();
+		store.dispose();
 	});
 
 	it('distinguishes every reminder action by its reminder title and still targets that reminder', async () => {

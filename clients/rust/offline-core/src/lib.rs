@@ -2,10 +2,16 @@ pub mod a01;
 pub mod a02;
 pub mod blob;
 pub mod cipher;
+pub mod conflict;
+pub mod diagnostics;
 pub mod drive;
 pub mod migrations;
+pub mod multi_space;
+pub mod on_demand;
+pub mod restore;
 pub mod schema;
 pub mod store;
+pub mod transfer_policy;
 
 pub use store::OfflineError;
 

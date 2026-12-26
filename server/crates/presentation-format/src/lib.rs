@@ -86,18 +86,22 @@
 
 pub mod animation;
 mod archive;
+pub mod compat_365;
 mod complex_transition;
 mod complex_transition_render;
 #[cfg(test)]
 mod complex_transition_tests;
+pub mod courseware;
 mod document;
 pub mod master_layout;
 mod master_package;
 pub mod master_theme;
 pub mod media;
 mod model;
+pub mod morph;
 pub mod objects;
 mod ooxml;
+pub mod review;
 mod slide;
 mod slideshow;
 mod spatial;
@@ -106,6 +110,7 @@ mod transition;
 mod transition_mask;
 mod transition_patterns;
 mod transition_render;
+pub mod zoom;
 
 #[cfg(test)]
 mod proptest_test;

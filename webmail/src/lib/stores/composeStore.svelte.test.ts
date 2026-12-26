@@ -409,7 +409,7 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.groupSuggestions).toHaveLength(1);
 		c.onGalInput('cc', 'alice');
 		await vi.advanceTimersByTimeAsync(200);
-		expect(galSearch).toHaveBeenCalledWith('alice', 10);
+		expect(galSearch).toHaveBeenCalledWith('alice', 10, expect.any(AbortSignal));
 		expect(c.galResults).toHaveLength(1);
 		expect(c.galError).toBe(false);
 
@@ -484,7 +484,7 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		c.galQuery = 'other';
 		const event = { stopPropagation: vi.fn() } as unknown as Event;
 		c.forgetSuggestion('reply@x.test', event);
-		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test');
+		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test', null);
 		expect(event.stopPropagation).toHaveBeenCalled();
 		expect(c.galShow).toBe(true);
 	});
@@ -578,7 +578,24 @@ describe('ComposeStore.mentionRecipient (@-mention in the body)', () => {
 });
 
 describe('ComposeStore.buildSubmission (slice 2b)', () => {
-	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', () => {
+	it.each(['smime', 'pgp', 'ome', 'purview'] as const)('never stages or falls back to plaintext for unavailable %s', async mode => {
+		vi.clearAllMocks();
+		const c = new ComposeStore();
+		c.encryptionMode = mode;
+		c.mailboxes = MAILBOXES;
+		c.to = 'a@example.test';
+		c.bodyText = 'secret';
+		const code = mode === 'smime' ? 'missing' : 'unsupported';
+		expect(() => c.buildMsg(null)).toThrow(code);
+		expect(() => c.buildSubmission('E9', '', 'now', 30)).toThrow(code);
+		await expect(c.saveDraft(null, '')).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, '', 'now', 30)).rejects.toMatchObject({ operation: 'send', code });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.switchSenderMailbox('shared');
+		expect(c.encryptionMode).toBe(mode);
+	});
+	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', ({ onTestFinished }) => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
 		c.to = 'a@x.test, b@y.test';
@@ -587,7 +604,10 @@ describe('ComposeStore.buildSubmission (slice 2b)', () => {
 		c.scheduledAt = '2024-06-15T09:00';
 		c.sendTags = ['tag1', 'tag2'];
 		c.smimeSign = true;
-		c.smimeEncrypt = true;
+		c.encryptionMode = 'smime';
+		vi.setSystemTime(new Date('2024-06-15'));
+		onTestFinished(() => { vi.useRealTimers(); });
+		c.certificates = [{ issuedAt: '2024-06-14', expiresAt: '2024-06-16', isDefault: true }];
 
 		const msg = c.buildMsg(null, 'fallback@corp.test');
 		expect(msg.from).toEqual([{ email: 'me@corp.test' }]);
@@ -653,9 +673,9 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		c.onGalInput('to', 'alex');
 		await vi.advanceTimersByTimeAsync(200);
 
-		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10);
-		expect(contactGet).toHaveBeenCalledWith(['c1']);
-		expect(galSearch).toHaveBeenCalledWith('alex', 10);
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10, expect.any(AbortSignal));
+		expect(contactGet).toHaveBeenCalledWith(['c1'], undefined, expect.any(AbortSignal));
+		expect(galSearch).toHaveBeenCalledWith('alex', 10, expect.any(AbortSignal));
 
 		expect(c.groupSuggestions).toHaveLength(1);
 		expect(c.personalResults).toHaveLength(1);
@@ -901,7 +921,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		c.to = 'other-org-user@sister-corp.test';
 
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined);
+		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined, null);
 	});
 
 	it('retains observed secondary org domains across replacement searches until resetOwnedState', async () => {
@@ -988,8 +1008,8 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 		vi.useRealTimers();
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory');
-		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined);
+		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory', null);
+		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined, null);
 	});
 
 	it('filters local GAL cards from #localOrgDomains, dedupes cache only by primary email, honors card.visibility, and cancels pending GAL on pick', async () => {
@@ -1068,7 +1088,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 		vi.useRealTimers();
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory');
+		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory', null);
 	});
 });
 

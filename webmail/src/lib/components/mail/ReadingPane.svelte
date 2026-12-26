@@ -22,7 +22,9 @@
 	import QuickStepsBar from '$lib/components/QuickStepsBar.svelte';
 	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
+	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
 	import { printMessage } from '$lib/mail/printMessage';
+	import { blocks, messagePolicy, threadContext, withKnownSensitivity } from '$lib/mail/sensitivity';
 	import { t, locale } from '$lib/i18n';
 	import { assistComplete } from '$lib/jmap/client';
 	import type { Email, Mailbox, QuickStep } from '$lib/types/jmap';
@@ -138,8 +140,8 @@
 		readReceiptPolicy = 'ask',
 		userEmail = '',
 		accountId = '',
-		composeDisabled = false,
-		composeDisabledReason = '',
+		composeDisabled: readOnly = false,
+		composeDisabledReason: readOnlyReason = '',
 		senderControlEnabled = false,
 		mailWorkEnabled = false,
 		mailWorkCanCollaborate = false,
@@ -151,6 +153,12 @@
 	// The conversation to stack — the full thread when supplied, else the single
 	// context message (so a one-message thread renders exactly one card).
 	const cards = $derived(emails && emails.length ? emails : [email]);
+	const contextMessage = $derived(threadContext(email, cards));
+	const policy = $derived(messagePolicy(contextMessage));
+	const encrypted = $derived(isCiphertext(contextMessage));
+	const access = $derived(readMail(contextMessage, accountId, 'preview'));
+	const composeDisabled = $derived(readOnly || encrypted);
+	const composeDisabledReason = $derived(encrypted ? t('protection.reply') : readOnlyReason);
 
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
@@ -183,8 +191,8 @@
 	// MAM watermark: show iff the native shell is present AND the policy requires it.
 	const watermarkOn = $derived(isNative() && offline.watermarkEnabled);
 
-	// ── Copilot assist: ONE Sparkles menu — Summarize + Translate (always enabled) ──
-	const featureAssist = true;
+	// Keep decrypted content out of summarization, translation and suggested replies.
+	const featureAssist = $derived(!encrypted);
 	type AssistMode = 'summary' | 'translation';
 	let assistMode = $state<AssistMode>('summary');
 	let assistResult = $state('');
@@ -209,7 +217,10 @@
 	};
 
 	async function runAssist(mode: AssistMode) {
-		if (assistLoading) return;
+		if (!featureAssist || assistLoading) return;
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
 		assistMode = mode;
 		assistLoading = true;
 		assistError = '';
@@ -228,11 +239,12 @@
 			// SECURITY: the result is rendered as PLAIN TEXT ({assistResult} binding,
 			// never {@html}). LLM output is attacker-influenceable (the email body
 			// feeds the prompt), so treating it as HTML would be an XSS vector.
-			assistResult = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			const result = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (current()) assistResult = result;
 		} catch {
-			assistError = 'failed';
+			if (current()) assistError = 'failed';
 		} finally {
-			assistLoading = false;
+			if (current()) assistLoading = false;
 		}
 	}
 
@@ -279,11 +291,11 @@
 	let tagSearch = $state('');
 	let newTagName = $state('');
 	let replyText = $state('');
-	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id]));
+	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id, encrypted]));
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
 	let closed = false;
-	onDestroy(() => { closed = true; });
+	onDestroy(() => { closed = true; suggestionCache.clear(); });
 
 	// Smart-reply quick-response chips (#14): 1-tap short replies suggested from
 	// the message content via the existing assist provider. Cached per message so
@@ -294,8 +306,10 @@
 
 	async function loadReplySuggestions() {
 		if (!featureAssist || isSent || replyText.trim()) return;
-		const id = email.id;
-		const cached = suggestionCache.get(id);
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
+		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
 			return;
@@ -309,21 +323,24 @@
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
 			const raw = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (!current()) return;
 			const parsed = raw
 				.split('\n')
 				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
 				.filter(Boolean)
 				.slice(0, 3);
-			suggestionCache.set(id, parsed);
+			suggestionCache.set(key, parsed);
 			replySuggestions = parsed;
 		} catch {
-			replySuggestions = [];
+			if (current()) replySuggestions = [];
 		}
 	}
 
-	// Reset suggestions when the open message changes (cache still keyed by id).
+	// Message IDs can repeat in another mailbox.
 	$effect(() => {
 		void replyKey;
+		assistLoading = false;
+		dismissAssist();
 		replyText = '';
 		replySuggestions = [];
 	});
@@ -594,7 +611,7 @@
 				...(featureAssist
 					? [{ id: 'assist', label: t('mail.assist'), kind: 'menu' as const, priority: 5, width: 30, align: 'end' as const, icon: iconAssist, menuItems: assistMenuItems, onMenuSelect: (id: string) => runAssist(id === 'translate' ? 'translation' : 'summary') }]
 					: []),
-				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, onclick: () => printMessage(email) },
+				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, disabled: !!access.error || blocks(policy, 'print'), onclick: () => { printMessage(contextMessage, accountId); } },
 				{ id: 'star', label: isStarred ? 'Unstar' : 'Star', kind: 'icon', pinned: true, priority: 10, width: 26, align: 'end', active: isStarred, icon: iconStar, onclick: onStar }
 			]}
 		/>
@@ -624,7 +641,7 @@
 
 		<!-- Copilot assist panel: summary OR translation.
 		     PLAIN TEXT only — never {@html}. -->
-		{#if assistLoading || assistResult || assistError}
+		{#if featureAssist && (assistLoading || assistResult || assistError)}
 			{@const panelTitle = assistMode === 'translation' ? t('mail.translate_title') : t('mail.summarize_title')}
 			<div class="sj-reading-body__summary" role="region" aria-label={panelTitle}>
 				<div class="sj-reading-body__summary-head">
@@ -659,7 +676,7 @@
 		{/if}
 
 		<!-- Subject -->
-		<h1 class="sj-reading-body__subject">{email.subject || '(no subject)'}</h1>
+		<h1 class="sj-reading-body__subject">{access.error ? t('inbox.encrypted_placeholder') : access.email.subject || '(no subject)'}</h1>
 
 		<!-- Follow-up due chip (A2) -->
 		{#if followUpDueLabel}
@@ -722,14 +739,15 @@
 		<div class="sj-reading-pane__cards">
 			{#each cards as m (m.id)}
 				<MessageCard
-					email={m}
+					email={withKnownSensitivity(m, email)}
 					expanded={expandedIds.has(m.id)}
 					onToggle={() => toggleCard(m.id)}
 					accountId={accountId}
 					onReply={onReply}
 					onReplyAll={onReplyAll}
 					onForward={onForward}
-					onResend={onResend}
+					contextForwardBlocked={encrypted || blocks(policy, 'forward')}
+					onResend={!encrypted && policy.kind === 'advisory' ? onResend : undefined}
 					onVoteResponse={onVoteResponse}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
@@ -738,7 +756,8 @@
 		</div>
 
 		<!-- Quick Steps (A2) -->
-		{#if quickSteps.length > 0 && onApplyQuickStep}
+		<!-- A macro can forward mail and its server-side definition can change. -->
+		{#if !encrypted && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

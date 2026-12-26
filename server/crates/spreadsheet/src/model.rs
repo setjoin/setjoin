@@ -97,6 +97,7 @@ pub(crate) struct SheetLayout {
 /// One worksheet.
 #[derive(Clone, Debug)]
 pub struct Sheet {
+    pub(crate) annotations: crate::collab::Annotations,
     pub(crate) name: String,
     pub(crate) sheet_id: u32,
     pub(crate) rel_id: String,
@@ -273,6 +274,7 @@ impl Workbook {
         validate_sheet_name(name)?;
         let mut workbook = Self::blank();
         workbook.sheets.push(Sheet {
+            annotations: Default::default(),
             name: name.to_owned(),
             sheet_id: 1,
             rel_id: "rId1".to_owned(),
@@ -599,6 +601,7 @@ impl Workbook {
         self.ensure_name_available(name)?;
         let (sheet_id, part, rel_id) = self.allocate_sheet_identity()?;
         let sheet = Sheet {
+            annotations: Default::default(),
             name: name.to_owned(),
             sheet_id,
             rel_id,
@@ -1183,6 +1186,7 @@ impl Workbook {
         let names_before = names::parse_defined_names(self.meta.defined_names.as_deref())?;
         self.shift_pivots(sheet_index, edit)?;
         self.shift_charts(&edited_name, edit)?;
+        self.sheets[sheet_index].annotations.shift(edit)?;
         transform_dirty_for_grid_edit(&mut self.calc, sheet_index, edit);
 
         // Move rows and cells first, so formula text can be translated at the
@@ -1524,8 +1528,19 @@ impl Workbook {
         value: CellValue,
     ) -> Result<()> {
         if self.calculates_on_edit() {
-            return self.automatic_edit(|book| book.set_cell_value(sheet_index, addr, value));
+            return self.automatic_edit(|book| book.stage_cell_value(sheet_index, addr, value));
         }
+        self.stage_cell_value(sheet_index, addr, value)
+    }
+
+    /// Apply a validated edit without triggering an intermediate automatic calculation.
+    /// What-if trials calculate the complete set of inputs under one shared budget.
+    pub(crate) fn stage_cell_value(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: CellValue,
+    ) -> Result<()> {
         value.validate()?;
         let value = match value {
             CellValue::Date(date) => CellValue::Date(date.in_system(self.date1904())),
@@ -1774,8 +1789,20 @@ impl Workbook {
     /// so a deliberately stale XLSX cache is never returned as a computed
     /// result.
     pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
+        self.evaluate_cell_with_language_stub(sheet_index, addr, BTreeMap::new())
+    }
+
+    /// Evaluate with caller-approved, exact in-memory language responses.
+    /// Missing responses are blocked. No provider runs and neither the
+    /// responses nor calculated caches are installed on this workbook.
+    pub fn evaluate_cell_with_language_stub(
+        &self,
+        sheet_index: usize,
+        addr: CellAddr,
+        responses: BTreeMap<crate::LanguageRequest, String>,
+    ) -> Result<CellValue> {
         self.ensure_sheet_index(sheet_index)?;
-        let clean = self.calc.is_clean();
+        let clean = responses.is_empty() && self.calc.is_clean();
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
                 if !cell.value.is_empty() {
@@ -1802,6 +1829,7 @@ impl Workbook {
             return Ok(CellValue::Empty);
         }
         let mut clone = self.clone_without_undo();
+        clone.calc.language_stub = responses;
         recalc::recalculate(&mut clone, RecalcMode::Full)?;
         if let Some(ghost) = clone.calc.spill.ghost_values.get(&(sheet_index, addr)) {
             return Ok(ghost.clone());

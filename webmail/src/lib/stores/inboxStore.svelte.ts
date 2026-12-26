@@ -15,10 +15,11 @@
 import { get } from 'svelte/store';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { jmapSession } from './session';
-import { captureMailLogin, onlineMailPrimary } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal, onlineMailPrimary } from '$lib/offline/personalSession';
 import type { Email, EmailBundle, Mailbox } from '$lib/types/jmap';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import type { ReceiptPolicy } from '$lib/mail/readReceipt';
+import { isCiphertext } from '$lib/mail/protectedMail';
 import type { QuickStep, SavedSearch } from '$lib/types/jmap';
 import { savedSearchList, savedSearchSet, savedSearchDelete } from '$lib/jmap/savedsearches';
 import {
@@ -156,7 +157,7 @@ export class InboxStore {
 	#accountOverride = $state<string | null>(null);
 	get accountOverride(): string | null { return this.#accountOverride; }
 	set accountOverride(value: string | null) {
-		if (this.#accountOverride === value) return;
+		if (this.workspaceSignal.aborted || this.#accountOverride === value) return;
 		this.#accountOverride = value;
 		this.#clearMailbox();
 		this.accessRevoked = false;
@@ -230,6 +231,26 @@ export class InboxStore {
 	 */
 	#mailboxState: string | null = null;
 	/** Bumped by every loadEmails() so an in-flight resync can tell it was superseded. */
+	// Folder, pane and auxiliary reads share the workspace lifetime. List
+	// pagination also has its own shorter-lived cancellation controller.
+	#workspace = new AbortController();
+	#login = mailLoginSignal();
+	get workspaceSignal() { return this.#workspace.signal; }
+
+	constructor() {
+		this.#login.addEventListener('abort', this.#retire, { once: true });
+	}
+
+	#retire = () => {
+		this.#accountOverride = null;
+		this.#clearMailbox();
+		this.#workspace.abort();
+		this.quickSteps = [];
+		this.quarantineCount = 0;
+		this.readReceiptPolicy = 'ask';
+		this.onAfterPushReload = null;
+	};
+
 	#loadGen = 0;
 	#foldersGen = 0;
 	#pageAccount: string | null = null;
@@ -256,8 +277,15 @@ export class InboxStore {
 	}
 
 	#clearMailbox(): void {
-		this.teardown();
+		this.#cancelReads();
+		this.#workspace = new AbortController();
 		this.#clearList();
+		this.resetSavedSearches();
+		this.view = 'inbox';
+		this.focusTab = 'focused';
+		this.#refreshPrimary = false;
+		this.mutating = new SvelteSet();
+		this.applyingQuickStep = null;
 		this.error = '';
 		this.listIssue = null;
 		this.rawSearch = '';
@@ -321,7 +349,7 @@ export class InboxStore {
 		syncExec?.fence?.assertCommitAllowed();
 		const account = this.accountOverride;
 		const allMail = this.view === 'all';
-		if (this.accessRevoked || this.listIssue === 'folders' || (allMail && account)) return;
+		if (this.workspaceSignal.aborted || this.accessRevoked || this.listIssue === 'folders' || (allMail && account)) return;
 		const connected = () => this.online && !offline.effectiveOffline && !offline.needsUnlock;
 		const primary = allMail ? onlineMailPrimary(get(jmapSession)) : null;
 		if (allMail) {
@@ -367,7 +395,7 @@ export class InboxStore {
 		try {
 			if (allMail) this.#pageAccount = primary;
 			if (allMail && this.#refreshPrimary) {
-				const fresh = await loadSession({ fresh: true, stillCurrent: current });
+				const fresh = await loadSession({ fresh: true, stillCurrent: current, signal });
 				if (!current()) return;
 				if (onlineMailPrimary(fresh) !== primary) {
 					this.listIssue = 'failed';
@@ -383,11 +411,12 @@ export class InboxStore {
 					{},
 					reset ? undefined : this.currentPosition,
 					50,
+					signal,
 				);
 				if (!current()) return;
 				const subIds = subResult.ids;
 				if (subIds.length > 0) {
-					const submissions = await emailSubmissionGet(subIds);
+					const submissions = await emailSubmissionGet(subIds, signal);
 					if (!current()) return;
 					const emailIds = submissions.map((s) => s.emailId);
 					const fetched = await emailGet(emailIds, undefined, signal);
@@ -502,7 +531,7 @@ export class InboxStore {
 							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
 								const snippet = byId.get(email.id);
-								return snippet
+								return snippet && !isCiphertext(email)
 									? { ...email, searchSubject: snippet.subject, searchPreview: snippet.preview }
 									: email;
 							});
@@ -587,13 +616,15 @@ export class InboxStore {
 		const threadId = email.threadId || email.id;
 		const account = this.accountOverride;
 		const login = captureMailLogin();
-		const stillCurrent = () => login() && account === this.accountOverride && !this.accessRevoked &&
+		const signal = this.workspaceSignal;
+		if (signal.aborted) return;
+		const stillCurrent = () => !signal.aborted && login() && account === this.accountOverride && !this.accessRevoked &&
 			(this.selectedEmail?.threadId || this.selectedEmail?.id) === threadId;
 		try {
-			const [thread] = await threadGet([threadId], account);
+			const [thread] = await threadGet([threadId], account, signal);
 			if (!stillCurrent()) return;
 			const ids = thread?.emailIds?.length ? thread.emailIds : [email.id];
-			const msgs = await emailGet(ids, FULL_EMAIL_PROPS, undefined, account);
+			const msgs = await emailGet(ids, FULL_EMAIL_PROPS, signal, account);
 			if (!stillCurrent()) return;
 			this.threadEmails = msgs
 				.slice()
@@ -605,27 +636,31 @@ export class InboxStore {
 
 	/** Load the newsletter bundles (B5) when bundling is enabled for the user. */
 	async loadBundles(bundlingEnabled: boolean): Promise<void> {
-		if (!bundlingEnabled) {
+		const signal = this.workspaceSignal;
+		if (signal.aborted || this.accountOverride || !bundlingEnabled) {
 			this.bundles = [];
 			return;
 		}
 		try {
-			await loadSession();
-			const result = await emailBundles(50, 0);
-			this.bundles = result.bundles;
+			await loadSession({ signal });
+			if (signal.aborted) return;
+			const result = await emailBundles(50, 0, signal);
+			if (!signal.aborted) this.bundles = result.bundles;
 		} catch {
-			this.bundles = [];
+			if (!signal.aborted) this.bundles = [];
 		}
 	}
 
 	/** Refresh the mailbox list (e.g. after a count-affecting mutation). */
 	async refreshMailboxes(): Promise<void> {
+		const signal = this.workspaceSignal;
+		if (signal.aborted || this.accessRevoked) return;
 		const ticket = ++this.#foldersGen;
 		const login = captureMailLogin();
 		const account = this.accountOverride;
 		const current = () => login() && account === this.accountOverride && ticket === this.#foldersGen;
 		try {
-			const mailboxes = await mailboxGet(undefined, account);
+			const mailboxes = await mailboxGet(undefined, account, signal);
 			if (current()) this.mailboxes = mailboxes;
 		} catch (e) {
 			if (!current()) return;
@@ -670,7 +705,7 @@ export class InboxStore {
 
 	private personalSearchScope(current: () => boolean) {
 		const owner = this.savedSearchGeneration;
-		return () => owner === this.savedSearchGeneration && !this.accountOverride && current();
+		return () => !this.#login.aborted && owner === this.savedSearchGeneration && !this.accountOverride && current();
 	}
 
 	/** A failed read after a write preserves all confirmed changes, never a replay. */
@@ -832,8 +867,13 @@ export class InboxStore {
 		await this.#pushReload(syncExec);
 	}
 
-	/** Abort any in-flight list load (onDestroy). */
 	teardown(): void {
+		this.#login.removeEventListener('abort', this.#retire);
+		this.#retire();
+	}
+
+	#cancelReads(): void {
+		this.#workspace.abort();
 		this.#loadGen++;
 		this.#foldersGen++;
 		this.#abortController?.abort();

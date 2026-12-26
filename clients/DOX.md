@@ -185,6 +185,30 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 - **Encryption** — SQLCipher whole-DB page-level: AES-256 default; **国密 SM4 (SM4-GCM/SM4-XTS, never raw CBC)** via a **C/Rust** custom-cipher provider wired with `SQLCIPHER_CRYPTO_CUSTOM` — RustCrypto `sm4` or GmSSL/Tongsuo C, **NOT** Go `emmansun/gmsm` (server-side only; cannot link into the Rust+C crate) — validated against GM/T 0002/0003/0004 KATs in CI (offline #3); PQ deferred. Pure-software caps at GM/T 0028 安全二级; SKF/SDF build variant for 等保三级. See [ARCH-015](../docs/adr/ARCH-015-platform-crypto-sm4-key-custody.md).
 - **Explicitly NOT the deleted mail-core** — mail-core carried a Rust sync engine + a JMAP client. offline-core has none of that; the sync engines are TS. See `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 
+##### Drive restore recovery (F06, #1117)
+
+[`offline-core::restore`](rust/offline-core/src/restore.rs) checks explicit approval against the scoped object, target path, source version and SHA-256, head, restore epoch and live rights. Trash recovery keeps the head. History recovery appends a version. Both advance the epoch. The caller must persist it with the object and retain each delete’s original epoch and head across reconnects. [Local tests](rust/offline-core/tests/f06_restore.rs) cover the pure transitions and typed refusals. Server wiring and real two-device sync parity remain pending.
+
+##### F03 Drive conflict preservation (#1116)
+
+[`offline-core::conflict`](rust/offline-core/src/conflict.rs) compares base, local and remote snapshots by account, space and object ID. Pin both versions and persist `Pending` before exclusive copy creation. On recovery, check the copy ID and destination. Verify the copy and both heads at confirmation, then persist `Committed` before dispatching a conditional version append keyed by conflict ID. [Recovery tests](rust/offline-core/tests/f03_conflict.rs) exercise the pure model. Storage integration, server wiring and real two-Windows-device sync parity (F07 #1150) remain pending.
+
+##### F08 Drive on-demand downloads (#1151)
+
+[`offline-core::on_demand`](rust/offline-core/src/on_demand.rs) models account- and space-scoped placeholders in memory. A session stages downloads separately and verifies size and SHA-256 before promotion and on open. Restart drops staging. Pins survive offline until unpinned, revoked or expired. Known revocation or expiry blocks even existing handles. Freeing space preserves the cloud version and refuses dirty, busy or pinned copies. [Tests](rust/offline-core/tests/f08_on_demand.rs) cover recovery and isolation. Durable cache integration, server wiring and native OS placeholder/reparse parity remain pending.
+
+##### F16 Drive sync diagnostics (#1121)
+
+[`offline-core::diagnostics`](rust/offline-core/src/diagnostics.rs) models [synthetic device faults and recovery](rust/offline-core/tests/f16_diagnostics.rs) in memory. The host supplies exact managed root grants, authenticated owner bindings and fresh observations. Reports expose opaque device and root IDs, last acknowledgement, counts and fault category. Quarantine preserves local work. Only explicit confirmation with a known empty outbound queue can request a metadata rebuild. Cancel stops the attempt and retains quarantined data. No action wipes files or recalls plaintext downloads. Live authorization, telemetry, sync and filesystem wiring, and isolated OneDrive/device comparisons remain pending.
+
+##### F09 Drive multi-space sync (#1118)
+
+[`offline-core::multi_space`](rust/offline-core/src/multi_space.rs) models roots and shortcut grants in memory by server origin, account, space and root ID. The host supplies authenticated targets and verified folder observations. Overlapping roots and foreign markers block changes. Known-folder takeover requires preview and reserves the return path. Exclusion and relocation preserve upload checkpoints without deleting remote data. Revocation fences the affected space and incoming shortcuts while ordinary local copies remain. [Synthetic tests](rust/offline-core/tests/f09_multi_space.rs) cover the model. Durable state, live server and filesystem wiring, and isolated OneDrive comparison remain pending.
+
+##### F12 Drive transfer policy (#1119)
+
+[`offline-core::transfer_policy`](rust/offline-core/src/transfer_policy.rs) models uploads in memory with [synthetic tests](rust/offline-core/tests/f12_transfer_policy.rs). Each account reserves storage against account and space quotas and shares per-second and metered limits across spaces. Dispatch spends bandwidth. Only receiver-confirmed bytes advance progress. Pause permits outstanding acknowledgements and retains reservations. Cancellation releases storage only. The host supplies missing chunks and the measured final SHA-256. Live TypeScript, transport and UI integration, durable recovery, server version idempotency and OneDrive comparison remain pending.
+
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
 The local browser callback shows an English completion document on
@@ -254,5 +278,5 @@ Folded the eng-review **electron-native security-hardening** dimension into the 
 ## Child DOX Index
 
 - `rust/capability-session/` — one pure Rust guard/offline session authority: lock generation, secure KV, profile normalization, store lifecycle, wipe, and verified attachment caching. No MAM lifecycle, shell UI, OS capability, or bridge IDL ownership.
-- `rust/offline-core/` — app-agnostic SQLCipher store engine + generic sync primitives. Schema-agnostic: each app brings its own TS schema + sync engine; offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. No mail/protocol logic. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
+- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives, [F03 conflict preservation](#f03-drive-conflict-preservation-1116), [F06 restore recovery](#drive-restore-recovery-f06-1117), [F09 multi-space sync](#f09-drive-multi-space-sync-1118), [F12 transfer policy](#f12-drive-transfer-policy-1119), and [F16 sync diagnostics](#f16-drive-sync-diagnostics-1121). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 - `rust/setjoin-agent/` — cross-platform Agent Access Door CLI (`login`, `<domain> <cmd> --json`, `action-status`, `mcp-stdio`, `skill`) and bundled `< 500`-line `SKILL.md` + 1-level `references/`. See [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md).

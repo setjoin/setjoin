@@ -123,7 +123,7 @@ When adding a new JMAP domain: type in `$lib/types/jmap.ts` → client helper in
 
 **Capabilities (c4):** `jmapCall` derives the `using` array from the method names via the ONE capability table in `client.ts` (`CAP_BY_PREFIX` / `usingFor`) — do NOT hand-build `using` arrays per call site (the pre-c4 per-family `*_CAPS` constants are gone; pass an explicit `capabilities` arg only for deliberate overrides). The table mirrors the server's method registry and is pinned by a vitest in `client.test.ts` that reads the server's method metadata (`server/bins/setjoind/data/jmap_methods.tsv`), so a server-side capability move fails the webmail suite until `usingFor` is updated in the same commit. Notable: `Identity/*` requires the submission capability; `Continuity/*` requires mail; `QuickStep/*`/`SavedSearch/*`/`EmailTemplate/*` require the vendor URN (`urn:setjoin:params:jmap:mail`); `EmailSubmission/*` also declares mail for `onSuccessUpdateEmail`.
 
-**Per-call accountId override (#13 shared-mailbox use-surface):** `client.ts`'s `accountId` is a module-singleton (the caller's own primary mailbox, set by `loadSession()` from `session.primaryAccounts.mail` — NOT `Object.keys(session.accounts)[0]`, which iterates in ascending-numeric key order and silently picked a delegated mailbox once #13 added one with a smaller id). MAIL read helpers (`mailboxGet`/`emailQuery`/`emailGet`/`threadGet`/`searchSnippetGet`) accept trailing `MailReadOptions { accountId?, errorPolicy? }`; account selection is independent from method-envelope handling (`return-empty` preserves the historical read fallback, `throw` surfaces `accountNotFound`/`forbidden`). The legacy string/null override remains as a compatibility form for existing shared-mailbox callers and preserves their exact behavior during incremental migration. MAIL mutations keep their existing explicit account override and throwing contracts; PIM families (Calendar/Contacts/Tasks) remain personal. Auth teardown invokes `resetJmapAuthContext()` synchronously: it increments a module-local generation before clearing session/account discovery caches, and `loadSession()` may write them only when its captured generation still matches, so delayed prior-user discovery cannot restore stale identity state. `getAccountId()` preserves stale-cache fallback only for refresh failure within the same generation; it rethrows `JmapAuthGenerationError` after teardown so a prior-user continuation cannot borrow the next user's account or issue a follow-on mutation. `getDelegatedAccounts()` is the ONE identity enumeration — every session account other than `primaryAccounts.mail`, reading `accountCapabilities['urn:setjoin:params:jmap:mail'].delegateGrants` (the vendor block the gateway's `Session()` populates, `mailserver/internal/jmap/handler.go`) — consumed by `MailSidebar`'s SHARED MAILBOXES section, `inbox/+page.svelte`'s `accountOverride`/`?mbx=` workspace switch, and `ComposeScreen`'s From Select shared rows.
+**Per-call accountId override (#13 shared-mailbox use-surface):** `client.ts`'s `accountId` is a module-singleton (the caller's own primary mailbox, set by `loadSession()` from `session.primaryAccounts.mail` — NOT `Object.keys(session.accounts)[0]`, which iterates in ascending-numeric key order and silently picked a delegated mailbox once #13 added one with a smaller id). MAIL read helpers (`mailboxGet`/`emailQuery`/`emailGet`/`threadGet`/`searchSnippetGet`) accept trailing `MailReadOptions { accountId?, errorPolicy? }`; account selection is independent from method-envelope handling (`return-empty` preserves the historical read fallback, `throw` surfaces `accountNotFound`/`forbidden`). The legacy string/null override remains as a compatibility form for existing shared-mailbox callers and preserves their exact behavior during incremental migration. MAIL mutations keep their existing explicit account override and throwing contracts; PIM families (Calendar/Contacts/Tasks) remain personal. Auth teardown invokes `resetJmapAuthContext()` synchronously: it increments a module-local generation before clearing session/account discovery caches, and `loadSession()` may write them only when its captured generation still matches, so delayed prior-user discovery cannot restore stale identity state. `getAccountId()` preserves stale-cache fallback only for refresh failure within the same generation; it rethrows `JmapAuthGenerationError` after teardown so a prior-user continuation cannot borrow the next user's account or issue a follow-on mutation. `getDelegatedAccounts()` is the ONE identity enumeration — every session account other than `primaryAccounts.mail`, reading `accountCapabilities['urn:setjoin:params:jmap:mail'].delegateGrants` (the vendor block the gateway's `Session()` populates, `mailserver/internal/jmap/handler.go`) — consumed by `MailSidebar`'s mailbox switcher, `inbox/+page.svelte`'s `accountOverride`/`?mbx=` workspace switch, and `ComposeScreen`'s From Select shared rows.
 
 ### e2e suite
 
@@ -289,6 +289,16 @@ that key always use the dedicated `/api/admin/dengbao/sod-mode` endpoint. Its ro
 assignment preflight is authoritative; the generic feature endpoint intentionally
 rejects the key so the separation-of-duty invariant cannot be bypassed.
 
+### Web collaboration pilot (G04, #1152)
+
+`src/lib/collab/pilotAllowlist.ts` models synthetic SP-A checks only. Each page,
+direct request and subscription requires explicit enablement, separate SP-A approval
+and one current user grant for the exact tenant and internal member. Groups and
+guests confer no access. Only internal chat is in scope. Rechecking a fresh snapshot
+signals session removal on expiry, revocation or account replacement and returns
+minimal audit metadata. Live server enforcement, UI and device integration, session
+teardown, audit persistence and isolated Teams comparison remain pending.
+
 ### Native bridge (C0)
 
 `src/lib/native/` is the **only** place native-platform APIs are reached. One web build runs identically in a plain browser and the Electron desktop shell.
@@ -413,6 +423,49 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 
 ### Inbox (`src/routes/inbox/+page.svelte`)
 
+#### Mail session isolation (#989)
+
+When shared mailboxes are available, the folder header and switcher identify
+the primary or shared mailbox by address and JMAP account ID. Each button's
+accessible name is the address. Its description gives the kind and ID.
+A personal-only sidebar keeps the usual Compose position. Tab reaches each
+button. Arrow keys, Home and
+End move focus. Enter or Space activates the focused mailbox. A new login
+uses the existing sign-out and sign-in flow. This covers the current
+webmail session only. Outlook Classic profiles, PST/OST import and remote
+session revocation are outside this contract.
+
+`personalSession.endMailLogin` owns the login generation and cancellation
+signal exposed by `offline/mailLogin.ts`. Retire discovery, Inbox, live
+editors (including minimized windows), reminders and recipient history at
+the start of teardown. Keep mail reads in `jmap/client.ts`'s `scopedReads`.
+Check the login after account discovery and between dependent reads.
+REST callers pass the login signal and a freshness check so a retired
+401 or 403 cannot redirect or request remediation in the next login. A credential refresh alone preserves the login. Retain the existing
+owner check for 401 recovery. Explicit logout purges the recovery snapshot.
+
+Switching workspaces resets the folder, rows, thread, search and selection.
+Check the captured workspace signal after awaits, including failures and
+returns to the same ID. `Mailbox/get` can include other delegated tags.
+The reducer marks these with `myRights.mayCreateChild === false`.
+Exclude them before resolving folder roles. The server enforces access.
+
+Compare the destination with every live draft's mailbox, including when
+returning from another app. Save and close or discard conflicting drafts.
+In a new message, an explicit From change keeps the text and reloads folder
+IDs when the mailbox changes. It cancels the previous Sent folder lookup,
+clears the per-message destination and resets advisory labels. A refused
+[restriction](#mail-sensitivity) stays with the retained text until the
+user explicitly selects an advisory label. Changing the destination cannot
+authorize a draft write or submission. Login teardown clears both choices.
+Personal aliases finish loading for the same
+login across a From change. For on-behalf grants the indicator identifies
+the delegated mailbox while submission uses the user's address.
+The From token, mailbox ID and sender kind
+distinguish overlapping addresses. Learned recipients belong to the signed-in
+owner and selected mailbox. An alias within a mailbox shares its history.
+See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
@@ -467,7 +520,7 @@ The coordinator uses three components in `src/lib/components/mail/`.
 - **`MailSidebar`** — 9 fixed kit views (Inbox/Starred/Snoozed/Scheduled/Drafts/Sent/**Archive** (A2)/All Mail/Trash), TAGS header with "+ new tag" inline Input + an 8-swatch hue picker (`TAG_COLORS`), user tag rows with hue dots + depth-indented tree via `buildTagTree`, a **Saved searches** section, and a primary Compose `Button`. **Label management:** each USER tag row has a hover/focus-revealed edit `IconButton` (Pencil) that opens an inline rename/recolor/delete form (name `Input` + the shared `colorSwatches` snippet + Save `Button` + Delete `IconButton`). `onNewTag(name, color)` → Mailbox/set create; `onUpdateTag(id, {name?, color?})` → Mailbox/set update (rename/recolor); `onDeleteTag(id)` → Mailbox/set destroy — all wired in `inbox/+page.svelte` through one shared `mailboxSet(args)` raw-JMAP caller. System tags render no manage affordance (the tree is `buildTagTree(userTags(...))`, role-null only) and the reducer independently refuses system-tag recolor/destroy. The hue is stored as the enum name and rendered via the `--tag-{color}` token; manage labels use `inbox.manage.*` i18n keys. The Archive view lists messages with no `location`-group tag (archived = location tag stripped → All Mail). Count rules (kit §3): Inbox = unread badge, Snoozed = total badge, others none. **Saved-search folders:** the Saved searches section renders only when `savedSearches` is non-empty — a `Search`-icon `SidebarItem` per row with a hover/focus-revealed delete `IconButton`. Props `savedSearches` / `onSelectSaved(s)` / `onDeleteSaved(id)`; rows are named re-runnable queries created from the topbar "Save search" affordance (an `IconButton` opening a name dialog for a nonempty personal query). Selecting one calls `store.selectSavedSearch(s)` (sets `view='all'`, clears `tagFilter`, sets `rawSearch=s.query`) then the page's `handleSearch()` re-runs the whole `parseSearch`→`loadEmails` pipeline against the live index. Backed by JMAP `SavedSearch/{list,set,delete}` via `$lib/jmap/savedsearches.ts`; the `InboxStore` owns `savedSearches` + `loadSavedSearches`/`saveSearch(name)`/`deleteSavedSearch(id)`. The raw query string is stored verbatim and re-parsed at click time (never a resolved filter).
 - **`MessageList`** — virtualized threaded/flat list shell (`virtualList.ts` prefix-sum layout + Svelte 5 `$derived` windowing) rendering only visible `MailRow` components, thread headers (Lucide `ChevronRight`/`ChevronDown`, NOT emoji), optional date/group headers (`groupByDate`), and expanded child rows plus overscan, alongside `ListSkeleton` (`loading.messages`) while loading, a localized `EmptyState` with a clear action for filtered results, and a load-more `Button` when `hasMore`. Supports compact/comfortable density (observing `<html data-density>` or explicit `density` prop), `ResizeObserver`-measured row heights with scroll-anchor preservation (no scroll jump on density switch, above-viewport measurement, or thread expand/collapse), keyboard navigation (`↑`/`↓`/`j`/`k`/`Home`/`End`/`PageUp`/`PageDown` keeping focus and selection synced via `scrollToIndex`, also exported), and WAI-ARIA 1.2 `role="grid"` + `aria-rowcount` / `role="row"` + `aria-rowindex` / `role="gridcell"` semantics. Native subject and thread buttons own one roving tab stop. Prefer fully visible rows, then partially visible rows if none fit. Keep sender profiles and quick actions independently reachable within that window. Exclude overscan rows from sequential keyboard navigation so Tab preserves the scroll position and Shift+Tab can return to the view picker. Arrow navigation starts at the focused row. The row handles swipe and tour targeting. In-app `/` searches the full list. Takes a single **`actions: MessageListActions`** facade (candidate 7) grouping the per-row / per-thread callbacks (`onOpen`/`onArchive`/`onStar`/`onTrash`/`onToggleRead`/`onToggleThread`/`onMuteThread`/`onArchiveThread`/`onLoadMore`/`onCancelScheduled`/`onMoveFocus`); the individual callback props remain valid and are the fallback when `actions` is absent (the resolution layer prefers `actions.*`, then the prop, then a no-op for the always-wired ones). **Focused/Other split (V078):** when the page passes `onFocusTab` (plain Inbox view only), a two-tab header (`Tabs` primitive — `Focused` | `Other` with the Other-pile unread badge) renders pinned above the scroll; `focusTab`/`otherUnread`/`otherTagId` drive it. Each `MailRow` gets `isOther` (row's `mailboxIds` carry `otherTagId`) + `onMoveFocus`; the hover cluster shows an `ArrowLeftRight` "Move to Focused/Other" button (label flips on `isOther`).
 - **`ReadingPane`** — kit toolbar (back `ArrowLeft` on mobile, Archive, Snooze with `SnoozePicker`, Trash, Mute, **Mark read/unread** `Mail`/`MailOpen` (A2 — rendered when `onToggleRead` given; toggles `$seen`), **Flag for follow-up** `Flag` (A2 — rendered when `onFollowUp` given; opens `FollowUpPicker` in a dropdown anchor, active when `email.flagDueAt` set), **Create task** `SquareCheck` (WAVE-5 — rendered when `onCreateTask` given; the coordinator creates a Task titled with the subject, linked to the message via `linkedMessageId`+`linkedMessageReceivedAt`), **Block sender** `ShieldBan` (A2 — rendered when `onBlockSender` given), **Recall** `Undo2` (A1 — shown only when `currentRole==='sent'` and `onRecall` given; fires the inbox coordinator's `recallEmail()` → `POST /messages/{id}/recall`), **Assist** `Sparkles` (feature.assist-gated Copilot — `$effectiveCaps.assist`; ONE `Menu` merging Summarize + Translate, WAVE-5 #7 — no sibling icons. Both call `assistComplete` and render a PLAIN-TEXT result panel above the subject, never `{@html}` — the LLM output is attacker-influenceable via the quoted body; Translate targets the current UI locale (no picker v1) and adds a "Show original" dismiss that mirrors the summary's `X`), spacer, **Print** `Printer` (WAVE-5 — opens a self-contained print window via `$lib/mail/printMessage`), Star), `clamp()` subject + a follow-up due chip when `email.flagDueAt` is set, breadcrumb tag chips with "+ tag" picker, a **conversation-view card stack** (see `MessageCard` below), a **Quick Steps bar** (`QuickStepsBar`, A2 — rendered above the reply box when `quickSteps` non-empty + `onApplyQuickStep` given), inline reply `Textarea` + Send `Button`. **Conversation-view depth:** the pane renders the whole thread as stacked collapsible `MessageCard`s via the optional **`emails: Email[]`** prop (oldest→newest; falls back to `[email]` for a single message). `email` stays the _context_ message — toolbar, subject, tag chips, follow-up, read-receipt, and the reply box act on it (what the coordinator's mutations target), normally the newest/clicked message; `emails` only drives the card stack. Expanded state (`expandedIds`) is seeded to the newest card and reseeds whenever the newest id changes (thread switch, or the cross-folder thread finishing its fetch), via the same track-last-id `$effect` pattern as the read-receipt prompt. **Read-on-expand (WAVE-5 #6):** that same seed-effect, plus `toggleCard`, fire the optional **`onMarkSeen(email)`** action for an unread card the instant it becomes expanded — the auto-expanded newest on thread-open, or an older card the user manually expands — never for a card that stays collapsed. The inbox page wires `onMarkSeen: (email) => setRead(true, email)`. Reply/Forward act on the context message (per-message reply is out of scope); delivery inspection is per-card. Preserves `ExternalSenderBanner` and (per card) `EmailAnnotations`, vote buttons, and the S/MIME badge. Takes a single **`actions: ReadingPaneActions`** facade (candidate 7) grouping all ~21 mutation/intent callbacks instead of passing each individually; the individual callback props remain valid and are the fallback when `actions` is absent (a `$derived` resolution layer prefers `actions.*`, then the prop, then a no-op for the always-rendered buttons). A button is still rendered only when its (resolved) callback is supplied — `onReplyAll`/`onToggleRead`/`onFollowUp`/`onCreateTask`/`onBlockSender`/`onApplyQuickStep`/`onRecall`/`onNotSpam` stay optional. **Read-receipt prompt (Track A privacy):** when an opened message requested a receipt, an `$effect` runs `resolveReceiptAction($lib/mail/readReceipt, policy, requested)` keyed on `email.id` — `always` auto-fires `onReadReceipt(true)`, `ask` shows a consent banner (Send / Don't send) that calls `onReadReceipt(consent)`, `never` does nothing. Props: `readReceiptPolicy` (default `'ask'`), `onReadReceipt(consent)`. The inbox coordinator owns the policy (fetched once from `/user/notification-preferences`) and POSTs the decision to `/auth/me/read-receipt`; the reducer is the hard server-side gate.
-- **Shared-mailbox use-surface (#13, WAVE-5 tail):** workspace = `/inbox?mbx=<delegated mailbox id>`, deep-linkable, back = own mail. `MailSidebar`'s **SHARED MAILBOXES** section (`sharedMailboxes: DelegatedAccount[]`, from `getDelegatedAccounts()`) renders only with ≥1 grant; clicking a row `goto`s the `?mbx=` workspace. **Three redundant context-guard signals** (binding design pin — never fewer): (1) the sidebar's `sj-mail-sidebar__shared-header` block (mailbox name + Shared badge + back-to-my-mail X), (2) the page's persistent `sj-inbox__shared-strip` above the list (name + permission level + a manual Refresh for message changes), (3) the compose From Select preset to the shared address with a caption when From ≠ own. `inbox/+page.svelte`'s `switchContext(mbx)` sets `InboxStore.accountOverride` (threaded as the trailing `acct` arg into every MAIL JMAP call — see client.ts's per-call override above) and collapses the sidebar to the 4 shared views (Inbox/Drafts/Sent/Trash) — personal-only features (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail/Newsletter bundles/Focused-Other) are hidden, not merely disabled. **DANGER STATES:** a read-only grant (no `send_as`/`send_on_behalf`/`full_access`) disables Compose + Reply/Reply-all/Forward + the inline-reply box with a tooltip (`MailSidebar`/`MessageCard`/`ReadingPane`'s `composeDisabled`/`composeDisabledReason` props) — DISABLED, never hidden; a live `ScopeRevoked` for the active shared mailbox purges the list and reading pane via `createInboxSyncAdapter`. The adapter sets `InboxStore.accessRevoked`. If the client misses the frame, a denied manual Refresh sets the same flag. The page then replaces the whole sidebar+list+reading body with a full-pane "access removed" `EmptyState` (never a toast-loop retry) — the only way back is `backToMyMail()` (`goto('/inbox')`). Sent-as-shared lands in the SHARED mailbox's own Sent (sending-mailbox semantics, zero new code); the From Select's send-as vs. on-behalf-of rows and the `send_on_behalf` keeps-`From=own` pin are `ComposeScreen`'s job (see Compose section) — `send.sql` is the hard enforcement (BZ003 on a mismatch), the UI pin only avoids the client ever sending a request the reducer would reject. The [gateway DOX](../server/bins/setjoind/DOX.md) covers delegated account access, method permissions and attachment downloads. e2e: `e2e/shared-mailbox.spec.ts`.
+- **Shared-mailbox use-surface (#13, WAVE-5 tail):** workspace = `/inbox?mbx=<delegated mailbox id>`, deep-linkable, back = own mail. `MailSidebar`'s **mailbox switcher** (`sharedMailboxes: DelegatedAccount[]`, from `getDelegatedAccounts()`) renders only with ≥1 grant; clicking a row `goto`s the `?mbx=` workspace. **Three redundant context-guard signals** (binding design pin — never fewer): (1) the sidebar's `sj-mail-sidebar__shared-header` block (mailbox name + Shared badge + back-to-my-mail X), (2) the page's persistent `sj-inbox__shared-strip` above the list (name + permission level + a manual Refresh for message changes), (3) the compose From Select preset to the shared address with a caption when From ≠ own. `inbox/+page.svelte`'s `switchContext(mbx)` sets `InboxStore.accountOverride` (threaded as the trailing `acct` arg into every MAIL JMAP call — see client.ts's per-call override above) and collapses the sidebar to the 4 shared views (Inbox/Drafts/Sent/Trash) — personal-only features (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail/Newsletter bundles/Focused-Other) are hidden, not merely disabled. **DANGER STATES:** a read-only grant (no `send_as`/`send_on_behalf`/`full_access`) disables Compose + Reply/Reply-all/Forward + the inline-reply box with a tooltip (`MailSidebar`/`MessageCard`/`ReadingPane`'s `composeDisabled`/`composeDisabledReason` props) — DISABLED, never hidden; a live `ScopeRevoked` for the active shared mailbox purges the list and reading pane via `createInboxSyncAdapter`. The adapter sets `InboxStore.accessRevoked`. If the client misses the frame, a denied manual Refresh sets the same flag. The page then replaces the whole sidebar+list+reading body with a full-pane "access removed" `EmptyState` (never a toast-loop retry) — the only way back is `backToMyMail()` (`goto('/inbox')`). Sent-as-shared lands in the SHARED mailbox's own Sent (sending-mailbox semantics, zero new code); the From Select's send-as vs. on-behalf-of rows and the `send_on_behalf` keeps-`From=own` pin are `ComposeScreen`'s job (see Compose section) — `send.sql` is the hard enforcement (BZ003 on a mismatch), the UI pin only avoids the client ever sending a request the reducer would reject. The [gateway DOX](../server/bins/setjoind/DOX.md) covers delegated account access, method permissions and attachment downloads. e2e: `e2e/shared-mailbox.spec.ts`.
 
 **Mail components:**
 
@@ -627,6 +680,24 @@ checks provide no authorization to purge real mail or change release settings.
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
 
+**Sent copy (#987)** — [SentCopyPicker](src/lib/components/mail/SentCopyPicker.svelte)
+uses [per-compose state](src/lib/mail/sentCopy.svelte.ts). Untouched messages
+keep server-managed Sent. Switching sender mailboxes clears the selection.
+Explicit destinations require online verification after staging. Mailbox/get
+can include delegated rows, so check the account, ownership and add rights
+separately. Shared filing requires full access. Destinations are Sent, Inbox,
+Archive and subscribed user tags. Scheduling, including a custom time still
+being chosen, requires the default because the scheduled creation receipt
+identifies a draft. Held and queued messages have no confirmed Sent copy to move.
+
+After immediate acceptance, only the creation receipt's `id` identifies the
+Sent message. Recheck access and patch its two folder memberships with
+online Email/set, preserving other labels. If filing fails, the window
+keeps a copy-only retry past the undo timeout. Closing it or reloading ends
+that in-memory recovery. Undo retires recovery and reopens a draft only on
+`cancelled: true`. No recovery path submits a message. Only a refused Send or
+a new filing failure can focus the picker, and active overlays retain focus.
+
 Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `position: relative` root. Opened by `composeStore` (`src/lib/stores/compose.ts`) on `c` shortcut or compose button. Minimize keeps the editor mounted.
 
 **Multi-compose sessions (QoL #18):** `composeStore` in `compose.ts` is no longer a one-window singleton — it holds `sessions: ComposeSession[]` (each `{id, opts, minimized, subject, recipient, saveError}`). `+layout.svelte` renders ONE `<ComposeScreen session={s}>` per session, **keyed by id**, so every window keeps its OWN live `ComposeStore` + TipTap editor. Minimize CSS-hides the panel (`display:none`) — it is **never unmounted** (that would lose in-flight uploads + unsaved edits). Invariant: **exactly one session maximized** — `open(opts)` minimizes the current + maximizes the new (swap; returns the new id, or `null` at the 3-session cap → `inbox`'s `openComposeInContext` toasts `compose.cap_reached`), `restore(id)` swaps symmetrically. Each ComposeScreen pushes `{subject, recipient, saveError}` to its session via `setMeta` (dedupes to avoid an effect↔store loop). The minimized dock is **`ComposeDock.svelte`** (rendered once in `+layout`): one `<button>` bar per minimized session (subject/recipient truncated, **roving tabindex** + Arrow-key nav, an autosave-error badge when `saveError`, a close X). On the auto-minimize swap, focus moves into the new maximized compose (its own focus effect) and a polite `aria-live` region in `+layout` announces `compose.auto_minimized_announce`. Field ids are per-window (`cmp-{sessionId}-to` etc.) so concurrent windows don't collide. ComposeScreen falls back to `sessions[0]` when rendered without a `session` prop (unit tests). Store spec: `compose.test.ts`; dock spec: `ComposeDock.svelte.test.ts`.
@@ -637,7 +708,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **DLP compose-time policy tip (Feature #8):** a `.dlp-tip` banner below the OOO advisory, driven by `compose.dlpTip` (`fetchDlpCheck`/`debounceDlpCheck`, composeStore.svelte.ts — same recipient-seam `$effect` as mailtips PLUS a subject/bodyText `$effect`, 1s debounce vs mailtips' 500ms since a body payload travels, `POST /auth/me/dlp-check`). This dry-runs the **exact same `dlp_check()` seam send.sql step 5a enforces** (`dlp_evaluate_draft` reducer) — the tip can never disagree with send-time enforcement; pinned by `dlp_evaluate_draft.pg` tests 12-14. `action='block'` → `role="alert"`, `aria-live="assertive"`, never dismissible, and disables Send (extends the existing upload-gate disabled expression + reuses the `send-upload-gate` status slot for the gate copy). `warn`/`quarantine`/`notify_admin` all render at the **warn tier** — `role="status"`, `aria-live="polite"`, dismissible — since only `block` actually refuses to send (quarantine/notify_admin still deliver, with a consequence). Dismissal is scoped to the CURRENT `policyId` (tracked via a plain `lastDlpPolicyId` compared by value, not object identity — `dlpTip` is replaced wholesale on every fetch) so a _different_ policy hit re-surfaces even if the prior one was dismissed. Styles: `--info-bg`/`--info-fg` (warn) vs `--danger-bg`/`--danger-fg` (block) — token-only, mirrors ooo-advisory. The endpoint never returns the regex/matched text, only policy name + action + a coarse `reasonKind` (evasion-oracle guard). Known gap (documented, accepted): attachments are NOT evaluated by this dry-run (v1 non-goal) — send.sql's own attachment-metadata bug fix (real `message_attachments` JSONB via `p_source_message_id`) means an attachment-type/size DLP policy can now block at send with no prior tip; see `reducers/README.md`'s DLP row.
 
-**Draft-content state (`src/lib/stores/composeStore.svelte.ts`):** `ComposeStore` ($state rune class, instantiated **per mount** — NOT a singleton; distinct from the `composeStore` open/minimize/opts writable in `compose.ts`). A6 slice-1 of the ComposeScreen god-component extraction: owns the draft-content group (`fromEmail`/`to`/`cc`/`bcc`/`replyTo`/`subject`/`bodyHtml`/`bodyText`/`categories`/`newCategory`/`attachments`/`signature`/`useSignature`/`signatures`/`selectedSignatureId`/`scheduledAt`/`readReceipt`/`voteOptions`/`voteResponse`/`useVoting`/`priority`/`sensitivity`/`sendTags`/`plainTextOnly`/`smimeEncrypt`/`smimeSign`/`mailboxes`), the `attachmentBytes` derived, and the read-only helpers `parseAddrList`/`getDraftsId`/`getSentId`/`getBodyHTML`/`getBodyText`/`buildMsg`. `resetOwnedState()` is the single draft-state reset used only after successful send, held-state acceptance, or explicit discard; it cancels/revokes attachment resources but deliberately does not own editor DOM, focus, toast/undo timers, menus, window close, identity/signature configuration, or responsive layout. Validation/upload/submission failure never calls it and therefore preserves the draft. **System-folder selection:** `Mailbox/get` intentionally includes delegated tags beside personal tags; personal compose selects the role match without delegated `myRights.maySubmit=true`, while explicit shared compose selects the send-capable delegated match. Picking the first role alone can stage a personal draft under another account and surface `mailboxIds empty`. **Editor seam (arch-A3 echo-loop guard):** the RichTextEditor `content` prop is read once at mount, body writes/reads go imperatively through the editor handle, and the store's body-reading methods take that handle as a **parameter** (`getBodyHTML(editor)` / `getBodyText(editor)` / `buildMsg(editor, userEmail)`) — the store never owns the `bind:this` ref, and there is no reactive content `$effect`. The component instantiates `new ComposeStore()`, binds the template to `compose.*`(Svelte 5 class-field`bind:value`), and keeps everything else (send/draft/GAL/mailtips/attachment-upload/signature-load/UI-toggle logic + all 6 `$effect`s); later slices continue the extraction. Tested in `composeStore.svelte.test.ts` (`buildMsg`payload + address parsing + mailbox lookups +`attachmentBytes` + reset/failure preservation).
+**Draft-content state (`src/lib/stores/composeStore.svelte.ts`):** `ComposeStore` ($state rune class, instantiated **per mount** — NOT a singleton; distinct from the `composeStore` open/minimize/opts writable in `compose.ts`). A6 slice-1 of the ComposeScreen god-component extraction: owns the draft-content group (`fromEmail`/`to`/`cc`/`bcc`/`replyTo`/`subject`/`bodyHtml`/`bodyText`/`categories`/`newCategory`/`attachments`/`signature`/`useSignature`/`signatures`/`selectedSignatureId`/`scheduledAt`/`readReceipt`/`voteOptions`/`voteResponse`/`useVoting`/`priority`/`sensitivity`/`sendTags`/`plainTextOnly`/`encryptionMode`/`smimeSign`/`mailboxes`), the `attachmentBytes` derived, and the read-only helpers `parseAddrList`/`getDraftsId`/`getSentId`/`getBodyHTML`/`getBodyText`/`buildMsg`. `resetOwnedState()` is the single draft-state reset used only after successful send, held-state acceptance, or explicit discard; it cancels/revokes attachment resources but deliberately does not own editor DOM, focus, toast/undo timers, menus, window close, identity/signature configuration, or responsive layout. Validation/upload/submission failure never calls it and therefore preserves the draft. **System-folder selection:** `Mailbox/get` intentionally includes delegated tags beside personal tags; personal compose selects the role match without delegated `myRights.maySubmit=true`, while explicit shared compose selects the send-capable delegated match. Picking the first role alone can stage a personal draft under another account and surface `mailboxIds empty`. **Editor seam (arch-A3 echo-loop guard):** the RichTextEditor `content` prop is read once at mount, body writes/reads go imperatively through the editor handle, and the store's body-reading methods take that handle as a **parameter** (`getBodyHTML(editor)` / `getBodyText(editor)` / `buildMsg(editor, userEmail)`) — the store never owns the `bind:this` ref, and there is no reactive content `$effect`. The component instantiates `new ComposeStore()`, binds the template to `compose.*`(Svelte 5 class-field`bind:value`), and keeps everything else (send/draft/GAL/mailtips/attachment-upload/signature-load/UI-toggle logic + all 6 `$effect`s); later slices continue the extraction. Tested in `composeStore.svelte.test.ts` (`buildMsg`payload + address parsing + mailbox lookups +`attachmentBytes` + reset/failure preservation).
 
 **Draft hydration guard:** `ComposeStore.beginHydration()` returns a per-instance generation plus a fingerprint of draft fields that background discovery does not legitimately change. `applyHydration()` validates and applies the synchronous store portion, then returns an updated ticket that also guards the delayed post-`tick()` editor write. `ComposeScreen.loadDraft` therefore applies a response only while both phases remain current; typing or `resetOwnedState()` makes it inert. `fromEmail` is deliberately outside the generic fingerprint because background mailbox/account discovery may initialize or correct it; only the user-driven `handleFromSelectChange()` calls `invalidateHydration()`. Its failure path uses the same ticket, so an old rejected load cannot publish `draftLoadError` into a newer edit/reset while a current failure still uses the existing banner and preserves the draft. Mailbox/signature background loads are deliberately non-invalidating, and one compose window cannot invalidate another. `ComposeScreen.test.ts` drives delayed `emailGet` against the real TipTap editor and real Svelte `tick`, including background From initialization versus manual From intent, pre-response edits, the store/editor phase boundary, two parallel compose instances, current single application, stale/current failure, failure preservation, and exact-once success/held/discard reset.
 
@@ -645,7 +716,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Message column (left/top):**
 
-- **From-selector**: mono-font `<select>` of the canonical primary email + delegated send-as addresses (`data.delegates`) + send-as aliases (`data.aliases`) from `/auth/me`. A fresh compose always selects `own` and submits the primary `users.email`; every non-primary address is an explicit user choice. The server only returns non-primary aliases on the caller's enabled primary mailbox, and the `send` reducer independently authorizes the chosen From (send.sql §1.5), so the picker cannot offer an alias the personal accountId would reject. On change (and once on a fresh compose, after `loadSignatures`), `pickSignatureForAlias` auto-selects the signature: an exact alias match wins, else the **A1 `default_for` discriminator** picks the role-default — a reply/forward (`composeStore.opts.replyTo` set) prefers `'reply'`/`'both'`, a fresh compose prefers `'new'`/`'both'` — falling back to the legacy `is_default` flag then the auto stub. Skipped when restoring a draft (the saved body is authoritative). The signature menu marks the selected row with `aria-current`. **#13 shared-mailbox rows:** appends a primary `sendAsShared` row plus one row per `sendAsAliases` address when the caller holds `send_as`/`full_access`; each alias token pins both the alias From and that shared `accountId`, so draft/send/Sent-copy use the same mailbox the reducer authorizes. Read-only and send-on-behalf-only accounts receive no alias list. An `onBehalfShared` row remains available only for `send_on_behalf` accounts without direct send-as/full-access. The `<select>` binds an **opaque token** (`own`/`d:<email>`/`a:<email>`/`s:<id>:as`/`s:<id>:alias:<encoded-email>`/`s:<id>:onbehalf`), not `fromEmail` directly. `handleFromSelectChange` resolves the token to `compose.fromEmail` + `compose.sharedAccountId` (null = personal; threaded as the trailing `acct` into every JMAP call `ComposeScreen` makes — mailboxGet/emailGet/emailSet/emailSubmissionSet/emailSubmissionCancel). Opening compose from a shared workspace or a reply/forward on a shared message presets the token via `composeStore.open({accountId, from})`; a caption (`cp-from-caption`, `compose.sendingAsShared`/`compose.sendingOnBehalf`) renders under the row whenever From ≠ own.
+- **From-selector**: mono-font `<select>` of the canonical primary email + delegated send-as addresses (`data.delegates`) + send-as aliases (`data.aliases`) from `/auth/me`. A fresh compose always selects `own` and submits the primary `users.email`; every non-primary address is an explicit user choice. The server only returns non-primary aliases on the caller's enabled primary mailbox, and the `send` reducer independently authorizes the chosen From (send.sql §1.5), so the picker cannot offer an alias the personal accountId would reject. On change (and once on a fresh compose, after `loadSignatures`), `pickSignatureForAlias` auto-selects the signature: an exact alias match wins, else the **A1 `default_for` discriminator** picks the role-default — a reply/forward (`composeStore.opts.replyTo` set) prefers `'reply'`/`'both'`, a fresh compose prefers `'new'`/`'both'` — falling back to the legacy `is_default` flag then the auto stub. Skipped when restoring a draft (the saved body is authoritative). The signature menu marks the selected row with `aria-current`. **#13 shared-mailbox rows:** appends a primary `sendAsShared` row plus one row per `sendAsAliases` address when the caller holds `send_as`/`full_access`; each alias token pins both the alias From and that shared `accountId`, so draft/send/Sent-copy use the same mailbox the reducer authorizes. Read-only and send-on-behalf-only accounts receive no alias list. An `onBehalfShared` row remains available only for `send_on_behalf` accounts without direct send-as/full-access. The `<select>` binds an **opaque token** (`own`/`d:<email>`/`a:<email>`/`s:<id>:as`/`s:<id>:alias:<encoded-email>`/`s:<id>:onbehalf`), not `fromEmail` directly. `handleFromSelectChange` resolves the token to `compose.fromEmail` + `compose.sharedAccountId` (null = personal; threaded as the trailing `acct` into every JMAP call `ComposeScreen` makes — mailboxGet/emailGet/emailSet/emailSubmissionSet/emailSubmissionCancel). Opening compose from a shared workspace or a reply/forward on a shared message presets the token via `composeStore.open({accountId, from})`; the live caption (`cp-from-caption`) identifies the sender and mailbox, with `compose.sendingAsShared`/`compose.sendingOnBehalf` for shared grants.
 - **To/Cc/Bcc**: free-text `<input>` with GAL autocomplete (debounced 200ms, `galSearch`), wired as an ARIA combobox (`role="combobox"`, `aria-expanded`/`-controls`/`-activedescendant`; dropdown `role="listbox"`/`option`) with ArrowUp/Down + Enter + Escape keyboard selection. Cc/Bcc revealed via inline text-accent buttons. **A4 merged suggestions:** the same dropdown renders, ahead of GAL results, (1) matching **personal contact groups** (`loadGroups` on open; picking one calls `expandGroup` and appends every member — Outlook "send to group") and (2) **cached past recipients** (`suggestRecipients` from `contactRanking`, instant/localStorage), each with a per-row **X** (`removeRecipient`, `aria-label` `compose.removeRecipient`). Keyboard nav indexes the flat merged list (groups → cache → GAL). `recordSend(email, name)` runs for every recipient on send.
 - **Subject**: `<input>` with 998-char max, bold weight.
 - **TipTap rich text editor** (`RichTextEditor.svelte` + `RichTextEditorToolbar.svelte`): bold/italic/underline/lists/links + **inline image** (TipTap `Image`, URL-only, `allowBase64:false`; toolbar opens an image-URL dialog mirroring the link dialog) + **table** (TipTap `TableKit` from `@tiptap/extension-table`, `3.26` line, configured `table:{resizable:true}` — `resizable` lives under `table:`, not top-level; toolbar has an insert-table rows×cols dialog cloned from the image dialog + contextual add-row/delete-row/add-column/delete-column/delete-table `IconButton`s shown only when `editor.isActive('table')`; table tags/attrs already sanitizer-allowlisted, so no `sanitize.ts` change; editor-only gridline CSS in `RichTextEditor.svelte`, inline per-cell borders for received-mail parity deliberately skipped) + **font family / size / text color** (TipTap `TextStyle`/`Color`/`FontFamily`/`FontSize`, all bundled in `@tiptap/extension-text-style` on the 3.26 line; toolbar `Font`/`Size` selects + `<input type=color>`). Imperative methods `insertImage(src,alt)`, `setFontFamily(family)`, `setTextColor(color)` (A1).
@@ -685,7 +756,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 - **Delivery**: `Select` "Send now"/"Custom…"; selecting "Custom…" reveals an inline M1 `DateTimePicker` that writes `scheduledAt`. `Switch` read receipt.
 - **Meeting**: `Switch` "Include meeting invite" → date/time/duration selects for iTIP/iMIP booking.
 - **Tag on send**: top-level tag chips (multi-select, outline treatment); wired to B3 `onSuccessUpdateEmail` in submission.
-- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Sensitivity select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled Go-side in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the Go handler runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. A second `cp-smime-hint` shows when Encrypt is on and `encryptNoCertRecipients` is non-empty (populated by the future recipient cert-presence API; the send-time check is the authoritative gate).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
+- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled by the gateway in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the gateway runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. See [protected and encrypted mail](#protected-and-encrypted-mail-1022).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
 - **Attachment reminder** (A1): on Send, `mentionsAttachment(subject, body, locale)` (`$lib/utils/attachmentReminder.ts`) scans subject+body (EN/ZH/DE keyword sets, URLs stripped to avoid `…/attachments/…` false positives); with zero attachments it warns once (sets `error`) and a second Send goes through. Re-armed whenever the attachment set changes.
 - **Assist panel** (gated on `effectiveCaps.features.assist`): 4 action buttons (Draft it/Polish/Translate/Shorten) → `POST /assist/complete` (B4); result writes into TipTap body.
 
@@ -693,7 +764,85 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Minimize** places a session in `ComposeDock`. Selecting its title restores only that session through `composeStore.restore(id)`.
 
-**Reply/forward:** Reply context loaded from `emailGet`; prepopulates To/subject/body with quoted content. Forward prepopulates body + attachments.
+**Reply/forward.** Reply context comes from `emailGet`. The inbox seeds an advisory forward with the subject and preview. See [mail sensitivity](#mail-sensitivity) for restrictions on reuse.
+
+#### Mail sensitivity
+
+The Delivery picker uses [mail sensitivity policy](src/lib/mail/sensitivity.ts).
+Normal leaves the wire field unset. Personal, Private and Confidential use
+the existing advisory `sensitivity` field and restrict no actions.
+Requesting restrictions keeps a refused selection in that editor and its
+identity-fenced local recovery snapshot. Webmail has no recipient grants or
+protected submission transport. It treats To, Cc and Bcc grants as unknown
+and blocks draft writes, scheduling and sending until explicit reselection.
+The request never enters an ordinary JMAP payload or offline queue.
+
+The reader accepts optional structured `Email.sensitivityPolicy` metadata.
+No current server integration supplies or enforces this policy. Unreadable
+policy metadata blocks all three actions. Per-message controls cover
+forwarding and resend, attachment and raw downloads, and printing. The
+forward shortcut checks the selected message. Combine restrictions across
+selected, thread and list projections of the source ID, including replies
+from nudges. Advisory labels follow inline and full replies, forwards and resends.
+
+Any enforceable policy prevents resend and automatic quoting. Withhold
+Quick Steps because a macro can forward mail and change after loading.
+When forwarding itself is blocked, refuse the action. If other restrictions
+apply, open a refused forward without the original preview. Revoking raw
+download access clears cached content and cancels pending reads.
+These local controls provide no DRM, Purview or OME
+guarantees and cannot protect copies outside webmail.
+
+#### Protected and encrypted mail (#1022)
+
+[Protected mail](src/lib/mail/protectedMail.ts) distinguishes standard delivery
+(no message encryption), signed mail and hosted S/MIME encryption. Webmail
+offers no OpenPGP, OME or Purview protection. S/MIME does not grant usage
+rights or satisfy a restricted sensitivity request. Real Outlook Classic
+and OME/Purview interoperability remains pending in U15 (#1060).
+
+Compose checks the dates in the existing identity certificate list before
+staging. Missing, invalid and expired certificates block encrypted sending.
+Only the gateway can confirm address matches, key usage, revocation, recipient
+coverage and journal requirements. Online submission stages the original
+content on the server and requests `encryptSMIME: true`. Failures keep the
+editor and never retry as standard mail. The mode follows From changes,
+Undo and owner-bound session recovery. Ordinary draft saves and offline
+queueing cannot preserve this guarantee and are disabled while requested.
+Earlier saved drafts and local recovery text have no encryption guarantee.
+
+On encrypted mail, only a full, account-confirmed `Email/get` with successful
+hosted decryption can supply text, subject, signer and attachment details.
+Full reads request `bodyText`, `blobId` and signer metadata. The sealed
+message omits the ciphertext blob ID. Partial reads retain the encryption
+type but discard decryption outcomes so they cannot override a full read.
+The reader checks the message ID, live login and mailbox on access. Switching
+workspaces or ending the login revokes access even on return to the same ID.
+Recipient headers confer no rights. Lists, highlights, offline metadata and
+prefetch omit protected content. Ignore residual HTML and inline images.
+Locked cards explain the refusal and withhold previews, downloads, raw source
+and print. Existing sensitivity restrictions still apply after decryption.
+Webmail withholds Assist, Quick Steps, reply, forward and resend on encrypted
+messages to avoid copying cleartext into other workflows. These controls
+cannot recall copies already downloaded or printed.
+
+#### Organization templates
+
+The U02 candidate is off by default. Only builds with `VITE_ORG_MAIL_TEMPLATES=true`
+show the picker to members with explicit Mail access in an editable compose window.
+`stores/organizationTemplates.ts` owns the read-only, localized catalog packaged
+with webmail. The signature uses the session's organization name as plain text.
+Personal Quick Parts remain separate. There is no organization publishing API.
+
+The Options button opens `OrganizationTemplatePicker.svelte` in the shared Dialog.
+Previewing either format leaves the draft alone. `sanitizeTemplateFragment` parses
+inert content, discards supplied styles and resource attributes, and replaces
+images with alt text. `mail/organizationTemplates.ts` applies a local font from
+the allowlist and derives the preview, heading and accessibility hints from the
+editor document. Insert prepends the same blocks before existing text or a reply
+quote. The signature is part of those blocks. Subsequent edits regenerate the
+plain part from live text blocks and hard breaks. Plain text only omits the HTML
+part. Verify with `organizationTemplates.test.ts` and `ComposeScreen.test.ts`.
 
 ---
 
@@ -771,6 +920,22 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
 
+#### Personal contacts and calendar sync (#1016)
+
+The [pure planner](src/lib/contacts/pimClientSyncContract.ts) and
+[synthetic cases](src/lib/contacts/pimClientSyncContract.test.ts) cover one
+existing personal resource. Loss of approval or a change of account, device
+or login requires discarding the old replica. An unconfirmed base sync token
+blocks reads and writes. CTag drift calls for a collection refresh. Competing
+edits require review, writes require a strong matching ETag and confirmed
+deletions block replay. Only collection sync may advance the cursor.
+
+The sample fields cover up to 128 group IDs, UTC instants with a named zone,
+counted repeats (366 occurrences, interval 1–30, five nominal years maximum)
+and a reminder up to one day before start. These are synthetic bounds.
+Live DAV integration, UI, persistent device wipe, revocation enforcement
+and isolated Outlook Classic and native client comparisons remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
@@ -803,6 +968,19 @@ A fresh list summary can withdraw one list and restore another together.
 - **Container-responsive**: extracts to `<TasksApp>` for split-view slot (M6).
 - **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: available within the existing Tasks route. The service enforces current membership and role for each operation. `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update; a failed status change rolls back and is announced once by its `role="alert"` banner, no toast). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List creation and rename use a focused `Dialog`. A separate list deletion dialog confirms revoking members' access and returning tasks to personal lists. `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). The Tasks SyncCoordinator refresh handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
 
+#### Native My Day planner (U07, #1020)
+
+`src/lib/tasks/myDayPlanner.ts` is a pure, in-memory model with synthetic cases in
+`myDayPlanner.test.ts`. Frozen snapshots hold ordered task IDs for one account.
+Moving or removing an ID leaves the source task intact. Completion updates its
+synthetic source status. The first action or explicit rollover on a later day
+in the supplied time zone carries open members forward in order. Foreign
+accounts and earlier days cannot change the snapshot.
+
+The model needs no cloud connection. Live server writes, UI and device
+persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
+are pending. No Microsoft To Do sync is implemented or claimed.
+
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
@@ -815,11 +993,23 @@ keep a way back to the tree. See the [directory tests](src/routes/directory/dire
 - Standalone directory browser; org-chart + member list view of the company directory.
 - Uses `DirectorySidebar` + `DirectoryMemberList` components and `src/lib/stores/directory.ts`.
 
+#### Outlook Classic directory and delegation (#1057)
+
+`src/lib/mail/classicDirectoryContract.ts` is a pure model for synthetic
+fixtures. Select visible GAL matches by mailbox ID within the organization.
+Check the actor, login and grant revision on each use. Revocation and
+regrant must advance the revision. Mailbox read, send as, send on behalf,
+calendar management and calendar visibility are separate. Free/busy exposes
+only merged intervals from complete windows of expanded occurrences.
+Live server enforcement, UI wiring and approved Windows Outlook Classic
+device checks remain pending, including recipient identities, room and
+recurrence behavior, and rejection of old sessions.
+
 ---
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
 
-- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once in the authenticated shell** (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A permanently mounted polite `role="status"` region announces the first non-empty load once and later only new `${id}:${firedAt ?? fireAt}` reminder keys (a snoozed reminder that re-fires announces again); same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
+- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. It announces the first non-empty load once and later only new `${id}:${firedAt ?? fireAt}` reminder keys (a snoozed reminder that re-fires announces again); same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
 ---
 
@@ -848,7 +1038,7 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
 - **Upload**: `$lib/drive/upload.ts` — `splitManifest` hashes a file in ≤4 MiB chunks (per-chunk: one-shot `crypto.subtle.digest`; whole-file: incremental `@noble/hashes/sha2.js` `sha256.create()`, since `crypto.subtle` cannot stream and a 6 GiB file can never be buffered whole — spec §12-2, Locked resolution R6). `uploadFile` is the idempotent HEAD-then-PUT loop (a chunk that already exists — I-4 proof-of-possession — is skipped) followed by `putVersion`. `$lib/drive/uploadOrchestrator.svelte.ts` (arch-hardening C7, singleton `uploadOrchestrator`) is the single owner of upload-tray bookkeeping (push a progress entry, wire `uploadFile`'s `onProgress`, settle the entry to done/error, map the error via `driveErrorMessage`) that 2 of `DriveApp`'s 5 `uploadFile` call sites each re-implemented near-identically; the other 3 (restore-as-of-version, save-as-branch, restore-as-new-version) never pushed a tray entry and stay direct `uploadFile` calls. `$lib/drive/versionSave.svelte.ts` (arch-hardening C7, `VersionSaveFlow`) is the version-save state machine `DriveApp` used to own inline: the gxp change-note gate (spec §2.1) and the BZ149 save-as-branch offer share one shape (intercept save → collect input via a prompt → resume) so they're one unit; `DriveApp` keeps only the dialog markup + the getters/callbacks for its own concerns.
 - **Version manifest contract:** every chunk reaches `putVersion` as lossless `{sha256,size}` data. The reducer validates the size sum and fixed-size boundaries; the typed API and `upload.test.ts` guard prevent browser uploads from silently dropping `size` and turning every non-empty upload into BZ141/HTTP 422.
 - **Watches**: `$lib/drive/watches.svelte.ts` (arch-hardening C7, singleton `driveWatches`) is the single reactive cache of the caller's own change-subscriptions (§5.6) — replaces `DriveApp`/`VersionDrawer`/`SubscriptionsSheet` each running a private `api.listWatches()` fetch into its own local cache, which meant toggling a watch in one (e.g. the VersionDrawer bell) never updated the other two until their own next mount/open.
-- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload error in the `aria-live="polite"` banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
+- Tests: `src/routes/drive.test.ts` (space-list ordering + badge, tree a11y, version-drawer conflict badge, quota-bar `aria-valuenow`, BZ148 upload alert outside the persistent polite banner, pending storage lock notice in the banner), `src/lib/components/drive/MembersSheet.test.ts` (self-fetch, employee search/select/grant/reload, existing-member filtering, short-query floor, stale-response suppression, search error, close/reopen + space-switch reset, revoke/leave), `src/lib/stores/directory.test.ts` (current-account sentinel resolution, explicit-account preservation, missing-primary failure), `src/lib/drive/upload.test.ts` (chunk-split math, per-chunk/whole-file hash correctness, 0-byte file), `src/lib/i18n/drive-keys.test.ts` (en/de/zh key-parity + source-scan completeness gate).
 - **P2 — the shared sync engine + desktop sync-status UI.** `src/lib/drive/sync/` (`types.ts`/`names.ts`/`schema.ts`/`protocol.ts`/`engine.ts`) is a **pure, adapter-pure TS package** consumed by BOTH this webmail's vitest suite (the only place it's exercised in-browser-toolchain) AND the Electron desktop shell's main process (`clients/desktop/electron/src/drive/`, five `../` up, `.js`-suffixed relative imports so both the Vite and esbuild toolchains resolve the same source) — zero Svelte/SvelteKit/Node/Electron imports anywhere in the directory; the only mode-varying seam is the `ContentStore`/`MirrorContentStore` interface FolderMirror (desktop) implements — **P3's `VaultStore` (`sync/vaultstore.ts`) is the second implementation**, see below. `src/lib/drive/mirrorBridge.svelte.ts` — a runes store over `window.setjoinNative.driveMirror` (absent on a plain browser/mobile shell; degrades via its own `DRIVE_MIRROR_VERSION` check, same pattern as `vault`/`VAULT_VERSION`), polling `status()` and owning the auth handoff: mints a drive-scoped bearer token via `POST /api/drive/native-token` (the SPA's own cookie session) and hands it to the Electron main process via `driveMirror.refreshToken` — once at startup and again whenever any space reports `'auth-expired'`. `SyncStatusPill.svelte` (icon+text badge, `aria-live="polite"`, mounted in `DriveApp.svelte`'s toolbar) + `SelectiveSyncSheet.svelte` (per-space mirror toggle, top-level-folder excludes, issue ledger, pause/resume/resync/open-folder — built on the existing `Dialog` primitive, the `MembersSheet.svelte` precedent). i18n: `drive.sync.*` flat keys, en/de/zh, same commit as the UI (per this repo's i18n-in-commit rule). Known gap: no nested `role="tree"` sub-folder exclude picker yet (top-level folders only — the server-side exclude match already prefix-matches, so this stays correct when a deeper picker lands). **Windows root selection/preflight (candidate, #1000, not wired into `MirrorService`):** `src/lib/drive/sync/rootSelection.ts` + `rootSelection.test.ts` add a pure, adapter-free policy over one native observation + epoch-consistent visibility snapshot: canonical `(serverOrigin, accountId, spaceId, rootObject)` binding with an identity-derived `rootDirectoryName` and on-disk `.setjoin-sync-root.json` marker, foreign sync-marker / known-root nesting / same-path identity+manager conflict refusal (blocked decisions preserve existing data), explicit-`download`-only allowlist (missing capabilities, traverse-only, deleted, contentless and unsafe-name files excluded with a ledger), and `requiredBytes`/shortfall/affected-file reporting. Reserved sync-control names (the marker and foreign sync markers) are excluded from remote materialization at every path segment (root and nested) so the allowlist cannot poison the next preflight or materialize a nested marker, malformed observations fail closed, and an overflowing byte total is unconfirmed instead of a zero shortfall. The policy never touches disk; a blocked decision returns no marker and no allowlist. Wiring still needs marker-write-after-ok, watcher/mirror ignore handling for the marker, the persisted root registry + other sync-root observations, and per-pass enforcement before enabling.
 - **Drive ACL/access-governance UI and sync (V184–V193).** `NodeAccessDrawer.svelte` self-fetches the exact access projection and is the only grant/inheritance/request interaction owner; presets remain bounded and every mutation is epoch-fenced. `DriveQuickView.svelte`/`SpaceList` expose Shared with me, Shares, and Requests as virtual views without inventing folders. The UI distinguishes path-only ancestors, configured/inherited sources, request-only state, stale impact, and disabled governance in en/de/zh. `sync/engine.ts` keeps content cursor, opaque invalidation cursor, and ACL epoch separate; it consumes revocation first, runs an epoch-consistent full visibility snapshot on unknown/pruned cursors, and removes unauthorized mirror/vault bytes before exposure. `SelectiveSyncSheet` reports quarantine/full-reconcile state. Unit, contract, Electron fake-server, and `drive-acl.visual.spec.ts` pixel tests pin desktop/mobile, light/dark, keyboard, and mismatch behavior.
 - **Drive ACL mutation recovery.** Grant/request wrappers send the same UUID in
@@ -856,6 +1046,32 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
   revoke retain explicit user intent after refreshing exact access; inheritance
   refreshes access and re-runs the bounded impact preview before confirmation.
 - **P3 — the secure-vault ContentStore + in-app viewer (ARCH-017).** `sync/vaultstore.ts`'s `VaultStore` implements `ContentStore` (not the desktop-only `MirrorContentStore`) over `window.setjoinNative.drive` (the offline-core byte plane) + the generic `db` bridge: `fetchChunk`/`pushChunk`/`hasChunk` are thin native calls (a `tls:`-prefixed rejection is re-thrown as `DriveTlsError`, grill G's last hop before a localized hint); `putLocal` fetches only missing chunks (idempotent) and records a `dc_manifests` row (TS-owned metadata — Rust owns only `dc_chunks` bytes, never a raw `DELETE` from here); `pin`/`unpin`/`enforceQuota` implement pin-exempt LRU eviction against the space's device-side `vault_quota_mb` (distinct from the server's `quota_bytes`), evicting via `drive.deleteChunks` — never a direct SQL delete of chunk rows. `sync/nativeToken.ts`'s `getNativeToken()` mints/caches (re-mints ~60s before expiry) the same `POST /api/drive/native-token` bearer P2's `mirrorBridge` mints, via `nativeToken.ts`'s cache, never a second auth path. `src/lib/drive/opener.svelte.ts` is the spec §8.1 `SecureOpener` R4 seam — ONE v1 impl (`inAppRenderer`): reactive state (no imperative "mount a component" convention exists in this codebase — every dialog/sheet here is state-driven from its host), so `DriveApp.svelte` watches `inAppRenderer.current` and renders `SecureViewer.svelte` against it. `SecureViewer.svelte` (`src/lib/components/drive/`) dispatches by content-type: image → RAM-blob `<img>`; SVG **never** via `<img>` (routes through `sanitize.ts` + a `sandbox=""` `srcdoc` iframe instead, reusing `MessageCard.svelte`'s precedent — SVG can carry script/`foreignObject`); pdf / a `ready` office rendition → `<embed type="application/pdf">` (the browser's own PDF viewer — native feature over a pdf.js dependency); html/eml → the same sandboxed iframe; text → escaped `<pre>`; AV → a RAM blob, or (vault-mode AV, or any content over the 512 MiB RAM cap) the native loopback ticket URL (`http://127.0.0.1:<port>/t/<hex>` from `drive.serveStart`/`serveGrant`, revoked on close) — no plaintext temp file either way. Office renditions always re-ask the server (`GET /api/drive/versions/{id}/preview`, parsing a 404 problem's `detail` for the live `status=` word) rather than trusting the viewer's snapshotted `previewStatus` prop, since `getPreview` (Go) is the single source of truth and also owns the lazy `'none'→'pending'` flip. Currently only `{kind:'online'}` sources are wired from the UI (`VaultStore`'s `{kind:'vault'}` path is exercised at the unit level only — no "pin for offline" action exists yet to populate the vault from this screen). i18n: `drive.viewer.*` + `drive.version.view`, en/de/zh. CSP: the gateway header, the SvelteKit meta CSP, and Electron's `SESSION_CSP` all carry the `media-src http://127.0.0.1:*` / `connect-src`+`img-src blob:` / **`object-src 'self' blob:`** delta the viewer needs (`mailserver/internal/middleware/security.go`, `svelte.config.js`, `clients/desktop/electron/src/security/session-lockdown.ts`) — script-src is untouched everywhere. **object-src is the pdf/office `<embed>`'s own gate** (not img-src/media-src — `<object>`/`<embed>`/`<applet>` resource loading is object-src's job specifically), so a bare `'none'` there silently blanked every ready pdf/office preview with no error (B5, 2026-07-11 codebase review, fixed). Tests: `sync/vaultstore.test.ts` (node:sqlite-backed, real SQL), `sync/nativeToken.test.ts`, `components/drive/SecureViewer.test.ts`, `e2e/drive-secure.spec.ts` (I-11(b): blob/loopback-only render + the server secure gate + G3 view-audit dedupe — I-11(a) no-plaintext-on-disk is the Rust marker-scan gate in `offline-core/tests/drive_test.rs`, I-11(c) downloadURL-never-invoked is the Electron `session-lockdown.test.ts` spy).
+
+#### Share link audience and reissue (#1001)
+
+`src/lib/drive/shareAudience.ts` and `shareAudience.test.ts` are a pure model
+with synthetic fixtures for one node and link. Owner, direct, inherited and
+link paths keep separate limits. Each link action checks the current revision,
+verified member or external identity, expiry and permissions. Reissue must fit
+both the previous link and the owner's current rights. Reissue and revocation
+invalidate the old revision. Stale reads return no audience.
+
+Live UI and service wiring, authoritative access checks on every request and
+isolated OneDrive comparison remain pending. Revocation cannot recall plaintext
+copies already downloaded.
+
+#### Drive discovery views (#1002, synthetic only)
+
+`src/lib/drive/discoveryViews.ts` projects Recent, Shared with me, Shares,
+Favorites and scoped name search from candidate IDs and a fresh account-bound
+lookup on each read. Rows, totals and suggestions use the same visible nodes.
+The current parent supports return navigation. Thumbnails and previews both
+require preview access to a file with a current version. Reset pagination on
+scope or ordering changes and replace earlier pages when `restarted` is true.
+
+`discoveryViews.test.ts` uses synthetic inputs. Live data, UI invalidation on
+revocation, server checks at open time and isolated OneDrive comparison remain
+pending. The projection cannot recall downloaded plaintext copies.
 
 ### Office editor entry points
 
@@ -867,21 +1083,254 @@ conflict branches and replays separately. A timeout or an unknown commit
 outcome triggers a refresh without resubmitting the change. Keep these
 behaviors covered by DriveApp, VersionDrawer, CompareView and versionSave tests.
 
-In Drive, activate the file button to enter version history. The inline
-drawer focuses the file heading. Overlay drawers and nested prompts use the
-shared focus stack. Escape dismisses the innermost field or prompt first.
-Closing version history returns focus to the file button. Keep that keyed
-button mounted during version and label refreshes.
+In Drive, Enter or Space on a file opens version history. The inline drawer
+focuses the file heading. Overlay drawers and nested prompts use the shared
+focus stack. Tab and Shift+Tab reach the editor choices, save actions and
+version controls. Check out and Check in share one button to preserve focus.
+Escape dismisses the innermost field or prompt first. Cancelling a change
+note or branch prompt returns to Save. A refused launch leaves the editor
+button available for retry. Closing history returns to the keyed file
+button, or to Search or Back when the original result has disappeared.
+If session expiry or lost file or folder access removes the row, dismiss
+pending save prompts before focusing the alert's Close button. Keep the
+file button mounted during version and label refreshes.
 
-Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file
-and whether editing opens a tab or a desktop app. Provider discovery and
-launch still depend on existing grants. The drawer announces Drive version
-saves and submitted change notes politely, and failures and conflicts
-assertively. The upload tray handles errors after the author leaves the
-file. Typing stays quiet. External editor saves and document comments
-are outside the current handoff API. OfficeEntry.test.ts covers the three
-Drive paths separately. Native editor and OS screen-reader comparison
-requires a separate isolated run for each family.
+Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file,
+the web or desktop destination and applicable restrictions. Provider discovery
+and launch still depend on existing grants. Keep focus outlines visible in
+forced colors and wrap actions and scroll short dialogs at high zoom.
+The drawer announces save receipts, recoverable conflicts and label changes
+politely. Label feedback stays out of the Save button's description.
+Blocking refusals and failures use an alert linked to the affected control.
+Typing and save progress stay quiet. Drive announces closure of its editing
+options after the drawer unmounts. The upload tray handles errors after the
+author leaves. The handoff API cannot observe external editor closure,
+external saves or document comments.
+
+`OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
+with mocked handoffs. Cross-family parity verification with native Windows
+Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
+pending for Word, Excel and PowerPoint (#1064).
+
+### Collaborative file conflicts (F13, #1120)
+
+[`collabLockConflict.ts`](src/lib/drive/collabLockConflict.ts) is a pure
+[synthetic model](src/lib/drive/collabLockConflict.test.ts) for DOCX, XLSX
+and PPTX. Desktop and cloud edits require a current base, an allowed editor,
+edit access and a confirmed checkout for this user, session and ref. Expiry
+allows a reclaim request. A stale base or lost checkout leaves the draft
+with its caller. Explicit Save As requires separate permission and plans a
+create-only sibling linked to the source, base, observed head and draft.
+Revocation blocks writes. Downloaded plaintext remains outside remote control.
+
+Live editor and Drive wiring, server-confirmed session and lock generations,
+atomic save checks, durable copy history and isolated OneDrive/Office
+comparison remain pending. The model neither stores edits nor changes rollout.
+
+### Legacy macro and add-in inventory (#1007)
+
+[`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
+synthetic descriptions of macros, VBA modules, XLM, Office Scripts, COM, VSTO,
+Office.js, connectors and workflows with separate static reviews. Supply
+plain data and record automatic triggers in `events`. A denial blocks the
+item. Missing evidence, approval, capabilities or an exact sample match
+leaves review pending. A reviewed null action means no native equivalent.
+Events, permissions, external dependencies or side effects require separate
+approval before a mapped workflow can be a native rebuild candidate.
+
+The [synthetic tests](src/lib/extensions/macroInventory.test.ts) cover these
+decisions and English, Chinese and German summaries. Retaining originals
+inactive is a recommendation. Original compatibility remains unverified.
+The pure model opens no files, loads no add-ins and executes or migrates
+nothing. Live inventory, approval and UI wiring and host validation remain pending.
+
+### Windows COM/VSTO boundary (#1051)
+
+[`comVstoBoundary.ts`](src/lib/extensions/comVstoBoundary.ts) compares synthetic
+metadata with an independent review and an isolated Windows Office profile.
+Only an exact approved sample with trusted signature evidence, scoped permissions,
+matching Office build, process bitness, dependencies, user registration and a
+restore point can be a trial candidate. Browser and Electron always refuse
+native loading and execution. Ribbon commands and task panes are possible web
+replacements. They provide no evidence of original compatibility.
+
+The [pure tests](src/lib/extensions/comVstoBoundary.test.ts) cover refusal and
+exit decisions. Exit records describe required cleanup without performing it.
+Rollout remains off. Live inventory, signature and approval checks, UI wiring,
+isolated Office comparison and verified restoration remain pending. Production
+Office stays untouched.
+
+### Scripts, cloud connectors and Python in Excel (#1052)
+
+[`assessScriptsConnectors`](src/lib/extensions/scriptsConnectorsAssessment.ts)
+is a pure assessment of synthetic metadata. Only a workbook-only Office Script
+rewrite without secrets or egress is a local candidate. Cloud paths require
+a matching script service, connector provider or Python compute service,
+isolated processing of selected inputs and separate transfer approval. Other
+paths are unsupported. For authorized samples the model compares redacted
+trigger, input, output, return type, retry, offline, replay and revocation
+labels for the same operation. Missing evidence,
+uncertain reproducibility or an unavailable required service keeps review
+pending. Differences, denials and revocations block it.
+
+[Synthetic tests](src/lib/extensions/scriptsConnectorsAssessment.test.ts) cover
+these rules and English, Chinese and German summaries. Keep the original tool.
+Nothing runs, uploads a workbook or requests system access. Live UI, approval
+and service wiring and authorized comparisons with originals remain pending.
+
+### Office.js add-in inspection and revocation (#1124)
+
+[`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
+`office-js` manifest for Word, Excel, PowerPoint or Outlook. The trusted shell
+supplies the active host and exact build plus a matrix of verified capabilities.
+Unknown builds stay blocked. Requirement set versions are numeric minima.
+Commands, task panes, permissions and lifecycle hooks must match declared IDs.
+A partial match reports each gap with an English, Chinese or German reason label
+and cannot open any entry. Inspection preserves the original HTTPS source and
+version. It neither loads code nor substitutes a local plugin.
+
+Keep the host controller in the trusted shell. Approval requires the current
+review object, tenant, account and exact permission grants. Bind entry cleanup
+and pending lifecycle work to their abort signals. Call `changeIdentity` on
+account or tenant changes and pass `null` on sign-out. These changes and
+uninstall retire the instance. Revocation and manifest replacement synchronously
+invalidate the session and require fresh approval, even for a version-only
+change. A rejected replacement leaves the instance closed. The gateway still
+enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
+use synthetic profiles and make no claim of live Office.js availability.
+
+### Outlook mailbox actions (#1156)
+
+[`officeJsOutlook.ts`](src/lib/extensions/officeJsOutlook.ts) is a pure model
+for one approved Outlook add-in and item revision. The trusted shell supplies
+the exact build, verified mailbox service, APIs, mailbox kind and effective
+grants. Read, compose, attachment access, delegated or shared use and
+`OnMessageSend` require separate grants. Missing evidence blocks the action.
+Call `changeContext` on sender, item, mailbox or login changes (`null` on
+sign-out) and `revoke` on permission loss. Bind work to the abort signal and
+check `finish` against the current context before using a result. Send review
+cancels pending edits and accepts one explicit verdict. No mail is sent.
+
+[Tests](src/lib/extensions/officeJsOutlook.test.ts) use synthetic inputs only.
+Rollout stays off. Live host and gateway wiring, event delivery and comparison
+with an approved original add-in in isolated Outlook Classic remain pending.
+
+### Office.js document operations (#1155)
+
+[`officeJsDocSheet.ts`](src/lib/extensions/officeJsDocSheet.ts) binds one
+approved review and one document object to exactly one of `ReadDocument`,
+`WriteDocument` or `ReadWriteDocument`. The trusted shell opens entries with
+an authoritative snapshot. Word supports range text, Excel a zero-based
+rectangle of literal scalar values, and PowerPoint slide shape text. Only
+readers can read content or subscribe to `selected` and `changed` events.
+Only a matching save receipt with a newer revision publishes a change.
+Failed, conflicting or uncertain saves require reopening on fresh state.
+Closing or revoking an entry aborts pending work and clears listeners
+synchronously. The host must enforce authorization, atomic revision checks
+and durable request deduplication across approvals and terminals.
+
+[Synthetic tests](src/lib/extensions/officeJsDocSheet.test.ts) cover the
+adapter. No live bridge or rollout is enabled. Original add-in verification
+remains pending separately for Word, Excel and PowerPoint. Record each
+package digest and version, host builds, role, locale, selection, event order,
+saved and reopened values, failures and permission changes independently.
+
+### VSTO runtime and events (#1126)
+
+[`vstoAddinBoundary.ts`](src/lib/extensions/vstoAddinBoundary.ts) is a pure
+TypeScript model for one synthetic document run. The trusted shell supplies
+the approved package ID, version and digest, both manifest checks, signature
+and publisher trust, and the isolated managed Windows Office profile. Exact
+Office, CLR and VSTO runtime versions, event support and capability grants
+gate startup. Dispatch the reviewed sequence by position and name. Bind work
+to its abort signal and revoke on policy changes. Teardown retires the session
+before abort listeners run. Record uninstall recovery separately.
+
+[Synthetic tests](src/lib/extensions/vstoAddinBoundary.test.ts) load no plugin.
+Live server, UI and device integration and comparison with an approved original
+on isolated Windows Office remain pending. COM, Office.js and rewrites cannot
+establish VSTO parity. Rollout stays off.
+
+### Original COM add-in boundary (#1125)
+
+[`inspectComAddinBoundary`](src/lib/extensions/comAddinBoundary.ts) compares
+redacted synthetic traces for one command, from discovery and load through
+object calls, ordered events, release and unload. It checks the original
+package, signer, Office bitness, isolation and per-member grants against
+supplied evidence. Browser and Electron hosts are blocked. A crash or denial
+stops comparison at that step and preserves the observed session state.
+Office.js mappings describe separate web capabilities only.
+
+The [pure tests](src/lib/extensions/comAddinBoundary.test.ts) exercise fixture
+policy and trace differences. No code loads a plugin or verifies a signature.
+Native compatibility remains unverified. Live server policy, UI and device
+wiring and comparison with the approved original in isolated Windows Office
+remain pending.
+
+### Self-hosted extension approval (#1050)
+
+[`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
+in-memory model for the trusted shell. Each frozen review binds organization,
+account, extension ID, HTTPS source, host, version and requested permissions.
+Admins select scopes for reading or editing documents and sending content.
+Users can consent only within that selection. Manifest replacement invalidates
+both decisions. Organization denial persists until a new admin decision.
+
+Bind work to its scope's abort signal. Revocation removes access before abort
+listeners run. Call `changeIdentity` on organization or account changes and
+pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/extensionApproval.test.ts)
+use synthetic inputs only. Rollout remains off. Live policy and identity
+checks, gateway enforcement, host integration and product acceptance are pending.
+
+### Assist and external processing (#1008)
+
+[`prepareAssist`](src/lib/extensions/assistGovernance.ts) builds a local preview
+of the action, object revision, exact text range, processor, location, retention
+and exit mechanism. Explicit consent to that preview releases only the scoped
+payload. The host assigns a unique request ID and supplies fresh identity,
+approval, access, time and connectivity at each step. Authorize immediately
+before handoff. Offline, expired, revoked or mismatched requests have no fallback.
+Writeback requires confirmation of the exact plain-text result and retains its
+request, approval and result trace.
+
+[Synthetic tests](src/lib/extensions/assistGovernance.test.ts) target the pure
+module. It performs no transport, storage or edits. Existing Assist callers
+do not use this flow yet. Server enforcement, human review UI and live egress
+verification remain pending. This work does not enable rollout.
+
+### Native macro outcomes (#1048, synthetic only)
+
+[`nativeMacroActions.ts`](src/lib/extensions/nativeMacroActions.ts) models two
+sample workflows. `PostExpenseTotal` sums 1–1000 nonnegative integer cent
+amounts and replaces one report total. `PostAndNotifyExpenseTotal` also
+stages a notification for one recipient. Show the input, calculation, previous
+total and each effect’s scope and approver before explicit confirmation.
+The trusted caller must retain the latest returned state per tenant and actor,
+pass current grants at preview and execution, and confirm the exact pending
+review. Failure discards staged changes and requires a fresh preview. Only
+success reserves a key. Repeating the same input returns the existing receipt
+in state and changed input conflicts. Audit entries omit individual amounts.
+
+[Synthetic tests](src/lib/extensions/nativeMacroActions.test.ts) cover this
+in-memory model. It has no UI binding, durable authorization, persistence or
+delivery. It runs no legacy code and makes no compatibility claim. Comparison
+with approved samples in isolated original Office remains pending.
+
+### Named VBA and XLM4 migration assessment (#1049)
+
+[`assessVbaModules`](src/lib/extensions/vbaAssessment.ts) inventories uniquely
+named VBA exports and XLM4 sheet text. It keeps exact source and one-based
+line evidence for syntax, Office objects, functions, events and external
+dependencies. API, COM, process, network, filesystem and XLM4 findings take
+precedence (`Blocked`). Dynamic or unrecognized code needs `ManualReview`.
+Only direct numeric wrappers for Abs, Sqr, Sgn or Int can be
+`NativeReplacement` candidates. Other recognized code needs `RewriteRequired`.
+
+These heuristics neither resolve the full call graph nor run macros.
+English, Chinese and German summaries keep the original environment pending
+approved isolated comparisons of parameters, return values and trigger order.
+[Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
+only. Windows Excel and Word comparisons and external dependencies remain unverified.
 
 ### Guest G4 Drive view-only behavior
 
@@ -1586,6 +2035,43 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Notes dual-endpoint reconciliation (#1115)
+
+[The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
+cover one item with contiguous Classic and Setjoin revisions. Grants match the
+exact mailbox, item and surface (private original, shared copy or mail reference).
+Revocation halts replay and hides all results. Concurrent edits and tombstones
+remain available for review. Keep the input journal for rejected changes and
+explicit retries. An outage retains the last imported vector. Neither an import
+nor reconnection establishes continuous sync. Live server authorization, durable
+replay, UI and device wiring, and isolated Outlook Classic comparison remain pending.
+
+#### Outlook Classic send/receive and incremental sync (#1014)
+
+The [pure contract](src/lib/mail/classicSyncContract.ts) and [tests](src/lib/mail/classicSyncContract.test.ts)
+use synthetic mailbox epochs and contiguous watermarks. A failed delta stops
+that mailbox at the last applied change. Moves preserve message and attachment
+IDs, and tombstones prevent stale resurrection. An uncertain send requires
+receipt reconciliation before retry. Server persistence, UI and device wiring
+remain pending.
+
+Direct Windows Outlook Classic verification awaits approval and isolated
+reference and candidate environments. Record existing profiles and cache
+redownloads separately. Compare identities, deltas and counts after reconnect
+before classifying support, required admin action or unsupported behavior.
+IMAP, standalone EWS and proxy results cannot establish direct compatibility.
+
+#### Collaboration acceptance evidence (#1122)
+
+`src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
+fixtures only. Frozen submissions, independent signed reviews and withdrawals
+retain coded outcomes and digests. The latest submission per scenario, role and
+locale supersedes earlier records. Changes to version, build, policy, flags,
+artifact digest or expected outcome require a rerun. Expiry starts on the named
+UTC day. Even a reviewed match leaves the product unverified and the pilot closed.
+Live server authorization, signature and artifact verification, persistence,
+UI integration and device checks remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
@@ -1652,6 +2138,22 @@ the exact claimed operation, target and receipt. An uncertain outcome
 stays in `awaiting_receipt`. Never retry it automatically or clear personal
 dirty fields on a delegated acknowledgement. The hosted HTTPS transport
 is still required. The packaged mail bridge remains read-only.
+
+##### Shared mailbox offline policy (#1015)
+
+The [pure evaluator](src/lib/mail/sharedMailboxOfflinePolicy.ts) and
+[synthetic cases](src/lib/mail/sharedMailboxOfflinePolicy.test.ts) model
+read eligibility per tenant, device, member, primary and shared mailbox,
+and content class. Both opt-ins, separate offline approval and delegated
+read access are required. The earlier of grant expiry and the last verified
+time plus TTL bounds offline reads. Reconnect hides copies during revalidation.
+Revocation, expiry and remote wipe request scoped eviction. The reported
+count describes observed copies before cleanup. Pending actions always
+need fresh authorization.
+
+This enables no offline access. Live server grants, UI status, device cache
+and wipe enforcement, replay integration and the isolated Outlook Classic
+comparison remain pending.
 
 ##### Device cleanup and sign-in
 

@@ -13,6 +13,10 @@ vi.mock('$lib/jmap/client', () => ({ assistComplete: vi.fn(), resetJmapAuthConte
 
 import { isNative } from '$lib/native';
 import { offline } from '$lib/offline/state.svelte';
+import { e5ui } from '$lib/offline/e5ui.svelte';
+import { tick } from 'svelte';
+import { protectRead } from '$lib/mail/protectedMail';
+import { printMessage } from '$lib/mail/printMessage';
 import { assistComplete } from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
 
@@ -743,6 +747,102 @@ describe('ReadingPane — email → task (Feature 4)', () => {
 	});
 });
 
+describe('ReadingPane sensitivity', () => {
+	const email = makeEmail({
+		receivedAt: '2024-06-15',
+		sensitivity: 'confidential',
+		attachments: [
+			{ blobId: 'zip', name: 'data.zip', type: 'application/zip', size: 123 },
+			{ blobId: 'pdf', name: 'doc.pdf', type: 'application/pdf', size: 234 },
+		],
+	});
+	const props = () => ({ email, accountId: 'acc', mailboxes: [], currentRole: null, actions: acts() });
+	afterEach(() => {
+		e5ui.__resetForTests();
+		vi.restoreAllMocks();
+	});
+
+	it('labels advisory mail without disabling any action', async () => {
+		const input = props();
+		const view = render(ReadingPane, input);
+		expect(view.getByText('Confidential')).toBeVisible();
+		expect(view.getByText(/Label only/)).toHaveTextContent('does not restrict forwarding, downloading or printing');
+		await fireEvent.click(view.getByRole('button', { name: 'Forward' }));
+		expect(input.actions.onForward).toHaveBeenCalledOnce();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+		expect(view.container.querySelectorAll('a[download]')).toHaveLength(2);
+	});
+
+	it('blocks forward across different card and context policies, and refuses print at dispatch', async () => {
+		const open = vi.spyOn(window, 'open').mockReturnValue(null);
+		const input = props();
+		const restricted = makeEmail({ id: 'other', receivedAt: '2024-06-15',
+			sensitivityPolicy: { kind: 'enforceable', blocked: ['forward', 'print'] } });
+		const view = render(ReadingPane, { ...input, email: restricted, emails: [restricted, email] });
+		expect(view.getByText('Blocked here: Forward and Print')).toBeVisible();
+		expect(view.getByText(/Webmail controls/)).toHaveTextContent('cannot replace server enforcement');
+		expect(view.getByText(/Webmail controls/)).toHaveTextContent('Purview and OME protection are unavailable');
+		for (const name of ['Forward', 'Print']) {
+			const button = view.getByRole('button', { name });
+			expect(button).toBeDisabled();
+			await fireEvent.click(button);
+		}
+		printMessage(restricted);
+		expect(open).not.toHaveBeenCalled();
+		expect(input.actions.onForward).not.toHaveBeenCalled();
+		expect(view.container.querySelectorAll('a[download]')).toHaveLength(2);
+		await view.rerender({ ...input, emails: [email, restricted] });
+		expect(view.getByRole('button', { name: 'Forward' })).toBeDisabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+	});
+
+	it('uses thread restrictions for deep links and selected restrictions for a partial card', async () => {
+		const input = {
+			...props(), actions: acts({ onApplyQuickStep: vi.fn() }),
+			quickSteps: [{ id: '1', name: 'Send copy', icon: 'Zap', position: 0,
+				actions: [{ type: 'mark_read' as const }, { type: 'forward_to' as const }] }],
+		};
+		const view = render(ReadingPane, {
+			...input, emails: [{ ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['forward', 'print'] } }],
+		});
+		expect(view.getByRole('button', { name: 'Forward' })).toBeDisabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({
+			...input, email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } }, emails: [email],
+		});
+		expect(view.getByText('Blocked here: Download')).toBeVisible();
+		expect(view.container.querySelector('a[download], .sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({ ...input, emails: [email] });
+		expect(view.getByText('Send copy')).toBeVisible();
+	});
+
+	it('revokes an open preview, direct links, ZIP and offline transfer controls on download restriction', async () => {
+		const input = props();
+		const view = render(ReadingPane, input);
+		await fireEvent.click(view.getByRole('button', { name: 'Preview doc.pdf' }));
+		expect(view.getByRole('dialog')).toBeVisible();
+		const restricted = { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } satisfies Email;
+		await view.rerender({ ...input, email: restricted });
+		expect(view.getByText('Blocked here: Download')).toBeVisible();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(view.container.querySelector('a[download], .sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.getByRole('button', { name: 'Forward' })).toBeEnabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+		e5ui.setCacheActive(true);
+		e5ui.durableTransferAvailable = true;
+		e5ui.setTransferRow('acc:zip', { state: 'transferring', committedBytes: 40, totalBytes: 123 });
+		await view.rerender(input);
+		expect(view.getByTestId('e5-transfer-row')).toBeVisible();
+		expect(view.getByTestId('e5-saveall-start')).toBeVisible();
+		await view.rerender({ ...input, email: restricted });
+		expect(view.queryByTestId('e5-transfer-row')).toBeNull();
+		expect(view.queryByTestId('e5-saveall-start')).toBeNull();
+		expect(view.queryByTestId('e5-saveall-retry')).toBeNull();
+	});
+});
+
 describe('ReadingPane — print (Feature 2)', () => {
 	it('renders a Print action that calls window.open when clicked', async () => {
 		const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
@@ -909,12 +1009,59 @@ describe('ReadingPane — S/MIME verdict badge (A10)', () => {
 });
 
 describe('ReadingPane — encrypted read states (D-F1 / D-F4 Lock idiom)', () => {
+	const ciphertext = makeEmail({
+		receivedAt: '2024-06-15', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
+		subject: 'secret subject', bodyText: 'secret body', preview: 'secret preview',
+		smimeStatus: 'valid', smimeSignerCn: 'secret signer',
+		bodyHTML: '<p>residual html</p>', attachments: [
+			{ name: 'secret.pdf', type: 'application/pdf', blobId: 'private' },
+			{ name: 'secret.zip', type: 'application/zip', blobId: 'archive' },
+		],
+	});
+
+	it('revokes the open document, attachments and print on mailbox change', async () => {
+		const open = vi.spyOn(window, 'open').mockReturnValue(null);
+		const workspace = new AbortController();
+		const email = protectRead(ciphertext, '42', workspace.signal);
+		const input = { email, accountId: '42', mailboxes: [], currentRole: null, actions: acts() };
+		const view = render(ReadingPane, input);
+		expect(view.container).toHaveTextContent('secret body');
+		expect(view.container).not.toHaveTextContent('residual html');
+		expect(view.container.querySelector('a[download]')).toBeVisible();
+		await fireEvent.click(view.getByRole('button', { name: 'Print' }));
+		expect(open).toHaveBeenCalledTimes(1);
+		await fireEvent.click(view.getByText('secret.pdf'));
+		expect(view.getByRole('dialog')).toBeVisible();
+		workspace.abort();
+		await tick();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(view.container).not.toHaveTextContent('secret');
+		expect(view.container.querySelector('a[download],iframe')).toBeNull();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(printMessage(email, '42')).toMatchObject({ operation: 'export', code: 'unauthorized' });
+		expect(open).toHaveBeenCalledTimes(1);
+		open.mockRestore();
+	});
+
+	it.each(['no_key', 'wrong_key', 'error', 'decrypted'] as const)('blocks unbound %s even when content is present', async decryptState => {
+		const email = { ...ciphertext, decryptState };
+		const input = { email, accountId: '43', mailboxes: [], currentRole: null, actions: acts() };
+		const view = render(ReadingPane, input);
+		expect(view.getByText(/attachment downloads and export/).closest('[role="status"]')).toBeVisible();
+		expect(view.container).not.toHaveTextContent('secret');
+		expect(view.container.querySelector('a[download],iframe,.sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(view.queryByText('Inspect delivery')).toBeNull();
+		await view.rerender({ ...input, emails: [email, makeEmail({ id: '2' })] });
+		expect(view.container).not.toHaveTextContent('secret');
+	});
+
 	it('decrypted: renders a Lock "Encrypted" chip AND the decrypted body', () => {
 		const { container } = render(ReadingPane, {
-			email: makeEmail({
+			accountId: '42', email: protectRead(makeEmail({
 				cryptoType: 'smime-encrypted', decryptState: 'decrypted',
 				bodyText: 'the decrypted body',
-			}),
+			}), '42', new AbortController().signal),
 			mailboxes: [], currentRole: null, actions: acts(),
 		});
 		const chip = container.querySelector('.sj-reading-body__smime-badge--encrypted');
@@ -925,10 +1072,10 @@ describe('ReadingPane — encrypted read states (D-F1 / D-F4 Lock idiom)', () =>
 
 	it('signed + encrypted: shows BOTH the verified ShieldCheck badge and the Lock chip', () => {
 		const { container } = render(ReadingPane, {
-			email: makeEmail({
+			accountId: '42', email: protectRead(makeEmail({
 				smimeStatus: 'valid', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
 				bodyText: 'signed and encrypted body',
-			}),
+			}), '42', new AbortController().signal),
 			mailboxes: [], currentRole: null, actions: acts(),
 		});
 		expect(container.querySelector('.sj-reading-body__smime-badge--verified')).not.toBeNull();
