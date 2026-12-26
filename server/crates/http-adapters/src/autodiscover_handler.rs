@@ -56,18 +56,6 @@ impl AutodiscoverHandler {
     }
 }
 
-/// Compatibility entry point for callers that already verified mailbox access.
-/// New callers should pass the proof to [`AutodiscoverHandler::handle`].
-pub async fn handle(
-    request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
-    enabled: bool,
-    settings: &Settings<'_>,
-) -> Response<Body> {
-    AutodiscoverHandler { enabled }
-        .respond(request, Some(settings))
-        .await
-}
-
 fn response(result: Result<String, StatusCode>) -> Response<Body> {
     let (status, body) = match result {
         Ok(xml) => (StatusCode::OK, Bytes::from(xml)),
@@ -294,6 +282,15 @@ mod tests {
     use http_body_util::StreamBody;
     use hyper::body::Frame;
 
+    async fn authorized(
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        settings: &Settings<'_>,
+    ) -> Response<Body> {
+        AutodiscoverHandler { enabled: true }
+            .respond(request, Some(settings))
+            .await
+    }
+
     fn settings() -> Settings<'static> {
         let endpoints = Endpoints {
             server: "mail.example.org",
@@ -367,18 +364,19 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_precedes_method_headers_and_body() {
+        let disabled = AutodiscoverHandler::default();
         let request = Request::new(Full::new(Bytes::from(vec![0; MAX_BODY_BYTES + 1])));
         refused(
-            handle(request, false, &settings()).await,
+            disabled.respond(request, Some(&settings())).await,
             StatusCode::NOT_FOUND,
         )
         .await;
         refused(
-            handle(post(POX), false, &settings()).await,
+            disabled.respond(post(POX), Some(&settings())).await,
             StatusCode::NOT_FOUND,
         )
         .await;
-        let response = handle(Request::new(Full::new(Bytes::new())), true, &settings()).await;
+        let response = authorized(Request::new(Full::new(Bytes::new())), &settings()).await;
         assert_eq!(response.headers()[ALLOW], "POST");
         refused(response, StatusCode::METHOD_NOT_ALLOWED).await;
     }
@@ -411,7 +409,7 @@ mod tests {
             request
                 .headers_mut()
                 .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
-            let response = handle(request, true, &s).await;
+            let response = authorized(request, &s).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[CONTENT_TYPE], "text/xml; charset=utf-8");
             assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
@@ -442,7 +440,7 @@ mod tests {
                     .append(CONTENT_TYPE, HeaderValue::from_static(value));
             }
             refused(
-                handle(request, true, &settings()).await,
+                authorized(request, &settings()).await,
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
             )
             .await;
@@ -453,7 +451,7 @@ mod tests {
     async fn bounds_data_across_frames_and_discards_partial_reads() {
         let mut exact = POX.as_bytes().to_vec();
         exact.resize(MAX_BODY_BYTES, b' ');
-        let response = handle(post(exact.clone()), true, &settings()).await;
+        let response = authorized(post(exact.clone()), &settings()).await;
         assert_eq!(response.status(), StatusCode::OK);
         for (last, status) in [
             (
@@ -468,7 +466,7 @@ mod tests {
                 .header(CONTENT_TYPE, "text/xml")
                 .body(StreamBody::new(frames))
                 .unwrap();
-            refused(handle(request, true, &settings()).await, status).await;
+            refused(authorized(request, &settings()).await, status).await;
         }
     }
 
@@ -498,7 +496,7 @@ mod tests {
             String::new(),
         ] {
             refused(
-                handle(post(xml), true, &settings()).await,
+                authorized(post(xml), &settings()).await,
                 StatusCode::BAD_REQUEST,
             )
             .await;
@@ -510,7 +508,7 @@ mod tests {
         for xml in [POX.to_owned(), soap()] {
             let other = xml.replace("Sam&amp;Co", "sam&amp;Co");
             refused(
-                handle(post(other), true, &settings()).await,
+                authorized(post(other), &settings()).await,
                 StatusCode::NOT_FOUND,
             )
             .await;
@@ -520,7 +518,7 @@ mod tests {
             bad_url.external.mapi_address_book_url = "https://[2001:db8::1]/mapi/nspi/";
             for bad in [bad_server, bad_url] {
                 refused(
-                    handle(post(xml.clone()), true, &bad).await,
+                    authorized(post(xml.clone()), &bad).await,
                     StatusCode::INTERNAL_SERVER_ERROR,
                 )
                 .await;
