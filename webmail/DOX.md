@@ -1134,6 +1134,22 @@ remains pending separately for Word, Excel and PowerPoint. Record each
 package digest and version, host builds, role, locale, selection, event order,
 saved and reopened values, failures and permission changes independently.
 
+### Office.js original add-in sign-off (#1170)
+
+[`officeJsSignoffMatrix.ts`](src/lib/acceptance/officeJsSignoffMatrix.ts)
+is a pure review model with [synthetic tests](src/lib/acceptance/officeJsSignoffMatrix.test.ts).
+Supply one plan per host, package version, build pair, sample and scope.
+Record redacted steps and results for independent copies of the same synthetic
+input. Keep load, commands, events, data, task results, rollback, offline use,
+revocation and uninstall rollback separate. Record missing calls explicitly
+and cite an approved decision for each intentional difference.
+
+Word, Excel, PowerPoint and Outlook share no evidence. Rewrites and retained
+environments give no original-package credit. All sign-offs remain pending
+and rollout stays OFF by default. Live server and UI integration, second-device,
+peripheral and license checks, and independently reviewed comparisons with
+approved isolated originals on fixed reference hosts remain pending.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
