@@ -18,6 +18,7 @@ pub mod livekit;
 pub mod lobby_guest_policy;
 pub mod lobby_pin_guard;
 pub mod lobby_rate_guard;
+pub mod participant_role_cap;
 pub mod poll_vote_integrity_guard;
 pub mod record_quorum_gate;
 pub mod recording_consent_gate;
