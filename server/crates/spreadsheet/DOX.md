@@ -1249,6 +1249,62 @@ caches, incremental A1 edits, full calculation, spill recovery and save/reopen.
 **Native Windows Excel LTSC 2024 parity is pending**, including per-function
 empty-sample errors, tie order, criteria coercion and spilled XLSX results.
 
+### Statistics (X15, #1089)
+
+`src/eval/stats_var.rs` evaluates 23 functions using C02 arguments and C04
+arrays. Names are case-insensitive and accept an imported `_xlfn.` prefix.
+Numeric aggregates ignore referenced and array text, logicals and blanks.
+`VARA`, `VARPA`, `STDEVA` and `STDEVPA` count referenced and array text as
+zero and logicals as 1 or 0, skipping blanks. Direct scalar arguments follow
+C02 numeric coercion across both groups. Numeric text is parsed, other text
+gives `#VALUE!`, logicals become 1 or 0 and omitted arguments count as zero.
+Errors propagate in argument order. Non-finite numeric results give `#NUM!`.
+
+- `VAR.S`, `VARA`, `STDEV.S` and `STDEVA` divide the sum of squared deviations
+  by `n-1`. `VAR.P`, `VARPA`, `STDEV.P` and `STDEVPA` divide by `n`. Standard
+  deviations take the square root. Empty samples and fewer than two values
+  for sample estimates give `#DIV/0!`. Constant data otherwise gives zero.
+- The engine shifts by the midpoint of the extrema and scales by the maximum
+  distance from it. It sums the normalized mean and then centered powers with
+  compensation. With `m_j` the mean centered power of degree `j`, `SKEW.P`
+  returns `m3 / m2^(3/2)`. `SKEW` multiplies this by `sqrt(n*(n-1))/(n-2)`.
+  `KURT` returns adjusted excess kurtosis
+  `(n-1)*((n+1)*m4/m2^2 - 3*(n-1))/((n-2)*(n-3))`.
+  Both skew functions require at least three values and `KURT` requires four.
+  Insufficient counts or zero variance give `#DIV/0!`.
+  `STANDARDIZE(x,mean,sigma)` returns `(x-mean)/sigma` for positive sigma
+  and `#NUM!` for zero or negative sigma.
+- `PERCENTILE.INC` linearly interpolates at one-based position `1+(n-1)*k`
+  for `0 <= k <= 1`. `PERCENTILE.EXC` uses `(n+1)*k` for `0 < k < 1`.
+  `QUARTILE.INC` and `QUARTILE.EXC` use the corresponding rule with
+  `k = trunc(quart)/4`. Negative quartiles give `#NUM!` before truncation.
+  Empty data, invalid fractions and positions outside `[1,n]` give `#NUM!`.
+- `PERCENTRANK.INC` uses zero-based position divided by `n-1` (zero for a
+  singleton match). `PERCENTRANK.EXC` divides one-based position by `n+1`.
+  Both take the first exact tie and interpolate in gaps. Outside values give
+  `#N/A`. Empty data or significance below 1 gives `#NUM!`. Results truncate
+  to the requested decimal places (default 3, fractional counts truncated,
+  above 15 retains the binary64 result). Positions and scaled ranks within
+  one relative binary64 epsilon of an integer snap to that integer.
+- `RANK.EQ` gives the first rank in a tie and `RANK.AVG` the mean tied rank.
+  Omitted or zero order sorts descending, any other number ascending.
+  Missing values give `#N/A`. `LARGE` and `SMALL` count from the largest and
+  smallest respectively. Truncated `k` outside `1..=n` gives `#NUM!`.
+- `FREQUENCY(data,bins)` returns one column with one row per numeric bin
+  plus a final row for values above all bins. Each observation goes to the
+  smallest inclusive upper bound that contains it. Results follow input bin
+  order and the first duplicate gets the count. Empty data gives zeros.
+  With no numeric bins the result is a scalar count of numeric observations,
+  including in nested calls. C04 owns the 65,536-cell spill limit,
+  obstructions, recovery, ghost cells and `#` consumers.
+
+`tests/x15_stats_var.rs` checks numeric results within
+`1e-12 * max(1, abs(expected))`, exact errors, spill coordinates and saved
+cache equality. It exercises large-offset and rescaled samples, clean and
+deliberately poisoned XLSX formula caches including the input formula, an A1
+edit with incremental and full recalculation, and save/reopen for all 23.
+Native Windows Excel LTSC 2024 parity remains **pending**.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

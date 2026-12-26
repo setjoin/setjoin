@@ -49,6 +49,7 @@ mod lambda;
 mod functions_x12;
 #[path = "functions_x13.rs"]
 pub(crate) mod functions_x13;
+mod stats_var;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2533,6 +2534,9 @@ fn malformed_arity_error<'a>(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    if let Some(function) = stats_var::Function::lookup(name) {
+        return function.evaluate(args, ctx);
+    }
     if let Some(function) = crate::functions_x04::lookup(name) {
         return match function(args, ctx) {
             Ok(value) | Err(value) => value,
