@@ -53,6 +53,7 @@ setjoin-http-adapters = { path = "../../crates/http-adapters" }
 setjoin-http-wire = { path = "../../crates/http-wire", features = ["artifact"] }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-imap = { path = "../../crates/protocols/imap" }
+setjoin-ldap = { path = "../../crates/protocols/ldap" }
 setjoin-mail-security = { path = "../../crates/domains/mail-security" }
 setjoin-mailboxes = { path = "../../crates/domains/mailboxes" }
 setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }

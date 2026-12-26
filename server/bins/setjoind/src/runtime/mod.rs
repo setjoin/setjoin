@@ -1,5 +1,6 @@
 //! Run the selected setjoind listeners and supervised tasks under one shutdown deadline.
 
+mod ldap;
 pub mod routes;
 pub mod workers;
 
@@ -614,6 +615,11 @@ pub async fn run_with_options(
         storage.recover().await;
     }
 
+    let gal_config = if subsystems.protocols {
+        ldap::configure(configuration_exec.as_ref()).await?
+    } else {
+        None
+    };
     let imap_on = subsystems.protocols && (activated.imap.is_some() || activated.imaps.is_some());
     let smtp_protocols = if subsystems.protocols {
         crate::smtp_runtime::active_protocols(
@@ -627,6 +633,9 @@ pub async fn run_with_options(
     let mut security_protocols = Vec::new();
     if imap_on {
         security_protocols.push("imap");
+    }
+    if gal_config.is_some() {
+        security_protocols.push("ldap");
     }
     security_protocols.extend(smtp_protocols);
 
@@ -648,7 +657,7 @@ pub async fn run_with_options(
         .await
         {
             Ok((gate, watchers)) => (Some(gate), Some(watchers)),
-            Err(error) if !imap_on => {
+            Err(error) if !imap_on && gal_config.is_none() => {
                 eprintln!("threat gate unavailable: {error}");
                 (None, None)
             }
@@ -845,6 +854,21 @@ pub async fn run_with_options(
         None
     };
 
+    let gal = if let Some(config) = gal_config {
+        config
+            .start(
+                shared_tx_factory.as_ref(),
+                options.worker_pool.as_ref(),
+                threat_gate.clone(),
+                session_worker
+                    .as_ref()
+                    .map(|(denylist, _)| denylist.as_ref()),
+                options.listen_hub.as_ref(),
+            )
+            .await?
+    } else {
+        None
+    };
     let imap = if subsystems.protocols {
         crate::imap_runtime::start_with_tx_factory(
             activated.imap,
@@ -1397,6 +1421,17 @@ pub async fn run_with_options(
         bg_tasks.spawn(async move {
             worker.run_until(stop.cancelled_owned()).await;
             ("federation-residue-reap", Ok(()))
+        });
+    }
+    if let Some(runtime) = gal {
+        let rx = watch_stop_rx.clone();
+        let stop = root_stop.clone();
+        bg_tasks.spawn(async move {
+            let result = runtime.run(rx).await;
+            if result.is_err() {
+                stop.cancel();
+            }
+            ("ldap-listener", result)
         });
     }
     if let Some(runtime) = imap {
