@@ -170,6 +170,7 @@ pub mod three_way_merge;
 pub mod toc;
 pub mod toc_footnote_plan;
 pub mod tracked_changes;
+pub mod tracked_changes_guard;
 mod wordml;
 
 #[cfg(test)]
