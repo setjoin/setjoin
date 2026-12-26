@@ -16,6 +16,7 @@ mod filter;
 pub mod gal_filter;
 pub mod memberof_backlink_eval;
 pub mod paged_cookie_guard;
+pub mod paged_session_cap;
 pub mod proxy_address_resolver;
 mod tls;
 pub mod vlv_sort_plan;
