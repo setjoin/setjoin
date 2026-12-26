@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { SvelteSet } from 'svelte/reactivity';
 
 	// Inspection can precede bookmark creation. Paragraph indexes are document-wide.
@@ -119,6 +120,15 @@
 		return messages.join(' ');
 	});
 
+	function dismissSuccess() {
+		if (refresh === 'done') refresh = 'idle';
+	}
+
+	$effect(() => {
+		// A refresh can finish while the editor is still confirming the new report.
+		if (dirty) untrack(dismissSuccess);
+	});
+
 	$effect(() => {
 		if (revoked || readOnly) {
 			request++;
@@ -155,16 +165,22 @@
 		else hiddenBranches.delete(paragraph);
 	}
 
+	function searchChanged() {
+		dismissSuccess();
+		filteredCollapsed.clear();
+	}
+
 	function clearSearch(event: KeyboardEvent) {
 		event.preventDefault();
 		event.stopPropagation();
 		query = '';
-		filteredCollapsed.clear();
+		searchChanged();
 		search?.focus();
 	}
 
 	function rowKey(event: KeyboardEvent, row: Row, index: number) {
 		if (event.target !== event.currentTarget || revoked || event.isComposing) return;
+		if (event.altKey || event.ctrlKey || event.metaKey) return;
 		switch (event.key) {
 			case 'ArrowDown': focusRow(rows[index + 1]?.heading.paragraph); break;
 			case 'ArrowUp': focusRow(rows[index - 1]?.heading.paragraph); break;
@@ -207,7 +223,7 @@
 				bind:this={search}
 				bind:value={query}
 				disabled={!outline?.length}
-				oninput={() => filteredCollapsed.clear()}
+				oninput={searchChanged}
 				onkeydown={(event) => {
 					if (event.isComposing) return;
 					if (event.key === 'Escape' && query) clearSearch(event);
