@@ -105,6 +105,23 @@ describe('DocxOutlineTocPanel', () => {
 		expect(search).toHaveFocus();
 	});
 
+	it.each([
+		{ key: 'ArrowLeft', altKey: true },
+		{ key: 'End', ctrlKey: true },
+		{ key: 'Enter', metaKey: true },
+	])('leaves modified row shortcuts alone: %o', async (shortcut) => {
+		const onJump = vi.fn();
+		render(DocxOutlineTocPanel, { headings, onJump });
+		const row = item(/^Overview/);
+		row.focus();
+		const event = new KeyboardEvent('keydown', { ...shortcut, bubbles: true, cancelable: true });
+		await fireEvent(row, event);
+		expect(event.defaultPrevented).toBe(false);
+		expect(row).toHaveFocus();
+		expect(row).toHaveAttribute('aria-expanded', 'true');
+		expect(onJump).not.toHaveBeenCalled();
+	});
+
 	it('keeps the stale badge until confirmation and prevents duplicate regeneration', async () => {
 		let complete!: () => void;
 		const pending = new Promise<void>(resolve => { complete = resolve; });
@@ -126,6 +143,33 @@ describe('DocxOutlineTocPanel', () => {
 		expect(screen.queryByText('Out of date')).toBeNull();
 		expect(screen.getByRole('status')).toHaveTextContent('Table of contents regenerated.');
 		expect(button).toBeEnabled();
+	});
+
+	it('does not repeat a regeneration announcement after an edit and undo', async () => {
+		const { rerender } = render(DocxOutlineTocPanel, {
+			headings, dirty: false, onJump: vi.fn(), onRegenerate: vi.fn(),
+		});
+		const status = screen.getByRole('status');
+		await fireEvent.click(action());
+		expect(status).toHaveTextContent('Table of contents regenerated.');
+		await rerender({ dirty: true });
+		expect(status).toBeEmptyDOMElement();
+		await rerender({ dirty: false });
+		expect(status).toBeEmptyDOMElement();
+	});
+
+	it('announces only search results when filtering after regeneration', async () => {
+		render(DocxOutlineTocPanel, { headings, onJump: vi.fn(), onRegenerate: vi.fn() });
+		const status = screen.getByRole('status');
+		const search = screen.getByRole('searchbox');
+		await fireEvent.click(action());
+		expect(status).toHaveTextContent('Table of contents regenerated.');
+		await fireEvent.input(search, { target: { value: 'Scope' } });
+		expect(status).toHaveTextContent(/^1 match\.$/);
+		await fireEvent.input(search, { target: { value: 'absent' } });
+		expect(status).toHaveTextContent(/^No matching headings\.$/);
+		await fireEvent.keyDown(search, { key: 'Escape' });
+		expect(status).toBeEmptyDOMElement();
 	});
 
 	it('reports a safe error and allows retry after a failed refresh', async () => {
