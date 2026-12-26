@@ -1,4 +1,5 @@
 // JMAP HTTP client (RFC 8620)
+import { mailLoginGeneration, mailLoginSignal } from "$lib/offline/mailLogin";
 import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
 import { hasCapability } from "$lib/native";
@@ -149,6 +150,9 @@ export function resetJmapAuthContext(): void {
   accountIdCacheTime = 0;
 }
 
+// A slow logout or foreground login also retires discovery before /auth/me resolves.
+mailLoginGeneration.subscribe(resetJmapAuthContext);
+
 // ── Capability table (c4) ─────────────────────────────────────────────────
 // One table, keyed by method-type prefix, mirroring the server's JMAP method
 // registry (`server/crates/domains/jmap/src/http/family/`). The vitest
@@ -221,6 +225,16 @@ function requireCurrent(current?: () => boolean, method?: JmapMethodCall[0]): vo
   throw new DOMException("Operation expired", "AbortError");
 }
 
+const scopedReads = new Set<string>([
+  "Mailbox/get", "Email/query", "Email/get", "Email/changes", "Email/bundles",
+  "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
+  "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
+  "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
+  "QuickStep/get", "EmailTemplate/list", "Reminder/get", "CalendarEvent/resourceList",
+  "MailWork/get", "MailComment/get", "MailWorkCollaborators/get", "MailWorkPolicy/get",
+  "MailWorkNotificationPreferences/get", "MailWorkMetrics/get",
+]);
+
 export async function jmapCall(
   methodCalls: JmapMethodCall[],
   capabilities?: string[],
@@ -228,6 +242,15 @@ export async function jmapCall(
   stillCurrent?: () => boolean,
 ): Promise<JmapResponse> {
   const method = methodCalls.length === 1 ? methodCalls[0][0] : undefined;
+
+  // A late read must not trigger error handling (including 401 recovery)
+  // in the next login. Leave the uncertain-result contract for writes intact.
+  if (methodCalls.length && methodCalls.every(([name]) => scopedReads.has(name))) {
+    const login = mailLoginSignal();
+    signal = signal ? AbortSignal.any([signal, login]) : login;
+    const current = stillCurrent;
+    stillCurrent = () => !login.aborted && (current?.() ?? true);
+  }
   const checkCurrent = () => requireCurrent(stillCurrent, method);
   checkCurrent();
   const using = capabilities || usingFor(methodCalls.map((c) => c[0]));
@@ -312,16 +335,14 @@ export async function loadSession(
   },
 ): Promise<JmapSession> {
   const generation = authGeneration;
+  const login = mailLoginSignal();
+  const signal = options?.signal ? AbortSignal.any([login, options.signal]) : login;
   let loaded: JmapSession;
   try {
     const res = await httpRequest("/.well-known/jmap", {
-      ...(options?.fresh
-        ? {
-            cache: "no-store",
-            stillCurrent: options.stillCurrent,
-            ...(options.signal ? { signal: options.signal } : {}),
-          }
-        : {}),
+      cache: "no-store",
+      signal,
+      stillCurrent: options?.stillCurrent,
       loginRedirect: null,
       unauthorizedMessage: "Session load failed",
       onError: () => "Session load failed",
@@ -335,6 +356,7 @@ export async function loadSession(
     // already-loaded session — e.g. the service worker's first-install
     // clients.claim() aborts in-flight fetches (net::ERR_ABORTED), which
     // made the mutation racing it fail with a spurious "Network error".
+    signal.throwIfAborted();
     if (!options?.fresh && session) return session;
     throw e;
   }
@@ -343,6 +365,7 @@ export async function loadSession(
   }
   // Replay validates this exact discovery response against its captured
   // principal. Never let an unverified response replace the shared cache.
+  signal.throwIfAborted();
   if (options?.fresh) return loaded;
   session = loaded;
   // BUG FIX (found building #13): `Object.keys(session.accounts)[0]` looked
@@ -354,9 +377,9 @@ export async function loadSession(
   // (every JMAP call would act on the wrong account). primaryAccounts.mail is
   // the one field the server always sets to the caller's OWN primary (see
   // handler.go Session(): "delegated accounts are additional, never primary").
-  accountId =
-    session.primaryAccounts?.["urn:ietf:params:jmap:mail"] ??
-    Object.keys(session.accounts)[0];
+  const ids = Object.keys(session.accounts ?? {});
+  accountId = session.primaryAccounts?.[MAIL] ??
+    (ids.length === 1 && session.accounts[ids[0]].isPersonal !== false ? ids[0] : null);
   accountIdCacheTime = Date.now();
   return session;
 }
@@ -382,6 +405,7 @@ export async function getAccountId(): Promise<string | null> {
       throw error;
     }
   }
+  if (generation !== authGeneration) throw new JmapAuthGenerationError();
   return accountId;
 }
 
@@ -402,12 +426,12 @@ export interface DelegatedAccount {
 }
 
 /** Every account in the session other than the caller's own (primaryAccounts.mail). */
-export async function getDelegatedAccounts(): Promise<DelegatedAccount[]> {
-  const s = await loadSession();
+export async function getDelegatedAccounts(discovery?: JmapSession): Promise<DelegatedAccount[]> {
+  const s = discovery ?? await loadSession();
   const ownId = s.primaryAccounts?.["urn:ietf:params:jmap:mail"];
   const out: DelegatedAccount[] = [];
   for (const [id, acct] of Object.entries(s.accounts)) {
-    if (id === ownId) continue;
+    if (id === ownId || acct.isPersonal === true) continue;
     const vendor = (acct.accountCapabilities?.[
       "urn:setjoin:params:jmap:mail"
     ] ?? {}) as {
@@ -480,18 +504,24 @@ function applyMailReadErrorPolicy(
 export async function mailboxGet(
   ids?: string[],
   options?: MailReadOptions | string | null,
+  signal?: AbortSignal,
 ): Promise<Mailbox[]> {
   const context = mailReadContext(options);
   const args: { accountId: string | null; ids?: string[] } = {
     accountId: context.accountId,
   };
   if (ids) args.ids = ids;
-  const data = await jmapCall([["Mailbox/get", args, "0"]]);
+  const data = await jmapCall([["Mailbox/get", args, "0"]], undefined, signal);
   const resp = applyMailReadErrorPolicy(
     data.methodResponses[0][1] as JmapMethodResponse,
     context.errorPolicy,
   );
-  return (resp.list as Mailbox[]) ?? [];
+  if (resp.accountId !== undefined && resp.accountId !== context.accountId) {
+    throw new Error("Unconfirmed mailbox response");
+  }
+  // jmap_mailbox_get includes the target owner's other delegated tags.
+  // Only the target's own rows have mayCreateChild, even for full access.
+  return ((resp.list as Mailbox[]) ?? []).filter(row => row.myRights?.mayCreateChild !== false);
 }
 
 /**
@@ -542,7 +572,9 @@ function mailPageResponse(
 ): JmapMethodResponse {
   const [entry] = data.methodResponses;
   if (!context.stillCurrent) {
-    return applyMailReadErrorPolicy(entry[1], context.errorPolicy);
+    const response = applyMailReadErrorPolicy(entry[1], context.errorPolicy);
+    if (response.accountId !== undefined && response.accountId !== context.accountId) throw new Error("Unconfirmed mail response");
+    return response;
   }
   requireCurrent(context.stillCurrent);
   if (data.methodResponses.length !== 1 || !entry || entry[2] !== "0") {
@@ -1921,21 +1953,23 @@ export async function emailSubmissionQuery(
   filter?: Record<string, unknown>,
   position?: number,
   limit?: number,
+  signal?: AbortSignal,
 ): Promise<{ ids: string[]; total?: number; position?: number }> {
   const args: Record<string, unknown> = { accountId, filter: filter ?? {} };
   if (position !== undefined) args.position = position;
   if (limit !== undefined) args.limit = limit;
-  const data = await jmapCall([["EmailSubmission/query", args, "0"]]);
+  const data = await jmapCall([["EmailSubmission/query", args, "0"]], undefined, signal);
   const resp = data.methodResponses[0][1] as JmapMethodResponse;
   return { ids: resp.ids ?? [], total: resp.total, position: resp.position };
 }
 
 export async function emailSubmissionGet(
   ids: string[],
+  signal?: AbortSignal,
 ): Promise<EmailSubmission[]> {
   const data = await jmapCall([
     ["EmailSubmission/get", { accountId, ids }, "0"],
-  ]);
+  ], undefined, signal);
   return (
     ((data.methodResponses[0][1] as JmapMethodResponse)
       .list as EmailSubmission[]) ?? []
@@ -1945,12 +1979,13 @@ export async function emailSubmissionGet(
 export async function emailBundles(
   limit = 50,
   position = 0,
+  signal?: AbortSignal,
 ): Promise<{ bundles: EmailBundle[]; position: number }> {
   // Email/bundles is an Email/* method: usingFor derives the STANDARD mail
   // capability the gateway requires (declaring only the vendor URN 400s).
   const data = await jmapCall([
     ["Email/bundles", { accountId, limit, position }, "0"],
-  ]);
+  ], undefined, signal);
   const resp = data.methodResponses[0][1] as JmapMethodResponse & {
     bundles?: EmailBundle[];
     position?: number;
@@ -1986,15 +2021,17 @@ export async function emailNudgeDismiss(threadId: string): Promise<void> {
 export async function threadGet(
   ids: string[],
   options?: MailReadOptions | string | null,
+  signal?: AbortSignal,
 ): Promise<{ id: string; emailIds: string[] }[]> {
   const context = mailReadContext(options);
   const data = await jmapCall([
     ["Thread/get", { accountId: context.accountId, ids }, "0"],
-  ]);
+  ], undefined, signal);
   const resp = applyMailReadErrorPolicy(
     data.methodResponses[0][1] as JmapMethodResponse,
     context.errorPolicy,
   );
+  if (resp.accountId !== undefined && resp.accountId !== context.accountId) throw new Error("Unconfirmed thread response");
   return (resp.list as { id: string; emailIds: string[] }[] | undefined) ?? [];
 }
 
@@ -2079,9 +2116,11 @@ export interface Reminder {
 }
 
 /** Reminder/get — the account's active (fired, not dismissed, not snoozed) reminders. */
-export async function reminderGet(): Promise<Reminder[]> {
+export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[]> {
+  const login = mailLoginSignal();
   const id = await getAccountId();
-  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]]);
+  login.throwIfAborted();
+  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]], undefined, signal);
   const res = data.methodResponses[0][1] as { list?: Reminder[] };
   return res.list ?? [];
 }
@@ -2121,9 +2160,12 @@ export async function assistComplete(
   messages: AssistMessage[],
   locale?: string,
 ): Promise<string> {
+  const signal = mailLoginSignal();
   const body: Record<string, unknown> = { messages };
   if (locale) body.locale = locale;
   const data = await typedFetch<{ content?: string }>("/api/assist/complete", {
+    signal,
+    stillCurrent: () => !signal.aborted,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

@@ -688,6 +688,18 @@ describe('i18n framework', () => {
 			expect(extraInDe).toEqual([]);
 		});
 
+		it('keeps sensitivity labels, refusal and enforcement disclosures aligned in all three catalogs', async () => {
+			const bundles = [(await import('./en')).default, (await import('./zh')).default, (await import('./de')).default];
+			const keys = (bundle: Record<string, string>) => Object.keys(bundle).filter((key) => key.startsWith('sensitivity.')).sort();
+			for (const bundle of bundles) {
+				expect(keys(bundle)).toEqual(keys(bundles[0]));
+				expect(bundle['sensitivity.disclaimer']).toMatch(/Purview.*OME/);
+				for (const key of ['advisory', 'blocked', 'unavailable', 'denied', 'unknown']) {
+					expect(bundle['sensitivity.' + key]).toBeTruthy();
+				}
+			}
+		});
+
 		it('all three bundles have the same number of keys', async () => {
 			const enMod = await import('./en');
 			const zhMod = await import('./zh');

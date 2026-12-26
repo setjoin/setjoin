@@ -13,6 +13,8 @@ vi.mock('$lib/jmap/client', () => ({ assistComplete: vi.fn(), resetJmapAuthConte
 
 import { isNative } from '$lib/native';
 import { offline } from '$lib/offline/state.svelte';
+import { e5ui } from '$lib/offline/e5ui.svelte';
+import { printMessage } from '$lib/mail/printMessage';
 import { assistComplete } from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
 
@@ -740,6 +742,102 @@ describe('ReadingPane — email → task (Feature 4)', () => {
 		expect(btn).not.toBeNull();
 		await fireEvent.click(btn);
 		expect(onCreateTask).toHaveBeenCalledOnce();
+	});
+});
+
+describe('ReadingPane sensitivity', () => {
+	const email = makeEmail({
+		receivedAt: '2024-06-15',
+		sensitivity: 'confidential',
+		attachments: [
+			{ blobId: 'zip', name: 'data.zip', type: 'application/zip', size: 123 },
+			{ blobId: 'pdf', name: 'doc.pdf', type: 'application/pdf', size: 234 },
+		],
+	});
+	const props = () => ({ email, accountId: 'acc', mailboxes: [], currentRole: null, actions: acts() });
+	afterEach(() => {
+		e5ui.__resetForTests();
+		vi.restoreAllMocks();
+	});
+
+	it('labels advisory mail without disabling any action', async () => {
+		const input = props();
+		const view = render(ReadingPane, input);
+		expect(view.getByText('Confidential')).toBeVisible();
+		expect(view.getByText(/Label only/)).toHaveTextContent('does not restrict forwarding, downloading or printing');
+		await fireEvent.click(view.getByRole('button', { name: 'Forward' }));
+		expect(input.actions.onForward).toHaveBeenCalledOnce();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+		expect(view.container.querySelectorAll('a[download]')).toHaveLength(2);
+	});
+
+	it('blocks forward across different card and context policies, and refuses print at dispatch', async () => {
+		const open = vi.spyOn(window, 'open').mockReturnValue(null);
+		const input = props();
+		const restricted = makeEmail({ id: 'other', receivedAt: '2024-06-15',
+			sensitivityPolicy: { kind: 'enforceable', blocked: ['forward', 'print'] } });
+		const view = render(ReadingPane, { ...input, email: restricted, emails: [restricted, email] });
+		expect(view.getByText('Blocked here: Forward and Print')).toBeVisible();
+		expect(view.getByText(/Webmail controls/)).toHaveTextContent('cannot replace server enforcement');
+		expect(view.getByText(/Webmail controls/)).toHaveTextContent('Purview and OME protection are unavailable');
+		for (const name of ['Forward', 'Print']) {
+			const button = view.getByRole('button', { name });
+			expect(button).toBeDisabled();
+			await fireEvent.click(button);
+		}
+		printMessage(restricted);
+		expect(open).not.toHaveBeenCalled();
+		expect(input.actions.onForward).not.toHaveBeenCalled();
+		expect(view.container.querySelectorAll('a[download]')).toHaveLength(2);
+		await view.rerender({ ...input, emails: [email, restricted] });
+		expect(view.getByRole('button', { name: 'Forward' })).toBeDisabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+	});
+
+	it('uses thread restrictions for deep links and selected restrictions for a partial card', async () => {
+		const input = {
+			...props(), actions: acts({ onApplyQuickStep: vi.fn() }),
+			quickSteps: [{ id: '1', name: 'Send copy', icon: 'Zap', position: 0,
+				actions: [{ type: 'mark_read' as const }, { type: 'forward_to' as const }] }],
+		};
+		const view = render(ReadingPane, {
+			...input, emails: [{ ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['forward', 'print'] } }],
+		});
+		expect(view.getByRole('button', { name: 'Forward' })).toBeDisabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({
+			...input, email: { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } }, emails: [email],
+		});
+		expect(view.getByText('Blocked here: Download')).toBeVisible();
+		expect(view.container.querySelector('a[download], .sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({ ...input, emails: [email] });
+		expect(view.getByText('Send copy')).toBeVisible();
+	});
+
+	it('revokes an open preview, direct links, ZIP and offline transfer controls on download restriction', async () => {
+		const input = props();
+		const view = render(ReadingPane, input);
+		await fireEvent.click(view.getByRole('button', { name: 'Preview doc.pdf' }));
+		expect(view.getByRole('dialog')).toBeVisible();
+		const restricted = { ...email, sensitivityPolicy: { kind: 'enforceable', blocked: ['download'] } } satisfies Email;
+		await view.rerender({ ...input, email: restricted });
+		expect(view.getByText('Blocked here: Download')).toBeVisible();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(view.container.querySelector('a[download], .sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.getByRole('button', { name: 'Forward' })).toBeEnabled();
+		expect(view.getByRole('button', { name: 'Print' })).toBeEnabled();
+		e5ui.setCacheActive(true);
+		e5ui.durableTransferAvailable = true;
+		e5ui.setTransferRow('acc:zip', { state: 'transferring', committedBytes: 40, totalBytes: 123 });
+		await view.rerender(input);
+		expect(view.getByTestId('e5-transfer-row')).toBeVisible();
+		expect(view.getByTestId('e5-saveall-start')).toBeVisible();
+		await view.rerender({ ...input, email: restricted });
+		expect(view.queryByTestId('e5-transfer-row')).toBeNull();
+		expect(view.queryByTestId('e5-saveall-start')).toBeNull();
+		expect(view.queryByTestId('e5-saveall-retry')).toBeNull();
 	});
 });
 

@@ -23,6 +23,7 @@
 	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
 	import { printMessage } from '$lib/mail/printMessage';
+	import { blocks, messagePolicy, threadContext, withKnownSensitivity } from '$lib/mail/sensitivity';
 	import { t, locale } from '$lib/i18n';
 	import { assistComplete } from '$lib/jmap/client';
 	import type { Email, Mailbox, QuickStep } from '$lib/types/jmap';
@@ -151,6 +152,8 @@
 	// The conversation to stack — the full thread when supplied, else the single
 	// context message (so a one-message thread renders exactly one card).
 	const cards = $derived(emails && emails.length ? emails : [email]);
+	const contextMessage = $derived(threadContext(email, cards));
+	const policy = $derived(messagePolicy(contextMessage));
 
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
@@ -210,6 +213,9 @@
 
 	async function runAssist(mode: AssistMode) {
 		if (assistLoading) return;
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
 		assistMode = mode;
 		assistLoading = true;
 		assistError = '';
@@ -228,11 +234,12 @@
 			// SECURITY: the result is rendered as PLAIN TEXT ({assistResult} binding,
 			// never {@html}). LLM output is attacker-influenceable (the email body
 			// feeds the prompt), so treating it as HTML would be an XSS vector.
-			assistResult = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			const result = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (current()) assistResult = result;
 		} catch {
-			assistError = 'failed';
+			if (current()) assistError = 'failed';
 		} finally {
-			assistLoading = false;
+			if (current()) assistLoading = false;
 		}
 	}
 
@@ -283,7 +290,7 @@
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
 	let closed = false;
-	onDestroy(() => { closed = true; });
+	onDestroy(() => { closed = true; suggestionCache.clear(); });
 
 	// Smart-reply quick-response chips (#14): 1-tap short replies suggested from
 	// the message content via the existing assist provider. Cached per message so
@@ -294,8 +301,10 @@
 
 	async function loadReplySuggestions() {
 		if (!featureAssist || isSent || replyText.trim()) return;
-		const id = email.id;
-		const cached = suggestionCache.get(id);
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
+		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
 			return;
@@ -309,21 +318,24 @@
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
 			const raw = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (!current()) return;
 			const parsed = raw
 				.split('\n')
 				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
 				.filter(Boolean)
 				.slice(0, 3);
-			suggestionCache.set(id, parsed);
+			suggestionCache.set(key, parsed);
 			replySuggestions = parsed;
 		} catch {
-			replySuggestions = [];
+			if (current()) replySuggestions = [];
 		}
 	}
 
-	// Reset suggestions when the open message changes (cache still keyed by id).
+	// Message IDs can repeat in another mailbox.
 	$effect(() => {
 		void replyKey;
+		assistLoading = false;
+		dismissAssist();
 		replyText = '';
 		replySuggestions = [];
 	});
@@ -594,7 +606,7 @@
 				...(featureAssist
 					? [{ id: 'assist', label: t('mail.assist'), kind: 'menu' as const, priority: 5, width: 30, align: 'end' as const, icon: iconAssist, menuItems: assistMenuItems, onMenuSelect: (id: string) => runAssist(id === 'translate' ? 'translation' : 'summary') }]
 					: []),
-				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, onclick: () => printMessage(email) },
+				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, disabled: blocks(policy, 'print'), onclick: () => printMessage(contextMessage) },
 				{ id: 'star', label: isStarred ? 'Unstar' : 'Star', kind: 'icon', pinned: true, priority: 10, width: 26, align: 'end', active: isStarred, icon: iconStar, onclick: onStar }
 			]}
 		/>
@@ -722,14 +734,15 @@
 		<div class="sj-reading-pane__cards">
 			{#each cards as m (m.id)}
 				<MessageCard
-					email={m}
+					email={withKnownSensitivity(m, email)}
 					expanded={expandedIds.has(m.id)}
 					onToggle={() => toggleCard(m.id)}
 					accountId={accountId}
 					onReply={onReply}
 					onReplyAll={onReplyAll}
 					onForward={onForward}
-					onResend={onResend}
+					contextForwardBlocked={blocks(policy, 'forward')}
+					onResend={policy.kind === 'advisory' ? onResend : undefined}
 					onVoteResponse={onVoteResponse}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
@@ -738,7 +751,8 @@
 		</div>
 
 		<!-- Quick Steps (A2) -->
-		{#if quickSteps.length > 0 && onApplyQuickStep}
+		<!-- A macro can forward mail and its server-side definition can change. -->
+		{#if quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

@@ -1,3 +1,4 @@
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { reminderGet, reminderDismiss, reminderSnooze, type Reminder } from '$lib/jmap/client';
 
 export type SnoozePreset = '5m' | '1h' | 'tomorrow';
@@ -21,19 +22,37 @@ export class RemindersStore {
 	list = $state<Reminder[]>([]);
 	loading = $state(false);
 
+	// One store per keyed window. The signal is rotated with mailLoginGeneration
+	// and clears the old view synchronously, before Svelte disposes the window.
+	#login = mailLoginSignal();
+	#closed = false;
+
+	constructor() {
+		this.#login.addEventListener('abort', this.dispose, { once: true });
+	}
+
+	dispose = () => {
+		this.#login.removeEventListener('abort', this.dispose);
+		this.#closed = true;
+		this.list = [];
+		this.loading = false;
+	};
+
 	async load(): Promise<void> {
-		if (this.loading) return;
+		if (this.#closed || this.loading) return;
 		this.loading = true;
 		try {
-			this.list = await reminderGet();
+			const list = await reminderGet(this.#login);
+			if (!this.#closed) this.list = list;
 		} catch {
-			// Leave the current list on a transient fetch error — never blank the window.
+			// A transient error can only preserve rows of this still-open login.
 		} finally {
-			this.loading = false;
+			if (!this.#closed) this.loading = false;
 		}
 	}
 
 	async dismiss(id: string): Promise<void> {
+		if (this.#closed) return;
 		this.list = this.list.filter((r) => r.id !== id); // optimistic
 		try {
 			await reminderDismiss(id);
@@ -43,6 +62,7 @@ export class RemindersStore {
 	}
 
 	async dismissAll(): Promise<void> {
+		if (this.#closed) return;
 		this.list = [];
 		try {
 			await reminderDismiss();
@@ -52,6 +72,7 @@ export class RemindersStore {
 	}
 
 	async snooze(id: string, preset: SnoozePreset): Promise<void> {
+		if (this.#closed) return;
 		this.list = this.list.filter((r) => r.id !== id); // optimistic
 		try {
 			await reminderSnooze(id, presetToISO(preset));

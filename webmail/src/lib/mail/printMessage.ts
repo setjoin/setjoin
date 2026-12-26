@@ -2,6 +2,7 @@ import { renderEmailBodyHTML } from '$lib/sanitize';
 import { localeCode, t } from '$lib/i18n';
 import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { Email } from '$lib/types/jmap';
+import { blocks, messagePolicy } from './sensitivity';
 
 // Header fields + the plain-text body fallback are escaped via escapeHtml. The HTML
 // body itself is already script-free via renderEmailBodyHTML → sanitizeHTML, so it
@@ -21,6 +22,7 @@ import type { Email } from '$lib/types/jmap';
  * that up at the document level.
  */
 export function printMessage(email: Email): void {
+	if (blocks(messagePolicy(email), 'print')) return;
 	const from = email.from?.[0];
 	const fromName = from?.name || from?.email || '';
 	const fromEmail = from?.email || '';
