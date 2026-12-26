@@ -68,6 +68,7 @@ pub mod mapi_http_handler;
 pub mod meet;
 pub mod metrics;
 pub mod notes;
+pub mod notes_lock_verifier;
 pub mod oab_handler;
 pub mod office;
 pub mod office_provider;
