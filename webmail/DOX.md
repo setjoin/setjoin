@@ -2595,6 +2595,20 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Team batch freeze and cutover (H09, #1191)
+
+The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
+default OFF. [Synthetic scenarios](src/lib/migration/teamBatchFreezeCutover.test.ts)
+replay one team's locked membership and channel revisions, writer freezes,
+session handoffs and per-change checks. Unreliable deltas require a full scan.
+Each file reference needs a verified result. Unmigrated records need an
+approved read-only destination without wider access. Cutover and rollback
+require separate approval and a single writer. No branch performs writes.
+
+Inventory completeness and evidence are fixture inputs. Server enforcement,
+admin UI, second-device handoff and an authorized isolated Teams comparison
+across desktop, web and bot entry points remain unverified.
+
 **JMAP client (`src/lib/jmap/`):**
 
 - `client.ts`: `jmapCall`, `loadSession`, `mailboxGet`, `emailQuery`, `emailGet`, `searchSnippetGet(filter, ids)` (`SearchSnippet/get` — per-match `{emailId, subject, preview}` where subject/preview are ParadeDB BM25 HTML with `<mark>` highlights; default core+mail caps, same as `emailGet`), `threadGet`, `calendarEventGet`, `contactQuery`, `galSearch`, `uploadBlob` (one-shot hash+PUT, e.g. avatar upload — internally `sha256Hex(file)` + `putBlob(blobId, file)`; **`sha256Hex`/`putBlob` are exported separately (WAVE-5 #3)** so compose's upload UI can surface the two phases: the whole-file digest as an indeterminate "preparing" state, the `PUT /api/blobs/{sha}` as a real-progress "uploading" state via `XMLHttpRequest` — `fetch` can't report upload progress and has no native abort-via-signal for the request body — `putBlob` takes `{onProgress, signal}`), `emailSubmissionCancel`, `emailSubmissionGet`, `setMessageFocus(id, focused)` (Focused/Other split, V078 — `POST /messages/{id}/focus` via `httpRequest`, mirrors recall; the gateway also learns a per-sender override), `getAccountId`, `findFreeSlots`, `identities` load, `assistComplete(messages, locale?)` (B4 `POST /assist/complete` with `credentials: 'include'`; returns `data.content`, throws parsed `detail` on non-2xx). **Contact groups (A4):** `contactGroupGet(ids?)`, `contactGroupQuery(filter?)`, `contactGroupSet(create, update, destroy, members?)`, `contactGroupExpand(groupId)` — thin `ContactGroup/{get,query,set,expand}` wrappers (`CONTACT_CAPS`); `ContactGroup`/`ContactGroupMember`/`ExpandedRecipient` types in `$lib/types/jmap.ts`. **Find & merge duplicates:** `contactFindDuplicates()` (`ContactCard/findDuplicates`, `{accountId}`) returns `DuplicateCluster[]` (`{email, contactIds: string[]}`) — the reducer returns a **bare array** (not a `{list}` envelope) with `contactIds` as JSON numbers, which the client stringifies; `contactMerge(keepId, dropId)` (`ContactCard/merge`) unions drop into keep, `assertOk`-guarded. **Calendar ICS import:** `calendarEventImport(calendarId, ics, strategy)` (`CalendarEvent/import`, `CAL_CAPS`) → `{imported, skipped}`; `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`, `REMINDER_CAPS`) back the reminders window.
