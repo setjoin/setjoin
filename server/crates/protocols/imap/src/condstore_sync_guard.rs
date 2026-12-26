@@ -3,6 +3,11 @@
 //! For STORE, hold the locks through evaluation and commit, or atomically
 //! recheck scope, rights, checkpoint and row versions before writing. Only
 //! committed versions may be sent in FETCH replies, including for .SILENT.
+//!
+//! This guard requires a coherent snapshot within PostgreSQL's signed bigint
+//! range. A future watermark may belong to a different snapshot, so reject
+//! it even if FETCH would return nothing or STORE would match every row.
+//! Zero is only supported as the UNCHANGEDSINCE conflict sentinel.
 #![forbid(unsafe_code)]
 
 use crate::acl_rights_matrix::EffectiveRights;
@@ -166,6 +171,8 @@ impl<'a> Snapshot<'a> {
     }
 
     fn flags(&self, raw: &[&str]) -> Result<BTreeSet<&'a str>, Error> {
+        // Reject duplicates after case folding on both sides of the operation.
+        // Silently collapsing them could mask an inconsistent stored flag set.
         if raw.len() > MAX_FLAGS {
             return Err(Error::LimitExceeded);
         }
@@ -287,6 +294,8 @@ impl<'a> Snapshot<'a> {
                 }
                 Operation::Replace => {
                     // FLAGS also clears omitted flags, including \Seen and \Deleted.
+                    // Require rights over the entire old and new sets, even
+                    // when a protected flag would retain its current value.
                     self.check_write(&current)?;
                     let different = current != requested;
                     current.clone_from(&requested);

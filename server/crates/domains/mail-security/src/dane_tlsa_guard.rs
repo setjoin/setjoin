@@ -5,6 +5,11 @@
 //! The caller binds the DNSSEC-validated MX and complete _25._tcp TLSA answer
 //! to the same peer and attempt. Only trust AD from a local validating resolver
 //! or over an authenticated channel. This module performs no network I/O.
+//!
+//! Require both Secure status and AD to bind the validator verdict to the
+//! answer. Accept only DANE-TA and DANE-EE. A single unsupported or
+//! malformed record defers the whole answer, even alongside a usable match,
+//! so a partially understood rollover cannot silently weaken the policy.
 #![forbid(unsafe_code)]
 
 use sha2::{Digest, Sha256, Sha512};
@@ -122,6 +127,8 @@ fn matches_certificate(records: &[TlsaRecord<'_>], usage: u8, der: &[u8]) -> Res
         return Err(Denial::InvalidCertificate);
     }
     let (rest, cert) = X509CertificateParser::new()
+        // Only the original DER and SPKI bytes are needed for association
+        // matching. Extension and path validation belong to the TLS verifier.
         .with_deep_parse_extensions(false)
         .parse(der)
         .map_err(|_| Denial::InvalidCertificate)?;

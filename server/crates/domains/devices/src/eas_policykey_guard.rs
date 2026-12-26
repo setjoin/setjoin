@@ -116,6 +116,11 @@ impl PolicyKeyGuard {
         // Even a replay observes time. Defer the error so clock trouble
         // cannot prevent a wipe or leave an already superseded key active.
         let clock = self.observe_time(now);
+        let (floor, previous) = match &self.state {
+            State::Closed => return Err(Denial::Closed),
+            State::ProvisionRequired(last) => (*last, None),
+            State::Active(active) => (Some(active.key), Some(active.key)),
+        };
         let next = match response {
             Response::RemoteWipe | Response::WipeAcked => {
                 self.state = State::Closed;
@@ -123,11 +128,6 @@ impl PolicyKeyGuard {
             }
             Response::PolicyOffer(..) => return Err(Denial::InvalidKey),
             Response::Provisioned(key) => NonZeroU32::new(key.0).ok_or(Denial::InvalidKey)?,
-        };
-        let (floor, previous) = match &self.state {
-            State::Closed => return Err(Denial::Closed),
-            State::ProvisionRequired(last) => (*last, None),
-            State::Active(active) => (Some(active.key), Some(active.key)),
         };
         if floor.is_some_and(|last| next <= last) {
             return Err(Denial::StaleKey);
@@ -222,11 +222,8 @@ mod tests {
         guard
     }
 
-    #[test]
-    fn only_the_current_nonzero_final_key_admits_new_work() {
-        let live = binding(1, 2, 3, 4);
-        let mut guard = PolicyKeyGuard::new(live, None).unwrap();
-        let offer = Response::PolicyOffer(
+    fn offer() -> Response {
+        Response::PolicyOffer(
             PolicyKey(1),
             ProvisionDoc {
                 min_pin_length: 6,
@@ -237,8 +234,14 @@ mod tests {
                 require_device_encryption: true,
                 max_inactivity_seconds: 300,
             },
-        );
-        for response in [offer, provisioned(0)] {
+        )
+    }
+
+    #[test]
+    fn only_the_current_nonzero_final_key_admits_new_work() {
+        let live = binding(1, 2, 3, 4);
+        let mut guard = PolicyKeyGuard::new(live, None).unwrap();
+        for response in [offer(), provisioned(0)] {
             assert_eq!(guard.rotate(live, response, 1, 0), Err(Denial::InvalidKey));
         }
         assert_eq!(
@@ -364,10 +367,9 @@ mod tests {
                 guard.begin(live, PolicyKey(4), 10).err(),
                 Some(Denial::Closed)
             );
-            assert_eq!(
-                guard.rotate(live, provisioned(6), 10, 0),
-                Err(Denial::Closed)
-            );
+            for response in [offer(), provisioned(0), provisioned(6)] {
+                assert_eq!(guard.rotate(live, response, 10, 0), Err(Denial::Closed));
+            }
         }
         for response in [Response::RemoteWipe, Response::WipeAcked] {
             let mut guard = active(live);
