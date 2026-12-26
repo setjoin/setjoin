@@ -211,6 +211,7 @@ fn domain(value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+        && matches!(url::Host::parse(value), Ok(url::Host::Domain(_)))
 }
 
 fn mailbox(value: &str) -> bool {
@@ -563,6 +564,26 @@ mod tests {
             );
         }
         assert!(parse_report(&[0xff, 0x00]).is_err());
+    }
+
+    #[test]
+    fn rejects_numeric_hosts_in_contact_and_report_domains() {
+        let xml = report(RECORD);
+        for host in [
+            "192.0.2.1",
+            "0x7f.0x1",
+            "0X7F.0X01",
+            "0177.1",
+            "example.1-2",
+        ] {
+            for original in ["receiver.example", "example.org", "other.example"] {
+                assert_eq!(
+                    parse_report(xml.replace(original, host).as_bytes()),
+                    Err(ParseError::InvalidReport)
+                );
+            }
+        }
+        assert!(parse_report(xml.replace("example.org", "0x7f.example").as_bytes()).is_ok());
     }
 
     #[test]

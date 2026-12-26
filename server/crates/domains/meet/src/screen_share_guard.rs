@@ -138,12 +138,15 @@ impl ScreenShareGuard {
             return Err(Denial::WatermarkRequired);
         }
         let gate = facts.recording;
-        if gate.pending_stop().is_some() {
+        if gate.meeting_id() != self.meeting_id
+            || gate.room() != self.room
+            || gate.pending_stop().is_some()
+        {
             return Err(Denial::RecordingNotSynchronized);
         }
         match facts.recording_consent {
             None if gate.state() == State::Stopped => Ok(()),
-            Some(scope) if scope.meeting_id == self.meeting_id && scope.room == self.room => gate
+            Some(scope) => gate
                 .authorize_capture(scope)
                 .map_err(|_| Denial::RecordingNotSynchronized),
             _ => Err(Denial::RecordingNotSynchronized),
@@ -570,6 +573,25 @@ mod tests {
             allowed
         ));
         assert!(!guard.permits(&member, SCREEN, allowed));
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_gate_must_match_meeting_and_room_for_share_and_publication() -> Result<(), Denial> {
+        for (meeting_id, room) in [(6, HOST.room), (5, 8)] {
+            let (mut guard, gate) = setup()?;
+            let member = guard.admit(MEMBER)?;
+            let foreign = RecordQuorumGate::new(meeting_id, room, 0)
+                .map_err(|_| Denial::RecordingNotSynchronized)?;
+            assert_eq!(
+                guard.share(&member, REQUEST, SCREEN.video, facts(&foreign)),
+                Err(Denial::RecordingNotSynchronized)
+            );
+            assert_eq!(guard.epoch(), 0);
+            let _start = guard.share(&member, REQUEST, SCREEN.video, facts(&gate))?;
+            assert!(!guard.permits(&member, SCREEN, facts(&foreign)));
+            assert!(guard.permits(&member, SCREEN, facts(&gate)));
+        }
         Ok(())
     }
 

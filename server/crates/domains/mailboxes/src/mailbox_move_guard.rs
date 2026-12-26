@@ -329,12 +329,13 @@ impl<'a> MailboxMoveGuard<'a> {
 
     pub fn cutover(&mut self, live: Evidence<'_>, now: u64) -> Result<(), MoveError> {
         self.require(live.scope, State::Delta)?;
-        self.observe_time(now)?;
-        if now >= self.policy.rollback_until {
-            return Err(MoveError::OutsideWindow);
-        }
         self.check_frozen(live)
             .inspect_err(|_| self.state = State::Blocked)?;
+        self.observe_time(now)?;
+        if now >= self.policy.rollback_until {
+            self.state = State::Blocked;
+            return Err(MoveError::OutsideWindow);
+        }
         self.transfer(State::Cutover)
     }
 
@@ -529,6 +530,31 @@ mod tests {
         assert!(guard
             .checkpoints()
             .eq(last.map(|s| (s.mailbox_id, s.checkpoint))));
+    }
+
+    #[test]
+    fn broken_freeze_or_expired_window_blocks_cutover_retries() {
+        let inventory = [mailbox(1)];
+        let [a] = &inventory;
+        let rows = [snapshot(a, 1, 0)];
+        let live = evidence(&rows);
+        let unfrozen = Evidence {
+            source_frozen: false,
+            ..live
+        };
+        for (attempt, now, error) in [
+            (unfrozen, 99, FenceBroken),
+            (unfrozen, 150, FenceBroken),
+            (live, 150, OutsideWindow),
+        ] {
+            let mut guard = seeded(&inventory, live);
+            assert_eq!(guard.cutover(attempt, now), Err(error));
+            assert_eq!(guard.state(), State::Blocked);
+            assert_eq!(guard.cutover(live, 100), Err(InvalidTransition));
+            assert_eq!(guard.delta(live), Err(InvalidTransition));
+            assert_eq!(guard.authority(), Authority::Exchange);
+            assert_eq!(guard.abort(SCOPE), Ok(()));
+        }
     }
 
     #[test]
