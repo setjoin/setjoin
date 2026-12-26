@@ -239,11 +239,34 @@ describe("OfficeHandoff", () => {
 		async (step) => {
 			const { handoff, cleanup } = fixture({ [step]: fail });
 			await expect(handoff.run()).rejects.toThrow(/^Office handoff failed$/);
+			await expect(handoff.revoke()).resolves.toBeUndefined();
 			expect(handoff.state).toBe("Revoked");
 			const expected = step === "download" ? ["unlock"] : ["wipe", "unlock"];
 			expect(cleanup).toEqual(step === "lock" ? [] : expected);
 		},
 	);
+
+	it("waits for cleanup without replaying a failed transfer on revocation", async () => {
+		const entered = gate();
+		const resume = gate();
+		const { handoff, cleanup } = fixture({
+			edit: fail,
+			wipeTemp: async () => {
+				entered.release();
+				await resume.wait;
+			},
+		});
+		const pending = handoff.run();
+		await entered.wait;
+		const settled = vi.fn();
+		const revoked = handoff.revoke().then(settled);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		expect(settled).not.toHaveBeenCalled();
+		resume.release();
+		await expect(pending).rejects.toThrow(/^Office handoff failed$/);
+		await revoked;
+		expect(cleanup).toEqual(["unlock"]);
+	});
 
 	it("keeps revocation terminal even if Drive has answered and cleanup is pending", async () => {
 		const entered = gate();
@@ -270,6 +293,7 @@ describe("OfficeHandoff", () => {
 			const wipe = vi.spyOn(deps, "wipeTemp");
 			const unlock = vi.spyOn(deps, "unlock");
 			await expect(handoff.run()).rejects.toThrow(/^Office handoff cleanup failed$/);
+			await expect(handoff.revoke()).rejects.toThrow(/^Office handoff cleanup failed$/);
 			expect(handoff.state).toBe("Revoked");
 			expect(wipe).toHaveBeenCalledTimes(1);
 			expect(unlock).toHaveBeenCalledTimes(1);

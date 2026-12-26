@@ -3,6 +3,7 @@ import { aborted } from "node:util";
 import { isOfficeEditPath } from "../../../../../webmail/src/lib/drive/sync/names.js";
 
 export type OfficeHandoffResult = "Saved" | "Conflict" | "Revoked";
+type TransferOutcome = OfficeHandoffResult | "Failed";
 export type OfficeHandoffState =
 	| "Idle"
 	| "Locked"
@@ -68,7 +69,7 @@ export class OfficeHandoff {
 	readonly #deps: OfficeHandoffDeps;
 	readonly #controller = new AbortController();
 	#state: OfficeHandoffState = "Idle";
-	#running?: Promise<OfficeHandoffResult>;
+	#running?: Promise<TransferOutcome>;
 	#locked = false;
 	#tempStarted = false;
 
@@ -80,13 +81,16 @@ export class OfficeHandoff {
 		return this.#state;
 	}
 
-	run(): Promise<OfficeHandoffResult> {
+	async run(): Promise<OfficeHandoffResult> {
 		if (this.#running || this.#state !== "Idle") {
-			return Promise.reject(new Error("Office handoff is no longer idle"));
+			throw new Error("Office handoff is no longer idle");
 		}
 		// Publish the join handle before calling even the first adapter.
 		this.#running = Promise.resolve().then(() => this.#execute());
-		return this.#running;
+		// Only cleanup errors reject the promise shared with revoke().
+		const result = await this.#running;
+		if (result === "Failed") throw new Error("Office handoff failed");
+		return result;
 	}
 
 	async revoke(): Promise<void> {
@@ -96,14 +100,14 @@ export class OfficeHandoff {
 		await this.#running;
 	}
 
-	async #execute(): Promise<OfficeHandoffResult> {
+	async #execute(): Promise<TransferOutcome> {
 		const { signal } = this.#controller;
 		let result: OfficeHandoffResult = "Revoked";
 		try {
 			result = await this.#transfer(signal);
 		} catch {
 			// Filesystem and transport errors can contain paths or session details.
-			if (!signal.aborted) throw new Error("Office handoff failed");
+			if (!signal.aborted) return "Failed";
 		} finally {
 			if (result === "Revoked") {
 				this.#state = "Revoked";
@@ -139,7 +143,7 @@ export class OfficeHandoff {
 			this.#tempStarted = true;
 			await this.#deps.writeTemp(filename, original, signal);
 		} finally {
-			original.fill(0);
+			if (original instanceof Uint8Array) original.fill(0);
 		}
 		signal.throwIfAborted();
 		if ((await this.#deps.authorized(signal)) !== true) return "Revoked";
@@ -163,7 +167,7 @@ export class OfficeHandoff {
 			);
 			return result === "Saved" || result === "Conflict" ? result : "Revoked";
 		} finally {
-			bytes.fill(0);
+			if (bytes instanceof Uint8Array) bytes.fill(0);
 		}
 	}
 
