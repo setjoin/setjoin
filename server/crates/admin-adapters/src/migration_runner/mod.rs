@@ -25,6 +25,7 @@ pub mod ews;
 pub mod ews_batch_plan;
 pub mod ews_throttle_budget;
 mod ews_xml;
+pub mod exchange_migration_engine;
 mod folder_i18n;
 pub mod imap;
 pub mod m365;

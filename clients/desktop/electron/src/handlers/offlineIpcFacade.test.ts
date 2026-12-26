@@ -158,6 +158,84 @@ describe("offline IPC account lifetime", () => {
 		expect(() => session.subscribe(send)).toThrow(/revoked/);
 	});
 
+	it("disposes listeners, sync and Office work without purging cached data", async () => {
+		const { facade, session, notes, wipe, purgeAccount, office, readMail } = await fixture();
+		const read = gate();
+		readMail.mockImplementationOnce(async () => {
+			await read.promise;
+			return "complete";
+		});
+		session.putNote(note);
+		const handoff = editor();
+		office.mockReturnValueOnce(handoff.deps);
+		const open = session.handlers.offline_office_open(1, 2, "libreoffice");
+		await handoff.editing;
+		await session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const [, ctx] = readMail.mock.calls[0];
+		const send = vi.fn<OfflineStatusSender>();
+		const stopped = vi.fn();
+		session.subscribe(() => {
+			void facade.dispose().then(stopped);
+		});
+		session.subscribe(send);
+		session.handlers.offline_mail_enqueue(clientId, privateText);
+		const again = facade.dispose().then(stopped);
+		expect(ctx.signal.aborted).toBe(true);
+		expect(ctx.fence.isCommitAllowed()).toBe(false);
+		expect(() => session.putNote(note)).toThrow(/revoked/);
+		expect(send).not.toHaveBeenCalled();
+		expect(await open).toBe("Revoked");
+		expect(handoff.wipeTemp).toHaveBeenCalledOnce();
+		expect(handoff.unlock).toHaveBeenCalledOnce();
+		expect(stopped).not.toHaveBeenCalled();
+		read.release();
+		await again;
+		expect(stopped).toHaveBeenCalledTimes(2);
+		expect(await facade.switchAccount("7")).toBeNull();
+		expect(notes.openAccount(7).get(note.id)).toEqual(note);
+		expect(wipe).not.toHaveBeenCalled();
+		expect(purgeAccount).not.toHaveBeenCalled();
+	});
+
+	it("joins a purge already in progress and cancels the incoming account on dispose", async () => {
+		const { facade, notes, purgeAccount } = await fixture();
+		const open = vi.spyOn(notes, "openAccount");
+		const purge = gate();
+		purgeAccount.mockReturnValueOnce(purge.promise);
+		const switched = facade.switchAccount("8");
+		const stopped = vi.fn();
+		const shutdown = facade.dispose().then(stopped);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(purgeAccount.mock.calls).toEqual([["7"]]);
+		expect(stopped).not.toHaveBeenCalled();
+		purge.release();
+		await shutdown;
+		expect(await switched).toBeNull();
+		expect(open).not.toHaveBeenCalled();
+	});
+
+	it("treats a truthy non-boolean network observation as offline for sync and status", async () => {
+		const networkCost = vi.fn<NonNullable<OfflineIpcDependencies["networkCost"]>>();
+		const { session } = await fixture({ networkCost });
+		const send = vi.fn<OfflineStatusSender>();
+		session.subscribe(send);
+		await session.updateNetwork("false" as unknown as boolean);
+		expect(networkCost).not.toHaveBeenCalled();
+		expect(send.mock.calls).toEqual([
+			["offline_status", { app: "mail", status: "offline", toast: "default" }],
+		]);
+	});
+
+	it("keeps an earlier revocation mandatory if its first purge failed before quit", async () => {
+		const { facade, purgeAccount } = await fixture();
+		purgeAccount.mockRejectedValueOnce(new Error(privateText));
+		await expect(facade.revokeAccount("7")).rejects.toThrow(/^Offline account transition failed$/);
+		await facade.dispose();
+		expect(purgeAccount.mock.calls).toEqual([["7"], ["7"]]);
+		expect(await facade.switchAccount("8")).toBeNull();
+	});
+
 	it("fences immediately, waits for late work, and admits only the latest target", async () => {
 		const { facade, session, notes, readMail, flushOutbox, purgeAccount } = await fixture();
 		const releaseRead = gate();

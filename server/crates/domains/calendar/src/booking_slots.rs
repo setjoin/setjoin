@@ -5,14 +5,16 @@
 use crate::recurrence_dst::{resolve_local, DstPolicy, FoldPolicy, GapPolicy};
 use jiff::{
     civil::{Time, Weekday},
-    tz::TimeZone,
+    tz::{Offset, TimeZone},
     SignedDuration, Timestamp, ToSpan,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 /// Absolute response limit even when a caller requests more.
 pub const MAX_SLOTS: usize = 4096;
+/// Maximum weekly windows supplied per page, including duplicates.
+pub const MAX_WORKING_HOURS: usize = 256;
 const MINUTES_PER_DAY: u16 = 1440;
 const DST: DstPolicy = DstPolicy {
     gap: GapPolicy::Skip,
@@ -21,7 +23,7 @@ const DST: DstPolicy = DstPolicy {
 
 /// Half-open host-local window in minutes since midnight. Use 1440 for
 /// midnight at the end of the day. Split overnight hours at midnight.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WorkingHours {
     pub weekday: Weekday,
     pub start_minute: u16,
@@ -57,10 +59,17 @@ impl BookingPage<'_> {
         if !(1..=MINUTES_PER_DAY).contains(&self.duration_minutes) {
             return Err(SlotError::InvalidDuration);
         }
+        if self.working_hours.len() > MAX_WORKING_HOURS {
+            return Err(SlotError::InvalidWorkingHours);
+        }
+        let mut seen = HashSet::new();
         let mut starts = HashMap::new();
         for hours in self.working_hours {
             if hours.start_minute >= hours.end_minute || hours.end_minute > MINUTES_PER_DAY {
                 return Err(SlotError::InvalidWorkingHours);
+            }
+            if !seen.insert(hours) {
+                continue;
             }
             let day = starts.entry(hours.weekday).or_insert_with(BTreeSet::new);
             let mut minute = hours.start_minute;
@@ -126,7 +135,8 @@ pub fn generate_slots(
     let mut intervals = intervals.into_iter().peekable();
     let mut slots = Vec::new();
     let first = page.zone.to_datetime(earliest).date();
-    let last = page.zone.to_datetime(latest).date();
+    // A fold can move the local date back before the end of the window.
+    let last = Offset::MAX.to_datetime(latest).date();
     for date in first.series(1.day()).take_while(|&date| date <= last) {
         let Some(minutes) = starts.get(&date.weekday()) else {
             continue;
@@ -269,6 +279,18 @@ mod tests {
     }
 
     #[test]
+    fn working_hours_limit_counts_duplicates_before_expansion() {
+        let schedule = [hours(Monday, 540, 600); MAX_WORKING_HOURS];
+        let starts = page(&UTC, &schedule).weekly_starts().unwrap();
+        assert_eq!(starts.get(&Monday), Some(&BTreeSet::from([540, 570])));
+        let oversized = [hours(Monday, 540, 600); MAX_WORKING_HOURS + 1];
+        assert_eq!(
+            page(&UTC, &oversized).weekly_starts(),
+            Err(SlotError::InvalidWorkingHours)
+        );
+    }
+
+    #[test]
     fn oversized_limit_is_bounded() {
         let schedule = [hours(Monday, 0, 1440)];
         let mut page = page(&UTC, &schedule);
@@ -323,6 +345,20 @@ mod tests {
         assert_eq!(
             generate_slots(&page, window.start, window, &[], 10).unwrap(),
             [ts("2026-10-03T15:45Z")..ts("2026-10-03T16:15Z")]
+        );
+    }
+
+    #[test]
+    fn fold_across_midnight_keeps_first_minute_of_the_next_date() {
+        // Newfoundland rolled back from Sunday 00:01 to Saturday 23:01.
+        let zone = TimeZone::get("America/St_Johns").unwrap();
+        let schedule = [hours(Sunday, 0, 1)];
+        let mut page = page(&zone, &schedule);
+        page.duration_minutes = 1;
+        let window = ts("2009-11-01T02:29Z")..ts("2009-11-01T02:45Z");
+        assert_eq!(
+            generate_slots(&page, window.start, window, &[], 10).unwrap(),
+            [ts("2009-11-01T02:30Z")..ts("2009-11-01T02:31Z")]
         );
     }
 

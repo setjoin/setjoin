@@ -3,5 +3,6 @@ pub mod accepted_drain_adapter;
 #[cfg(test)]
 mod accepted_drain_adapter_tests;
 pub mod breakout_room_plan;
+pub mod meet_office_session;
 pub mod office_deck_broadcast;
 pub mod slide_overlay_plan;

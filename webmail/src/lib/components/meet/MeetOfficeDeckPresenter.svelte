@@ -228,7 +228,8 @@
 		font-weight: var(--weight-semibold);
 		gap: var(--space-1);
 	}
-	.pages :global(button[aria-disabled='true']) {
+	.pages :global(button.sj-iconbtn[aria-disabled='true']) {
+		background: transparent;
 		color: var(--text-disabled);
 		cursor: not-allowed;
 	}
@@ -258,8 +259,10 @@
 
 	@media (forced-colors: active) {
 		section, .notice { border: 1px solid CanvasText; }
-		.pages :global(button[aria-disabled='true']) {
+		.pages :global(button.sj-iconbtn[aria-disabled='true']) {
+			background: ButtonFace;
 			color: GrayText;
+			border-color: GrayText;
 		}
 	}
 </style>

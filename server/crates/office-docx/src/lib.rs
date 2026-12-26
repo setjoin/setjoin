@@ -153,6 +153,7 @@ mod package;
 pub mod pagination;
 pub mod references;
 pub mod review;
+pub mod review_pipeline;
 mod save;
 pub mod style_cascade;
 pub mod templates;

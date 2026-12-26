@@ -29,21 +29,21 @@
 			title: 'Recording timeline', position: 'Playback position', preview: 'Preview', of: 'of',
 			chapters: 'Chapters', office: 'Office cues', chapter: 'Chapter',
 			slide: 'Slide', sheet: 'Sheet', doc: 'Document',
-			help: 'Use ← or → to move 5 seconds, Home or End to jump to either end, and Enter to seek. Esc cancels.',
+			help: 'Use ← or → to move 5 seconds, Page Up or Page Down to move 30 seconds, and Home or End to jump to either end. Press Enter to seek. Esc cancels.',
 			unavailable: 'Recording duration unavailable', empty: 'No markers in this recording',
 		},
 		zh: {
 			title: '录制时间轴', position: '播放位置', preview: '预览', of: '共',
 			chapters: '章节', office: 'Office 标记', chapter: '章节',
 			slide: '幻灯片', sheet: '工作表', doc: '文档',
-			help: '按 ← 或 → 移动 5 秒，按 Home 或 End 跳到开头或结尾，按 Enter 确认跳转，按 Esc 取消。',
+			help: '按 ← 或 → 移动 5 秒，按 Page Up 或 Page Down 移动 30 秒，按 Home 或 End 跳到开头或结尾，按 Enter 确认跳转，按 Esc 取消。',
 			unavailable: '无法获取录制时长', empty: '此录制没有标记',
 		},
 		de: {
 			title: 'Zeitleiste der Aufnahme', position: 'Wiedergabeposition', preview: 'Vorschau', of: 'von',
 			chapters: 'Kapitel', office: 'Office-Marken', chapter: 'Kapitel',
 			slide: 'Folie', sheet: 'Tabellenblatt', doc: 'Dokument',
-			help: 'Mit ← oder → um 5 Sekunden springen, mit Pos1 oder Ende zum Anfang oder Ende. Eingabe bestätigt, Esc bricht ab.',
+			help: 'Mit ← oder → um 5 Sekunden springen, mit Bild auf oder Bild ab um 30 Sekunden, mit Pos1 oder Ende zum Anfang oder Ende. Eingabe bestätigt, Esc bricht ab.',
 			unavailable: 'Aufnahmedauer nicht verfügbar', empty: 'Keine Marken in dieser Aufnahme',
 		},
 	}[$locale]);
@@ -73,6 +73,7 @@
 	// Keep simultaneous markers in source order. A chapter never replaces the active Office cue.
 	const markers = $derived(cues
 		.filter(({ atUs }) => duration > 0 && Number.isSafeInteger(atUs) && atUs >= 0 && atUs <= duration)
+		.map(cue => ({ ...cue, label: cue.label.replace(/\p{Bidi_Control}/gu, '').trim() }))
 		.sort((a, b) => a.atUs - b.atUs));
 	const chapters = $derived(markers.filter((cue) => cue.kind === 'chapter'));
 	const office = $derived(markers.filter((cue) => cue.kind !== 'chapter'));
@@ -101,11 +102,14 @@
 		switch (event.key) {
 			case 'ArrowLeft': case 'ArrowDown': preview = clamp(position - 5 * second, duration); break;
 			case 'ArrowRight': case 'ArrowUp': preview = clamp(position + 5 * second, duration); break;
+			case 'PageUp': preview = clamp(position + 30 * second, duration); break;
+			case 'PageDown': preview = clamp(position - 30 * second, duration); break;
 			case 'Home': preview = 0; break;
 			case 'End': preview = duration; break;
 			case 'Enter': seek(position); break;
 			case 'Escape':
 				if (preview === null) return;
+				event.stopPropagation();
 				preview = null;
 				break;
 			default: return;
@@ -124,7 +128,7 @@
 						<Button variant="ghost" aria-current={index === activeIndex ? 'time' : undefined}
 							onclick={() => seek(cue.atUs)}>
 							<span class="time">{timestamp(cue.atUs)}</span>
-							<span>{cueName(cue)}</span>
+							<span>{copy[cue.kind]} <bdi dir="auto">{cue.label}</bdi></span>
 						</Button>
 					</li>
 				{/each}
@@ -206,7 +210,7 @@
 		padding: 0;
 	}
 	li { max-width: 100%; }
-	li :global(button) {
+	.track :global(button) {
 		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;
@@ -222,7 +226,7 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		input, li :global(button) {
+		input, .track :global(button) {
 			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
 		}

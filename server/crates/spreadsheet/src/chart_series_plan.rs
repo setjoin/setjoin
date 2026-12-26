@@ -201,10 +201,10 @@ pub fn plan_series(kind: ChartKind, sources: &[SeriesSource<'_>]) -> Result<Char
             if !value.is_finite() || (kind == ChartKind::Pie && value <= 0.0) {
                 return;
             }
-            let value = if kind == ChartKind::WinLoss && value != 0.0 {
-                value.signum()
-            } else {
-                value
+            let value = match kind {
+                ChartKind::WinLoss if value == 0.0 => 0.0,
+                ChartKind::WinLoss => value.signum(),
+                _ => value,
             };
             min = min.min(value);
             max = max.max(value);
@@ -316,6 +316,9 @@ mod tests {
                 point(5, 1.0)
             ]]
         );
+        for point in plan.series.iter().flatten().filter(|p| p.value == 0.0) {
+            assert_eq!(point.value.to_bits(), 0.0_f64.to_bits());
+        }
         assert_eq!(plan.axis, Some(bounds(-1.0, 1.0, 1.0)));
         Ok(())
     }
