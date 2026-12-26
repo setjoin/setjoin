@@ -1,8 +1,8 @@
 //! Slide-local object effects. No slide transitions, presenter content or wall clock.
+#[cfg(test)]
+mod animation_tests;
 mod path;
 mod playback;
-#[cfg(test)]
-mod tests;
 mod xml;
 
 use crate::{ObjectId, ObjectRegistry};

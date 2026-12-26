@@ -4,9 +4,9 @@
 use proptest::{prelude::*, test_runner::RngSeed};
 use setjoin_presentation_format::animation::*;
 use setjoin_presentation_format::{
-    Bounds, DisplayEvent, DisplayId, FocusTarget, ObjectId, ObjectMeta, ObjectRegistry, ShapeFill,
-    ShapeGeometry, ShapeObject, SlideId, SlideObject, SlideTransition, SlideshowController,
-    SlideshowDeck, SlideshowSlide, TransitionEffect, TransitionEvent,
+    open, Bounds, DisplayEvent, DisplayId, FocusTarget, ObjectId, ObjectMeta, ObjectRegistry,
+    ReadOnlyCode, ShapeFill, ShapeGeometry, ShapeObject, SlideId, SlideObject, SlideTransition,
+    SlideshowController, SlideshowDeck, SlideshowSlide, TransitionEffect, TransitionEvent,
 };
 use std::time::Duration;
 
@@ -17,6 +17,51 @@ const TRIGGER: ObjectId = ObjectId(4);
 const FIRST: SlideId = SlideId(256);
 const SECRET: &str = "SYNTHETIC-PRIVATE-NOTES";
 const PM: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+
+// Reuse the synthetic slide and part graph from the unit tests. The integration
+// target supplies its own ZIP writer because the library archive module is private.
+#[path = "../src/tests/fixture.rs"]
+#[allow(dead_code)]
+mod fixture;
+
+mod archive {
+    use std::io::{Cursor, Write};
+
+    pub type Entries = std::collections::BTreeMap<String, Vec<u8>>;
+
+    pub fn write_archive(entries: &Entries) -> zip::result::ZipResult<Vec<u8>> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in entries {
+            zip.start_file(name.as_str(), zip::write::SimpleFileOptions::default())?;
+            zip.write_all(data)?;
+        }
+        Ok(zip.finish()?.into_inner())
+    }
+}
+
+fn package_with_timing(xml: &str) -> Vec<u8> {
+    let mut deck = fixture::Fixture::standard();
+    deck.replace(
+        "ppt/slides/slide1.xml",
+        "</p:sld>",
+        &format!("{xml}</p:sld>"),
+    );
+    deck.bytes()
+}
+
+fn assert_refused(xml: &str, expected: AnimationError) {
+    assert_eq!(TimingXml::parse(xml).unwrap_err(), expected, "{xml}");
+    let original = package_with_timing(xml);
+    let read_only = open(original.clone())
+        .into_read_only()
+        .expect("unsupported timing must be read-only");
+    assert!(read_only.has_code(ReadOnlyCode::UnsupportedSlide));
+    assert!(read_only
+        .reasons()
+        .iter()
+        .any(|reason| reason.detail.contains(&expected.to_string())));
+    assert_eq!(read_only.original_bytes(), original);
+}
 
 fn step(target: u32, effect: Effect, start: AnimationStartMode, delay_ms: u32) -> AnimationStep {
     AnimationStep {
@@ -478,6 +523,111 @@ fn controller_keeps_transition_events_and_private_notes_separate() {
     c.cancel().unwrap();
     assert!(!c.animations().trigger_armed(TRIGGER));
     assert!(c.current_notes().is_none());
+}
+
+#[test]
+fn second_interactive_click_group_cannot_become_a_main_click() {
+    let interactive = |second: &str| {
+        format!(
+            r#"<p:timing xmlns:p="{PM}"><p:tnLst>
+      <p:seq><p:cTn id="1" nodeType="interactiveSeq">
+        <p:stCondLst><p:cond evt="onClick"><p:tgtEl><p:spTgt spid="4"/></p:tgtEl></p:cond></p:stCondLst>
+        <p:childTnLst>
+          <p:par><p:cTn id="2"><p:childTnLst>
+            <p:par><p:cTn id="3" presetClass="entr" nodeType="clickEffect"><p:childTnLst>
+              <p:animEffect filter="fade"><p:cBhvr><p:cTn id="4" dur="200"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl></p:cBhvr></p:animEffect>
+            </p:childTnLst></p:cTn></p:par>
+          </p:childTnLst></p:cTn></p:par>
+          <p:par><p:cTn id="5"><p:childTnLst>
+            <p:par><p:cTn id="6" presetClass="emph" {second}><p:childTnLst>
+              <p:animRot><p:cBhvr><p:cTn id="7" dur="200"/><p:tgtEl><p:spTgt spid="3"/></p:tgtEl></p:cBhvr></p:animRot>
+            </p:childTnLst></p:cTn></p:par>
+          </p:childTnLst></p:cTn></p:par>
+        </p:childTnLst>
+      </p:cTn></p:seq>
+    </p:tnLst></p:timing>"#
+        )
+    };
+    for second in [r#"nodeType="clickEffect""#, ""] {
+        let xml = interactive(second);
+        assert_refused(&xml, AnimationError::UnsupportedTiming);
+        let marked_seq = xml.replace(
+            r#"<p:seq><p:cTn id="1" nodeType="interactiveSeq">"#,
+            r#"<p:seq nodeType="interactiveSeq"><p:cTn id="1">"#,
+        );
+        assert_refused(&marked_seq, AnimationError::UnsupportedTiming);
+    }
+    for (kind, start) in [("withEffect", WithPrevious), ("afterEffect", AfterPrevious)] {
+        let xml = interactive(&format!(r#"nodeType="{kind}""#));
+        let parsed = TimingXml::parse(&xml).unwrap();
+        assert_eq!(
+            parsed.timeline.steps(),
+            [
+                step(2, Effect::Fade, OnShapeClick(TRIGGER), 0),
+                step(3, Effect::Spin, start, 0)
+            ]
+        );
+        assert!(open(package_with_timing(&xml)).is_editable());
+    }
+}
+
+#[test]
+fn unsupported_timing_children_never_disappear_during_admission() {
+    let valid = timeline().to_xml();
+    for unsupported in [
+        "<p:bogus/>",
+        "<p:excl><p:cTn id=\"500\"/></p:excl>",
+        "<p:audio/>",
+        "<p:video/>",
+        "<p:cmd/>",
+        "<p:animMotion/>",
+        "<p:set/>",
+        r#"<p:par><p:cTn id="501"><p:childTnLst><p:animEffect filter="fade"><p:cBhvr>
+        <p:cTn id="502" dur="200"/><p:tgtEl><p:spTgt spid="2"/></p:tgtEl>
+        </p:cBhvr></p:animEffect></p:childTnLst></p:cTn></p:par>"#,
+    ] {
+        // A valid sibling must not mask an unsupported time node at any level.
+        for marker in ["</p:tnLst>", "<p:seq ", "<p:animEffect ", "</p:animEffect>"] {
+            assert!(valid.contains(marker));
+            let replacement = if marker == "</p:animEffect>" {
+                format!("{marker}{unsupported}")
+            } else {
+                format!("{unsupported}{marker}")
+            };
+            assert_refused(
+                &valid.replacen(marker, &replacement, 1),
+                AnimationError::UnsupportedTiming,
+            );
+        }
+    }
+    let extension = r#"<p:extLst><p:ext uri="urn:test"><p:audio/></p:ext></p:extLst><v:data xmlns:v="urn:vendor"><p:bogus/></v:data>"#;
+    let only = format!(r#"<p:timing xmlns:p="{PM}"><p:tnLst>{extension}</p:tnLst></p:timing>"#);
+    assert_refused(&only, AnimationError::InvalidTiming);
+    let inert = valid.replace("</p:animEffect>", &format!("</p:animEffect>{extension}"));
+    let parsed = TimingXml::parse(&inert).unwrap();
+    assert_eq!(parsed.timeline, timeline());
+    assert_eq!(parsed.with_timeline(&parsed.timeline).unwrap(), inert);
+    assert!(open(package_with_timing(&inert)).is_editable());
+}
+
+#[test]
+fn additional_lists_cannot_hide_unsupported_children() {
+    let xml = timeline().to_xml();
+    let hidden = "<p:childTnLst><p:audio/></p:childTnLst>";
+    let duplicate = xml.replacen("</p:childTnLst>", &format!("</p:childTnLst>{hidden}"), 1);
+    assert_refused(&duplicate, AnimationError::InvalidTiming);
+    let duplicate_timing = xml.replacen(
+        "<p:cBhvr>",
+        &format!(r#"<p:cBhvr><p:cTn id="501">{hidden}</p:cTn>"#),
+        1,
+    );
+    assert_refused(&duplicate_timing, AnimationError::InvalidTiming);
+    let nested = xml.replacen(
+        "<p:cBhvr><p:cTn id=\"6\" dur=\"200\" fill=\"hold\"/>",
+        &format!(r#"<p:cBhvr><p:cTn id="6" dur="200">{hidden}</p:cTn>"#),
+        1,
+    );
+    assert_refused(&nested, AnimationError::UnsupportedTiming);
 }
 
 #[test]

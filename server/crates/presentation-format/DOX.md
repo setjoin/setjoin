@@ -317,7 +317,12 @@ The standalone D03 model can check both with `validate_objects`.
   IDs encode interleaving across these sequences. `TimingXml::parse` and
   `with_timeline` support standalone round trips. Edits replace only
   recognized sequences and preserve surrounding bytes, including build
-  lists and unknown extension siblings. Noncanonical imported sequences
+  lists and unknown extension siblings. Timing lists admit only parallel
+  and sequential containers, with recognized behaviors inside preset
+  effects. The root time list requires a container. Extension lists and
+  foreign markup remain inert. Unsupported PresentationML children and
+  additional click groups within one interactive sequence make the package
+  read-only. Relative followers keep their shape trigger. Noncanonical imported sequences
   can be replayed when understood, but a rewrite that cannot verify the
   entire sequence is refused. Invalid targets, malformed trees and
   unsupported presets fail package admission with the original bytes.
@@ -326,7 +331,7 @@ The standalone D03 model can check both with `validate_objects`.
   is capped at 2 MiB, 24,000 nodes and depth 32 inside the shared XML limits.
 
 `tests/animation_d12.rs` exercises the clock, XML, D03 identity, keyframes
-and controller. `src/animation/tests.rs` covers synthetic PPTX revisions,
+and controller. `src/animation/animation_tests.rs` covers synthetic PPTX revisions,
 save/reopen and duplication. Native LTSC 2024 comparison, device start
 times, pixel rendering and UI integration remain unverified.
 

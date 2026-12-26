@@ -83,28 +83,55 @@ fn delay(ct: Node<'_, '_>) -> Result<u32, AnimationError> {
     }
 }
 
-fn step(ct: Node<'_, '_>, interactive: Option<ObjectId>) -> Result<AnimationStep, AnimationError> {
-    let list = child(ct, PM_NS, "childTnLst").ok_or(InvalidTiming)?;
-    let mut behaviors = list
-        .children()
-        .filter(|n| n.tag_name().namespace() == Some(PM_NS) && child(*n, PM_NS, "cBhvr").is_some());
-    let first = behaviors.next().ok_or(UnsupportedTiming)?;
-    // PowerPoint often emits a visibility set before the actual behavior.
-    let behavior = if is_el(first, PM_NS, "set") {
-        behaviors.next().unwrap_or(first)
-    } else {
-        first
-    };
-    let common = child(behavior, PM_NS, "cBhvr").ok_or(InvalidTiming)?;
-    let target_id = target(common)?;
-    if first != behavior && target(child(first, PM_NS, "cBhvr").ok_or(InvalidTiming)?)? != target_id
-    {
+// Only extension lists and foreign markup are inert. Callers must account
+// for every other PresentationML child, including unsupported media nodes.
+fn timing_children<'a, 'b>(list: Node<'a, 'b>) -> impl Iterator<Item = Node<'a, 'b>> {
+    list.children()
+        .filter(|n| n.tag_name().namespace() == Some(PM_NS) && !is_el(*n, PM_NS, "extLst"))
+}
+
+fn unique_child<'a, 'b>(
+    node: Node<'a, 'b>,
+    name: &str,
+) -> Result<Option<Node<'a, 'b>>, AnimationError> {
+    let mut matches = node.children().filter(|n| is_el(*n, PM_NS, name));
+    let first = matches.next();
+    if matches.next().is_some() {
         return Err(InvalidTiming);
+    }
+    Ok(first)
+}
+
+fn step(
+    decoder: &mut Decoder,
+    ct: Node<'_, '_>,
+    list: Node<'_, '_>,
+    interactive: Option<ObjectId>,
+) -> Result<AnimationStep, AnimationError> {
+    let mut behaviors = timing_children(list).map(|behavior| {
+        let common = unique_child(behavior, "cBhvr")?.ok_or(UnsupportedTiming)?;
+        let timing = unique_child(common, "cTn")?.ok_or(InvalidTiming)?;
+        if child(timing, PM_NS, "childTnLst").is_some() {
+            return Err(UnsupportedTiming);
+        }
+        decoder.register(timing)?;
+        Ok((behavior, timing, target(common)?))
+    });
+    let (mut behavior, mut timing, target_id) =
+        behaviors.next().transpose()?.ok_or(UnsupportedTiming)?;
+    // PowerPoint often emits a visibility set before the actual behavior.
+    if is_el(behavior, PM_NS, "set") {
+        if let Some((next, next_timing, next_target)) = behaviors.next().transpose()? {
+            if target_id != next_target {
+                return Err(InvalidTiming);
+            }
+            behavior = next;
+            timing = next_timing;
+        }
     }
     if behaviors.next().is_some() {
         return Err(UnsupportedTiming);
     }
-    let timing = child(common, PM_NS, "cTn").ok_or(InvalidTiming)?;
     let duration_ms = if ct.attribute("dur").is_some() {
         number(ct, "dur")?
     } else {
@@ -161,39 +188,45 @@ impl Decoder {
         &mut self,
         list: Node<'_, '_>,
         mut inherited: Option<ObjectId>,
+        in_interactive: bool,
     ) -> Result<(), AnimationError> {
-        for node in list
-            .children()
-            .filter(|n| is_el(*n, PM_NS, "par") || is_el(*n, PM_NS, "seq"))
-        {
-            let ct = child(node, PM_NS, "cTn").ok_or(InvalidTiming)?;
+        for node in timing_children(list) {
+            if !is_el(node, PM_NS, "par") && !is_el(node, PM_NS, "seq") {
+                return Err(UnsupportedTiming);
+            }
+            let ct = unique_child(node, "cTn")?.ok_or(InvalidTiming)?;
+            let children = unique_child(ct, "childTnLst")?;
             let id = self.register(ct)?;
             let before = self.steps.len();
-            if ct.attribute("presetClass").is_some() {
+            // A consumed shape trigger does not switch its descendants
+            // back to the main sequence. Only relative followers fit.
+            let preset = ct.attribute("presetClass").is_some();
+            if in_interactive
+                && inherited.is_none()
+                && (ct.attribute("nodeType") == Some("clickEffect")
+                    || (preset && ct.attribute("nodeType").is_none()))
+            {
+                return Err(UnsupportedTiming);
+            }
+            if preset {
                 if before >= MAX_ANIMATION_STEPS {
                     return Err(AnimationError::TooManySteps);
                 }
-                let effect = step(ct, inherited.take())?;
+                let list = children.ok_or(InvalidTiming)?;
+                let effect = step(self, ct, list, inherited.take())?;
                 self.steps.push((id, effect));
-                if let Some(children) = child(ct, PM_NS, "childTnLst") {
-                    for behavior in children
-                        .children()
-                        .filter(|n| n.tag_name().namespace() == Some(PM_NS))
-                    {
-                        if let Some(timing) =
-                            child(behavior, PM_NS, "cBhvr").and_then(|n| child(n, PM_NS, "cTn"))
-                        {
-                            self.register(timing)?;
-                        }
-                    }
-                }
             } else {
                 let own = trigger(ct)?;
-                if ct.attribute("nodeType") == Some("interactiveSeq") && own.is_none() {
+                let interactive = ct.attribute("nodeType") == Some("interactiveSeq")
+                    || node.attribute("nodeType") == Some("interactiveSeq");
+                if interactive && own.is_none() {
                     return Err(InvalidTiming);
                 }
-                if let Some(children) = child(ct, PM_NS, "childTnLst") {
-                    self.visit(children, own.or(inherited))?;
+                if in_interactive && own.is_some() {
+                    return Err(UnsupportedTiming);
+                }
+                if let Some(children) = children {
+                    self.visit(children, own.or(inherited), in_interactive || interactive)?;
                 }
                 if let Some((_, head)) = self.steps.get_mut(before) {
                     // Group delays apply once. Followers derive their clock
@@ -214,7 +247,7 @@ impl Decoder {
 
 pub(super) fn decode(list: Node<'_, '_>) -> Result<AnimationTimeline, AnimationError> {
     let mut decoder = Decoder::default();
-    decoder.visit(list, None)?;
+    decoder.visit(list, None, false)?;
     let mut steps = decoder.steps;
     // Only the reserved dense authoring pattern implies interleaved order.
     // Arbitrary imported IDs are identities, never ordering instructions.

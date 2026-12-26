@@ -65,7 +65,10 @@ fn time_list<'a, 'b>(timing: Node<'a, 'b>) -> Result<Node<'a, 'b>, AnimationErro
     let [list] = lists.as_slice() else {
         return Err(InvalidTiming);
     };
-    if !list.children().any(|n| n.is_element()) {
+    if !list
+        .children()
+        .any(|n| is_el(n, PM_NS, "par") || is_el(n, PM_NS, "seq"))
+    {
         return Err(InvalidTiming);
     }
     Ok(*list)
