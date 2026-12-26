@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setLocale } from '$lib/i18n';
+import * as i18n from '$lib/i18n';
 import Panel, { type RecordingCaptionTrack } from './RecordingCaptionSyncPanel.svelte';
 import source from './RecordingCaptionSyncPanel.svelte?raw';
 
@@ -22,7 +22,7 @@ function setup(snapshot: RecordingCaptionTrack | null = track) {
 
 afterEach(() => {
 	cleanup();
-	setLocale('en');
+	i18n.setLocale('en');
 });
 
 describe('Recording caption sync', () => {
@@ -182,20 +182,43 @@ describe('Recording caption sync', () => {
 	it('switches formal warnings, number formatting and actions in place', async () => {
 		const { status } = setup({ ...track, driftMs: 1200 });
 		const button = screen.getByRole('button');
+		expect(status).toHaveTextContent('Cue start times are in order. Captions appear too late. Please check the timing before playback.');
 		button.focus();
-		setLocale('de');
+		i18n.setLocale('de');
 		await tick();
-		expect(status).toHaveTextContent('Die Untertitel erscheinen zu spät.');
-		expect(status).toHaveTextContent('Bitte prüfen Sie');
+		expect(status).toHaveTextContent('Die Untertitel erscheinen zu spät. Bitte prüfen Sie');
 		expect(screen.getByText('+1.200 ms')).toBeVisible();
 		expect(button).toHaveAccessibleName('Erneut prüfen');
-		setLocale('zh');
+		i18n.setLocale('zh');
 		await tick();
-		expect(status).toHaveTextContent('字幕显示过晚。');
-		expect(status).toHaveTextContent('请您在播放前检查字幕时间。');
+		expect(screen.getByRole('region')).toHaveAttribute('lang', 'zh');
+		expect(status).toHaveTextContent('字幕开始时间顺序正确。字幕显示过晚。请您在播放前检查字幕时间。');
+		expect(status.querySelector('strong')).toHaveTextContent('字幕显示过晚。');
 		expect(screen.getByText('+1,200 ms')).toBeVisible();
 		expect(button).toHaveAccessibleName('重新检查');
 		expect(button).toHaveFocus();
+	});
+
+	it('joins a Chinese ordering warning directly to the review advice when drift is in range', () => {
+		i18n.setLocale('zh');
+		const { status } = setup({ ...track, cues: [interval(100, 200), interval(0, 100)] });
+		expect(status).toHaveTextContent('字幕开始时间顺序有误。请您在播放前检查字幕时间。');
+		expect(status.querySelector('strong')).toBeNull();
+	});
+
+	it('uses the active regional locale for both offset formatters after a live switch', async () => {
+		setup({ ...track, driftMs: -2345, driftToleranceMs: 1234 });
+		// Distinguish the resolved formatting locale from the UI language.
+		const code = vi.spyOn(i18n, 'localeCode').mockReturnValue('de-DE');
+		try {
+			i18n.setLocale('zh');
+			await tick();
+			expect(screen.getByRole('heading')).toHaveTextContent('字幕同步');
+			expect(screen.getByText('-2.345 ms')).toBeVisible();
+			expect(screen.getByText('±1.234 ms')).toBeVisible();
+		} finally {
+			code.mockRestore();
+		}
 	});
 });
 
@@ -214,6 +237,7 @@ describe('Caption sync accessibility styles', () => {
 		const disabledHover = ".caption-sync :global(button.sj-btn[aria-disabled='true']:hover)";
 		const pending = `${disabled}, ${disabledHover}`;
 		expect(style(sheet.cssRules, button)?.height).toBe('auto');
+		expect(style(sheet.cssRules, button)?.paddingBlock).toBe('var(--space-1)');
 		expect(style(sheet.cssRules, button)?.whiteSpace).toBe('normal');
 		expect(style(sheet.cssRules, pending)?.background).toBe('var(--surface-sunken)');
 		expect(style(sheet.cssRules, pending)?.borderColor).toBe('var(--text-caption)');

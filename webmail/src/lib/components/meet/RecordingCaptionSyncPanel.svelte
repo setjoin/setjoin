@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts" module>
+	import type { Locale } from '$lib/i18n';
+
 	interface Interval {
 		readonly startMs: number;
 		readonly endMs: number;
@@ -71,34 +73,18 @@
 			exceedsTolerance: Math.abs(driftMs) > driftToleranceMs,
 		};
 	}
-</script>
 
-<script lang="ts">
-	import Icon from '$lib/components/Icon.svelte';
-	import { Button } from '$lib/components/ui';
-	import { locale } from '$lib/i18n';
-
-	interface Props {
-		track: RecordingCaptionTrack | null;
-		/** The player supplies a new snapshot after checking. Omit for read-only use. */
-		onRecheck?: () => void | Promise<void>;
-	}
-
-	let { track, onRecheck }: Props = $props();
-	const id = $props.id();
-	const report = $derived(summarize(track));
-	const signed = $derived(new Intl.NumberFormat($locale, { signDisplay: 'exceptZero' }));
-	const unsigned = $derived(new Intl.NumberFormat($locale, { signDisplay: 'never' }));
-	const copy = $derived({
-		en: {
-			title: 'Caption sync', unavailable: 'Caption timing unavailable.',
-			ordered: 'Cue start times are in order.', unordered: 'Cue start times are out of order.',
-			drift: 'Caption offset', tolerance: 'Allowed offset', total: 'WebVTT cues',
-			redacted: 'Cues redacted due to missing consent',
-			early: 'Captions appear too early.', late: 'Captions appear too late.',
-			review: 'Please check the timing before playback.',
-			check: 'Check again', checking: 'Checking timing…', failed: 'Timing check failed. Please try again.',
-		},
+	const en = {
+		title: 'Caption sync', unavailable: 'Caption timing unavailable.',
+		ordered: 'Cue start times are in order.', unordered: 'Cue start times are out of order.',
+		drift: 'Caption offset', tolerance: 'Allowed offset', total: 'WebVTT cues',
+		redacted: 'Cues redacted due to missing consent',
+		early: 'Captions appear too early.', late: 'Captions appear too late.',
+		review: 'Please check the timing before playback.',
+		check: 'Check again', checking: 'Checking timing…', failed: 'Timing check failed. Please try again.',
+	};
+	const messages = {
+		en,
 		zh: {
 			title: '字幕同步', unavailable: '字幕时间信息暂不可用。',
 			ordered: '字幕开始时间顺序正确。', unordered: '字幕开始时间顺序有误。',
@@ -116,7 +102,31 @@
 			review: 'Bitte prüfen Sie die Zeitangaben vor der Wiedergabe.',
 			check: 'Erneut prüfen', checking: 'Zeitangaben werden geprüft…', failed: 'Prüfung fehlgeschlagen. Bitte versuchen Sie es erneut.',
 		},
-	}[$locale]);
+	} satisfies Record<Locale, typeof en>;
+</script>
+
+<script lang="ts">
+	import Icon from '$lib/components/Icon.svelte';
+	import { Button } from '$lib/components/ui';
+	import { locale, localeCode } from '$lib/i18n';
+
+	interface Props {
+		track: RecordingCaptionTrack | null;
+		/** The player supplies a new snapshot after checking. Omit for read-only use. */
+		onRecheck?: () => void | Promise<void>;
+	}
+
+	let { track, onRecheck }: Props = $props();
+	const id = $props.id();
+	const report = $derived(summarize(track));
+	const copy = $derived(messages[$locale]);
+	const separator = $derived($locale === 'zh' ? '' : ' ');
+	const language = $derived.by(() => {
+		void $locale;
+		return localeCode();
+	});
+	const signed = $derived(new Intl.NumberFormat(language, { signDisplay: 'exceptZero' }));
+	const unsigned = $derived(new Intl.NumberFormat(language, { signDisplay: 'never' }));
 
 	let heading: HTMLHeadingElement;
 	let actions: HTMLDivElement | undefined = $state();
@@ -146,7 +156,7 @@
 	}
 </script>
 
-<section class="caption-sync" aria-labelledby="{id}-title">
+<section class="caption-sync" lang={$locale} aria-labelledby="{id}-title">
 	<h2 id="{id}-title" tabindex="-1" bind:this={heading}>{copy.title}</h2>
 	{#if report?.label}<bdi dir="auto">{report.label}</bdi>{/if}
 	<div role="status" aria-atomic="true" id="{id}-status">
@@ -154,14 +164,12 @@
 			<p>{copy.checking}</p>
 		{:else if report}
 			{@const warning = !report.ordered || report.exceedsTolerance}
+			{@const order = report.ordered ? copy.ordered : copy.unordered}
+			{@const drift = report.driftMs < 0 ? copy.early : copy.late}
 			<div class="sync-outcome" class:sync-warning={warning}>
 				<Icon name={warning ? 'AlertTriangle' : 'CheckCircle2'} size={16} aria-hidden="true" />
 				<p>
-					{report.ordered ? copy.ordered : copy.unordered}
-					{#if report.exceedsTolerance}
-						<strong>{report.driftMs < 0 ? copy.early : copy.late}</strong>
-					{/if}
-					{#if warning}{copy.review}{/if}
+					{order}{#if report.exceedsTolerance}{separator}<strong>{drift}</strong>{/if}{#if warning}{separator}{copy.review}{/if}
 				</p>
 			</div>
 			{#if failed}<p>{copy.failed}</p>{/if}

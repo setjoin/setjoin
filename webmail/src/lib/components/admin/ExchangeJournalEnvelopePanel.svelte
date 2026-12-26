@@ -24,7 +24,7 @@
 		},
 		zh: {
 			title: 'Exchange 日志归档',
-			p1: '已验证的信封数 (P1)', p2: '已验证的原始邮件数 (P2)', bcc: '已验证的密送收件人数 (BCC)',
+			p1: '已验证的信封数（P1）', p2: '已验证的原始邮件数（P2）', bcc: '已验证的密送收件人数（BCC）',
 			match: '摘要一致。', mismatch: '摘要不一致。请您检查日志归档。',
 			rules: '允许显示的规则 ID', none: '没有匹配的规则。', hidden: '部分规则 ID 已隐藏。',
 			unavailable: '日志归档状态暂不可用。',
@@ -86,6 +86,12 @@
 	const action = $derived(snapshot && typeof onRefresh === 'function' ? { run: onRefresh } : null);
 	let request = $state.raw<{ action: NonNullable<typeof action>; pending: boolean }>();
 	const current = $derived(request?.action === action ? request : undefined);
+	const summary = $derived.by(() => {
+		if (!snapshot) return copy.unavailable;
+		const result = snapshot.digestMatch ? copy.match : copy.mismatch;
+		if (!current) return result;
+		return [result, current.pending ? copy.pending : copy.failed].join($locale === 'zh' ? '' : ' ');
+	});
 	let notice: HTMLParagraphElement;
 	let controls: HTMLDivElement;
 
@@ -107,7 +113,7 @@
 	}
 </script>
 
-<section class="journal-envelope" aria-labelledby="{uid}-title">
+<section class="journal-envelope" lang={$locale} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title">{copy.title}</h2>
 		<div class="journal-actions" bind:this={controls}>
@@ -120,12 +126,7 @@
 	</header>
 	<p role="status" aria-atomic="true" tabindex="-1" bind:this={notice}
 		class:journal-warning={snapshot?.digestMatch === false || current?.pending === false}>
-		{#if snapshot}
-			{snapshot.digestMatch ? copy.match : copy.mismatch}
-			{#if current}{current.pending ? copy.pending : copy.failed}{/if}
-		{:else}
-			{copy.unavailable}
-		{/if}
+		{summary}
 	</p>
 	{#if snapshot}
 		<dl>
@@ -190,6 +191,7 @@
 		height: auto;
 		min-height: var(--control-height);
 		max-width: 100%;
+		padding-block: var(--space-1);
 		white-space: normal;
 	}
 

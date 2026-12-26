@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, { type JournalEnvelopeStatus } from './ExchangeJournalEnvelopePanel.svelte';
+import source from './ExchangeJournalEnvelopePanel.svelte?raw';
 
 const status: JournalEnvelopeStatus = {
 	p1Verified: 1234,
@@ -18,6 +19,16 @@ afterEach(() => {
 });
 
 describe('Exchange journal envelope capture', () => {
+	it('keeps vertical padding when the refresh label wraps', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const button = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.journal-actions :global(button.sj-btn)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', paddingBlock: 'var(--space-1)', whiteSpace: 'normal'
+		});
+	});
+
 	it('shows separate verified counts and keeps the live region across unavailable and mismatch states', async () => {
 		const { rerender } = render(Panel, { props: { status: null, onRefresh: vi.fn() } });
 		const notice = screen.getByRole('status');
@@ -92,7 +103,7 @@ describe('Exchange journal envelope capture', () => {
 		expect(button).toBeDisabled();
 		expect(notice).toHaveFocus();
 		expect(movedBeforeDisable).toBe(true);
-		expect(notice).toHaveTextContent('Refreshing status');
+		expect(notice).toHaveTextContent('Digests match. Refreshing status…');
 		reject(new Error('private body user@example.invalid'));
 		await waitFor(() => expect(notice).toHaveTextContent('Refresh failed.'));
 		expect(container.innerHTML).not.toMatch(/private body|@/);
@@ -135,7 +146,8 @@ describe('Exchange journal envelope capture', () => {
 	});
 
 	it('updates formal German and Chinese copy and number formatting in place', async () => {
-		render(Panel, { props: { status: { ...status, digestMatch: false }, onRefresh: vi.fn() } });
+		const request = Promise.withResolvers<void>();
+		render(Panel, { props: { status: { ...status, digestMatch: false }, onRefresh: () => request.promise } });
 		const notice = screen.getByRole('status');
 		setLocale('de');
 		await tick();
@@ -144,8 +156,17 @@ describe('Exchange journal envelope capture', () => {
 		expect(screen.getByRole('button', { name: 'Status aktualisieren' })).toBeEnabled();
 		setLocale('zh');
 		await tick();
+		expect(screen.getByRole('region')).toHaveAttribute('lang', 'zh');
+		expect(screen.getAllByRole('term').map(term => term.textContent)).toEqual([
+			'已验证的信封数（P1）', '已验证的原始邮件数（P2）', '已验证的密送收件人数（BCC）'
+		]);
 		expect(notice).toHaveTextContent('请您检查日志归档。');
 		expect(screen.getByText('1,234')).toBeInTheDocument();
-		expect(screen.getByRole('button', { name: '刷新状态' })).toBeEnabled();
+		const button = screen.getByRole('button', { name: '刷新状态' });
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(notice).toHaveTextContent('摘要不一致。请您检查日志归档。正在刷新状态…');
+		request.reject();
+		await waitFor(() => expect(notice).toHaveTextContent('摘要不一致。请您检查日志归档。刷新失败。请您重试。'));
 	});
 });
