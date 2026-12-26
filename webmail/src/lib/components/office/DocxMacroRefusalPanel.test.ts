@@ -114,6 +114,37 @@ describe('DocxMacroRefusalPanel', () => {
 		expect(screen.queryByText(/Could not open the preview/)).toBeNull();
 	});
 
+	it('isolates pending previews when the handler changes for the same scan', async () => {
+		const { onPreview, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		onPreview.mockReturnValueOnce(first.promise);
+		const replacement = vi.fn(() => next.promise);
+		const action = button();
+		const status = screen.getByRole('status');
+		action.focus();
+		await fireEvent.click(action);
+		expect(status).toHaveTextContent('Opening preview');
+		await rerender({ onPreview: replacement });
+		expect(action).toHaveFocus();
+		expect(action).toHaveAttribute('aria-busy', 'false');
+		expect(status).toBeEmptyDOMElement();
+		await fireEvent.click(action);
+		expect(replacement).toHaveBeenCalledExactlyOnceWith();
+		first.reject(new Error('retired preview'));
+		await expect(first.promise).rejects.toThrow('retired preview');
+		await tick();
+		expect(action).toHaveAttribute('aria-busy', 'true');
+		expect(status).toHaveTextContent('Opening preview');
+		expect(screen.queryByText(/Could not open the preview/)).toBeNull();
+		next.resolve();
+		await next.promise;
+		await tick();
+		expect(status).toHaveTextContent('Read-only preview opened.');
+		await rerender({ onPreview });
+		expect(status).toBeEmptyDOMElement();
+	});
+
 	it('removes stale findings, transfers focus and ignores a late completion after losing the scan', async () => {
 		const { onPreview, rerender } = setup();
 		let finish!: () => void;
@@ -175,5 +206,9 @@ describe('DocxMacroRefusalPanel', () => {
 		expect(style(focus, '(forced-colors: active)')).toMatchObject({
 			outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
 		});
+		const disabled = style('.security :global(button.sj-btn[aria-disabled="true"])', '(forced-colors: active)');
+		expect(disabled?.getPropertyValue('forced-color-adjust')).toBe('auto');
+		expect(disabled?.color).toMatch(/^GrayText$/i);
+		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
 	});
 });
