@@ -4,6 +4,7 @@
 pub mod bot_slash_cmd_guard;
 pub mod channel_export_plan;
 pub mod channel_federation_policy;
+pub mod channel_topic_sanitize_guard;
 pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod edit_history_guard;
