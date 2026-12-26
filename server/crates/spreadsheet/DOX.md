@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X23)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+The C02 built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,87 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See also [X23 engineering functions](#x23-engineering-functions).
+Unknown functions evaluate to `#NAME?`.
+
+### X23 engineering functions
+
+`src/eval/engineering.rs` implements 20 scalar functions for #1097. They use
+the C02 dependency graph, argument evaluation and cache rules. Function names
+are case-insensitive, including XLSX `_xlfn.BIT*` calls. Wrong argument counts
+and multi-cell scalar arguments give `#VALUE!`.
+
+| Input | Functions | Signed range |
+| --- | --- | --- |
+| Binary | `BIN2DEC BIN2HEX BIN2OCT` | −512 through 511 |
+| Octal | `OCT2BIN OCT2DEC OCT2HEX` | −536870912 through 536870911 |
+| Hexadecimal | `HEX2BIN HEX2DEC HEX2OCT` | −549755813888 through 549755813887 |
+| Decimal | `DEC2BIN DEC2HEX DEC2OCT` | Truncate toward zero, then enforce the destination range |
+
+Base strings take one through ten digits, including leading zeros. Hex input
+accepts either case. The sign bit belongs to the full 10-, 30- or 40-bit
+word. Invalid digits, length or narrowing give `#NUM!`. Decimal results are
+numbers. Other results are uppercase text. Negative results always use ten
+two's-complement digits and ignore `places`. For zero or positive results,
+optional `places` must be in 1 through 10. Its integer part sets the zero-padded
+width. A width outside that range or too small for the result gives `#NUM!`.
+
+`BITAND BITOR BITXOR BITLSHIFT BITRSHIFT` take unsigned integers from 0
+through 281474976710655. Shift counts are integers from −53 through 53.
+Negative counts reverse direction. Fractional operands, out-of-range inputs
+and results exceeding 48 bits give `#NUM!`.
+
+`DELTA` tests exact equality and `GESTEP` tests greater than or equal. Both
+return numeric 1 or 0 and default the second argument to zero. Numeric text
+uses C02 number parsing. Booleans and nonnumeric text give `#VALUE!` for
+these comparisons.
+
+#### CONVERT unit table
+
+`CONVERT(number, from_unit, to_unit)` matches the following case-sensitive
+symbols without trimming. Whole symbols take precedence over prefixes.
+Unknown units and incompatible families give `#N/A`, even when both unknown
+names are identical. A non-finite result gives `#NUM!`. The first column
+names each reference scale used by `src/eval/engineering/units.rs`.
+
+| Family (reference) | Symbols accepting decimal prefixes | Unprefixed only |
+| --- | --- | --- |
+| Mass (g) | `g u` | `sg lbm ozm grain cwt shweight uk_cwt lcwt hweight stone ton uk_ton LTON brton` |
+| Distance (m) | `m ang ly pc parsec` | `mi survey_mi Nmi in ft yd ell Picapt Pica pica` |
+| Time (s) | `s sec` | `yr day d hr mn min` |
+| Pressure (Pa) | `Pa p atm at mmHg Torr` | `psi` |
+| Force (N) | `N dyn dy pond` | `lbf` |
+| Energy (J) | `J e c cal eV ev Wh wh` | `HPh hh flb BTU btu` |
+| Power (W) | `W w` | `HP h PS` |
+| Magnetism (T) | `T ga` | |
+| Temperature (C) | `K kel` | `C cel F fah Rank Reau` |
+| Volume (m³) | `l L lt` and cubes of `m ang ly` | `tsp tspm tbs oz cup pt us_pt uk_pt qt uk_qt gal uk_gal barrel bushel` and cubes of `ft in mi Nmi Picapt Pica pica yd` |
+| Area (m²) | `ar` and squares of `m ang ly` | `uk_acre us_acre ha Morgen` and squares of `ft in mi Nmi Picapt Pica pica yd` |
+| Information (bit) | `bit byte` | |
+| Speed (m/s) | `m/h m/hr m/s m/sec` | `admkn kn mph` |
+
+Append `2` or `^2` for squares and `3` or `^3` for cubes. The exponent
+includes the prefix, so `cm3` means 10⁻⁶ m³. Liter prefixes apply once.
+One year is 365.25 days. `Pica` and `Picapt` are 1/72 inch and `pica` is
+1/6 inch. `gal` is the US liquid gallon. At 0 °C the readings are 32 °F,
+273.15 K, 491.67 Rank and 0 Reau.
+
+Use at most one prefix. Decimal prefixes in descending powers of ten are
+`Y Z E P T G M k h da d c m u n p f a z y` with exponents
+`24 21 18 15 12 9 6 3 2 1 -1 -2 -3 -6 -9 -12 -15 -18 -21 -24`.
+`e` also denotes 10. Information alone accepts binary prefixes
+`ki` or `Ki`, then `Mi Gi Ti Pi Ei Zi Yi` for powers of two from 10 to
+80 in steps of 10.
+
+Run `cargo test -p setjoin-spreadsheet --test x23_eng_conv` from `server/`.
+The suite checks reference values and nested inverse conversions with
+absolute error at most `1e-12 * max(1, abs(expected))`. This tolerance applies
+only to floating-point conversion tests. Base text, integer results, errors
+and workbook cache comparisons are exact. All 20 functions run against clean
+and deliberately poisoned XLSX caches, an A1 edit, incremental and full
+recalculation, and save/reopen. Native Windows Excel LTSC 2024 parity remains
+pending, including unit factors, aliases, prefix acceptance, coercion and
+saved workbook recalculation.
 
 ### Defined-name API
 
@@ -620,9 +698,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The X23 tests are in `tests/x23_eng_conv.rs`. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
