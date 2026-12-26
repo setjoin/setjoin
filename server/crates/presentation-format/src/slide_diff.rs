@@ -1,0 +1,988 @@
+//! Read-only structural comparison of PPTX packages. Parse once with
+//! [`Deck::from_pptx`], then use [`diff_decks`] or [`detect_conflicts`].
+//! This projection neither admits edits nor writes a merged presentation.
+//!
+//! Slides and masters use presentation IDs, top-level objects use slide-local
+//! IDs, and media use OPC part names. Groups, notes pages, transitions and
+//! master definitions are each atomic. Layout/theme definitions, sections,
+//! document metadata and rendering are outside this comparison.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use roxmltree::{Document, Node};
+use sha2::{Digest, Sha256};
+
+use crate::archive::{read_archive, Entries};
+use crate::model::{ro, RT_SLIDE, RT_SLIDE_LAYOUT, RT_SLIDE_MASTER, RT_THEME};
+use crate::ooxml::{child, is_el, parse_xml, part_text, MC_NS, PKG_REL_NS, PM_NS, R_NS};
+use crate::{ObjectId, ReadOnlyCode, ReadOnlyReason, SlideId};
+
+pub const MAX_SLIDES: usize = 1_000;
+/// Drawing objects on one slide, including members of groups.
+pub const MAX_ELEMENTS_PER_SLIDE: usize = 512;
+/// Drawing objects across slides, slide masters and notes pages.
+pub const MAX_ELEMENTS: usize = 16_384;
+
+type Result<T> = std::result::Result<T, ReadOnlyReason>;
+type Fingerprint = [u8; 32];
+type Parts = BTreeMap<Target, Fingerprint>;
+
+/// Also defines the stable sort order for results. A slide change covers
+/// properties such as visibility, background, timing and layout binding.
+/// Element contents, notes and transitions have their own addresses.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Target {
+    Slide(SlideId),
+    Element(SlideId, ObjectId),
+    SpeakerNotes(SlideId),
+    Transition(SlideId),
+    Master(u32),
+    Media(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Deleted,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reorder {
+    /// Zero-based positions in the original and resulting lists.
+    pub from: usize,
+    pub to: usize,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct DeckDiff {
+    /// Added or deleted slides subsume all their children.
+    pub changes: BTreeMap<Target, Change>,
+    /// Slide and master list order and element stacking order, independent of edits.
+    pub reordered: BTreeMap<Target, Reorder>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ConflictKind {
+    AddAdd,
+    DeleteModify,
+    ModifyModify,
+    DeleteReorder,
+    ReorderReorder,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Conflict {
+    pub target: Target,
+    pub kind: ConflictKind,
+}
+
+/// Only identities, order and digests are retained, including for private notes.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Deck {
+    order: Vec<SlideId>,
+    master_order: Vec<u32>,
+    slides: BTreeMap<SlideId, Slide>,
+    shared: Parts,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Slide {
+    order: Vec<ObjectId>,
+    parts: Parts,
+}
+
+fn changes<'a, K: Ord, V: Eq>(
+    before: &'a BTreeMap<K, V>,
+    after: &'a BTreeMap<K, V>,
+) -> impl Iterator<Item = (&'a K, Change)> {
+    let existing = before
+        .iter()
+        .filter_map(|(key, value)| match after.get(key) {
+            None => Some((key, Change::Deleted)),
+            Some(other) if other != value => Some((key, Change::Modified)),
+            _ => None,
+        });
+    existing.chain(
+        after
+            .keys()
+            .filter(|k| !before.contains_key(k))
+            .map(|k| (k, Change::Added)),
+    )
+}
+
+fn positions<T: Copy + Ord>(order: &[T]) -> BTreeMap<T, usize> {
+    order.iter().enumerate().map(|(i, &id)| (id, i)).collect()
+}
+
+impl DeckDiff {
+    fn parts(&mut self, before: &Parts, after: &Parts) {
+        self.changes
+            .extend(changes(before, after).map(|(key, kind)| (key.clone(), kind)));
+    }
+
+    fn order<T: Copy + Ord>(&mut self, before: &[T], after: &[T], target: impl Fn(T) -> Target) {
+        let old = positions(before);
+        let new = positions(after);
+        // Compare ranks among survivors only. Keep absolute indices for display.
+        let mut survivors = before.iter().filter(|id| new.contains_key(id));
+        for (to, &id) in after.iter().enumerate() {
+            if let Some(&from) = old.get(&id) {
+                if survivors.next() != Some(&id) {
+                    self.reordered.insert(target(id), Reorder { from, to });
+                }
+            }
+        }
+    }
+}
+
+/// A move and an edit can both be present for the same identity.
+pub fn diff_decks(before: &Deck, after: &Deck) -> DeckDiff {
+    let mut diff = DeckDiff::default();
+    diff.parts(&before.shared, &after.shared);
+    diff.order(&before.order, &after.order, Target::Slide);
+    diff.order(&before.master_order, &after.master_order, Target::Master);
+    for (&id, change) in changes(&before.slides, &after.slides) {
+        match (before.slides.get(&id), after.slides.get(&id)) {
+            (Some(a), Some(b)) => {
+                diff.parts(&a.parts, &b.parts);
+                diff.order(&a.order, &b.order, |object| Target::Element(id, object));
+            }
+            _ => {
+                diff.changes.insert(Target::Slide(id), change);
+            }
+        }
+    }
+    diff
+}
+
+fn divergent<K: Ord, V: Eq>(
+    base: &BTreeMap<K, V>,
+    ours: &BTreeMap<K, V>,
+    theirs: &BTreeMap<K, V>,
+    mut report: impl FnMut(&K, ConflictKind),
+) {
+    for (key, change) in changes(base, ours) {
+        let other = theirs.get(key);
+        if other == base.get(key) || other == ours.get(key) {
+            continue;
+        }
+        let kind = match change {
+            Change::Added => ConflictKind::AddAdd,
+            Change::Deleted => ConflictKind::DeleteModify,
+            Change::Modified if other.is_none() => ConflictKind::DeleteModify,
+            Change::Modified => ConflictKind::ModifyModify,
+        };
+        report(key, kind);
+    }
+}
+
+// Compare which peers each ID crossed, independent of insertions and deletions.
+// This bounded pairwise check also catches incompatible moves to equal absolute
+// indices and allows independent swaps in different parts of a list.
+fn order_conflicts<T: Copy + Ord>(
+    base: &[T],
+    ours: &[T],
+    theirs: &[T],
+    target: impl Fn(T) -> Target,
+    conflicts: &mut Vec<Conflict>,
+) {
+    if ours == theirs || ours == base || theirs == base {
+        return;
+    }
+    let left = positions(ours);
+    let right = positions(theirs);
+    let original = positions(base);
+    // A common new ID must have the same placement relative to all common peers.
+    for (&id, &a) in &left {
+        if let Some(&b) = right.get(&id).filter(|_| !original.contains_key(&id)) {
+            if left
+                .iter()
+                .any(|(peer, x)| right.get(peer).is_some_and(|y| (a < *x) != (b < *y)))
+            {
+                conflicts.push(Conflict {
+                    target: target(id),
+                    kind: ConflictKind::AddAdd,
+                });
+            }
+        }
+    }
+    let rows: Vec<_> = base
+        .iter()
+        .map(|&id| (id, left.get(&id), right.get(&id)))
+        .collect();
+    for (i, &(id, a, b)) in rows.iter().enumerate() {
+        let (mut moved_a, mut moved_b, mut different) = (false, false, false);
+        for (j, &(_, x, y)) in rows.iter().enumerate() {
+            let crossed = |p: Option<&usize>, q: Option<&usize>| {
+                p.zip(q).is_some_and(|(p, q)| (p < q) != (i < j))
+            };
+            if a.is_none() || b.is_none() || (x.is_some() && y.is_some()) {
+                let (ca, cb) = (crossed(a, x), crossed(b, y));
+                moved_a |= ca;
+                moved_b |= cb;
+                different |= ca != cb;
+            }
+        }
+        if different && (a.is_none() || b.is_none() || (moved_a && moved_b)) {
+            let kind = if a.is_none() || b.is_none() {
+                ConflictKind::DeleteReorder
+            } else {
+                ConflictKind::ReorderReorder
+            };
+            conflicts.push(Conflict {
+                target: target(id),
+                kind,
+            });
+        }
+    }
+}
+
+/// Report divergent edits relative to the same base in target/kind order.
+/// Identical outcomes coalesce. A slide deletion competes with any edit
+/// inside the slide. Reordering and content edits are independent.
+pub fn detect_conflicts(base: &Deck, ours: &Deck, theirs: &Deck) -> Vec<Conflict> {
+    let mut conflicts = Vec::new();
+    divergent(&base.shared, &ours.shared, &theirs.shared, |key, kind| {
+        conflicts.push(Conflict {
+            target: key.clone(),
+            kind,
+        });
+    });
+    order_conflicts(
+        &base.order,
+        &ours.order,
+        &theirs.order,
+        Target::Slide,
+        &mut conflicts,
+    );
+    order_conflicts(
+        &base.master_order,
+        &ours.master_order,
+        &theirs.master_order,
+        Target::Master,
+        &mut conflicts,
+    );
+    divergent(
+        &base.slides,
+        &ours.slides,
+        &theirs.slides,
+        |&id, kind| match (
+            base.slides.get(&id),
+            ours.slides.get(&id),
+            theirs.slides.get(&id),
+        ) {
+            (Some(base), Some(a), Some(b)) => {
+                divergent(&base.parts, &a.parts, &b.parts, |key, kind| {
+                    conflicts.push(Conflict {
+                        target: key.clone(),
+                        kind,
+                    });
+                });
+                order_conflicts(
+                    &base.order,
+                    &a.order,
+                    &b.order,
+                    |obj| Target::Element(id, obj),
+                    &mut conflicts,
+                );
+            }
+            _ => conflicts.push(Conflict {
+                target: Target::Slide(id),
+                kind,
+            }),
+        },
+    );
+    conflicts.sort();
+    conflicts.dedup();
+    conflicts
+}
+
+const PRESENTATION: &str = "ppt/presentation.xml";
+const NOTES: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide";
+
+fn invalid() -> ReadOnlyReason {
+    ro(
+        ReadOnlyCode::InconsistentPresentation,
+        "missing or ambiguous PPTX identity",
+    )
+}
+
+fn limit() -> ReadOnlyReason {
+    ro(ReadOnlyCode::LimitExceeded, "slide diff budget exceeded")
+}
+
+fn xml<'a>(entries: &'a Entries, part: &str, ns: &str, name: &str) -> Result<Document<'a>> {
+    let doc = parse_xml(part, part_text(entries, part)?)?;
+    if !is_el(doc.root_element(), ns, name) {
+        return Err(ro(
+            ReadOnlyCode::MalformedXml,
+            format!("expected {name} in {part}"),
+        ));
+    }
+    Ok(doc)
+}
+
+fn numeric_id(node: Node<'_, '_>) -> Result<u32> {
+    node.attribute("id")
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(invalid)
+}
+
+struct Relationship {
+    kind: String,
+    part: String,
+}
+
+type Relations = BTreeMap<String, Relationship>;
+
+fn resolve(source: &str, target: &str) -> Result<String> {
+    if target.len() > 1024 || target.contains([':', '\\', '%', '?', '#']) {
+        return Err(invalid());
+    }
+    let mut path = Vec::new();
+    let relative = if let Some(absolute) = target.strip_prefix('/') {
+        absolute
+    } else {
+        let (dir, _) = source.rsplit_once('/').ok_or_else(invalid)?;
+        path.extend(dir.split('/'));
+        target
+    };
+    for segment in relative.split('/') {
+        match segment {
+            "" => return Err(invalid()),
+            "." => {}
+            ".." => {
+                path.pop().ok_or_else(invalid)?;
+            }
+            _ => path.push(segment),
+        }
+    }
+    Ok(path.join("/"))
+}
+
+fn relations(entries: &Entries, source: &str) -> Result<Relations> {
+    let (dir, file) = source.rsplit_once('/').ok_or_else(invalid)?;
+    let path = format!("{dir}/_rels/{file}.rels");
+    let mut result = Relations::new();
+    if !entries.contains_key(&path) {
+        return Ok(result);
+    }
+    let doc = xml(entries, &path, PKG_REL_NS, "Relationships")?;
+    for node in doc.root_element().children().filter(Node::is_element) {
+        if !is_el(node, PKG_REL_NS, "Relationship") {
+            return Err(invalid());
+        }
+        if !matches!(node.attribute("TargetMode"), None | Some("Internal")) {
+            return Err(ro(
+                ReadOnlyCode::ExternalRelationship,
+                "expected local PPTX relationship",
+            ));
+        }
+        let attr = |name| {
+            node.attribute(name)
+                .filter(|s| !s.is_empty() && s.len() <= 1024)
+                .ok_or_else(invalid)
+        };
+        let part = resolve(source, attr("Target")?)?;
+        if !entries.contains_key(&part) {
+            return Err(ro(
+                ReadOnlyCode::BrokenRelationship,
+                "missing PPTX relationship target",
+            ));
+        }
+        let rel = Relationship {
+            kind: attr("Type")?.into(),
+            part,
+        };
+        if result.insert(attr("Id")?.into(), rel).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(result)
+}
+
+fn binding<'a>(rels: &'a Relations, kind: &str) -> Result<Option<&'a str>> {
+    let mut matches = rels.values().filter(|r| r.kind == kind);
+    let part = matches.next().map(|r| r.part.as_str());
+    if matches.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(part)
+}
+
+// Hash framed tokens, not serialized XML. Prefixes, attribute order, pretty
+// printing and relationship ID renumbering do not change a part's identity.
+fn token(hash: &mut Sha256, value: &str) {
+    hash.update((value.len() as u64).to_be_bytes());
+    hash.update(value.as_bytes());
+}
+
+fn hash_xml(
+    hash: &mut Sha256,
+    node: Node<'_, '_>,
+    rels: &Relations,
+    skip: &BTreeSet<u32>,
+) -> Result<()> {
+    if skip.contains(&node.id().get()) {
+        return Ok(());
+    }
+    let name = node.tag_name();
+    // A single declaration can be referenced by every node in the document.
+    if name.namespace().is_some_and(|ns| ns.len() > 1024)
+        || node
+            .attributes()
+            .any(|attr| attr.namespace().is_some_and(|ns| ns.len() > 1024))
+    {
+        return Err(limit());
+    }
+    hash.update([1]);
+    token(hash, name.namespace().unwrap_or_default());
+    token(hash, name.name());
+    let mut attrs: Vec<_> = node.attributes().collect();
+    attrs.sort_unstable_by_key(|a| (a.namespace(), a.name()));
+    for attr in attrs {
+        hash.update([2]);
+        token(hash, attr.namespace().unwrap_or_default());
+        token(hash, attr.name());
+        if attr.namespace() == Some(R_NS) && !attr.value().is_empty() {
+            let rel = rels.get(attr.value()).ok_or_else(invalid)?;
+            token(hash, &rel.kind);
+            token(hash, &rel.part);
+        } else {
+            token(hash, attr.value());
+        }
+    }
+    for item in node.children() {
+        if item.is_element() {
+            hash_xml(hash, item, rels, skip)?;
+        } else if let Some(text) = item.text() {
+            if name.name() == "t" || !text.trim().is_empty() {
+                hash.update([3]);
+                token(hash, text);
+            }
+        }
+    }
+    hash.update([0]);
+    Ok(())
+}
+
+fn fingerprint(node: Node<'_, '_>, rels: &Relations) -> Result<Fingerprint> {
+    let mut hash = Sha256::new();
+    hash_xml(&mut hash, node, rels, &BTreeSet::new())?;
+    Ok(hash.finalize().into())
+}
+
+fn drawing(node: Node<'_, '_>) -> bool {
+    node.tag_name().namespace() == Some(PM_NS)
+        && matches!(
+            node.tag_name().name(),
+            "sp" | "pic" | "graphicFrame" | "grpSp" | "cxnSp" | "contentPart"
+        )
+}
+
+fn count_drawings(root: Node<'_, '_>, remaining: &mut usize) -> Result<usize> {
+    let count = root.descendants().filter(|n| drawing(*n)).count();
+    *remaining = remaining.checked_sub(count).ok_or_else(limit)?;
+    Ok(count)
+}
+
+fn unique_child<'a, 'input>(node: Node<'a, 'input>, name: &str) -> Result<Node<'a, 'input>> {
+    let mut found = node.children().filter(|n| is_el(*n, PM_NS, name));
+    let only = found.next().ok_or_else(invalid)?;
+    if found.next().is_some() {
+        return Err(invalid());
+    }
+    Ok(only)
+}
+
+fn read_slide(
+    entries: &Entries,
+    part: &str,
+    id: SlideId,
+    remaining: &mut usize,
+    used: &mut BTreeSet<String>,
+) -> Result<Slide> {
+    let doc = xml(entries, part, PM_NS, "sld")?;
+    let root = doc.root_element();
+    if count_drawings(root, remaining)? > MAX_ELEMENTS_PER_SLIDE {
+        return Err(limit());
+    }
+    let rels = relations(entries, part)?;
+    let mut slide = Slide::default();
+    let mut skip = BTreeSet::new();
+    let tree = unique_child(unique_child(root, "cSld")?, "spTree")?;
+    for object in tree.children().filter(|n| drawing(*n)) {
+        let props = object
+            .children()
+            .find_map(|n| child(n, PM_NS, "cNvPr"))
+            .ok_or_else(invalid)?;
+        let object_id = ObjectId(numeric_id(props)?);
+        let key = Target::Element(id, object_id);
+        if slide
+            .parts
+            .insert(key, fingerprint(object, &rels)?)
+            .is_some()
+        {
+            return Err(invalid());
+        }
+        slide.order.push(object_id);
+        skip.insert(object.id().get());
+    }
+    for n in root.children().filter(Node::is_element) {
+        if is_el(n, PM_NS, "transition")
+            || (is_el(n, MC_NS, "AlternateContent")
+                && n.descendants().any(|c| is_el(c, PM_NS, "transition")))
+        {
+            if slide
+                .parts
+                .insert(Target::Transition(id), fingerprint(n, &rels)?)
+                .is_some()
+            {
+                return Err(invalid());
+            }
+            skip.insert(n.id().get());
+        }
+    }
+    if let Some(notes) = binding(&rels, NOTES)? {
+        if !used.insert(notes.to_owned()) {
+            return Err(invalid());
+        }
+        let page = xml(entries, notes, PM_NS, "notes")?;
+        count_drawings(page.root_element(), remaining)?;
+        let digest = fingerprint(page.root_element(), &relations(entries, notes)?)?;
+        slide.parts.insert(Target::SpeakerNotes(id), digest);
+    }
+    let mut hash = Sha256::new();
+    hash_xml(&mut hash, root, &rels, &skip)?;
+    token(
+        &mut hash,
+        binding(&rels, RT_SLIDE_LAYOUT)?.unwrap_or_default(),
+    );
+    slide
+        .parts
+        .insert(Target::Slide(id), hash.finalize().into());
+    Ok(slide)
+}
+
+impl Deck {
+    /// Inspect the standard presentation part and its local relationships.
+    /// Existing archive and XML bounds apply in addition to the object caps.
+    /// Ambiguous IDs, broken references and over-budget inputs fail as a unit.
+    pub fn from_pptx(bytes: &[u8]) -> Result<Self> {
+        let entries = read_archive(bytes)?;
+        let doc = xml(&entries, PRESENTATION, PM_NS, "presentation")?;
+        let rels = relations(&entries, PRESENTATION)?;
+        let mut deck = Self::default();
+        let mut used = BTreeSet::new();
+        let mut remaining = MAX_ELEMENTS;
+        for (list, item, kind) in [
+            ("sldMasterIdLst", "sldMasterId", RT_SLIDE_MASTER),
+            ("sldIdLst", "sldId", RT_SLIDE),
+        ] {
+            let mut lists = doc
+                .root_element()
+                .children()
+                .filter(|n| is_el(*n, PM_NS, list));
+            let Some(nodes) = lists.next() else {
+                if kind == RT_SLIDE {
+                    return Err(invalid());
+                }
+                continue;
+            };
+            if lists.next().is_some() {
+                return Err(invalid());
+            }
+            if kind == RT_SLIDE && nodes.children().filter(Node::is_element).count() > MAX_SLIDES {
+                return Err(limit());
+            }
+            for node in nodes.children().filter(Node::is_element) {
+                if !is_el(node, PM_NS, item) {
+                    return Err(invalid());
+                }
+                let id = numeric_id(node)?;
+                let rel = node
+                    .attribute((R_NS, "id"))
+                    .and_then(|rid| rels.get(rid))
+                    .ok_or_else(invalid)?;
+                if rel.kind != kind || !used.insert(rel.part.clone()) {
+                    return Err(invalid());
+                }
+                if kind == RT_SLIDE {
+                    let id = SlideId(id);
+                    let slide = read_slide(&entries, &rel.part, id, &mut remaining, &mut used)?;
+                    if deck.slides.insert(id, slide).is_some() {
+                        return Err(invalid());
+                    }
+                    deck.order.push(id);
+                } else {
+                    let master = xml(&entries, &rel.part, PM_NS, "sldMaster")?;
+                    count_drawings(master.root_element(), &mut remaining)?;
+                    let links = relations(&entries, &rel.part)?;
+                    let mut hash = Sha256::new();
+                    hash_xml(&mut hash, master.root_element(), &links, &BTreeSet::new())?;
+                    token(&mut hash, binding(&links, RT_THEME)?.unwrap_or_default());
+                    if deck
+                        .shared
+                        .insert(Target::Master(id), hash.finalize().into())
+                        .is_some()
+                    {
+                        return Err(invalid());
+                    }
+                    deck.master_order.push(id);
+                }
+            }
+        }
+        for (part, data) in &entries {
+            if part.starts_with("ppt/media/") && !part.ends_with(".rels") {
+                deck.shared
+                    .insert(Target::Media(part.clone()), Sha256::digest(data).into());
+            }
+        }
+        Ok(deck)
+    }
+
+    /// SHA-256 over the exact uncompressed payload of a media part.
+    pub fn media_sha256(&self, part: &str) -> Option<[u8; 32]> {
+        self.shared.get(&Target::Media(part.to_owned())).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixture::{Fixture, MASTER_PART, PRESENTATION_RELS_PART};
+
+    const FIRST: SlideId = SlideId(256);
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    const RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
+    const MEDIA: &str = "ppt/media/image1.png";
+    const PAGE: &str = "ppt/notesSlides/notesSlide7.xml";
+    const TITLE: Target = Target::Element(FIRST, ObjectId(2));
+    const MASTER: Target = Target::Master(2147483648);
+
+    fn deck(f: &Fixture) -> Deck {
+        Deck::from_pptx(&f.bytes()).unwrap()
+    }
+
+    fn ordered(ids: &[u32]) -> Fixture {
+        let mut f = Fixture::without_sections();
+        let items: String = ids
+            .iter()
+            .map(|id| format!(r#"<p:sldId id="{id}" r:id="rId{}"/>"#, id - 254))
+            .collect();
+        f.set(PRESENTATION, format!(r#"<p:presentation xmlns:p="{PM_NS}" xmlns:r="{R_NS}"><p:sldIdLst>{items}</p:sldIdLst></p:presentation>"#));
+        f
+    }
+
+    fn rich(value: &str) -> Fixture {
+        let mut f = Fixture::standard();
+        f.replace(RELS, "</Relationships>", &format!(r#"<Relationship Id="notes" Type="{NOTES}" Target="../notesSlides/notesSlide7.xml"/></Relationships>"#));
+        f.set(
+            PAGE,
+            format!(r#"<p:notes xmlns:p="{PM_NS}" xmlns:a="{}"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{value}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:notes>"#, crate::ooxml::A_NS),
+        );
+        f.set(MEDIA, value.as_bytes());
+        f.replace(
+            MASTER_PART,
+            "<p:cSld>",
+            &format!(r#"<p:cSld name="{value}">"#),
+        );
+        f.replace(
+            SLIDE,
+            "</p:sld>",
+            &format!("<p:transition><p:{value}/></p:transition></p:sld>"),
+        );
+        f
+    }
+
+    #[test]
+    fn equal_despite_xml_formatting_and_relationship_renumbering() {
+        let mut f = Fixture::standard();
+        let base = deck(&f);
+        f.replace(PRESENTATION_RELS_PART, "rId2", "slideRef");
+        f.replace(PRESENTATION, "rId2", "slideRef");
+        f.replace(
+            SLIDE,
+            r#"<p:cNvPr id="2" name="Title 1"/>"#,
+            &format!("\n<q:cNvPr xmlns:q=\"{PM_NS}\" name=\"Title 1\" id=\"2\"></q:cNvPr>"),
+        );
+        assert_eq!(diff_decks(&base, &deck(&f)), DeckDiff::default());
+    }
+
+    #[test]
+    fn additions_and_deletions_do_not_move_survivors() {
+        let a = deck(&ordered(&[256, 257, 259]));
+        let b = deck(&ordered(&[257, 258, 259]));
+        assert_eq!(
+            diff_decks(&a, &b),
+            DeckDiff {
+                changes: BTreeMap::from([
+                    (Target::Slide(FIRST), Change::Deleted),
+                    (Target::Slide(SlideId(258)), Change::Added)
+                ]),
+                reordered: BTreeMap::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn independent_slide_order_properties_and_object_edits() {
+        let base = deck(&ordered(&[256, 257, 258]));
+        let mut f = ordered(&[257, 256, 258]);
+        f.replace(SLIDE, "Quarterly Plan", "Revised");
+        f.replace(SLIDE, "<p:sld ", r#"<p:sld show="0" "#);
+        let next = deck(&f);
+        let diff = diff_decks(&base, &next);
+        assert_eq!(
+            diff.changes,
+            BTreeMap::from([
+                (TITLE, Change::Modified),
+                (Target::Slide(FIRST), Change::Modified)
+            ])
+        );
+        assert_eq!(
+            diff.reordered,
+            BTreeMap::from([
+                (Target::Slide(FIRST), Reorder { from: 0, to: 1 }),
+                (Target::Slide(SlideId(257)), Reorder { from: 1, to: 0 }),
+            ])
+        );
+        assert_eq!(diff_decks(&base, &deck(&f)), diff);
+    }
+
+    #[test]
+    fn master_notes_transition_and_payload_are_independent_and_stable() {
+        let a = deck(&rich("fade"));
+        let b = deck(&rich("wipe"));
+        let targets = [
+            Target::SpeakerNotes(FIRST),
+            Target::Transition(FIRST),
+            MASTER,
+            Target::Media(MEDIA.into()),
+        ];
+        let diff = diff_decks(&a, &b);
+        assert_eq!(
+            diff.changes,
+            targets.clone().map(|k| (k, Change::Modified)).into()
+        );
+        assert!(diff.reordered.is_empty());
+        assert_eq!(a.media_sha256(MEDIA), Some(Sha256::digest(b"fade").into()));
+        let c = deck(&rich("push"));
+        let expected = targets.map(|target| Conflict {
+            target,
+            kind: ConflictKind::ModifyModify,
+        });
+        assert_eq!(detect_conflicts(&a, &b, &c), expected);
+        assert_eq!(detect_conflicts(&a, &c, &b), expected);
+        assert!(detect_conflicts(&a, &b, &b).is_empty());
+        assert!(detect_conflicts(&a, &a, &b).is_empty());
+    }
+
+    #[test]
+    fn master_order_uses_ids_and_is_separate_from_master_content() {
+        let mut f = Fixture::standard();
+        let old = deck(&f);
+        f.set(
+            "ppt/slideMasters/slideMaster2.xml",
+            format!(r#"<p:sldMaster xmlns:p="{PM_NS}"/>"#),
+        );
+        f.replace(PRESENTATION_RELS_PART, "</Relationships>", &format!(
+            r#"<Relationship Id="second" Type="{RT_SLIDE_MASTER}" Target="slideMasters/slideMaster2.xml"/></Relationships>"#
+        ));
+        let first = r#"<p:sldMasterId id="2147483648" r:id="rId1"/>"#;
+        let second = r#"<p:sldMasterId id="2147483649" r:id="second"/>"#;
+        f.replace(PRESENTATION, first, &format!("{first}{second}"));
+        let added = deck(&f);
+        let target = Target::Master(2147483649);
+        assert_eq!(
+            diff_decks(&old, &added).changes,
+            BTreeMap::from([(target.clone(), Change::Added)])
+        );
+        f.replace(
+            PRESENTATION,
+            &format!("{first}{second}"),
+            &format!("{second}{first}"),
+        );
+        let diff = diff_decks(&added, &deck(&f));
+        assert!(diff.changes.is_empty());
+        assert_eq!(
+            diff.reordered,
+            BTreeMap::from([
+                (MASTER, Reorder { from: 0, to: 1 }),
+                (target, Reorder { from: 1, to: 0 })
+            ])
+        );
+    }
+
+    #[test]
+    fn object_order_and_deletion_are_separate_from_slide_properties() {
+        let mut f = ordered(&[256]);
+        f.set(SLIDE, objects(3));
+        let a = deck(&f);
+        f.replace(SLIDE, r#"id="2""#, r#"id="5""#);
+        f.replace(SLIDE, r#"id="4""#, r#"id="2""#);
+        let diff = diff_decks(&a, &deck(&f));
+        assert_eq!(
+            diff.changes,
+            BTreeMap::from([
+                (Target::Element(FIRST, ObjectId(4)), Change::Deleted),
+                (Target::Element(FIRST, ObjectId(5)), Change::Added)
+            ])
+        );
+        assert_eq!(
+            diff.reordered.get(&TITLE),
+            Some(&Reorder { from: 0, to: 2 })
+        );
+        assert_eq!(diff.reordered.len(), 2);
+    }
+
+    #[test]
+    fn disjoint_edits_on_one_slide_merge_but_divergent_text_does_not() {
+        let mut f = rich("fade");
+        let base = deck(&f);
+        f.replace(SLIDE, "Quarterly Plan", "Left");
+        let a = deck(&f);
+        let mut other = rich("fade");
+        other.replace(PAGE, "fade", "private");
+        other.replace(SLIDE, "Editable tail", "Right");
+        let b = deck(&other);
+        assert!(detect_conflicts(&base, &a, &b).is_empty());
+        other.replace(SLIDE, "Quarterly Plan", "Right");
+        assert_eq!(
+            detect_conflicts(&base, &a, &deck(&other)),
+            [Conflict {
+                target: TITLE,
+                kind: ConflictKind::ModifyModify
+            }]
+        );
+    }
+
+    #[test]
+    fn parent_deletion_or_duplicate_addition_subsumes_child_changes() {
+        let mut f = ordered(&[256, 257]);
+        let original = deck(&f);
+        f.replace(SLIDE, "Quarterly Plan", "Revised");
+        let edited = deck(&f);
+        let missing = deck(&ordered(&[257]));
+        assert_eq!(
+            detect_conflicts(&original, &edited, &missing),
+            [Conflict {
+                target: Target::Slide(FIRST),
+                kind: ConflictKind::DeleteModify
+            }]
+        );
+        assert_eq!(
+            detect_conflicts(&missing, &original, &edited),
+            [Conflict {
+                target: Target::Slide(FIRST),
+                kind: ConflictKind::AddAdd
+            }]
+        );
+        assert!(detect_conflicts(&original, &missing, &missing).is_empty());
+        let earlier = deck(&ordered(&[257, 256]));
+        assert_eq!(
+            detect_conflicts(&missing, &original, &earlier),
+            [Conflict {
+                target: Target::Slide(FIRST),
+                kind: ConflictKind::AddAdd
+            }]
+        );
+    }
+
+    #[test]
+    fn reorder_conflicts_use_relative_positions_and_ignore_disjoint_swaps() {
+        let base = deck(&ordered(&[256, 257, 258, 259]));
+        let left = deck(&ordered(&[257, 256, 258, 259]));
+        let right = deck(&ordered(&[256, 258, 257, 259]));
+        let disjoint = deck(&ordered(&[256, 257, 259, 258]));
+        assert!(detect_conflicts(&base, &left, &disjoint).is_empty());
+        assert_eq!(
+            detect_conflicts(&base, &left, &right),
+            [Conflict {
+                target: Target::Slide(SlideId(257)),
+                kind: ConflictKind::ReorderReorder
+            }]
+        );
+        let deleted = deck(&ordered(&[256, 258, 259]));
+        assert_eq!(
+            detect_conflicts(&base, &deleted, &left),
+            [Conflict {
+                target: Target::Slide(SlideId(257)),
+                kind: ConflictKind::DeleteReorder
+            }]
+        );
+        let mut edited = ordered(&[256, 257, 258, 259]);
+        edited.replace(SLIDE, "Quarterly Plan", "Edited");
+        assert!(detect_conflicts(&base, &left, &deck(&edited)).is_empty());
+    }
+
+    #[test]
+    fn invalid_input_and_ambiguous_identities_are_rejected() {
+        assert!(Deck::from_pptx(b"not a package").is_err());
+        let mut duplicate = ordered(&[256, 257]);
+        duplicate.replace(PRESENTATION, r#"id="257""#, r#"id="256""#);
+        assert!(Deck::from_pptx(&duplicate.bytes()).is_err());
+        let mut f = Fixture::standard();
+        f.replace(SLIDE, r#"id="3""#, r#"id="2""#);
+        assert!(Deck::from_pptx(&f.bytes()).is_err());
+        let mut broken = rich("fade");
+        broken.entries.remove(PAGE);
+        assert_eq!(
+            Deck::from_pptx(&broken.bytes()).unwrap_err().code,
+            ReadOnlyCode::BrokenRelationship
+        );
+    }
+
+    fn objects(count: usize) -> String {
+        let shapes: String = (2..count + 2)
+            .map(|id| format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}"/></p:nvSpPr></p:sp>"#))
+            .collect();
+        format!(
+            r#"<p:sld xmlns:p="{PM_NS}"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>"#
+        )
+    }
+
+    #[test]
+    fn budgets_fail_without_truncating_results() {
+        let mut f = ordered(&[256]);
+        f.set(SLIDE, objects(MAX_ELEMENTS_PER_SLIDE));
+        assert_eq!(deck(&f).slides[&FIRST].order.len(), MAX_ELEMENTS_PER_SLIDE);
+        let mut remaining = MAX_ELEMENTS_PER_SLIDE - 1;
+        assert_eq!(
+            read_slide(
+                &f.entries,
+                SLIDE,
+                FIRST,
+                &mut remaining,
+                &mut BTreeSet::new()
+            )
+            .unwrap_err()
+            .code,
+            ReadOnlyCode::LimitExceeded
+        );
+        f.set(SLIDE, objects(MAX_ELEMENTS_PER_SLIDE + 1));
+        assert_eq!(
+            Deck::from_pptx(&f.bytes()).unwrap_err().code,
+            ReadOnlyCode::LimitExceeded
+        );
+        f.replace(
+            SLIDE,
+            "<p:spTree>",
+            r#"<p:spTree><p:grpSp><p:nvGrpSpPr><p:cNvPr id="600"/></p:nvGrpSpPr>"#,
+        );
+        f.replace(SLIDE, "</p:spTree>", "</p:grpSp></p:spTree>");
+        assert_eq!(
+            Deck::from_pptx(&f.bytes()).unwrap_err().code,
+            ReadOnlyCode::LimitExceeded
+        );
+        let ids: Vec<_> = (256..=256 + MAX_SLIDES as u32).collect();
+        assert_eq!(
+            Deck::from_pptx(&ordered(&ids).bytes()).unwrap_err().code,
+            ReadOnlyCode::LimitExceeded
+        );
+    }
+}
