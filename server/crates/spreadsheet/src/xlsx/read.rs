@@ -1430,6 +1430,45 @@ fn parse_formula_cache(
 }
 
 /// Parse `xl/workbook.xml` into metadata, sheet descriptors and the active index.
+fn calculation_settings(
+    meta: &WorkbookMeta,
+) -> Result<(
+    Option<crate::CalcMode>,
+    Option<crate::IterationSettings>,
+    bool,
+)> {
+    let mut mode = None;
+    let mut iteration = None;
+    let mut full = false;
+    for (name, value) in meta.calc_pr.iter().flatten() {
+        let invalid = || Error::Invalid(format!("invalid calcPr {name}"));
+        match name.as_str() {
+            "calcMode" => {
+                mode = Some(match value.as_str() {
+                    "auto" => crate::CalcMode::Automatic,
+                    "manual" => crate::CalcMode::Manual,
+                    "autoNoTable" => crate::CalcMode::AutomaticExceptTables,
+                    _ => return Err(invalid()),
+                })
+            }
+            "fullCalcOnLoad" => full = parse_bool_attr(value).ok_or_else(invalid)?,
+            "iterate" | "iterateCount" | "iterateDelta" => {
+                let settings = iteration.get_or_insert_with(crate::IterationSettings::default);
+                match name.as_str() {
+                    "iterate" => settings.iterate = parse_bool_attr(value).ok_or_else(invalid)?,
+                    "iterateCount" => {
+                        settings.max_iterations = value.trim().parse().map_err(|_| invalid())?
+                    }
+                    _ => settings.max_change = value.trim().parse().map_err(|_| invalid())?,
+                }
+                settings.validate()?;
+            }
+            _ => {}
+        }
+    }
+    Ok((mode, iteration, full))
+}
+
 fn parse_workbook_xml(
     xml: &str,
     worksheet_rels: &BTreeMap<String, String>,
@@ -1675,15 +1714,28 @@ fn parse_workbook_xml(
                         "{WORKBOOK_PART}: <calcPr> child elements are not supported"
                     )));
                 }
+                if child.range().len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+                    return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+                }
                 let mut attrs = Vec::new();
+                let mut prefixes = BTreeSet::new();
+                let mut namespace_bytes = 0usize;
                 for attribute in child.attributes() {
-                    if attribute.namespace().is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{WORKBOOK_PART}: namespaced calcPr attribute {:?} is not supported",
-                            attribute.name()
-                        )));
+                    let name = &xml[attribute.range_qname()];
+                    if let (Some(uri), Some((prefix, _))) =
+                        (attribute.namespace(), name.split_once(':'))
+                    {
+                        if prefix != "xml" && prefixes.insert(prefix) {
+                            namespace_bytes = namespace_bytes.saturating_add(uri.len());
+                            if namespace_bytes > crate::calc_mode::MAX_CALC_PR_BYTES {
+                                return Err(Error::LimitExceeded(
+                                    "calcPr namespace byte limit".into(),
+                                ));
+                            }
+                            attrs.push((format!("xmlns:{prefix}"), uri.to_owned()));
+                        }
                     }
-                    attrs.push((attribute.name().to_owned(), attribute.value().to_owned()));
+                    attrs.push((name.to_owned(), attribute.value().to_owned()));
                 }
                 meta.calc_pr = Some(attrs);
             }
@@ -2022,6 +2074,15 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         {
             return Err(Error::Invalid("unmatched worksheet drawing".into()));
         }
+        if meta.date_1904 {
+            for row in parsed.rows.values_mut() {
+                for cell in row.cells.values_mut() {
+                    if let CellValue::Date(date) = &mut cell.value {
+                        *date = ExcelDate::from_workbook_serial(date.serial(), true)?;
+                    }
+                }
+            }
+        }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
                 if let Some(style) = styles.dxf(dxf_id) {
@@ -2127,13 +2188,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     // A source package that asks for recalculation on open keeps that request
     // across a clean save; otherwise a re-open followed by save would silently
     // drop `fullCalcOnLoad` while formula caches are still absent.
-    let full_calc_on_load = meta.calc_pr.as_ref().is_some_and(|attributes| {
-        attributes.iter().any(|(name, value)| {
-            name == "fullCalcOnLoad"
-                && (value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
-        })
-    });
-
+    let (mode, iteration, full_calc_on_load) = calculation_settings(&meta)?;
     let mut book = Workbook {
         sheets,
         active,
@@ -2147,6 +2202,8 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         drop_caches_on_save: false,
         full_calc_on_load,
         calc: crate::recalc::CalcState {
+            mode,
+            iteration,
             array_anchors,
             ..Default::default()
         },
@@ -3815,10 +3872,6 @@ mod tests {
             (
                 workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr><foo/></calcPr>"),
                 format!("{WORKBOOK_PART}: <calcPr> child elements are not supported"),
-            ),
-            (
-                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr xmlns:x=\"urn:x\" x:foo=\"1\"/>"),
-                format!("{WORKBOOK_PART}: namespaced calcPr attribute \"foo\" is not supported"),
             ),
             (
                 workbook_xml("<externalReferences/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),

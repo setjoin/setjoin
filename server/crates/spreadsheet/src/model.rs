@@ -50,7 +50,7 @@ pub struct Cell {
     pub value: CellValue,
     /// Formula text without the leading `=`, or `None` for a literal cell.
     pub formula: Option<String>,
-    /// Cached formula result read from `<v>`; never written after value edits.
+    /// Display cache. Check `Workbook::is_stale` before relying on this value.
     pub cached: Option<CellValue>,
     /// Index into the workbook style table.
     pub style: Option<u32>,
@@ -669,6 +669,9 @@ impl Workbook {
     ///
     /// The source worksheet and every other sheet keep their formulas.
     pub fn copy_sheet(&mut self, source: usize, new_name: Option<&str>) -> Result<usize> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.copy_sheet(source, new_name));
+        }
         self.structure_edits_blocked()?;
         self.ensure_sheet_index(source)?;
         let source_name = match self.sheets.get(source) {
@@ -890,6 +893,9 @@ impl Workbook {
     /// removing tables/rules owned by the deleted sheet, and keeping at least
     /// one worksheet in the workbook.
     pub fn delete_sheet(&mut self, index: usize) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.delete_sheet(index));
+        }
         self.structure_edits_blocked()?;
         self.ensure_sheet_index(index)?;
         if self.sheets.len() <= 1 {
@@ -1059,8 +1065,8 @@ impl Workbook {
     ///   names are translated, while defined names with sheet-relative
     ///   (unqualified) references refuse the edit with `Error::Unsupported`.
     ///
-    /// Any formula cache may become stale, so every cached result is dropped on
-    /// save and `fullCalcOnLoad` is requested. The edit is atomic: on any error
+    /// The edit requests `fullCalcOnLoad`. Batch saves omit old caches.
+    /// Manual mode keeps display caches and automatic modes recalculate. The edit is atomic: on any error
     /// (bad arguments, grid overflow, unsupported reference shapes) the model
     /// is unchanged and the caller must keep the original file.
     pub fn insert_rows(&mut self, sheet_index: usize, before_row: u32, count: u32) -> Result<()> {
@@ -1151,6 +1157,7 @@ impl Workbook {
         // leaves the model and undo stacks untouched.
         let mut candidate = self.clone_without_undo();
         candidate.apply_grid_edit_inner(sheet_index, edit)?;
+        candidate.after_edit()?;
         let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
         self.undo = saved_undo;
@@ -1289,7 +1296,9 @@ impl Workbook {
                     }
                     if changed > 0 || translated != formula {
                         cell.formula = Some(translated);
-                        cell.cached = None;
+                        if self.calc.mode != Some(crate::CalcMode::Manual) {
+                            cell.cached = None;
+                        }
                         dirty_formula_cells.push((index, address));
                     }
                 }
@@ -1508,7 +1517,14 @@ impl Workbook {
         addr: CellAddr,
         value: CellValue,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.set_cell_value(sheet_index, addr, value));
+        }
         value.validate()?;
+        let value = match value {
+            CellValue::Date(date) => CellValue::Date(date.in_system(self.date1904())),
+            other => other,
+        };
         self.ensure_sheet_index(sheet_index)?;
         let current = self.cell(sheet_index, addr).cloned();
         let current_style = current.as_ref().and_then(|cell| cell.style);
@@ -1551,8 +1567,11 @@ impl Workbook {
     /// `formula` may include a leading `=`; the normalized text is stored
     /// without it. Only sheet qualifiers are interpreted: 3D, external and
     /// structured references, malformed string literals and references to
-    /// missing sheets are rejected. The cached value is not computed here.
+    /// missing sheets are rejected. Manual edits retain the old display value.
     pub fn set_formula(&mut self, sheet_index: usize, addr: CellAddr, formula: &str) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.set_formula(sheet_index, addr, formula));
+        }
         self.ensure_sheet_index(sheet_index)?;
         let normalized = normalize_formula(formula);
         if normalized.is_empty() {
@@ -1569,6 +1588,7 @@ impl Workbook {
             ));
         }
         self.validate_formula_references(normalized)?;
+        let manual = self.calc.mode == Some(crate::CalcMode::Manual);
         let existing_style = self.current_style(sheet_index, addr)?;
         let sheet = self
             .sheets
@@ -1581,9 +1601,17 @@ impl Workbook {
             cached: None,
             style: None,
         });
+        if !manual {
+            cell.cached = None;
+        } else if cell.formula.is_none() {
+            cell.cached = match &cell.value {
+                CellValue::Empty => None,
+                CellValue::Date(date) => Some(CellValue::Number(date.serial())),
+                value => Some(value.clone()),
+            };
+        }
         cell.value = CellValue::Empty;
         cell.formula = Some(normalized.to_owned());
-        cell.cached = None;
         cell.style = existing_style;
         self.invalidate_pivots();
         self.drop_caches_on_save = true;
@@ -1622,6 +1650,9 @@ impl Workbook {
     /// Remove a cell entry entirely. A row left without cells or attributes is
     /// removed too.
     pub fn clear_cell(&mut self, sheet_index: usize, addr: CellAddr) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.clear_cell(sheet_index, addr));
+        }
         self.ensure_sheet_index(sheet_index)?;
         let sheet = self
             .sheets
@@ -1659,7 +1690,10 @@ impl Workbook {
             style: None,
         });
         cell.value = match (cell.value, date_format) {
-            (CellValue::Number(number), true) => CellValue::Date(ExcelDate::from_serial(number)?),
+            (CellValue::Number(number), true) => CellValue::Date(ExcelDate::from_workbook_serial(
+                number,
+                self.meta.date_1904,
+            )?),
             (CellValue::Date(date), false) => CellValue::Number(date.serial()),
             (other, _) => other,
         };
@@ -1819,7 +1853,8 @@ impl Workbook {
         self.calc.spill.ghost_values.get(&(sheet_index, addr))
     }
 
-    /// Effective display/computed value of a cell: cached computed result for
+    /// Display value, possibly stale. Check [`Workbook::is_stale`] or
+    /// [`Workbook::dirty_cells`] before use. Returns the last cache for
     /// formula anchors, non-empty literal value for authored cells, live ghost
     /// value for spilled cells, or the explicit blank value.
     pub fn effective_value(&self, sheet_index: usize, addr: CellAddr) -> Option<&CellValue> {
@@ -1847,7 +1882,8 @@ impl Workbook {
     ///
     /// The dependency graph is rebuilt from current parsed ASTs and any
     /// defined names. Every formula cell is re-evaluated (ignoring file
-    /// caches), cycle members and their dependents deterministically become
+    /// caches). With iteration disabled, cycle members and their dependents
+    /// deterministically become
     /// the native Excel error `#VALUE!` while being listed in
     /// `RecalcReport::cycle_cells`, and the recomputed results replace
     /// `Cell.cached`. The next save writes these values with computed caches
@@ -1970,6 +2006,11 @@ impl Workbook {
         formula: &str,
         local_sheet_id: Option<usize>,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| {
+                book.set_scoped_defined_name(name, formula, local_sheet_id)
+            });
+        }
         if let Some(sheet_index) = local_sheet_id {
             self.ensure_sheet_index(sheet_index)?;
         }
@@ -2015,6 +2056,10 @@ impl Workbook {
         name: &str,
         local_sheet_id: Option<usize>,
     ) -> Result<bool> {
+        if self.calculates_on_edit() {
+            return self
+                .automatic_edit(|book| book.remove_scoped_defined_name(name, local_sheet_id));
+        }
         if let Some(sheet_index) = local_sheet_id {
             self.ensure_sheet_index(sheet_index)?;
         }
@@ -2062,6 +2107,19 @@ impl Workbook {
         totals_row_count: u32,
         auto_filter: bool,
     ) -> Result<u32> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| {
+                book.add_table(
+                    sheet_index,
+                    name,
+                    start,
+                    end,
+                    header_row_count,
+                    totals_row_count,
+                    auto_filter,
+                )
+            });
+        }
         self.ensure_sheet_index(sheet_index)?;
         if start.row() > end.row() || start.column() > end.column() {
             return Err(Error::Invalid(
@@ -2160,6 +2218,11 @@ impl Workbook {
         else {
             return false;
         };
+        if self.calculates_on_edit() {
+            return self
+                .automatic_edit(|book| Ok(book.remove_table(name)))
+                .unwrap_or(false);
+        }
         let removed = self.tables.remove(pos);
         self.calc.mark_table(&removed.name);
         self.invalidate_pivots();
@@ -2176,6 +2239,11 @@ impl Workbook {
         column_name: &str,
         function: TotalsRowFunction,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| {
+                book.set_table_totals_function(table_name, column_name, function)
+            });
+        }
         let Some(pos) = self
             .tables
             .iter()
@@ -2224,6 +2292,11 @@ impl Workbook {
         column_name: &str,
         formula: &str,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| {
+                book.set_table_calculated_column_formula(table_name, column_name, formula)
+            });
+        }
         let normalized = normalize_formula(formula);
         if normalized.is_empty() {
             return Err(Error::Invalid(
@@ -2259,6 +2332,9 @@ impl Workbook {
     /// atomically: if any supplied value is rejected, the workbook is rolled
     /// back unchanged and `Error::Conflict` is returned.
     pub fn append_table_row(&mut self, table_name: &str, values: &[CellValue]) -> Result<u32> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.append_table_row(table_name, values));
+        }
         let snapshot = WorkbookSnapshot::capture(self);
         let result = self.append_table_row_inner(table_name, values);
         if result.is_err() {
@@ -2884,6 +2960,7 @@ impl Workbook {
         candidate.invalidate_pivots();
         candidate.drop_caches_on_save = true;
         candidate.full_calc_on_load = true;
+        candidate.after_edit()?;
         let saved_undo = std::mem::take(&mut self.undo);
         *self = candidate;
         self.undo = saved_undo;
@@ -2892,7 +2969,10 @@ impl Workbook {
 
     /// Formula cache and calculation hints as they would be written now.
     pub(crate) fn write_hints(&self) -> (bool, bool) {
-        (self.drop_caches_on_save, self.full_calc_on_load)
+        (
+            self.drop_caches_on_save && self.calc.mode != Some(crate::CalcMode::Manual),
+            self.full_calc_on_load,
+        )
     }
 }
 

@@ -1091,6 +1091,7 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// Shared evaluation work budget. A single cell evaluation gets its own
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
+    pub(crate) sample: Option<crate::calc_mode::Sample>,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1109,6 +1110,7 @@ impl EvalBudget {
 
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
+            sample: None,
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -2432,6 +2434,29 @@ fn malformed_arity_error(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    if crate::calc_mode::volatile_function(name) {
+        let sample = ctx
+            .budget
+            .sample
+            .get_or_insert_with(|| ctx.workbook.calc.volatile.sample(ctx.workbook.date1904()));
+        return match (name, args.as_slice()) {
+            ("NOW", []) => Value::Number(sample.now),
+            ("TODAY", []) => Value::Number(sample.now.floor()),
+            ("RAND", []) => Value::Number(sample.rand()),
+            ("RANDBETWEEN", [_, _]) => {
+                let mut bounds = args.into_iter().map(Value::coerce_number);
+                match (bounds.next(), bounds.next()) {
+                    (Some(Err(error)), _) | (_, Some(Err(error))) => Value::Error(error),
+                    (Some(Ok(low)), Some(Ok(high))) => sample
+                        .between(low, high)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| Value::error(ERR_NUM)),
+                    _ => Value::error(ERR_VALUE),
+                }
+            }
+            _ => Value::error(ERR_VALUE),
+        };
+    }
     match name {
         "SUM" => {
             let mut total = 0.0;

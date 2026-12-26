@@ -17,7 +17,7 @@
 //!   `xl/sharedStrings.xml`, `xl/theme/themeN.xml` and `docProps/core.xml`/
 //!   `docProps/app.xml` parts, plus their package relationships;
 //! - multiple visible worksheets; text via shared or inline strings, finite
-//!   numbers, serial dates/times in date-formatted cells, booleans,
+//!   numbers, 1900/1904-system dates/times in date-formatted cells, booleans,
 //!   supported error literals, empty cells and cells with a style only;
 //! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
@@ -53,7 +53,7 @@
 //! [`Workbook::recalculate_incremental`] (dirty closure in topological order
 //! over parsed single-cell, range, cross-sheet and defined-name dependencies).
 //! Cached `<v>` values read from an XLSX package are never used as inputs to a
-//! calculation and are overwritten with real results; cycles resolve
+//! calculation and are overwritten with real results. Unless iteration is enabled, cycles resolve
 //! deterministically to the native Excel error `#VALUE!` and are listed in
 //! `RecalcReport::cycle_cells`; the non-native `#CYCLE!` literal is never
 //! accepted, cached or written to OOXML. Defined-name evaluation and
@@ -66,7 +66,9 @@
 //! or incremental runs, with cooperative cancellation and [`RecalcTelemetry`]
 //! on every exit. It rejects syntax and cycles before publishing results.
 //! The original calculation methods retain the C02 recovery behavior.
-//! Editing a literal value or formula, or inserting/deleting rows or columns,
+//! Explicit automatic modes refresh formulas on edits. Manual mode preserves
+//! visible caches with freshness available through [`Workbook::is_stale`].
+//! In the default batch API, editing a literal value or formula, or inserting/deleting rows or columns,
 //! discards every cached formula result on save and sets `fullCalcOnLoad`;
 //! sheet copies clear only rewritten formulas' caches and also request
 //! recalculation. After a recalculation, save writes the computed caches. A
@@ -84,6 +86,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod calc_mode;
 pub mod charts;
 mod conditional_format;
 mod date;
@@ -112,6 +115,10 @@ mod xml;
 mod proptest_test;
 
 pub use address::CellAddr;
+pub use calc_mode::{
+    CalcMode, IterationDiagnostic, IterationFailure, IterationSettings, VolatileContext,
+    MAX_ITERATIONS, MAX_ITERATION_CELLS,
+};
 pub use conditional_format::{
     AppliedCfRule, CfOperator, CfRuleKind, CfStyle, ConditionalFormatRule, EffectiveFormat,
 };

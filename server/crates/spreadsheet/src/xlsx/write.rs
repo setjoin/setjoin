@@ -388,21 +388,31 @@ fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
     }
     let (drop_caches, full_calc) = workbook.write_hints();
     let recalc = full_calc || drop_caches;
-    let mut calc_attrs: Vec<(String, String)> = workbook
-        .meta
-        .calc_pr
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, _)| name != "fullCalcOnLoad")
-        .collect();
-    if recalc {
-        calc_attrs.push(("fullCalcOnLoad".to_owned(), "1".to_owned()));
+    let mut attrs = workbook.meta.calc_pr.clone().unwrap_or_default();
+    let mut set = |key: &str, value: String| {
+        if let Some((_, old)) = attrs.iter_mut().find(|(name, _)| name == key) {
+            *old = value;
+        } else {
+            attrs.push((key.to_owned(), value));
+        }
+    };
+    if let Some(mode) = workbook.calc.mode {
+        set("calcMode", mode.xml().to_owned());
     }
-    if workbook.meta.calc_pr.is_some() || !calc_attrs.is_empty() {
-        out.push_str("<calcPr");
-        out.push_str(&attr_list(&calc_attrs));
-        out.push_str("/>");
+    if let Some(settings) = workbook.calc.iteration {
+        set("iterate", u8::from(settings.iterate).to_string());
+        set("iterateCount", settings.max_iterations.to_string());
+        set("iterateDelta", settings.max_change.to_string());
+    }
+    if recalc {
+        set("fullCalcOnLoad", "1".to_owned());
+    }
+    if workbook.meta.calc_pr.is_some() || !attrs.is_empty() {
+        let element = format!("<calcPr{}/>", attr_list(&attrs));
+        if element.len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+            return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+        }
+        out.push_str(&element);
     }
     out.push_str(&pivots::workbook_links(workbook, false)?);
     out.push_str("</workbook>");
@@ -756,9 +766,10 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
-    // `full_calc_on_load` alone keeps existing caches; only an actual value or
-    // formula edit (`drop_caches_on_save`) discards them.
     let write_caches = !drop_caches;
+    // A manual edit can leave a prior spill over a newly authored literal.
+    // Do not serialize that literal as an array follower to erase on reopen.
+    let stale_extents = workbook.drop_caches_on_save && write_caches;
 
     let mut shared: Vec<String> = Vec::new();
     let mut shared_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -821,7 +832,9 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 continue;
             }
             let reference = match end_opt {
-                Some(end) if *end != *anchor => format!("{}:{}", anchor.to_a1(), end.to_a1()),
+                Some(end) if !stale_extents && *end != *anchor => {
+                    format!("{}:{}", anchor.to_a1(), end.to_a1())
+                }
                 _ => anchor.to_a1(),
             };
             array_refs.insert(*anchor, reference);
@@ -831,7 +844,14 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         if write_caches {
             for ((spill_sheet, anchor), range) in &workbook.calc.spill.ranges {
                 if *spill_sheet == sheet_index {
-                    array_refs.insert(*anchor, range.to_a1_ref());
+                    array_refs.insert(
+                        *anchor,
+                        if stale_extents {
+                            anchor.to_a1()
+                        } else {
+                            range.to_a1_ref()
+                        },
+                    );
                 }
             }
             for (blocked_sheet, anchor) in workbook.calc.spill.blocked.keys() {

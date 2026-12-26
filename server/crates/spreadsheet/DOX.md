@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C07, C08)
+# Spreadsheet engine (C01, C02, C03, C04, C05, C06, C07, C08)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -10,7 +10,8 @@ is **not wired into any binary, route or flag**. Its only authority is its
 caller; Drive/version authority and conflict handling remain outside it. C02
 adds the pure in-memory expression parser/evaluator, dependency graph,
 dirty-propagation incremental recalculation, full recalculation, defined-name
-API and relative copy shifting under the same library-only boundary.
+API and relative copy shifting under the same library-only boundary. C03 adds
+[calculation modes, iteration and volatile inputs](#calculation-modes-c03-1075).
 
 The direction is ARCH-043: own the core workbook/reference semantics, use a
 general ZIP/XML primitive (`zip`, `roxmltree`), promise only the explicit
@@ -41,7 +42,7 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   canonical part name. Hidden/veryHidden sheets, duplicate names (case
   insensitive), duplicate ids and missing relationships are refused.
 - Values: plain text (shared or inline strings; normalized to shared strings
-  on write), finite numbers, workbook serial dates/times (numeric cells with a
+  on write), finite numbers, 1900/1904-system dates/times (numeric cells with a
   date number format), booleans, the supported error literals in `value.rs`,
   empty cells and explicit blanks. Rich-text runs, phonetic runs, ISO
   `t="d"` worksheet cells and unknown cell types are refused.
@@ -259,10 +260,8 @@ the model, source file or existing destinations.
   sheet-relative in Excel, so grid edits are refused (`Unsupported`) rather
   than guessing a sheet. A translated defined-name formula over the formula
   length limit refuses the edit (`Conflict`).
-- **Caches:** every successful grid edit sets `drop_caches_on_save` and
-  `fullCalcOnLoad`; all formula results are omitted on save and the consuming
-  application is asked to recalculate. Rewritten formula cells lose their
-  in-memory `cached` value. The engine never evaluates the new references.
+- **Caches** follow the selected calculation mode. A successful grid edit
+  requests `fullCalcOnLoad` and marks translated dependencies dirty.
 - **Atomicity:** the edit runs on a clone after argument validation; any
   refusal, overflow or dependency-graph budget exhaustion returns `Err` and
   leaves the model, pending dirty seeds/calculation state, the source file and
@@ -309,7 +308,7 @@ endpoint applies to the whole range; a range whose endpoints name different
 sheets evaluates to `#REF!`, as does a reference to a missing sheet or a
 shifted out-of-grid target. Named expressions are case-insensitive; unknown
 names and functions produce `#NAME?`. Literal date cells take part in formulas
-as their numeric 1900-system serial.
+as their numeric workbook-system serial.
 
 An unqualified reference inside a defined name resolves against the sheet of
 the formula using the name (the same deterministic caller-sheet context used
@@ -366,14 +365,14 @@ errors are not masked by the arity error.
   `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A` and the other
   supported native error literals. Circular dependencies are tracked as
   internal engine state (and listed by `RecalcReport::cycle_cells`) and cached
-  as the native error `#VALUE!`; the non-native `#CYCLE!` literal is not an
+  as the native error `#VALUE!` when iteration is off. The non-native `#CYCLE!` literal is not an
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
 The core evaluator supports `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
+`ISERROR`, `ISNA`, `ISBLANK`, `NOW`, `TODAY`, `RAND` and `RANDBETWEEN`. Aggregate over ranges and single-cell
 references ignores empty, text and boolean items; `COUNT` also ignores error
 items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
@@ -518,7 +517,7 @@ formula caches from the prior valid calculation are pre-seeded explicitly.
 fails closed as `#VALUE!` instead of reading an imported `<v>`. A workbook that
 has not yet been calculated (including every workbook opened from XLSX) treats
 every formula as dirty on the first run, so stale file caches can never satisfy
-a dependency. `recalculate` always marks every formula cell dirty. Nodes that
+a dependency. `recalculate` always marks every formula cell dirty. With iteration off, nodes that
 cannot be ordered (self-reference, multi-cell cycle, cross-sheet cycle,
 defined-name cycle) and their affected downstream nodes deterministically
 receive the native error `#VALUE!`; `RecalcReport::cycle_cells` lists them in
@@ -541,7 +540,7 @@ caches that downstream `IFERROR` formulas could mask.
 
 ## Values, dates and formats
 
-`ExcelDate` calendar helpers use the Excel 1900 system. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
+The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
 the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
 `None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
 real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
@@ -564,6 +563,78 @@ silently adopts strikethrough etc. Borders, diagonals, protection, theme/indexed
 colours and other existing style facets survive by untouched style index but
 are not represented by `cell_format` and are not set by `CellFormat`.
 
+## Calculation modes (C03, #1075)
+
+`src/calc_mode.rs` owns the policy and limits. `Workbook::set_calc_mode`
+selects a mode that also survives save and reopen.
+
+- `Automatic` (`auto`) and `AutomaticExceptTables` (`autoNoTable`) calculate
+  immediately on selection and on subsequent cell, formula, name, table and
+  grid edits. The exception applies to Excel what-if data tables, which the
+  reader still refuses. Ordinary C05 structured references recalculate in both.
+  An unsuccessful mode switch or automatic calculation leaves the previous
+  workbook, diagnostics and random stream intact.
+- `Manual` (`manual`) leaves the previous formula and spill display values
+  visible. Pair `effective_value` with `is_stale(sheet, address)` or obtain
+  `dirty_cells()` once for a whole view. The graph expands pending edits
+  through names, ranges, cross-sheet references, known spill followers and
+  their consumers. A formula can be stale without a prior display value.
+  Manual saves retain display caches and request recalculation on edits.
+  Stale spill extents collapse to the anchor so an authored blocker survives
+  follower cleanup. On reopen every imported formula cache is unverified.
+- New workbooks and packages without explicit `calcMode` keep C02 batch
+  editing. `calc_mode()` reports the OOXML default `Automatic`, while
+  `calculates_on_edit()` is false until an automatic mode is selected.
+  Batch saves omit dirty caches. In every mode `calculate_now()` runs
+  incremental calculation and `recalculate()` runs full calculation.
+  `evaluate_cell` remains a separate fresh evaluation on a clone.
+
+### Circular components
+
+`set_iteration_settings` takes `IterationSettings`. Defaults are off, 100
+sweeps and a maximum change of 0.001. The API and XML reader reject counts
+outside 1..=10,000 and non-finite or negative tolerances. With iteration
+enabled, iterative DFS splits the residual graph after Kahn ordering into
+strongly connected components. Each numeric cycle starts at zero and reads a
+complete previous sweep in workbook order (Jacobi). Downstream non-circular
+cells run once against the final values. Per run, each component is limited
+to 1,024 members and all sweeps together to 1,000,000 cell evaluations.
+The existing per-cell, 64,000,000-unit total evaluation and spill budgets
+also apply. Limit errors publish no partial calculation.
+
+`last_recalc_report()` includes automatic runs. In iterative mode
+`RecalcReport::cycle_cells` lists evaluated cycle members and
+`iterations` records each component's coordinates, `iterations_run`,
+`max_delta_observed` (the last sweep's largest absolute change),
+`converged` and `failure`. Equality with the tolerance succeeds. A larger
+change on the final sweep retains the last iterate with `IterationLimit`.
+Errors, nonnumeric results, recursive names and array cycles cannot establish
+numeric convergence and report `NonNumericResult`. Reports are in-memory
+snapshots. XLSX preserves the settings and display caches. Unknown `calcPr`
+attributes including qualified attributes survive, with a 65,536-byte XML
+limit on read and write. The reader also enforces the package part limits.
+
+### Volatile inputs and date bases
+
+`set_volatile_context(VolatileContext::fixed(now, seed))` accepts an
+`ExcelDate` and a u64 seed for replay. Supply them again after reopening.
+The default clock samples UTC once per volatile run and the default seed
+is zero. Each successful volatile calculation advances one generation.
+SplitMix64 streams depend on the cell location and generation. Retries and
+sweeps reuse the same sample. Incremental calculations refresh volatile
+calls, including those inside names, and their dependents even with no edits.
+Manual edits and display reads consume no draws. `RAND()` returns [0, 1).
+`RANDBETWEEN` samples the inclusive integral interval from ceil(bottom) through
+floor(top). Empty intervals and endpoints or spans outside the exact integer
+range ±(2^53−1) return `#NUM!`.
+
+`NOW()` returns a serial including time and `TODAY()` its floor.
+`Workbook::with_date1904()` starts a workbook with 1904-01-01 at serial zero.
+The reader honors `workbookPr date1904`. Date literals and the clock use the
+same workbook base. `ExcelDate::from_workbook_serial` accepts either base.
+For 2024-06-15 at noon the serials are 45458.5 and 43996.5 respectively.
+Native Excel LTSC 2024 comparison of iteration, refresh and rounding is pending.
+
 ## Formula caches and recalculation handoff
 
 `Cell.value` is a literal (or `Empty` on a formula cell). `Cell.cached` carries
@@ -577,11 +648,11 @@ satisfy dependencies during incremental work either.
 
 - Clean save (no value/formula edit): caches and `calcPr` are preserved.
 - Formatting or active-sheet edits: caches and `calcPr` are preserved.
-- `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite: every
-  cached result is omitted on save and `fullCalcOnLoad="1"` is set/added in
+- In batch mode, `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite causes every
+  cached result to be omitted on save and `fullCalcOnLoad="1"` is set/added in
   `calcPr`; other `calcPr` attributes are kept. A sheet copy clears the caches
   only of rewritten formulas and sets `fullCalcOnLoad` when any changed.
-- A successful `insert_rows`/`delete_rows`/`insert_columns`/`delete_columns`
+- In batch mode a successful `insert_rows`/`delete_rows`/`insert_columns`/`delete_columns`
   edit drops every cached result on save and sets/keeps `fullCalcOnLoad="1"`;
   rewritten formula cells also lose their in-memory `cached` value.
 - A clean save preserves a source `fullCalcOnLoad` request (and other `calcPr`
@@ -591,7 +662,7 @@ satisfy dependencies during incremental work either.
 - `recalculate` / `recalculate_incremental` compute results in memory, replace
   `Cell.cached` for the evaluated cells, and clear the pending cache-drop flag
   so a subsequent save writes the computed caches (with `fullCalcOnLoad`
-  preserved if a prior edit had requested it). An edit followed by save
+  preserved if a prior edit had requested it). A batch edit followed by save
   without a recalculation still omits formula caches and requests
   recalculation, matching C01.
 - Deliberately stale or wrong XLSX `<v>` values must never override a
@@ -661,12 +732,13 @@ formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
 coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+`tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). C03 tests use synthetic fixed inputs and exact binary fractions for
+the convergence boundary. They compare incremental, full and reopened runs,
+including a poisoned cache, budget failures and qualified XML attributes.
+Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -1067,15 +1139,11 @@ tampering, reference translation, resource limits and editable reopen checks.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
-  `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
-  than native Excel circular-reference behaviour; the non-native `#CYCLE!`
-  literal is never written.
+  C03 covers four volatile functions and C04 covers the dynamic array
+  profile above. The X series owns full per-function semantics. Locale and
+  date formatting parity, General-format text rendering and accounting
+  rounding remain unverified. With iteration disabled circular dependencies
+  cache the native error `#VALUE!`. The non-native `#CYCLE!` is never written.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
 - Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
