@@ -1022,6 +1022,20 @@ scope or ordering changes and replace earlier pages when `restarted` is true.
 revocation, server checks at open time and isolated OneDrive comparison remain
 pending. The projection cannot recall downloaded plaintext copies.
 
+#### Two Windows file inventories (F07, #1150)
+
+`src/lib/acceptance/twoDeviceFileManifest.ts` and its test use pure TypeScript
+and synthetic observations only. Drive stays default OFF. For one run, account,
+space and client build, the comparator aligns two devices and an optional
+gateway by file ID. It compares Windows relative paths, sizes, SHA-256,
+tombstones, conflict parents and ordered restore history. Missing rows are
+distinct from deletions. Scope mismatches, unexpected deletions, divergent
+deletion states and reported unconfirmed queue loss stop comparison.
+
+Lab status stays pending even when all observations match. Live server capture,
+review UI, two real Windows devices and an approved isolated OneDrive comparison
+with pinned builds, event order and reviewer findings remain pending.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
