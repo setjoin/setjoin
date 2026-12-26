@@ -2437,6 +2437,18 @@ gateway.
 
 ---
 
+### Directory administration (W18, #908)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail18DirectoryAdmin.ts)
+and [synthetic tests](src/lib/acceptance/webmail18DirectoryAdmin.test.ts) are
+Stage-0 only and default OFF. They check tenant and session boundaries, scoped
+role edits, account and external collaboration targets, department changes,
+saved policy previews and job retries. Role fixtures allow edits only within
+one delegated domain and check both the original and proposed permissions.
+Audit references model outcome evidence. The contract makes no requests or writes.
+Live server authorization and audit verification, UI integration, keyboard
+and narrow-screen checks, and E2E verification remain pending.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
