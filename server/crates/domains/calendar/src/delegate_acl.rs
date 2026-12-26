@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateRole {
@@ -37,13 +37,21 @@ pub struct Delegate {
     pub revoked_at: Option<i64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CalendarItem<'a> {
     pub created_by: i64,
     pub is_private: bool,
     pub subject: &'a str,
     pub body: &'a str,
     pub location: &'a str,
+}
+
+impl fmt::Debug for CalendarItem<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalendarItem")
+            .field("is_private", &self.is_private)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Only the full-detail variants carry any of the original item fields.
@@ -206,6 +214,18 @@ mod tests {
         is_private: true,
         ..MEETING
     };
+
+    #[test]
+    fn debug_omits_item_details_even_through_access_results() {
+        for item in [MEETING, PRIVATE] {
+            let read = ItemAccess::ReadOnly(item);
+            let write = ItemAccess::ReadWrite(item);
+            let rendered = format!("{item:?} {read:?} {write:#?}");
+            for detail in [item.subject, item.body, item.location] {
+                assert!(!rendered.contains(detail));
+            }
+        }
+    }
 
     #[test]
     fn role_controls_creation_and_editing_others_items() -> Result<(), AclError> {

@@ -207,6 +207,7 @@ fn ref_name(value: &Value) -> Result<String, LfsError> {
         .and_then(Value::as_str)
         .ok_or(LfsError::InvalidBatch)?;
     if name.len() > 1024
+        || name.starts_with('-')
         || name.contains("..")
         || name.ends_with('.')
         || name.split('/').any(|part| {
@@ -379,7 +380,15 @@ fn action(value: &Value) -> Result<Action, LfsError> {
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 || matches!(
                     name.as_str(),
-                    "host" | "content-length" | "transfer-encoding" | "connection"
+                    "host"
+                        | "content-length"
+                        | "transfer-encoding"
+                        | "connection"
+                        | "te"
+                        | "trailer"
+                        | "upgrade"
+                        | "keep-alive"
+                        | "proxy-connection"
                 )
                 || headers.insert(name, text.to_owned()).is_some()
             {
@@ -611,6 +620,8 @@ mod tests {
             ("ref", json!({"name":"refs/../other"})),
             ("ref", json!({"name":"refs/%2e%2e/other"})),
             ("ref", json!({"name":"main\r\nX: y"})),
+            ("ref", json!({"name":"-main"})),
+            ("ref", json!({"name":"--help"})),
         ] {
             let mut doc = valid.clone();
             doc[key] = bad;
@@ -723,6 +734,14 @@ mod tests {
             response(&req, oversized),
             Err(LfsError::LimitExceeded)
         ));
+    }
+
+    #[test]
+    fn rejects_hop_by_hop_action_headers_case_insensitively() {
+        for name in ["TE", "Trailer", "UpGrade", "Keep-Alive", "Proxy-Connection"] {
+            let value = json!({"href":HREF, "header":{(name):"value"}});
+            assert!(matches!(action(&value), Err(LfsError::InvalidAction)));
+        }
     }
 
     #[test]
