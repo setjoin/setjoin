@@ -36,7 +36,7 @@ BEGIN
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   IF p_target_type IS NOT NULL
-     AND p_target_type NOT IN ('notebook', 'section', 'page') THEN
+     AND p_target_type NOT IN ('notebook', 'section', 'page', 'attachment', 'member') THEN
     RAISE EXCEPTION 'invalid notes audit target type'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';

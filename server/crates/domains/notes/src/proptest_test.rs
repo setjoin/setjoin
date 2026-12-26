@@ -48,6 +48,20 @@ fn arbitrary_json(depth: usize) -> BoxedStrategy<Value> {
 
 proptest! {
     #![proptest_config(cfg())]
+    #[test]
+    fn attachment_and_revision_parsers_are_strict(n in 0..=i64::MAX, raw in any::<String>()) {
+        use crate::canonical::{decimal, valid_filename};
+        prop_assert_eq!(decimal(&n.to_string()), Some(n));
+        if let Some(parsed) = decimal(&raw) {
+            prop_assert_eq!(parsed.to_string(),raw.clone());
+        }
+        for bad in ["/", "\\", "\r", "\n", "\0"] {
+            let mut name=raw.clone();
+            name.push_str(bad);
+            prop_assert!(!valid_filename(&name));
+        }
+    }
+
 
     #[test]
     fn validation_never_panics_on_arbitrary_json(value in arbitrary_json(3)) {

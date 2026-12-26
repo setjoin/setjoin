@@ -100,6 +100,7 @@ mod address;
 mod calc_mode;
 pub mod charts;
 pub mod collab;
+pub mod compat_365;
 mod conditional_format;
 pub mod data_model;
 mod date;

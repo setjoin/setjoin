@@ -29,7 +29,7 @@ BEGIN
        WHERE s.notebook_id = n.id
          AND public.notes_notebook_role(p_user_id, s.notebook_id) IS NOT NULL
     )
-  ) ORDER BY n.created_at, n.id), '[]'::jsonb)
+  ) || public.notes_permissions(p_user_id, n.id) ORDER BY n.created_at, n.id), '[]'::jsonb)
     INTO v_items
     FROM public.notes_notebooks n
    WHERE n.kind = 'standard'
@@ -72,8 +72,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'notebook_create', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'notebook_create', p_request_digest,
+    jsonb_build_object()
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -152,8 +153,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'notebook_rename', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'notebook_rename', p_request_digest,
+    jsonb_build_object('notebookId', p_notebook_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -256,8 +258,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'notebook_delete', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'notebook_delete', p_request_digest,
+    jsonb_build_object('notebookId', p_notebook_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;

@@ -2134,3 +2134,117 @@ async fn scope_attach_then_immediate_detach_never_resurrects_scope() -> Result<(
     cleanup_account_safe(&owner, &acc).await?;
     result
 }
+
+#[tokio::test]
+async fn notes_controls_reconcile_without_scope_attach_and_cancel_http_only_transfers(
+) -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("sync-notes-revocation") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let member = fixture::account(&owner, "sw-notes-member").await?;
+    let other = fixture::account(&owner, "sw-notes-other").await?;
+    let hub = SyncWakeupHub::from_direct_dsn(
+        &db.direct,
+        setjoin_authz::principals::TxFactory::new(common::patient_exec(db.app_dsn(), 4)?),
+        setjoin_http_adapters::jmap::sync_store(Some(common::patient_worker(db.worker_dsn(), 4)?)),
+    )
+    .ok_or("notes sync initialization failed")?;
+    let result = std::panic::AssertUnwindSafe(async {
+        let register = |user, guest| {
+            hub.register_connection(user, None, guest, Arc::new(|_| {}))
+                .split()
+        };
+        let (first, mut first_rx, _, _) = register(member.user, false);
+        let (third_party, third_party_rx, _, _) = register(other.user, false);
+        let (guest, guest_rx, _, _) = register(member.user, true);
+        assert!(first.initialize_notes().await);
+        assert!(third_party.initialize_notes().await);
+        assert!(guest.initialize_notes().await);
+        let transfer = hub
+            .register_notes_download(
+                member.user,
+                Some(74),
+                12,
+                "test-page".into(),
+                "test-file".into(),
+            )
+            .await
+            .ok_or("expected registration")?;
+
+        // Deliberately omit the bell. Replay must find this user's row even
+        // though no ordinary scope was attached. The SQL trigger has separate
+        // pgTAP coverage. Use a terminal event so live state agrees.
+        owner
+            .execute(
+                "INSERT INTO public.scope_revocations
+                (user_id, scope_kind, scope_id, reason, notes_acl_version)
+             VALUES ($1, 'notes', 74, 'notes_member_revoked', 13)",
+                &[&member.user],
+            )
+            .await?;
+        let (late, late_rx, _, _) = register(member.user, false);
+        assert!(late.initialize_notes().await);
+        hub.handle_revocation_resync().await;
+        let ControlMessage::ScopeRevoked(wire) = first_rx.try_recv()? else {
+            return Err("expected Notes control".into());
+        };
+        assert_eq!(
+            wire.to_event_json(),
+            json!({
+                "scopeKind":"notes", "scopeId":"74", "aclVersion":"13",
+                "reason":"notes_member_revoked"
+            })
+        );
+        assert!(transfer.token().is_cancelled());
+        assert!(first_rx.is_empty());
+        assert!(third_party_rx.is_empty());
+        assert!(guest_rx.is_empty());
+        assert!(late_rx.is_empty());
+        drop((first, guest, late));
+
+        let independent = hub
+            .register_notes_download(
+                member.user,
+                Some(75),
+                19,
+                "other-page".into(),
+                "other-file".into(),
+            )
+            .await
+            .ok_or("expected HTTP-only registration")?;
+        let id: i64 = owner
+            .query_one(
+                "INSERT INTO public.scope_revocations
+                (user_id, scope_kind, scope_id, reason, notes_acl_version)
+             VALUES ($1, 'notes', 75, 'notes_attachment_revoked', 20) RETURNING id",
+                &[&member.user],
+            )
+            .await?
+            .get(0);
+        owner
+            .execute("SELECT pg_notify('scope_revoked',$1)", &[&id.to_string()])
+            .await?;
+        tokio::time::timeout(Duration::from_secs(5), independent.token().cancelled()).await?;
+        assert!(third_party_rx.is_empty());
+        Ok::<_, BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    hub.shutdown();
+    owner
+        .execute(
+            "DELETE FROM public.scope_revocations WHERE user_id=$1 AND scope_kind='notes'
+           AND scope_id IN (74,75)",
+            &[&member.user],
+        )
+        .await?;
+    cleanup_account_safe(&owner, &member).await?;
+    cleanup_account_safe(&owner, &other).await?;
+    match result {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}

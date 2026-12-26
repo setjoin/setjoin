@@ -122,8 +122,12 @@ Reauthentication releases the previous connection slot before acquiring one.
 Use `check_protocol_post_auth` and `TxFactory` from `DB_DSN` to mint sealed
 `UserPrincipal` and `MailboxPrincipal`. Prove `SubmitCapability` at AUTH and
 MAIL FROM. Look up the authenticated sender on `UserTx<ReadOnly>` as
-`setjoin_app`. The cross-mailbox `smtp_submission_send` reducer runs on
-`WorkerPool`. Decode the single result before COMMIT. Record one
+`setjoin_app`. DATA requires one From, rejects duplicate originator fields and mints the actual
+mailbox capability again. A shared envelope must match From and the original
+send-as grant. A personal envelope plus shared From requires behalf authority.
+The MSA removes blind fields and rebuilds delegated From and Sender before hashing.
+The worker calls `smtp_submit_resolved` for these combinations and
+`smtp_submission_send` for owner mail. The delegated reducer partitions RCPT TO against To and Cc. Decode the single result before COMMIT. Record one
 `smtp/submission` receipt with the send or accepted approval hold, including
 when the envelope has multiple recipients. A hold has no Sent copy, queue
 entry or `mail.sent` event until approval. An unclassified reducer failure

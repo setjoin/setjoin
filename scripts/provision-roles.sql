@@ -216,6 +216,39 @@ BEGIN
   FOR v_func IN
     SELECT to_regprocedure(signature)
       FROM (VALUES
+        -- V017 worker-only mail functions.
+        ('public.mail_external_ndr(bigint,text)'),
+        ('public.mail_submission_held(bigint,bigint,timestamptz)'),
+        ('public.mail_approval_evidence_guard()'),
+        ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'),
+        ('public.mail_grant_instance_guard()'),
+        ('public.mail_policy_write_guard()'),
+        ('public.scheduled_send_write_guard()'),
+        ('public.mail_delegation_admin_allowed(bigint,bigint)'),
+        ('public.mail_delegation_get(bigint,bigint)'),
+        ('public.mail_delegation_policy_set(bigint,bigint,text,text)'),
+        ('public.mail_delegation_admin_grant(bigint,bigint,text,text,text)'),
+        ('public.mail_delegation_admin_revoke(bigint,bigint,bigint,text)'),
+        ('public.mail_attachment_readable(text,bigint,bigint)'),
+        ('public.mail_source_fingerprint(bigint,bigint,timestamptz,text)'),
+        ('public.mail_source_fingerprint(bigint,bigint,timestamptz)'),
+        ('public.mail_policy_fingerprint(bigint)'),
+        ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'),
+        ('public.mail_render_wire(text,jsonb)'),
+        ('public.mail_deliver_attributed(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz,bigint,text)'),
+        ('public.deliver_internal(bigint,bigint,text,text,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,text,text,text,real,jsonb,text,text,boolean,text,boolean,integer,text,text,text,text,text,boolean,bigint,timestamptz)'),
+        ('public.mail_outbound_evaluate(bigint,bigint,jsonb,text)'),
+        ('public.mail_sent_finalize(bigint,bigint,jsonb,timestamptz)'),
+        ('public.mail_inline_stage(bigint,bigint,jsonb,boolean)'),
+        ('public.mail_inline_prepare(bigint,bigint,jsonb)'),
+        ('public.mail_work_record_first_response(bigint,bigint,text,bigint)'),
+        ('public.mail_work_record_first_response(bigint,bigint,text,uuid,bigint,timestamptz,bigint,bigint,timestamptz)'),
+        ('public.webhook_mail_committed_publish(bigint,bigint,bigint,timestamptz,uuid,text,text,text,text,integer)'),
+        ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)'),
+        ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'),
+        ('public.mail_inline_submit(bigint,bigint,text,jsonb,jsonb)'),
+        ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)'),
+        -- End V017
         ('public.webhook_user_deleted_publish(bigint,bigint)'),
         ('public.webhook_user_changed_publish(bigint,bigint,text)'),
         ('public.webhook_migration_terminal_publish(bigint,text)'),
@@ -622,6 +655,18 @@ BEGIN
     GRANT SELECT, INSERT ON TABLE public.notes_operation_receipts TO setjoin_app;
     GRANT SELECT, INSERT, DELETE ON TABLE public.notes_operation_receipts TO setjoin_worker;
   END IF;
+  IF to_regclass('public.notes_notebook_members') IS NOT NULL THEN
+    ALTER TABLE public.notes_notebook_members OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_page_attachments OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_notebook_members, public.notes_page_attachments FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.notes_notebook_members, public.notes_page_attachments TO setjoin_worker;
+    GRANT SELECT (scope_id, notebook_id, member_user_id, role, can_download_attachments, acl_version, created_at, updated_at)
+        ON TABLE public.notes_notebook_members TO setjoin_app;
+    GRANT SELECT (id, page_id, notebook_id, filename, content_type, size_bytes, created_at)
+        ON TABLE public.notes_page_attachments TO setjoin_app;
+    REVOKE ALL ON SEQUENCE public.notes_notebook_members_scope_id_seq FROM PUBLIC, setjoin_app;
+    GRANT USAGE, SELECT ON SEQUENCE public.notes_notebook_members_scope_id_seq TO setjoin_worker;
+  END IF;
   IF to_regclass('public.notes_audit_log') IS NOT NULL THEN
     ALTER TABLE public.notes_audit_log OWNER TO setjoin_owner;
     REVOKE ALL ON TABLE public.notes_audit_log FROM PUBLIC, setjoin_app, setjoin_worker;
@@ -658,12 +703,68 @@ BEGIN
         EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_sig);
       END IF;
     END LOOP;
+    IF to_regclass('public.notes_notebook_members') IS NOT NULL THEN
+      FOREACH v_sig IN ARRAY ARRAY[
+        'public.notes_attachment_access(bigint,uuid)',
+        'public.notes_author_projection(bigint,uuid,bigint)',
+        'public.notes_permissions(bigint,uuid)',
+        'public.notes_receipt_visible(bigint,uuid,uuid)',
+        'public.notes_authorized_replay(bigint,uuid,text,text,jsonb)',
+        'public.notes_shared_notebook_create(bigint,text,uuid,text,text,inet)',
+        'public.notes_members_list(bigint,uuid)',
+        'public.notes_member_set(bigint,uuid,bigint,text,boolean,bigint,uuid,text,text,inet)',
+        'public.notes_member_revoke(bigint,uuid,bigint,bigint,uuid,text,text,inet)',
+        'public.notes_attachments_list(bigint,uuid)',
+        'public.notes_attachment_resolve(bigint,uuid,uuid,text)',
+        'public.notes_attachment_download(bigint,uuid,uuid,text)',
+        'public.notes_page_create_attached(bigint,uuid,jsonb,jsonb,uuid,text,text,inet)',
+        'public.notes_attachment_add(bigint,uuid,bigint,jsonb,uuid,text,text,inet)',
+        'public.notes_attachment_remove(bigint,uuid,uuid,bigint,uuid,text,text,inet)',
+        'public.notes_page_share_copy(bigint,uuid,uuid,bigint,bigint,boolean,uuid[],uuid,text,text,inet)',
+        'public.notes_page_save(bigint,uuid,bigint,text,jsonb,text[],text,uuid,text,text,inet)'
+      ] LOOP
+        EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_sig);
+      END LOOP;
+      FOREACH v_sig IN ARRAY ARRAY[
+        'public.notes_account_active_internal(bigint)',
+        'public.notes_receipt_replay(bigint,uuid,text,text)',
+        'public.notes_notify_edit(bigint,bigint,text)',
+        'public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text)',
+        'public.notes_membership_revoked()',
+        'public.notes_sync_snapshot(bigint)',
+        'public.notes_lock_blobs(bigint,jsonb,boolean)',
+        'public.notes_publish(bigint,text,uuid,uuid,jsonb,jsonb,uuid[],bigint,bigint,uuid,text,text,inet)'
+      ] LOOP
+        EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app', v_sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_worker', v_sig);
+      END LOOP;
+    END IF;
     IF NOT v_had_create THEN
       REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
     END IF;
   END IF;
 END;
 $notes_ownership$;
+
+-- V017 owner scheduling relies on the worker-owned SECURITY DEFINER entry.
+DO $schedule_ownership$
+DECLARE
+  v_had_create boolean := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+BEGIN
+  IF to_regprocedure('public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)') IS NOT NULL THEN
+    IF NOT v_had_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    ALTER FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) OWNER TO setjoin_worker;
+    IF NOT v_had_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+END;
+$schedule_ownership$;
 
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies
 -- and worker-only table/sequence ACLs. The blanket GRANT above re-widens them whenever

@@ -4,7 +4,7 @@
 -- normalization, the closed audit action catalogue, and the two ARCH-018
 -- FORCE-RLS scope helpers for the `notes` domain:
 --   * notes_account_active(bigint)            -> 'active' | NULL
---   * notes_notebook_role(bigint, uuid)       -> 'owner' | NULL (E04 extends body)
+--   * notes_notebook_role(bigint, uuid)       -> 'owner' | 'editor' | 'viewer' | NULL
 --
 -- Both scope helpers are worker-owned SECURITY DEFINER STABLE with pinned
 -- search_path (`pg_catalog, public`), no PUBLIC EXECUTE, and explicit EXECUTE
@@ -32,7 +32,15 @@ AS $$
     'page.copy',
     'page.delete',
     'page.mail_ref_attach',
-    'page.mail_ref_detach'
+    'page.mail_ref_detach',
+    'notebook.shared_create',
+    'member.set',
+    'member.revoke',
+    'page.share_copy',
+    'page.create_attached',
+    'attachment.add',
+    'attachment.remove',
+    'attachment.download'
   ]::text[]
 $$;
 
@@ -47,31 +55,13 @@ STABLE
 SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
-  SELECT CASE
-    WHEN p_user_id IS NULL THEN NULL
-    WHEN NOT EXISTS (
-      SELECT 1 FROM public.users u
-       WHERE u.id = p_user_id AND u.enabled
-    ) THEN NULL
-    WHEN EXISTS (
-      SELECT 1 FROM public.guest_accounts g WHERE g.user_id = p_user_id
-    ) THEN NULL
-    WHEN NOT EXISTS (
-      SELECT 1 FROM public.feature_toggles ft
-       WHERE ft.key = 'feature.notes' AND ft.enabled
-    ) THEN NULL
-    WHEN NOT EXISTS (
-      SELECT 1 FROM public.user_app_entitlements e
-       WHERE e.user_id = p_user_id AND e.app = 'notes' AND e.enabled
-    ) THEN NULL
-    ELSE 'active'
-  END
+  SELECT public.notes_account_active_internal(p_user_id)
+   WHERE p_user_id IS NOT NULL AND
+     (p_user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+      OR public.rls_caller_is_privileged())
 $$;
 
 -- Single authorisation seam for notes_notebooks/notes_sections/notes_pages.
--- Returns 'owner' for the notebook owner, 'editor'/'viewer' are reserved for
--- E04 membership rows, and NULL for any inactive/non-member actor. Quick
--- notebooks are always owner-only and never become shareable in E04.
 CREATE OR REPLACE FUNCTION public.notes_notebook_role(
   p_user_id     BIGINT,
   p_notebook_id UUID
@@ -91,7 +81,14 @@ BEGIN
        WHERE n.id = p_notebook_id
          AND n.owner_user_id = p_user_id
     ) THEN 'owner'
-    ELSE NULL
+    ELSE (
+      SELECT m.role
+        FROM public.notes_notebook_members m
+        JOIN public.notes_notebooks n ON n.id = m.notebook_id
+       WHERE m.member_user_id = p_user_id AND m.notebook_id = p_notebook_id
+         AND n.is_shared AND n.kind = 'standard'
+         AND public.notes_account_active_internal(n.owner_user_id) = 'active'
+    )
   END;
 END;
 $$;

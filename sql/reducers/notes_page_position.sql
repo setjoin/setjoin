@@ -25,7 +25,7 @@ BEGIN
    WHERE p.section_id = p_section_id
      AND p.parent_page_id IS NOT DISTINCT FROM p_parent_page_id
      AND (p_exclude_page_id IS NULL OR p.id <> p_exclude_page_id)
-     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) IN ('owner', 'editor');
   RETURN v_next;
 END;
 $$;

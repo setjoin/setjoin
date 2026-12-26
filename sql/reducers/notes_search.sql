@@ -104,7 +104,7 @@ BEGIN
              'categories', to_jsonb(p.categories),
              'color', p.color,
              'createdAt', public.notes_iso_utc(p.created_at)
-           ) AS item
+           ) || public.notes_permissions(p_user_id, n.id) AS item
       FROM public.notes_pages p
       JOIN public.notes_notebooks n ON n.id = p.notebook_id
      WHERE public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL

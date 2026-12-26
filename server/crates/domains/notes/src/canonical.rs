@@ -27,6 +27,30 @@ pub const SEARCH_LIMIT_DEFAULT: i32 = 50;
 pub const SEARCH_LIMIT_MAX: i32 = 100;
 pub const PAGE_DEPTH_MAX: usize = 8;
 pub const SUBTREE_MAX: usize = 1_000;
+pub const FILES_MAX: usize = 8;
+pub const UPLOAD_BYTES_MAX: u64 = 100 << 20;
+
+pub fn member_role(role: &str) -> bool {
+    matches!(role, "viewer" | "editor")
+}
+
+/// Scope IDs and membership revisions cross the JSON boundary as decimal strings.
+pub fn decimal(value: &str) -> Option<i64> {
+    if value.len() > 19
+        || (value.len() > 1 && value.starts_with('0'))
+        || !value.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse().ok()
+}
+
+pub fn valid_filename(name: &str) -> bool {
+    !matches!(name.trim(), "" | "." | "..")
+        && name.chars().count() <= 255
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
 
 pub const COLOR_PALETTE: [&str; 6] = ["yellow", "green", "blue", "pink", "purple", "white"];
 pub const DOC_NODE_TYPES: [&str; 8] = [
@@ -62,6 +86,8 @@ pub enum NotesError {
     SectionNotEmpty,
     QuickProtected,
     SubtreeLimit,
+    PreconditionFailed,
+    BlobUnavailable,
 }
 
 impl NotesError {
@@ -84,6 +110,8 @@ impl NotesError {
             Self::SectionNotEmpty => "BZ341",
             Self::QuickProtected => "BZ342",
             Self::SubtreeLimit => "BZ343",
+            Self::PreconditionFailed => "BZ344",
+            Self::BlobUnavailable => "BZ345",
         }
     }
 
@@ -106,6 +134,8 @@ impl NotesError {
             Self::SectionNotEmpty => "notes_section_not_empty",
             Self::QuickProtected => "notes_quick_container_protected",
             Self::SubtreeLimit => "notes_subtree_limit",
+            Self::PreconditionFailed => "notes_precondition_failed",
+            Self::BlobUnavailable => "notes_blob_unavailable",
         }
     }
 
@@ -128,6 +158,8 @@ impl NotesError {
             | Self::SectionNotEmpty
             | Self::QuickProtected
             | Self::SubtreeLimit => 409,
+            Self::PreconditionFailed => 412,
+            Self::BlobUnavailable => 503,
         }
     }
 
@@ -150,6 +182,8 @@ impl NotesError {
             | Self::SectionNotEmpty
             | Self::QuickProtected
             | Self::SubtreeLimit => "conflict",
+            Self::PreconditionFailed => "stateMismatch",
+            Self::BlobUnavailable => "serverFail",
         }
     }
 

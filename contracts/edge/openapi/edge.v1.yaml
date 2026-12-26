@@ -8601,6 +8601,231 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Notes
+  /api/notes/notebooks/{id}/members:
+    get:
+      operationId: NotesOperations_listMembers
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMemberList'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+    post:
+      operationId: NotesOperations_setMember
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '412':
+          description: Precondition failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.SetNoteMemberRequest'
+  /api/notes/notebooks/{id}/members/{userId}:
+    delete:
+      operationId: NotesOperations_revokeMember
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: If-Match
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '412':
+          description: Precondition failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
   /api/notes/notebooks/{id}/sections:
     post:
       operationId: NotesOperations_createSection
@@ -9294,6 +9519,90 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Notes.CreatePageRequest'
+  /api/notes/sections/{id}/pages-with-attachments:
+    post:
+      operationId: NotesOperations_createAttachedPage
+      description: Publish a complete page with one to eight files, 100 MiB total.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Notes.CreateAttachedPageRequest'
   /api/notes/{pageId}:
     get:
       operationId: NotesOperations_getPage
@@ -9503,6 +9812,348 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Notes
+  /api/notes/{pageId}/attachments:
+    get:
+      operationId: NotesOperations_listAttachments
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteAttachmentList'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+    post:
+      operationId: NotesOperations_addAttachments
+      description: Add one to eight files, 100 MiB total, in one page revision.
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '412':
+          description: Precondition failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Notes.AddNoteAttachmentsRequest'
+  /api/notes/{pageId}/attachments/{attachmentId}:
+    delete:
+      operationId: NotesOperations_removeAttachment
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: attachmentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: If-Match
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: 'There is no content to send for this request, but the headers may be useful. '
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '412':
+          description: Precondition failed.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+  /api/notes/{pageId}/attachments/{attachmentId}/content/{generation}:
+    get:
+      operationId: NotesOperations_downloadAttachment
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: attachmentId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: generation
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+            content-disposition:
+              required: true
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                contentMediaType: application/octet-stream
+        '206':
+          description: Single octet-stream range or multipart/byteranges with a server-generated boundary.
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+            content-range:
+              required: false
+              schema:
+                type: string
+          content:
+            '*/*':
+              schema:
+                contentMediaType: '*/*'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '416':
+          description: Client error
+          headers:
+            cache-control:
+              required: true
+              schema:
+                type: string
+            content-range:
+              required: true
+              schema:
+                type: string
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
   /api/notes/{pageId}/copy:
     post:
       operationId: NotesOperations_copyPage
@@ -9551,6 +10202,12 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '409':
           description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '412':
+          description: Precondition failed.
           content:
             application/problem+json:
               schema:
@@ -18061,13 +18718,6 @@ components:
           format: int32
           description: Zero-based item offset.
       description: Shared offset-based pagination query parameters.
-    Common.PreconditionFailedProblem:
-      type: object
-      required:
-        - body
-      properties:
-        body:
-          $ref: '#/components/schemas/Common.ProblemDetails'
     Common.ProblemDetails:
       type: object
       required:
@@ -20185,6 +20835,23 @@ components:
       enum:
         - ok
       description: Exact readiness verdict literal.
+    Notes.AddNoteAttachmentsRequest:
+      type: object
+      properties:
+        metadata:
+          type: object
+          properties:
+            baseRevision:
+              type: integer
+              format: int64
+          required:
+            - baseRevision
+        files:
+          type: array
+          items: {}
+      required:
+        - metadata
+        - files
     Notes.AttachMailRefRequest:
       type: object
       required:
@@ -20205,6 +20872,8 @@ components:
       required:
         - targetSectionId
       properties:
+        share:
+          $ref: '#/components/schemas/Notes.NoteShareConfirmation'
         targetSectionId:
           type: string
         targetParentPageId:
@@ -20215,11 +20884,33 @@ components:
           anyOf:
             - type: string
             - type: 'null'
+    Notes.CreateAttachedPageRequest:
+      type: object
+      properties:
+        metadata:
+          type: object
+          properties:
+            title:
+              type: string
+            content:
+              type: object
+              additionalProperties: {}
+          required:
+            - title
+            - content
+        files:
+          type: array
+          items: {}
+      required:
+        - metadata
+        - files
     Notes.CreateNotebookRequest:
       type: object
       required:
         - title
       properties:
+        isShared:
+          type: boolean
         title:
           type: string
     Notes.CreatePageRequest:
@@ -20286,6 +20977,97 @@ components:
         expectedTargetTreeVersion:
           type: integer
           format: int64
+    Notes.NoteAccess:
+      type: object
+      required:
+        - role
+        - isShared
+        - permissions
+        - memberScopeId
+        - aclVersion
+      properties:
+        role:
+          $ref: '#/components/schemas/Notes.NoteRole'
+        isShared:
+          type: boolean
+        permissions:
+          $ref: '#/components/schemas/Notes.NotePermissions'
+        memberScopeId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        aclVersion:
+          type: string
+    Notes.NoteAttachment:
+      type: object
+      required:
+        - id
+        - filename
+        - contentType
+        - sizeBytes
+        - uploadedBy
+        - canRemove
+        - generation
+      properties:
+        id:
+          type: string
+        filename:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        uploadedBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+        canRemove:
+          type: boolean
+        generation:
+          type: string
+          description: Caller-specific path selector. Every download also requires current authorization.
+    Notes.NoteAttachmentList:
+      type: object
+      required:
+        - attachments
+        - revision
+        - etag
+      properties:
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteAttachment'
+        revision:
+          type: integer
+          format: int64
+        etag:
+          type: string
+          description: Strong If-Match value including quotes, page-N.
+    Notes.NoteAttribution:
+      type: object
+      required:
+        - createdBy
+        - updatedBy
+      properties:
+        createdBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+        updatedBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+    Notes.NoteAuthor:
+      type: object
+      required:
+        - displayName
+        - isMe
+      properties:
+        displayName:
+          type: string
+        isMe:
+          type: boolean
     Notes.NoteMailRef:
       type: object
       required:
@@ -20320,11 +21102,56 @@ components:
         snippet:
           type: string
       description: Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.
+    Notes.NoteMember:
+      type: object
+      required:
+        - userId
+        - displayName
+        - role
+        - canDownloadAttachments
+      properties:
+        userId:
+          type: string
+        displayName:
+          anyOf:
+            - type: string
+            - type: 'null'
+        role:
+          type: string
+          enum:
+            - viewer
+            - editor
+        canDownloadAttachments:
+          type: boolean
+    Notes.NoteMemberList:
+      type: object
+      required:
+        - members
+        - aclVersion
+        - etag
+      properties:
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteMember'
+        aclVersion:
+          type: string
+        etag:
+          type: string
+          description: Strong If-Match value including quotes, acl-N.
     Notes.NoteMutation:
       type: object
       required:
         - outcome
       properties:
+        aclVersion:
+          type: string
+        memberScopeId:
+          type: string
+        attachmentIds:
+          type: array
+          items:
+            type: string
         outcome:
           type: string
         id:
@@ -20386,11 +21213,28 @@ components:
     Notes.NoteNotebook:
       type: object
       required:
+        - role
+        - isShared
+        - permissions
+        - memberScopeId
+        - aclVersion
         - id
         - title
         - kind
         - sectionCount
       properties:
+        role:
+          $ref: '#/components/schemas/Notes.NoteRole'
+        isShared:
+          type: boolean
+        permissions:
+          $ref: '#/components/schemas/Notes.NotePermissions'
+        memberScopeId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        aclVersion:
+          type: string
         id:
           type: string
         title:
@@ -20400,7 +21244,7 @@ components:
         sectionCount:
           type: integer
           format: int64
-      description: One Notes notebook owned by the authenticated user.
+      description: One standard notebook accessible to the authenticated user.
     Notes.NoteNotebookList:
       type: object
       required:
@@ -20414,6 +21258,13 @@ components:
     Notes.NotePage:
       type: object
       required:
+        - role
+        - isShared
+        - permissions
+        - memberScopeId
+        - aclVersion
+        - createdBy
+        - updatedBy
         - id
         - notebookId
         - sectionId
@@ -20434,6 +21285,26 @@ components:
         - containerKind
         - mailRefs
       properties:
+        role:
+          $ref: '#/components/schemas/Notes.NoteRole'
+        isShared:
+          type: boolean
+        permissions:
+          $ref: '#/components/schemas/Notes.NotePermissions'
+        memberScopeId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        aclVersion:
+          type: string
+        createdBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+        updatedBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
         id:
           type: string
         notebookId:
@@ -20496,6 +21367,11 @@ components:
     Notes.NotePageSummary:
       type: object
       required:
+        - role
+        - isShared
+        - permissions
+        - memberScopeId
+        - aclVersion
         - pageId
         - notebookId
         - sectionId
@@ -20509,6 +21385,18 @@ components:
         - conflictOfPageId
         - containerKind
       properties:
+        role:
+          $ref: '#/components/schemas/Notes.NoteRole'
+        isShared:
+          type: boolean
+        permissions:
+          $ref: '#/components/schemas/Notes.NotePermissions'
+        memberScopeId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        aclVersion:
+          type: string
         pageId:
           type: string
         notebookId:
@@ -20545,6 +21433,22 @@ components:
         containerKind:
           type: string
       description: Search hit summary. Contains no mail source data.
+    Notes.NotePermissions:
+      type: object
+      required:
+        - canEdit
+        - canManage
+        - canDownloadAttachments
+        - canAddAttachments
+      properties:
+        canEdit:
+          type: boolean
+        canManage:
+          type: boolean
+        canDownloadAttachments:
+          type: boolean
+        canAddAttachments:
+          type: boolean
     Notes.NoteQuickItem:
       type: object
       required:
@@ -20609,6 +21513,12 @@ components:
         nextCursor:
           type: string
       description: Quick-notes list result page.
+    Notes.NoteRole:
+      type: string
+      enum:
+        - owner
+        - editor
+        - viewer
     Notes.NoteSearchResult:
       type: object
       required:
@@ -20621,6 +21531,27 @@ components:
         nextCursor:
           type: string
       description: Authorized same-source search result page.
+    Notes.NoteShareConfirmation:
+      type: object
+      required:
+        - confirmed
+        - sourceRevision
+        - expectedAclVersion
+        - attachmentIds
+      properties:
+        confirmed:
+          type: boolean
+          enum:
+            - true
+        sourceRevision:
+          type: integer
+          format: int64
+        expectedAclVersion:
+          type: string
+        attachmentIds:
+          type: array
+          items:
+            type: string
     Notes.NoteTree:
       type: object
       required:
@@ -20629,13 +21560,82 @@ components:
       properties:
         notebook:
           type: object
-          additionalProperties: {}
+          properties:
+            role:
+              $ref: '#/components/schemas/Notes.NoteRole'
+            isShared:
+              type: boolean
+            permissions:
+              $ref: '#/components/schemas/Notes.NotePermissions'
+            memberScopeId:
+              anyOf:
+                - type: string
+                - type: 'null'
+            aclVersion:
+              type: string
+            id:
+              type: string
+            title:
+              type: string
+            kind:
+              type: string
+          required:
+            - role
+            - isShared
+            - permissions
+            - memberScopeId
+            - aclVersion
+            - id
+            - title
+            - kind
         sections:
           type: array
           items:
-            type: object
-            additionalProperties: {}
+            $ref: '#/components/schemas/Notes.NoteTreeSection'
       description: Notebook/section/page tree projection. Sections carry pages in server order.
+    Notes.NoteTreePage:
+      type: object
+      required:
+        - createdBy
+        - updatedBy
+        - id
+        - title
+        - revision
+      properties:
+        createdBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+        updatedBy:
+          anyOf:
+            - $ref: '#/components/schemas/Notes.NoteAuthor'
+            - type: 'null'
+        id:
+          type: string
+        title:
+          type: string
+        revision:
+          type: integer
+          format: int64
+    Notes.NoteTreeSection:
+      type: object
+      required:
+        - id
+        - title
+        - treeVersion
+        - pages
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        treeVersion:
+          type: integer
+          format: int64
+        pages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteTreePage'
     Notes.QuickPageFromMailRequest:
       type: object
       required:
@@ -20696,6 +21696,25 @@ components:
           anyOf:
             - type: string
             - type: 'null'
+    Notes.SetNoteMemberRequest:
+      type: object
+      required:
+        - userId
+        - role
+        - canDownloadAttachments
+        - expectedAclVersion
+      properties:
+        userId:
+          type: string
+        role:
+          type: string
+          enum:
+            - viewer
+            - editor
+        canDownloadAttachments:
+          type: boolean
+        expectedAclVersion:
+          type: string
     Offline.MailboxQuota:
       type: object
       required:

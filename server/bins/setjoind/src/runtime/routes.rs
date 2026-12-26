@@ -829,6 +829,15 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
     };
     let notes = crate::notes::NotesRoute {
+        transfers: compliance
+            .store
+            .clone()
+            .map(|store| crate::notes::Transfers {
+                store,
+                worker: compliance.worker.clone(),
+                resolve: push.notes_sync_resolver(),
+                denylist: policy_runtime.denylist().clone(),
+            }),
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),

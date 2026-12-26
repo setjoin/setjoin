@@ -444,10 +444,40 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 
 - **Schema V012** (`dbschema/V012__notes_notebooks_sections_pages.sql`, generated from the reducer modules + DDL template): adds `notes_notebooks`, `notes_sections`, `notes_pages`, `notes_operation_receipts`, and `notes_audit_log`; all five use `ENABLE` + `FORCE ROW LEVEL SECURITY`. It also extends `user_app_entitlements_app_check` with `notes`, seeds the default-OFF `feature.notes` toggle, registers the V335 feature-registry projection (`registry_digest = ec5efd043d1476237a775674d19818a803f81df037d0a7de754799be446836fe`), and restates explicit runtime ACLs for upgrade paths where `provision-roles.sql` ran before V012.
 - **Tables and invariants:** notebooks are `standard` or the single per-owner `quick_notes` container (partial unique index; title 1..200; structural trigger guards protect quick containers/default sections); sections belong to a notebook (`RESTRICT`, unique `(notebook_id, position)`, one default, `tree_version`); pages carry canonical v1 content (`doc`/`paragraph`/`text`/`bulletList`/`orderedList`/`listItem`/`taskList`/`taskItem`, marks `bold`/`italic`/`link`, 256 KiB/2000-node/32-depth/8-list-depth ceilings), derived `search_text` ≤64 KiB, `revision`, position rebalance/`tree_version` bumps, categories ≤20 × 64 chars, six-colour palette, and conflict-copy metadata (`conflict_of_page_id`, `conflict_base_revision`) with notebook-scoped conflict and owner-scoped copied composite FKs and detached-conflict base-revision cleanup; operation receipts key `(owner_user_id, operation_id)` with a 64-hex digest and closed outcome vocabulary; audit log is append-only with zero RLS policies and worker-only table/sequence grants (app has none).
-- **RLS/helpers:** helper functions live in `sql/reducers/notes_helpers.sql` (codec/categories/title/colour/link/search/position helpers, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions`) and `notes_audit_write.sql` (worker-owned SECURITY DEFINER audit append with actor GUC check and no content); policies use `notes_account_active`/`notes_notebook_role` plus owner predicates (`notes_notebooks_select` admits the owner directly for `INSERT ... RETURNING`; receipts require active Notes). Reducer files `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_tree.sql`, `notes_search.sql`, `notes_receipts.sql`, `notes_quick_notes.sql`, `notes_purge_user.sql`, and `notes_prune_operation_receipts.sql` are embedded verbatim into V012; edit the reducer file then regenerate V012 (`gen_v012.py` in the task orchestration workspace) rather than editing generated SQL.
-- **Authority/transactions:** notebook/section/page writes lock `(owner, operation_id)` advisory, target section, and page/parent/subtree rows in deterministic order (scoped to locked sections); page delete locks every affected section (including conflict/copied reference holders) before locking descendants and referencing pages in ascending UUID order. Move tree-version expectations (including the same-section `expectedTreeVersion` shorthand) resolve inside the reducer after receipt replay; state bumps, audit append, and `pg_notify('notes_changed', ...)` commit in the same transaction. Stale save creates a conflict copy and bumps `tree_version` once, while `baseRevision` ahead of the current revision raises BZ335; replay of the same key/digest rebuilds the full first-response JSON shape and changed digest raises BZ339. Reads (`notes_tree`, `notes_page_get`, `notes_notebooks_list`) bind `p_user_id` to the actor GUC; page delete and user purge clear conflict metadata (and purge clears self-parent references) before FK `SET NULL`; empty standard notebooks project `"sections": []`; error band BZ334–BZ343 is documented in [reducer error codes](../docs/reducer-error-codes.md#BZ334).
-- **Lifecycle:** `rust_admin_user_delete` and `scim_delete_user` call `notes_purge_user(bigint)` before deleting users (worker-only, clears notes tables + receipts); `notes_prune_operation_receipts(integer)` is the bounded retention sweep (worker-only). `scripts/provision-roles.sql` restates Notes table/sequence carve-outs, worker-only function revocation and `setjoin_worker` ownership of the three Notes SECURITY DEFINER helpers after blanket grants.
-- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (54 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (15 routes, family 23, feature `feature.notes`).
+- **RLS/helpers:** helper functions live in `sql/reducers/notes_helpers.sql` (codec/categories/title/colour/link/search/position helpers, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions`) and `notes_audit_write.sql` (worker-owned SECURITY DEFINER audit append with actor GUC check and no content); policies use `notes_account_active`/`notes_notebook_role` plus owner predicates (`notes_notebooks_select` admits the owner directly for `INSERT ... RETURNING`; receipts require active Notes). Reducer files `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_tree.sql`, `notes_search.sql`, `notes_receipts.sql`, `notes_quick_notes.sql`, `notes_purge_user.sql`, and `notes_prune_operation_receipts.sql` are embedded verbatim into V012. Preserve historical migrations and deliver subsequent reducer changes in a forward migration.
+- **Authority/transactions:** notebook/section/page writes lock `(owner, operation_id)` advisory, target section, and page/parent/subtree rows in deterministic order (scoped to locked sections); page delete locks every affected section (including conflict/copied reference holders) before locking descendants and referencing pages in ascending UUID order. Move tree-version expectations (including the same-section `expectedTreeVersion` shorthand) resolve inside the reducer after receipt replay; state bumps, audit append, and `app_notify` on the affected Notes channels commit in the same transaction. Stale save creates a conflict copy and bumps `tree_version` once, while `baseRevision` ahead of the current revision raises BZ335; replay of the same key/digest rebuilds the full first-response JSON shape and changed digest raises BZ339. Reads (`notes_tree`, `notes_page_get`, `notes_notebooks_list`) bind `p_user_id` to the actor GUC; page delete and user purge clear conflict metadata (and purge clears self-parent references) before FK `SET NULL`; empty standard notebooks project `"sections": []`; error band BZ334–BZ343 is documented in [reducer error codes](../docs/reducer-error-codes.md#BZ334).
+- **Lifecycle:** `rust_admin_user_delete` and `scim_delete_user` call `notes_purge_user(bigint)` before deleting users (worker-only, clears notes tables + receipts); `notes_prune_operation_receipts(integer)` is the bounded retention sweep (worker-only). `scripts/provision-roles.sql` restates Notes table/sequence carve-outs, worker-only function revocation and `setjoin_worker` ownership of Notes SECURITY DEFINER helpers after blanket grants.
+- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (59 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (29 routes after V018, family 23, feature `feature.notes`).
+
+### Notes sharing V018
+
+[V018](dbschema/V018__notes_shared_members_attachments.sql) requires the complete
+V001–V017 ledger. It preserves the Notes toggle, private and Quick Notes
+containers, and V015 owner-only mail references. A temporary worker-owned
+definer backfills and checks all creators under FORCE RLS before the new
+guard makes them immutable. The runner drops it in the same transaction.
+
+- Only owners manage structure or membership. Editors save through the
+  worker-owned reducer. Conflict copies retain the notebook owner and
+  credit the editor. The directory projection requires both current access
+  and a page or authorized upload referencing the author.
+- `notes_notebook_members` carries a numeric scope per membership lifetime.
+  Effective updates rotate the private grant. One worker trigger journals
+  updates and deletions, including cascades. Search returns the caller's
+  scope and ACL version. Authorize each target before replay. BZ334 hides
+  unavailable targets and BZ339 rejects obsolete grants. BZ344 reports an
+  authorized stale precondition.
+- `notes_page_attachments` is a separate FORCE RLS table and live GC root.
+  A final publish locks sorted digests and catalog/GC rows before inserting
+  references. Missing or purging bytes abort with BZ345. Confirmed copies
+  use locked source references, fresh IDs and no inherited mail or uploader.
+  Erasure revokes memberships, removes doomed roots and mail references,
+  clears surviving attribution, then deletes owned content and receipts.
+  Audit and revocation records remain.
+- [Sharing tests](tests/notes_sharing.pg) cover replay, independent file
+  grants, cascade and erasure. Use `REDUCER_UPGRADE_WORKTREE=1` with
+  `scripts/guards/check-reducer-upgrade-delivery.sh` for uncommitted SQL.
+  Source markers in V018 bind each definition to its canonical reducer.
 
 ### Inbound delivery
 
@@ -474,13 +504,13 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 **"Intent deferred to a future moment", not a clock.** One infrastructure replaces the scattered per-kind timer reducers (snooze, scheduled-send/undo-send) and the never-firing reminder scan. Spec: `retired-docs:superpowers/specs/2026-06-16-scheduled-actions-design.md`. CONTEXT.md → ScheduledAction. Vocabulary: `scheduled_action`, `action_kind`, `fire_at`, **dispatcher**, **handler** — never "timer".
 
 - **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (dedup_key) WHERE dedup_key IS NOT NULL`, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
-- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Go cron worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
+- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Rust worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
   - `claim_scheduled_actions(p_worker_id, p_batch)` — the optimistic claim (`UPDATE … WHERE status='pending' AND fire_at<=now() … FOR UPDATE SKIP LOCKED RETURNING`). **Exactly-once**: two concurrent workers never claim the same row.
-  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`dedup_key`).
+  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`send_handed_off_at` and `dedup_key`).
   - `run_scheduled_action(p_action)` — the thin kind→handler router (the ONLY place that knows kinds). **Adding a kind never edits the dispatcher** — it edits this switch + adds a handler. `BZ036` on an unknown kind. A `_test_outcome` payload key is a documented test hook (production payloads never set it).
   - `dispatch_scheduled_actions(p_worker_id, p_batch)` — reclaim → claim batch → run each → §5 status machine (ok→done; permanent_fail or attempts≥MAX_ATTEMPTS(5)→terminal failed; else re-pending with `fire_at = now() + LEAST(1min·2^attempts, 1hr)` exponential capped backoff). Appends `scheduled_action_log`.
 - **Handlers** (one per file, each owns its failure contract; never inspect each other's payloads). Each returns `{status: ok|retry|permanent_fail, note}`:
-  - **`scheduled_action_send`** (`reducers/scheduled_action_send.sql`) — exactly-once SMTP egress. Moves the draft Scheduled→Sent and enqueues `outbound_queue_hot` keyed by `dedup_key` (= the action id). The `outbound_queue_hot.dedup_key` UNIQUE + an explicit "already enqueued?" guard make a post-crash reclaim a no-op.
+  - `scheduled_action_send` rechecks the durable action and dispatches local and external recipients through the [V017 handoff](#delegated-send-v017). The action marker survives hot queue drainage.
   - **`scheduled_action_snooze`** (`reducers/scheduled_action_snooze.sql`) — clears the Snoozed tag and restores Inbox via `transition_message_location`. Pure DB, idempotent.
   - **`scheduled_action_remind`** (`reducers/scheduled_action_remind.sql`) — NEW firing for event VALARM (absolute triggers) + task `reminder_at` (+ A2 `flag_due_at` when present). Upserts the fire-once `reminders` ledger, then routes the `jmap_reminder_state` bump + `{event:'reminder_fired',reminderId,…}` push through `bump_reminder_state` (the reminder seam — passing the bespoke event name + `{reminderId}` via its optional `p_event`/`p_detail`; no longer inlines `UPDATE mailboxes` + `pg_notify`). `-- deps: bump_reminder_state`.
   - **`scheduled_action_dsn`** (`reducers/scheduled_action_dsn.sql`, V091) — the **`dsn`** handler: the bounce Delivery Status Notification relocated out of the synchronous `outbound_queue` AFTER UPDATE trigger (`schema/013_queues.sql` — which now ONLY enqueues this action via `enqueue_scheduled_action('dsn', …)`, no inline `deliver()`). Loads the bounced queue row by `payload->>'queue_id'`, resolves the ORIGINAL SENDER via `resolve_identity(from_addr)` (address-aware — alias/UPN safe; non-local/unknown → `permanent_fail`, formerly a silent swallow), builds the **byte-for-byte-preserved** multipart/report MIME, and `deliver()`s it to the sender's PRIMARY mailbox email (NOT the raw `from_addr`, which `deliver`'s recipient resolution can't match for a UPN). Idempotent on reclaim via a deterministic DSN Message-ID guard + `dedup_key='dsn:'||queue_id`. A `deliver()` raise propagates → dispatcher `retry` (NEVER a bounce-status rollback — the bounce status was committed independently by the Go egress worker). `-- deps: deliver, resolve_identity`.
@@ -490,12 +520,56 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **BZ codes**: BZ036 (bad action_kind), BZ037 (fire_at required), BZ038 (reminder not found/ownership), BZ039 (reminder past-snooze).
 - [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
+### Delegated send (V017)
+
+The [migration](dbschema/V017__a03_shared_send.sql) requires exactly versions 1 through 16.
+It adds Sent policy, Sender, grant UUID and the durable action handoff timestamp.
+There are no new tables. Grants rotate on replacement. Only bound owners can
+write grants through application RLS. An enabled, domain-authorized sharing
+administrator manages unbound mailboxes through the worker and supplies a reason.
+The policy trigger checks the worker, actor and stored domain. The setter restores
+both transaction settings even when the command fails.
+
+Regenerate V017 from the signature table in the [reducer registry](reducers/README.md#v017-delegated-submission)
+with `node scripts/generate-a03-v017.mjs` after editing a delivered function.
+The registry includes the agent confirmation path and the live blob queries.
+The application can request a sanitized owner schedule under both authenticated
+scopes. Provisioning restores worker ownership of that entry point. It inserts
+the action UUID and deduplication key together. The app caller cannot update a
+send action through a worker-owned function. A redundant pending
+action can be cancelled after another action handed off the same source. That
+cleanup leaves the completed message, tags and journal intact.
+
+The worker verifies the actor, selected mailbox and selector, then locks the
+matching grant generation. It evaluates delegated transport rules and DLP before
+allocating Sent UIDs. Each retained mailbox pays its own storage quota and receives
+its own attachment metadata. The submitting mailbox pays daily quota once.
+An applicable hold rules out delegate-only delivery. An unheld draft can still
+be scheduled by its owner or sent with a shared Sent copy under either mailbox
+litigation hold or domain retention hold. Delegated dispatch cannot retire a
+held source. Inline staging checks whether litigation hold would mark the new
+row held, and denial or expiry checks the stored row before deletion.
+
+The shared audit
+and DLP message columns stay null when the shared mailbox retains no Sent copy.
+Delegate-only delivery uses the personal copy for queue evidence and a shared
+audit record for first response. Publication always uses the submitting mailbox.
+
+A due action reserves its handoff in the same transaction as delivery. Revocation
+and grant replacement terminate stale work. Encrypted release requires matching
+policy, wire and source evidence. Changed encrypted policy raises BZ005 and
+leaves the request pending. Plain approval re-evaluates current policy from
+the original recipients. Denial and expiry retire unchanged, unheld inline
+stages. GC protects prepared wire in pending approval and scheduled action
+payloads independently of the editable draft. Replay authority failures preserve the reviewer
+decision as apply_failed. See the [verification and scope inventory](A03_VERIFICATION.md).
+
 ### Scheduled send / undo send
 
-- **`message_schedule()`** (`reducers/message_lifecycle.sql`) — schedules a message for future delivery or an undo-send window. **Two facts (§6)**: moves the draft to the Scheduled tag AND enqueues a `send` `scheduled_action` (`payload={message_id,received_at,undo}`, `dedup_key` defaulted to the action id) via `enqueue_scheduled_action`. No `tags.timer_type`.
-- **`message_cancel()`** (`reducers/message_lifecycle.sql`) — cancels the pending `send` action (`cancel_scheduled_action`), removes the Scheduled tag, restores Drafts.
+- `message_schedule()` binds the exact source and worker evidence to a Scheduled membership and UUID-keyed send action.
+- `message_cancel()` locks the pending action before source mutation. Editable sources return to Drafts. A submit-only inline cancellation deletes the exact source and returns `restore=memory`.
 - **`undo_send()`** (`reducers/message_lifecycle.sql`) — retracts a single owner-scoped copy during its initial undo window. It claims the unexpired queue row or scheduled action before changing the message, removes Sent, restores Drafts and records the unsent [submission outcome](#policy-replay-and-protection). A worker release closes the window permanently. Legacy queue rows without a local key require an unambiguous wire id in that mailbox.
-- **`jmap_email_submission_set()`** (`reducers/jmap_email_submission.sql`) — JMAP EmailSubmission/set entry point; dispatches to `send()` (immediate) or `message_schedule()` (scheduled via `sendAt`, which enqueues a `send` action). Supports `onSuccessUpdateEmail` (B3 tag-on-send). **Phase D signing seam (additive):** the 4th param `p_signed_raw_ref JSONB DEFAULT NULL` is a `creationId → signed-blob-ref` map; per submission, if a signed ref is supplied (and differs from the draft's current `raw_ref`), the reducer locks the draft `FOR UPDATE`, orphans the old unsigned blob into `orphaned_message_blobs` if no other message references it (raw_ref is NOT ref-counted; dedup keys on both `id` and `received_at` since `messages` is partitioned by `received_at`), then swaps `messages.raw_ref` + the `v_msg` snapshot — so BOTH the immediate `send()` (snapshot) and the scheduled path (`message_schedule()` re-reads the row) carry the signed wire artifact. Body columns (`body_text`/`body_html`/`body_tsv`) stay the cleartext display/search cache. NULL/omitted = byte-for-byte unchanged. The Phase-C worker-sign plumbing (`signSMIME`/BZ075 synchronous guard/`p_sign_smime`) was REMOVED in Phase D3 (V016): the reducer no longer parses `signSMIME` — the Go handler signs at submission, swaps `raw_ref` via this seam, and surfaces a missing/unusable cert as a per-creation `notCreated` (`smime_no_cert`) before the reducer runs.
+- `jmap_email_submission_set()` validates explicit envelope subsets and dispatches or schedules each authorized draft or inline creation. Worker preparation carries the verified identity, source fingerprint, processed raw reference, size and encryption flag. Only editable drafts accept success patches.
 - **`jmap_email_submission_get()` / `_query()`** — the Scheduled view reads pending `send` `scheduled_actions` (`sendAt`=`fire_at`; `undoSendBefore`=`fire_at` when `payload->>'undo'='true'`), NOT `tags.timer_type`.
 
 ### Message snooze

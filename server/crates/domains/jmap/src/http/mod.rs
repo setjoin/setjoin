@@ -268,6 +268,7 @@ struct HttpBatchRequest {
 }
 
 struct Batch<'a> {
+    vendor_mail: bool,
     calls: &'a [ws_request::Call],
 }
 
@@ -323,7 +324,10 @@ impl<'a> Batch<'a> {
                 ));
             }
         }
-        Ok(Self { calls })
+        Ok(Self {
+            calls,
+            vendor_mail: using.iter().any(|c| c == "urn:setjoin:params:jmap:mail"),
+        })
     }
 }
 
@@ -476,7 +480,7 @@ impl JmapCommands {
         batch: Batch<'_>,
         need_request_random: bool,
     ) -> (Option<[u8; 16]>, BatchOutcome) {
-        let Batch { calls } = batch;
+        let Batch { calls, vendor_mail } = batch;
         let request_random = if need_request_random {
             let Ok(r) = random_bytes() else {
                 return (None, BatchOutcome::ServerFail);
@@ -493,7 +497,7 @@ impl JmapCommands {
             operations.push(op);
         }
         let outcome = self
-            .execute_batch(authorized, client_ip, calls, &operations)
+            .execute_batch(authorized, client_ip, calls, &operations, vendor_mail)
             .await;
         (request_random, outcome)
     }
@@ -504,6 +508,7 @@ impl JmapCommands {
         client_ip: &str,
         calls: &[ws_request::Call],
         operations: &[[u8; 16]],
+        vendor_mail: bool,
     ) -> BatchOutcome {
         // Method errors are individual results. References can depend on a
         // previous result and must still resolve in execution order.
@@ -534,6 +539,17 @@ impl JmapCommands {
                             ws_request::method_error(
                                 "invalidArguments",
                                 "args must be a JSON object",
+                            ),
+                        )
+                    } else if call.name == "EmailSubmission/set"
+                        && !vendor_mail
+                        && submission::uses_inline(&resolved_args)
+                    {
+                        (
+                            "error".into(),
+                            ws_request::method_error(
+                                "unknownCapability",
+                                "Inline submission requires the vendor mail capability",
                             ),
                         )
                     } else if call.name == "Core/echo" {
@@ -936,7 +952,17 @@ impl JmapCommands {
                         .as_ref()
                         .map(|s| &s.worker)
                         .or(self.worker.as_ref());
-                    match set::gate_attachment_blob_ownership(worker, user_id, raw_create).await {
+                    let Ok(read_cap) = resolved.principal.require_read() else {
+                        return ("error".into(), ws_request::server_fail());
+                    };
+                    match set::gate_attachment_blob_ownership(
+                        worker,
+                        user_id,
+                        read_cap.mailbox().get(),
+                        raw_create,
+                    )
+                    .await
+                    {
                         Ok(gated) => Some(gated),
                         Err(()) => return ("error".into(), ws_request::server_fail()),
                     }
@@ -1536,37 +1562,25 @@ pub(super) async fn worker_read_contract(
     worker.read(BoundContract(contract, values)).await
 }
 
-/// Cross-mailbox blob download ownership check: verifies delegated account
-/// read grant via `TxFactory`, then runs `HTTP_BLOB_DOWNLOAD_ALLOWED` on `Worker`.
+/// One live decision for the exact account, shared with transfer redemption.
 pub(super) async fn download_allowed(
     worker: &Worker,
-    tx_factory: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
-    primary_mailbox: Option<i64>,
     account: &str,
     hash: &str,
 ) -> Result<bool, setjoin_pg::StatementFailure> {
-    let delegated = if let Some(acct) = account
+    let Some(mailbox) = account
         .parse::<i64>()
         .ok()
-        .filter(|n| *n > 0 && primary_mailbox.is_none_or(|m| m != *n))
-    {
-        if crate::http_blob::account_read(tx_factory, user, primary_mailbox, acct)
-            .await
-            .unwrap_or(false)
-        {
-            acct
-        } else {
-            0
-        }
-    } else {
-        0
+        .filter(|n| *n > 0 && n.to_string() == account)
+    else {
+        return Ok(false);
     };
     let uid = user.user().get();
     let rows = worker_read_contract(
         worker,
         &crate::sql::HTTP_BLOB_DOWNLOAD_ALLOWED,
-        &[&hash, &uid, &delegated],
+        &[&hash, &uid, &mailbox],
     )
     .await?;
     Ok(crate::http_blob::decode_download_allowed(&rows))
