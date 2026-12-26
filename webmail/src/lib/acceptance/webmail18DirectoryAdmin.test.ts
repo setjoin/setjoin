@@ -205,6 +205,17 @@ describe('T48 — account ownership and safe failure context', () => {
 		expect(JSON.stringify(result)).not.toContain(event.error);
 	});
 
+	it('counts only visible candidates in the page range', () => {
+		for (const surface of ['rebind', 'approvers'] as const) {
+			const current = { ...request(surface), offset: 20 };
+			const candidate = { tenantId: 1, id: 42, subjectId: 23, surface, email: 'candidate@example.test',
+				mailboxId: null, manageable: true };
+			expect(assessDirectoryRead(identity, 'available', current, { request: current, state: 'loaded',
+				rows: [candidate, { ...candidate, id: 43, manageable: false }] }))
+				.toMatchObject({ state: 'ready', first: 21, last: 21, rows: [{ id: 42, label: candidate.email }] });
+		}
+	});
+
 	it('keeps eligible approvers independent of rebind candidates', () => {
 		const candidate = { tenantId: 1, id: 42, subjectId: 23, email: 'candidate@example.test',
 			mailboxId: 4, manageable: true } as const;
@@ -249,7 +260,8 @@ describe('T49 — department and saved policy changes', () => {
 		const preview = { ...identity, ...policy, userId: 23, mailboxId: 42, primary: 'lin@example.test' };
 		expect(assessPolicyPreview(operator, policy, sample, preview))
 			.toMatchObject({ state: 'ready', userId: 23, updatedAt: policy.updatedAt });
-		for (const patch of [{ userId: 24 }, { mailboxId: 43 }, { template: 'old' }, { session: 'old' }]) {
+		for (const patch of [{ userId: 24 }, { mailboxId: 43 }, { template: 'old' }, { session: 'old' },
+			{ primary: '' }, { primary: ' \t ' }]) {
 			expect(assessPolicyPreview(operator, policy, sample, { ...preview, ...patch }))
 				.toEqual({ state: 'preview-stale' });
 		}
