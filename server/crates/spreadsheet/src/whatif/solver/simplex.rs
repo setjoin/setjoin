@@ -136,7 +136,7 @@ impl Tableau {
     }
 
     fn maximize(&mut self, costs: &[f64], budget: &mut Budget<'_>) -> Result<()> {
-        let cost_scale = max_abs(costs).max(1.);
+        let cost_scale = max_abs(costs);
         loop {
             budget.charge((1 + self.rows.len()) * costs.len())?;
             // Zero is the upper bound for the phase-I objective. Stop here
