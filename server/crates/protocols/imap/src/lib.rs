@@ -14,6 +14,7 @@ mod registry {
     pub use setjoin_threat::registry::*;
 }
 mod session;
+pub mod shared_namespace;
 mod tls;
 mod tracker {
     pub use setjoin_threat::tracker::*;
