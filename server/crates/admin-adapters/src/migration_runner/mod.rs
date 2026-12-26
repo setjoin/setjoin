@@ -27,6 +27,7 @@ mod folder_i18n;
 pub mod imap;
 pub mod m365;
 mod microsoft;
+pub mod pst_export_plan;
 
 pub use imap::{ImapConfig, ImapConnector};
 

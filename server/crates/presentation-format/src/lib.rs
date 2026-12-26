@@ -85,6 +85,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod animation_timeline;
 mod archive;
 pub mod compat_365;
 mod complex_transition;
