@@ -296,12 +296,20 @@ impl VersionRequest<'_> {
         e: &mut Effects<'_>,
         calls: &[Value],
     ) -> Result<Value, BoxError> {
-        let already_saved =
-            self.route == "put_version" && (self.attempt == 1 || self.case == "stale");
+        // An omitted restore base snapshots the latest head on each call.
+        let already_saved = (self.route == "put_version"
+            && (self.attempt == 1 || self.case == "stale"))
+            || (self.case == "base_retry" && self.attempt == 1);
         let mut pending = false;
         let version = if already_saved {
+            let digest = if self.route == "put_version" {
+                "b"
+            } else {
+                "a"
+            }
+            .repeat(64);
             let previous = one(&e.wanted, "versions", |r| {
-                r["content_sha256"] == "b".repeat(64) && r["parent_version_id"] == self.seed.version
+                r["content_sha256"] == digest && r["parent_version_id"] == self.seed.version
             })?;
             previous["id"].as_i64().unwrap()
         } else {
@@ -345,11 +353,11 @@ impl VersionRequest<'_> {
             let branch = one(&e.wanted, "branches", |b| b["auto_created"] == true)?;
             return Ok(json!({
                 "versionId":version, "conflict":true, "branchId":branch["id"],
-                "headVersionId":self.seed.version, "wormPending":false,
+                "headVersionId":self.seed.version, "wormPending":false, "replayed":already_saved,
             }));
         }
         Ok(
-            json!({"versionId":version,"conflict":false,"branchId":null,"headVersionId":version,"wormPending":pending}),
+            json!({"versionId":version,"conflict":false,"branchId":null,"headVersionId":version,"wormPending":pending,"replayed":already_saved}),
         )
     }
     pub(super) fn consume(&self, e: &mut Effects<'_>) -> Result<(), BoxError> {

@@ -42,7 +42,7 @@ describe('driveErrorMessage', () => {
 		const err404 = new DriveError({ status: 404, code: '', detail: 'not found', requestId: 'req-drv-404' });
 		const msg404 = driveErrorMessage(err404);
 		expect(msg404).not.toBe(t('common.error'));
-		expect(msg404).toBe(t('admin.unavailable.feature_off.title'));
+		expect(msg404).toBe(t('drive.errors.BZ139'));
 		expect(extractSafeErrorDetails(err404, { surface: 'admin' })).toEqual({
 			status: 404,
 			requestId: 'req-drv-404',
@@ -71,12 +71,13 @@ describe('editorErrorKey', () => {
 
 	it.each([
 		['BZ149', 409, 'drive.errors.BZ145'],
-		['BZ321', 404, 'drive.errors.BZ139'],
-		['BZ323', 409, 'drive.errors.BZ140'],
-		['BZ324', 403, 'drive.office.conflict'],
-		['BZ325', 423, 'drive.office.conflict'],
-		['BZ326', 410, 'drive.office.conflict'],
-		['BZ327', 409, 'admin.unavailable.service_unavailable.title'],
+		['BZ321', 404, 'drive.errors.BZ321'],
+		['BZ322', 400, 'drive.errors.BZ322'],
+		['BZ323', 403, 'drive.errors.BZ323'],
+		['BZ324', 409, 'drive.errors.BZ324'],
+		['BZ325', 423, 'drive.errors.BZ325'],
+		['BZ326', 409, 'drive.errors.BZ326'],
+		['BZ327', 409, 'drive.errors.BZ327'],
 	] as const)('maps %s before HTTP %i', (code, status, key) => {
 		expect(editorErrorKey(new DriveError({ code, status, detail: 'private' }))).toBe(key);
 	});
@@ -98,6 +99,7 @@ describe('editorErrorKey', () => {
 
 describe('isUnknownOutcomeError / isUnauthorizedError', () => {
 	it('classifies 502, 504, AbortError, and TimeoutError as unknown-outcome', () => {
+		expect(isUnknownOutcomeError(new DriveError({ status: 503, code: '', detail: 'commit outcome unknown' }))).toBe(true);
 		expect(isUnknownOutcomeError(new DriveError({ status: 502, code: '', detail: 'bad gateway' }))).toBe(true);
 		expect(isUnknownOutcomeError(new DriveError({ status: 504, code: '', detail: 'timeout' }))).toBe(true);
 		expect(isUnknownOutcomeError(new DOMException('aborted', 'AbortError'))).toBe(true);

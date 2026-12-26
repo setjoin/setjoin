@@ -1,8 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { VersionSaveFlow, type VersionSaveDeps } from './versionSave.svelte';
-import { DriveError, type DriveNode, type DriveVersion, type PutVersionResult } from './api';
+import { DriveError, type DriveNode, type PutVersionResult } from './api';
 
-const listVersions = vi.fn();
 const createBranch = vi.fn();
 const uploadFile = vi.fn();
 const uploadOrchestratorStart = vi.fn();
@@ -12,7 +11,6 @@ vi.mock('./api', async () => {
 	const actual = await vi.importActual<typeof import('./api')>('./api');
 	return {
 		...actual,
-		listVersions: (...a: unknown[]) => listVersions(...a),
 		createBranch: (...a: unknown[]) => createBranch(...a),
 	};
 });
@@ -52,8 +50,10 @@ function makeDeps(overrides: Partial<VersionSaveDeps> = {}) {
 		getSelectedFile: () => node(),
 		isGxpSpace: () => false,
 		startNewUpload: vi.fn(),
-		onVersionsUpdated: vi.fn(),
-		reloadListing: vi.fn(),
+		onHeadChanged: vi.fn(),
+		onAccessLost: vi.fn(),
+		onSessionExpired: vi.fn(),
+		refreshSelectedFile: vi.fn(),
 		onWormPending: vi.fn(),
 		onError: vi.fn(),
 		onStatus: vi.fn(),
@@ -63,7 +63,6 @@ function makeDeps(overrides: Partial<VersionSaveDeps> = {}) {
 
 describe('VersionSaveFlow', () => {
 	beforeEach(() => {
-		listVersions.mockReset().mockResolvedValue([{ id: 5 } as DriveVersion]);
 		createBranch.mockReset().mockResolvedValue({ branchId: 7 });
 		uploadFile.mockReset().mockResolvedValue(RESULT);
 		uploadOrchestratorStart.mockReset().mockResolvedValue({ ok: true, id: 'u1', result: RESULT });
@@ -128,8 +127,8 @@ describe('VersionSaveFlow', () => {
 		await flow.submitChangeNote('change note');
 
 		expect(uploadOrchestratorStart).toHaveBeenCalledWith(1, 42, f, expect.objectContaining({ note: 'change note' }), expect.any(Function));
-		expect(deps.onVersionsUpdated).toHaveBeenCalled();
-		expect(deps.reloadListing).toHaveBeenCalled();
+		expect(deps.onHeadChanged).toHaveBeenCalledWith(RESULT.headVersionId);
+		expect(deps.refreshSelectedFile).toHaveBeenCalled();
 	});
 
 	it('cancelChangeNote: drops the held upload without starting anything', () => {
@@ -178,18 +177,49 @@ describe('VersionSaveFlow', () => {
 		await flow.handleUploadNewVersion(file('v2.txt'));
 
 		expect(deps.onWormPending).toHaveBeenCalledWith(RESULT);
-		expect(deps.onVersionsUpdated).toHaveBeenCalledWith([{ id: 5 }]);
-		expect(deps.reloadListing).toHaveBeenCalled();
+		expect(deps.onHeadChanged).toHaveBeenCalledWith(RESULT.headVersionId);
+		expect(deps.refreshSelectedFile).toHaveBeenCalled();
 	});
 
-	it('announces a saved conflict separately from success even if history fails to refresh', async () => {
+	it('announces a saved conflict separately from success before refreshing', async () => {
 		const deps = makeDeps();
 		uploadOrchestratorStart.mockResolvedValueOnce({ ok: true, id: 'u1', result: { ...RESULT, conflict: true } });
-		listVersions.mockRejectedValueOnce(new Error());
 		await new VersionSaveFlow(deps).handleUploadNewVersion(file('Budget.xlsx'));
 		expect(deps.onStatus).toHaveBeenCalledTimes(2);
 		expect(deps.onStatus).toHaveBeenNthCalledWith(1, { message: 'drive.office.saving', saving: true });
 		expect(deps.onStatus).toHaveBeenNthCalledWith(2, { message: 'drive.office.fork', urgent: true });
+	});
+
+	it.each([false, true])('uses the main head for a replay (conflict %s)', async (conflict) => {
+		const current = node();
+		const deps = makeDeps({
+			getSelectedFile: () => current,
+			onHeadChanged: head => { current.headVersionId = head ?? undefined; },
+		});
+		const flow = new VersionSaveFlow(deps);
+		uploadOrchestratorStart.mockResolvedValueOnce({ ok: true, id: 'u1', result: {
+			...RESULT, versionId: 7, headVersionId: 9, replayed: true, conflict,
+		} });
+		await flow.handleUploadNewVersion(file('Draft.docx'));
+		expect(deps.onStatus).toHaveBeenLastCalledWith(conflict
+			? { message: 'drive.version.conflictReplay', urgent: true }
+			: { message: 'drive.version.replayed' });
+		await flow.handleUploadNewVersion(file('Draft.docx'));
+		expect(uploadOrchestratorStart.mock.calls[1][3].baseVersionId).toBe(9);
+	});
+
+	it.each([401, 403, 404, 504])('handles upload failure %s without announcing success', async (status) => {
+		const deps = makeDeps();
+		const error = { status };
+		uploadOrchestratorStart.mockResolvedValueOnce({ ok: false, id: 'u1', error });
+		await new VersionSaveFlow(deps).handleUploadNewVersion(file('Draft.docx'));
+		if (status === 401) expect(deps.onSessionExpired).toHaveBeenCalledOnce();
+		else if (status === 504) {
+			expect(deps.onError).toHaveBeenCalledWith('drive.errors.unknownOutcome');
+			expect(deps.refreshSelectedFile).toHaveBeenCalledOnce();
+		} else expect(deps.onAccessLost).toHaveBeenCalledWith(error);
+		expect(deps.onHeadChanged).not.toHaveBeenCalled();
+		expect(deps.onStatus).toHaveBeenCalledTimes(1);
 	});
 
 	it('ignores a late rejection after the author selects another file', async () => {
@@ -218,8 +248,8 @@ describe('VersionSaveFlow', () => {
 		expect(uploadFile).toHaveBeenCalledWith(1, 42, f, expect.objectContaining({ branchId: 7, note: 'Review' }));
 		expect(deps.onStatus).toHaveBeenLastCalledWith({ message: 'drive.office.branch' });
 		expect(flow.saveAsBranchPrompt).toBeNull();
-		expect(deps.onVersionsUpdated).toHaveBeenCalled();
-		expect(deps.reloadListing).toHaveBeenCalled();
+		expect(deps.onHeadChanged).toHaveBeenCalledWith(RESULT.headVersionId);
+		expect(deps.refreshSelectedFile).toHaveBeenCalled();
 	});
 
 	it('confirmSaveAsBranch: a stale prompt (selection moved to a different file) is dropped silently', async () => {
