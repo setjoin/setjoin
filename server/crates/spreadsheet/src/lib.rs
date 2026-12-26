@@ -98,6 +98,7 @@
 
 mod address;
 mod calc_mode;
+pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;
 pub mod compat_365;
