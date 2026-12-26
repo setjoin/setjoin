@@ -43,6 +43,15 @@ describe("offline attachment cache admission", () => {
 		expect(getter).not.toHaveBeenCalled();
 	});
 
+	it("rejects forged signals without binding the account", () => {
+		const cache = createOfflineAttachmentCacheGuard({ enabled: true });
+		const forged: AbortSignal = Object.create(AbortSignal.prototype);
+		expect(cache.openMailbox("1", "12", forged)).toBeNull();
+		Object.defineProperty(forged, "aborted", { value: false });
+		expect(cache.openMailbox("1", "12", forged)).toBeNull();
+		expect(cache.openMailbox("1", "12", new AbortController().signal)).not.toBeNull();
+	});
+
 	it("refuses malformed or excessive budgets and snapshots valid limits", () => {
 		const { signal } = new AbortController();
 		for (const key of ["maxFileBytes", "maxTotalBytes"]) {

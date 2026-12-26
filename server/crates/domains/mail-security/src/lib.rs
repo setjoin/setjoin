@@ -22,6 +22,7 @@ pub mod received;
 pub mod smime;
 pub mod spam;
 pub mod spam_model;
+pub mod spf_macro_guard;
 pub mod sql;
 pub mod threat;
 pub mod tls;

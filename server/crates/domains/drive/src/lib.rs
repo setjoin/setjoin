@@ -6,6 +6,7 @@ pub mod git_commit_sig_guard;
 pub mod git_hook_payload_guard;
 pub mod git_lfs_lock_table;
 pub mod git_merge_trees;
+pub mod git_pack_delta_guard;
 pub mod git_pack_index;
 pub mod git_pack_negotiation;
 pub mod git_packfile_cap;

@@ -34,6 +34,7 @@ pub mod recovery;
 pub mod search_tokenizer;
 pub mod section_export_plan;
 pub mod section_password_lock;
+pub mod shared_copy_acl_guard;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]
