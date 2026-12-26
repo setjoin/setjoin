@@ -1,12 +1,12 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createOfflineWindowNavGuard, MAX_WINDOW_URL_BYTES } from "./offlineWindowNavGuard";
 
 const app = "https://mail.example";
 const external = "https://docs.example";
 const guard = createOfflineWindowNavGuard(app);
-const allow = { action: "allow", externalHandoff: false };
-const deny = { action: "deny", externalHandoff: false };
-const handoff = { action: "deny", externalHandoff: true };
+const allow = { action: "allow", externalHandoff: false } as const;
+const deny = { action: "deny", externalHandoff: false } as const;
+const handoff = { action: "deny", externalHandoff: true } as const;
 
 function expectBlocked(target: unknown) {
 	expect(guard.willNavigate(target)).toStrictEqual(deny);
@@ -14,6 +14,11 @@ function expectBlocked(target: unknown) {
 }
 
 describe("ADR-013 window navigation", () => {
+	it("exposes only the possible literal decisions for each handler", () => {
+		expectTypeOf(guard.willNavigate).returns.toEqualTypeOf<typeof allow | typeof deny>();
+		expectTypeOf(guard.windowOpen).returns.toEqualTypeOf<typeof deny | typeof handoff>();
+	});
+
 	it("compares parsed origins and denies even same-origin popups", () => {
 		for (const target of [
 			app,
@@ -84,6 +89,37 @@ describe("ADR-013 window navigation", () => {
 });
 
 describe("untrusted window targets", () => {
+	it("rejects IPv4 aliases in configured origins, navigation and handoff", () => {
+		const dev = createOfflineWindowNavGuard("http://127.0.0.1:5173");
+		expect(dev.willNavigate("http://127.0.0.1:5173/mail")).toStrictEqual(allow);
+		expect(guard.windowOpen("https://192.0.2.1:8443/")).toStrictEqual(handoff);
+		for (const host of [
+			"127.1",
+			"2130706433",
+			"0x7f000001",
+			"0x7f.0.0.1",
+			"0177.0.0.1",
+			"127.0.0.01",
+			"127.0.0.1.",
+			"１２７.０.０.１",
+		]) {
+			expect(dev.willNavigate(`http://${host}:5173/mail`)).toStrictEqual(deny);
+			expectBlocked(`https://${host}:443/`);
+			const invalid = createOfflineWindowNavGuard(`https://${host}`);
+			expect(invalid.windowOpen(external)).toStrictEqual(deny);
+		}
+	});
+
+	it("rejects IDNA dot separators only in the authority", () => {
+		for (const dot of ["\u3002", "\uff0e", "\uff61"]) {
+			const origin = `https://mail${dot}example`;
+			expectBlocked(origin);
+			expectBlocked(`https://docs${dot}example/`);
+			expect(createOfflineWindowNavGuard(origin).willNavigate(app)).toStrictEqual(deny);
+			expect(guard.willNavigate(`${app}/a${dot}b`)).toStrictEqual(allow);
+		}
+	});
+
 	it("rejects opaque or inherited origins, unexpected schemes and ambiguous authorities", () => {
 		for (const target of [
 			"",

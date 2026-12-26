@@ -1,8 +1,11 @@
+import { isIPv4 } from "node:net";
+import { domainToASCII } from "node:url";
+
 export const MAX_WINDOW_URL_BYTES = 8192;
 
-const ALLOW = Object.freeze({ action: "allow", externalHandoff: false });
-const DENY = Object.freeze({ action: "deny", externalHandoff: false });
-const HANDOFF = Object.freeze({ action: "deny", externalHandoff: true });
+const ALLOW = Object.freeze({ action: "allow", externalHandoff: false } as const);
+const DENY = Object.freeze({ action: "deny", externalHandoff: false } as const);
+const HANDOFF = Object.freeze({ action: "deny", externalHandoff: true } as const);
 
 const unsafeText = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}\\]/u;
 
@@ -30,10 +33,15 @@ function parseWebUrl(input: unknown, originOnly = false): URL | null {
 	// Check the literal authority before URL can repair missing slashes, discard
 	// empty userinfo or normalize a configured path such as /mail/.. to /.
 	const prefix = /^https?:\/\/([^/?#]+)/i.exec(input);
-	if (!prefix || /[@%]/.test(prefix[1]) || prefix[1].endsWith(":")) return null;
+	if (!prefix || /[@%\u3002\uff0e\uff61]/u.test(prefix[1]) || prefix[1].endsWith(":")) return null;
 	if (originOnly && input !== prefix[0] && input !== `${prefix[0]}/`) return null;
 
 	try {
+		// The OS receives the original string. Reject aliases that the WHATWG
+		// host parser rewrites as IPv4, including short, hex and octal forms.
+		const host = prefix[1].replace(/:\d+$/, "");
+		const ascii = domainToASCII(host);
+		if (isIPv4(ascii) && host !== ascii) return null;
 		if (unsafeText.test(decodeURIComponent(input))) return null;
 		const url = new URL(input);
 		if (url.username || url.password || !validHost(url.hostname) || url.port === "0") return null;

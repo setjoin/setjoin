@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod archive_stub_resolver;
 pub mod audit;
+pub mod audit_export_hmac_guard;
 pub mod audit_hash_chain;
 pub mod audit_seal_guard;
 pub mod auto_expand_archive;
@@ -39,6 +40,7 @@ pub mod retention_mrm;
 pub mod search;
 pub mod sql;
 pub mod supervision_policy;
+pub mod supervision_queue_cap;
 pub mod supervision_workflow;
 
 pub use sql::SQL_CONTRACTS;

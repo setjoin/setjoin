@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,8 +18,13 @@ pub const MAX_INTERVAL: Duration = Duration::from_secs(86_400);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
-    /// Includes outstanding verifications and all tenants.
+    /// Includes outstanding verifications and all tenants. Both local caps
+    /// must be positive and strictly smaller than this global capacity.
     pub capacity: usize,
+    /// Maximum buckets for one canonical peer across all tenants.
+    pub per_peer_capacity: usize,
+    /// Maximum buckets for one tenant across all peers.
+    pub per_tenant_capacity: usize,
     /// Count failures in (now - failure_window, now].
     pub failure_window: Duration,
     pub base_delay: Duration,
@@ -118,13 +124,13 @@ impl Bucket {
         }
     }
 
-    fn admit(&mut self, now: Instant, policy: Policy) -> Result<(), Rejection> {
+    // Return whether the history should be reset once an ID is secured.
+    fn admit(&self, now: Instant, policy: Policy) -> Result<bool, Rejection> {
         let age = now
             .checked_duration_since(self.since)
             .ok_or(Rejection::ClockRegression)?;
         if age >= self.lifetime(policy) {
-            self.failures.clear();
-            return Ok(());
+            return Ok(true);
         }
         match self.state {
             State::Pending(_) => Err(Rejection::InFlight),
@@ -134,7 +140,7 @@ impl Bucket {
             State::Backoff(delay) if age < delay => Err(Rejection::Backoff {
                 retry_after: delay.saturating_sub(age),
             }),
-            State::Backoff(_) => Ok(()),
+            State::Backoff(_) => Ok(false),
         }
     }
 
@@ -160,9 +166,22 @@ impl Bucket {
 pub struct AuthRateGuard {
     policy: Policy,
     buckets: HashMap<Scope, Bucket>,
+    by_peer: HashMap<IpAddr, usize>,
+    by_tenant: HashMap<i64, usize>,
     last_seen: Option<Instant>,
     deny_since: Option<Instant>,
     next_sweep: Option<Instant>,
+}
+
+// Each index entry accounts for at least one bucket, including pending checks.
+// Remove idle keys so churn cannot grow either index beyond the global cap.
+fn release<K: Eq + Hash>(counts: &mut HashMap<K, usize>, key: &K) {
+    if let Some(count) = counts.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
 }
 
 impl fmt::Debug for AuthRateGuard {
@@ -177,7 +196,9 @@ impl AuthRateGuard {
     /// Require positive bounds and a window long enough to reach lockout.
     /// At equality the first failure would expire just as the last arrives.
     pub fn new(policy: Policy) -> Result<Self, Rejection> {
-        if !(1..=MAX_BUCKETS).contains(&policy.capacity)
+        if !(2..=MAX_BUCKETS).contains(&policy.capacity)
+            || !(1..policy.capacity).contains(&policy.per_peer_capacity)
+            || !(1..policy.capacity).contains(&policy.per_tenant_capacity)
             || !(1..=MAX_FAILURES).contains(&policy.lockout_threshold)
             || policy.base_delay.is_zero()
             || policy.base_delay > policy.max_delay
@@ -195,6 +216,8 @@ impl AuthRateGuard {
         Ok(Self {
             policy,
             buckets: HashMap::new(),
+            by_peer: HashMap::new(),
+            by_tenant: HashMap::new(),
             last_seen: None,
             deny_since: None,
             next_sweep: None,
@@ -223,20 +246,51 @@ impl AuthRateGuard {
         Ok(())
     }
 
+    fn counts_after_insert(&self, scope: Scope) -> Option<(usize, usize)> {
+        let peer = self
+            .by_peer
+            .get(&scope.peer_bucket)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        let tenant = self
+            .by_tenant
+            .get(&scope.tenant_key)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(1)?;
+        (self.buckets.len() < self.policy.capacity
+            && peer <= self.policy.per_peer_capacity
+            && tenant <= self.policy.per_tenant_capacity)
+            .then_some((peer, tenant))
+    }
+
+    // A new deadline can bring a sweep forward. Never postpone a sweep on
+    // account of an unrelated admission or completion.
+    fn note_expiry(&mut self, now: Instant, lifetime: Duration) {
+        if let Some(next) = self.next_sweep {
+            self.next_sweep = now.checked_add(lifetime).map(|at| next.min(at));
+        }
+    }
+
     // Avoid scanning the full table for every new identity during a flood.
     // A deadline is only a sweep hint. Actual eviction always checks age.
-    fn make_room(&mut self, now: Instant) -> Result<(), Rejection> {
-        if self.buckets.len() >= self.policy.capacity {
+    fn make_room(&mut self, scope: Scope, now: Instant) -> Result<(usize, usize), Rejection> {
+        let counts = if let Some(counts) = self.counts_after_insert(scope) {
+            counts
+        } else {
             if self.next_sweep.is_some_and(|at| now < at) {
                 return Err(Rejection::Capacity);
             }
             let mut next = None;
-            self.buckets.retain(|_, bucket| {
+            self.buckets.retain(|key, bucket| {
                 let lifetime = bucket.lifetime(self.policy);
                 if now
                     .checked_duration_since(bucket.since)
                     .is_some_and(|age| age >= lifetime)
                 {
+                    release(&mut self.by_peer, &key.peer_bucket);
+                    release(&mut self.by_tenant, &key.tenant_key);
                     return false;
                 }
                 if let Some(at) = bucket.since.checked_add(lifetime) {
@@ -245,33 +299,63 @@ impl AuthRateGuard {
                 true
             });
             self.next_sweep = next;
-            if self.buckets.len() >= self.policy.capacity {
-                return Err(Rejection::Capacity);
-            }
-        }
-        self.buckets.try_reserve(1).map_err(|_| Rejection::Capacity)
+            self.counts_after_insert(scope).ok_or(Rejection::Capacity)?
+        };
+        self.by_peer
+            .try_reserve(1)
+            .map_err(|_| Rejection::Capacity)?;
+        self.by_tenant
+            .try_reserve(1)
+            .map_err(|_| Rejection::Capacity)?;
+        self.buckets
+            .try_reserve(1)
+            .map_err(|_| Rejection::Capacity)?;
+        Ok(counts)
     }
 
     /// Reserve one verification before checking credentials. Refused attempts
     /// neither count as failures nor extend a running delay or lockout.
     pub fn begin(&mut self, scope: Scope, now: Instant) -> Result<Attempt, Rejection> {
-        let scope = scope.validated()?;
-        self.observe(now)?;
         // Unique across guards, including a replacement with identical policy.
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Rejection::Capacity)?;
+        self.begin_with_counter(scope, now, &NEXT)
+    }
+
+    fn begin_with_counter(
+        &mut self,
+        scope: Scope,
+        now: Instant,
+        next: &AtomicU64,
+    ) -> Result<Attempt, Rejection> {
+        let scope = scope.validated()?;
+        // Check exhaustion before observing time or sweeping. The atomic update
+        // below also handles another guard taking the last ID during admission.
+        if next.load(Ordering::Relaxed) == u64::MAX {
+            return Err(Rejection::Capacity);
+        }
+        self.observe(now)?;
+        let allocate = || {
+            next.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| Rejection::Capacity)
+        };
+        let id;
         if let Some(bucket) = self.buckets.get_mut(&scope) {
-            bucket.admit(now, self.policy)?;
+            let expired = bucket.admit(now, self.policy)?;
+            id = allocate()?;
+            if expired {
+                bucket.failures.clear();
+            }
             bucket.since = now;
             bucket.state = State::Pending(id);
         } else {
-            self.make_room(now)?;
+            let (peer_count, tenant_count) = self.make_room(scope, now)?;
             let mut failures = VecDeque::new();
             failures
                 .try_reserve_exact(self.policy.lockout_threshold)
                 .map_err(|_| Rejection::Capacity)?;
+            id = allocate()?;
+            self.by_peer.insert(scope.peer_bucket, peer_count);
+            self.by_tenant.insert(scope.tenant_key, tenant_count);
             self.buckets.insert(
                 scope,
                 Bucket {
@@ -281,7 +365,7 @@ impl AuthRateGuard {
                 },
             );
         }
-        self.next_sweep = None;
+        self.note_expiry(now, self.policy.lockout);
         Ok(Attempt { scope, id })
     }
 
@@ -301,8 +385,10 @@ impl AuthRateGuard {
     /// Start the penalty at completion. Ok means the refusal was recorded.
     pub fn record_failure(&mut self, attempt: Attempt, now: Instant) -> Result<(), Rejection> {
         let policy = self.policy;
-        self.pending(&attempt, now)?.fail(now, policy);
-        self.next_sweep = None;
+        let bucket = self.pending(&attempt, now)?;
+        bucket.fail(now, policy);
+        let lifetime = bucket.lifetime(policy);
+        self.note_expiry(now, lifetime);
         Ok(())
     }
 
@@ -310,6 +396,8 @@ impl AuthRateGuard {
     pub fn record_success(&mut self, attempt: Attempt, now: Instant) -> Result<(), Rejection> {
         self.pending(&attempt, now)?;
         self.buckets.remove(&attempt.scope);
+        release(&mut self.by_peer, &attempt.scope.peer_bucket);
+        release(&mut self.by_tenant, &attempt.scope.tenant_key);
         Ok(())
     }
 }
@@ -326,11 +414,22 @@ mod tests {
     fn policy() -> Policy {
         Policy {
             capacity: 4,
+            per_peer_capacity: 2,
+            per_tenant_capacity: 3,
             failure_window: secs(60),
             base_delay: secs(2),
             max_delay: secs(5),
             lockout_threshold: 5,
             lockout: secs(30),
+        }
+    }
+
+    fn small_policy() -> Policy {
+        Policy {
+            capacity: 2,
+            per_peer_capacity: 1,
+            per_tenant_capacity: 1,
+            ..policy()
         }
     }
 
@@ -353,7 +452,27 @@ mod tests {
         for bad in [
             Policy { capacity: 0, ..p },
             Policy {
+                capacity: 1,
+                ..small_policy()
+            },
+            Policy {
                 capacity: MAX_BUCKETS + 1,
+                ..p
+            },
+            Policy {
+                per_peer_capacity: 0,
+                ..p
+            },
+            Policy {
+                per_peer_capacity: p.capacity,
+                ..p
+            },
+            Policy {
+                per_tenant_capacity: 0,
+                ..p
+            },
+            Policy {
+                per_tenant_capacity: p.capacity,
                 ..p
             },
             Policy {
@@ -423,11 +542,7 @@ mod tests {
 
     #[test]
     fn invalid_scopes_are_rejected_before_clock_or_capacity_checks() {
-        let mut guard = AuthRateGuard::new(Policy {
-            capacity: 1,
-            ..policy()
-        })
-        .unwrap();
+        let mut guard = AuthRateGuard::new(small_policy()).unwrap();
         let now = Instant::now();
         let good = scope();
         fail(&mut guard, good, now + secs(1));
@@ -509,6 +624,133 @@ mod tests {
     }
 
     #[test]
+    fn rotating_principals_and_tenants_share_the_canonical_peer_cap() {
+        let mut guard = AuthRateGuard::new(policy()).unwrap();
+        let now = Instant::now();
+        let key = scope();
+        fail(&mut guard, key, now);
+        let second = Scope {
+            principal_hash: [8; 32],
+            ..key
+        };
+        let pending = guard.begin(second, now).unwrap();
+        for n in 9..=255 {
+            let rotated = Scope {
+                principal_hash: [n; 32],
+                ..key
+            };
+            assert_eq!(guard.begin(rotated, now).unwrap_err(), Capacity);
+        }
+        let mapped = Scope {
+            tenant_key: 2,
+            peer_bucket: IpAddr::V6(std::net::Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
+            ..key
+        };
+        assert_eq!(guard.begin(mapped, now).unwrap_err(), Capacity);
+        assert_eq!(guard.buckets.len(), 2);
+        let other = Scope {
+            peer_bucket: IpAddr::from([192, 0, 2, 2]),
+            ..mapped
+        };
+        fail(&mut guard, other, now);
+        guard.record_success(pending, now).unwrap();
+        fail(&mut guard, mapped, now);
+        // Retrying an existing bucket needs no additional slot.
+        fail(&mut guard, key, now + secs(2));
+        assert_eq!(guard.begin(second, now + secs(2)).unwrap_err(), Capacity);
+        // The mapped scope expires two seconds before the retried scope.
+        fail(&mut guard, second, now + secs(60));
+        assert_eq!(guard.begin(mapped, now + secs(60)).unwrap_err(), Capacity);
+    }
+
+    #[test]
+    fn tenant_cap_spans_peers_and_reclaims_expired_slots_below_global_capacity() {
+        let mut guard = AuthRateGuard::new(policy()).unwrap();
+        let now = Instant::now();
+        let key = scope();
+        for n in 1..=3 {
+            let peer = Scope {
+                peer_bucket: IpAddr::from([192, 0, 2, n]),
+                ..key
+            };
+            fail(&mut guard, peer, now);
+        }
+        let fourth = Scope {
+            peer_bucket: IpAddr::from([192, 0, 2, 4]),
+            ..key
+        };
+        assert_eq!(guard.begin(fourth, now).unwrap_err(), Capacity);
+        let other = Scope {
+            tenant_key: 2,
+            ..fourth
+        };
+        let attempt = guard.begin(other, now).unwrap();
+        guard.record_success(attempt, now).unwrap();
+        assert_eq!(guard.begin(fourth, now + secs(59)).unwrap_err(), Capacity);
+        let later = now + secs(60);
+        let attempt = guard.begin(fourth, later).unwrap();
+        guard.record_success(attempt, later).unwrap();
+        assert!(guard.buckets.is_empty());
+        assert!(guard.by_peer.is_empty());
+        assert!(guard.by_tenant.is_empty());
+    }
+
+    #[test]
+    fn only_admitted_attempts_consume_ids_and_exhaustion_precedes_sweeping() {
+        // Isolate this counter from concurrent tests using the process-wide one.
+        let next = AtomicU64::new(u64::MAX - 3);
+        let mut guard = AuthRateGuard::new(Policy {
+            lockout_threshold: 2,
+            ..small_policy()
+        })
+        .unwrap();
+        let now = Instant::now();
+        let key = scope();
+        let first = guard.begin_with_counter(key, now, &next).unwrap();
+        assert_eq!(
+            guard.begin_with_counter(key, now, &next).unwrap_err(),
+            InFlight
+        );
+        guard.record_failure(first, now).unwrap();
+        assert!(matches!(
+            guard.begin_with_counter(key, now, &next),
+            Err(Backoff { .. })
+        ));
+        let later = now + secs(2);
+        let second = guard.begin_with_counter(key, later, &next).unwrap();
+        assert_eq!(second.id, u64::MAX - 2);
+        guard.record_failure(second, later).unwrap();
+        assert!(matches!(
+            guard.begin_with_counter(key, later, &next),
+            Err(Locked { .. })
+        ));
+        let rotated = Scope {
+            principal_hash: [8; 32],
+            ..key
+        };
+        assert_eq!(
+            guard.begin_with_counter(rotated, later, &next).unwrap_err(),
+            Capacity
+        );
+        let other = Scope {
+            tenant_key: 2,
+            peer_bucket: IpAddr::from([192, 0, 2, 2]),
+            ..key
+        };
+        let last = guard.begin_with_counter(other, later, &next).unwrap();
+        assert_eq!(last.id, u64::MAX - 1);
+        assert_eq!(
+            guard
+                .begin_with_counter(rotated, later + secs(30), &next)
+                .unwrap_err(),
+            Capacity
+        );
+        assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(guard.buckets.len(), 2);
+        guard.record_success(last, later).unwrap();
+    }
+
+    #[test]
     fn delay_starts_at_completion_doubles_clamps_then_locks_and_resets() {
         let mut guard = AuthRateGuard::new(policy()).unwrap();
         let start = Instant::now();
@@ -585,30 +827,34 @@ mod tests {
     #[test]
     fn full_guard_never_discards_a_lockout_or_a_live_failure_window() {
         let mut guard = AuthRateGuard::new(Policy {
-            capacity: 2,
             failure_window: secs(10),
             lockout_threshold: 2,
-            ..policy()
+            ..small_policy()
         })
         .unwrap();
         let start = Instant::now();
         let key = scope();
         let second = Scope {
             tenant_key: 2,
+            peer_bucket: IpAddr::from([192, 0, 2, 2]),
+            ..key
+        };
+        let third = Scope {
+            tenant_key: 3,
+            peer_bucket: IpAddr::from([192, 0, 2, 3]),
             ..key
         };
         fail(&mut guard, key, start);
         fail(&mut guard, second, start);
         fail(&mut guard, key, start + secs(2));
         for tenant_key in 3..=1000 {
-            let other = Scope { tenant_key, ..key };
+            let other = Scope {
+                tenant_key,
+                ..third
+            };
             assert_eq!(guard.begin(other, start + secs(9)).unwrap_err(), Capacity);
         }
         assert_eq!(guard.buckets.len(), 2);
-        let third = Scope {
-            tenant_key: 3,
-            ..key
-        };
         let pending = guard.begin(third, start + secs(10)).unwrap();
         assert_eq!(guard.begin(second, start + secs(31)).unwrap_err(), Capacity);
         assert_eq!(
@@ -624,11 +870,7 @@ mod tests {
 
     #[test]
     fn abandoned_foreign_and_late_attempts_cannot_clear_or_charge_a_replacement() {
-        let mut guard = AuthRateGuard::new(Policy {
-            capacity: 1,
-            ..policy()
-        })
-        .unwrap();
+        let mut guard = AuthRateGuard::new(small_policy()).unwrap();
         let mut foreign = AuthRateGuard::new(policy()).unwrap();
         let now = Instant::now();
         let key = scope();

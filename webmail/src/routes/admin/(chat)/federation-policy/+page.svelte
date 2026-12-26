@@ -71,11 +71,9 @@
 		font-size: var(--text-md);
 		overflow-wrap: anywhere;
 	}
-	h1 {
+	h1:focus {
 		margin: 0 0 var(--space-3);
 		font-size: var(--text-xl);
-	}
-	h1:focus {
 		position: static;
 		width: auto;
 		height: auto;

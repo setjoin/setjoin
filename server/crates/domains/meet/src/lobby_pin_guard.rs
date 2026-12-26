@@ -11,7 +11,7 @@
 pub use crate::lobby_guest_policy::Identity;
 pub use crate::lobby_rate_guard::Scope;
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{digest::CtOutput, Sha256};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -66,18 +66,10 @@ impl fmt::Debug for LobbyPinGuard {
     }
 }
 
-fn pin_tag(mac: &Hmac<Sha256>, pin: &str) -> [u8; 32] {
+fn pin_mac(mac: &Hmac<Sha256>, pin: &str) -> Hmac<Sha256> {
     let mut mac = mac.clone();
     mac.update(pin.as_bytes());
-    mac.finalize().into_bytes().into()
-}
-
-fn constant_time_eq(expected: &[u8; 32], candidate: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&a, &b) in expected.iter().zip(candidate) {
-        diff |= std::hint::black_box(a ^ b);
-    }
-    diff == 0
+    mac
 }
 
 // Exclude low diversity, repeating halves and consecutive runs (including wrap).
@@ -114,10 +106,11 @@ fn issue(
             pin.push(char::from(digit));
         }
         if strong_pin(&pin) {
-            let tag = pin_tag(mac, &pin);
-            if !previous.is_some_and(|old| constant_time_eq(old, &tag)) {
-                return Ok((IssuedPin(pin), tag));
+            let candidate = pin_mac(mac, &pin);
+            if previous.is_some_and(|old| candidate.clone().verify_slice(old).is_ok()) {
+                continue;
             }
+            return Ok((IssuedPin(pin), candidate.finalize().into_bytes().into()));
         }
     }
     Err(Denial::Unavailable)
@@ -127,7 +120,7 @@ impl LobbyPinGuard {
     /// Supply a dedicated, random server HMAC key. Keep only the scoped
     /// verifier in the guard, never a copy of the printable PIN.
     pub fn new(scope: Scope, key: &[u8; 32]) -> Result<(Self, IssuedPin), Denial> {
-        if constant_time_eq(key, &[0; 32]) {
+        if CtOutput::<Sha256>::new((*key).into()) == CtOutput::new([0; 32].into()) {
             return Err(Denial::Unavailable);
         }
         let mut mac = Hmac::<Sha256>::new_from_slice(key).map_err(|_| Denial::Unavailable)?;
@@ -187,11 +180,11 @@ impl LobbyPinGuard {
         }
 
         let tag = self.tag.as_ref().ok_or(Denial::Closed)?;
-        if candidate.len() == PIN_DIGITS
-            && candidate.bytes().all(|b| b.is_ascii_digit())
-            && constant_time_eq(tag, &pin_tag(&self.mac, candidate))
-        {
-            return Ok(());
+        if candidate.len() == PIN_DIGITS && candidate.bytes().all(|b| b.is_ascii_digit()) {
+            let mac = pin_mac(&self.mac, candidate);
+            if mac.verify_slice(tag).is_ok() {
+                return Ok(());
+            }
         }
 
         // Keep the lock on the triggering entry so expiry of earlier misses
@@ -297,26 +290,36 @@ mod tests {
         })?;
         assert_eq!(draws, 3);
         assert!(pin.expose() == "0825639174");
-        assert!(constant_time_eq(&tag, &pin_tag(&guard.mac, pin.expose())));
+        assert!(pin_mac(&guard.mac, pin.expose()).verify_slice(&tag).is_ok());
         Ok(())
     }
 
     #[test]
     fn every_tag_byte_matters_and_tags_are_scoped() -> Result<(), Denial> {
-        let (guard, pin) = guard(scope(1, 1))?;
-        let tag = pin_tag(&guard.mac, pin.expose());
-        assert!(constant_time_eq(&tag, &tag));
+        let room = scope(1, 1);
+        let (mut guard, pin) = guard(room)?;
+        let tag = guard.tag.ok_or(Denial::Closed)?;
+        let mut now = Instant::now();
+        guard.verify(room, guest(1), pin.expose(), now)?;
         for index in 0..tag.len() {
             let mut changed = tag;
             changed[index] ^= 1;
-            assert!(!constant_time_eq(&tag, &changed));
+            guard.tag = Some(changed);
+            assert_eq!(
+                guard.verify(room, guest(1), pin.expose(), now),
+                Err(Denial::InvalidPin)
+            );
+            now += WINDOW;
         }
+        guard.tag = Some(tag);
+        guard.verify(room, guest(1), pin.expose(), now)?;
         for other in [scope(1, 2), scope(2, 1)] {
-            let (other_guard, _) = self::guard(other)?;
-            assert!(!constant_time_eq(
-                &tag,
-                &pin_tag(&other_guard.mac, pin.expose())
-            ));
+            let (mut other_guard, _) = self::guard(other)?;
+            other_guard.tag = Some(tag);
+            assert_eq!(
+                other_guard.verify(other, guest(1), pin.expose(), now),
+                Err(Denial::InvalidPin)
+            );
         }
         Ok(())
     }

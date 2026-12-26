@@ -142,6 +142,7 @@
 pub mod bookmark_ref_integrity;
 pub mod branch_merge;
 pub mod captions;
+pub mod comment_anchor_guard;
 pub mod comment_threads;
 pub mod complex_objects;
 pub mod content_control_guard;
@@ -150,6 +151,7 @@ pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
 pub mod footnote_integrity_guard;
+pub mod footnote_ref_guard;
 pub mod footnote_ref_integrity;
 pub mod header_footer_guard;
 pub mod header_footer_sections;
