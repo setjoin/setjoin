@@ -3,11 +3,13 @@
 //! IMAP connector (`imap.rs`), `importMailItem` and the source factories. Every
 //! write to `migration_jobs` is one `migration_orchestrate` reducer call; the
 //! runner uses the worker credential (`DB_WORKER_DSN`). See the crate DOX.
+#![forbid(unsafe_code)]
+
 use crate::blob_store::ObjectStore;
 use serde_json::{json, Value};
 use setjoin_mailboxes::migration as codec;
-use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerSessionLock};
-use std::collections::{BTreeMap, HashMap};
+use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerSessionLock, WorkerTx};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -67,6 +69,56 @@ pub struct MailFlags {
     pub is_flagged: bool,
     pub received_at: Option<jiff::Timestamp>,
     pub sent_at: Option<jiff::Timestamp>,
+}
+
+impl MailFlags {
+    fn message_date(self) -> Option<String> {
+        self.received_at
+            .or(self.sent_at)
+            .map(|date| date.to_string())
+    }
+}
+
+const MAX_MAIL_CATEGORIES: usize = 64;
+const MAX_CATEGORY_BYTES: usize = 1024; // Same bound as microsoft::validate_label.
+const CATEGORY_PREFIX: &str = "Category/";
+
+struct MailTag {
+    id: i64,
+    accepts_category: bool,
+}
+
+impl MailTag {
+    fn from_row(row: &Row) -> Result<Self, String> {
+        Ok(Self {
+            id: row.try_get(0).map_err(|e| e.to_string())?,
+            accepts_category: row.try_get(1).map_err(|e| e.to_string())?,
+        })
+    }
+}
+
+fn mail_categories(tags: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tags.iter()
+        .skip(1) // The first tag describes the folder.
+        .map(|name| name.trim())
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= MAX_CATEGORY_BYTES
+                && !name.contains(char::is_control)
+                && seen.insert(*name)
+        })
+        .take(MAX_MAIL_CATEGORIES)
+        // Reserve the prefix for collisions with system tags. Escape literal
+        // prefixes so "Trash" and "Category/Trash" stay distinct.
+        .map(|name| {
+            if name.starts_with(CATEGORY_PREFIX) {
+                format!("{CATEGORY_PREFIX}{name}")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect()
 }
 
 /// Go's `SourceObject`.
@@ -393,21 +445,30 @@ fn format_pg_error(err: StatementFailure) -> String {
 struct Db(WorkerPool);
 
 impl Db {
-    async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
-        let mut tx = self
-            .0
+    async fn begin(&self) -> Result<WorkerTx, String> {
+        self.0
             .begin_read_write_bounded(std::time::Duration::from_secs(30))
             .await
-            .map_err(format_pg_error)?;
-        let rows = match tx.query(sql, params).await {
-            Ok(rows) => rows,
+            .map_err(format_pg_error)
+    }
+
+    async fn finish<T>(tx: WorkerTx, result: Result<T, String>) -> Result<T, String> {
+        match result {
+            Ok(value) => {
+                tx.commit().await.map_err(format_pg_error)?;
+                Ok(value)
+            }
             Err(error) => {
                 let _ = tx.rollback().await;
-                return Err(format_pg_error(error));
+                Err(error)
             }
-        };
-        tx.commit().await.map_err(format_pg_error)?;
-        Ok(rows)
+        }
+    }
+
+    async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+        let mut tx = self.begin().await?;
+        let result = tx.query(sql, params).await.map_err(format_pg_error);
+        Self::finish(tx, result).await
     }
 }
 
@@ -1608,7 +1669,7 @@ impl Inner {
         let operation = operation_id(id, item);
         if item.change == Change::Delete {
             return self
-                .apply_mail_object(db, id, &operation, item, None, None, None, "")
+                .apply_mail_object(db, id, mailbox, &operation, item, None, None, None)
                 .await;
         }
         let fields = ImportFields::parse(&item.raw);
@@ -1635,7 +1696,7 @@ impl Inner {
         let mut tag: Option<i64> = None;
         if item.flags.received_at.is_some() || item.flags.sent_at.is_some() {
             let path = microsoft::tag_path(&item.folder_path);
-            tag = Some(self.ensure_tag_path(db, mailbox, &path).await?);
+            tag = Some(self.ensure_folder(db, mailbox, &path).await?);
         } else if let Some(name) = item.tags.first() {
             let found = db
                 .query(
@@ -1643,10 +1704,12 @@ impl Inner {
                     &[(&mailbox, Type::INT8), (name, Type::TEXT)],
                 )
                 .await;
-            match found {
-                Ok(rows) if !rows.is_empty() => tag = Some(rows[0].get(0)),
+            match found.as_deref() {
+                Ok([row, ..]) => {
+                    tag = Some(row.try_get(0).map_err(|e| e.to_string())?);
+                }
                 _ if !item.folder_path.is_empty() => {
-                    match self.ensure_tag_path(db, mailbox, &item.folder_path).await {
+                    match self.ensure_folder(db, mailbox, &item.folder_path).await {
                         Ok(t) => tag = Some(t),
                         Err(e) => eprintln!(
                             "migration: failed to create tag path path={:?} error={e}",
@@ -1665,18 +1728,25 @@ impl Inner {
                 .apply_mail_object(
                     db,
                     id,
+                    mailbox,
                     &operation,
                     item,
                     Some((&strings, &fields)),
                     tag,
                     Some(&reference),
-                    &reference,
                 )
                 .await;
         }
-        db.query(
-            "SELECT import_message($1,$2,$3,$4,$5,$6,$7::text::jsonb,$8::text::jsonb,$9::text::jsonb,$10,$11,$12,$13,$14,$15,$16,$17,NULL, \
-             p_actor_id => NULL, p_domain_scope => NULL)::text",
+        let message_date = item.flags.message_date();
+        self.project_mail(
+            db,
+            mailbox,
+            tag,
+            item,
+            "SELECT 'imported'::text, import_message($1,$2,$3,$4,$5,$6, \
+             $7::text::jsonb,$8::text::jsonb,$9::text::jsonb,$10,$11,$12,$13, \
+             $14,$15,$16,$17,$18::text::timestamptz, \
+             p_actor_id => NULL, p_domain_scope => NULL)",
             &[
                 (&mailbox, Type::INT8),
                 (&tag, Type::INT8),
@@ -1695,10 +1765,10 @@ impl Inner {
                 (&item.flags.is_read, Type::BOOL),
                 (&item.flags.is_flagged, Type::BOOL),
                 (&reference, Type::TEXT),
+                (&message_date, Type::TEXT),
             ],
         )
-        .await?;
-        Ok("imported".into())
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1706,6 +1776,7 @@ impl Inner {
         &self,
         db: &Db,
         id: i64,
+        mailbox: i64,
         operation: &str,
         item: &SourceItem,
         parsed: Option<(
@@ -1714,7 +1785,6 @@ impl Inner {
         )>,
         tag: Option<i64>,
         raw_ref: Option<&str>,
-        _hash: &str,
     ) -> Result<String, String> {
         let change = item.change.as_str();
         let (strings, fields) = match parsed {
@@ -1728,76 +1798,167 @@ impl Inner {
             size,
             flags,
         } = item.mail_payload(fields);
-        let rows = db
-            .query(
-                "SELECT migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
-                 $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19,$20,$21,$22,$23,NULL)::text",
-                &[
-                    (&id, Type::INT8),
-                    (&operation, Type::TEXT),
-                    (&item.object_id, Type::TEXT),
-                    (&item.version, Type::TEXT),
-                    (&item.folder_id, Type::TEXT),
-                    (&change, Type::TEXT),
-                    (&raw_ref, Type::TEXT),
-                    (&tag, Type::INT8),
-                    (&strings.map(|s| s.message_id.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.subject.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.from_addr.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.from_name.as_str()), Type::TEXT),
-                    (&to, Type::TEXT),
-                    (&cc, Type::TEXT),
-                    (&bcc, Type::TEXT),
-                    (&strings.map(|s| s.in_reply_to.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.references.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.body_text.as_str()), Type::TEXT),
-                    (&strings.map(|s| s.body_html.as_str()), Type::TEXT),
-                    (&size, Type::INT8),
-                    (&flags.is_read, Type::BOOL),
-                    (&flags.is_flagged, Type::BOOL),
-                    (&raw_ref, Type::TEXT),
-                ],
-            )
-            .await?;
-        let text: String = rows[0].get(0);
-        let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        match v["outcome"].as_str() {
-            Some(o) if !o.is_empty() => Ok(o.to_owned()),
-            _ => Err("migration reducer omitted outcome".into()),
-        }
+        let message_date = flags.message_date();
+        self.project_mail(
+            db,
+            mailbox,
+            tag,
+            item,
+            "SELECT receipt->>'outcome', (receipt->>'targetId')::bigint \
+             FROM migration_apply_mail_object($1,$2::text::uuid,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, \
+             $13::text::jsonb,$14::text::jsonb,$15::text::jsonb,$16,$17,$18,$19, \
+             $20,$21,$22,$23,$24::text::timestamptz) AS result(receipt)",
+            &[
+                (&id, Type::INT8),
+                (&operation, Type::TEXT),
+                (&item.object_id, Type::TEXT),
+                (&item.version, Type::TEXT),
+                (&item.folder_id, Type::TEXT),
+                (&change, Type::TEXT),
+                (&raw_ref, Type::TEXT),
+                (&tag, Type::INT8),
+                (&strings.map(|s| s.message_id.as_str()), Type::TEXT),
+                (&strings.map(|s| s.subject.as_str()), Type::TEXT),
+                (&strings.map(|s| s.from_addr.as_str()), Type::TEXT),
+                (&strings.map(|s| s.from_name.as_str()), Type::TEXT),
+                (&to, Type::TEXT),
+                (&cc, Type::TEXT),
+                (&bcc, Type::TEXT),
+                (&strings.map(|s| s.in_reply_to.as_str()), Type::TEXT),
+                (&strings.map(|s| s.references.as_str()), Type::TEXT),
+                (&strings.map(|s| s.body_text.as_str()), Type::TEXT),
+                (&strings.map(|s| s.body_html.as_str()), Type::TEXT),
+                (&size, Type::INT8),
+                (&flags.is_read, Type::BOOL),
+                (&flags.is_flagged, Type::BOOL),
+                (&raw_ref, Type::TEXT),
+                (&message_date, Type::TEXT),
+            ],
+        )
+        .await
     }
 
-    /// `ensureTagPath`.
-    async fn ensure_tag_path(&self, db: &Db, mailbox: i64, path: &[String]) -> Result<i64, String> {
-        if path.is_empty() {
-            return Err("empty tag path".into());
+    /// Both queries return (outcome, target id). Commit any new memberships
+    /// with the message so a retry cannot replay a partially tagged import.
+    async fn project_mail(
+        &self,
+        db: &Db,
+        mailbox: i64,
+        folder: Option<i64>,
+        item: &SourceItem,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<String, String> {
+        let mut tx = db.begin().await?;
+        let result = async {
+            let rows = tx.query(sql, params).await.map_err(format_pg_error)?;
+            let [row] = rows.as_slice() else {
+                return Err("migration reducer omitted result".into());
+            };
+            let outcome: String = row.try_get(0).map_err(|e| e.to_string())?;
+            match outcome.as_str() {
+                "imported" | "updated" | "moved" => {
+                    let target = row.try_get(1).map_err(|e| e.to_string())?;
+                    self.attach_categories(&mut tx, mailbox, folder, target, &item.tags)
+                        .await?;
+                }
+                "replayed" | "unchanged" | "deleted" => {}
+                _ => return Err("invalid migration outcome".into()),
+            }
+            Ok(outcome)
         }
-        let mut parent: Option<i64> = None;
-        let mut leaf = 0i64;
+        .await;
+        Db::finish(tx, result).await
+    }
+
+    async fn attach_categories(
+        &self,
+        tx: &mut WorkerTx,
+        mailbox: i64,
+        folder: Option<i64>,
+        target: i64,
+        tags: &[String],
+    ) -> Result<(), String> {
+        let mut ids = Vec::new();
+        for category in mail_categories(tags) {
+            let mut tag = self
+                .ensure_tag_path(tx, mailbox, std::slice::from_ref(&category))
+                .await?;
+            if !tag.accepts_category {
+                tag = self
+                    .ensure_tag_path(tx, mailbox, &[format!("{CATEGORY_PREFIX}{category}")])
+                    .await?;
+            }
+            if Some(tag.id) != folder {
+                ids.push(tag.id);
+            }
+        }
+        if ids.is_empty() {
+            return Ok(());
+        }
+        // Read the exact stored partition key, including PostgreSQL precision.
+        let rows = tx
+            .query(
+                "SELECT tag_message(m.id, m.received_at, t.name, m.mailbox_id, 'import', FALSE) \
+                 FROM messages m JOIN tags t ON t.mailbox_id = m.mailbox_id \
+                 WHERE m.mailbox_id = $1 AND m.id = $2 AND t.id = ANY($3) \
+                   AND t.id <> m.folder_id AND t.tag_type = 'user' AND t.exclusive_group IS NULL",
+                &[
+                    (&mailbox, Type::INT8),
+                    (&target, Type::INT8),
+                    (&ids, Type::INT8_ARRAY),
+                ],
+            )
+            .await
+            .map_err(format_pg_error)?;
+        if rows.len() != ids.len() {
+            return Err("migration category attachment incomplete".into());
+        }
+        Ok(())
+    }
+
+    async fn ensure_folder(&self, db: &Db, mailbox: i64, path: &[String]) -> Result<i64, String> {
+        let mut tx = db.begin().await?;
+        let result = self
+            .ensure_tag_path(&mut tx, mailbox, path)
+            .await
+            .map(|tag| tag.id);
+        Db::finish(tx, result).await
+    }
+
+    async fn ensure_tag_path(
+        &self,
+        tx: &mut WorkerTx,
+        mailbox: i64,
+        path: &[String],
+    ) -> Result<MailTag, String> {
+        let mut leaf: Option<MailTag> = None;
         for segment in path {
             if segment.is_empty() {
                 continue;
             }
-            let rows = db
+            let rows = tx
                 .query(
-                    "SELECT id FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
+                    "SELECT id, tag_type = 'user' AND exclusive_group IS NULL \
+                     FROM tags WHERE mailbox_id = $1 AND name = $2 LIMIT 1",
                     &[(&mailbox, Type::INT8), (segment, Type::TEXT)],
                 )
-                .await?;
+                .await
+                .map_err(format_pg_error)?;
             if let Some(r) = rows.first() {
-                leaf = r.get(0);
-                parent = Some(leaf);
+                leaf = Some(MailTag::from_row(r)?);
                 continue;
             }
+            let parent = leaf.as_ref().map(|tag| tag.id);
             let color = hash_color(segment);
             let order = (path.len() * 10) as i32;
-            let rows = db
+            let rows = tx
                 .query(
                     "INSERT INTO tags (mailbox_id, name, tag_type, parent_id, color, sort_order) \
                      VALUES ($1, $2, 'user', $3, $4, $5) \
                      ON CONFLICT (mailbox_id, name) DO UPDATE \
                      SET parent_id = COALESCE(tags.parent_id, EXCLUDED.parent_id) \
-                     RETURNING id",
+                     RETURNING id, tag_type = 'user' AND exclusive_group IS NULL",
                     &[
                         (&mailbox, Type::INT8),
                         (segment, Type::TEXT),
@@ -1807,11 +1968,11 @@ impl Inner {
                     ],
                 )
                 .await
-                .map_err(|e| format!("ensure tag {}: {e}", imap::go_quote(segment)))?;
-            leaf = rows[0].get(0);
-            parent = Some(leaf);
+                .map_err(format_pg_error)?;
+            let row = rows.first().ok_or("missing tag id")?;
+            leaf = Some(MailTag::from_row(row)?);
         }
-        Ok(leaf)
+        leaf.ok_or_else(|| "empty tag path".to_owned())
     }
 }
 
@@ -1838,6 +1999,56 @@ mod tests {
     }
 
     #[test]
+    fn message_date_prefers_received_then_sent_and_leaves_undated_mail_null() {
+        let mut source = item(1, "mail");
+        assert_eq!(source.flags.message_date(), None);
+        let sent = Some("2025-04-01T13:45:00+02:00");
+        let received = "2025-04-01T11:46:00.123456Z";
+        for (date, expected) in [(None, "2025-04-01T11:45:00Z"), (Some(received), received)] {
+            microsoft::mail_state(&mut source, false, false, date, sent, []).unwrap();
+            assert_eq!(source.flags.message_date().as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn categories_skip_folder_and_keep_distinct_trimmed_labels_in_wire_order() {
+        assert!(mail_categories(&[]).is_empty());
+        assert!(mail_categories(&["Inbox".into()]).is_empty());
+        let tags = [
+            "Inbox", " Blue ", "", " \t ", "R&D", "Blue", "R&D ", "a\0b", "Team/A",
+        ];
+        assert_eq!(
+            mail_categories(&tags.map(str::to_owned)),
+            ["Blue", "R&D", "Team/A"]
+        );
+    }
+
+    #[test]
+    fn categories_escape_the_reserved_tag_prefix() {
+        let tags = ["Inbox", "Trash", "Category/Trash"].map(str::to_owned);
+        assert_eq!(mail_categories(&tags), ["Trash", "Category/Category/Trash"]);
+    }
+
+    #[test]
+    fn category_limits_apply_to_bytes_and_distinct_valid_names() {
+        let limit = "é".repeat(MAX_CATEGORY_BYTES / 2);
+        let mut tags = vec![
+            "Inbox".into(),
+            format!("{limit}x"),
+            limit.clone(),
+            limit.clone(),
+        ];
+        tags.extend((1..=MAX_MAIL_CATEGORIES).map(|i| i.to_string()));
+        let categories = mail_categories(&tags);
+        assert_eq!(categories.len(), MAX_MAIL_CATEGORIES);
+        assert_eq!(categories[0], limit);
+        assert_eq!(
+            categories.last().unwrap(),
+            &(MAX_MAIL_CATEGORIES - 1).to_string()
+        );
+    }
+
+    #[test]
     fn tombstone_ignores_stale_mail_data_and_source_flags() {
         use setjoin_mailboxes::mimeutil::ImportFields;
 
@@ -1848,6 +2059,7 @@ mod tests {
         source.flags = MailFlags {
             is_read: true,
             is_flagged: true,
+            sent_at: Some("2025-04-01T11:45:00Z".parse().unwrap()),
             ..Default::default()
         };
         assert_eq!(operation_id(7, &source), original);
@@ -1874,6 +2086,7 @@ mod tests {
         ] {
             assert_eq!(removed.size, 0);
             assert!(!removed.flags.is_read && !removed.flags.is_flagged);
+            assert_eq!(removed.flags.message_date(), None);
             assert_eq!([removed.to, removed.cc, removed.bcc], ["[]"; 3]);
         }
     }
