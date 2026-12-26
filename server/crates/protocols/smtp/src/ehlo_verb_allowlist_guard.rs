@@ -134,7 +134,7 @@ impl EhloVerbAllowlistGuard {
         }
         match verb {
             Verb::Ehlo | Verb::Helo => {
-                if !valid_greeting(args) {
+                if !valid_greeting(verb, args) {
                     return Err(Error::InvalidLine);
                 }
                 self.barrier = Some(verb);
@@ -327,8 +327,12 @@ fn basic_path(args: &str) -> bool {
         }
 }
 
-fn valid_greeting(name: &str) -> bool {
+fn valid_greeting(verb: Verb, name: &str) -> bool {
     if let Some(ip) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // RFC 5321 §4.1.1.1 permits an address-literal only with EHLO.
+        if verb != Verb::Ehlo {
+            return false;
+        }
         return ip.parse::<Ipv4Addr>().is_ok()
             || ip.split_once(':').is_some_and(|(tag, addr)| {
                 tag.eq_ignore_ascii_case("IPv6") && addr.parse::<Ipv6Addr>().is_ok()
@@ -672,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn greeting_rejects_disguised_hosts_and_accepts_smtp_literals() -> Result<(), Error> {
+    fn greetings_reject_disguised_hosts_and_accept_domains() -> Result<(), Error> {
         for name in [
             "0x7f000001",
             "xn--a.test",
@@ -682,12 +686,27 @@ mod tests {
             "a b",
             "[::1]",
         ] {
-            let wire = format!("EHLO {name}\r\n");
-            assert_eq!(ready()?.admit(wire.as_bytes()), Err(Error::InvalidLine));
+            for verb in ["EHLO", "HELO"] {
+                let wire = format!("{verb} {name}\r\n");
+                assert_eq!(ready()?.admit(wire.as_bytes()), Err(Error::InvalidLine));
+            }
         }
-        for name in ["[192.0.2.1]", "[IPv6:2001:db8::1]", "xn--bcher-kva.test"] {
+        for (verb, expected) in [("EHLO", Verb::Ehlo), ("HELO", Verb::Helo)] {
+            let wire = format!("{verb} xn--bcher-kva.test\r\n");
+            assert_eq!(ready()?.admit(wire.as_bytes())?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_ehlo_accepts_address_literals() -> Result<(), Error> {
+        for name in ["[192.0.2.1]", "[IPv6:2001:db8::1]"] {
             let wire = format!("EHLO {name}\r\n");
             assert_eq!(ready()?.admit(wire.as_bytes())?, Verb::Ehlo);
+            let mut guard = ready()?;
+            let wire = format!("hElO {name}\r\n");
+            assert_eq!(guard.admit(wire.as_bytes()), Err(Error::InvalidLine));
+            assert_eq!(guard.admit(EHLO), Err(Error::Closed));
         }
         Ok(())
     }
