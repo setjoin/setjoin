@@ -92,6 +92,17 @@ describe('OfficeReviewToolbar', () => {
 		expect(onReview).toHaveBeenCalledTimes(5);
 	});
 
+	it('uses the physical Option shortcut for symbols and dead keys while preferring a typed letter', async () => {
+		const { onReview } = setup();
+		const target = button('Comments 3');
+		await fireEvent.keyDown(target, { altKey: true, key: 'å', code: 'KeyA' });
+		await fireEvent.keyDown(target, { altKey: true, key: 'Dead', code: 'KeyN' });
+		await fireEvent.keyDown(target, { altKey: true, key: 'r', code: 'KeyA' });
+		expect(onReview.mock.calls).toEqual([
+			[{ type: 'accept', revisionId: 0 }], [{ type: 'next', revisionId: 8 }], [{ type: 'reject', revisionId: 0 }]
+		]);
+	});
+
 	it('never accepts a missing selection and still exposes comments in an empty document', async () => {
 		const { onReview, rerender } = setup({ currentRevisionId: 99, commentCount: 0 });
 		expect(status()).toHaveTextContent('Select a change');
@@ -115,6 +126,7 @@ describe('OfficeReviewToolbar', () => {
 			await fireEvent.click(button(label));
 		}
 		await fireEvent.keyDown(button('Next change'), { key: 'r', altKey: true });
+		await fireEvent.keyDown(button('Next change'), { key: '®', code: 'KeyR', altKey: true });
 		expect(onReview).not.toHaveBeenCalled();
 		expect(button('Previous change')).toBeEnabled();
 		expect(button('Next change')).toBeEnabled();
@@ -183,6 +195,40 @@ describe('OfficeReviewToolbar', () => {
 		expect(audit).toHaveAttribute('aria-keyshortcuts', 'Alt+W');
 		await fireEvent.keyDown(button('Comments 3'), { key: 'w', altKey: true });
 		expect(onReview).toHaveBeenCalledExactlyOnceWith({ type: 'audit' });
+	});
+
+	it.each([{ disabled: true }, { onReview: undefined }, { readOnly: true }])(
+		'discards completed and pending decisions when access changes to %o', async (change) => {
+			const { onReview, rerender } = setup();
+			const restore = { disabled: false, readOnly: false, onReview };
+			await fireEvent.click(button('Accept change'));
+			expect(status()).toHaveTextContent('Change accepted.');
+			await rerender(change);
+			await rerender(restore);
+			expect(status()).not.toHaveTextContent('Change accepted.');
+
+			const request = Promise.withResolvers<void>();
+			onReview.mockReturnValueOnce(request.promise);
+			await fireEvent.click(button('Reject change'));
+			expect(status()).toHaveTextContent('Review in progress');
+			await rerender(change);
+			expect(screen.getByRole('toolbar')).toHaveAttribute('aria-busy', 'false');
+			await rerender(restore);
+			request.reject(new Error('old decision'));
+			await expect(request.promise).rejects.toThrow('old decision');
+			await tick();
+			expect(screen.queryByRole('alert')).toBeNull();
+			expect(button('Accept change')).toBeEnabled();
+		}
+	);
+
+	it('clears read-only navigation errors when editing resumes', async () => {
+		const { onReview, rerender } = setup({ readOnly: true });
+		onReview.mockRejectedValueOnce(new Error('navigation failed'));
+		await fireEvent.click(button('Next change'));
+		expect(await screen.findByRole('alert')).toBeVisible();
+		await rerender({ readOnly: false });
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('ignores a pending Word action that fails after switching to Excel', async () => {
