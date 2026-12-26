@@ -3,6 +3,7 @@
 
 pub mod channels;
 pub mod members;
+pub mod offline_sync;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 

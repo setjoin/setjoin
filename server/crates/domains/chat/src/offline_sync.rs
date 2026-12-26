@@ -1,0 +1,336 @@
+//! In-memory state for one user's view of one channel. Feed only visible rows.
+//! The highest observed sequence can include gaps. Keep the server's replay
+//! cursor separately. No transition performs I/O or infers a successful send.
+#![forbid(unsafe_code)]
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// The original client UUID in binary form, reused across send attempts.
+pub type ClientId = [u8; 16];
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Content {
+    Root(String),
+    Reply(String),
+    Tombstone,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Message {
+    pub seq: i64,
+    pub content: Content,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnqueueResult {
+    Enqueued,
+    AlreadyPending,
+    AlreadyAcknowledged,
+    Full,
+    NoDraft,
+}
+
+pub struct PendingSend {
+    pub client_id: ClientId,
+    pub body: String,
+    pub attempt: u64,
+    pub in_flight: bool,
+}
+
+pub struct OfflineSync {
+    watermark: i64,
+    read_through: i64,
+    messages: HashMap<i64, Message>,
+    draft: Option<String>,
+    pending_limit: usize,
+    pending: VecDeque<PendingSend>,
+    // Keep only the UUID after ack so a late enqueue cannot resend the body.
+    acknowledged: HashSet<ClientId>,
+}
+
+impl OfflineSync {
+    /// The bound includes in-flight sends. Zero disables enqueueing.
+    pub fn new(pending_limit: usize) -> Self {
+        Self {
+            watermark: 0,
+            read_through: 0,
+            messages: HashMap::new(),
+            draft: None,
+            pending_limit,
+            pending: VecDeque::new(),
+            acknowledged: HashSet::new(),
+        }
+    }
+
+    pub fn watermark(&self) -> i64 {
+        self.watermark
+    }
+
+    /// A server snapshot can advance past the last visible message.
+    pub fn observe_seq(&mut self, seq: i64) {
+        self.watermark = self.watermark.max(seq);
+    }
+
+    pub fn read_through(&self) -> i64 {
+        self.read_through
+    }
+
+    pub fn mark_read(&mut self, seq: i64) {
+        self.read_through = self.read_through.max(seq.min(self.watermark));
+    }
+
+    /// Match the channel badge for cached messages. Count rows, since gaps,
+    /// edits and deletes make sequence differences unreliable.
+    pub fn unread_count(&self) -> usize {
+        self.messages
+            .values()
+            .filter(|m| m.seq > self.read_through && matches!(m.content, Content::Root(_)))
+            .take(100)
+            .count()
+    }
+
+    pub fn message(&self, id: i64) -> Option<&Message> {
+        self.messages.get(&id)
+    }
+
+    /// Apply a creation, edit or deletion. A tombstone wins ties in either
+    /// arrival order. Only a strictly newer live version can replace it.
+    pub fn reconcile(&mut self, id: i64, seq: i64, content: Content) -> bool {
+        if seq <= 0 {
+            return false;
+        }
+        if let Some(old) = self.messages.get(&id) {
+            let delete_wins_tie = seq == old.seq
+                && content == Content::Tombstone
+                && old.content != Content::Tombstone;
+            if seq <= old.seq && !delete_wins_tie {
+                return false;
+            }
+        }
+        self.observe_seq(seq);
+        self.messages.insert(id, Message { seq, content });
+        true
+    }
+
+    pub fn draft(&self) -> Option<&str> {
+        self.draft.as_deref()
+    }
+
+    pub fn set_draft(&mut self, body: Option<String>) {
+        self.draft = body;
+    }
+
+    pub fn pending(&self) -> impl ExactSizeIterator<Item = &PendingSend> {
+        self.pending.iter()
+    }
+
+    /// Only a fresh enqueue consumes the draft. A replay may arrive after
+    /// the user has already started composing the next message.
+    #[must_use]
+    pub fn enqueue(&mut self, client_id: ClientId) -> EnqueueResult {
+        if self.acknowledged.contains(&client_id) {
+            return EnqueueResult::AlreadyAcknowledged;
+        }
+        if self.pending.iter().any(|item| item.client_id == client_id) {
+            return EnqueueResult::AlreadyPending;
+        }
+        if self.pending.len() >= self.pending_limit {
+            return EnqueueResult::Full;
+        }
+        let Some(body) = self.draft.take() else {
+            return EnqueueResult::NoDraft;
+        };
+        self.pending.push_back(PendingSend {
+            client_id,
+            body,
+            attempt: 0,
+            in_flight: false,
+        });
+        EnqueueResult::Enqueued
+    }
+
+    /// Claim the oldest ready message once, retaining its slot until ack.
+    pub fn begin_send(&mut self) -> Option<&PendingSend> {
+        let item = self.pending.iter_mut().find(|item| !item.in_flight)?;
+        item.attempt = item.attempt.saturating_add(1);
+        item.in_flight = true;
+        Some(item)
+    }
+
+    /// Requeue a confirmed retryable failure. A delayed duplicate failure
+    /// must never release a later attempt for the same client UUID.
+    pub fn retry(&mut self, client_id: ClientId, attempt: u64) -> bool {
+        let Some(item) = self
+            .pending
+            .iter_mut()
+            .find(|item| item.client_id == client_id)
+        else {
+            return false;
+        };
+        if !item.in_flight || item.attempt != attempt || attempt == u64::MAX {
+            return false;
+        }
+        item.in_flight = false;
+        true
+    }
+
+    /// A confirmed acknowledgement settles the UUID across all attempts.
+    /// Unknown UUIDs and duplicate acknowledgements have no effect.
+    pub fn ack(&mut self, client_id: ClientId) -> bool {
+        let Some(index) = self
+            .pending
+            .iter()
+            .position(|item| item.client_id == client_id)
+        else {
+            return false;
+        };
+        self.pending.remove(index);
+        self.acknowledged.insert(client_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: ClientId = [1; 16];
+    const B: ClientId = [2; 16];
+
+    fn root(body: &str) -> Content {
+        Content::Root(body.into())
+    }
+
+    #[test]
+    fn reads_never_rewind_or_mark_future_messages_read() {
+        let mut sync = OfflineSync::new(0);
+        sync.mark_read(i64::MAX);
+        assert_eq!(sync.read_through(), 0);
+        sync.observe_seq(20);
+        sync.observe_seq(3);
+        assert!(sync.reconcile(1, 12, root("late")));
+        assert_eq!(sync.watermark(), 20);
+        sync.mark_read(11);
+        sync.mark_read(-1);
+        assert_eq!(sync.read_through(), 11);
+        assert_eq!(sync.unread_count(), 1);
+        sync.mark_read(i64::MAX);
+        assert_eq!(sync.read_through(), 20);
+        assert_eq!(sync.unread_count(), 0);
+        assert!(sync.reconcile(2, 21, root("new")));
+        assert_eq!(sync.watermark(), 21);
+        assert_eq!(sync.unread_count(), 1);
+    }
+
+    #[test]
+    fn delete_wins_equal_or_newer_in_both_orders() {
+        for delete_seq in [7, 8] {
+            for delete_first in [false, true] {
+                let mut sync = OfflineSync::new(0);
+                if delete_first {
+                    assert!(sync.reconcile(1, delete_seq, Content::Tombstone));
+                    assert!(!sync.reconcile(1, 7, root("edit")));
+                } else {
+                    assert!(sync.reconcile(1, 7, root("edit")));
+                    assert!(sync.reconcile(1, delete_seq, Content::Tombstone));
+                }
+                assert!(!sync.reconcile(1, delete_seq, Content::Tombstone));
+                assert_eq!(
+                    sync.message(1),
+                    Some(&Message {
+                        seq: delete_seq,
+                        content: Content::Tombstone,
+                    })
+                );
+                assert_eq!(sync.unread_count(), 0);
+                assert_eq!(sync.watermark(), delete_seq);
+            }
+        }
+    }
+
+    #[test]
+    fn versions_are_compared_per_message() {
+        let mut sync = OfflineSync::new(0);
+        assert!(!sync.reconcile(1, 0, root("invalid")));
+        assert!(sync.reconcile(2, 30, Content::Reply("thread".into())));
+        assert!(sync.reconcile(1, 5, Content::Tombstone));
+        assert!(sync.reconcile(1, 6, root("newer")));
+        assert!(!sync.reconcile(1, 5, Content::Tombstone));
+        assert!(!sync.reconcile(1, 6, root("duplicate")));
+        assert_eq!(sync.message(1).map(|m| &m.content), Some(&root("newer")));
+        assert_eq!(sync.watermark(), 30);
+        assert_eq!(sync.unread_count(), 1);
+    }
+
+    #[test]
+    fn unread_cap_does_not_lose_hidden_overflow() {
+        let mut sync = OfflineSync::new(0);
+        for seq in 1..=102 {
+            assert!(sync.reconcile(seq, seq, root("message")));
+        }
+        assert_eq!(sync.unread_count(), 100);
+        assert!(sync.reconcile(1, 103, Content::Tombstone));
+        assert_eq!(sync.unread_count(), 100);
+        sync.mark_read(3);
+        assert_eq!(sync.unread_count(), 99);
+    }
+
+    #[test]
+    fn zero_capacity_and_missing_draft_do_not_enqueue() {
+        let mut sync = OfflineSync::new(0);
+        sync.set_draft(Some("keep".into()));
+        assert_eq!(sync.enqueue(A), EnqueueResult::Full);
+        assert_eq!(sync.draft(), Some("keep"));
+        assert_eq!(sync.pending().len(), 0);
+        sync.set_draft(None);
+        assert_eq!(sync.draft(), None);
+        assert_eq!(OfflineSync::new(1).enqueue(A), EnqueueResult::NoDraft);
+    }
+
+    #[test]
+    fn duplicates_and_full_queue_preserve_the_next_draft() {
+        let mut sync = OfflineSync::new(1);
+        sync.set_draft(Some("first".into()));
+        assert_eq!(sync.enqueue(A), EnqueueResult::Enqueued);
+        assert_eq!(sync.draft(), None);
+        sync.set_draft(Some("second".into()));
+        assert_eq!(sync.enqueue(A), EnqueueResult::AlreadyPending);
+        assert_eq!(sync.begin_send().map(|s| s.body.as_str()), Some("first"));
+        assert_eq!(sync.enqueue(B), EnqueueResult::Full);
+        assert_eq!(sync.pending().len(), 1);
+        assert!(sync.ack(A));
+        assert!(!sync.ack(A));
+        assert_eq!(sync.enqueue(A), EnqueueResult::AlreadyAcknowledged);
+        assert_eq!(sync.draft(), Some("second"));
+        assert_eq!(sync.enqueue(B), EnqueueResult::Enqueued);
+        assert_eq!(sync.begin_send().map(|s| s.body.as_str()), Some("second"));
+    }
+
+    #[test]
+    fn retries_keep_identity_and_ignore_stale_failures() {
+        let mut sync = OfflineSync::new(2);
+        assert!(!sync.ack(A));
+        assert!(!sync.retry(A, 1));
+        for id in [A, B] {
+            sync.set_draft(Some("same text".into()));
+            assert_eq!(sync.enqueue(id), EnqueueResult::Enqueued);
+        }
+        assert!(!sync.retry(A, 0));
+        assert_eq!(sync.begin_send().map(|s| s.client_id), Some(A));
+        assert_eq!(sync.begin_send().map(|s| s.client_id), Some(B));
+        assert!(sync.begin_send().is_none());
+        assert!(sync.retry(A, 1));
+        assert!(!sync.retry(A, 1));
+        assert_eq!(
+            sync.begin_send()
+                .map(|s| (s.client_id, s.attempt, s.body.as_str())),
+            Some((A, 2, "same text"))
+        );
+        assert!(!sync.retry(A, 1));
+        assert!(sync.begin_send().is_none());
+        assert!(sync.ack(B));
+        assert!(sync.retry(A, 2));
+        assert!(sync.ack(A));
+        assert!(!sync.retry(A, 2));
+        assert_eq!(sync.pending().len(), 0);
+    }
+}
