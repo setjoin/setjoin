@@ -1352,6 +1352,22 @@ when the admission or reconnect reports an active recording.
 
 ---
 
+### G15 breakout rooms, polls and whiteboards (#1187)
+
+`src/lib/collab/breakoutPollsWhiteboard.ts` is a pure Stage 0 model with
+synthetic fixtures in `breakoutPollsWhiteboard.test.ts`. G15 defaults OFF
+and has no wiring to Meet, chat, media or storage. It models host/cohost
+assignment, disconnect before rejoin, room-scoped publication and fresh
+reader checks for whiteboards and file exports, including after the meeting.
+Existing chat polls carry voter IDs. The anonymous model accepts only final
+counts in fixed option order and withholds unanimous results and distributions
+with a nonzero count below three. This provisional rule needs privacy review.
+
+Live server enforcement, eviction, UI and device checks, post-meeting reader
+verification and approved isolated Teams comparison remain pending.
+
+---
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
