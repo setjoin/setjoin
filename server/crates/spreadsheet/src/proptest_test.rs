@@ -46,6 +46,21 @@ proptest! {
         let _ = scan_sheet_references(&text);
     }
 
+    /// Exact database criteria can quote wildcard characters in literal labels.
+    #[test]
+    fn escaped_database_patterns_match_literal_text(suffix in "[aA*?~ö界]{0,64}") {
+        let mut workbook = Workbook::with_sheet_name("Data").expect("workbook");
+        let value = format!("Key{suffix}");
+        let escaped = value.replace('~', "~~").replace('*', "~*").replace('?', "~?");
+        let query = format!("={escaped}");
+        for (cell, text) in [("A1", "Name"), ("B1", "name"), ("A2", &value), ("B2", &query)] {
+            workbook.set_cell_value(0, CellAddr::from_a1(cell).expect("address"),
+                crate::CellValue::Text(text.into())).expect("valid text");
+        }
+        let result = crate::eval::evaluate_formula_text_test("DGET(A1:A2,1,B1:B2)", 0, &workbook, &[]);
+        prop_assert_eq!(result, crate::CellValue::Text(value));
+    }
+
     /// Arbitrary formula text must translate without panicking; a successful
     /// translation must still be a formula the scanner accepts.
     #[test]

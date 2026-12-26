@@ -65,6 +65,7 @@ mod lambda;
 mod regression;
 mod statistics;
 mod stats_var;
+mod database;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2481,6 +2482,10 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
         Ok(value) | Err(value) => value,
     };
     match name {
+        "DCOUNT" | "DCOUNTA" | "DGET" | "DAVERAGE" | "DMAX" | "DMIN" | "DSUM" | "DPRODUCT"
+        | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => match database::evaluate(name, args, ctx) {
+            Ok(value) | Err(value) => value,
+        },
         "SLN" | "SYD" | "DB" | "DDB" | "VDB" | "AMORLINC" | "AMORDEGRC" | "DOLLARDE"
         | "DOLLARFR" | "EUROCONVERT" => financial::evaluate(name, args, ctx),
         "UNIQUE" | "_XLFN.UNIQUE" => array_result(filter_sort::unique(args, ctx)),

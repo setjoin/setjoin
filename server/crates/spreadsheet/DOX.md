@@ -2086,6 +2086,77 @@ Imported formula caches remain untrusted until recalculation.
 A1 edits, incremental and full recalculation, metadata edits, cycle recovery
 and save/reopen. **Native Windows Excel LTSC 2024 parity is pending.**
 
+### Database functions (X26, #1100)
+
+`src/eval/database.rs` implements `DCOUNT`, `DCOUNTA`, `DGET`, `DAVERAGE`, `DMAX`,
+`DMIN`, `DSUM`, `DPRODUCT`, `DSTDEV`, `DSTDEVP`, `DVAR` and `DVARP`. Each call
+requires exactly `(database, field, criteria)`. Both ranges must have a header
+row and at least one further row. Scalars or array constants in place of
+ranges, missing arguments, header-only ranges and invalid fields give
+`#VALUE!`. Database headers must be nonempty text. A field is an integer
+from 1 through the database width or a case-insensitive header name. Duplicate
+labels resolve to the **first** column for both field selection and criteria.
+An index can select a later duplicate. The evaluator reads actual coordinates
+through the calculation overlay, including absent cells, and tracks the
+entire input ranges.
+
+For whole columns and bounded databases, evaluation visits the sorted union
+of stored worksheet rows and rows covered by intersecting live spills below
+the header. Each row contributes at most once. The work budget covers spill
+inspection, row visits and cell comparisons. Only `DGET` needs the count of
+remaining absent records. It tests one all-empty record against the criteria
+and applies the result to all gaps. A single matching absent record alone
+returns a blank. Two such matches, or one alongside a stored or spilled match,
+give `#NUM!`.
+
+Criteria are compiled once per call, with a limit of 65,536 grid cells
+(`#VALUE!` beyond it). Each row after the labels is an alternative. All
+nonblank tests in that row must pass, including repeated columns for bounds
+on the same field. Blank tests impose no constraint, so a wholly blank row
+accepts every record. A record counts once even if several rows match.
+Unknown labels return `#VALUE!`. An empty label is allowed over unused cells.
+Formulas producing ordinary criteria such as `="<="&A1` under known labels
+work. Excel's computed criteria that rebind relative formula references per
+record under a blank or unrelated label are unsupported. Nonempty tests under
+an empty label return `#VALUE!`.
+
+- Numbers and booleans test equality by type. Numeric text uses the evaluator's
+  finite number and percent parser. Comparisons accept `=`, `<>`, `<`, `<=`,
+  `>` and `>=`. Ordering requires matching types, so an empty cell never passes
+  `>=0` or `<=0`. A different type compares unequal. Bare `=` and `<>` test
+  blank and nonblank respectively, treating zero-length text as blank.
+- A boolean cell tests boolean equality. After a comparison operator, the
+  evaluator trims the operand and recognizes `TRUE` and `FALSE` regardless of
+  ASCII case. This also applies to formula results such as `="="&A2` when A2
+  is boolean. `FALSE` sorts before `TRUE`. For example, `<>TRUE` matches false,
+  numbers, text and blanks, and excludes true and errors. Without an operator,
+  the text strings `TRUE` and `FALSE` remain text prefixes.
+- Plain text matches a case-insensitive prefix. Use `=Apple` for equality
+  or `<>Apple` to exclude that exact value. Wildcard patterns match the
+  entire text with `*` for zero or more characters, `?` for one and
+  `~*`, `~?`, `~~` for literals. Folding uses Unicode lowercase and ordering
+  uses lexical comparison without locale rules. Wildcard retries and record
+  comparisons consume the normal work budget. Exhaustion aborts recalculation
+  atomically.
+- Errors in headers, the field or criteria propagate. Errors in a record's
+  filter column fail ordinary tests but count as nonblank. Unselected
+  target errors are ignored. `DCOUNT` counts numbers including date serials.
+  `DCOUNTA` counts every present value including booleans, empty text and
+  errors. Both return zero on no matches.
+- `DGET` returns the unique target value, including errors (a blank gives
+  zero as a final result). No matching record gives `#VALUE!`. Multiple
+  matching records give `#NUM!`, regardless of target type.
+- Numeric aggregates skip blanks, text and booleans and propagate matching
+  target errors. With no numbers, `DSUM`, `DMIN`, `DMAX` and **`DPRODUCT`
+  return zero**, including when no rows match. `DAVERAGE`, `DVARP` and
+  `DSTDEVP` require one number. Sample `DVAR` and `DSTDEV` require two.
+  Insufficient numbers give `#DIV/0!` and nonfinite results give `#NUM!`.
+
+`tests/x26_database.rs` covers synthetic clean and poisoned XLSX caches,
+incremental recalculation after editing A1, full recalculation and save/reopen.
+**Native Windows Excel LTSC 2024 parity remains pending**, including empty
+`DPRODUCT`, `DGET` errors, computed criteria, wildcard and error-cell behavior.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
