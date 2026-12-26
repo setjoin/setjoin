@@ -23,6 +23,7 @@ pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
 #[cfg(feature = "wire")]
 pub mod input;
+pub mod mapi_emsmdb_rop_table;
 pub mod mapi_freebusy;
 pub mod mapi_http;
 pub mod mapi_notification;
