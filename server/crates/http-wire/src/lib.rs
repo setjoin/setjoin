@@ -17,6 +17,7 @@ pub mod ews_create_item;
 pub mod ews_dispatch;
 pub mod ews_oof_settings;
 pub mod ews_soap;
+pub mod ews_streaming_notify;
 pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
 #[cfg(feature = "wire")]
