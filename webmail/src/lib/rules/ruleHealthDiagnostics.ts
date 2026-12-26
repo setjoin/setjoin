@@ -107,7 +107,7 @@ export function diagnoseRuleHealth(snapshot: RuleHealthSnapshot): readonly RuleH
 			d.ruleId === ruleId && d.kind === kind)) return;
 		findings.push(Object.freeze({
 			scope, revision, ruleId, kind,
-			relatedRuleIds: Object.freeze([...related]),
+			relatedRuleIds: Object.freeze([...related].sort((a, b) => a - b)),
 			recommendations: Object.freeze([...recommendations[kind]])
 		}));
 	}
