@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X16)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -235,8 +235,8 @@ the model, source file or existing destinations.
   - string literals, error literals (including an existing `#REF!`), function
     names that look like addresses (`LOG10`) and defined-name-like identifiers
     (`Rate`, `A1_total`) keep their bytes;
-  - dynamic-array spill postfix references (`A1#`) and R1C1-shaped tokens are
-    outside the translation profile and refuse the edit (`Unsupported`).
+  - single-cell spill postfix references (`A1#`) translate with their anchor.
+    Range spill syntax and R1C1-shaped tokens refuse the edit (`Unsupported`).
 - **Merged ranges** follow the range rules: insertion at/before a merge moves
   it, insertion strictly inside grows it, deletion shrinks or removes it, and
   a merge that collapses to one cell is dropped. The `mergeCells` fragment is
@@ -336,11 +336,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+A scalar result is a finite `Number`, `Text`, `Boolean` or `Error`. An empty
+reference becomes `Number(0)` at the top level. C04 handles array results,
+spills and explicit implicit intersection. A multi-cell range passed to
+a scalar-only argument gives `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -379,9 +379,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. X16 adds [regression and forecasting](#regression-and-forecasting-x16-1090).
+Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -620,9 +619,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The C04, C05, C06, C08 and X16 sections describe their additional
+integration tests. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -956,6 +954,129 @@ from `server/` for the synthetic departmental ledger, edit and reopen cases,
 forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
 same operations remains pending in an authorized isolated environment.
 
+## Regression and forecasting (X16, #1090)
+
+`src/eval/regression.rs` dispatches all 18 names case-insensitively, including
+the OOXML `_xlfn.` prefix. The evaluator reads the current calculation overlay.
+It materializes rectangular arguments in row-major order so blanks and spill
+followers retain their coordinates. Date inputs use serial numbers. Errors
+propagate, invalid arity gives `#VALUE!`, unequal paired lengths or incompatible
+predictor dimensions give `#N/A`, and non-finite arithmetic gives `#NUM!`.
+
+### Paired samples and least squares
+
+- `CORREL`, `PEARSON`, `RSQ`, `COVARIANCE.P`, `COVARIANCE.S`, `SLOPE`,
+  `INTERCEPT`, `STEYX`, `FORECAST` and `FORECAST.LINEAR` keep a position
+  only when both entries are numeric. Each series is shifted by its first
+  observation and then the mean difference. Compensated sums accumulate
+  centered products. Covariance divides by n or n−1. Correlation is clamped
+  to [−1, 1] before squaring for `RSQ`. Both forecast names use the same line.
+  `STEYX` sums squared residuals directly and divides by n−2 before taking the
+  square root.
+- Empty or all-text samples and insufficient observations give `#DIV/0!`.
+  Population covariance needs one pair, `STEYX` needs three, and the other
+  paired functions need two. Zero predictor variance fails division in a
+  fitted line. Correlation and `RSQ` also require nonzero response variance.
+  Covariance with a constant series is zero.
+- `regression/least_squares.rs` implements `LINEST`, `LOGEST`, `TREND` and
+  `GROWTH`. Omitted known x defaults to 1 through n. A response column takes
+  predictor columns, a response row takes predictor rows, and equal-size
+  inputs form a single predictor. Mixed nonnumeric matrices give `#VALUE!`.
+  Log fits require positive y (`#NUM!` otherwise) and regress ln(y).
+  `const` defaults to TRUE. FALSE skips centering and fixes the intercept
+  at zero (a factor of one after exponentiation).
+- Single-predictor fits use the centered product ratio when fitting an
+  intercept. Multiple predictors use Householder QR with unit-norm columns
+  and triangular back substitution. A zero column or normalized trailing
+  column norm at most 32 × f64 epsilon × n fails with `#DIV/0!`. The fit needs
+  at least two observations and at least as many observations as estimated
+  coefficients. Redundant columns fail closed.
+- `LINEST` and `LOGEST` spill slopes in reverse predictor order followed by
+  the intercept. `stats` defaults to FALSE. TRUE adds four rows containing
+  coefficient standard errors, R² and response standard error, F and residual
+  degrees of freedom, then regression and residual sums of squares. Standard
+  errors use row norms of the inverse triangular factor. `LOGEST` exponentiates
+  only row one. Unused positions and the fixed intercept's standard error
+  are `#N/A`. Undefined divisions are `#DIV/0!`. Residual sums of squares
+  within (32 × f64 epsilon)² times the total are treated as zero.
+- `TREND` and `GROWTH` predict at known x by default. Single-predictor
+  predictions preserve the supplied new x shape. Multiple predictors produce
+  one result per observation along the original response axis. C04 handles
+  spill placement, obstruction, recovery, follower invalidation and XLSX save.
+
+### Additive exponential smoothing
+
+`regression/ets.rs` shares timeline preparation and a deterministic additive
+error, additive trend, additive seasonality model across `FORECAST.ETS`,
+`FORECAST.ETS.CONFINT`, `FORECAST.ETS.SEASONALITY` and `FORECAST.ETS.STAT`.
+
+1. Sort numeric timestamps and combine duplicates using aggregation 1–7
+   (average by default, count, count nonempty, maximum, median, minimum,
+   sum). Use the smallest positive spacing as the step. Each timestamp must
+   lie within 1e−7 step of its grid position. This is a fixed serial-number
+   grid with no calendar-month inference. At least two observed slots are
+   required. Over 30% missing slots gives `#NUM!`. Completion 1 (default)
+   linearly interpolates internal gaps and extends endpoint values.
+   Completion 0 fills gaps with zeros.
+2. Seasonality 0 disables the seasonal term. An integer period 2–4,380
+   requires two complete cycles. Mode 1 (default) and `SEASONALITY` scan
+   lags 2 through min(4,380, floor(n/2)). Compare first differences at
+   each lag using mean squared differences over up to 256 evenly spaced
+   positions. Start with half the first-difference variance as the cutoff.
+   Keep improvements greater than 1e−12 times that variance, favoring the
+   shorter lag on ties. Variance at most (1e−12 × mean difference)² or
+   no qualifying lag disables seasonality. `SEASONALITY` then reports 1.
+3. Initialize nonseasonal level and trend from the first value and first
+   difference. For period p, use the change in mean between the first two
+   cycles divided by p as trend. Detrend the first cycle and use deviations
+   about its mean as seasonal offsets. Start scoring after the first cycle
+   (one point without seasonality). For error e = actual − (level + trend +
+   seasonal offset), update level by trend + αe, trend by βe and that
+   seasonal offset by γe.
+4. Minimize one-step RMSE starting with the better of (0.2, 0.05, 0.1)
+   and (0.8, 0.2, 0), with γ fixed at zero without seasonality. Try each
+   coordinate in turn at ±0.25, halving the step after each round without
+   improvement. Constrain 0 ≤ α ≤ 1, 0 ≤ β ≤ α and 0 ≤ γ ≤ 1−α. Keep only
+   strict improvements. Stop at zero RMSE or 12 rounds (at most 74 fits).
+5. Forecast h positive steps ahead as final level + h × trend + the
+   corresponding seasonal offset. Fractional steps interpolate offsets.
+   Horizons within 1e−7 of a positive integer snap to it. `CONFINT` returns
+   a two-sided radius for confidence c in [0, 1), default 0.95. Multiply
+   RMSE by Φ⁻¹((1+c)/2) and by the square root of
+   1 + Σ(α + jβ + γ × I[p divides j])² for j from 1 to ceil(h)−1.
+   The sum uses closed-form arithmetic. `ets/normal.rs` implements the
+   inverse standard normal with Wichura AS 241, preserving tail precision.
+6. `STAT` types 1–8 return α, β, γ, MASE, SMAPE, MAE, RMSE and timeline step.
+   MASE divides MAE by mean absolute change at lag p (one without seasonality).
+   Zero scale with zero error returns zero. SMAPE averages
+   2 × |error| / (|actual| + |prediction|) as a fraction, counting zero/zero
+   as zero. Invalid numeric options, irregular spacing and out-of-range
+   horizons return `#NUM!`.
+
+### Bounds and evidence
+
+Each dense input and spill is capped at 65,536 cells (`#VALUE!` for oversized
+input ranges). Fits allow at most 64 predictors. ETS allows 16,384 raw and
+completed slots and a horizon up to 1,000,000 steps. Exceeding these model
+caps gives `#NUM!`. QR work is charged before factorization as n × p × (p+8)
+plus p³ for statistics, where p is the predictor count. ETS charges for
+sorting, grid expansion, lag comparisons and worst-case optimizer passes.
+The existing C02 formula and run budgets still apply. Exhaustion aborts
+recalculation atomically with `Error::LimitExceeded`.
+
+Run `cargo test -p setjoin-spreadsheet --test x16_regression_forecast` from
+`server/`. Synthetic numeric checks allow absolute error up to
+1e−10 × max(1, |expected|). The inverse-normal unit test uses absolute error
+below 1e−13. Error types, spill shapes and recalculated workbook comparisons
+are exact. The integration suite corrupts every formula cache and inserts a
+spurious array follower, compares clean and poisoned imports, edits A1,
+compares incremental and full results and repeats after save/reopen.
+
+**Native Windows Excel LTSC 2024 parity remains pending.** In particular,
+initialization, season detection, optimizer convergence, error metrics and
+confidence radii need comparison against a recorded native build. These
+tolerances describe synthetic tests only.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -967,12 +1088,10 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
+  C04 and X16 extend it with the array and function profiles above. Volatile
   functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  rendering for numbers and complex-currency/accounting rounding remain
+  outside this profile. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
