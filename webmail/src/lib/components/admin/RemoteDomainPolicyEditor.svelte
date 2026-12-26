@@ -203,7 +203,7 @@
 </script>
 
 <div class="policies">
-	<div class="toolbar">
+	<div class="policy-toolbar">
 		<label class="sj-filter-field" for="{uid}-search">
 			Search domains and patterns
 			<input class="input" type="search" id="{uid}-search" bind:this={searchInput} bind:value={search}
@@ -356,16 +356,16 @@
 		font-size: var(--text-sm);
 	}
 	section, .results, fieldset { min-width: 0; }
-	.toolbar, header, .actions, .toggle {
+	.policy-toolbar, header, .actions, .toggle {
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
 	}
-	.toolbar, header {
+	.policy-toolbar, header {
 		justify-content: space-between;
 		flex-wrap: wrap;
 	}
-	.toolbar { align-items: end; }
+	.policy-toolbar { align-items: end; }
 	h2 {
 		font-size: var(--text-lg);
 		font-weight: var(--weight-semibold);
@@ -399,10 +399,12 @@
 	}
 	.toggle { min-height: var(--control-height); }
 	input[type='checkbox'] { accent-color: var(--accent); }
+
 	@media (max-width: 767px), (pointer: coarse) {
 		button, .input, .toggle { min-height: var(--touch-target-min); }
 		button { min-width: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		.results:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible {
 			outline: 2px solid Highlight;
