@@ -40,15 +40,19 @@ impl Flows {
         if issue >= settlement || settlement >= first {
             return Err(num_error());
         }
+        let count = s.count_from(first)?;
+        let period = s.period(settlement)?;
+        // Discount by whole quasi-coupons after the next date plus DSC/E.
+        let time = f64::from(period.remaining - count) + period.to_next / period.length;
         let coupon = 100.0 * rate / s.frequency;
         Ok(Self {
             frequency: s.frequency,
-            time: s.units(settlement, first)?,
-            count: s.count_from(first)?,
-            first: coupon * s.units(issue, first)?,
+            time,
+            count,
+            first: coupon * s.accrual_units(issue, first)?,
             coupon,
             redemption,
-            accrued: coupon * s.units(issue, settlement)?,
+            accrued: coupon * s.accrual_units(issue, settlement)?,
             simple: false,
         })
     }
@@ -67,12 +71,12 @@ impl Flows {
         let coupon = 100.0 * rate / s.frequency;
         Ok(Self {
             frequency: s.frequency,
-            time: s.units(settlement, maturity)?,
+            time: s.accrual_units(settlement, maturity)?,
             count: 1,
-            first: coupon * s.units(last, maturity)?,
+            first: coupon * s.accrual_units(last, maturity)?,
             coupon,
             redemption,
-            accrued: coupon * s.units(last, settlement)?,
+            accrued: coupon * s.accrual_units(last, settlement)?,
             simple: true,
         })
     }
@@ -181,7 +185,7 @@ impl Flows {
         modified: bool,
         ctx: &mut EvalContext<'_>,
     ) -> Calc<f64> {
-        if self.coupon < 0.0 || yld < 0.0 || !ctx.charge(self.count as usize) {
+        if self.coupon < 0.0 || yld < 0.0 || self.time < 0.0 || !ctx.charge(self.count as usize) {
             return Err(num_error());
         }
         // The first discount factor cancels out of the weighted average.

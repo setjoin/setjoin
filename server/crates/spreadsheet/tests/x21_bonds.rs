@@ -78,13 +78,110 @@ fn schedules_preserve_month_end_and_restore_clipped_days() {
     check("COUPNUM(44074,44255,2)", 1.0);
     check("COUPDAYBS(43921,44255,2,0)", 30.0);
     check("COUPDAYBS(43921,44255,2,4)", 31.0);
-    check("COUPDAYSNC(43921,44255,2,4)", 149.0);
+    check("COUPDAYSNC(43921,44255,2,4)", 150.0);
     check("COUPDAYS(43922,44255,2,2)", 180.0);
     check("COUPDAYS(43922,44255,2,3)", 182.5);
     check("COUPDAYSNC(43922,44255,2,3)", 152.0);
     check("COUPPCD(44013,44561,4)", 44012.0);
     check("COUPNCD(44013,44561,4)", 44104.0);
     check("COUPNUM(44013,44561,4)", 6.0);
+}
+
+#[test]
+fn month_end_days_to_payment_drive_price_and_duration() {
+    // February 28 to August 31 spans 182 European days, despite nominal E = 180.
+    for (settle, maturity, basis, accrued, days) in [
+        (44437, 44439, 4, 181.0, 1.0),
+        (44438, 44439, 4, 182.0, 0.0),
+        (44439, 44440, 0, 180.0, 1.0),
+    ] {
+        let dates = format!("{settle},{maturity}");
+        check(&format!("COUPDAYBS({dates},2,{basis})"), accrued);
+        check(&format!("COUPDAYSNC({dates},2,{basis})"), days);
+        check(&format!("DURATION({dates},6%,4%,2,{basis})"), days / 360.0);
+        check(
+            &format!("MDURATION({dates},6%,4%,2,{basis})"),
+            days / 360.0 / 1.02,
+        );
+        let price = 103.0 / (1.0 + 0.04 * days / 360.0) - 6.0 * accrued / 360.0;
+        check(&format!("PRICE({dates},6%,4%,100,2,{basis})"), price);
+        let yld = format!("YIELD({dates},6%,{price},100,2,{basis})");
+        if days == 0.0 {
+            // A single payment at zero discount time has no unique yield.
+            assert_eq!(evaluate(&yld), CellValue::Error("#NUM!".into()));
+        } else {
+            check(&yld, 0.04);
+        }
+    }
+}
+
+#[test]
+fn accrual_does_not_drop_at_quasi_coupon_boundaries() {
+    // Actual/actual still splits partial periods at the August coupon.
+    check(
+        "ACCRINT(43921,44074,44104,6%,1000,2,1)",
+        30.0 * (153.0 / 184.0 + 30.0 / 181.0),
+    );
+    // From leap February month end through two August month ends.
+    for (basis, year) in [(2, 360.0), (3, 365.0), (4, 360.0)] {
+        for (settle, actual, european) in [
+            (44073, 183.0, 181.0),
+            (44074, 184.0, 181.0),
+            (44438, 548.0, 541.0),
+            (44439, 549.0, 541.0),
+        ] {
+            let days = if basis == 4 { european } else { actual };
+            check(
+                &format!("ACCRINT(43890,44074,{settle},6%,1000,2,{basis})"),
+                60.0 * days / year,
+            );
+        }
+    }
+}
+
+#[test]
+fn odd_coupon_amounts_use_day_counts_but_first_discount_counts_whole_periods() {
+    // March 31 settlement, two whole periods after the next August 31.
+    for (basis, year, total, to_next) in [
+        (2, 360.0, 549.0, 153.0),
+        (3, 365.0, 549.0, 153.0),
+        (4, 360.0, 541.0, 150.0),
+    ] {
+        let coupon = 6.0 * total / year;
+        let accrued = 6.0 * 31.0 / year;
+        let time = 2.0 + to_next / (year / 2.0);
+        let first = (coupon + 103.0 / 1.02) / 1.02_f64.powf(time) - accrued;
+        let last = (100.0 + coupon) / (1.0 + 0.04 * (total - 31.0) / year) - accrued;
+        for (prefix, dates, price) in [
+            ("ODDF", "43921,44620,43890,44439", first),
+            ("ODDL", "43921,44439,43890", last),
+        ] {
+            check(
+                &format!("{prefix}PRICE({dates},6%,4%,100,2,{basis})"),
+                price,
+            );
+            check(
+                &format!("{prefix}YIELD({dates},6%,{price},100,2,{basis})"),
+                0.04,
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_day_count_allows_discount_amounts_but_not_annualized_rates() {
+    for basis in [0, 4] {
+        check(&format!("PRICEDISC(44073,44074,4%,100,{basis})"), 100.0);
+        check(&format!("RECEIVED(44073,44074,99,4%,{basis})"), 99.0);
+        for name in ["YIELDDISC", "INTRATE", "DISC"] {
+            let formula = format!("{name}(44073,44074,99,100,{basis})");
+            assert_eq!(
+                evaluate(&formula),
+                CellValue::Error("#NUM!".into()),
+                "{formula}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -110,13 +207,17 @@ fn repricing_and_duration_across_all_frequencies_and_bases() {
                 &format!("MDURATION({args})-DURATION({args})/(1+4%/{freq})"),
                 0.0,
             );
-            if matches!(basis, 0 | 1 | 4) {
-                let args = format!("43922,44562,{terms}");
-                check(
-                    &format!("COUPDAYBS({args})+COUPDAYSNC({args})-COUPDAYS({args})"),
-                    0.0,
-                );
-            }
+            let args = format!("43922,44562,{terms}");
+            // First-of-month anchors here avoid 30/360 month-end adjustments.
+            let span = if matches!(basis, 2 | 3) {
+                format!("COUPNCD({args})-COUPPCD({args})")
+            } else {
+                format!("COUPDAYS({args})")
+            };
+            check(
+                &format!("COUPDAYBS({args})+COUPDAYSNC({args})-({span})"),
+                0.0,
+            );
         }
     }
     check(

@@ -624,10 +624,13 @@ count of remaining payments exclude settlement.
 | 4 | European 30/360. Cap both days at 30. | 360 / frequency |
 
 For bases 0 and 4 the day count is 30 times the month difference plus the
-adjusted day difference. Days to next coupon equal period length less
-accrued days. Actual bases count both sides by serial difference, so bases
-2 and 3 can differ from the nominal period length when added. For annual
-fractions without a coupon schedule, basis 1 uses the calendar year's length
+adjusted day difference. Count each side of settlement directly using the
+selected basis. Month-end adjustments on bases 0 and 4 and actual days on
+bases 2 and 3 can make the sum differ from the nominal coupon length. A
+single payment with zero days remaining has zero duration and no unique
+yield (`#NUM!`).
+
+For annual fractions without a coupon schedule, basis 1 uses the calendar year's length
 within one year, 366 for a cross-year interval of at most a year containing
 February 29 (365 otherwise), and the mean length of all calendar years
 touched for longer terms. Other bases use 360 except basis 3, which uses 365.
@@ -639,9 +642,13 @@ touched for longer terms. Other bases use 360 except basis 3, which uses 365.
 - `ODDFPRICE` and `ODDFYIELD` require issue before settlement and a first
   coupon after settlement on the maturity schedule, strictly before maturity.
   `ODDLPRICE` and `ODDLYIELD` anchor at the last interest date before
-  settlement and discount one final payment using simple interest. Odd
-  intervals count full quasi-coupons as one each and divide partial day
-  counts by the respective period lengths.
+  settlement and discount one final payment using simple interest. For
+  coupon amounts, accrued interest and odd-last payment time, basis 1 sums
+  each interval's actual days divided by its quasi-coupon length. Each full
+  period contributes one. Bases 0, 2, 3 and 4 divide the entire interval's
+  day count by the fixed coupon length. Odd-first discount time uses
+  `N_q + DSC/E`, the whole periods from the next scheduled coupon to first
+  interest plus days to the next coupon divided by the current period length.
 - `src/eval/bonds/valuation.rs` inverts all three price functions on
   nonnegative yields. A zero-yield price bounds the target. At most 64
   upper-bound probes starting at 1 and doubling bracket the root, followed
@@ -650,7 +657,10 @@ touched for longer terms. Other bases use 360 except basis 3, which uses 365.
   unconverged solves return `#NUM!`. Iterations and duration payments charge
   the evaluator's work budget.
 - `PRICEDISC`, `YIELDDISC`, `DISC`, `INTRATE`, `RECEIVED` and `ACCRINTM`
-  use annual fractions. `PRICEMAT` and `YIELDMAT` use the settlement-to-maturity
+  use annual fractions. For distinct dates with zero 30/360 days,
+  `PRICEDISC` returns redemption and `RECEIVED` returns investment.
+  `YIELDDISC`, `DISC` and `INTRATE` return `#NUM!` because they divide by
+  the year fraction. `PRICEMAT` and `YIELDMAT` use the settlement-to-maturity
   year denominator for all three intervals. `ACCRINT` anchors at first
   interest and accrues from issue unless the method is false and settlement
   follows first interest, in which case accrual starts at first interest.

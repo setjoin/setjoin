@@ -195,10 +195,8 @@ impl Schedule {
         let next = self.at(index + 1)?;
         let length = self.length(previous, next);
         let accrued = self.basis.days(previous, settlement);
-        let to_next = match self.basis {
-            Basis::Us | Basis::European => length - accrued,
-            _ => settlement.actual(next),
-        };
+        // Month-end adjustments can make the two legs differ from nominal E.
+        let to_next = self.basis.days(settlement, next);
         Ok(Period {
             previous,
             next,
@@ -209,22 +207,21 @@ impl Schedule {
         })
     }
 
-    // Split irregular intervals at the anchored quasi-coupons. Interior
-    // periods each contribute exactly one, regardless of leap days.
-    pub(super) fn units(&self, start: Day, end: Day) -> Calc<f64> {
+    pub(super) fn accrual_units(&self, start: Day, end: Day) -> Calc<f64> {
+        // Only Actual/actual has a different denominator for each period.
+        if self.basis != Basis::Actual {
+            return Ok(self.basis.days(start, end) / self.length(start, end));
+        }
         let first = self.index(start)?;
         let last = self.index(end)?;
         let previous = self.at(first)?;
         let next = self.at(first + 1)?;
-        let mut units = self.basis.days(start, end.min(next)) / self.length(previous, next);
+        let mut units = start.actual(end.min(next)) / previous.actual(next);
         if last > first {
-            if start == previous {
-                units = 1.0;
-            }
             units += f64::from(last - first - 1);
             let boundary = self.at(last)?;
             if end > boundary {
-                units += self.basis.days(boundary, end) / self.length(boundary, self.at(last + 1)?);
+                units += boundary.actual(end) / boundary.actual(self.at(last + 1)?);
             }
         }
         Ok(units)

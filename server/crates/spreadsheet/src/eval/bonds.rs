@@ -110,7 +110,10 @@ fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<f6
             let [start, end, a, b, basis] = numbers(args, &[0.0])?;
             let (settlement, maturity) = interval(start, end)?;
             let years = Basis::parse(basis)?.years(settlement, maturity);
-            if a <= 0.0 || b <= 0.0 || years <= 0.0 {
+            if a <= 0.0
+                || b <= 0.0
+                || (years <= 0.0 && matches!(name, "YIELDDISC" | "INTRATE" | "DISC"))
+            {
                 return Err(num_error());
             }
             match name {
@@ -169,7 +172,7 @@ fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<f6
             } else {
                 issue
             };
-            Ok(par * rate / s.frequency * s.units(start, settlement)?)
+            Ok(par * rate / s.frequency * s.accrual_units(start, settlement)?)
         }
         "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => {
             let [start, end, input] = numbers(args, &[])?;
