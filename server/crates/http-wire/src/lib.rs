@@ -12,6 +12,7 @@ pub mod eas_search;
 pub mod eas_session_engine;
 pub mod eas_sync;
 pub mod ews_availability;
+pub mod ews_batch_item_ops;
 pub mod ews_conversation;
 pub mod ews_create_item;
 pub mod ews_dispatch;
