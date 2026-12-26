@@ -36,6 +36,7 @@ pub mod private_policy;
 pub mod pst_header;
 pub mod recoverable_items;
 pub mod recovery_deleted_items;
+pub mod retention_tag_assign;
 pub mod sent_copy_policy;
 pub mod shared_mailbox_automap;
 pub mod sql;
