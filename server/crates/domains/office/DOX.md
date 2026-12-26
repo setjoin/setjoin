@@ -27,7 +27,7 @@ permissions. Denials write a separate best-effort `console.denied` audit.
 Office provider configuration is organization-wide.
 
 All durable mutations call the existing Office/Drive reducers through scoped
-transactions. A chunk's transaction authorizes and takes the advisory lock,
+transactions. For HTTP PutFile, a chunk's transaction authorizes and takes the advisory lock,
 promotes its verified temporary object, calls the existing registration reducer,
 and commits. Final save is a separate `office_save_accept` transaction (updated
 in `V013`): live node/provider/write authority (`BZ323`) is checked before
@@ -69,3 +69,60 @@ unlock/relock, refresh and unlock, with business rows observed after each step.
 WOPI routing splits escaped URI segments before decoding the file ID.
 An encoded slash stays inside that ID and fails numeric parsing. Check for
 400 with no storage read or dispatch to the contents route.
+
+## Pinned XLSX handoff (#1067)
+
+[`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the
+[spreadsheet engine](../../spreadsheet/DOX.md). It adds no route or migration.
+Office feature flags stay default-OFF. Native Excel LTSC 2024 reopen,
+cross-sheet recalculation and save parity remain **pending**.
+
+1. Resolve `projection` using the launch token and load the projected content.
+   Pass the immutable `Launch`, selected Drive version ID and original bytes
+   to `Edit::open`. The pin records the launch, session, actor, file, base,
+   original SHA-256 and ordered sheet IDs and names. Size, digest, write
+   capability, XLSX MIME and extension must agree. Keep the original on any
+   `Refusal`. The editor never writes to its input.
+2. Use `set_value` and `set_formula` for cell edits. Each edit recalculates
+   a private copy before exposing it. Both open and `prepare`
+   perform full engine recalculation before serialization and again on
+   reopen. Compare sheet order and IDs, active sheet, defined names, cell
+   addresses, formulas, typed values, styles and recomputed results.
+   Unsupported parts, protection, macros, cycles, formula errors and loss
+   of fidelity refuse editing or save. An imported formula cache proves nothing.
+3. Retain the immutable `Prepared` bytes and operation key through retries.
+   `Prepared::save` requires the matching user principal and launch token.
+   A scoped effect transaction orders XLSX saves by space before acquiring
+   shared registration locks and charging quota. The `XLSX_NEEDS_UPLOAD`
+   read avoids new claims for existing receipts and defers denials to V013.
+   Registration uses the projected target and epoch for ACL spaces.
+   `WOPI_SAVE_ACCEPT` always receives the original base and a chunk array
+   containing the computed digest, size and `xlsx` sheet snapshot. Drive
+   persists the chunk references and workbook bytes carry sheet identities.
+   The receipt returns the snapshot. Reopen reconstructs it from the bytes.
+4. Supply a trusted, idempotent storage callback. It must publish the exact
+   bytes to the supplied Drive content address within the effect deadline.
+   Promotion follows reducer acceptance under the chunk lock, before commit.
+   Storage failure rolls back database changes. Keep canonical objects on
+   uncertain commit and retry the same payload and key. Only `Committed`
+   confirms success. A conflict returns its own branch and version IDs.
+   Replay skips promotion, and changed content under that key fails with
+   `BZ326`. Reopen from a fresh projection for subsequent edits.
+
+The profile admits one 4 MiB Drive chunk, classic single-disk ZIP without
+comments, 128 entries, 4 MiB per part, 12 MiB expanded, 32 sheets, 8192
+cells and 4 MiB of expanded cell text. Large shared-string tables reduce
+the cell cap to bound worst-case text cloning to 64 MiB before parsing.
+Manifest and reducer reply bounds
+are 8 KiB and 4 KiB. Operation keys are limited to 200 bytes.
+
+Run `cargo test --locked -p setjoin-office --lib` in `server/` for the
+[synthetic workbook tests](src/xlsx_handoff/xlsx_handoff_tests.rs).
+The [live handoff test](tests/xlsx_handoff.rs) uses disposable PG17 with
+V013, `TEST_DB_DSN` for fixtures and `DB_APP_DSN` for application calls.
+Run `REQUIRE_DB=1 cargo test --locked -p setjoin-office --test xlsx_handoff`.
+It seeds a synthetic cohort without changing feature flags and uses an
+in-memory store for the object bytes. It exercises simultaneous saves,
+both refs, retries, reopen and further editing, quota, failed storage,
+permission revocation, fencing and lock rejection. It does not qualify S3
+or a native spreadsheet application.

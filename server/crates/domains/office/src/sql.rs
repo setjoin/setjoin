@@ -107,6 +107,19 @@ pub const CHUNK_REGISTER: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Skip chunk registration for replays and denials. Only office_save_accept
+// decides whether the operation is allowed, new, branched or a replay.
+pub const XLSX_NEEDS_UPLOAD: SqlContract = SqlContract {
+    id: "office.xlsx_needs_upload",
+    domain: "office",
+    sql: "SELECT office_wopi_callback_allowed($1::text::uuid,$2,'modify_content') AND NOT EXISTS (SELECT 1 FROM office_editor_launches l JOIN office_save_receipts r ON r.session_id=l.session_id WHERE l.id=$1::text::uuid AND l.actor_user_id=$3 AND r.operation_key=$4)",
+    params: &[Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const WOPI_SAVE_ACCEPT: SqlContract = SqlContract {
     id: "office.wopi_save_accept",
     domain: "office",
@@ -265,6 +278,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHUNK_ADVISORY_LOCK,
     CHUNK_REGISTER_BOUND,
     CHUNK_REGISTER,
+    XLSX_NEEDS_UPLOAD,
     WOPI_SAVE_ACCEPT,
     ADMIN_REASON_REQUIRED,
     ADMIN_LIST,
