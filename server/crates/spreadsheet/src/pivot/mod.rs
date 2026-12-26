@@ -289,7 +289,13 @@ impl Workbook {
         let mut tag = crate::xml::set_attr(start, "date1904", if enabled { "1" } else { "0" });
         tag.push_str(&raw[start.len()..]);
         self.meta.workbook_pr = Some(tag);
-        self.meta.date_1904 = enabled;
+        if self.meta.date_1904 != enabled {
+            self.meta.date_1904 = enabled;
+            // Date functions can depend on the epoch even without cell references.
+            self.calc.dirty_all = true;
+            self.drop_caches_on_save = true;
+            self.full_calc_on_load = true;
+        }
         self.invalidate_pivots();
         Ok(())
     }

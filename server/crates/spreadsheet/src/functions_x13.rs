@@ -19,19 +19,22 @@ pub enum DateSystem {
 }
 
 impl Workbook {
-    /// Create an empty workbook with a fixed date system. Existing serials
-    /// are never reinterpreted by changing a workbook's epoch in place.
+    /// Create an empty workbook using the selected date system.
     pub fn with_date_system(system: DateSystem) -> Self {
         let mut book = Self::new();
         if system == DateSystem::Excel1904 {
-            book.meta.date_system = system;
+            book.meta.date_1904 = true;
             book.meta.workbook_pr = Some(r#"<workbookPr date1904="1"/>"#.to_owned());
         }
         book
     }
 
     pub fn date_system(&self) -> DateSystem {
-        self.meta.date_system
+        if self.date_1904() {
+            DateSystem::Excel1904
+        } else {
+            DateSystem::Excel1900
+        }
     }
 
     /// Supply a local civil clock reading (in ExcelDate's 1900 epoch) for
