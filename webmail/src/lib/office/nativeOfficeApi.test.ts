@@ -4,6 +4,7 @@ import { EDGE_DEFAULT_ALLOW_STATUSES, type EdgeClientOptions } from '$lib/edge/c
 import {
 	OfficeApiError, exportOfficePdf, getOfficeChoices, openOfficeDocument, recalculateWorkbook,
 	releaseOfficeLock, saveOfficeVersion, type OfficeFamily, type OfficeRefusal,
+	type OpenVersion, type Platform, type Workbook,
 } from './nativeOfficeApi';
 
 type Call = (path: string, options: { signal: AbortSignal; body?: unknown }) =>
@@ -25,9 +26,9 @@ vi.mock('$lib/offline/mailLogin', async importOriginal => ({
 
 const { GET, POST, DELETE } = mock.edge;
 const file = { nodeId: 7, family: 'docx' as const };
-const source = { ...file, versionId: 23 };
+const source: OpenVersion = { ...file, versionId: 23 };
 const version = { ...source, versionToken: 'v23' };
-const workbook = { ...version, family: 'xlsx' } as const;
+const workbook: Workbook = { ...version, family: 'xlsx' };
 const contentBase64 = 'UEsDBBQAAAA=';
 const pdfBase64 = 'JVBERi0xLjc=';
 const opened = { ...version, contentBase64 };
@@ -74,9 +75,9 @@ describe('Office edge requests', () => {
 		expect(options.signal).toBeInstanceOf(AbortSignal);
 	});
 
-	it('posts a new version with a snapshot of the base and no overwrite switches', async () => {
+	it.each([200, 201])('accepts HTTP %i for a new version with the original base and no overwrite switches', async status => {
 		const input = { ...save, overwrite: true, versionId: 99 };
-		POST.mockResolvedValue(success(saved));
+		POST.mockResolvedValue(success(saved, status));
 		const call = saveOfficeVersion(input, signal);
 		input.baseVersionId = 99;
 		input.nodeId = 44;
@@ -126,6 +127,11 @@ describe('Office edge requests', () => {
 });
 
 describe('input admission', () => {
+	it('rejects an unsupported platform before requesting Office choices', async () => {
+		await refused(getOfficeChoices(file, 'mobile' as Platform, signal), 'invalid-input');
+		expect(GET).not.toHaveBeenCalled();
+	});
+
 	it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '7' as unknown as number])(
 		'refuses invalid ID %s before dispatch', async id => {
 			await refused(openOfficeDocument({ ...source, nodeId: id }, signal), 'invalid-input');
@@ -186,14 +192,37 @@ describe('receipt validation', () => {
 		},
 	);
 
-	it('never confirms a pending, partial, or conflicting save', async () => {
-		POST.mockResolvedValueOnce(success(saved, 202))
-			.mockResolvedValueOnce(success(saved, 206))
-			.mockResolvedValueOnce(success({ ...saved, conflict: true }));
+	it.each([202, 204, 206])('refuses HTTP %i even with a valid save receipt', async status => {
+		POST.mockResolvedValue(success(saved, status));
 		await refused(saveOfficeVersion(save, signal), 'invalid-response');
-		await refused(saveOfficeVersion(save, signal), 'invalid-response');
+		expect(POST).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([200, 201])('refuses a conflicting save on HTTP %i without retrying', async status => {
+		POST.mockResolvedValue(success({ ...saved, conflict: true }, status));
 		await refused(saveOfficeVersion(save, signal), 'conflict');
-		expect(POST).toHaveBeenCalledTimes(3);
+		expect(POST).toHaveBeenCalledTimes(1);
+	});
+
+	it('rejects 201 Created for opens', async () => {
+		POST.mockResolvedValue(success(opened, 201));
+		await refused(openOfficeDocument(source, signal), 'invalid-response');
+	});
+
+	it('rejects a redirected response even with a valid receipt', async () => {
+		const result = success(saved);
+		Object.defineProperty(result.response, 'redirected', { value: true });
+		POST.mockResolvedValue(result);
+		await refused(saveOfficeVersion(save, signal), 'invalid-response');
+	});
+
+	it('classifies a JSON body parse failure as an invalid response without replay', async () => {
+		const error = new SyntaxError('Unexpected end of JSON input');
+		POST.mockRejectedValue(error);
+		const call = saveOfficeVersion(save, signal);
+		await refused(call, 'invalid-response');
+		await expect(call).rejects.toMatchObject({ cause: error });
+		expect(POST).toHaveBeenCalledTimes(1);
 	});
 
 	it('rejects missing data, stale reads, mismatched tokens and wrong output formats', async () => {

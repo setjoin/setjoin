@@ -4,6 +4,7 @@ pub mod audit;
 pub mod chat;
 pub mod chat_export;
 pub mod content;
+pub mod custodian_bundle;
 pub mod export;
 pub mod kql;
 pub mod retention;

@@ -263,6 +263,11 @@
       "reason": "Semantic segment text integrity digest, not a public.blobs key."
     },
     {
+      "table": "notes_import_batches",
+      "column": "package_sha256",
+      "reason": "SHA-256 of the incoming Outlook import request for package integrity. No blob object is stored."
+    },
+    {
       "table": "office_provider_policies",
       "column": "config_sha256",
       "reason": "Office provider policy configuration digest, not an S3 blob."

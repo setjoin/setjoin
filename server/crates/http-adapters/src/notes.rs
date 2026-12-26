@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_authz::token::KeySource;
 use setjoin_http_wire::input::{read_bounded_json, JsonBodyError, Object};
+use setjoin_notes::outlook_import::{self, Action as ImportAction, IMPORT_BODY_LIMIT};
 use setjoin_notes::{
     canonical::decimal,
     sharing::{self, Collection, Grant, Mutation, Share},
@@ -22,7 +23,14 @@ pub use transfers::Transfers;
 
 const BODY_LIMIT: usize = 512 * 1024;
 const NO_STORE: &str = "no-store";
-const RESERVED_PAGE_SEGMENTS: [&str; 5] = ["notebooks", "sections", "search", "quick", "by-mail"];
+const RESERVED_PAGE_SEGMENTS: [&str; 6] = [
+    "notebooks",
+    "sections",
+    "search",
+    "quick",
+    "by-mail",
+    "imports",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +173,7 @@ pub struct NotesRoute<K: KeySource + 'static> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    Import(ImportAction),
     ListMembers,
     SetMember,
     RevokeMember,
@@ -240,6 +249,24 @@ fn classify(raw_path: &str, method: MethodKind) -> Option<Action> {
         return None;
     }
     match (method, rest.as_slice()) {
+        (MethodKind::Post, ["notes", "imports"]) => Some(Action::Import(ImportAction::BatchCreate)),
+        (MethodKind::Get, ["notes", "imports"]) => Some(Action::Import(ImportAction::BatchesList)),
+        (MethodKind::Get, ["notes", "imports", _]) => Some(Action::Import(ImportAction::BatchGet)),
+        (MethodKind::Post, ["notes", "imports", _, "run"]) => {
+            Some(Action::Import(ImportAction::BatchRun))
+        }
+        (MethodKind::Post, ["notes", "imports", _, "cancel"]) => {
+            Some(Action::Import(ImportAction::BatchCancel))
+        }
+        (MethodKind::Get, ["notes", "imports", _, "items"]) => {
+            Some(Action::Import(ImportAction::ItemsList))
+        }
+        (MethodKind::Patch, ["notes", "imports", _, "items", _]) => {
+            Some(Action::Import(ImportAction::ItemCorrect))
+        }
+        (MethodKind::Post, ["notes", "imports", _, "items", _, "resolve"]) => {
+            Some(Action::Import(ImportAction::ItemResolve))
+        }
         (MethodKind::Get, ["notes", "notebooks", _, "members"]) => Some(Action::ListMembers),
         (MethodKind::Post, ["notes", "notebooks", _, "members"]) => Some(Action::SetMember),
         (MethodKind::Delete, ["notes", "notebooks", _, "members", _]) => Some(Action::RevokeMember),
@@ -354,10 +381,12 @@ fn if_match(r: &Request<Body>, prefix: &str) -> Option<i64> {
 }
 
 fn idempotency_key(r: &Request<Body>) -> Option<[u8; 16]> {
-    if r.headers().get_all("idempotency-key").iter().count() != 1 {
+    let headers = r.headers().get_all("idempotency-key");
+    let mut keys = headers.iter();
+    let raw = keys.next()?.to_str().ok()?;
+    if keys.next().is_some() {
         return None;
     }
-    let raw = setjoin_http_wire::input::header_text(r, "idempotency-key");
     let canonical = setjoin_contracts::ids::parse_nonzero_uuid(raw.trim())?;
     uuid_bytes(&canonical)
 }
@@ -863,6 +892,93 @@ impl<K: KeySource + 'static> NotesRoute<K> {
                 ip: ip_param,
             };
             match action {
+                Action::Import(import) => {
+                    let segments = decoded_segments(r.uri().path());
+                    let batch = segments.get(4).map(String::as_str);
+                    let item = segments.get(6).map(String::as_str);
+                    if method == MethodKind::Get {
+                        let (pairs, malformed) =
+                            setjoin_http_wire::query::parse_query(r.uri().query());
+                        let mut params = BTreeMap::new();
+                        let bad_query = || {
+                            notes_problem(
+                                400,
+                                "invalid request",
+                                "notes_invalid_query",
+                                &path_text,
+                                &c,
+                                id.clone(),
+                                None,
+                            )
+                        };
+                        if malformed {
+                            return bad_query();
+                        }
+                        for (key, value) in pairs {
+                            if import == ImportAction::BatchGet
+                                || !(matches!(key.as_str(), "limit" | "cursor")
+                                    || (import == ImportAction::ItemsList && key == "state"))
+                                || params.insert(key, value).is_some()
+                            {
+                                return bad_query();
+                            }
+                        }
+                        let Ok(limit) = params.get("limit").map(|v| v.parse::<i32>()).transpose()
+                        else {
+                            return bad_query();
+                        };
+                        let query = outlook_import::Query {
+                            action: import,
+                            batch,
+                            limit: limit.unwrap_or(50),
+                            state: params.get("state").map(String::as_str),
+                            cursor: params.get("cursor").map(String::as_str),
+                        };
+                        return match outlook_import::read(&factory, &user, query).await {
+                            Ok(value) => json_response(200, &value, &c, id),
+                            Err(error) => failure_response(&error, &path_text, &c, id),
+                        };
+                    }
+                    let Some(operation) = idempotency_key(&r) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let create = import == ImportAction::BatchCreate;
+                    let cap = if create {
+                        IMPORT_BODY_LIMIT
+                    } else {
+                        BODY_LIMIT
+                    };
+                    let raw = match setjoin_http_wire::input::read_body(&mut r, cap).await {
+                        Ok(raw) => raw,
+                        Err(413) => {
+                            return read_failure(JsonBodyError::TooLarge, &path_text, &c, id)
+                        }
+                        Err(_) => return read_failure(JsonBodyError::Invalid, &path_text, &c, id),
+                    };
+                    let cmd = outlook_import::Write {
+                        action: import,
+                        batch,
+                        item,
+                        raw: &raw,
+                        operation,
+                        ip: &client_ip,
+                    };
+                    committed_json(
+                        outlook_import::write(&factory, &user, cmd).await,
+                        if create { 201 } else { 200 },
+                        &path_text,
+                        &c,
+                        id,
+                    )
+                }
                 Action::ListMembers | Action::ListAttachments => {
                     let (kind, target) = if action == Action::ListMembers {
                         (Collection::Members, collection_id_from_path(r.uri().path()))
@@ -1929,6 +2045,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn import_routes_and_body_limits() {
+        assert_eq!(
+            classify("/api/notes/imports", MethodKind::Post),
+            Some(Action::Import(ImportAction::BatchCreate))
+        );
+        assert_eq!(
+            classify("/api/notes/imports", MethodKind::Get),
+            Some(Action::Import(ImportAction::BatchesList))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b", MethodKind::Get),
+            Some(Action::Import(ImportAction::BatchGet))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b/run", MethodKind::Post),
+            Some(Action::Import(ImportAction::BatchRun))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b/cancel", MethodKind::Post),
+            Some(Action::Import(ImportAction::BatchCancel))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b/items", MethodKind::Get),
+            Some(Action::Import(ImportAction::ItemsList))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b/items/i", MethodKind::Patch),
+            Some(Action::Import(ImportAction::ItemCorrect))
+        );
+        assert_eq!(
+            classify("/api/notes/imports/b/items/i/resolve", MethodKind::Post),
+            Some(Action::Import(ImportAction::ItemResolve))
+        );
+        assert_eq!(BODY_LIMIT, 512 * 1024);
+        assert_eq!(IMPORT_BODY_LIMIT, 2 * 1024 * 1024);
+    }
+
+    #[test]
     fn sharing_targets_and_strong_preconditions_are_unambiguous() {
         for (method, path, action) in [
             (MethodKind::Get, "notebooks/1/members", Action::ListMembers),
@@ -2481,6 +2635,11 @@ mod tests {
             idempotency_key(&valid).map(setjoin_notes::uuid_text),
             Some("91000100-0000-4000-8000-000000000001".to_owned())
         );
+        valid.headers_mut().append(
+            "idempotency-key",
+            "91000100-0000-4000-8000-000000000002".parse().unwrap(),
+        );
+        assert_eq!(idempotency_key(&valid), None);
     }
 
     #[test]

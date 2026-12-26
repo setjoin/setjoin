@@ -51,6 +51,23 @@ BEGIN
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
+  -- Import receipts belong to the active owner and carry no notebook grant.
+  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
+                               'import_item_correct','import_item_resolve') THEN
+    IF v_row.operation_kind IS DISTINCT FROM p_operation_kind
+       OR v_row.request_digest IS DISTINCT FROM p_request_digest
+       OR v_row.actor_grant_id IS NOT NULL THEN
+      RAISE EXCEPTION 'notes idempotency key reused with different request'
+        USING ERRCODE = 'BZ339', HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
+    END IF;
+    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
+    RETURN jsonb_strip_nulls(jsonb_build_object(
+      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
+      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
+      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
+      'pageId', v_row.result_page_id
+    ));
+  END IF;
   v_role := public.notes_notebook_role(p_owner_user_id, v_row.result_notebook_id);
   IF v_role IS NULL OR (v_role <> 'owner' AND (
       v_role <> 'editor' OR v_row.operation_kind NOT IN ('page_save','attachment_add','attachment_remove')

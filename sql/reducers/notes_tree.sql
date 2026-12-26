@@ -134,6 +134,9 @@ BEGIN
     'containerKind', n.kind,
     'mailRefs', public.notes_page_mail_refs_json(p_user_id, p.id)
   ) || public.notes_permissions(p_user_id, n.id)
+    || CASE WHEN p.owner_user_id = p_user_id
+             AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
+            THEN public.notes_import_origin(p_user_id,p.id) ELSE '{}'::jsonb END
     INTO v_out
     FROM public.notes_pages p
     JOIN public.notes_sections s

@@ -49,7 +49,7 @@ fn every_registration_has_one_listener_and_owner() {
         (22, Root, LocalRust, 2),
         (22, Outer, LocalRust, 23),
         (22, Endpoint, LocalRust, 46),
-        (23, Nested(Notes), LocalRust, 29),
+        (23, Nested(Notes), LocalRust, 37),
     ] {
         let before = routes.len();
         routes.retain(|r| (r.family, r.scope, r.target) != (family, scope, target));
@@ -276,7 +276,23 @@ fn notes_routes_resolve_to_their_owner() {
             ),
             ("POST", "/notes/sections/{id}/pages-with-attachments"),
             ("GET", "/notes/notebooks"),
+            ("POST", "/notes/notebooks"),
+            ("PATCH", "/notes/notebooks/{id}"),
+            ("DELETE", "/notes/notebooks/{id}"),
+            ("POST", "/notes/notebooks/{id}/sections"),
+            ("GET", "/notes/notebooks/{id}/tree"),
+            ("PATCH", "/notes/sections/{id}"),
+            ("DELETE", "/notes/sections/{id}"),
+            ("POST", "/notes/sections/{id}/pages"),
             ("GET", "/notes/search"),
+            ("POST", "/notes/imports"),
+            ("GET", "/notes/imports"),
+            ("GET", "/notes/imports/{batchId}"),
+            ("POST", "/notes/imports/{batchId}/run"),
+            ("POST", "/notes/imports/{batchId}/cancel"),
+            ("GET", "/notes/imports/{batchId}/items"),
+            ("PATCH", "/notes/imports/{batchId}/items/{itemId}"),
+            ("POST", "/notes/imports/{batchId}/items/{itemId}/resolve"),
             ("GET", "/notes/quick"),
             ("POST", "/notes/quick"),
             ("POST", "/notes/quick/from-mail"),
@@ -284,6 +300,10 @@ fn notes_routes_resolve_to_their_owner() {
             ("POST", "/notes/{pageId}/mail-refs"),
             ("DELETE", "/notes/{pageId}/mail-refs/{refId}"),
             ("GET", "/notes/{pageId}"),
+            ("PATCH", "/notes/{pageId}"),
+            ("DELETE", "/notes/{pageId}"),
+            ("POST", "/notes/{pageId}/move"),
+            ("POST", "/notes/{pageId}/copy"),
         ],
     );
 }

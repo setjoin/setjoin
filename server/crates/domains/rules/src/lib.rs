@@ -1,6 +1,7 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
 pub mod authority;
+pub mod exchange_rule_migrator;
 pub mod health;
 pub mod hygiene;
 pub mod input;
@@ -19,6 +20,7 @@ macro_rules! encode_or_rollback {
 }
 
 pub mod templates;
+pub mod transport_actions;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};

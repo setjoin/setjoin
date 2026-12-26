@@ -16,12 +16,16 @@ pub mod mailbox_quota;
 pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;
+pub mod migration_shadow;
 pub mod oab_v4;
+pub mod oof_engine;
+pub mod permission_migrator;
 pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
-pub mod oof_engine;
 pub mod private_policy;
 pub mod sql;
+pub mod three_way_reconcile;
+pub mod write_fence;
 pub mod ziparchive;
 pub use sql::SQL_CONTRACTS;
 

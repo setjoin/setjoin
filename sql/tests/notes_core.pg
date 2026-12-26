@@ -978,8 +978,8 @@ UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
 -- final sanity: closed audit catalogue matches migration function
 SELECT is(
   array_length(notes_audit_actions(), 1),
-  22,
-  'closed audit action catalogue carries all 22 E03+E01+E04 events');
+  27,
+  'closed audit action catalogue carries all 27 E03+E01+E04+E02 events');
 
 SELECT * FROM finish();
 ROLLBACK;

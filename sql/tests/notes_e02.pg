@@ -1,0 +1,235 @@
+-- E02 (#1036). Synthetic Outlook records, rolled back with all fixtures.
+BEGIN;
+SELECT plan(70);
+SELECT mk_account('notesE02') AS mb \gset
+SELECT user_id AS u FROM mailboxes WHERE id = :mb \gset
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES (:u,'notes',true)
+ON CONFLICT (user_id,app) DO UPDATE SET enabled = true;
+SELECT set_config('app.current_user_id',:u::text,true);
+SELECT set_config('app.capture_notify','on',true);
+SELECT repeat('a',64) AS sha, gen_random_uuid() AS create_op, gen_random_uuid() AS run_op,
+       gen_random_uuid() AS correct_op, gen_random_uuid() AS resolve_op, gen_random_uuid() AS cancel_op \gset
+SELECT '{"sourceAccountKey":"private-account","sourceItemId":"private-item","title":"Private note",
+         "content":{"type":"doc","content":[]},"categories":[" Work ","work"],"color":"yellow",
+         "sourceCreatedAt":"2024-01-01T00:00:00Z","sourceModifiedAt":"2024-06-15T00:00:00Z"}'::jsonb AS rec \gset
+SELECT jsonb_build_object('targetMode','quick_notes','items',jsonb_build_array(
+  :'rec'::jsonb, :'rec'::jsonb || '{"sourceModifiedAt":"2025-01-01T00:00:00Z","categories":["Work"]}',
+  '{}'::jsonb, :'rec'::jsonb || '{"mailRefs":[]}', :'rec'::jsonb || '{"sourceModifiedAt":"2024-02-30T00:00:00Z"}'
+)) AS pkg \gset
+-- Reject unsupported input and preserve ordinary text comparisons. Zero file
+-- or HTML transports are admitted, even when a valid identity is present.
+SELECT ok((SELECT bool_and(notes_import_normalize(:'rec'::jsonb || extra)->>'reason'
+                          IS NOT DISTINCT FROM 'invalid_record')
+  FROM (VALUES ('{"ownerUserId":42}'::jsonb), ('{"html":"<b>note</b>"}'),
+    ('{"attachments":[{"filename":"note.txt"}]}'), ('{"attachmentIds":[]}'), ('{"path":"note.txt"}'),
+    ('{"content":{"type":"doc","content":[{"type":"attachment"}]}}'),
+    ('{"content":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"<b>note</b>"}]}]}}')
+  ) AS rejected(extra)), 'record identity, HTML, file paths and attachments are quarantined');
+SELECT is(notes_import_normalize(:'rec'::jsonb || '{"title":"1 < 2 and 3 > 2"}')->>'title',
+  '1 < 2 and 3 > 2','plain text operators are preserved');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,gen_random_uuid(),%L) $$,
+  :u,:'pkg'::jsonb || '{"ownerUserId":42}',:'sha',:'sha'),'BZ335',NULL,'request ownership cannot be supplied');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,'00000000-0000-0000-0000-000000000000',%L) $$,
+  :u,:'pkg',:'sha',:'sha'),'BZ335',NULL,'nil batch idempotency key refused');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"text":"\u0085"}') $$,'BZ335',NULL,'C1 controls denied');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"\u0085":1}') $$,'BZ335',NULL,'C1 control keys denied');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,jsonb_build_object('targetMode','quick_notes',
+  'items',jsonb_build_array(repeat('x',262145))),%L,gen_random_uuid(),%L) $$,
+  :u,:'sha',:'sha'),'BZ336',NULL,'individual staged record is capped');
+SELECT notes_import_batch_create(:u,:'pkg',:'sha',:'create_op',:'sha') AS created \gset
+SELECT :'created'::jsonb->>'batchId' AS batch \gset
+SELECT is(:'created'::jsonb->>'status','staged','package staged');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,repeat('b',64),%L,repeat('b',64)) $$,
+  :u,:'pkg',:'create_op'),'BZ339',NULL,'changed create digest conflicts with the original operation');
+SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :u),1::bigint,
+          'refused inputs and conflicting replay create no additional batch');
+SELECT throws_ok(format($$ SELECT notes_import_batch_run(%s,%L,1,51,gen_random_uuid(),%L) $$,:u,:'batch',:'sha'),
+                 'BZ335',NULL,'chunk cap enforced');
+SELECT notes_import_batch_run(:u,:'batch',1,50,:'run_op',:'sha') AS ran \gset
+SELECT ok(notes_import_batch_get(:u,:'batch') @> '{"status":"paused","importedCount":1,"duplicateCount":1,"invalidCount":3}',
+          'timestamp drift and normalized categories deduplicate, unresolved records pause');
+SELECT is((SELECT count(*) FROM notes_import_items WHERE batch_id = :'batch' AND raw_payload IS NULL),2::bigint,
+          'imported and duplicate payloads scrubbed');
+SELECT is((SELECT reason FROM notes_import_items WHERE batch_id = :'batch' AND ordinal = 4),
+          'mail_ref_forbidden','embedded mail reference rejected explicitly');
+SELECT is((SELECT reason FROM notes_import_items WHERE batch_id = :'batch' AND ordinal = 5),
+          'invalid_timestamp','invalid RFC 3339 calendar date quarantined');
+SELECT is(notes_import_items_list(:u,:'batch','invalid_record',1,NULL)->>'nextCursor','4','state-filtered ordinal cursor');
+SELECT is(notes_import_items_list(:u,:'batch','invalid_record',1,4)#>>'{items,0,ordinal}','5','cursor strictly advances');
+SELECT page_id AS page FROM notes_page_import_sources WHERE owner_user_id = :u \gset
+SELECT ok(notes_page_get(:u,:'page') ? 'importOrigin' AND notes_quick_list(:u)#>'{items,0,importOrigin}' IS NOT NULL,
+          'owner projections include import origin');
+SELECT ok(notes_page_get(:u,:'page')::text NOT LIKE '%private-account%','origin excludes account identity');
+SELECT id AS missing FROM notes_import_items WHERE batch_id = :'batch' AND state = 'missing_identity' \gset
+SELECT notes_import_item_correct(:u,:'batch',:'missing',2,:'rec',:'correct_op',:'sha') AS corrected \gset
+SELECT is(:'corrected'::jsonb->>'itemRevision','3','correction advances the item revision');
+SELECT is(notes_import_batch_get(:u,:'batch')->>'pendingCount','1','corrected record awaits run');
+SELECT notes_import_batch_run(:u,:'batch',3,50,gen_random_uuid(),:'sha') AS rerun \gset
+SELECT is(notes_import_batch_get(:u,:'batch')->>'duplicateCount','2','correction passed through normal dedup');
+SELECT notes_import_batch_cancel(:u,:'batch',4,:'cancel_op',:'sha') AS cancelled \gset
+SELECT is(notes_import_batch_get(:u,:'batch')->>'rawBytesTotal','0','terminal cancellation scrubs quarantined bytes');
+SELECT is(notes_import_batch_create(:u,:'pkg',:'sha',:'create_op',:'sha'),:'created'::jsonb,'create replay exact after cancellation');
+SELECT is(notes_import_batch_run(:u,:'batch',1,50,:'run_op',:'sha'),:'ran'::jsonb,'run replay preserves paused status');
+SELECT is(notes_import_item_correct(:u,:'batch',:'missing',2,:'rec',:'correct_op',:'sha'),:'corrected'::jsonb,'correction replay exact');
+SELECT is(notes_import_batch_cancel(:u,:'batch',4,:'cancel_op',:'sha'),:'cancelled'::jsonb,'cancel replay exact');
+SELECT throws_ok(format($$ SELECT notes_import_batch_cancel(%s,%L,4,%L,repeat('b',64)) $$,:u,:'batch',:'cancel_op'),
+                 'BZ339',NULL,'changed request cannot reuse receipt');
+
+-- A matching digest alone must not replay metadata for a different resource.
+SELECT throws_ok(format($$ SELECT notes_import_batch_run(%s,gen_random_uuid(),1,50,%L,%L) $$,
+  :u,:'run_op',:'sha'),'BZ339',NULL,'run replay is bound to batch ID');
+SELECT throws_ok(format($$ SELECT notes_import_batch_cancel(%s,gen_random_uuid(),4,%L,%L) $$,
+  :u,:'cancel_op',:'sha'),'BZ339',NULL,'cancel replay is bound to batch ID');
+SELECT throws_ok(format($$ SELECT notes_import_item_correct(%s,%L,gen_random_uuid(),2,%L,%L,%L) $$,
+  :u,:'batch',:'rec',:'correct_op',:'sha'),'BZ339',NULL,'correction replay is bound to item ID');
+SELECT throws_ok(format($$ SELECT notes_import_item_correct(%s,gen_random_uuid(),%L,2,%L,%L,%L) $$,
+  :u,:'missing',:'rec',:'correct_op',:'sha'),'BZ339',NULL,'correction replay is bound to batch ID');
+
+UPDATE notes_pages SET title = 'local', revision = revision + 1 WHERE owner_user_id = :u AND id = :'page';
+SELECT :'rec'::jsonb || '{"title":"changed","sourceCreatedAt":"2024-02-01T00:00:00Z","sourceModifiedAt":"2024-04-01T00:00:00Z"}' AS older \gset
+SELECT notes_import_batch_create(:u,jsonb_build_object('targetMode','quick_notes','items',
+  jsonb_build_array(:'older'::jsonb,:'older'::jsonb,:'older'::jsonb)),:'sha',gen_random_uuid(),:'sha')->>'batchId' AS conflicts \gset
+SELECT notes_import_batch_run(:u,:'conflicts',1,50,gen_random_uuid(),:'sha') AS conflict_result \gset
+SELECT id AS diff FROM notes_import_items WHERE batch_id = :'conflicts' AND ordinal = 1 \gset
+SELECT ok((SELECT diff_summary @> '{"temporalDirection":"older","locallyModified":true,"title":true}'
+             FROM notes_import_items WHERE id = :'diff'),'older changed record conflicts with local changes');
+SELECT throws_ok(format($$ SELECT notes_import_item_resolve(%s,%L,%L,2,'apply_update',1,gen_random_uuid(),%L) $$,
+  :u,:'conflicts',:'diff',:'sha'),'BZ337',NULL,'stale page revision refused');
+SELECT throws_ok(format($$ SELECT notes_import_item_resolve(%s,%L,%L,2,'apply_update',NULL,gen_random_uuid(),%L) $$,
+  :u,:'conflicts',:'diff',:'sha'),'BZ337',NULL,'missing page revision refused');
+SELECT notes_import_item_resolve(:u,:'conflicts',:'diff',2,'save_as_copy',NULL,:'resolve_op',:'sha') AS copied \gset
+SELECT throws_ok(format($$ SELECT notes_import_item_resolve(%s,%L,gen_random_uuid(),2,'save_as_copy',NULL,%L,%L) $$,
+  :u,:'conflicts',:'resolve_op',:'sha'),'BZ339',NULL,'resolution replay is bound to item ID');
+SELECT ok(EXISTS (SELECT FROM notes_pages p WHERE p.id = (:'copied'::jsonb->>'pageId')::uuid
+  AND p.copied_from_page_id = :'page' AND p.title = 'changed' AND p.revision = 1
+  AND NOT EXISTS (SELECT FROM notes_page_import_sources WHERE page_id = p.id)
+  AND NOT EXISTS (SELECT FROM notes_page_email_refs WHERE page_id = p.id)), 'quick copy contains no source or mail links');
+SELECT notes_import_item_resolve(:u,:'conflicts',id,2,'keep_existing',NULL,gen_random_uuid(),:'sha') AS kept
+  FROM notes_import_items WHERE batch_id = :'conflicts' AND ordinal = 2 \gset
+SELECT notes_import_item_resolve(:u,:'conflicts',id,2,'apply_update',2,gen_random_uuid(),:'sha') AS applied
+  FROM notes_import_items WHERE batch_id = :'conflicts' AND ordinal = 3 \gset
+SELECT ok((SELECT last_imported_revision = 3 AND source_created_at = '2024-01-01T00:00:00Z'
+  FROM notes_page_import_sources WHERE page_id = :'page'),'apply bumps source revision and preserves creation timestamp');
+SELECT is(notes_page_get(:u,:'page')->>'title','changed','apply replaces page snapshot');
+SELECT ok((SELECT bool_and(raw_payload IS NULL AND NOT diff_summary ? 'locallyModified')
+  FROM notes_import_items WHERE batch_id = :'conflicts'),'all resolutions scrub payload and retain field flags only');
+SELECT is(notes_import_item_resolve(:u,:'conflicts',:'diff',2,'save_as_copy',NULL,:'resolve_op',:'sha'),
+          :'copied'::jsonb,'resolution replay exact after other updates');
+SELECT ok(NOT EXISTS (SELECT FROM notes_audit_log a WHERE actor_user_id = :u AND a::text ~ 'private-account|Private note|private-item')
+  AND NOT EXISTS (SELECT FROM notes_operation_receipts r WHERE owner_user_id = :u AND r::text ~ 'private-account|Private note|private-item')
+  AND NOT EXISTS (SELECT FROM _test_notify_log WHERE channel = 'notes:'||:u AND payload::text ~ 'private-account|Private note|private-item'),
+  'audit, receipts and notifications contain no source data');
+
+SELECT notes_import_batch_create(:u,jsonb_build_object('targetMode','quick_notes','items',
+  (SELECT jsonb_agg(:'older'::jsonb) FROM generate_series(1,51))),:'sha',gen_random_uuid(),:'sha')->>'batchId' AS chunk \gset
+SELECT gen_random_uuid() AS chunk_op \gset
+SELECT notes_import_batch_run(:u,:'chunk',1,50,:'chunk_op',:'sha') AS partial_run \gset
+SELECT ok(notes_import_batch_get(:u,:'chunk') @> '{"status":"running","pendingCount":1,"duplicateCount":50}',
+  'first chunk leaves exactly one pending');
+SELECT is(notes_import_batch_run(:u,:'chunk',2,1,gen_random_uuid(),:'sha')->>'status','completed','second chunk completes');
+SELECT is(notes_import_batch_run(:u,:'chunk',1,50,:'chunk_op',:'sha'),:'partial_run'::jsonb,'replay preserves running revision');
+
+SELECT notes_notebook_create(:u,'standard',gen_random_uuid(),:'sha')->>'id' AS nb \gset
+SELECT notes_section_create(:u,:'nb','temp',gen_random_uuid(),:'sha')->>'id' AS sec \gset
+SELECT notes_import_batch_create(:u,jsonb_build_object('targetMode','section','targetNotebookId',:'nb'::text,
+  'targetSectionId',:'sec'::text,'items',jsonb_build_array(:'rec'::jsonb)),:'sha',gen_random_uuid(),:'sha')->>'batchId' AS staged \gset
+SELECT notes_section_delete(:u,:'sec',gen_random_uuid(),:'sha') AS removed \gset
+SELECT throws_ok(format($$ SELECT notes_import_batch_run(%s,%L,1,1,gen_random_uuid(),%L) $$,:u,:'staged',:'sha'),
+  'BZ334',NULL,'deleted section cannot redirect to quick notes');
+SELECT notes_import_batch_create(:u,:'pkg',:'sha',gen_random_uuid(),:'sha')->>'batchId' AS paused \gset
+SELECT notes_import_batch_run(:u,:'paused',1,50,gen_random_uuid(),:'sha') AS paused_result \gset
+SELECT id AS stale FROM notes_import_items WHERE batch_id = :'paused' AND ordinal = 1 \gset
+UPDATE notes_import_batches SET updated_at = now() - interval '120 days' WHERE owner_user_id = :u;
+SELECT throws_ok('SELECT notes_prune_import_batches(0)','BZ040',NULL,'retention rejects invalid size');
+SELECT notes_prune_import_batches(5000) AS pruned \gset
+SELECT ok((SELECT last_import_batch_id IS NULL FROM notes_page_import_sources WHERE page_id = :'page'),
+          'dedup identity survives terminal batch pruning with a null batch link');
+SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :u),2::bigint,'staged and paused batches retained');
+SELECT is(notes_import_batch_run(:u,:'batch',1,50,:'run_op',:'sha'),:'ran'::jsonb,'receipt replay survives pruning');
+SELECT notes_page_delete(:u,:'page',gen_random_uuid(),:'sha') AS deleted \gset
+SELECT is((SELECT count(*) FROM notes_page_import_sources WHERE owner_user_id = :u),0::bigint,'delete cascades source');
+SELECT notes_import_batch_create(:u,:'pkg',:'sha',gen_random_uuid(),:'sha')->>'batchId' AS recreated \gset
+SELECT notes_import_batch_run(:u,:'recreated',1,50,gen_random_uuid(),:'sha') AS recreated_result \gset
+SELECT ok(EXISTS (SELECT FROM notes_page_import_sources WHERE owner_user_id = :u AND page_id <> :'page'),
+          'reimport after page deletion creates a new page');
+SELECT throws_ok(format($$ SELECT notes_import_item_resolve(%s,%L,%L,2,'apply_update',1,gen_random_uuid(),%L) $$,
+  :u,:'paused',:'stale',:'sha'),'BZ338',NULL,'old conflict cannot update reimported page at revision one');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"nested":["\u0001"]}') $$,'BZ335',NULL,'control characters denied');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"nested":[]}',16) $$,'BZ335',NULL,'depth 17 denied');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,jsonb_build_object('targetMode','quick_notes','items',
+  (SELECT jsonb_agg(repeat('a',250000)) FROM generate_series(1,9))),%L,gen_random_uuid(),%L) $$,:u,:'sha',:'sha'),
+  'BZ336',NULL,'combined staged bytes capped');
+SELECT notes_import_batch_create(:u,jsonb_build_object('targetMode','quick_notes','items',
+  (SELECT jsonb_agg(repeat('a',260000)) FROM generate_series(1,8)) || '[{}]'::jsonb),:'sha',gen_random_uuid(),:'sha')->>'batchId' AS full_batch \gset
+SELECT notes_import_batch_run(:u,:'full_batch',1,50,gen_random_uuid(),:'sha') AS full_result \gset
+SELECT id AS small_item FROM notes_import_items WHERE batch_id = :'full_batch' AND ordinal = 9 \gset
+SELECT throws_ok(format($$ SELECT notes_import_item_correct(%s,%L,%L,2,jsonb_build_object('title',repeat('x',30000)),
+  gen_random_uuid(),%L) $$,:u,:'full_batch',:'small_item',:'sha'),'BZ336',NULL,'correction cannot inflate cumulative bytes');
+
+-- V018 access to a page is independent of V021 access to its source.
+SELECT mk_account('notesE02Editor') AS editor_mb \gset
+SELECT user_id AS editor FROM mailboxes WHERE id = :editor_mb \gset
+INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES (:editor,'notes',true)
+ON CONFLICT (user_id,app) DO UPDATE SET enabled = true;
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT notes_shared_notebook_create(:u,'Shared import',gen_random_uuid(),:'sha')->>'id' AS shared_nb \gset
+SELECT notes_section_create(:u,:'shared_nb','Shared section',gen_random_uuid(),:'sha')->>'id' AS shared_sec \gset
+SELECT notes_member_set(:u,:'shared_nb',:editor,'editor',true,0,gen_random_uuid(),:'sha') AS granted \gset
+SELECT jsonb_build_object('targetMode','section','targetNotebookId',:'shared_nb'::text,
+  'targetSectionId',:'shared_sec'::text,'items',jsonb_build_array(:'rec'::jsonb ||
+  '{"sourceItemId":"shared-import"}')) AS shared_pkg \gset
+SELECT notes_import_batch_create(:u,:'shared_pkg',:'sha',gen_random_uuid(),:'sha')->>'batchId' AS shared_batch \gset
+SELECT notes_import_batch_run(:u,:'shared_batch',1,50,gen_random_uuid(),:'sha') AS shared_run \gset
+SELECT page_id AS shared_page FROM notes_import_items WHERE batch_id = :'shared_batch' AND owner_user_id = :u \gset
+SELECT ok(notes_page_get(:u,:'shared_page') ?& ARRAY['importOrigin','createdBy','permissions'],
+          'owner sees provenance alongside shared-page authorship and permissions');
+
+-- The same identity was reimported in Quick Notes. Copy its changed snapshot
+-- into a shared section without exposing a private page ID to that notebook.
+SELECT gen_random_uuid() AS copy_op \gset
+SELECT notes_import_batch_create(:u, jsonb_set(:'shared_pkg'::jsonb, '{items}', jsonb_build_array(:'older'::jsonb)),
+  :'sha',gen_random_uuid(),:'sha')->>'batchId' AS cross_batch \gset
+SELECT notes_import_batch_run(:u,:'cross_batch',1,50,gen_random_uuid(),:'sha') AS cross_run \gset
+SELECT id AS cross_item FROM notes_import_items
+ WHERE owner_user_id = :u AND batch_id = :'cross_batch' AND state = 'conflict_diff' \gset
+SELECT notes_import_item_resolve(:u,:'cross_batch',:'cross_item',2,'save_as_copy',NULL,:'copy_op',:'sha') AS cross_copy \gset
+SELECT ok(EXISTS (SELECT 1 FROM notes_pages p
+  WHERE p.id = (:'cross_copy'::jsonb->>'pageId')::uuid AND p.owner_user_id = :u
+    AND p.notebook_id = :'shared_nb' AND p.section_id = :'shared_sec'
+    AND p.copied_from_page_id IS NULL AND p.title = 'changed' AND p.revision = 1
+    AND NOT EXISTS (SELECT 1 FROM notes_page_import_sources s WHERE s.page_id = p.id)),
+  'cross-notebook copy into shared section omits source ID and import identity');
+SELECT is(notes_import_item_resolve(:u,:'cross_batch',:'cross_item',2,'save_as_copy',NULL,:'copy_op',:'sha'),
+  :'cross_copy'::jsonb,'cross-notebook resolution replays the committed copy');
+SELECT set_config('app.current_user_id', :editor::text, true), set_config('app.current_mailbox_id', :editor_mb::text, true);
+SELECT ok(notes_page_get(:editor,:'shared_page') @> '{"role":"editor","permissions":{"canEdit":true}}'
+          AND NOT (notes_page_get(:editor,:'shared_page') ? 'importOrigin'),
+          'editor can edit the shared page without viewing source metadata');
+SELECT throws_ok(format($$ SELECT notes_import_batch_get(%s,%L) $$,:editor,:'shared_batch'),
+          'BZ334',NULL,'shared editor cannot read the owner import batch');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,gen_random_uuid(),%L) $$,
+          :editor,:'shared_pkg',:'sha',:'sha'),'BZ334',NULL,'shared editor cannot import into the owner section');
+
+SELECT throws_ok(format('SELECT notes_import_batch_get(%s,%L)',:u,:'shared_batch'),
+    '42501',NULL,'batch detail rejects actor mismatch before lookup');
+SELECT throws_ok(format('SELECT notes_import_batches_list(%s)',:u),
+    '42501',NULL,'batch list rejects actor mismatch before pagination');
+
+-- Account erasure must clear live imports as well as retained source identities.
+SELECT set_config('app.current_user_id', :u::text, true), set_config('app.current_mailbox_id', :mb::text, true);
+SELECT ok(EXISTS (SELECT 1 FROM notes_import_batches WHERE owner_user_id = :u)
+      AND EXISTS (SELECT 1 FROM notes_import_items WHERE owner_user_id = :u AND raw_payload IS NOT NULL)
+      AND EXISTS (SELECT 1 FROM notes_page_import_sources WHERE owner_user_id = :u),
+    'erasure fixture includes batches, recoverable payloads and permanent source identities');
+SELECT lives_ok(format('SELECT notes_purge_user(%s)',:u),'worker purges populated import owner');
+SELECT ok(NOT EXISTS (SELECT 1 FROM notes_import_batches WHERE owner_user_id = :u)
+      AND NOT EXISTS (SELECT 1 FROM notes_import_items WHERE owner_user_id = :u)
+      AND NOT EXISTS (SELECT 1 FROM notes_page_import_sources WHERE owner_user_id = :u),
+    'purge clears all three import tables for the user');
+DELETE FROM mailboxes WHERE id = :mb AND user_id = :u;
+SELECT lives_ok(format('DELETE FROM users WHERE id = %s',:u),'user deletion succeeds after import purge');
+SELECT ok(NOT EXISTS (SELECT 1 FROM users WHERE id = :u),'import owner is erased');
+
+SELECT * FROM finish();
+ROLLBACK;

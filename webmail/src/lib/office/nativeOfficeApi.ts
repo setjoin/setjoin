@@ -35,9 +35,9 @@ export interface OfficePdf extends OfficeFile {
 	readonly pdfBase64: string;
 }
 
-type OpenVersion = Omit<OfficeVersion, 'versionToken'>;
-type Workbook = OfficeVersion & { readonly family: 'xlsx' };
-type Platform = OfficeChoicesResult['platform'];
+export type OpenVersion = Omit<OfficeVersion, 'versionToken'>;
+export type Workbook = OfficeVersion & { readonly family: 'xlsx' };
+export type Platform = OfficeChoicesResult['platform'];
 
 export type OfficeRefusal = 'invalid-input' | 'invalid-response' | 'aborted' | 'revoked'
 	| 'conflict' | 'problem' | 'transport';
@@ -54,16 +54,17 @@ export class OfficeApiError extends Error {
 
 // Provisional native POSTs pending publication in the generated edge contract.
 // Keep their types local and decode every response from unknown.
-type NativePost<T> = {
+const saveStatuses = [200, 201] as const;
+type NativePost<T, Status extends number = 200> = {
 	post: {
 		parameters: { path: { id: number } };
 		requestBody: { content: { 'application/json': Omit<T, 'nodeId'> } };
-		responses: { 200: { content: { 'application/json': unknown } } };
+		responses: Record<Status, { content: { 'application/json': unknown } }>;
 	};
 };
 type NativePaths = {
 	'/api/drive/files/{id}/office/native/open': NativePost<OpenVersion>;
-	'/api/drive/files/{id}/office/native/versions': NativePost<OfficeSave>;
+	'/api/drive/files/{id}/office/native/versions': NativePost<OfficeSave, typeof saveStatuses[number]>;
 	'/api/drive/files/{id}/office/native/recalculate': NativePost<Workbook>;
 	'/api/drive/files/{id}/office/native/export/pdf': NativePost<OfficeVersion>;
 };
@@ -136,7 +137,7 @@ async function request<T>(
 	signal: AbortSignal,
 	send: (current: AbortSignal) => Promise<EdgeResult>,
 	decode: (data: unknown) => T,
-	expectedStatus: 200 | 204 = 200,
+	expectedStatuses: readonly number[] = [200],
 ): Promise<T> {
 	if (!(signal instanceof AbortSignal)) invalid();
 	const login = mailLoginSignal();
@@ -150,7 +151,7 @@ async function request<T>(
 		const { data, error, response } = await send(current.signal);
 		current.signal.throwIfAborted();
 		if (!response.ok || error !== undefined) throw problemFromPayload(error, response);
-		if (response.redirected || response.status !== expectedStatus) malformed();
+		if (response.redirected || !expectedStatuses.includes(response.status)) malformed();
 		if (record(data)) {
 			if (data.revoked === true) throw new OfficeApiError('revoked');
 			if (data.conflict === true) throw new OfficeApiError('conflict');
@@ -206,7 +207,7 @@ export async function saveOfficeVersion(input: OfficeSave, signal: AbortSignal):
 			|| (result.overwritten !== undefined && result.overwritten !== false)
 			|| result.versionToken === versionToken) malformed();
 		return { nodeId, family, baseVersionId, versionId: result.versionId, versionToken: result.versionToken };
-	});
+	}, saveStatuses);
 }
 
 export async function recalculateWorkbook(input: Workbook, signal: AbortSignal): Promise<OfficeDocument> {
@@ -266,5 +267,5 @@ export async function releaseOfficeLock(input: OfficeFile, signal: AbortSignal):
 		params: { path: { id: nodeId } }, signal: current,
 	}), data => {
 		if (data !== undefined) malformed();
-	}, 204);
+	}, [204]);
 }
