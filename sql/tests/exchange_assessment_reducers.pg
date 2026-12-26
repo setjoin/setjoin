@@ -161,6 +161,7 @@ UPDATE exchange_registry_snapshots SET projection=jsonb_set(projection,'{capabil
   SELECT jsonb_agg(c) FROM jsonb_array_elements(projection->'capabilities') c
   WHERE c->>'id'='EX-ROOM-LISTS'
 )) WHERE registry_version=1;
+SELECT exchange_assessment_run_transition(98201,(SELECT id FROM exchange_assessment_runs ORDER BY id ASC LIMIT 1),3,'cancelled',NULL);
 SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),6,'processing',NULL);
 SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),7,'ready',NULL);
 WITH artifact AS (
