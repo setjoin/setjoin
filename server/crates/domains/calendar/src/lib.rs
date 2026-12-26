@@ -10,6 +10,7 @@
 pub mod booking_mail;
 pub mod booking_slots;
 pub mod carddav;
+pub mod contact_dedup;
 pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
