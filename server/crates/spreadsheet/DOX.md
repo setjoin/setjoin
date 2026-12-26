@@ -710,6 +710,73 @@ reopen and recalculation. Native Windows Excel LTSC 2024 parity remains
 pending, including fractional bounds, error codes, spill metadata and
 volatile recalculation. No cross-engine random stream identity is claimed.
 
+## Lookup and reference functions (X06, #1164)
+
+`src/functions_x06.rs` owns the following synthetic worksheet profile.
+`tests/x06_lookup.rs` compares exact types, numbers, text, error literals and
+spill coordinates on fresh calculation, altered XLSX formula caches, source
+edits, incremental and full calculation, and save/reopen. The numeric samples
+use exactly representable integers. Run `cargo test --locked --offline -p
+setjoin-spreadsheet --test x06_lookup` from `server/`. Windows Excel LTSC
+2024 comparison remains pending.
+
+| Function | Result and boundary |
+| --- | --- |
+| GETPIVOTDATA | C06 measure or aggregate error at the visible grid intersection. Missing, ambiguous or stale data gives `#REF!`. |
+| HLOOKUP | First row keys, one-based result row. An excessive row gives `#REF!`. |
+| VLOOKUP | First column keys, one-based result column. A nonpositive column gives `#VALUE!`. |
+| LOOKUP | Approximate vector or last row/column result. Incompatible vectors give `#N/A`. |
+| MATCH | One-based position, exact or sorted ascending/descending approximation. A miss gives `#N/A`. |
+| XMATCH | One-based position. Invalid search modes give `#VALUE!`. |
+| XLOOKUP | Selected value, row or column. Only a miss selects the optional fallback. |
+| ADDRESS | A1 or R1C1 text with four anchor styles and sheet quoting. Invalid coordinates give `#VALUE!`. |
+| AREAS | Reference count for a single reference or parenthesized union of up to 255 areas. |
+| ROW | First row of a reference or caller row. |
+| COLUMN | First column of a reference or caller column. |
+| ROWS | Height of a reference or rectangular array, including whole columns. |
+| COLUMNS | Width of a reference or rectangular array, including whole rows. |
+| CHOOSE | Selected argument only. Index outside the candidates gives `#VALUE!`. |
+| FORMULATEXT | Stored top-left formula prefixed by `=`. Other cells give `#N/A`. |
+| HYPERLINK | Display value only for HTTP(S), mailto or local fragment targets. Other schemes give `#VALUE!`. No execution, network request or link relationship. |
+| INDEX | One-based element or area. Zero preserves an axis. Out-of-range coordinates give `#REF!`. |
+| INDIRECT | Single internal A1 reference, direct reference name or absolute/relative R1C1 cell rectangle. Invalid or external text gives `#REF!`. |
+| OFFSET | Shifted reference. Nonpositive dimensions give `#VALUE!` and grid overflow gives `#REF!`. |
+
+Long linear searches for nonblank keys visit explicit key positions and
+intersecting live spills on the referenced sheet. Positions retain their
+original offsets across gaps. A blank key matches the first real blank in
+the scan direction. Zero, empty text and FALSE are distinct from blanks.
+Searches skip ordinary errors in key vectors, including computed arrays.
+Errors in the requested key or the selected result still propagate.
+Classic approximate lookups select the last matching duplicate. XLOOKUP and
+XMATCH support exact, next smaller, next larger and wildcard modes (`*`,
+`?`, `~` escape). Binary searches require sorted keys in the requested
+direction, allow trailing blanks and can return any equal probe. Scans,
+wildcard retries and cell reads consume the C02 budget.
+
+`recalc.rs` tracks computed addresses and pivot reads through the parsed
+expressions and expanded names. Incremental runs seed those formulas and
+their dependents even without a cell edit. Literal A1 targets enter the
+graph during parsing. Direct geometry arguments, including qualified areas,
+retain sheet validation without creating value dependencies.
+
+When a computed address is active, the scheduler runs ready static formulas
+first and retains all non-cycle formula results under the cache byte budget.
+This includes final spill errors and clean results from a previous valid
+calculation. A consumer that reads an unpublished formula waits for its
+producer and retries under the remaining per-cell and run budgets. No recursive target evaluation
+is needed. Dynamic chains over `MAX_FORMULA_DEPTH` fail the run atomically.
+Unresolved cycles and their dependents give `#VALUE!` and appear in
+`cycle_cells`. For spill children of other computed-address formulas, use
+explicit references so C04 can order those anchors.
+
+Refresh the pivot and then recalculate its consumers. GETPIVOTDATA locates
+the report by its worksheet rectangle and reads only `current().grid`.
+Measure names and C06 aggregate captions are accepted. Field/item pairs
+select row and column prefixes in any order. Page filters already constrain
+the grid. Unsupported selectors and missing intersections give `#REF!`.
+Imported previews and previous revisions are never lookup inputs.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

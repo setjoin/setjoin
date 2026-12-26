@@ -47,6 +47,8 @@
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system. Linked pivots refresh with charts.
 //! See [`pivot`] for the public model.
+//! Lookup and reference formulas use the in-memory workbook only. Hyperlinks
+//! return display values and GETPIVOTDATA requires a current pivot snapshot.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or

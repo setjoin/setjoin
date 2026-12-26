@@ -35,6 +35,8 @@ use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 pub(crate) mod random_seq;
 use random_seq::{Generator, RandomStream};
+#[path = "functions_x06.rs"]
+pub(crate) mod functions_x06;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -485,7 +487,7 @@ impl<'a> Parser<'a> {
         match character {
             '(' => {
                 self.pos += 1;
-                let inner = self.parse_comparison()?;
+                let inner = functions_x06::parenthesized(self)?;
                 self.skip_whitespace();
                 if self.peek() != Some(')') {
                     return Err("missing closing parenthesis".to_owned());
@@ -682,7 +684,7 @@ impl<'a> Parser<'a> {
         if name.eq_ignore_ascii_case("SUMIF") {
             functions_x01::align_sum_range(&mut args);
         }
-        Ok(Expr::Call { name, args })
+        Ok(functions_x06::bind_call(name, args))
     }
 
     fn parse_reference_or_name(&mut self, run_end: usize) -> std::result::Result<Expr, String> {
@@ -1103,6 +1105,9 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
     pub(crate) sample: Option<crate::calc_mode::Sample>,
+    /// First unpublished dynamic target. The scheduler retries after it runs.
+    pub(crate) pending_target: Option<(usize, CellAddr)>,
+    pub(crate) dynamic_depth: usize,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1122,6 +1127,8 @@ impl EvalBudget {
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
             sample: None,
+            pending_target: None,
+            dynamic_depth: 0,
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -1131,6 +1138,13 @@ impl EvalBudget {
 
     pub(crate) fn remaining(&self) -> usize {
         self.remaining
+    }
+
+    /// A suspended cell keeps its own remaining allowances. Other cells may
+    /// have consumed some of the run budget since the previous attempt.
+    pub(crate) fn restrict_to_run(&mut self, work: usize, elements: usize) {
+        self.remaining = self.remaining.min(work);
+        self.value_elements_remaining = self.value_elements_remaining.min(elements);
     }
 
     pub(crate) fn remaining_value_elements(&self) -> usize {
@@ -1202,6 +1216,7 @@ pub(crate) struct EvalContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
+    dynamic_depths: Option<&'a BTreeMap<(usize, CellAddr), usize>>,
     /// Active live spill ranges for resolving `A1#` references and range reads.
     spill_ranges: &'a BTreeMap<(usize, CellAddr), SpillRange>,
     /// Active blocked spill diagnostics so `A1#` propagates `#SPILL!` only
@@ -1673,7 +1688,7 @@ fn evaluate_reference(
         let Some(address) = CellAddr::new(row_start, column_start).ok() else {
             return Value::error(ERR_REF);
         };
-        let value = read_cell_value(workbook, overlay, target_sheet, address);
+        let value = functions_x06::read(ctx, target_sheet, address);
         let cost = value_work_units(&value);
         if !ctx.charge(cost) {
             return Value::error(ERR_VALUE);
@@ -1723,7 +1738,7 @@ fn evaluate_reference(
                 if !ctx.charge_range_elements(1) {
                     return Value::error(ERR_VALUE);
                 }
-                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let value = functions_x06::read(ctx, target_sheet, address);
                 let cost = value_work_units(&value);
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
@@ -1745,7 +1760,7 @@ fn evaluate_reference(
                 if !ctx.charge_range_elements(1) {
                     return Value::error(ERR_VALUE);
                 }
-                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let value = functions_x06::read(ctx, target_sheet, address);
                 let cost = value_work_units(&value);
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
@@ -1857,7 +1872,7 @@ fn materialize_origin_dense(
                 values.push(Value::error(ERR_REF));
                 continue;
             };
-            let cell_val = read_cell_value(ctx.workbook, ctx.overlay, origin.sheet, address);
+            let cell_val = functions_x06::read(ctx, origin.sheet, address);
             if contains_cycle_error(&cell_val) {
                 return Err(Value::error(ERR_CYCLE));
             }
@@ -2251,6 +2266,9 @@ fn evaluate_call(
         return Value::error(ERR_VALUE);
     }
     let upper = name.to_ascii_uppercase();
+    if let Some(value) = functions_x06::evaluate(&upper, args, sheet_index, ctx, depth) {
+        return value;
+    }
     match upper.as_str() {
         "IF" => {
             if args.len() != 2 && args.len() != 3 {
@@ -3005,6 +3023,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
         workbook,
         names,
         overlay,
+        dynamic_depths: None,
         spill_ranges: &empty_spills,
         blocked_spills: &empty_blocked,
         current_cell: None,
@@ -3030,17 +3049,20 @@ pub(crate) fn evaluate_for_spill_with_budget(
     workbook: &Workbook,
     names: &ParsedNames,
     overlay: &ResultOverlay,
+    dynamic_depths: Option<&BTreeMap<(usize, CellAddr), usize>>,
     spill: &SpillState,
     run_seed: u64,
     budget: &mut EvalBudget,
 ) -> EvalOutput {
     let sheet_index = location.sheet_index;
     let anchor = location.address;
+    budget.dynamic_depth = usize::from(dynamic_depths.is_some());
     let mut ctx = EvalContext {
         random: RandomStream::for_cell(run_seed, location),
         workbook,
         names,
         overlay,
+        dynamic_depths,
         spill_ranges: &spill.ranges,
         blocked_spills: &spill.blocked,
         current_cell: Some((sheet_index, anchor)),
@@ -3213,6 +3235,7 @@ pub(crate) fn evaluate_formula_text(
         workbook: wb,
         names: &names,
         overlay: &overlay,
+        dynamic_depths: None,
         spill_ranges: &wb.calc.spill.ranges,
         blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),
@@ -3263,6 +3286,7 @@ pub(crate) fn evaluate_list_source(
         workbook: wb,
         names: &names,
         overlay: &overlay,
+        dynamic_depths: None,
         spill_ranges: &wb.calc.spill.ranges,
         blocked_spills: &wb.calc.spill.blocked,
         current_cell: current_cell.map(|addr| (sheet_index, addr)),
