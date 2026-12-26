@@ -1,5 +1,6 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
+pub mod attachment_ext_block_guard;
 pub mod attachment_sandbox_gate;
 pub mod authority;
 pub mod connector_tls_pin_guard;
