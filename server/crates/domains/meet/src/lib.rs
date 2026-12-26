@@ -5,6 +5,7 @@
 pub mod http;
 pub mod livekit;
 pub mod rtc;
+pub mod rtc_session_policy;
 pub mod sql;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
