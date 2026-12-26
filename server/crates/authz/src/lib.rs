@@ -29,6 +29,7 @@ pub mod principals;
 pub mod profile_jwt;
 pub mod push;
 pub mod session_denylist;
+pub mod session_step_up_guard;
 pub mod signing_keys;
 pub mod token;
 
