@@ -88,7 +88,9 @@ function outcome(value: boolean | undefined): Check {
 }
 
 function match(actual: string, expected: string): Check {
-	return actual && expected ? outcome(actual === expected) : 'pending';
+	if (typeof actual !== 'string' || typeof expected !== 'string') return 'pending';
+	if (!actual.trim() || !expected.trim()) return 'pending';
+	return outcome(actual === expected);
 }
 
 function checkTarget(target: ClassicTarget): Check {
