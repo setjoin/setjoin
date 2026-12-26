@@ -156,9 +156,11 @@
 		};
 	});
 
-	// A replacement snapshot owns fresh feedback, even if an old callback settles later.
+	// Replacing the snapshot or either callback isolates feedback from earlier requests.
 	const feedback = $derived.by(() => {
 		void view;
+		void onSelect;
+		void onRetry;
 		const state = $state({ pending: false, failed: false });
 		return state;
 	});

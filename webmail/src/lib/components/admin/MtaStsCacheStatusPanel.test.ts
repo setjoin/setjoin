@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, { type MtaStsCacheEntry } from './MtaStsCacheStatusPanel.svelte';
+import source from './MtaStsCacheStatusPanel.svelte?raw';
 
 const now = Date.UTC(2026, 1, 1);
 const entry: MtaStsCacheEntry = {
@@ -126,6 +127,19 @@ describe('MTA-STS cache snapshots', () => {
 });
 
 describe('Cache refresh', () => {
+	it('overrides shared Button sizing and focus styles for the refresh action', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const selector = '.sts-cache header :global(button.sj-btn)';
+		const rule = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === selector);
+		expect(rule?.style.height).toBe('auto');
+		expect(rule?.style.paddingBlock).toBe('var(--space-1)');
+		expect(rule?.style.whiteSpace).toBe('normal');
+		expect(source.match(/\.sts-cache header :global\(button\.sj-btn:focus-visible\)/g)).toHaveLength(2);
+		expect(source).toContain('.sts-cache header :global(button.sj-btn:disabled)');
+	});
+
 	it('focuses the persistent status before disabling, blocks duplicate requests and permits retry', async () => {
 		const deferred = Promise.withResolvers<void>();
 		const onRefresh = vi.fn<() => Promise<void>>().mockReturnValueOnce(deferred.promise).mockResolvedValue(undefined);

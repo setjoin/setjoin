@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { fromStore, writable } from 'svelte/store';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import type { AvailabilityInterval } from '$lib/types/jmap';
@@ -187,6 +188,49 @@ describe('CalendarRoomConflictPanel', () => {
 		await tick();
 		expect(screen.getByRole('status')).toHaveTextContent(/unavailable/);
 		expect(screen.getByRole('status')).not.toHaveTextContent(/failed|private detail|wait/);
+	});
+
+	it('clears pending selection feedback when the callback is revoked without a new snapshot', async () => {
+		const request = Promise.withResolvers<void>();
+		// A full rerender also invalidates the snapshot. Change only the callback.
+		const select = fromStore(writable<(() => Promise<void>) | undefined>(() => request.promise));
+		render(CalendarRoomConflictPanel, { props: { conflicts, get onSelect() { return select.current; } } });
+		const status = screen.getByRole('status');
+		await fireEvent.click(screen.getByRole('button'));
+		expect(status).toHaveTextContent('Please wait…');
+		select.current = undefined;
+		await tick();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(status).not.toHaveTextContent('Please wait…');
+		request.reject(new Error('obsolete'));
+		await Promise.allSettled([request.promise]);
+		await tick();
+		expect(status).not.toHaveTextContent(/wait|failed/);
+	});
+
+	it('lets a replacement retry run immediately and ignores the previous rejection', async () => {
+		const previous = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		const { rerender } = render(CalendarRoomConflictPanel, { conflicts: null, onRetry: () => previous.promise });
+		const status = screen.getByRole('status');
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		await rerender({ onRetry: () => current.promise });
+		expect(button).toBeEnabled();
+		expect(status).not.toHaveTextContent('Please wait…');
+		await fireEvent.click(button);
+		previous.reject(new Error('obsolete'));
+		await Promise.allSettled([previous.promise]);
+		await tick();
+		expect(button).toBeDisabled();
+		expect(status).toHaveTextContent('Please wait…');
+		expect(status).not.toHaveTextContent('failed');
+		current.resolve();
+		await current.promise;
+		await tick();
+		expect(button).toBeEnabled();
+		expect(status).not.toHaveTextContent(/wait|failed/);
 	});
 
 	it('shows a generic failure without exposing callback details and allows retry', async () => {

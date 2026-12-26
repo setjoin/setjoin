@@ -136,7 +136,7 @@
 			</Button>
 		{/if}
 	</header>
-	<p id="{uid}-status" bind:this={status} role="status" tabindex="-1">
+	<p id="{uid}-status" bind:this={status} role="status" aria-atomic="true" tabindex="-1">
 		{#if rows === null}{text.unavailable}
 		{:else if request}{text[request.state]}
 		{:else if !rows.length}{text.empty}
@@ -203,10 +203,11 @@
 	h2, p { margin: 0; }
 	h2 { font-size: var(--text-xl); }
 	p, thead { color: var(--text-secondary); font-size: var(--text-sm); }
-	header :global(button) {
+	.sts-cache header :global(button.sj-btn) {
 		height: auto;
 		min-height: var(--control-height);
 		max-width: 100%;
+		padding-block: var(--space-1);
 		white-space: normal;
 	}
 	.sts-scroll { overflow-x: auto; }
@@ -240,25 +241,25 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		header :global(button) { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
+		.sts-cache header :global(button.sj-btn) { min-height: var(--touch-target-min); min-width: var(--touch-target-min); }
 	}
 
 	@media (forced-colors: none) {
-		p:focus, .sts-scroll:focus-visible, header :global(button:focus-visible) {
+		p:focus, .sts-scroll:focus-visible, .sts-cache header :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
 	}
 
 	@media (forced-colors: active) {
-		.sts-cache, [role="alert"], .sts-blocked, header :global(button) {
+		.sts-cache, [role="alert"], .sts-blocked, .sts-cache header :global(button.sj-btn) {
 			border: 1px solid ButtonBorder;
 			box-shadow: none;
 		}
 		p, thead, .sts-blocked { color: CanvasText; }
 		th, td { border-color: ButtonBorder; }
-		header :global(button:disabled) { color: GrayText; border-color: GrayText; }
-		p:focus, .sts-scroll:focus-visible, header :global(button:focus-visible) {
+		.sts-cache header :global(button.sj-btn:disabled) { color: GrayText; border-color: GrayText; }
+		p:focus, .sts-scroll:focus-visible, .sts-cache header :global(button.sj-btn:focus-visible) {
 			outline: 2px solid CanvasText;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;

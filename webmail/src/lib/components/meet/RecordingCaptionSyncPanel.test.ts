@@ -28,12 +28,16 @@ afterEach(() => {
 describe('Recording caption sync', () => {
 	it('allows equal starts and overlapping WebVTT cues in a read-only report', () => {
 		render(Panel, { props: { track } });
-		expect(screen.getByRole('region', { name: 'Caption sync' })).toBeVisible();
+		const panel = screen.getByRole('region', { name: 'Caption sync' });
+		expect(panel).toBeVisible();
 		const status = screen.getByRole('status');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		expect(status.querySelector('bdi, dl')).toBeNull();
 		expect(status).toHaveTextContent('Cue start times are in order.');
-		expect(status).toHaveTextContent(/Caption offset\s*0 ms/);
-		expect(status).toHaveTextContent(/WebVTT cues\s*3/);
-		expect(status).toHaveTextContent(/missing consent\s*0/);
+		const details = panel.querySelector('dl');
+		expect(details).toHaveTextContent(/Caption offset\s*0 ms/);
+		expect(details).toHaveTextContent(/WebVTT cues\s*3/);
+		expect(details).toHaveTextContent(/missing consent\s*0/);
 		expect(screen.queryByRole('button')).toBeNull();
 	});
 
@@ -44,8 +48,8 @@ describe('Recording caption sync', () => {
 		[101, '+101 ms', 'Captions appear too late.'],
 	] as const)('checks signed drift of %i ms against an inclusive tolerance', (driftMs, delta, warning) => {
 		const { status } = setup({ ...track, driftMs });
-		expect(status).toHaveTextContent(delta);
-		expect(status).toHaveTextContent('±100 ms');
+		expect(screen.getByText('Caption offset').nextElementSibling).toHaveTextContent(delta);
+		expect(screen.getByText('Allowed offset').nextElementSibling).toHaveTextContent('±100 ms');
 		if (warning) {
 			expect(status).toHaveTextContent(warning);
 			expect(screen.getByRole('button')).toHaveAccessibleDescription(/check the timing before playback/);
@@ -68,13 +72,13 @@ describe('Recording caption sync', () => {
 		const { status, container, onRecheck, rerender } = setup({ ...track, cues, consentGaps, driftMs: -150 });
 		expect(status).toHaveTextContent('Cue start times are out of order.');
 		expect(status).toHaveTextContent('Captions appear too early.');
-		expect(status).toHaveTextContent(/WebVTT cues\s*6/);
-		expect(status).toHaveTextContent(/missing consent\s*3/);
+		expect(container.querySelector('dl')).toHaveTextContent(/WebVTT cues\s*6/);
+		expect(container.querySelector('dl')).toHaveTextContent(/missing consent\s*3/);
 		await fireEvent.click(screen.getByRole('button'));
 		expect(onRecheck).toHaveBeenCalledExactlyOnceWith();
 		expect(container.innerHTML).not.toContain('withheld words');
 		await rerender({ track: { ...track, cues, consentGaps: [interval(0, 450)] } });
-		expect(status).toHaveTextContent(/missing consent\s*6/);
+		expect(container.querySelector('dl')).toHaveTextContent(/missing consent\s*6/);
 		expect(container.innerHTML).not.toContain('withheld words');
 		expect(readText).not.toHaveBeenCalled();
 	});
@@ -98,7 +102,7 @@ describe('Recording caption sync', () => {
 		await rerender({ track: null });
 		expect(screen.getByRole('status')).toBe(status);
 		expect(status).toHaveTextContent('Caption timing unavailable.');
-		expect(status).not.toHaveTextContent(/English|WebVTT|offset/);
+		expect(screen.getByRole('region')).not.toHaveTextContent(/English|WebVTT|offset/);
 		expect(screen.getByRole('heading')).toHaveFocus();
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(onRecheck).not.toHaveBeenCalled();
@@ -129,6 +133,7 @@ describe('Recording caption sync', () => {
 		]) {
 			await rerender({ track: { ...track, ...invalid } as unknown as RecordingCaptionTrack });
 			expect(status).toHaveTextContent(/^Caption timing unavailable\.$/);
+			expect(screen.getByRole('region').querySelector('bdi, dl')).toBeNull();
 			expect(screen.queryByRole('button')).toBeNull();
 		}
 		expect(onRecheck).not.toHaveBeenCalled();
@@ -139,14 +144,21 @@ describe('Recording caption sync', () => {
 		const request = Promise.withResolvers<void>();
 		onRecheck.mockReturnValueOnce(request.promise);
 		const button = screen.getByRole('button');
+		expect(button).toHaveAccessibleDescription('Cue start times are in order.');
 		button.focus();
 		await fireEvent.click(button);
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(/^Checking timing…$/);
+		expect(button).toHaveAccessibleDescription('Checking timing…');
+		expect(screen.getByText('WebVTT cues')).toBeVisible();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
 		expect(button).toHaveAttribute('aria-busy', 'true');
 		await fireEvent.click(button);
 		expect(onRecheck).toHaveBeenCalledOnce();
 		request.reject(new Error('withheld words'));
 		await screen.findByText('Timing check failed. Please try again.');
+		expect(status).toHaveTextContent('Timing check failed. Please try again.');
+		expect(status).not.toHaveTextContent('Checking timing…');
 		expect(document.body.innerHTML).not.toContain('withheld words');
 		expect(button).toHaveFocus();
 		await fireEvent.click(button);
@@ -162,8 +174,8 @@ describe('Recording caption sync', () => {
 		await rerender({ track: { ...track, label: 'French' } });
 		request.reject(new Error());
 		await tick();
-		expect(status).toHaveTextContent('French');
-		expect(status).not.toHaveTextContent('failed');
+		expect(screen.getByText('French')).toBeVisible();
+		expect(status).not.toHaveTextContent(/French|failed|Checking/);
 		expect(screen.getByRole('button')).toHaveAttribute('aria-busy', 'false');
 	});
 
@@ -175,13 +187,13 @@ describe('Recording caption sync', () => {
 		await tick();
 		expect(status).toHaveTextContent('Die Untertitel erscheinen zu spät.');
 		expect(status).toHaveTextContent('Bitte prüfen Sie');
-		expect(status).toHaveTextContent('+1.200 ms');
+		expect(screen.getByText('+1.200 ms')).toBeVisible();
 		expect(button).toHaveAccessibleName('Erneut prüfen');
 		setLocale('zh');
 		await tick();
 		expect(status).toHaveTextContent('字幕显示过晚。');
 		expect(status).toHaveTextContent('请您在播放前检查字幕时间。');
-		expect(status).toHaveTextContent('+1,200 ms');
+		expect(screen.getByText('+1,200 ms')).toBeVisible();
 		expect(button).toHaveAccessibleName('重新检查');
 		expect(button).toHaveFocus();
 	});
@@ -195,21 +207,29 @@ describe('Caption sync accessibility styles', () => {
 			rule instanceof CSSMediaRule && rule.conditionText === query)?.cssRules;
 		const style = (rules: CSSRuleList | undefined, selector: string) =>
 			Array.from(rules ?? []).find((rule): rule is CSSStyleRule =>
-				rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
-		const button = 'section :global(button)';
-		const focus = 'h2:focus-visible, section :global(button:focus-visible)';
+				rule instanceof CSSStyleRule && rule.selectorText.replace(/\s+/g, ' ') === selector)?.style;
+		const button = '.caption-sync :global(button.sj-btn)';
+		const focus = 'h2:focus-visible, .caption-sync :global(button.sj-btn:focus-visible)';
+		const disabled = ".caption-sync :global(button.sj-btn[aria-disabled='true'])";
+		const disabledHover = ".caption-sync :global(button.sj-btn[aria-disabled='true']:hover)";
+		const pending = `${disabled}, ${disabledHover}`;
 		expect(style(sheet.cssRules, button)?.height).toBe('auto');
 		expect(style(sheet.cssRules, button)?.whiteSpace).toBe('normal');
+		expect(style(sheet.cssRules, pending)?.background).toBe('var(--surface-sunken)');
+		expect(style(sheet.cssRules, pending)?.borderColor).toBe('var(--text-caption)');
 		const touch = style(media('(pointer: coarse), (max-width: 767px)'), button);
 		expect(touch?.minWidth).toBe('var(--touch-target-min)');
 		expect(touch?.minHeight).toBe('var(--touch-target-min)');
-		const normal = style(media('(forced-colors: none)'), focus);
+		const colors = media('(forced-colors: none)');
+		expect(style(colors, button)?.borderColor).toBe('var(--text-caption)');
+		const normal = style(colors, focus);
 		expect(normal?.outline).toBe('none');
 		expect(normal?.boxShadow).toBe('var(--focus-ring)');
 		const forced = media('(forced-colors: active)');
 		expect(style(forced, focus)?.boxShadow).toBe('none');
 		expect(style(forced, focus)?.outline).toMatch(/2px solid Highlight/i);
 		expect(style(forced, button)?.borderColor).toBe('buttonborder');
-		expect(style(forced, "section :global(button[aria-disabled='true'])")?.color).toBe('graytext');
+		expect(style(forced, pending)?.color).toBe('graytext');
+		expect(style(forced, pending)?.borderColor).toBe('graytext');
 	});
 });

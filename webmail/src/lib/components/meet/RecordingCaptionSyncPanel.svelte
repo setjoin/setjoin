@@ -146,12 +146,14 @@
 	}
 </script>
 
-<section aria-labelledby="{id}-title">
+<section class="caption-sync" aria-labelledby="{id}-title">
 	<h2 id="{id}-title" tabindex="-1" bind:this={heading}>{copy.title}</h2>
+	{#if report?.label}<bdi dir="auto">{report.label}</bdi>{/if}
 	<div role="status" aria-atomic="true" id="{id}-status">
-		{#if report}
+		{#if pending}
+			<p>{copy.checking}</p>
+		{:else if report}
 			{@const warning = !report.ordered || report.exceedsTolerance}
-			{#if report.label}<bdi dir="auto">{report.label}</bdi>{/if}
 			<div class="sync-outcome" class:sync-warning={warning}>
 				<Icon name={warning ? 'AlertTriangle' : 'CheckCircle2'} size={16} aria-hidden="true" />
 				<p>
@@ -162,17 +164,19 @@
 					{#if warning}{copy.review}{/if}
 				</p>
 			</div>
-			<dl>
-				<dt>{copy.drift}</dt><dd>{signed.format(report.driftMs)} ms</dd>
-				<dt>{copy.tolerance}</dt><dd>±{unsigned.format(report.driftToleranceMs)} ms</dd>
-				<dt>{copy.total}</dt><dd>{unsigned.format(report.total)}</dd>
-				<dt>{copy.redacted}</dt><dd>{unsigned.format(report.redacted)}</dd>
-			</dl>
 			{#if failed}<p>{copy.failed}</p>{/if}
 		{:else}
 			<p>{copy.unavailable}</p>
 		{/if}
 	</div>
+	{#if report}
+		<dl>
+			<dt>{copy.drift}</dt><dd>{signed.format(report.driftMs)} ms</dd>
+			<dt>{copy.tolerance}</dt><dd>±{unsigned.format(report.driftToleranceMs)} ms</dd>
+			<dt>{copy.total}</dt><dd>{unsigned.format(report.total)}</dd>
+			<dt>{copy.redacted}</dt><dd>{unsigned.format(report.redacted)}</dd>
+		</dl>
+	{/if}
 	{#if recheck}
 		<div bind:this={actions}>
 			<Button variant="secondary" aria-describedby="{id}-status" aria-busy={pending !== null}
@@ -220,7 +224,7 @@
 	}
 	dt { color: var(--text-secondary); }
 	dd { font-variant-numeric: tabular-nums; text-align: end; }
-	section :global(button) {
+	.caption-sync :global(button.sj-btn) {
 		min-height: var(--control-height);
 		max-width: 100%;
 		height: auto;
@@ -228,22 +232,24 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
-	section :global(button[aria-disabled='true']) {
+	.caption-sync :global(button.sj-btn[aria-disabled='true']),
+	.caption-sync :global(button.sj-btn[aria-disabled='true']:hover) {
 		cursor: not-allowed;
 		background: var(--surface-sunken);
+		border-color: var(--text-caption);
 		color: var(--text-secondary);
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		section :global(button) {
+		.caption-sync :global(button.sj-btn) {
 			min-height: var(--touch-target-min);
 			min-width: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: none) {
-		section :global(button) { border-color: var(--text-caption); }
-		h2:focus-visible, section :global(button:focus-visible) {
+		.caption-sync :global(button.sj-btn) { border-color: var(--text-caption); }
+		h2:focus-visible, .caption-sync :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -251,9 +257,14 @@
 
 	@media (forced-colors: active) {
 		section, dt, .sync-outcome { border-color: CanvasText; color: CanvasText; }
-		section :global(button) { border-color: ButtonBorder; box-shadow: none; }
-		section :global(button[aria-disabled='true']) { border-color: GrayText; color: GrayText; }
-		h2:focus-visible, section :global(button:focus-visible) {
+		.caption-sync :global(button.sj-btn) { border-color: ButtonBorder; box-shadow: none; }
+		.caption-sync :global(button.sj-btn[aria-disabled='true']),
+		.caption-sync :global(button.sj-btn[aria-disabled='true']:hover) {
+			background: ButtonFace;
+			border-color: GrayText;
+			color: GrayText;
+		}
+		h2:focus-visible, .caption-sync :global(button.sj-btn:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
