@@ -51,6 +51,8 @@
 //! See [`pivot`] for the public model.
 //! Lookup and reference formulas use the in-memory workbook only. Hyperlinks
 //! return display values and GETPIVOTDATA requires a current pivot snapshot.
+//! [`power_query`] previews and refreshes approved in-memory snapshots
+//! independently of XLSX loading and formula calculation.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -107,6 +109,7 @@ mod limits;
 mod model;
 mod names;
 pub mod pivot;
+pub mod power_query;
 pub mod print_pdf;
 mod recalc;
 mod spill;

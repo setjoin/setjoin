@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, X01–X29)
+# Spreadsheet engine (C01–C09, C11, X01–X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -701,7 +701,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 C04–C09 and X01–X29 suites under `tests/`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). C03 tests use synthetic fixed inputs and exact binary fractions for
+crate). The feature sections below describe additional integration suites.
+C03 tests use synthetic fixed inputs and exact binary fractions for
 the convergence boundary. They compare incremental, full and reopened runs,
 including a poisoned cache, budget failures and qualified XML attributes.
 The calculation mode unit tests cover format-dependent formulas, manual
@@ -2950,6 +2951,87 @@ strings. The evaluator checks input types without parsing or executing MDX.
 functions. It checks fresh evaluation, full and incremental replacement,
 dirty propagation after editing A1, saved error caches and reopen. Imported
 caches remain untrusted until recalculation under the usual C02 contract.
+
+## Controlled external data and Power Query preview (C11, #1134)
+
+`power_query::Query` is a standalone in-memory candidate. It never opens
+hosts or files, edits sheets, evaluates formulas or changes XLSX admission.
+Native connection parts and external links remain unsupported. The caller
+supplies a trusted `SnapshotProvider`, an independent `Policy` and Unix
+timestamps in seconds. `MemoryStore` holds synthetic snapshots or availability
+errors keyed by exact source. Providers must check credential availability
+on each request, including incremental refresh.
+
+### Preview and approval
+
+`Query::parse` accepts a closed UTF-8 text representation of M-style
+operations. Separate fields with one tab and records with LF. The records
+below appear in order. The final LF is optional.
+
+| Record | Fields after the record name |
+| --- | --- |
+| `Target` | Sheet name, inclusive A1 rectangle including the header row |
+| `Source` | `Csv`, `Web` or `OData`, HTTPS endpoint, credential owner label, privacy level, estimated row count |
+| `Column` | Unique case-sensitive name, `Text`, `Integer`, `Logical` or `Date` |
+| `Table.SelectColumns` | One or more distinct names in output order |
+| `Table.RenameColumns` | Existing name, new name |
+| `Table.TransformColumnTypes` | Name, type for validation or conversion to or from text |
+| `Table.SelectRows` | Name, `=`, `<` or `>`, literal of the current column type |
+| `Table.Sort` | Name, `Ascending` or `Descending` |
+| `Table.FirstN` | Nonnegative row count |
+
+Declare one target, then one or more sources, then their shared input
+schema. Transformations are optional and run in the specified order.
+Compilation resolves each column against the schema at that step.
+Unknown operations, dynamic expressions, invalid types and unsupported
+endpoint syntax fail before any lookup. Text literals are inert data.
+There is no general M interpreter. Only lowercase dotted ASCII hosts
+with optional simple paths are accepted. Ports, userinfo, URL escapes,
+traversal, query strings and fragments are refused.
+
+`definition()` retains the named instructions. `preview(policy)` returns
+sources, compiled steps, input and output schemas, destination, prior row
+count, last success, stale status and approval. Estimated rows sum the
+source estimates capped by row limits. Estimated cells include headers.
+An overflow warning leaves actual capacity enforcement to refresh.
+The default policy denies all sources. Approval binds source kind, exact
+endpoint, owner and privacy. Mixed levels and combinations involving
+`Private` or `None` warn and require explicit `allow_cross_boundary`.
+Homogeneous `Public` or `Organizational` inputs need only source approval.
+Every refresh checks the entire policy before the first provider call.
+Refusals leave data and status untouched.
+
+### Refresh and reopen
+
+- Full refresh requests complete snapshots. Incremental refresh supplies
+  the last successful revision per source. A provider may return a full
+  replacement or a newer revision with a matching base, a retained prefix
+  length and all replacement suffix rows. All sources are staged together.
+  The pipeline runs over the combined raw rows in declaration order. Sort
+  is stable, with ordinal text order, exact signed 64-bit integers,
+  `false` before `true` and validated Gregorian dates such as `2024-06-15`.
+- A successful refresh publishes the table, source revisions and timestamp
+  together. Offline, revoked, schema drift, invalid delta, conversion,
+  limit and target overflow failures retain the previous table and bases.
+  Inspect `preview(policy).stale` and
+  `Failure::recovery()` for the attempt time, reason and next action.
+- `to_bytes()` and `Query::reopen(bytes, policy)` round-trip the definition,
+  status and typed display result in a versioned C11 format. Reopen checks
+  approvals, shape, types and budgets. Saved output has no authenticity
+  guarantee. `Preview::reopened` identifies unconfirmed display data.
+  Raw input rows, approvals and revisions are omitted. The next refresh
+  requests full snapshots even in incremental mode.
+- Caps are 64 KiB per plan, 8 sources, 32 transforms, 64 columns, 10,000
+  combined rows and 4,096 UTF-8 bytes per field. Control characters in
+  fields are refused. The combined row budget is 4 MiB before filtering,
+  charging the larger of 32 bytes or text length plus two per value.
+  Restore also caps the entire input at 4 MiB plus 64 KiB and 128 bytes.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test c11_power_query`
+for synthetic preview, refusal, rollback, full versus incremental and reopen
+checks. Native Excel LTSC 2024 and isolated live datasource parity remain
+pending. No live connector, native Power Query package import, deployment
+or rollout is included.
 
 ## Unverified and next owners
 
