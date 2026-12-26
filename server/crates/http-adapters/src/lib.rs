@@ -70,6 +70,7 @@ pub mod mapi_emsmdb_adapter;
 pub mod mapi_http_handler;
 pub mod mapi_rop_table_adapter;
 pub mod meet;
+pub mod meet_pin_verifier;
 pub mod metrics;
 pub mod notes;
 pub mod notes_lock_verifier;
