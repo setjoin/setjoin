@@ -1825,6 +1825,8 @@ const en: Record<string, string> = {
   "shell.page.settings_templates": "Templates",
   "shell.page.admin_mam_device_details": "MAM device details",
   "shell.page.admin_exchange_migration": "Exchange migration",
+  "shell.page.drive_versions": "Drive version graph",
+  "shell.page.notes_imports": "Notes imports",
   "shell.page.admin_server_updates": "Server updates",
   "shell.page.admin_identity_audit": "Identity audit",
   "shell.page.admin_identity_conflicts": "Identity conflicts",

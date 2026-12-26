@@ -38,6 +38,8 @@ const labels = new Map<string, string>([
 	['/settings/storage', 'shell.page.settings_storage'],
 	['/settings/templates', 'shell.page.settings_templates'],
 	['/admin/exchange-migration', 'shell.page.admin_exchange_migration'],
+	['/drive/versions', 'shell.page.drive_versions'],
+	['/notes/imports', 'shell.page.notes_imports'],
 	['/admin/updates/server', 'shell.page.admin_server_updates'],
 	['/admin/identity/audit', 'shell.page.admin_identity_audit'],
 	['/admin/identity/conflicts', 'shell.page.admin_identity_conflicts'],

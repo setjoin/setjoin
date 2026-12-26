@@ -1833,6 +1833,8 @@ const de: Record<string, string> = {
   "shell.page.settings_templates": "Vorlagen",
   "shell.page.admin_mam_device_details": "MAM-Gerätedetails",
   "shell.page.admin_exchange_migration": "Exchange-Migration",
+  "shell.page.drive_versions": "Drive-Versionsgraph",
+  "shell.page.notes_imports": "Notizenimporte",
   "shell.page.admin_server_updates": "Server-Updates",
   "shell.page.admin_identity_audit": "Identitäts-Audit",
   "shell.page.admin_identity_conflicts": "Identitätskonflikte",

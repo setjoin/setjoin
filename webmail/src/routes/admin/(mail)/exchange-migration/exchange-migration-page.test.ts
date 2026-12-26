@@ -104,32 +104,77 @@ describe('Exchange migration admin page', () => {
 		expect(screen.getByText('Unassessed')).toBeVisible();
 		expect(screen.queryByText('native')).toBeNull();
 		expect(screen.queryByLabelText('Connector name')).toBeNull();
+		expect(screen.queryByText('Write fences')).toBeNull();
+		expect(screen.queryByText('Exchange mail policies')).toBeNull();
 	});
 
 	it('connects the tabs and panels, supports wrapping navigation and exposes no write actions', async () => {
 		await openPage();
 		const list = await screen.findByRole('tablist', { name: 'Exchange migration' });
-		expect(within(list).getAllByRole('tab')).toHaveLength(3);
+		const tabs = within(list).getAllByRole('tab');
+		expect(tabs).toHaveLength(5);
+		function expectActive(name: string) {
+			const selected = tab(name);
+			expect(selected).toHaveFocus();
+			expect(selected).toHaveAttribute('aria-controls', screen.getByRole('tabpanel', { name }).id);
+			for (const item of tabs) {
+				expect(item).toHaveAttribute('aria-selected', String(item === selected));
+				expect(item.tabIndex).toBe(item === selected ? 0 : -1);
+			}
+		}
 		expect(tab('Readiness')).toHaveAttribute('aria-selected', 'true');
 		expect(screen.getByRole('heading', { name: 'Exchange readiness' })).toBeVisible();
 		await fireEvent.keyDown(tab('Readiness'), { key: 'ArrowRight' });
-		expect(tab('Send connector')).toHaveFocus();
-		expect(tab('Send connector')).toHaveAttribute('aria-controls', screen.getByRole('tabpanel').id);
+		expectActive('Send connector');
 		expect(screen.getByLabelText('Connector name')).toBeDisabled();
 		expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
-		await fireEvent.keyDown(tab('Send connector'), { key: 'End' });
-		expect(tab('Migration batches')).toHaveFocus();
+		await fireEvent.keyDown(tab('Send connector'), { key: 'ArrowRight' });
+		expectActive('Migration batches');
 		expect(screen.getByRole('alert')).toHaveTextContent('Batch status and actions are unavailable here.');
 		expect(screen.getByRole('link')).toHaveAttribute('href', '/admin/migration');
 		expect(screen.queryByText('No migration batches yet.')).toBeNull();
-		await fireEvent.keyDown(tab('Migration batches'), { key: 'Home' });
+		await fireEvent.keyDown(tab('Migration batches'), { key: 'ArrowRight' });
+		expectActive('Cutover & Shadow');
+		await fireEvent.keyDown(tab('Cutover & Shadow'), { key: 'ArrowRight' });
+		expectActive('ABP & Connectors');
+		await fireEvent.keyDown(tab('ABP & Connectors'), { key: 'ArrowRight' });
+		expectActive('Readiness');
 		await fireEvent.keyDown(tab('Readiness'), { key: 'ArrowLeft' });
-		expect(tab('Migration batches')).toHaveFocus();
+		expectActive('ABP & Connectors');
+		await fireEvent.keyDown(tab('ABP & Connectors'), { key: 'Home' });
+		expectActive('Readiness');
+		await fireEvent.keyDown(tab('Readiness'), { key: 'End' });
+		expectActive('ABP & Connectors');
 		await fireEvent.click(tab('Send connector'));
 		expect(screen.getByRole('tabpanel', { name: 'Send connector' })).toBeVisible();
 		expect(request.mock.calls.map(([path, options]) => [path, options?.method ?? 'GET'])).toEqual([
 			['/admin/features', 'GET'], ['/admin/exchange-replacement/registry', 'GET']
 		]);
+	});
+
+	it('keeps cutover blocked and mailbox details hidden without live evidence', async () => {
+		await openPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Cutover & Shadow' }));
+		expect(screen.getByRole('tabpanel')).toHaveTextContent('Live migration data is unavailable.');
+		for (const label of ['Run', 'Authority epoch', 'Unexplained loss']) {
+			expect(screen.getByText(label).nextElementSibling).toHaveTextContent('Unknown');
+		}
+		expect(screen.getByRole('table', { name: 'Three-way reconciliation' }))
+			.toHaveTextContent('A complete reconciliation report is required.');
+		const fences = screen.getAllByRole('switch');
+		expect(fences).toHaveLength(5);
+		for (const fence of fences) {
+			expect(fence).toBeDisabled();
+			expect(fence).toHaveAccessibleDescription('Unknown');
+		}
+		expect(screen.getByRole('button', { name: 'Review cutover' })).toBeDisabled();
+		await fireEvent.click(tab('ABP & Connectors'));
+		const policies = within(screen.getByRole('tabpanel'));
+		expect(policies.getByText(/No ABP assigned/)).toBeVisible();
+		expect(policies.getByRole('status')).toHaveTextContent('No receive connector data available.');
+		expect(policies.getByText('Mailbox quota unavailable.')).toBeVisible();
+		expect(policies.queryByRole('button')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(2);
 	});
 
 	it('switches languages in place without reloading or changing the selected section', async () => {
@@ -149,6 +194,22 @@ describe('Exchange migration admin page', () => {
 		expect(tab('Migrationsbatches')).toHaveAttribute('aria-selected', 'true');
 		expect(screen.getByRole('alert')).toHaveAttribute('lang', 'de');
 		expect(screen.getByRole('alert')).toHaveTextContent('Batchstatus und Aktionen sind hier nicht verfügbar.');
+		expect(request).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['zh', '切换与影子同步', '写入隔离', 'ABP 与连接器', '接收连接器', '只读预览'],
+		['de', 'Umschaltung und Schattenbetrieb', 'Schreibsperren', 'ABP und Connectors', 'Empfangsconnectors', 'Schreibgeschützte Vorschau']
+	] as const)('localizes both read-only panels in %s', async (language, cutover, fences, abp, connectors, preview) => {
+		await openPage();
+		await fireEvent.click(await screen.findByRole('tab', { name: 'Cutover & Shadow' }));
+		setLocale(language);
+		await tick();
+		expect(screen.getByRole('tabpanel', { name: cutover })).toHaveTextContent(preview);
+		expect(screen.getByRole('heading', { name: fences }).closest('[lang]')).toHaveAttribute('lang', language);
+		await fireEvent.click(tab(abp));
+		expect(screen.getByRole('tabpanel', { name: abp })).toHaveTextContent(preview);
+		expect(screen.getByRole('heading', { name: connectors }).closest('[lang]')).toHaveAttribute('lang', language);
 		expect(request).toHaveBeenCalledTimes(2);
 	});
 
