@@ -41,6 +41,11 @@ fn complete_catalog_round_trips_direct_and_compatibility_forms() {
         *families.entry(item.family).or_insert(0) += 1;
         if item.is_default {
             assert!(defaults.insert(item.family));
+            match item.family {
+                "shred" => assert_eq!(item.variant_key, "strip-in"),
+                "warp" => assert_eq!(item.variant_key, "out"),
+                _ => {}
+            }
         }
         assert_eq!(item.family, item.effect.label());
         let transition = configured(item.effect).with_advance_on_click(false);
@@ -109,18 +114,61 @@ fn complete_catalog_round_trips_direct_and_compatibility_forms() {
 }
 
 #[test]
-fn omitted_parameters_aliases_and_inherited_namespaces() {
-    for item in complex_transition_variant_catalog()
-        .into_iter()
-        .filter(|v| v.is_default && v.namespace_uri == P14_NS)
-    {
-        let block = format!("<p:transition><{}/></p:transition>", item.ooxml_element);
+fn omitted_parameters_follow_ms_pptx_defaults() {
+    use ComplexTransition::*;
+    use SplitDirection::{In, Out};
+
+    // [MS-PPTX] CT_ShredTransition and CT_WarpTransition use opposite defaults.
+    for (xml, expected) in [
+        (
+            "<p14:shred/>",
+            Shred {
+                pattern: ShredPattern::Strip,
+                dir: In,
+            },
+        ),
+        (
+            r#"<p14:shred pattern="rectangle"/>"#,
+            Shred {
+                pattern: ShredPattern::Rectangle,
+                dir: In,
+            },
+        ),
+        ("<p14:warp/>", Warp { dir: Out }),
+        (
+            "<p14:ripple/>",
+            Ripple {
+                origin: RippleOrigin::Center,
+            },
+        ),
+        (
+            "<p14:vortex/>",
+            Vortex {
+                dir: CardinalDirection::Left,
+            },
+        ),
+        (
+            "<p14:glitter/>",
+            Glitter {
+                pattern: GlitterPattern::Diamond,
+                dir: CardinalDirection::Left,
+            },
+        ),
+        ("<p14:honeycomb/>", Honeycomb),
+        ("<p14:flash/>", Flash),
+    ] {
+        let block = format!("<p:transition>{xml}</p:transition>");
         let doc = editable(fixture(&block));
         assert_eq!(
             doc.slide_transition(ID).unwrap().unwrap().effect,
-            item.effect
+            TransitionEffect::Complex(expected),
+            "{xml}"
         );
     }
+}
+
+#[test]
+fn aliases_and_inherited_namespaces() {
     let transition = configured(TransitionEffect::Complex(ComplexTransition::FallOver));
     let alias = transition
         .to_alternate_content_xml()
@@ -201,7 +249,13 @@ fn unrecognized_variants_and_noncanonical_branches_block_group_pass_verbatim() {
         assert_eq!(doc.revision(), 0);
         doc.set_slide_hidden(ID, true).unwrap();
         let reopened = editable(doc.to_bytes().unwrap());
-        assert_eq!(reopened.snapshot().transition_inventory(), inventory);
+        let hidden = reopened.snapshot();
+        assert!(hidden.slides[0].hidden);
+        assert_eq!(hidden.transition_inventory(), inventory);
+        assert_eq!(
+            SlideshowDeck::from_snapshot(&hidden).transition_inventory(),
+            inventory
+        );
         assert!(
             String::from_utf8(entries_of(&reopened).remove(PART).unwrap())
                 .unwrap()
@@ -213,6 +267,10 @@ fn unrecognized_variants_and_noncanonical_branches_block_group_pass_verbatim() {
 #[test]
 fn inventory_tracks_multiple_slides_undo_and_explicit_replacement() {
     let mut doc = editable(fixture("<p:transition><p159:morph/></p:transition>"));
+    assert_eq!(
+        doc.snapshot().transition_inventory().gaps()[0].namespace_hints,
+        &[P159_NS]
+    );
     let copy = doc.duplicate_slide(ID).unwrap();
     let replacement = configured(TransitionEffect::Complex(ComplexTransition::Honeycomb));
     assert!(doc.set_slide_transition(ID, replacement.clone()).is_err());
@@ -405,7 +463,7 @@ fn directional_front_and_seeded_particle_coverage() {
                     assert_eq!(blue(x, y), origin == RippleOrigin::Corner(dir));
                 }
             }
-            ComplexTransition::Shred { dir, .. } => {
+            ComplexTransition::Shred { dir, .. } | ComplexTransition::Warp { dir } => {
                 assert_eq!(blue(W / 2, H / 2), dir == SplitDirection::Out);
                 assert_eq!(blue(0, H / 2), dir == SplitDirection::In);
             }

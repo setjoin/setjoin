@@ -205,7 +205,7 @@ impl ComplexTransition {
                     "rectangle" => ShredPattern::Rectangle,
                     _ => return None,
                 },
-                dir: SplitDirection::parse(dir.unwrap_or("out"))?,
+                dir: SplitDirection::parse(dir.unwrap_or("in"))?,
             }),
             (P14_NS, "glitter") if patterned() => Some(Self::Glitter {
                 pattern: match pattern.unwrap_or("diamond") {
@@ -280,7 +280,7 @@ pub fn complex_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
                 dir,
             },
             if outward { "strip-out" } else { "strip-in" },
-            outward,
+            dir == SplitDirection::In,
         );
         add(
             Shred {
