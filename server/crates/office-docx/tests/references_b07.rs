@@ -1,0 +1,476 @@
+//! Synthetic DOCX fixtures only. Native Word comparison remains separate.
+#![forbid(unsafe_code)]
+
+mod support;
+
+use setjoin_office_docx::references::{
+    CitationStyle::{Apa, Ieee, Mla},
+    NoteKind::{Endnote, Footnote},
+    ReferenceDocument as Doc, ReferenceError, Source,
+};
+use support::{package_with_body, package_with_parts, unzip, WML};
+
+const FOOT: &str = "word/footnotes.xml";
+const END: &str = "word/endnotes.xml";
+const STORE: &str = "customXml/item1.xml";
+const B: &str = "http://schemas.openxmlformats.org/officeDocument/2006/bibliography";
+const BODY: &str = r#"<w:p><w:r><w:t>first</w:t></w:r></w:p>
+<w:p><w:pPr><w:sectPr><w:pgNumType w:start="7"/></w:sectPr></w:pPr></w:p>
+<!--keep--><w:p><w:r><w:br w:type="page"/><w:t>second</w:t></w:r></w:p>
+<w:p/><w:sectPr/>"#;
+
+fn part(bytes: &[u8], name: &str) -> String {
+    String::from_utf8(unzip(bytes)[name].clone()).unwrap()
+}
+
+fn ids(bytes: &[u8], name: &str, element: &str) -> Vec<i32> {
+    let xml = part(bytes, name);
+    roxmltree::Document::parse(&xml)
+        .unwrap()
+        .descendants()
+        .filter(|n| n.has_tag_name((WML, element)))
+        .map(|n| n.attribute((WML, "id")).unwrap().parse().unwrap())
+        .collect()
+}
+
+fn source(id: &str, author: &str, title: &str) -> Source {
+    Source {
+        id: id.into(),
+        author: author.into(),
+        title: title.into(),
+        year: "2024".into(),
+    }
+}
+
+#[test]
+fn cross_page_and_section_move_reorders_both_kinds_and_deletion_cascades() {
+    let original = package_with_body(BODY);
+    let mut doc = Doc::open(&original).unwrap();
+    for (p, k, text) in [
+        (2, Footnote, "F2"),
+        (2, Endnote, "E2"),
+        (0, Endnote, "E1"),
+        (0, Footnote, "F1"),
+        (3, Footnote, "F3"),
+    ] {
+        doc.insert_note(p, k, text).unwrap();
+    }
+    doc.move_paragraph(2, 0).unwrap();
+    let saved = doc.save().unwrap();
+    assert_eq!(ids(&saved, FOOT, "footnote"), [-1, 0, 1, 2, 3]);
+    assert_eq!(ids(&saved, END, "endnote"), [-1, 0, 1, 2]);
+    assert_eq!(
+        ids(&saved, "word/document.xml", "footnoteReference"),
+        [1, 2, 3]
+    );
+    assert_eq!(ids(&saved, "word/document.xml", "endnoteReference"), [1, 2]);
+    let mut reopened = Doc::open(&saved).unwrap();
+    assert_eq!(reopened.notes(), doc.notes());
+    assert_eq!(
+        reopened
+            .notes()
+            .iter()
+            .map(|n| (n.kind, n.number, n.paragraph, n.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Footnote, 1, 0, "F2"),
+            (Endnote, 1, 0, "E2"),
+            (Endnote, 2, 1, "E1"),
+            (Footnote, 2, 1, "F1"),
+            (Footnote, 3, 3, "F3")
+        ]
+    );
+    let xml = part(&saved, "word/document.xml");
+    assert!(xml.find("second").unwrap() < xml.find("first").unwrap());
+    for raw in [
+        "<!--keep-->",
+        r#"<w:br w:type="page"/>"#,
+        r#"<w:pgNumType w:start="7"/>"#,
+    ] {
+        assert!(xml.contains(raw));
+    }
+    reopened.delete_paragraph(0).unwrap();
+    reopened.move_note(2, 0).unwrap();
+    reopened.delete_note(1).unwrap();
+    reopened.set_note_text(1, "  脚注 & <注>  ").unwrap();
+    let saved = reopened.save().unwrap();
+    assert_eq!(ids(&saved, FOOT, "footnote"), [-1, 0, 1]);
+    assert_eq!(ids(&saved, END, "endnote"), [-1, 0, 1]);
+    for gone in ["F1", "F2", "F3"] {
+        assert!(!part(&saved, FOOT).contains(gone));
+    }
+    assert!(!part(&saved, END).contains("E2"));
+    let reopened = Doc::open(&saved).unwrap();
+    assert_eq!(reopened.notes()[1].text, "  脚注 & <注>  ");
+    assert_eq!(reopened.save().unwrap(), saved);
+    for name in [
+        "word/styles.xml",
+        "word/settings.xml",
+        "_rels/.rels",
+        "docProps/core.xml",
+    ] {
+        assert_eq!(part(&saved, name), part(&original, name));
+    }
+}
+
+#[test]
+fn imports_sparse_permuted_notes_and_keeps_custom_separator_and_rich_xml() {
+    let body = r#"<w:p><w:r><w:t>stay</w:t><w:footnoteReference w:id="42"/></w:r></w:p><w:p><w:r><w:footnoteReference w:id="1"/></w:r></w:p>"#;
+    let separator = r#"<x:footnote x:type="separator" x:id="-1"><x:p><x:r><x:separator/></x:r></x:p></x:footnote>"#;
+    let rich = r#"<x:p><x:r><x:rPr><x:b/></x:rPr><x:t>A &amp; B</x:t></x:r></x:p>"#;
+    let notes = format!(
+        r#"<x:footnotes xmlns:x="{WML}">{separator}<x:footnote x:type="continuationSeparator" x:id="0"/><x:footnote x:id="1"><x:p><x:r><x:t>C</x:t></x:r></x:p></x:footnote><!--x--><x:footnote x:id='42'>{rich}</x:footnote></x:footnotes>"#
+    );
+    let input = package_with_parts(body, &[(FOOT, notes.as_bytes())]);
+    let mut doc = Doc::open(&input).unwrap();
+    assert_eq!(doc.save().unwrap(), input);
+    assert_eq!(doc.notes()[0].id, 42);
+    doc.update_all().unwrap();
+    let saved = doc.save().unwrap();
+    let xml = part(&saved, FOOT);
+    assert!(xml.contains(separator) && xml.contains(rich) && xml.contains("<!--x-->"));
+    assert_eq!(ids(&saved, FOOT, "footnote"), [-1, 0, 1, 2]);
+    let mut reopened = Doc::open(&saved).unwrap();
+    assert_eq!(reopened.notes()[0].text, "A & B");
+    assert_eq!(reopened.notes()[1].text, "C");
+    reopened.delete_note(0).unwrap();
+    reopened.delete_note(0).unwrap();
+    let saved = reopened.save().unwrap();
+    assert!(part(&saved, "word/document.xml").contains("<w:t>stay</w:t>"));
+    assert_eq!(ids(&saved, FOOT, "footnote"), [-1, 0]);
+    assert!(Doc::open(&saved).unwrap().notes().is_empty());
+}
+
+#[test]
+fn repeated_citations_change_style_order_and_regenerate_on_reopen() {
+    let mut doc = Doc::open(&package_with_body(BODY)).unwrap();
+    let mut z = source("Z", "Zhu", "中文 & <Title>");
+    let a = source("A", "Ali", "Other");
+    doc.upsert_source(&z).unwrap();
+    doc.upsert_source(&a).unwrap();
+    doc.upsert_source(&source("unused", "T", "Not cited"))
+        .unwrap();
+    for (p, id) in [(0, "Z"), (2, "A"), (3, "Z")] {
+        doc.insert_citation(p, id).unwrap();
+    }
+    doc.insert_bibliography().unwrap();
+    doc.insert_bibliography().unwrap();
+    assert_eq!(doc.style(), Apa);
+    assert_eq!(doc.bibliography().len(), 2);
+    assert_eq!(doc.bibliography()[0].source_id, "A");
+    assert_eq!(doc.citations()[2].display, "(Zhu, 2024)");
+    let bytes = doc.save().unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert_eq!(xml.matches("BIBLIOGRAPHY").count(), 1);
+    assert_eq!(xml.matches("(Zhu, 2024)").count(), 2);
+    assert_eq!(
+        xml.matches("Zhu. (2024). 中文 &amp; &lt;Title&gt;.")
+            .count(),
+        1
+    );
+    assert!(!xml.contains("Not cited"));
+    let mut doc = Doc::open(&bytes).unwrap();
+    assert_eq!(doc.sources()["Z"], z);
+    doc.set_style(Mla).unwrap();
+    z.author = "Lee".into();
+    z.title = "New title".into();
+    doc.upsert_source(&z).unwrap();
+    let bytes = doc.save().unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert_eq!(xml.matches("(Lee)").count(), 2);
+    assert!(xml.contains("Lee. “New title.” 2024."));
+    assert!(!xml.contains("Zhu"));
+    let mut doc = Doc::open(&bytes).unwrap();
+    assert_eq!(doc.style(), Mla);
+    doc.set_style(Ieee).unwrap();
+    assert_eq!(
+        doc.citations()
+            .iter()
+            .map(|c| c.display.as_str())
+            .collect::<Vec<_>>(),
+        ["[1]", "[2]", "[1]"]
+    );
+    doc.move_paragraph(2, 0).unwrap();
+    assert_eq!(doc.bibliography()[0].source_id, "A");
+    assert_eq!(doc.citations()[2].display, "[2]");
+    doc.delete_citation(0).unwrap();
+    let bytes = doc.save().unwrap();
+    let reopened = Doc::open(&bytes).unwrap();
+    assert_eq!(reopened.style(), Ieee);
+    assert_eq!(reopened.bibliography().len(), 1);
+    assert_eq!(
+        reopened.bibliography()[0].display,
+        "[1] Lee, “New title,” 2024."
+    );
+    assert_eq!(reopened.sources().len(), 3);
+    assert_eq!(reopened.citations(), doc.citations());
+    assert!(!part(&bytes, "word/document.xml").contains("[2]"));
+}
+
+#[test]
+fn missing_tags_report_every_occurrence_and_survive_repair_remove_repair() {
+    let body = r#"<w:p><w:fldSimple w:instr=" CITATION alpha \m beta \m alpha \l 1033 "/></w:p>
+    <w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>CITA</w:instrText></w:r>
+    <w:r><w:instrText>TION "beta" \l 1033</w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>
+    <w:r><w:t>obsolete</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+    let input = package_with_body(body);
+    let mut doc = Doc::open(&input).unwrap();
+    assert_eq!(
+        doc.diagnostics()
+            .iter()
+            .map(|d| (d.citation, d.paragraph, d.source_id.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, 0, "alpha"),
+            (1, 0, "beta"),
+            (2, 0, "alpha"),
+            (3, 1, "beta")
+        ]
+    );
+    doc.upsert_source(&source("alpha", "A", "Alpha")).unwrap();
+    assert_eq!(doc.diagnostics().len(), 2);
+    doc.insert_bibliography().unwrap();
+    let bytes = doc.save().unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert_eq!(xml.matches("[Missing source: beta]").count(), 2);
+    assert!(xml.contains(r#"TION "beta" \l 1033"#));
+    assert!(!xml.contains("obsolete"));
+    let mut reopened = Doc::open(&bytes).unwrap();
+    assert_eq!(reopened.diagnostics(), doc.diagnostics());
+    reopened
+        .upsert_source(&source("beta", "B", "Beta"))
+        .unwrap();
+    assert!(reopened.diagnostics().is_empty());
+    reopened.remove_source("alpha").unwrap();
+    let mut again = Doc::open(&reopened.save().unwrap()).unwrap();
+    assert_eq!(again.diagnostics().len(), 2);
+    assert_eq!(again.citations().len(), 4);
+    assert_eq!(again.bibliography().len(), 1);
+    again
+        .upsert_source(&source("alpha", "A", "Recovered"))
+        .unwrap();
+    assert!(again.diagnostics().is_empty());
+    assert_eq!(again.bibliography().len(), 2);
+}
+
+#[test]
+fn imported_source_metadata_survives_style_and_title_changes() {
+    let names = "<b:Author><b:Author><b:NameList><b:Person><b:Last>Han</b:Last><b:First>Yi</b:First></b:Person></b:NameList></b:Author></b:Author>";
+    let store = format!(
+        r#"<b:Sources xmlns:b="{B}" SelectedStyle="\IEEE.XSL"><b:Source><b:Tag>abc</b:Tag><b:SourceType>Report</b:SourceType>{names}<b:Title>Old</b:Title><b:Year>2024</b:Year><b:Comments>2024-06-15</b:Comments></b:Source></b:Sources>"#
+    );
+    let input = package_with_parts(
+        r#"<w:p><w:fldSimple w:instr="CITATION abc"/></w:p>"#,
+        &[(STORE, store.as_bytes())],
+    );
+    let mut doc = Doc::open(&input).unwrap();
+    assert_eq!(doc.style(), Ieee);
+    assert_eq!(doc.sources()["abc"].author, "Yi Han");
+    doc.set_style(Apa).unwrap();
+    doc.upsert_source(&source("abc", "Yi Han", "Updated"))
+        .unwrap();
+    let bytes = doc.save().unwrap();
+    let xml = part(&bytes, STORE);
+    for raw in [
+        names,
+        "<b:SourceType>Report</b:SourceType>",
+        "<b:Comments>2024-06-15</b:Comments>",
+        "<b:Title>Updated</b:Title>",
+    ] {
+        assert!(xml.contains(raw));
+    }
+    assert_eq!(Doc::open(&bytes).unwrap().style(), Apa);
+}
+
+#[test]
+fn new_parts_have_unique_internal_links_and_correct_types() {
+    let mut parts = support::base_parts();
+    parts.retain(|(name, _)| name != "word/_rels/document.xml.rels");
+    parts.push((
+        "word/document.xml".into(),
+        support::wrap_document("<w:p/>").into_bytes(),
+    ));
+    let mut doc = Doc::open(&support::build_parts(&parts)).unwrap();
+    doc.insert_note(0, Footnote, "one").unwrap();
+    doc.insert_note(0, Endnote, "two").unwrap();
+    doc.upsert_source(&source("a&b", "A", "B")).unwrap();
+    doc.insert_citation(0, "a&b").unwrap();
+    let bytes = doc.save().unwrap();
+    assert_eq!(doc.save().unwrap(), bytes);
+    let mut reopened = Doc::open(&bytes).unwrap();
+    assert!(reopened.diagnostics().is_empty());
+    reopened.insert_note(0, Footnote, "next").unwrap();
+    let bytes = reopened.save().unwrap();
+    let rels = part(&bytes, "word/_rels/document.xml.rels");
+    let types = part(&bytes, "[Content_Types].xml");
+    let links = roxmltree::Document::parse(&rels).unwrap();
+    let ids = links
+        .root_element()
+        .children()
+        .filter_map(|n| n.attribute("Id"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(ids.len(), 3);
+    for target in ["footnotes.xml", "endnotes.xml", "../customXml/item1.xml"] {
+        assert_eq!(rels.matches(&format!(r#"Target="{target}""#)).count(), 1);
+    }
+    for name in [FOOT, END, STORE] {
+        assert_eq!(types.matches(&format!(r#"PartName="/{name}""#)).count(), 1);
+    }
+    assert!(types.contains("wordprocessingml.footnotes+xml"));
+    assert!(types.contains("wordprocessingml.endnotes+xml"));
+}
+
+#[test]
+fn invalid_edits_are_atomic_and_limits_apply_to_inputs_and_generated_content() {
+    let input = package_with_body(BODY);
+    let mut doc = Doc::open(&input).unwrap();
+    assert!(doc.insert_note(99, Footnote, "unused").is_err());
+    assert!(doc.insert_note(1, Endnote, "a\0b").is_err());
+    assert!(doc.insert_citation(0, r#"bad \m code"#).is_err());
+    assert!(doc.delete_citation(usize::MAX).is_err());
+    assert!(doc.delete_note(0).is_err());
+    assert!(doc.move_paragraph(1, 2).is_err());
+    assert!(matches!(
+        doc.insert_note(0, Footnote, &"a".repeat(65537)),
+        Err(ReferenceError::Limit)
+    ));
+    assert!(doc
+        .upsert_source(&source("abc", "Author", &"a".repeat(4097)))
+        .is_err());
+    assert_eq!(doc.save().unwrap(), input);
+    let repeated = r#"<w:fldSimple w:instr="CITATION a"/>"#.repeat(3000);
+    let input = package_with_body(&format!("<w:p>{repeated}</w:p>"));
+    let mut doc = Doc::open(&input).unwrap();
+    assert!(matches!(
+        doc.upsert_source(&source("a", &"&".repeat(512), "Title")),
+        Err(ReferenceError::Limit)
+    ));
+    assert_eq!(doc.diagnostics().len(), 3000);
+    assert_eq!(doc.save().unwrap(), input);
+}
+
+#[test]
+fn malformed_ambiguous_protected_and_excessive_documents_fail_closed() {
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="{WML}"><w:footnote w:id="1"/><w:footnote w:id="1"/></w:footnotes>"#
+    );
+    assert!(Doc::open(&package_with_parts(BODY, &[(FOOT, notes.as_bytes())])).is_err());
+    let protected = support::settings_xml(r#"<w:documentProtection w:enforcement="1"/>"#);
+    assert!(Doc::open(&package_with_parts(
+        BODY,
+        &[("word/settings.xml", protected.as_bytes())]
+    ))
+    .is_err());
+    let dtd = format!(
+        r#"<!DOCTYPE b:Sources [<!ENTITY x "bad">]><b:Sources xmlns:b="{B}">&x;</b:Sources>"#
+    );
+    assert!(Doc::open(&package_with_parts(BODY, &[(STORE, dtd.as_bytes())])).is_err());
+    for body in [
+        r#"<w:p><w:r><w:footnoteReference w:id="9"/></w:r></w:p>"#.to_owned(),
+        r#"<w:p><w:r><w:endnoteReference w:id="0"/></w:r></w:p>"#.into(),
+        r#"<w:p><w:fldSimple w:instr="CITATION"/></w:p>"#.into(),
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r></w:p>"#.into(),
+        format!("{}{}", "<w:p>".repeat(65), "</w:p>".repeat(65)),
+        format!(
+            "<w:p>{}</w:p>",
+            r#"<w:fldSimple w:instr="CITATION a"/>"#.repeat(8193)
+        ),
+    ] {
+        assert!(Doc::open(&package_with_body(&body)).is_err());
+    }
+}
+
+#[test]
+fn rich_marker_and_whitespace_survive_independent_moves_and_edits() {
+    let style = r#"<w:rPr><w:rStyle w:val="FootnoteReference"/><w:i/></w:rPr>"#;
+    let body = format!(
+        r#"<w:p><w:r>{style}<w:t>left behind</w:t><w:footnoteReference w:id="1"/></w:r></w:p><w:p/>"#
+    );
+    let props = r#"<w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>"#;
+    let notes = format!(
+        r#"<w:footnotes xmlns:w="{WML}"><w:footnote w:id="1"><w:p>{props}<w:r><w:footnoteRef/><w:t>old</w:t></w:r></w:p></w:footnote></w:footnotes>"#
+    );
+    let input = package_with_parts(&body, &[(FOOT, notes.as_bytes())]);
+    let mut doc = Doc::open(&input).unwrap();
+    assert_eq!(doc.notes()[0].text, "old");
+    doc.move_note(0, 1).unwrap();
+    doc.set_note_text(0, "x\t y\r\n第二行").unwrap();
+    doc.insert_note(0, Endnote, "first\nsecond").unwrap();
+    let bytes = doc.save().unwrap();
+    let body = part(&bytes, "word/document.xml");
+    assert_eq!(body.matches("left behind").count(), 1);
+    assert!(body.contains(&format!(
+        r#"<w:p><w:r>{style}<w:footnoteReference w:id="1"/></w:r></w:p>"#
+    )));
+    assert!(part(&bytes, FOOT).contains(props));
+    let doc = Doc::open(&bytes).unwrap();
+    assert_eq!(doc.notes()[0].text, "first\nsecond");
+    assert_eq!(doc.notes()[1].paragraph, 1);
+    assert_eq!(doc.notes()[1].text, "x\t y\n第二行");
+}
+
+#[test]
+fn retarget_and_delete_group_members_preserve_field_formatting_and_switches() {
+    let body = r#"<w:p><w:fldSimple w:instr=' CITATION a \l 1033 \m b \m c '>
+    <w:bookmarkStart w:id="23" w:name="ref"/><w:r><w:rPr><w:b/></w:rPr><w:t>prior</w:t></w:r><w:bookmarkEnd w:id="23"/>
+    </w:fldSimple></w:p><w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r>
+    <w:r><w:instrText>CITAT</w:instrText></w:r><w:r><w:instrText>ION absent \l 2052</w:instrText></w:r>
+    <w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>prior</w:t></w:r>
+    <w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#;
+    let mut doc = Doc::open(&package_with_body(body)).unwrap();
+    doc.upsert_source(&source("known&tag", "Li", "Article"))
+        .unwrap();
+    doc.set_citation_source(1, "known&tag").unwrap();
+    doc.set_citation_source(3, "known&tag").unwrap();
+    doc.delete_citation(0).unwrap();
+    assert_eq!(doc.diagnostics()[0].source_id, "c");
+    doc.delete_citation(1).unwrap();
+    let bytes = doc.save().unwrap();
+    let xml = part(&bytes, "word/document.xml");
+    assert!(!xml.contains("prior"));
+    assert!(xml.contains(r#"<w:bookmarkStart w:id="23" w:name="ref"/>"#));
+    assert!(xml.contains("<w:rPr><w:b/></w:rPr>"));
+    assert!(xml.contains(r"\l 1033") && xml.contains(r"\l 2052"));
+    assert_eq!(xml.matches("CITATION known&amp;tag").count(), 2);
+    let reopened = Doc::open(&bytes).unwrap();
+    assert_eq!(reopened.citations().len(), 2);
+    assert!(reopened.diagnostics().is_empty());
+}
+
+#[test]
+fn a_deleted_source_part_reports_every_reference_and_can_be_rebuilt() {
+    let mut doc = Doc::open(&package_with_body(BODY)).unwrap();
+    doc.upsert_source(&source("lost", "A", "Title")).unwrap();
+    doc.insert_citation(0, "lost").unwrap();
+    doc.insert_citation(3, "lost").unwrap();
+    let mut parts = unzip(&doc.save().unwrap());
+    parts.remove(STORE);
+    let input = support::build_parts(&parts.into_iter().collect::<Vec<_>>());
+    let mut reopened = Doc::open(&input).unwrap();
+    assert_eq!(reopened.diagnostics().len(), 2);
+    assert_eq!(reopened.save().unwrap(), input);
+    reopened.update_all().unwrap();
+    let saved = reopened.save().unwrap();
+    assert!(unzip(&saved).contains_key(STORE));
+    let mut repaired = Doc::open(&saved).unwrap();
+    assert_eq!(repaired.diagnostics().len(), 2);
+    repaired
+        .upsert_source(&source("lost", "A", "Recovered"))
+        .unwrap();
+    assert!(repaired.diagnostics().is_empty());
+    assert_eq!(repaired.bibliography().len(), 1);
+}
+
+#[test]
+fn grouped_tag_limit_counts_occurrences_not_just_fields() {
+    let field = format!(
+        r#"<w:fldSimple w:instr=" CITATION a {}"/>"#,
+        r" \m a".repeat(255)
+    );
+    let at_limit = package_with_body(&format!("<w:p>{}</w:p>", field.repeat(32)));
+    let doc = Doc::open(&at_limit).unwrap();
+    assert_eq!(doc.diagnostics().len(), 8192);
+    assert_eq!(doc.diagnostics().last().unwrap().citation, 8191);
+    let over_limit = package_with_body(&format!("<w:p>{}</w:p>", field.repeat(33)));
+    assert!(matches!(Doc::open(&over_limit), Err(ReferenceError::Limit)));
+}
