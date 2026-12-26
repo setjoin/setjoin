@@ -7,6 +7,7 @@ mod conn;
 pub mod exchange_idle_bridge;
 pub mod exchange_extensions;
 pub mod connection_budget;
+pub mod expunge_vanished_plan;
 mod folders;
 mod hooks;
 mod idle;
