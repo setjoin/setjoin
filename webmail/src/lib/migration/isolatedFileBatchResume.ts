@@ -36,9 +36,17 @@ interface Difference {
 	readonly existing: FileReceipt | null;
 }
 
+/** Keep ownership evidence even when no manifest row can carry the receipt. */
+interface TargetBinding {
+	readonly targetVersionId: string;
+	readonly key: string;
+	readonly conflicted: boolean;
+}
+
 export interface FileBatchPreview {
 	readonly scope: FileBatchScope;
 	readonly rows: readonly Difference[];
+	readonly bindings: readonly TargetBinding[];
 	readonly reportSha256: string;
 }
 
@@ -62,6 +70,7 @@ export interface FileBatchItem extends Difference {
 
 export interface FileBatchCheckpoint {
 	readonly scope: FileBatchScope;
+	readonly bindings: readonly TargetBinding[];
 	readonly approval: FileBatchApproval;
 	readonly paused: boolean;
 	/** Index of the first row of the unconfirmed page, or items.length when complete. */
@@ -83,15 +92,30 @@ interface FileBatchStep {
 }
 
 function validId(value: string): boolean {
-	return typeof value === 'string' && value.length > 0 && value === value.trim();
+	return typeof value === 'string' && value.length > 0 && value === value.trim() && !/\p{Cc}/u.test(value);
 }
 
 function digest(bytes: Uint8Array): string {
 	return bytesToHex(sha256(bytes));
 }
 
-function reportDigest(scope: FileBatchScope, rows: readonly Difference[]): string {
-	return digest(utf8ToBytes(JSON.stringify([scope, rows])));
+function reportDigest(scope: FileBatchScope, rows: readonly Difference[], bindings: readonly TargetBinding[]): string {
+	return digest(utf8ToBytes(JSON.stringify([scope, rows, bindings])));
+}
+
+function snapshotScope(input: FileBatchScope): FileBatchScope {
+	const { batchId, sourceId, stagingId, synthetic, hidden, pageSize } = input;
+	if (synthetic !== true || hidden !== true || sourceId === stagingId
+		|| ![batchId, sourceId, stagingId].every(validId)
+		|| !Number.isSafeInteger(pageSize) || pageSize < 1) {
+		throw new RangeError('Invalid isolated batch scope');
+	}
+	return Object.freeze({ batchId, sourceId, stagingId, synthetic, hidden, pageSize });
+}
+
+function versionKey(scope: FileBatchScope, source: FileVersion): string {
+	// Stable across retries, new approvals, renames and changes to page boundaries.
+	return JSON.stringify([scope.sourceId, scope.stagingId, source.fileId, source.versionId]);
 }
 
 function snapshotVersion(version: FileVersion): FileVersion {
@@ -105,13 +129,16 @@ function snapshotVersion(version: FileVersion): FileVersion {
 
 function snapshotReceipt(receipt: FileReceipt): FileReceipt {
 	const { key, targetVersionId, name, permissionRevision, sha256 } = receipt;
-	return Object.freeze({ key, targetVersionId, name, permissionRevision, sha256: sha256.toLowerCase() });
+	return Object.freeze({
+		key, targetVersionId, name, permissionRevision,
+		sha256: typeof sha256 === 'string' ? sha256.toLowerCase() : sha256,
+	});
 }
 
 function matches(source: FileVersion, key: string, receipt: FileReceipt): boolean {
 	return receipt.key === key && validId(receipt.targetVersionId)
 		&& receipt.name === source.name && receipt.permissionRevision === source.permissionRevision
-		&& typeof receipt.sha256 === 'string' && receipt.sha256.toLowerCase() === source.sha256;
+		&& receipt.sha256 === source.sha256;
 }
 
 /** Diff a complete synthetic manifest against the supplied staging observations. */
@@ -120,22 +147,21 @@ export function dryRunFileBatch(
 	versions: readonly FileVersion[],
 	receipts: readonly FileReceipt[] = [],
 ): FileBatchPreview {
-	const { batchId, sourceId, stagingId, synthetic, hidden, pageSize } = input;
-	if (synthetic !== true || hidden !== true || sourceId === stagingId
-		|| ![batchId, sourceId, stagingId].every(validId)
-		|| !Number.isSafeInteger(pageSize) || pageSize < 1) {
-		throw new RangeError('Invalid isolated batch scope');
-	}
-	const scope = Object.freeze({ batchId, sourceId, stagingId, synthetic, hidden, pageSize });
+	const scope = snapshotScope(input);
 	const byKey = new Map<string, FileReceipt>();
+	const targets = new Map<string, Set<string>>();
 	const owner = new Map<string, string>();
 	const conflicts = new Set<string>();
-	for (const receipt of receipts) {
+	for (const inputReceipt of receipts) {
+		const receipt = snapshotReceipt(inputReceipt);
 		const { key, targetVersionId } = receipt;
+		if (!validId(key) || !validId(targetVersionId)) throw new RangeError('Invalid receipt binding');
+		const ids = targets.get(key) ?? new Set<string>();
+		targets.set(key, ids.add(targetVersionId));
 		const previous = byKey.get(key);
 		if (previous && (previous.targetVersionId !== targetVersionId || previous.name !== receipt.name
 			|| previous.permissionRevision !== receipt.permissionRevision
-			|| previous.sha256.toLowerCase() !== receipt.sha256.toLowerCase())) {
+			|| previous.sha256 !== receipt.sha256)) {
 			conflicts.add(key);
 		}
 		const otherKey = owner.get(targetVersionId);
@@ -149,19 +175,74 @@ export function dryRunFileBatch(
 	const seen = new Set<string>();
 	const rows = Array.from(versions, (version): Difference => {
 		const source = snapshotVersion(version);
-		// Stable across retries, new approvals, renames and changes to page boundaries.
-		const key = JSON.stringify([sourceId, stagingId, source.fileId, source.versionId]);
+		const key = versionKey(scope, source);
 		if (seen.has(key)) throw new RangeError('Duplicate source version');
 		seen.add(key);
 		const receipt = byKey.get(key);
 		if (!receipt) return Object.freeze({ key, source, difference: 'missing', existing: null });
 		if (conflicts.has(key) || !matches(source, key, receipt)) {
+			conflicts.add(key);
 			return Object.freeze({ key, source, difference: 'conflict', existing: null });
 		}
-		return Object.freeze({ key, source, difference: 'matched', existing: snapshotReceipt(receipt) });
+		return Object.freeze({ key, source, difference: 'matched', existing: receipt });
 	});
-	const reportSha256 = reportDigest(scope, rows);
-	return Object.freeze({ scope, rows: Object.freeze(rows), reportSha256 });
+	// Receipt order and identical repeated observations do not change the report.
+	const bindings: TargetBinding[] = [];
+	for (const key of [...targets.keys()].sort()) {
+		const conflicted = conflicts.has(key);
+		for (const targetVersionId of [...targets.get(key)!].sort()) {
+			bindings.push(Object.freeze({ targetVersionId, key, conflicted }));
+		}
+	}
+	const reportSha256 = reportDigest(scope, rows, bindings);
+	return Object.freeze({ scope, rows: Object.freeze(rows), bindings: Object.freeze(bindings), reportSha256 });
+}
+
+/** The digest is unkeyed. Check ownership and reconstruct only valid row payloads before approval. */
+function snapshotPreview(preview: FileBatchPreview): FileBatchPreview {
+	const scope = snapshotScope(preview.scope);
+	if (!Array.isArray(preview.bindings) || !Array.isArray(preview.rows)) {
+		throw new RangeError('Invalid batch preview');
+	}
+	const byKey = new Map<string, TargetBinding>();
+	const byTarget = new Map<string, TargetBinding>();
+	const pairs = new Set<string>();
+	const bindings = Object.freeze(Array.from(preview.bindings, (input: TargetBinding) => {
+		const { targetVersionId, key, conflicted } = input;
+		if (!validId(targetVersionId) || !validId(key) || typeof conflicted !== 'boolean') {
+			throw new RangeError('Invalid receipt binding');
+		}
+		const pair = JSON.stringify([targetVersionId, key]);
+		const previous = byKey.get(key);
+		const owner = byTarget.get(targetVersionId);
+		if (pairs.has(pair) || (previous && (!previous.conflicted || !conflicted))
+			|| (owner && (!owner.conflicted || !conflicted))) {
+			throw new RangeError('Duplicate or unmarked conflicting receipt binding');
+		}
+		const binding = Object.freeze({ targetVersionId, key, conflicted });
+		pairs.add(pair);
+		byKey.set(key, binding);
+		byTarget.set(targetVersionId, binding);
+		return binding;
+	}));
+	const seen = new Set<string>();
+	const rows = Object.freeze(Array.from(preview.rows, (row: Difference): Difference => {
+		const { key, existing } = row;
+		const source = snapshotVersion(row.source);
+		if (key !== versionKey(scope, source) || seen.has(key)) throw new RangeError('Invalid source key');
+		seen.add(key);
+		const binding = byKey.get(key);
+		const difference = !binding ? 'missing' : binding.conflicted ? 'conflict' : 'matched';
+		if (row.difference !== difference || (difference === 'matched') !== (existing !== null)) {
+			throw new RangeError('Invalid batch difference');
+		}
+		const receipt = existing === null ? null : snapshotReceipt(existing);
+		if (receipt && (!matches(source, key, receipt) || receipt.targetVersionId !== binding?.targetVersionId)) {
+			throw new RangeError('Invalid matched receipt');
+		}
+		return Object.freeze({ key, source, difference, existing: receipt });
+	}));
+	return Object.freeze({ scope, rows, bindings, reportSha256: reportDigest(scope, rows, bindings) });
 }
 
 export function approveFileBatch(
@@ -169,19 +250,21 @@ export function approveFileBatch(
 	approval: FileBatchApproval,
 ): FileBatchCheckpoint {
 	const { approved, reportSha256, approvedReadOnlyLocationId } = approval;
+	const snapshot = snapshotPreview(preview);
+	const { scope, rows, bindings } = snapshot;
 	if (approved !== true || reportSha256 !== preview.reportSha256
-		|| reportSha256 !== reportDigest(preview.scope, preview.rows)
-		|| !validId(approvedReadOnlyLocationId) || approvedReadOnlyLocationId === preview.scope.stagingId) {
+		|| reportSha256 !== snapshot.reportSha256
+		|| !validId(approvedReadOnlyLocationId) || approvedReadOnlyLocationId === scope.stagingId) {
 		throw new RangeError('Missing batch approval or read-only fallback');
 	}
-	const items = preview.rows.map((row): FileBatchItem => {
+	const items = rows.map((row): FileBatchItem => {
 		const state: ItemState = row.difference === 'conflict'
 			? { status: 'quarantined', reason: 'receipt-conflict' }
 			: { status: 'lookup' };
 		return Object.freeze({ ...row, reportSha256, revision: 0, state: Object.freeze(state) });
 	});
 	return Object.freeze({
-		scope: preview.scope, approval: Object.freeze({ approved, reportSha256, approvedReadOnlyLocationId }),
+		scope, bindings, approval: Object.freeze({ approved, reportSha256, approvedReadOnlyLocationId }),
 		paused: false, cursor: 0, items: Object.freeze(items),
 	});
 }
@@ -237,13 +320,11 @@ function transition(batch: FileBatchCheckpoint, item: FileBatchItem, event: File
 			if (receipt === null && !item.existing) return { status: 'ready' };
 			if (!receipt || !matches(item.source, item.key, receipt)
 				|| (item.existing && item.existing.targetVersionId !== receipt.targetVersionId)
-				|| batch.items.some((other) => other.key !== item.key && (
-					other.existing?.targetVersionId === receipt.targetVersionId
-					|| (other.state.status === 'committed' && other.state.receipt.targetVersionId === receipt.targetVersionId)
-				))) {
+				|| batch.bindings.some((binding) => binding.targetVersionId === receipt.targetVersionId
+					&& (binding.conflicted || binding.key !== item.key))) {
 				return { status: 'quarantined', reason: 'receipt-conflict' };
 			}
-			return { status: 'committed', receipt: snapshotReceipt(receipt) };
+			return { status: 'committed', receipt };
 		}
 		case 'read': {
 			if (status !== 'ready') return null;
@@ -254,6 +335,21 @@ function transition(batch: FileBatchCheckpoint, item: FileBatchItem, event: File
 				: { status: 'quarantined', reason: 'integrity' };
 		}
 	}
+}
+
+function recordLookup(
+	bindings: readonly TargetBinding[], receipt: FileReceipt, queriedKey: string, conflicted: boolean,
+): readonly TargetBinding[] {
+	const { targetVersionId } = receipt;
+	if (!validId(targetVersionId)) return bindings;
+	// A malformed reply cannot release its target for another lookup.
+	const key = validId(receipt.key) ? receipt.key : queriedKey;
+	const next = bindings.map((binding) => conflicted && binding.targetVersionId === targetVersionId
+		? Object.freeze({ ...binding, conflicted: true }) : binding);
+	if (!next.some((binding) => binding.targetVersionId === targetVersionId && binding.key === key)) {
+		next.push(Object.freeze({ targetVersionId, key, conflicted }));
+	}
+	return Object.freeze(next);
 }
 
 /** Pass the item snapshot that initiated the observation. Stale replies cannot authorize a retry. */
@@ -272,13 +368,20 @@ export function stepFileBatch(
 		item.source.fileId === current.source.fileId && item.state.status !== 'committed')) {
 		return unchanged;
 	}
-	const state = transition(batch, current, event);
+	let observation = event;
+	if (event.type === 'lookup') {
+		const { receipt } = event;
+		observation = { type: 'lookup', receipt: receipt === null ? null : snapshotReceipt(receipt) };
+	}
+	const state = transition(batch, current, observation);
 	if (!state) return unchanged;
+	const bindings = observation.type === 'lookup' && observation.receipt !== null
+		? recordLookup(batch.bindings, observation.receipt, current.key, state.status === 'quarantined') : batch.bindings;
 	const items = [...batch.items];
 	items[batch.cursor + offset] = update(current, state);
 	const complete = items.slice(batch.cursor, end).every((item) => item.state.status === 'committed');
 	const checkpoint = Object.freeze({
-		...batch, items: Object.freeze(items), cursor: complete ? end : batch.cursor,
+		...batch, bindings, items: Object.freeze(items), cursor: complete ? end : batch.cursor,
 	});
 	const write = state.status === 'awaiting-receipt'
 		? Object.freeze({ stagingId: batch.scope.stagingId, key: current.key, source: current.source })
