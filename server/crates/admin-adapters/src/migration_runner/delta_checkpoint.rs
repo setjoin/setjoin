@@ -203,6 +203,13 @@ fn cursor_fingerprint(scope: &str, progress: Progress, cursor: &str) -> String {
     format!("{:x}", hash.finalize())
 }
 
+fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl DeltaCheckpoint {
     /// Start a generation only after the initial page or a full resync commits.
     pub fn new(
@@ -299,6 +306,9 @@ impl DeltaCheckpoint {
         else {
             return Err(InvalidEncoding);
         };
+        if !valid_fingerprint(binding) {
+            return Err(InvalidEncoding);
+        }
         let progress = Progress {
             watermark: watermark.parse().map_err(|_| InvalidEncoding)?,
             sequence: sequence.parse().map_err(|_| InvalidEncoding)?,
@@ -308,19 +318,15 @@ impl DeltaCheckpoint {
             progress,
             cursor: match cursor {
                 "-" => None,
-                s if s.len() == 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) =>
-                {
-                    Some(s.to_owned())
-                }
+                s if valid_fingerprint(s) => Some(s.to_owned()),
                 _ => return Err(InvalidEncoding),
             },
         };
-        checkpoint.check_scope(scope)?;
+        // Classify noncanonical counters as malformed even for another scope.
         if checkpoint.encode() != encoded {
             return Err(InvalidEncoding);
         }
+        checkpoint.check_scope(scope)?;
         if progress != floor && !progress.follows(floor) {
             return Err(CheckpointError::StaleProgress);
         }
@@ -559,6 +565,29 @@ mod tests {
             &format!("{state}b"),
         ] {
             assert_eq!(DeltaCheckpoint::new(EWS, PAGE, raw), Err(InvalidCursor));
+        }
+    }
+
+    #[test]
+    fn malformed_wire_takes_precedence_over_scope_mismatch() {
+        let binding = "a".repeat(64);
+        let wire = format!("v1:{binding}:42:7:-");
+        assert_eq!(
+            DeltaCheckpoint::decode(&wire, EWS, PAGE),
+            Err(ScopeMismatch)
+        );
+        for bad in [
+            wire.replace(&binding, &"a".repeat(63)),
+            wire.replace(&binding, &"a".repeat(65)),
+            wire.replace(&binding, &"A".repeat(64)),
+            wire.replace(&binding, &"g".repeat(64)),
+            wire.replace(":42:", ":042:"),
+            wire.replace(":7:", ":+7:"),
+        ] {
+            assert_eq!(
+                DeltaCheckpoint::decode(&bad, EWS, PAGE),
+                Err(InvalidEncoding)
+            );
         }
     }
 

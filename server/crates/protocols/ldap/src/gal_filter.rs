@@ -154,7 +154,11 @@ impl<'a> GalSearch<'a> {
         request: &LdapSearchRequest,
     ) -> Result<Self, GalSearchError> {
         let segment = viewer_segment.ok_or(GalSearchError::InvalidSegment)?;
-        if segment.is_empty() || segment.trim() != segment || segment.contains(['\0', '*']) {
+        if segment.is_empty()
+            || segment.trim() != segment
+            || segment.contains('*')
+            || segment.chars().any(char::is_control)
+        {
             return Err(GalSearchError::InvalidSegment);
         }
         validate_filter(&request.filter)?;
@@ -382,6 +386,24 @@ mod tests {
         assert_eq!(validate_filter(&filter), Ok(()));
         let too_long = LdapFilter::Substring("cn".into(), format!("{value}*b").into());
         assert_eq!(validate_filter(&too_long), Err(AssertionTooLong));
+    }
+
+    #[test]
+    fn viewer_segment_rejects_embedded_controls() {
+        let req = request(&[]);
+        for segment in [
+            "n\0orth",
+            "n\torth",
+            "n\north",
+            "n\u{7f}orth",
+            "n\u{85}orth",
+        ] {
+            assert!(matches!(
+                GalSearch::new(Some(segment), &req),
+                Err(InvalidSegment)
+            ));
+        }
+        assert!(GalSearch::new(Some("north east"), &req).is_ok());
     }
 
     #[test]
