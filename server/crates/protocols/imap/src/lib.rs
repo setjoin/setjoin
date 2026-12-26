@@ -4,6 +4,7 @@
 mod append;
 mod auth;
 mod conn;
+pub mod exchange_idle_bridge;
 pub mod exchange_extensions;
 mod folders;
 mod hooks;

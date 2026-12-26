@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod channels;
+pub mod chat_lifecycle_facade;
 pub mod members;
 pub mod offline_sync;
 pub mod retention_purge_plan;

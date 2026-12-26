@@ -7,6 +7,7 @@
 //! `AdminPrincipal` / `AdminPermissionProof`.
 #![forbid(unsafe_code)]
 pub mod client_version_policy;
+pub mod exchange_mobile_policy;
 pub mod input;
 pub mod lockdown;
 pub mod mam;
