@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import panelSource from './ExchangePublicFolderMapPanel.svelte?raw';
 import Panel, { type PublicFolderMapping } from './ExchangePublicFolderMapPanel.svelte';
 
 const mail: PublicFolderMapping = {
@@ -19,9 +20,42 @@ afterEach(() => {
 });
 
 describe('Exchange public folder review', () => {
+	it('preserves keyboard focus, cell boundaries and the warning dot in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, forced?: 'none' | 'active') {
+			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === `(forced-colors: ${forced})`);
+			const rules = forced ? media?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		for (const selector of ['.scroll:focus-visible', '.review :global(button.sj-btn:focus-visible)']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, 'none')).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
+			expect(style(selector, 'active')).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		for (const selector of [
+			'.panel', '.warning', '[role="alert"]', '.data-table th', '.data-table td', '.review :global(button.sj-btn)'
+		]) {
+			expect(style(selector, 'active')?.border).toBe('1px solid buttonborder');
+		}
+		expect(style('.blocked', 'active')?.border).toBeUndefined();
+		expect(style('.warning::before', 'active')?.border).toBe('1px solid canvastext');
+	});
+
 	it('keeps case-sensitive source IDs, target details and counts in their own rows', () => {
 		render(Panel, { props: { mappings: [mail, drive] } });
 		const table = screen.getByRole('table', { name: 'Exchange public folder mappings' });
+		const heading = screen.getByRole('heading', { name: 'Exchange public folder mappings' });
+		const scroll = table.closest('[role="region"]');
+		expect(scroll).toHaveAttribute('tabindex', '0');
+		expect(scroll).toHaveAttribute('aria-labelledby', heading.id);
+		expect(scroll).toHaveAccessibleName('Exchange public folder mappings');
+		expect(Array.from(table.querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
+			.toEqual([mail.path, mail.folderId, 'Accounts', 'Invoices', drive.path, drive.folderId, 'Annual reports']);
 		expect(within(table).getAllByRole('columnheader').map(cell => cell.textContent)).toEqual([
 			'Public folder', 'Setjoin target', 'Items', 'Permissions'
 		]);
@@ -96,7 +130,29 @@ describe('Exchange public folder review', () => {
 		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
+	it('accepts a 512-character RTL path and withdraws the review on an oversized refresh', async () => {
+		const row = { ...mail, path: 'س'.repeat(512) };
+		const view = render(Panel, { props: { mappings: [row], onReviewAcl: vi.fn() } });
+		expect(screen.getByRole('button')).toHaveAccessibleName(`Review permissions ${row.path} ${row.folderId}`);
+		await view.rerender({ mappings: [{ ...row, path: row.path + 'س' }] });
+		expect(screen.getByRole('alert')).toHaveTextContent('incomplete or invalid');
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('rejects inventories above 1000 rows before offering reviews', () => {
+		const mappings = Array.from({ length: 1001 }, (_, i) => ({ ...mail, folderId: String(i) }));
+		render(Panel, { props: { mappings, onReviewAcl: vi.fn() } });
+		expect(screen.getByRole('alert')).toHaveTextContent('incomplete or invalid');
+		expect(screen.queryByRole('table')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it.each([
+		{ folderId: '\u202e' }, { path: '\u0000' }, { folderId: 'PF-\u202e2' }, { path: 'Finance\u2066 / Reports' },
+		{ target: { kind: 'mailbox', mailbox: 'Accounts\u0085Team', tag: 'Invoices' } },
+		{ target: { kind: 'mailbox', mailbox: 'Accounts', tag: 'In\u0000voices' } },
+		{ target: { kind: 'drive', space: 'Annual\u200f reports' } },
+		{ folderId: 'x'.repeat(513) }, { target: { kind: 'drive', space: 'x'.repeat(513) } },
 		{ folderId: ' ' }, { path: '' }, { itemCount: -1 }, { itemCount: Number.MAX_SAFE_INTEGER + 1 },
 		{ unmappedAclCount: NaN }, { unmappedAclCount: 1.5 }, { unmappedAclCount: -1 },
 		{ target: null }, { target: { kind: 'mailbox', mailbox: 'Accounts', tag: ' ' } },

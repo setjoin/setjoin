@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import panelSource from './DocxCommentThreadPanel.svelte?raw';
 import DocxCommentThreadPanel, {
 	type DocxCommentAction, type DocxCommentThread
 } from './DocxCommentThreadPanel.svelte';
@@ -28,6 +29,32 @@ const status = () => screen.getByRole('status');
 afterEach(() => setLocale('en'));
 
 describe('DocxCommentThreadPanel', () => {
+	it('preserves focus, disabled controls and thread status dots in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, forced?: 'none' | 'active') {
+			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === `(forced-colors: ${forced})`);
+			const rules = forced ? media?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		for (const selector of ['.comments :global(button.sj-btn:focus-visible)', 'textarea:focus-visible']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, 'none')).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
+			expect(style(selector, 'active')).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		expect(style('.comments', 'active')?.border).toBe('1px solid buttonborder');
+		expect(style('h3::before', 'active')?.border).toBe('1px solid canvastext');
+		for (const selector of ['textarea:disabled', '.comments :global(button.sj-btn:disabled)']) {
+			expect(style(selector, 'active')).toMatchObject({
+				color: 'graytext', borderColor: 'graytext', opacity: '1'
+			});
+		}
+	});
+
 	it('orders descendants under their parents, preserves siblings and caps visual depth', () => {
 		const replies = [
 			...thread.replies,
@@ -58,6 +85,7 @@ describe('DocxCommentThreadPanel', () => {
 		expect(Array.from(container.querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
 			.toEqual(['中文', 'علي', '<img src=x>', 'א', 'علي', 'Hola']);
 		expect(button('Reply to علي')).toBeVisible();
+		expect(button('Resolve — علي (#0)')).toBeVisible();
 		expect(button('Reply to א')).toBeVisible();
 	});
 
@@ -109,32 +137,39 @@ describe('DocxCommentThreadPanel', () => {
 		expect(onReview).not.toHaveBeenCalled();
 		await rerender({ canReview: true, onReview: undefined });
 		expect(button('Reply to Sam')).toBeDisabled();
-		expect(button('Reopen')).toBeDisabled();
+		expect(button('Reopen — Lee (#1)')).toBeDisabled();
+	});
+
+	it('distinguishes actions on two open threads by the same author', async () => {
+		const { onReview } = setup([thread, { ...resolved, resolved: false, author: thread.author }]);
+		expect(button('Resolve — Sam (#0)')).toBeEnabled();
+		await fireEvent.click(button('Resolve — Sam (#1)'));
+		expect(onReview).toHaveBeenCalledExactlyOnceWith({ type: 'resolve', commentId: 1 });
 	});
 
 	it('requests resolve and reopen on the root and waits for refreshed data', async () => {
 		const { onReview, rerender } = setup([thread]);
-		await fireEvent.click(button('Resolve'));
+		await fireEvent.click(button('Resolve — Sam (#0)'));
 		expect(onReview).toHaveBeenCalledWith({ type: 'resolve', commentId: 0 });
 		expect(screen.getByRole('heading', { name: 'Open' })).toBeVisible();
 		await rerender({ threads: [{ ...thread, resolved: true }] });
 		expect(screen.getByRole('heading', { name: 'Resolved' })).toBeVisible();
 		expect(screen.getByText(nested.body)).toBeVisible();
-		await fireEvent.click(button('Reopen'));
+		await fireEvent.click(button('Reopen — Sam (#0)'));
 		expect(onReview).toHaveBeenLastCalledWith({ type: 'reopen', commentId: 0 });
-		expect(button('Reopen')).toBeEnabled();
+		expect(button('Reopen — Sam (#0)')).toBeEnabled();
 	});
 
 	it('keeps actions locked if a refreshed snapshot arrives before the callback settles', async () => {
 		const { onReview, rerender } = setup([thread]);
 		let finish!: () => void;
 		onReview.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
-		await fireEvent.click(button('Resolve'));
+		await fireEvent.click(button('Resolve — Sam (#0)'));
 		await rerender({ threads: [{ ...thread, resolved: true }] });
-		expect(button('Reopen')).toBeDisabled();
+		expect(button('Reopen — Sam (#0)')).toBeDisabled();
 		expect(button('Reply to Sam')).toBeDisabled();
 		finish();
-		await waitFor(() => expect(button('Reopen')).toBeEnabled());
+		await waitFor(() => expect(button('Reopen — Sam (#0)')).toBeEnabled());
 		expect(onReview).toHaveBeenCalledTimes(1);
 	});
 
@@ -207,7 +242,7 @@ describe('DocxCommentThreadPanel', () => {
 		setLocale('zh');
 		await tick();
 		expect(screen.getByRole('heading', { name: '批注' })).toBeVisible();
-		expect(button('重新打开')).toBeEnabled();
+		expect(button('重新打开 — Lee (#1)')).toBeEnabled();
 		await fireEvent.click(button('回复 Sam'));
 		await fireEvent.input(screen.getByRole('textbox'), { target: { value: '草稿' } });
 		setLocale('de');
@@ -215,7 +250,7 @@ describe('DocxCommentThreadPanel', () => {
 		expect(screen.getByRole('heading', { name: 'Kommentare' })).toBeVisible();
 		expect(screen.getByRole('textbox')).toHaveValue('草稿');
 		await fireEvent.click(button('Abbrechen'));
-		expect(button('Erledigen')).toBeEnabled();
+		expect(button('Erledigen — Sam (#0)')).toBeEnabled();
 		await rerender({ threads: null });
 		expect(status()).toHaveTextContent('Kommentare nicht verfügbar.');
 	});

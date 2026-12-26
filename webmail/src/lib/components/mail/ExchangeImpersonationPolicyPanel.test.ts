@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import panelSource from './ExchangeImpersonationPolicyPanel.svelte?raw';
 import ExchangeImpersonationPolicyPanel, {
 	type ExchangeImpersonationScope
 } from './ExchangeImpersonationPolicyPanel.svelte';
@@ -38,12 +39,40 @@ afterEach(() => {
 });
 
 describe('ExchangeImpersonationPolicyPanel', () => {
+	it('wraps zoomed actions and preserves focus, borders and disabled states in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, forced?: 'none' | 'active') {
+			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === `(forced-colors: ${forced})`);
+			const rules = forced ? media?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		expect(style('.policy :global(button.sj-btn)')).toMatchObject({
+			height: 'auto', minHeight: 'var(--control-height)', maxWidth: '100%', whiteSpace: 'normal'
+		});
+		for (const selector of ['h2:focus-visible', '.policy :global(button:focus-visible)']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, 'none')).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
+			expect(style(selector, 'active')).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		expect(style('.policy', 'active')?.border).toBe('1px solid buttonborder');
+		expect(style('.policy :global(button.sj-btn:disabled)', 'active')).toMatchObject({
+			color: 'graytext', borderColor: 'graytext', opacity: '1'
+		});
+	});
+
 	it('identifies each assignment, including the scope and admin exclusion for a repeated actor', () => {
 		mountPanel();
 		const panel = screen.getByRole('region', { name: 'ApplicationImpersonation scopes' });
 		const rows = within(panel).getAllByRole('listitem');
 		expect(rows).toHaveLength(3);
 		const first = within(rows[0]);
+		expect(Array.from(rows[0].querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
+			.toEqual([ou.actor, ou.target, ou.id]);
 		for (const label of [ou.actor, 'Organizational unit (OU)', ou.target, 'Admins excluded', 'Active']) {
 			expect(first.getByText(label)).toBeVisible();
 		}
@@ -109,6 +138,8 @@ describe('ExchangeImpersonationPolicyPanel', () => {
 		await fireEvent.click(button);
 		const dialog = screen.getByRole('dialog', { name: 'Revoke this scope?' });
 		expect(dialog).toHaveFocus();
+		expect(Array.from(dialog.querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
+			.toEqual([filter.actor, filter.target, filter.id]);
 		for (const label of [filter.actor, filter.id, filter.target, 'Mailbox filter', 'Admins not excluded']) {
 			expect(within(dialog).getByText(label)).toBeVisible();
 		}

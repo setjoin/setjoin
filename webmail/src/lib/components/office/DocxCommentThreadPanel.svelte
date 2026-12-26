@@ -221,10 +221,11 @@
 									</Button>
 								{/if}
 								{#if row.id === thread.id}
+									{@const action = thread.resolved ? labels.reopen : labels.resolve}
 									<Button variant="secondary" disabled={locked} id="{uid}-toggle-{row.id}"
-										aria-describedby="{uid}-author-{row.id}"
+										aria-label="{action} — {row.author} (#{row.id})"
 										onclick={() => void submit({ type: thread.resolved ? 'reopen' : 'resolve', commentId: row.id })}>
-										{thread.resolved ? labels.reopen : labels.resolve}
+										{action}
 									</Button>
 								{/if}
 							</div>
@@ -320,9 +321,12 @@
 		max-width: 100%;
 		white-space: normal;
 	}
-	.comments :global(button.sj-btn:focus-visible), textarea:focus-visible {
-		outline: none;
-		box-shadow: var(--focus-ring);
+
+	@media (forced-colors: none) {
+		.comments :global(button.sj-btn:focus-visible), textarea:focus-visible {
+			outline: none;
+			box-shadow: var(--focus-ring);
+		}
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
@@ -334,11 +338,18 @@
 	}
 
 	@media (forced-colors: active) {
+		.comments { border: 1px solid ButtonBorder; }
+		h3::before { border: 1px solid CanvasText; }
 		.thread, article:not([data-depth="0"]), blockquote, textarea { border-color: ButtonBorder; }
-		textarea:disabled { color: GrayText; border-color: GrayText; }
+		textarea:disabled, .comments :global(button.sj-btn:disabled) {
+			color: GrayText;
+			border-color: GrayText;
+			opacity: 1;
+		}
 		.comments :global(button.sj-btn:focus-visible), textarea:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
+			box-shadow: none;
 		}
 	}
 </style>

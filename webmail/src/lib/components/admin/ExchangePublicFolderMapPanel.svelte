@@ -60,8 +60,12 @@
 		}
 	} satisfies Record<Locale, Record<string, string>>;
 
+	const MAX_ROWS = 1000;
+	const MAX_FIELD_CHARS = 512;
+
 	function hasText(value: unknown): value is string {
-		return typeof value === 'string' && value.trim().length > 0;
+		return typeof value === 'string' && value.length <= MAX_FIELD_CHARS
+			&& value.trim().length > 0 && !/[\p{Cc}\p{Bidi_Control}]/u.test(value);
 	}
 
 	function validCount(value: number) {
@@ -80,6 +84,7 @@
 
 	function validate(rows: readonly PublicFolderMapping[] | null) {
 		if (!Array.isArray(rows)) return 'unavailable';
+		if (rows.length > MAX_ROWS) return 'invalid';
 		const ids: string[] = [];
 		for (const row of rows) {
 			if (!validRow(row)) return 'invalid';
@@ -113,7 +118,7 @@
 	{:else}
 		<!-- Keep the table keyboard-scrollable on narrow screens. -->
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-		<div class="scroll" role="region" aria-label={copy.target} tabindex="0">
+		<div class="scroll" role="region" aria-labelledby="{uid}-title" tabindex="0">
 			<table class="data-table" aria-labelledby="{uid}-title">
 				<thead>
 					<tr>
@@ -127,17 +132,17 @@
 					{#each mappings as row, index (row.folderId)}
 						<tr class:blocked={row.hierarchyError !== null}>
 							<th scope="row" id="{uid}-source-{index}">
-								<bdi>{row.path}</bdi>
-								<code><bdi>{row.folderId}</bdi></code>
+								<bdi dir="auto">{row.path}</bdi>
+								<code><bdi dir="auto">{row.folderId}</bdi></code>
 							</th>
 							<td>
 								{#if row.hierarchyError}
 									<strong>{copy[row.hierarchyError]}</strong>
 								{:else if row.target?.kind === 'mailbox'}
-									<div>{copy.mailbox} <bdi>{row.target.mailbox}</bdi></div>
-									<div>{copy.tag} <bdi>{row.target.tag}</bdi></div>
+									<div>{copy.mailbox} <bdi dir="auto">{row.target.mailbox}</bdi></div>
+									<div>{copy.tag} <bdi dir="auto">{row.target.tag}</bdi></div>
 								{:else if row.target?.kind === 'drive'}
-									{copy.drive} <bdi>{row.target.space}</bdi>
+									{copy.drive} <bdi dir="auto">{row.target.space}</bdi>
 								{/if}
 							</td>
 							<td class="count">{copy.number.format(row.itemCount)}</td>
@@ -216,9 +221,12 @@
 		max-width: 100%;
 		white-space: normal;
 	}
-	.scroll:focus-visible, .review :global(button.sj-btn:focus-visible) {
-		outline: none;
-		box-shadow: var(--focus-ring);
+
+	@media (forced-colors: none) {
+		.scroll:focus-visible, .review :global(button.sj-btn:focus-visible) {
+			outline: none;
+			box-shadow: var(--focus-ring);
+		}
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
@@ -229,10 +237,14 @@
 	}
 
 	@media (forced-colors: active) {
-		.panel, .warning, .blocked, [role="alert"] { border: 1px solid CanvasText; }
+		.panel, .warning, [role="alert"], .data-table th, .data-table td, .review :global(button.sj-btn) {
+			border: 1px solid ButtonBorder;
+		}
+		.warning::before { border: 1px solid CanvasText; }
 		.scroll:focus-visible, .review :global(button.sj-btn:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
+			box-shadow: none;
 		}
 	}
 </style>

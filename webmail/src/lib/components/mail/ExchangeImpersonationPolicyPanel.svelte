@@ -173,15 +173,15 @@
 	<dl>
 		<div>
 			<dt>{text.actor}</dt>
-			<dd><bdi>{row.actor}</bdi></dd>
+			<dd><bdi dir="auto">{row.actor}</bdi></dd>
 		</div>
 		<div>
 			<dt>{text[row.scopeType]}</dt>
-			<dd><bdi>{row.target}</bdi></dd>
+			<dd><bdi dir="auto">{row.target}</bdi></dd>
 		</div>
 		<div>
 			<dt>{text.id}</dt>
-			<dd><bdi>{row.id}</bdi></dd>
+			<dd><bdi dir="auto">{row.id}</bdi></dd>
 		</div>
 	</dl>
 	<div class="badges">
@@ -274,9 +274,18 @@
 		white-space: normal;
 	}
 	.policy :global(.sj-dialog__footer) { flex-wrap: wrap; }
-	h2:focus-visible, .policy :global(button:focus-visible) {
-		outline: none;
-		box-shadow: var(--focus-ring);
+	.policy :global(button.sj-btn) {
+		height: auto;
+		min-height: var(--control-height);
+		max-width: 100%;
+		white-space: normal;
+	}
+
+	@media (forced-colors: none) {
+		h2:focus-visible, .policy :global(button:focus-visible) {
+			outline: none;
+			box-shadow: var(--focus-ring);
+		}
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
@@ -287,10 +296,17 @@
 	}
 
 	@media (forced-colors: active) {
+		.policy { border: 1px solid ButtonBorder; }
 		li { border-color: ButtonBorder; }
+		.policy :global(button.sj-btn:disabled) {
+			color: GrayText;
+			border-color: GrayText;
+			opacity: 1;
+		}
 		h2:focus-visible, .policy :global(button:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
+			box-shadow: none;
 		}
 	}
 </style>
