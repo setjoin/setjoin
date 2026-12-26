@@ -23,6 +23,7 @@ pub type Body = http_body_util::combinators::BoxBody<bytes::Bytes, BoxError>;
 pub mod admin_identity_input;
 pub mod assist;
 pub mod attachment;
+pub mod autodiscover_handler;
 pub mod blobs;
 pub mod booking_mail;
 pub mod caldav;
