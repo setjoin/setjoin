@@ -141,6 +141,7 @@
 
 pub mod branch_merge;
 pub mod captions;
+pub mod comment_threads;
 pub mod complex_objects;
 mod error;
 pub mod exchange;

@@ -4,8 +4,10 @@
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod autodiscover;
-pub mod eas_activesync_air_filter;
 pub mod autodiscover_scp_plan;
+pub mod eas_activesync_air_filter;
+#[cfg(feature = "wire")]
+pub mod autodiscover_conformance;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
 pub mod eas_policy;
@@ -13,10 +15,12 @@ pub mod eas_provision;
 pub mod eas_search;
 pub mod eas_session_engine;
 pub mod eas_sync;
+pub mod eas_wbxml_vectors;
 pub mod ews_availability;
 pub mod ews_conversation;
 pub mod ews_create_item;
 pub mod ews_dispatch;
+pub mod ews_impersonation_guard;
 pub mod ews_oof_settings;
 pub mod ews_soap;
 pub mod ews_streaming_notify;
@@ -30,9 +34,11 @@ pub mod mapi_http;
 pub mod mapi_notification;
 pub mod mapi_nspi;
 pub mod mapi_rop;
+pub mod mapi_rop_bounds;
 pub mod mapi_rop_codec;
 pub mod mapi_session_engine;
 pub mod oab_binpatch;
+pub mod oab_manifest_verifier;
 #[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;

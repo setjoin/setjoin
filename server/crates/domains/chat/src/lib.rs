@@ -6,6 +6,7 @@ pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod members;
 pub mod offline_sync;
+pub mod presence_typing_policy;
 pub mod retention_purge_plan;
 pub mod sql;
 pub mod thread_summary;

@@ -33,6 +33,7 @@ pub mod m365;
 mod microsoft;
 pub mod parity_diff_report;
 pub mod pst_export_plan;
+pub mod public_folder_planner;
 
 pub use imap::{ImapConfig, ImapConnector};
 

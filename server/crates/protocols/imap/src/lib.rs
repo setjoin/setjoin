@@ -7,6 +7,7 @@ mod auth;
 mod conn;
 pub mod exchange_idle_bridge;
 pub mod exchange_extensions;
+pub mod connection_budget;
 mod folders;
 mod hooks;
 mod idle;
