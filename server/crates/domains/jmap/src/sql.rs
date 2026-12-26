@@ -991,10 +991,12 @@ pub const ACCOUNT_PRIMARY_MAILBOX: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Resolve the method grant first. Capability minting rechecks the grant
+// before reporting a suspended or detached mailbox.
 pub const ACCOUNT_DELEGATE_GRANTS: SqlContract = SqlContract {
     id: "jmap.account.delegate_grants",
     domain: "jmap",
-    sql: "SELECT DISTINCT md.permission::text FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id JOIN users actor ON actor.id=md.user_id WHERE md.mailbox_id=$1 AND md.user_id=$2 AND actor.enabled AND mb.enabled AND mb.user_id IS DISTINCT FROM $2 AND public.mailbox_lifecycle_access_allowed(mb.id)",
+    sql: "SELECT DISTINCT md.permission::text FROM mailbox_delegates md JOIN mailboxes mb ON mb.id=md.mailbox_id JOIN users actor ON actor.id=md.user_id WHERE md.mailbox_id=$1 AND md.user_id=$2 AND actor.enabled AND mb.user_id IS DISTINCT FROM $2",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("permission", Type::TEXT)],
     scope: SqlScope::UserScoped,

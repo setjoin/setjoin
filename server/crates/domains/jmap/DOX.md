@@ -190,9 +190,11 @@ a thread ID at most once.
 
 The retired `feature.rust_mark_read` and `feature.rust_inbox_list` switches
 do not affect mail commands. The host admits once through the shared policy
-gate. Both query adapters reject inaccessible accounts with
-`accountNotFound`. Delegated mailboxes require a current method-specific
-grant. [Database tests](../../../bins/setjoind/tests/jmap_db.rs) check both
+gate. For a foreign mailbox, [family account resolution](src/http/account.rs)
+returns `accountNotFound` without a live grant, even during suspension.
+After the grant passes the method gate, capability minting rechecks it
+before reporting suspended or detached access as `forbidden`.
+[Database tests](../../../bins/setjoind/tests/jmap_db.rs) check both
 switch settings, encrypted mail without a key and the 429 response from
 `EdgeLimit::for_front_door`.
 
