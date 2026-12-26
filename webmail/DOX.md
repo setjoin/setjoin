@@ -1860,6 +1860,18 @@ organizer and admitted participants against capacity.
 Live server enforcement and revocation, UI, second-device and media checks,
 licensed load testing and isolated Teams comparison remain pending.
 
+### Telephony, emergency calling and meeting rooms (G23, #1044)
+
+The [Stage 0 contract](src/lib/collab/telephonyRoomsContract.ts) is pure
+TypeScript and default OFF. A virtual provider can declare its scope and room
+device references for one site. Availability stays false.
+The [synthetic cases](src/lib/collab/telephonyRoomsContract.test.ts) specify
+refusal without configuration, failed handoffs and manual fallback. Emergency
+receipts always refuse handoff and identify an independent emergency service
+as the fallback. The contract handles no calls, numbers, emergency addresses,
+routing or hardware. Live server and admin UI integration, device checks and
+independent product comparison remain pending approval and evidence.
+
 ---
 
 ### Apps launcher (`src/routes/apps/+page.svelte`)
