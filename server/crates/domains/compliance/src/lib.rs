@@ -8,6 +8,7 @@ pub mod custodian_bundle;
 pub mod dlp_exchange_policy;
 pub mod export;
 pub mod kql;
+pub mod mailbox_audit_log;
 pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
 pub mod retention;
