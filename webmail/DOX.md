@@ -1218,6 +1218,21 @@ the reducer-backed pre-storage BZ140 remains the malicious-client authority.
 
 ---
 
+### Collaboration apps and bots (G20, #1168)
+
+[`appsBotsAccess.ts`](src/lib/collab/appsBotsAccess.ts) and its
+[synthetic cases](src/lib/collab/appsBotsAccess.test.ts) are a pure Stage 0
+design. Access defaults OFF. Each self-hosted tab, bot or meeting extension
+requires separate SP-D approval and an administrator grant for its manifest
+revision, entry, exit and actions. Each action checks the organization, current
+user and resource. Posts identify the app and surface. With a fresh snapshot,
+denial, revocation or exit drops the subscription and blocks queued delivery.
+Reapproval requires a new grant generation.
+
+No marketplace, live installation or rollout change. Server enforcement and
+subscription cancellation, admin and user UI, second-device checks and an
+approved isolated Teams and app directory comparison remain unverified.
+
 ### Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appForPath` route guard in `+layout.svelte`, `'chat'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.chat` (DEFAULT OFF, enforced server-side at the reducer/route layer — the client guard here is UX only).
