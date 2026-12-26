@@ -32,12 +32,22 @@
 	const slide = $derived(editor.current);
 	const position = $derived(`Slide ${editor.index + 1} of ${editor.slides.length}`);
 	let rail = $state<HTMLDivElement>();
-	let presenting = $state(false);
+	let slideshowTrigger = $state<HTMLButtonElement>();
+	const presenting = $derived(slideshowTrigger !== undefined);
 
 	$effect(() => {
 		// Never present a replacement deck without an explicit start.
-		if (source) return () => { presenting = false; };
+		if (source) return () => { slideshowTrigger = undefined; };
 	});
+
+	function endSlideshow() {
+		const trigger = slideshowTrigger;
+		slideshowTrigger = undefined;
+		// Wait for the focus trap to unmount and the workspace to lose inert.
+		void tick().then(() => {
+			if (!presenting && trigger?.isConnected) trigger.focus();
+		});
+	}
 
 	async function focusSelected() {
 		await tick();
@@ -53,7 +63,12 @@
 	function railKey(event: KeyboardEvent, index: number) {
 		if (event.isComposing) return;
 		const key = event.key;
-		if (event.ctrlKey || event.metaKey) {
+		if (event.altKey) {
+			if (event.ctrlKey || event.metaKey) return;
+			if (key === 'ArrowUp') editor.apply('up');
+			else if (key === 'ArrowDown') editor.apply('down');
+			else return;
+		} else if (event.ctrlKey || event.metaKey) {
 			switch (key.toLowerCase()) {
 				case 'd': editor.apply('duplicate'); break;
 				case 'z': editor.restore(event.shiftKey ? 'redo' : 'undo'); break;
@@ -62,14 +77,8 @@
 			}
 		} else {
 			switch (key) {
-				case 'ArrowUp':
-					if (event.altKey) editor.apply('up');
-					else editor.select(index - 1);
-					break;
-				case 'ArrowDown':
-					if (event.altKey) editor.apply('down');
-					else editor.select(index + 1);
-					break;
+				case 'ArrowUp': editor.select(index - 1); break;
+				case 'ArrowDown': editor.select(index + 1); break;
 				case 'Home': editor.select(0); break;
 				case 'End': editor.select(editor.slides.length - 1); break;
 				case 'Insert': editor.apply('add'); break;
@@ -83,6 +92,7 @@
 	}
 
 	function showKey(event: KeyboardEvent) {
+		if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
 		switch (event.key) {
 			case 'ArrowRight':
 			case 'ArrowDown': editor.select(editor.index + 1); break;
@@ -122,9 +132,10 @@
 			<span role="status" aria-live="polite" aria-atomic="true">
 				{editor.saving ? 'Saving…' : editor.dirty ? 'Unsaved changes' : 'No unsaved changes'}
 			</span>
-			<Button variant="secondary" disabled={!slide} onclick={() => {
+			<Button variant="secondary" disabled={!slide} onclick={event => {
 				if (!slide || revoked) return;
-				presenting = true;
+				// Applying inert can blur the button before focusTrap sees it.
+				slideshowTrigger = event.currentTarget;
 				onStartSlideshow?.(slide.id);
 			}}>
 				<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75">
@@ -223,7 +234,7 @@
 
 	{#if presenting && slide}
 		<div class="show" role="dialog" aria-modal="true" aria-label="Slideshow" tabindex="-1"
-			use:focusTrap={{ onEscape: () => presenting = false }} onkeydown={showKey}>
+			use:focusTrap={{ onEscape: endSlideshow }} onkeydown={showKey}>
 			<div class="screen" aria-live="polite" aria-atomic="true">
 				{@render preview(slide, 100)}
 			</div>
@@ -232,7 +243,7 @@
 				<span>{position}</span>
 				<Button variant="secondary" disabled={editor.index === editor.slides.length - 1}
 					onclick={() => editor.select(editor.index + 1)}>Next slide</Button>
-				<Button variant="ghost" onclick={() => presenting = false}>End slideshow</Button>
+				<Button variant="ghost" onclick={endSlideshow}>End slideshow</Button>
 			</div>
 		</div>
 	{/if}
