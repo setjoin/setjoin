@@ -134,7 +134,9 @@ fn parse_string(input: &str, limit: usize, too_long: Error) -> Result<(&str, &st
         if digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err(Error::InvalidSyntax);
         }
-        let len = digits.parse::<usize>().map_err(|_| Error::InvalidSyntax)?;
+        // RFC 3501 number is unsigned 32-bit even on a 64-bit host.
+        let len = digits.parse::<u32>().map_err(|_| Error::InvalidSyntax)?;
+        let len = usize::try_from(len).map_err(|_| too_long)?;
         if len > limit {
             return Err(too_long);
         }
@@ -383,6 +385,13 @@ mod tests {
             Err(ArgumentTooLong)
         );
         Ok(())
+    }
+
+    #[test]
+    fn literal_number_overflow_is_syntax_not_a_field_limit() {
+        assert_eq!(check("(\"os\" {4294967295}\r\n"), Err(ValueTooLong));
+        assert_eq!(check("(\"os\" {4294967296}\r\n"), Err(InvalidSyntax));
+        assert_eq!(check("({9999999999}\r\n"), Err(InvalidSyntax));
     }
 
     #[test]

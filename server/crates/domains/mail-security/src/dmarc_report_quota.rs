@@ -135,6 +135,7 @@ impl ReportQuota {
         if uris.iter().any(|uri| wire_bytes > uri.max_bytes) {
             return Err(Denial::ReportTooLarge);
         }
+        check_recipients(&uris)?;
         let day = unix_seconds / DAY_SECONDS;
         if day < self.day {
             return Err(Denial::ClockRegression);
@@ -169,18 +170,14 @@ impl ReportQuota {
             }
         }
 
+        // DNS replacements can collapse distinct aliases into one mailbox.
+        check_recipients(&uris)?;
         let mut destinations: Vec<Destination> = Vec::new();
         destinations
             .try_reserve(uris.len())
             .map_err(|_| Denial::Capacity)?;
         for uri in uris {
             let mailbox = format!("{}@{}", uri.local, uri.host.to_ascii_lowercase());
-            if destinations
-                .iter()
-                .any(|d| d.mailbox.eq_ignore_ascii_case(&mailbox))
-            {
-                return Err(Denial::DuplicateRecipient);
-            }
             destinations.push(Destination {
                 mailbox,
                 max_bytes: uri.max_bytes,
@@ -259,6 +256,18 @@ struct Uri<'a> {
     local: &'a str,
     host: &'a str,
     max_bytes: u64,
+}
+
+// At most MAX_URIS entries. Compare borrowed mailboxes regardless of size tags.
+fn check_recipients(uris: &[Uri<'_>]) -> Result<(), Denial> {
+    for (index, uri) in uris.iter().enumerate() {
+        if uris.iter().take(index).any(|other| {
+            other.host.eq_ignore_ascii_case(uri.host) && other.local.eq_ignore_ascii_case(uri.local)
+        }) {
+            return Err(Denial::DuplicateRecipient);
+        }
+    }
+    Ok(())
 }
 
 fn parse_lists(
@@ -734,6 +743,20 @@ mod tests {
             Some(DailyLimit)
         );
         q.admit(failure, Failure, 1, DAY_SECONDS, allow).unwrap();
+    }
+
+    #[test]
+    fn duplicate_recipients_precede_quota_staging_and_dns() {
+        let mut q = quota();
+        let list = format!("{REMOTE},mailto:other@second.test,mailto:TEAM@collector.TEST!2k");
+        // A single byte fits the batch budget. Two 2 KiB charges would fail staging.
+        for bytes in [1, 2048] {
+            assert_eq!(
+                q.admit(record(&list), Aggregate, bytes, 0, no_lookup).err(),
+                Some(DuplicateRecipient)
+            );
+        }
+        q.admit(record(REMOTE), Aggregate, 2048, 0, allow).unwrap();
     }
 
     #[test]
