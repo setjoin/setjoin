@@ -4,6 +4,7 @@
 
 pub mod breakout_allocator;
 pub mod breakout_broadcast_guard;
+pub mod breakout_roster_cap;
 pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
 pub mod caption_stream_rate_guard;
