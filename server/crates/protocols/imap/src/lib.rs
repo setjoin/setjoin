@@ -18,6 +18,7 @@ pub mod quota_move;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
+pub mod search_ast_planner;
 mod session;
 pub mod shared_namespace;
 pub mod sort_thread;
