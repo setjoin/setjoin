@@ -90,13 +90,17 @@ function validDelegate(row: Delegate): boolean {
 		&& !!row.name.trim() && !!row.email.trim();
 }
 
-type Field = 'delegate' | 'duration' | 'start' | 'end' | 'dndDays';
+type Field = 'delegate' | 'duration' | 'start' | 'end' | 'dndDays' | 'dndStart' | 'dndEnd';
 
 /** Ordered for field descriptions and focus on the first invalid control. */
 export function invalidFields(value: Preference): readonly Field[] {
 	const errors: Field[] = [];
-	if (value.kind === 'notifications' && (!Number.isInteger(value.dndDays)
-		|| value.dndDays < 0 || value.dndDays > 127)) errors.push('dndDays');
+	if (value.kind === 'notifications') {
+		const time = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+		if (!Number.isInteger(value.dndDays) || value.dndDays < 0 || value.dndDays > 127) errors.push('dndDays');
+		if (value.dndStart !== '' && !time.test(value.dndStart)) errors.push('dndStart');
+		if (value.dndEnd !== '' && !time.test(value.dndEnd)) errors.push('dndEnd');
+	}
 	if (value.kind === 'delegation' && value.enabled) {
 		if (!value.delegate || !validDelegate(value.delegate)) errors.push('delegate');
 		if (!localMinute(value.start)) errors.push('start');
@@ -210,7 +214,7 @@ export function review(form: PreferenceForm): Preference | null {
 // Save is serialized. The draft may keep changing while the exact submitted version is pending.
 export function submit(form: PreferenceForm): PreferenceForm {
 	const submitted = review(form);
-	if (!form.draft || !submitted || !dirty(form)) return form;
+	if (!form.draft || !submitted || !dirty({ ...form, draft: submitted })) return form;
 	return Object.freeze({
 		...form, status: 'saving', pending: Object.freeze({ source: form.draft, submitted }), discarded: null
 	});
