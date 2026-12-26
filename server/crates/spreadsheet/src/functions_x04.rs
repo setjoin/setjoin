@@ -101,14 +101,6 @@ fn dense(value: Value, ctx: &mut EvalContext<'_>) -> Calc<Vec<Value>> {
 // Every row-major index below is bounded by these validated dimensions.
 const MATRIX_LIMIT: usize = 100;
 
-fn matrix_shape(value: &Value) -> Calc<(usize, usize)> {
-    let (rows, cols) = shape(value)?;
-    if rows > MATRIX_LIMIT || cols > MATRIX_LIMIT {
-        return Err(num_error());
-    }
-    Ok((rows, cols))
-}
-
 fn matrix(value: Value, ctx: &mut EvalContext<'_>) -> Calc<Vec<f64>> {
     dense(value, ctx)?.into_iter().map(numeric).collect()
 }
@@ -142,8 +134,11 @@ fn identity(n: usize, ctx: &mut EvalContext<'_>) -> Calc<Vec<f64>> {
 fn unit(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<Value> {
     let [size] = arguments(args)?;
     let n = scalar(size)?.trunc();
-    if !(1.0..=MATRIX_LIMIT as f64).contains(&n) {
+    if !n.is_finite() || n > MATRIX_LIMIT as f64 {
         return Err(num_error());
+    }
+    if n < 1.0 {
+        return Err(invalid());
     }
     let n = n as usize;
     Ok(array(n, n, identity(n, ctx)?))
@@ -151,10 +146,13 @@ fn unit(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<Value> {
 
 fn multiply(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<Value> {
     let [left, right] = arguments(args)?;
-    let (rows, inner) = matrix_shape(&left)?;
-    let (other, cols) = matrix_shape(&right)?;
+    let (rows, inner) = shape(&left)?;
+    let (other, cols) = shape(&right)?;
     if inner != other {
         return Err(invalid());
+    }
+    if rows.max(inner).max(cols) > MATRIX_LIMIT {
+        return Err(num_error());
     }
     let left = matrix(left, ctx)?;
     let right = matrix(right, ctx)?;
@@ -177,9 +175,12 @@ fn multiply(args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Calc<Value> {
 // scaled column so a change of units in one column need not imply rank loss.
 fn eliminate(args: Vec<Value>, ctx: &mut EvalContext<'_>, invert: bool) -> Calc<Value> {
     let [input] = arguments(args)?;
-    let (n, cols) = matrix_shape(&input)?;
+    let (n, cols) = shape(&input)?;
     if n != cols {
         return Err(invalid());
+    }
+    if n > MATRIX_LIMIT {
+        return Err(num_error());
     }
     let mut a = matrix(input, ctx)?;
     charge(ctx, n * n * n * if invert { 2 } else { 1 })?;
@@ -188,6 +189,13 @@ fn eliminate(args: Vec<Value>, ctx: &mut EvalContext<'_>, invert: bool) -> Calc<
     } else {
         None
     };
+    let singular = || {
+        if invert {
+            Err(num_error())
+        } else {
+            Ok(Value::Number(0.0))
+        }
+    };
     let mut scales: Vec<_> = a
         .chunks_exact(n)
         .map(|row| row.iter().fold(0.0_f64, |s, x| s.max(x.abs())))
@@ -195,7 +203,7 @@ fn eliminate(args: Vec<Value>, ctx: &mut EvalContext<'_>, invert: bool) -> Calc<
     let mut column_scales = vec![0.0_f64; n];
     for (row, &scale) in a.chunks_exact(n).zip(&scales) {
         if scale == 0.0 {
-            return Err(num_error());
+            return singular();
         }
         for (column, x) in column_scales.iter_mut().zip(row) {
             *column = column.max(x.abs() / scale);
@@ -213,7 +221,7 @@ fn eliminate(args: Vec<Value>, ctx: &mut EvalContext<'_>, invert: bool) -> Calc<
             }
         }
         if best <= f64::EPSILON * n as f64 * column_scale {
-            return Err(num_error());
+            return singular();
         }
         if pivot != k {
             scales.swap(k, pivot);
@@ -278,7 +286,7 @@ fn factorial(args: Vec<Value>, ctx: &mut EvalContext<'_>, double: bool) -> Calc<
     } else {
         (0.0, 170.0, 1)
     };
-    if x < min || x.trunc() > max {
+    if !x.is_finite() || x < min || x.trunc() > max {
         return Err(num_error());
     }
     let n = x.max(0.0).trunc() as usize;
@@ -340,14 +348,24 @@ fn aggregate(args: Vec<Value>, ctx: &mut EvalContext<'_>, kind: Aggregate) -> Ca
     let mut integer = 0;
     let mut coefficient = 1.0;
     let mut seen = false;
-    for arg in args {
-        // Position is immaterial here. Keep even whole-column inputs sparse.
+    for mut arg in args {
+        while let Value::Reference(inner) = arg {
+            arg = *inner;
+        }
+        let (rows, cols) = shape(&arg)?;
         let items = match arg {
             Value::RangeRef { items, .. } | Value::Array { values: items, .. } => items,
             value => vec![value],
         };
+        charge(ctx, items.len().max(1))?;
+        // One absent cell makes the LCM zero. Still validate every stored
+        // operand, without expanding sparse references such as A:A.
+        if matches!(kind, Aggregate::Lcm) && items.len() < rows.saturating_mul(cols) {
+            integer = 0;
+            seen = true;
+        }
         for item in items {
-            if matches!(item, Value::Empty) {
+            if matches!(item, Value::Empty) && !matches!(kind, Aggregate::Lcm) {
                 continue;
             }
             let n = natural(scalar(item)?)?;

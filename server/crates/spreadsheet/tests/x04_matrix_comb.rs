@@ -4,7 +4,7 @@
 
 mod support;
 
-use setjoin_spreadsheet::{CellAddr, CellValue, Error, Workbook};
+use setjoin_spreadsheet::{CellAddr, CellFormat, CellValue, Error, Workbook};
 use support::{a1, replace_part_text};
 
 fn close(actual: Option<&CellValue>, expected: f64, label: &str) {
@@ -206,6 +206,34 @@ fn numbers(cases: &[(&str, f64)]) {
 }
 
 #[test]
+fn singular_matrices_have_zero_determinant_and_no_inverse() {
+    for input in ["{0}", "{0,0;0,0}", "{1,2;2,4}", "{1,2,3;4,5,6;7,8,9}"] {
+        assert_eq!(
+            result(&format!("MDETERM({input})")),
+            CellValue::Number(0.0),
+            "{input}"
+        );
+        errors("#NUM!", &[&format!("MINVERSE({input})")]);
+    }
+}
+
+#[test]
+fn invalid_matrix_dimensions_take_precedence_over_resource_limits() {
+    errors(
+        "#VALUE!",
+        &[
+            "MUNIT(0)",
+            "MUNIT(-1)",
+            "MUNIT(0.5)",
+            "MDETERM(A:A)",
+            "MINVERSE(A:A)",
+            "MMULT(A:A,{1;2})",
+            "MMULT(1,A:A)",
+        ],
+    );
+}
+
+#[test]
 fn pivoting_rectangular_products_spill_consumers_and_dimension_bounds() {
     let mut wb = Workbook::with_sheet_name("Matrices").unwrap();
     wb.set_formula(0, a1("A1"), "MINVERSE({0,2;4,1})").unwrap();
@@ -240,18 +268,12 @@ fn pivoting_rectangular_products_spill_consumers_and_dimension_bounds() {
     errors(
         "#NUM!",
         &[
-            "MDETERM({1,2;2,4})",
-            "MINVERSE({1,2;2,4})",
-            "MINVERSE({0})",
-            "MDETERM({0,0;0,0})",
-            "MINVERSE({1,2,3;4,5,6;7,8,9})",
-            "MUNIT(0)",
-            "MUNIT(-1)",
             "MUNIT(101)",
             "MUNIT(1E300)",
             "MINVERSE(A1:CZ104)",
-            "MDETERM(A:A)",
+            "MDETERM(A1:CZ104)",
             "MMULT(A:A,1)",
+            "MMULT(1,A1:CZ1)",
             "MMULT(1E300,1E300)",
             "MDETERM({1E300,0;0,1E300})",
             "MINVERSE(1E-310)",
@@ -389,8 +411,14 @@ fn gcd_and_lcm_accept_ranges_validate_every_operand_and_bound_exact_integers() {
     }
     for (cell, formula, expected) in [
         ("B1", "GCD(A:A)", 2.0),
-        ("B2", "LCM(A:A)", 12.0),
+        ("B2", "LCM(A:A)", 0.0),
         ("B3", "MULTINOMIAL(A:A)", 210.0),
+        ("B4", "LCM(A2,6)", 0.0),
+        ("B5", "LCM(A2:A2,6)", 0.0),
+        ("B6", "LCM(A1:A3)", 0.0),
+        ("B7", "GCD(A2,6)", 6.0),
+        ("B8", "MULTINOMIAL(A2,2,3)", 10.0),
+        ("B9", "LCM(6,C1:C3)", 0.0),
     ] {
         wb.set_formula(0, a1(cell), formula).unwrap();
         close(
@@ -399,6 +427,56 @@ fn gcd_and_lcm_accept_ranges_validate_every_operand_and_bound_exact_integers() {
             formula,
         );
     }
+}
+
+#[test]
+fn lcm_validates_populated_cells_after_sparse_and_explicit_blanks() {
+    let mut wb = Workbook::with_sheet_name("Inputs").unwrap();
+    wb.set_cell_value(0, a1("A1"), CellValue::Number(4.0))
+        .unwrap();
+    wb.set_formula(0, a1("B1"), "LCM(A1:A3)").unwrap();
+    wb.set_formula(0, a1("B2"), "LCM(A:A)").unwrap();
+    for styled in [false, true] {
+        if styled {
+            wb.set_cell_format(0, a1("A2"), &CellFormat::general().with_bold())
+                .unwrap();
+        }
+        for (value, expected) in [
+            (CellValue::Number(6.0), CellValue::Number(0.0)),
+            (
+                CellValue::Error("#N/A".into()),
+                CellValue::Error("#N/A".into()),
+            ),
+            (CellValue::Number(-1.0), CellValue::Error("#NUM!".into())),
+            (
+                CellValue::Text("bad".into()),
+                CellValue::Error("#VALUE!".into()),
+            ),
+        ] {
+            wb.set_cell_value(0, a1("A3"), value).unwrap();
+            wb.recalculate_incremental().unwrap();
+            for cell in ["B1", "B2"] {
+                assert_eq!(
+                    wb.effective_value(0, a1(cell)),
+                    Some(&expected),
+                    "{cell}, styled={styled}"
+                );
+            }
+        }
+    }
+    wb.set_cell_value(0, a1("A2"), CellValue::Number(2.0))
+        .unwrap();
+    wb.set_cell_value(0, a1("A3"), CellValue::Number(6.0))
+        .unwrap();
+    wb.recalculate_incremental().unwrap();
+    assert_eq!(
+        wb.effective_value(0, a1("B1")),
+        Some(&CellValue::Number(12.0))
+    );
+    assert_eq!(
+        wb.effective_value(0, a1("B2")),
+        Some(&CellValue::Number(0.0))
+    );
 }
 
 #[test]
