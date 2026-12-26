@@ -6,6 +6,7 @@ pub mod artifact;
 pub mod autodiscover;
 pub mod eas_policy;
 pub mod eas_sync;
+pub mod ews_availability;
 pub mod ews_soap;
 pub mod ews_subscription;
 #[cfg(feature = "wire")]

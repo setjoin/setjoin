@@ -62,6 +62,7 @@ pub struct SyncWindow {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
+    InvalidFolderSyncKey,
     InvalidSyncKey,
     InvalidPolicyKey,
     InvalidCollection,
@@ -78,6 +79,7 @@ impl Error {
     /// Other failures need context from the transport or provisioning layer.
     pub fn status(self) -> Option<u8> {
         match self {
+            Self::InvalidFolderSyncKey => Some(9),
             Self::InvalidSyncKey => Some(3),
             Self::InvalidHeartbeat { .. } => Some(5),
             _ => None,
@@ -179,10 +181,7 @@ impl DeviceState {
         Ok(())
     }
 
-    fn advance(&mut self, supplied: SyncKey, expected: SyncKey) -> Result<SyncKey, Error> {
-        if supplied != expected {
-            return Err(Error::InvalidSyncKey);
-        }
+    fn issue_sync_key(&mut self) -> Result<SyncKey, Error> {
         let SyncKey(last) = self.last_issued;
         self.last_issued = SyncKey(last.checked_add(1).ok_or(Error::KeyExhausted)?);
         Ok(self.last_issued)
@@ -191,7 +190,10 @@ impl DeviceState {
     /// FolderSync has a single cursor independent of all item collections.
     pub fn folder_sync(&mut self, policy: PolicyKey, key: SyncKey) -> Result<SyncKey, Error> {
         self.authorize(policy)?;
-        self.hierarchy = self.advance(key, self.hierarchy)?;
+        if key != self.hierarchy {
+            return Err(Error::InvalidFolderSyncKey);
+        }
+        self.hierarchy = self.issue_sync_key()?;
         Ok(self.hierarchy)
     }
 
@@ -217,7 +219,10 @@ impl DeviceState {
             .get(collection_id)
             .copied()
             .unwrap_or_default();
-        let sync_key = self.advance(key, expected)?;
+        if key != expected {
+            return Err(Error::InvalidSyncKey);
+        }
+        let sync_key = self.issue_sync_key()?;
         self.collections.insert(collection_id.to_owned(), sync_key);
         Ok(SyncWindow {
             sync_key,
@@ -333,12 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn mismatched_keys_report_command_specific_status() {
+        let mut device = provisioned();
+        let bad = SyncKey(1);
+        let folder = device.folder_sync(ACTIVE, bad).unwrap_err();
+        let items = device.sync(ACTIVE, "inbox", bad, 1).unwrap_err();
+        assert_eq!(folder.status(), Some(9));
+        assert_eq!(items.status(), Some(3));
+        assert_eq!(device.folder_sync(ACTIVE, SyncKey(0)), Ok(SyncKey(1)));
+    }
+
+    #[test]
     fn keys_are_monotonic_and_bound_to_their_scope() {
         let mut device = provisioned();
-        assert_eq!(Error::InvalidSyncKey.status(), Some(3));
         assert_eq!(
             device.folder_sync(ACTIVE, SyncKey(9)),
-            Err(Error::InvalidSyncKey)
+            Err(Error::InvalidFolderSyncKey)
         );
         let folder = device.folder_sync(ACTIVE, SyncKey(0)).unwrap();
         assert_eq!(
@@ -359,7 +374,7 @@ mod tests {
         }
         assert_eq!(
             device.folder_sync(ACTIVE, inbox),
-            Err(Error::InvalidSyncKey)
+            Err(Error::InvalidFolderSyncKey)
         );
         let next = device.sync(ACTIVE, "inbox", inbox, 1).unwrap().sync_key;
         assert_eq!(next, SyncKey(sent.0 + 1));
@@ -370,7 +385,7 @@ mod tests {
         assert!(device.folder_sync(ACTIVE, folder).unwrap().0 > next.0);
         assert_eq!(
             device.folder_sync(ACTIVE, folder),
-            Err(Error::InvalidSyncKey)
+            Err(Error::InvalidFolderSyncKey)
         );
         assert!(device.sync(ACTIVE, "sent", sent, 1).is_ok());
     }

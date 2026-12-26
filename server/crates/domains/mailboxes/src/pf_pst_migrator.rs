@@ -403,23 +403,25 @@ fn review_folders<'a>(inventory: &'a Inventory, issues: &mut Vec<Remediation<'a>
         }
         let Some(mail) = &folder.mail else { continue };
         let mut claim = |field, value: &'a str, primary: bool| {
-            let key = normalized(field, value);
+            let raw = value.trim();
             let valid = match field {
                 MailField::Alias => {
-                    !key.is_empty()
-                        && !key.contains(['@', ':'])
-                        && !key.contains(char::is_whitespace)
+                    !raw.is_empty()
+                        && !raw.contains(['@', ':'])
+                        && !raw.contains(char::is_whitespace)
                 }
-                MailField::Address if !primary && key.contains(':') => key
-                    .split_once(':')
-                    .is_some_and(|(kind, addr)| !kind.is_empty() && !addr.trim().is_empty()),
-                MailField::Address => key.split_once('@').is_some_and(|(local, domain)| {
-                    !local.is_empty()
-                        && !domain.is_empty()
-                        && !domain.contains('@')
-                        && !key.contains(':')
-                        && !key.contains(char::is_whitespace)
-                }),
+                MailField::Address => match raw.split_once(':') {
+                    Some(_) if primary => false,
+                    Some((kind, address)) if kind.eq_ignore_ascii_case("smtp") => {
+                        bare_smtp(address.trim())
+                    }
+                    Some((kind, address)) => {
+                        !kind.is_empty()
+                            && !kind.contains(char::is_whitespace)
+                            && !address.trim().is_empty()
+                    }
+                    None => bare_smtp(raw),
+                },
             };
             if !valid || value.chars().any(char::is_control) {
                 issues.push(Remediation::InvalidMailValue {
@@ -428,6 +430,7 @@ fn review_folders<'a>(inventory: &'a Inventory, issues: &mut Vec<Remediation<'a>
                     value,
                 });
             }
+            let key = normalized(field, value);
             claims.entry((field, key)).or_default().insert(id);
         };
         claim(MailField::Alias, &mail.alias, false);
@@ -457,6 +460,16 @@ fn review_folders<'a>(inventory: &'a Inventory, issues: &mut Vec<Remediation<'a>
             });
         }
     }
+}
+
+fn bare_smtp(address: &str) -> bool {
+    address.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !address.contains(':')
+            && !address.contains(char::is_whitespace)
+    })
 }
 
 // Exchange may repeat the primary SMTP address in the proxy list. Compare
@@ -714,6 +727,34 @@ mod tests {
         let result = plan(&inventory, 1);
         assert!(result.is_ready());
         assert_eq!(result.folders[0].folder.mail.as_ref(), Some(&identity));
+    }
+
+    #[test]
+    fn mail_validation_checks_prefixes_before_normalizing_claims() {
+        let primary = " SMTP:alice@example.org ";
+        let proxies = [
+            "smtp:smtp:alice@example.org",
+            " SmTp:x500:/o=Old Org/cn=Alice ",
+            "X 500:/o=Old Org/cn=Alice",
+            "smtp :alice@example.org",
+        ];
+        let inventory = Inventory {
+            folders: vec![PublicFolder {
+                mail: Some(mail("alice", primary, &proxies)),
+                ..folder("a", None, 1)
+            }],
+            mailboxes: vec![mailbox(1, 1, 0)],
+            ..Inventory::default()
+        };
+        let result = plan(&inventory, 1);
+        assert_eq!(result.remediation.len(), 1 + proxies.len());
+        for value in std::iter::once(primary).chain(proxies) {
+            assert!(result.remediation.contains(&Remediation::InvalidMailValue {
+                folder: "a",
+                field: MailField::Address,
+                value,
+            }));
+        }
     }
 
     #[test]

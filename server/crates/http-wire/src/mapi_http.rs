@@ -277,6 +277,7 @@ fn rpc_buffer<'a>(reader: &mut Reader<'a>) -> Result<(u16, usize, &'a [u8]), Err
     let size = usize::from(reader.word()?);
     let actual = usize::from(reader.word()?);
     if version != 0
+        || size == 0
         || flags & !(LAST | COMPRESSED | XOR_MAGIC) != 0
         || (flags & COMPRESSED == 0 && size != actual)
         || (flags & COMPRESSED != 0 && size >= actual)
@@ -320,9 +321,6 @@ pub fn parse_auxiliary(bytes: &[u8]) -> Result<Vec<AuxBlock<'_>>, Error> {
     let (flags, _, data) = rpc_buffer(&mut Reader(bytes))?;
     if flags != LAST {
         return Err(Error::UnsupportedAuxiliaryFlags);
-    }
-    if data.is_empty() {
-        return Err(Error::InvalidAuxiliary);
     }
     let mut reader = Reader(data);
     while !reader.0.is_empty() {
@@ -839,6 +837,14 @@ mod tests {
             let mut bad = AUX.to_vec();
             bad[offset] = value;
             assert!(parse_auxiliary(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn rpc_buffers_require_a_nonempty_payload() {
+        for header in [[0, 0, 4, 0, 0, 0, 0, 0], [0, 0, 5, 0, 0, 0, 1, 0]] {
+            assert_eq!(validate_rops(&header), Err(Error::InvalidRpcBuffer));
+            assert_eq!(parse_auxiliary(&header), Err(Error::InvalidRpcBuffer));
         }
     }
 
