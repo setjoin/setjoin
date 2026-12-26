@@ -43,8 +43,8 @@
 
 <script lang="ts">
 	import { tick } from 'svelte';
-	import { SvelteMap } from 'svelte/reactivity';
-	import { Button, Checkbox, Dialog, Pagination, Progress, Select, Table } from '$lib/components/ui';
+	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { Button, Checkbox, Dialog, pageCount, Pagination, Progress, Select, Table } from '$lib/components/ui';
 
 	let {
 		sources, placeholders, batch, readOnly = false, revoked = false,
@@ -82,14 +82,20 @@
 	let sourceId = $state('');
 	let page = $state(1);
 	let pageSize = $state(25);
-	let busy = $state(false);
+	let pending = $state<symbol>();
+	const busy = $derived(pending !== undefined);
 	let problem = $state('');
 	let cancelling = $state(false);
 	let confirmed = $state(false);
 	let review = $state.raw<{ digest: string; planKey: string }>();
 	let dispatched = $state.raw<{ digest: string; rows: { rowIndex: number; recipient: string }[] }>();
+	// Forget recipients on revocation without reopening an uncertain dispatch.
+	const attemptedDigests = new SvelteSet<string>();
 	const locked = $derived(readOnly || revoked || busy);
-	const source = $derived(sourceId ? sources.find(item => item.id === sourceId) : sources[0]);
+	const source = $derived(sources.find(item => item.id === sourceId) ?? sources[0]);
+	$effect.pre(() => {
+		if (sourceId && source?.id !== sourceId) sourceId = '';
+	});
 	const options = $derived(sources.map(item => ({
 		value: item.id,
 		label: item.format === 'xlsx' ? `${item.name} · XLSX · ${item.sheet}` : `${item.name} · CSV`
@@ -171,6 +177,21 @@
 		validPolicy && current?.delivery === 'unconfirmed');
 	const approved = $derived(canApprove && current?.approval === 'approved');
 
+	$effect.pre(() => {
+		if (readOnly || revoked) {
+			pending = undefined;
+			problem = '';
+		}
+		if (revoked) {
+			step = 0;
+			sourceId = '';
+			selection = undefined;
+			page = 1;
+			pageSize = 25;
+			dispatched = undefined;
+		}
+	});
+
 	$effect(() => {
 		if (!approved) confirmed = false;
 		if (readOnly || revoked || review?.planKey !== planKey) review = undefined;
@@ -181,14 +202,18 @@
 		const receipts = new SvelteMap(current?.receipts.map(item => [item.rowIndex, item] as const));
 		return (dispatched?.rows ?? []).map(row => {
 			const receipt = receipts.get(row.rowIndex);
-			const state = receipt?.recipient === row.recipient ? receipt.state : undefined;
-			return { ...row, state, status: state ? receiptLabels[state] : 'Awaiting receipt' };
+			const receiptState = receipt?.recipient === row.recipient ? receipt.state : undefined;
+			return { ...row, state: receiptState, status: receiptState ? receiptLabels[receiptState] : 'Awaiting receipt' };
 		});
 	});
 	const finished = $derived(reports.filter(row => row.state === 'succeeded' || row.state === 'failed').length);
 	const complete = $derived(reports.length > 0 && finished === reports.length);
 	const canControl = $derived(!locked && step === 3 && !complete && validPolicy && current?.approval === 'approved' &&
 		(current.delivery === 'running' || current.delivery === 'paused' || current.delivery === 'stopped'));
+	const maxPage = $derived(pageCount(step === 3 ? reports.length : preview.length, pageSize));
+	$effect.pre(() => {
+		if (page < 1 || page > maxPage) page = Math.max(1, Math.min(page, maxPage));
+	});
 	const start = $derived((page - 1) * pageSize);
 	const tabId = (index: number) => `${uid}-step-${index}`;
 
@@ -208,6 +233,7 @@
 	}
 
 	function navigate(event: KeyboardEvent) {
+		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const enabled = steps.map((_, i) => i).filter(available);
 		const position = enabled.indexOf(step);
 		let index: number;
@@ -222,16 +248,18 @@
 		if (index !== step) move(index);
 	}
 
-	async function run(action: () => Result<void>, failure: string) {
+	async function run(action: (isCurrent: () => boolean) => Result<void>, failure: string) {
 		if (locked) return;
-		busy = true;
+		const token = Symbol();
+		pending = token;
+		const isCurrent = () => pending === token && !readOnly && !revoked;
 		problem = '';
 		try {
-			await action();
+			await action(isCurrent);
 		} catch {
-			problem = failure;
+			if (isCurrent()) problem = failure;
 		} finally {
-			busy = false;
+			if (pending === token) pending = undefined;
 		}
 	}
 
@@ -239,11 +267,15 @@
 		const requested = plan;
 		const key = planKey;
 		if (step !== 1 || !requested) return;
-		void run(async () => {
+		void run(async isCurrent => {
 			const digest = await onPrepare(requested);
-			if (revoked || readOnly || planKey !== key) return;
+			if (!isCurrent() || planKey !== key) return;
 			if (!/^[a-f0-9]{64}$/.test(digest)) {
 				problem = 'The batch digest is missing or invalid. Prepare the batch again.';
+				return;
+			}
+			if (attemptedDigests.has(digest)) {
+				problem = 'Dispatch was already attempted for this batch. Check its receipts.';
 				return;
 			}
 			review = { digest, planKey: key };
@@ -261,6 +293,7 @@
 		if (!approved || !confirmed || !current || dispatched) return;
 		const digest = current.sha256;
 		// A lost response must never reopen the dispatch gate. Reconcile through host receipts.
+		attemptedDigests.add(digest);
 		dispatched = { digest, rows: ready.map(({ rowIndex, recipient }) => ({ rowIndex, recipient })) };
 		move(3);
 		void run(() => onDispatch(digest), 'Dispatch status is uncertain. Check receipts before starting another batch.');

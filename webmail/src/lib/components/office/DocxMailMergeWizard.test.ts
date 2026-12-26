@@ -36,13 +36,13 @@ const running: MergeBatch = {
 };
 
 function setup(batch: MergeBatch = approved, sources: MergeSource[] = [csv, xlsx], readOnly = false) {
-	const props = {
+	const inputs = {
 		sources, batch, readOnly, revoked: false,
 		placeholders: [{ name: 'Name', required: true }, { name: 'Code', required: false }],
 		onClose: vi.fn(), onConfirm: vi.fn(), onDispatch: vi.fn(), onControl: vi.fn(),
 		onPrepare: vi.fn<(plan: MergePlan) => string | Promise<string>>(() => digest)
 	};
-	return { ...render(Wizard, { props }), ...props };
+	return { ...render(Wizard, { props: inputs }), ...inputs };
 }
 
 const button = (name: string) => screen.getByRole('button', { name });
@@ -94,6 +94,49 @@ describe('DOCX mail merge', () => {
 		await fireEvent.keyDown(dialog, { key: 'Escape' });
 		expect(onClose).toHaveBeenCalledOnce();
 		expect(onDispatch).not.toHaveBeenCalled();
+	});
+
+	it('leaves modified navigation keys to the browser', async () => {
+		setup();
+		const first = tab('Source');
+		first.focus();
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+			expect(await fireEvent.keyDown(first, { key: 'ArrowRight', [modifier]: true })).toBe(true);
+			expect(first).toHaveAttribute('aria-selected', 'true');
+			expect(first).toHaveFocus();
+		}
+	});
+
+	it('falls back to the first source when the selected worksheet disappears', async () => {
+		const { rerender } = setup();
+		await fireEvent.change(screen.getByLabelText('Data source'), { target: { value: xlsx.id } });
+		await rerender({ sources: [csv] });
+		expect(screen.getByLabelText('Data source')).toHaveValue(csv.id);
+		expect(screen.getByLabelText('Recipient email')).toHaveValue('Email');
+		await rerender({ sources: [csv, xlsx] });
+		expect(screen.getByLabelText('Data source')).toHaveValue(csv.id);
+		await click('Preview recipients');
+		expect(screen.getByText('ada@example.org')).toBeInTheDocument();
+	});
+
+	it('clamps the preview to the last remaining page even when the pager disappears', async () => {
+		const rows = Array.from({ length: 51 }, (_, i) => ({
+			rowIndex: i + 2, cells: [`user${i}@example.org`, 'User', '']
+		}));
+		const { rerender } = setup(approved, [{ ...csv, rows }]);
+		await click('Preview recipients');
+		await click('Next page');
+		await click('Next page');
+		expect(screen.getByText('user50@example.org')).toBeInTheDocument();
+		await rerender({ sources: [{ ...csv, rows: rows.slice(0, 26) }] });
+		expect(screen.getByText('user25@example.org')).toBeInTheDocument();
+		expect(button('Next page')).toBeDisabled();
+		await rerender({ sources: [csv] });
+		expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull();
+		expect(screen.getByText('ada@example.org')).toBeInTheDocument();
+		await rerender({ sources: [{ ...csv, rows }] });
+		expect(button('Previous page')).toBeDisabled();
+		expect(screen.getByText('user0@example.org')).toBeInTheDocument();
 	});
 
 	it('remaps a worksheet, isolates invalid rows and prepares only the exact valid source rows', async () => {
@@ -226,6 +269,69 @@ describe('DOCX mail merge', () => {
 		await rerender({ batch: approved });
 		expect(tab('Recipients')).toHaveAttribute('aria-selected', 'true');
 		expect(screen.queryByRole('checkbox')).toBeNull();
+	});
+
+	it.each(['readOnly', 'revoked'] as const)('ignores a late rejection after %s takes effect', async restriction => {
+		const { onPrepare, rerender } = setup();
+		let fail!: () => void;
+		onPrepare.mockReturnValueOnce(new Promise<string>((_, reject) => { fail = reject; }));
+		await click('Preview recipients');
+		await click('Prepare batch');
+		await rerender({ [restriction]: true });
+		fail();
+		await rerender({ batch: approved });
+		expect(screen.queryByText(/Could not prepare/)).toBeNull();
+		await rerender({ readOnly: false, revoked: false });
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('isolates a new preparation from a stale result after access returns', async () => {
+		const { onPrepare, rerender } = setup();
+		let finishOld!: (value: string) => void;
+		let finishNew!: (value: string) => void;
+		onPrepare.mockReturnValueOnce(new Promise<string>(resolve => { finishOld = resolve; }));
+		onPrepare.mockReturnValueOnce(new Promise<string>(resolve => { finishNew = resolve; }));
+		await click('Preview recipients');
+		await click('Prepare batch');
+		await rerender({ revoked: true });
+		await rerender({ revoked: false });
+		expect(tab('Source')).toHaveAttribute('aria-selected', 'true');
+		await click('Preview recipients');
+		await click('Prepare batch');
+		expect(onPrepare).toHaveBeenCalledTimes(2);
+		finishOld(digest);
+		await rerender({ batch: approved });
+		expect(button('Prepare batch')).toBeDisabled();
+		finishNew(digest);
+		await rerender({ batch: approved });
+		expect(tab('Approval')).toHaveAttribute('aria-selected', 'true');
+	});
+
+	it('clears old dispatch errors and recipient snapshots on revocation', async () => {
+		const { onDispatch, rerender } = setup();
+		onDispatch.mockRejectedValueOnce(new Error());
+		await dispatch();
+		expect(screen.getByRole('alert')).toHaveTextContent('Dispatch status is uncertain');
+		await rerender({ revoked: true });
+		await rerender({ revoked: false, sources: [xlsx] });
+		expect(tab('Source')).toHaveAttribute('aria-selected', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.queryByText('ada@example.org')).toBeNull();
+		expect(tab('Progress')).toBeDisabled();
+		expect(screen.getByLabelText('Data source')).toBeEnabled();
+	});
+
+	it('keeps an uncertain dispatch closed when access returns to the same batch', async () => {
+		const { onDispatch, rerender } = setup();
+		onDispatch.mockRejectedValueOnce(new Error());
+		await dispatch();
+		await rerender({ revoked: true });
+		await rerender({ revoked: false });
+		await click('Preview recipients');
+		await click('Prepare batch');
+		expect(screen.getByRole('alert')).toHaveTextContent('Dispatch was already attempted');
+		expect(tab('Approval')).toBeDisabled();
+		expect(onDispatch).toHaveBeenCalledOnce();
 	});
 
 	it('rejects an invalid digest and lets the operator retry preparation', async () => {
