@@ -2155,12 +2155,12 @@ const PROBES: &[TableProbe] = &[
         update_set: "hidden = hidden",
         insert_a_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, false)",
     },
-    // --- Notes domain (V012 / #999, V015 / #998): six user_scoped FORCE RLS tables ---
+    // --- Notes domain (V012 / #999, V015 / #998, V018 / #1037): eight user_scoped FORCE RLS tables ---
     TableProbe {
         table: "notes_notebooks",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
-        seed_sql: "UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.notes'; DELETE FROM public.user_app_entitlements WHERE user_id = 910001 AND app = 'notes'; INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (910001, 'notes', true); INSERT INTO public.notes_notebooks (id, owner_user_id, kind, title) VALUES ('91000100-0000-4000-8000-000000000101'::uuid, 910001, 'standard', 'RLS Notes Notebook A')",
+        seed_sql: "UPDATE public.feature_toggles SET enabled = true WHERE key = 'feature.notes'; DELETE FROM public.user_app_entitlements WHERE user_id = 910001 AND app = 'notes'; INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (910001, 'notes', true); INSERT INTO public.notes_notebooks (id, owner_user_id, kind, title, is_shared, acl_version) VALUES ('91000100-0000-4000-8000-000000000101'::uuid, 910001, 'standard', 'RLS Notes Notebook A', true, 1)",
         where_a: "id = '91000100-0000-4000-8000-000000000101'::uuid",
         update_set: "title = title",
         insert_a_sql: "INSERT INTO public.notes_notebooks (id, owner_user_id, kind, title) VALUES ('91000100-0000-4000-8000-000000000111'::uuid, 910001, 'standard', 'ins notebook')",
@@ -2182,6 +2182,24 @@ const PROBES: &[TableProbe] = &[
         where_a: "id = '91000100-0000-4000-8000-000000000103'::uuid",
         update_set: "title = title",
         insert_a_sql: "INSERT INTO public.notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id, position, title, content, content_schema_version, search_text, revision, categories) VALUES ('91000100-0000-4000-8000-000000000113'::uuid, 910001, '91000100-0000-4000-8000-000000000101'::uuid, '91000100-0000-4000-8000-000000000102'::uuid, NULL, 1024, 'ins page', '{\"type\":\"doc\",\"content\":[]}'::jsonb, 1, '', 1, ARRAY[]::text[])",
+    },
+    TableProbe {
+        table: "notes_notebook_members",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_notebook_members (notebook_id, member_user_id, role, acl_version) VALUES ('91000100-0000-4000-8000-000000000101', 910003, 'viewer', 1)",
+        where_a: "notebook_id = '91000100-0000-4000-8000-000000000101' AND member_user_id = 910003",
+        update_set: "role = 'editor'",
+        insert_a_sql: "INSERT INTO public.notes_notebook_members (notebook_id, member_user_id, role, acl_version) VALUES ('91000100-0000-4000-8000-000000000101', 910002, 'editor', 2)",
+    },
+    TableProbe {
+        table: "notes_page_attachments",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_page_attachments (page_id, notebook_id, blob_sha256, filename, content_type, size_bytes) VALUES ('91000100-0000-4000-8000-000000000103', '91000100-0000-4000-8000-000000000101', repeat('a',64), 'test.txt', 'text/plain', 64)",
+        where_a: "page_id = '91000100-0000-4000-8000-000000000103'",
+        update_set: "filename = 'other.txt'",
+        insert_a_sql: "INSERT INTO public.notes_page_attachments (page_id, notebook_id, blob_sha256, filename, content_type, size_bytes) VALUES ('91000100-0000-4000-8000-000000000103', '91000100-0000-4000-8000-000000000101', repeat('a',64), 'other.txt', 'text/plain', 64)",
     },
     TableProbe {
         table: "notes_page_email_refs",
@@ -3258,6 +3276,16 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         &[],
                     ).await.expect("inspect upload receipt grants").get(0);
                     assert!(!granted, "the app can only read and insert upload receipts");
+                }
+                if matches!(probe.table, "notes_notebook_members" | "notes_page_attachments") {
+                    assert_insert_denied_42501(app, probe.table, probe.insert_a_sql, "owner").await;
+                    assert_update_denied(app, probe, "owner").await;
+                    assert_delete_denied(app, probe, "owner").await;
+                    let hidden: bool = app.query_one(
+                        "SELECT has_column_privilege('public.notes_notebook_members', 'grant_id', 'SELECT') OR has_column_privilege('public.notes_page_attachments', 'blob_sha256', 'SELECT')",
+                        &[],
+                    ).await.expect("inspect Notes grants").get(0);
+                    assert!(!hidden);
                 }
                 if probe.table == "notes_page_email_refs" {
                     // Owner allowed operations: SELECT (already asserted = 1 above), INSERT, DELETE;

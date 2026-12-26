@@ -272,8 +272,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'quick_page_from_mail', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'quick_page_from_mail', p_request_digest,
+    jsonb_build_object('mailbox', p_mailbox_id, 'message', p_message_id, 'received', p_received_at)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -544,8 +545,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_mail_ref_attach', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_mail_ref_attach', p_request_digest,
+    jsonb_build_object('mailbox', p_mailbox_id, 'message', p_message_id, 'received', p_received_at, 'pageId', p_page_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -745,8 +747,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_mail_ref_detach', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_mail_ref_detach', p_request_digest,
+    jsonb_build_object('pageId', p_page_id, 'refId', p_ref_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;

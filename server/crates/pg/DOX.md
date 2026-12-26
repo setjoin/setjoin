@@ -577,7 +577,7 @@ detect a reconnect even when they missed the intervening offline state.
   - V017 adds an unbound full-access fixture, verifies mailbox state updates and denies grant, policy and scheduled-send writes. The owner retains grant authority across a swapped mailbox scope. The approval probe verifies a visible requester cannot forge worker evidence (42501).
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
-    manifest-scoped tables (deriving `mailbox_scoped` and `user_scoped` counts directly from `PROBES`, including app SELECT-only `rule_applications`, SELECT/INSERT-only `blob_dedup_uploads`, and SELECT/INSERT/DELETE-only `notes_page_email_refs`) with exact 1:1 coverage, refuses
+    manifest-scoped tables (deriving `mailbox_scoped` and `user_scoped` counts directly from `PROBES`, including app SELECT-only `rule_applications`, SELECT/INSERT-only `blob_dedup_uploads`, SELECT/INSERT/DELETE-only `notes_page_email_refs`, and column-limited SELECT on `notes_notebook_members` and `notes_page_attachments` with hidden grant and digest checks) with exact 1:1 coverage, refuses
     non-test databases unless explicitly opted in, serializes concurrent runs via
     `pg_advisory_lock`, and proves under live `setjoin_app` (`NOSUPERUSER NOBYPASSRLS`) with
     strictly divergent tenant IDs (`user_id != mailbox_id`): cross-tenant

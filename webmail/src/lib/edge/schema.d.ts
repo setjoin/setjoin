@@ -1858,6 +1858,38 @@ export interface paths {
         patch: operations["NotesOperations_renameNotebook"];
         trace?: never;
     };
+    "/api/notes/notebooks/{id}/members": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["NotesOperations_listMembers"];
+        put?: never;
+        post: operations["NotesOperations_setMember"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notes/notebooks/{id}/members/{userId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["NotesOperations_revokeMember"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notes/notebooks/{id}/sections": {
         parameters: {
             query?: never;
@@ -1979,6 +2011,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notes/sections/{id}/pages-with-attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Publish a complete page with one to eight files, 100 MiB total. */
+        post: operations["NotesOperations_createAttachedPage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notes/{pageId}": {
         parameters: {
             query?: never;
@@ -1996,6 +2045,55 @@ export interface paths {
         head?: never;
         /** @description Save a full page snapshot. Stale baseRevision returns 409 with a conflict copy. */
         patch: operations["NotesOperations_savePage"];
+        trace?: never;
+    };
+    "/api/notes/{pageId}/attachments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["NotesOperations_listAttachments"];
+        put?: never;
+        /** @description Add one to eight files, 100 MiB total, in one page revision. */
+        post: operations["NotesOperations_addAttachments"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notes/{pageId}/attachments/{attachmentId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["NotesOperations_removeAttachment"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notes/{pageId}/attachments/{attachmentId}/content/{generation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["NotesOperations_downloadAttachment"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/notes/{pageId}/copy": {
@@ -4809,9 +4907,6 @@ export interface components {
              */
             offset?: number;
         };
-        "Common.PreconditionFailedProblem": {
-            body: components["schemas"]["Common.ProblemDetails"];
-        };
         /** @description RFC 9457 Problem Details payload returned by Setjoin HTTP edge handlers. */
         "Common.ProblemDetails": {
             /** @description URI reference identifying the problem type. */
@@ -5607,6 +5702,13 @@ export interface components {
          * @enum {string}
          */
         "Health.ReadyVerdict": "ok";
+        "Notes.AddNoteAttachmentsRequest": {
+            metadata: {
+                /** Format: int64 */
+                baseRevision: number;
+            };
+            files: unknown[];
+        };
         "Notes.AttachMailRefRequest": {
             /** Format: int64 */
             mailboxId: number;
@@ -5615,11 +5717,22 @@ export interface components {
             receivedAt: string;
         };
         "Notes.CopyPageRequest": {
+            share?: components["schemas"]["Notes.NoteShareConfirmation"];
             targetSectionId: string;
             targetParentPageId?: string | null;
             title?: string | null;
         };
+        "Notes.CreateAttachedPageRequest": {
+            metadata: {
+                title: string;
+                content: {
+                    [key: string]: unknown;
+                };
+            };
+            files: unknown[];
+        };
         "Notes.CreateNotebookRequest": {
+            isShared?: boolean;
             title: string;
         };
         "Notes.CreatePageRequest": {
@@ -5651,6 +5764,39 @@ export interface components {
             /** Format: int64 */
             expectedTargetTreeVersion?: number;
         };
+        "Notes.NoteAccess": {
+            role: components["schemas"]["Notes.NoteRole"];
+            isShared: boolean;
+            permissions: components["schemas"]["Notes.NotePermissions"];
+            memberScopeId: string | null;
+            aclVersion: string;
+        };
+        "Notes.NoteAttachment": {
+            id: string;
+            filename: string;
+            contentType: string;
+            /** Format: int64 */
+            sizeBytes: number;
+            uploadedBy: components["schemas"]["Notes.NoteAuthor"] | null;
+            canRemove: boolean;
+            /** @description Caller-specific path selector. Every download also requires current authorization. */
+            generation: string;
+        };
+        "Notes.NoteAttachmentList": {
+            attachments: components["schemas"]["Notes.NoteAttachment"][];
+            /** Format: int64 */
+            revision: number;
+            /** @description Strong If-Match value including quotes, page-N. */
+            etag: string;
+        };
+        "Notes.NoteAttribution": {
+            createdBy: components["schemas"]["Notes.NoteAuthor"] | null;
+            updatedBy: components["schemas"]["Notes.NoteAuthor"] | null;
+        };
+        "Notes.NoteAuthor": {
+            displayName: string;
+            isMe: boolean;
+        };
         /** @description Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable. */
         "Notes.NoteMailRef": {
             id: string;
@@ -5666,8 +5812,24 @@ export interface components {
             fromName?: string | null;
             snippet?: string;
         };
+        "Notes.NoteMember": {
+            userId: string;
+            displayName: string | null;
+            /** @enum {string} */
+            role: "viewer" | "editor";
+            canDownloadAttachments: boolean;
+        };
+        "Notes.NoteMemberList": {
+            members: components["schemas"]["Notes.NoteMember"][];
+            aclVersion: string;
+            /** @description Strong If-Match value including quotes, acl-N. */
+            etag: string;
+        };
         /** @description Reducer outcome payload for Notes mutations and conflict copies. */
         "Notes.NoteMutation": {
+            aclVersion?: string;
+            memberScopeId?: string;
+            attachmentIds?: string[];
             outcome: string;
             id?: string;
             pageId?: string;
@@ -5701,8 +5863,13 @@ export interface components {
             treeVersion?: number;
             updatedAt?: string;
         };
-        /** @description One Notes notebook owned by the authenticated user. */
+        /** @description One standard notebook accessible to the authenticated user. */
         "Notes.NoteNotebook": {
+            role: components["schemas"]["Notes.NoteRole"];
+            isShared: boolean;
+            permissions: components["schemas"]["Notes.NotePermissions"];
+            memberScopeId: string | null;
+            aclVersion: string;
             id: string;
             title: string;
             kind: string;
@@ -5715,6 +5882,13 @@ export interface components {
         };
         /** @description Full page projection including canonical v1 content. */
         "Notes.NotePage": {
+            role: components["schemas"]["Notes.NoteRole"];
+            isShared: boolean;
+            permissions: components["schemas"]["Notes.NotePermissions"];
+            memberScopeId: string | null;
+            aclVersion: string;
+            createdBy: components["schemas"]["Notes.NoteAuthor"] | null;
+            updatedBy: components["schemas"]["Notes.NoteAuthor"] | null;
             id: string;
             notebookId: string;
             sectionId: string;
@@ -5743,6 +5917,11 @@ export interface components {
         };
         /** @description Search hit summary. Contains no mail source data. */
         "Notes.NotePageSummary": {
+            role: components["schemas"]["Notes.NoteRole"];
+            isShared: boolean;
+            permissions: components["schemas"]["Notes.NotePermissions"];
+            memberScopeId: string | null;
+            aclVersion: string;
             pageId: string;
             notebookId: string;
             sectionId: string;
@@ -5757,6 +5936,12 @@ export interface components {
             color: string | null;
             conflictOfPageId: string | null;
             containerKind: string;
+        };
+        "Notes.NotePermissions": {
+            canEdit: boolean;
+            canManage: boolean;
+            canDownloadAttachments: boolean;
+            canAddAttachments: boolean;
         };
         /** @description Quick-note card projection with live-resolved mail references. */
         "Notes.NoteQuickItem": {
@@ -5783,19 +5968,49 @@ export interface components {
             items: components["schemas"]["Notes.NoteQuickItem"][];
             nextCursor?: string;
         };
+        /** @enum {string} */
+        "Notes.NoteRole": "owner" | "editor" | "viewer";
         /** @description Authorized same-source search result page. */
         "Notes.NoteSearchResult": {
             items: components["schemas"]["Notes.NotePageSummary"][];
             nextCursor?: string;
         };
+        "Notes.NoteShareConfirmation": {
+            /** @enum {boolean} */
+            confirmed: true;
+            /** Format: int64 */
+            sourceRevision: number;
+            expectedAclVersion: string;
+            attachmentIds: string[];
+        };
         /** @description Notebook/section/page tree projection. Sections carry pages in server order. */
         "Notes.NoteTree": {
             notebook: {
-                [key: string]: unknown;
+                role: components["schemas"]["Notes.NoteRole"];
+                isShared: boolean;
+                permissions: components["schemas"]["Notes.NotePermissions"];
+                memberScopeId: string | null;
+                aclVersion: string;
+                id: string;
+                title: string;
+                kind: string;
             };
-            sections: {
-                [key: string]: unknown;
-            }[];
+            sections: components["schemas"]["Notes.NoteTreeSection"][];
+        };
+        "Notes.NoteTreePage": {
+            createdBy: components["schemas"]["Notes.NoteAuthor"] | null;
+            updatedBy: components["schemas"]["Notes.NoteAuthor"] | null;
+            id: string;
+            title: string;
+            /** Format: int64 */
+            revision: number;
+        };
+        "Notes.NoteTreeSection": {
+            id: string;
+            title: string;
+            /** Format: int64 */
+            treeVersion: number;
+            pages: components["schemas"]["Notes.NoteTreePage"][];
         };
         "Notes.QuickPageFromMailRequest": {
             /** Format: int64 */
@@ -5822,6 +6037,13 @@ export interface components {
             };
             categories: string[];
             color: string | null;
+        };
+        "Notes.SetNoteMemberRequest": {
+            userId: string;
+            /** @enum {string} */
+            role: "viewer" | "editor";
+            canDownloadAttachments: boolean;
+            expectedAclVersion: string;
         };
         /** @description User-scoped mailbox storage usage and quota totals in bytes. */
         "Offline.MailboxQuota": {
@@ -17294,6 +17516,305 @@ export interface operations {
             };
         };
     };
+    NotesOperations_listMembers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notes.NoteMemberList"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    NotesOperations_setMember: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Notes.SetNoteMemberRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notes.NoteMutation"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    NotesOperations_revokeMember: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+                "If-Match": string;
+            };
+            path: {
+                id: string;
+                userId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description There is no content to send for this request, but the headers may be useful. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     NotesOperations_createSection: {
         parameters: {
             query?: never;
@@ -18173,6 +18694,115 @@ export interface operations {
             };
         };
     };
+    NotesOperations_createAttachedPage: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Notes.CreateAttachedPageRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded and a new resource has been created as a result. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notes.NoteMutation"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     NotesOperations_getPage: {
         parameters: {
             query?: never;
@@ -18454,6 +19084,425 @@ export interface operations {
             };
         };
     };
+    NotesOperations_listAttachments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                pageId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notes.NoteAttachmentList"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    NotesOperations_addAttachments: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                pageId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Notes.AddNoteAttachmentsRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Notes.NoteMutation"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    NotesOperations_removeAttachment: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+                "If-Match": string;
+            };
+            path: {
+                pageId: string;
+                attachmentId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description There is no content to send for this request, but the headers may be useful. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Precondition failed. */
+            412: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    NotesOperations_downloadAttachment: {
+        parameters: {
+            query?: never;
+            header?: {
+                Range?: string;
+            };
+            path: {
+                pageId: string;
+                attachmentId: string;
+                generation: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    "cache-control": string;
+                    "content-disposition": string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": unknown;
+                };
+            };
+            /** @description Single octet-stream range or multipart/byteranges with a server-generated boundary. */
+            206: {
+                headers: {
+                    "cache-control": string;
+                    "content-range"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "*/*": unknown;
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            416: {
+                headers: {
+                    "cache-control": string;
+                    "content-range": string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     NotesOperations_copyPage: {
         parameters: {
             query?: never;
@@ -18518,6 +19567,15 @@ export interface operations {
             };
             /** @description The request conflicts with the current state of the server. */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Precondition failed. */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

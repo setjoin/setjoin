@@ -163,6 +163,53 @@ pub(crate) async fn serve_ranges(
     Ok(response)
 }
 
+/// The inner body opens every S3 part lazily while polling frame(). Race
+/// cancellation against that poll, including a pending open or pending read.
+/// The caller supplies an RAII registration with no storage-domain dependency.
+pub async fn serve_live_ranges(
+    req: &Request<Body>,
+    response: Response<Body>,
+    store: Arc<S3Store>,
+    hash: &str,
+    total: u64,
+    cancel: tokio_util::sync::CancellationToken,
+    registration: impl Send + 'static,
+) -> Result<Response<Body>, BlobReadError> {
+    let mut response = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>return Err(BlobReadError::Unavailable),
+        result=serve_ranges(req,response,store,hash,total,None)=>result?,
+    };
+    if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        let value = format!("bytes */{total}")
+            .parse()
+            .map_err(|_| BlobReadError::Incomplete)?;
+        response.headers_mut().insert("content-range", value);
+    }
+    Ok(response.map(|body| interruptible(body, cancel, registration)))
+}
+
+fn interruptible(
+    body: Body,
+    cancel: tokio_util::sync::CancellationToken,
+    registration: impl Send + 'static,
+) -> Body {
+    let stream = futures_util::stream::unfold(
+        Some((body, cancel, registration)),
+        |state| async move {
+            let (mut body, cancel, registration) = state?;
+            let frame = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Err(BoxError::from(std::io::Error::from(std::io::ErrorKind::Interrupted))),
+                next=body.frame()=>next?,
+            };
+            let next = frame.is_ok().then_some((body, cancel, registration));
+            Some((frame, next))
+        },
+    );
+    LockedBody(Mutex::new(Box::pin(stream))).boxed()
+}
+
 enum Piece {
     Bytes(Bytes),
     Object(Option<u64>, u64),
@@ -186,4 +233,27 @@ impl hyper::body::Body for LockedBody {
 }
 fn full(bytes: Bytes) -> Body {
     Full::new(bytes).map_err(|n| match n {}).boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn cancellation_drops_pending_object_and_registration() {
+        let pending = futures_util::stream::pending::<Result<Frame<Bytes>, BoxError>>();
+        let body = LockedBody(Mutex::new(Box::pin(pending))).boxed();
+        let guard = Arc::new(());
+        let weak = Arc::downgrade(&guard);
+        let token = CancellationToken::new();
+        let mut body = interruptible(body, token.clone(), guard);
+        let mut read = Box::pin(body.frame());
+        assert!(futures_util::poll!(&mut read).is_pending());
+        assert!(weak.upgrade().is_some());
+        token.cancel();
+        assert!(read.await.is_some_and(|r| r.is_err()));
+        assert!(weak.upgrade().is_none());
+        assert!(body.frame().await.is_none());
+    }
 }

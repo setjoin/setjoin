@@ -30,6 +30,7 @@ export const RAIL_APPS = [
 	{ id: 'calendar',  icon: 'Calendar',       path: '/calendar',  prefixes: ['/calendar'] },
 	{ id: 'contacts',  icon: 'Users',          path: '/contacts',  prefixes: ['/contacts'] },
 	{ id: 'tasks',     icon: 'SquareCheck',    path: '/tasks',     prefixes: ['/tasks'] },
+	{ id: 'notes',     icon: 'FileText',       path: '/notes',     prefixes: ['/notes'] },
 	{ id: 'approvals', icon: 'ClipboardCheck', path: '/approvals', prefixes: ['/approvals'] },
 	{ id: 'drive',     icon: 'HardDrive',      path: '/drive',     prefixes: ['/drive'] },
 	{ id: 'chat',      icon: 'MessageCircle',  path: '/chat',      prefixes: ['/chat'] },

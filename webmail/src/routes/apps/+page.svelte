@@ -32,6 +32,7 @@
 		calendar: 'var(--app-calendar)',
 		contacts: 'var(--success-solid)',
 		tasks: 'var(--warning-solid)',
+		notes: 'var(--accent)',
 		approvals: 'var(--app-approvals)',
 		drive: 'var(--app-drive)',
 		chat: 'var(--app-chat)',

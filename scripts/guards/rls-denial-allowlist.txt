@@ -417,3 +417,5 @@ notes_pages	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero pages	
 notes_operation_receipts	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero receipts	FORCE RLS notes_operation_receipts denial proof under setjoin_app (V012).
 notes_audit_log	COVERED	rls_notes.pg	notes RLS denial: app cannot read or write audit log	FORCE RLS notes_audit_log deny-all (zero policies + revoked table privileges) proof (V012).
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS denial: foreign user sees zero mail refs	FORCE RLS notes_page_email_refs owner-only denial proof under setjoin_app (V015).
+notes_notebook_members	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebook memberships	An entitled nonmember cannot read an owner-visible membership under setjoin_app (V018).
+notes_page_attachments	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero page attachments	An entitled nonmember cannot read an owner-visible attachment under setjoin_app (V018).

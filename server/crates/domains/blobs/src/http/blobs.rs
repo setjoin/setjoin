@@ -273,6 +273,85 @@ pub async fn upload_blob_with_config(
             .await;
         return reply(400, "sha256 mismatch\n");
     }
+
+    let upload = Spool {
+        path: &temporary.0,
+        hash: &hash,
+        size,
+        content_type: &content_type,
+    };
+    match publish_staged(db, store, upload, operation, temp_key, worm, false).await {
+        Ok(()) => reply(201, ""),
+        Err(PublicationError::Quota) => reply(413, "storage quota exceeded\n"),
+        Err(PublicationError::Unknown) => reply(503, "upload outcome unknown\n"),
+        Err(PublicationError::Unavailable) => reply(500, "upload failed\n"),
+    }
+}
+
+/// Trusted upload orchestrators supply a private spool and its measured digest.
+pub struct Spool<'a> {
+    pub path: &'a std::path::Path,
+    pub hash: &'a str,
+    pub size: i64,
+    pub content_type: &'a str,
+}
+
+#[derive(Debug)]
+pub enum PublicationError {
+    Quota,
+    Unknown,
+    Unavailable,
+}
+
+pub async fn publish_spool(
+    db: &dyn BlobHttpStore,
+    store: &dyn BlobUploadStore,
+    upload: Spool<'_>,
+) -> Result<(), PublicationError> {
+    if !is_valid_sha256_hex(upload.hash) || !(1..=(100 << 20)).contains(&upload.size) {
+        return Err(PublicationError::Unavailable);
+    }
+    let worm = match retention::config() {
+        WormConfig::On(worm) => Some(worm),
+        WormConfig::Off => None,
+        WormConfig::Invalid => return Err(PublicationError::Unavailable),
+    };
+    let operation = random_bytes_16().ok_or(PublicationError::Unavailable)?;
+    let temp_key = format!(
+        "{}{}",
+        retention::BLOB_STAGING_PREFIX,
+        hex_lower(&operation)
+    );
+    if store
+        .put_file(
+            &temp_key,
+            upload.path,
+            upload.size as u64,
+            upload.content_type,
+        )
+        .await
+        .is_err()
+    {
+        let _ = store
+            .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
+            .await;
+        return Err(PublicationError::Unavailable);
+    }
+    publish_staged(db, store, upload, operation, temp_key, worm, true).await
+}
+
+async fn publish_staged(
+    db: &dyn BlobHttpStore,
+    store: &dyn BlobUploadStore,
+    upload: Spool<'_>,
+    operation: [u8; 16],
+    temp_key: String,
+    worm: Option<retention::Worm>,
+    retain_pending: bool,
+) -> Result<(), PublicationError> {
+    let hash = upload.hash.to_owned();
+    let content_type = upload.content_type;
+    let size = upload.size;
     let worm_armed = if let Some(worm) = &worm {
         let retain_until = retention::retain_until(jiff::Timestamp::now(), worm.days);
         let payload = WormArmPayload {
@@ -287,7 +366,7 @@ pub async fn upload_blob_with_config(
             let _ = store
                 .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
                 .await;
-            return reply(500, "upload failed\n");
+            return Err(PublicationError::Unavailable);
         };
         let idem = retention::worm_idempotency_key(&hash, &retain_until);
         let Ok(work_item_id) = db
@@ -304,7 +383,7 @@ pub async fn upload_blob_with_config(
             let _ = store
                 .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
                 .await;
-            return reply(500, "upload failed\n");
+            return Err(PublicationError::Unavailable);
         };
         Some((work_item_id, worm.mode.clone(), retain_until))
     } else {
@@ -317,7 +396,7 @@ pub async fn upload_blob_with_config(
             &hash,
             &blob_ref,
             size,
-            &content_type,
+            content_type,
             Some(&temp_key),
             operation,
         )
@@ -343,19 +422,23 @@ pub async fn upload_blob_with_config(
                 .delete_blob_checked(&temp_key, DEFAULT_S3_HTTP_TIMEOUT)
                 .await;
             return if error.log_summary().contains("BZ001") {
-                reply(413, "storage quota exceeded\n")
+                Err(PublicationError::Quota)
             } else {
-                reply(500, "upload failed\n")
+                Err(PublicationError::Unavailable)
             };
         }
         CommandOutcome::Unknown { .. } => {
-            return reply(503, "upload outcome unknown\n");
+            return Err(PublicationError::Unknown);
         }
     };
 
     // Only a confirmed accounting commit may publish the canonical key.
     let promoted = store.promote_object(&temp_key, &hash).await;
     if promoted.is_err() {
+        // A failed Notes publish must leave the committed recovery job its staging object.
+        if retain_pending && promote_work_item_id.is_some() {
+            return Err(PublicationError::Unavailable);
+        }
         let cancelled_recover = settle_promote_recover(
             db,
             store,
@@ -371,7 +454,7 @@ pub async fn upload_blob_with_config(
                 db.cancel_work_item(work_item_id).await;
             }
         }
-        return reply(500, "upload failed\n");
+        return Err(PublicationError::Unavailable);
     }
     let _ = settle_promote_recover(
         db,
@@ -402,7 +485,7 @@ pub async fn upload_blob_with_config(
             }
         }
     }
-    reply(201, "")
+    Ok(())
 }
 
 async fn settle_promote_recover(

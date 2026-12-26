@@ -12,6 +12,7 @@ export type AppId =
   | "calendar"
   | "contacts"
   | "tasks"
+  | "notes"
   | "approvals"
   | "drive"
   | "chat"
@@ -23,6 +24,7 @@ export const APP_IDS = [
   "calendar",
   "contacts",
   "tasks",
+  "notes",
   "approvals",
   "drive",
   "chat",

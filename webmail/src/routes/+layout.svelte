@@ -713,6 +713,7 @@
     if (activeApp === 'mail')      return t('app.mail') || 'Mail';
     if (activeApp === 'calendar')  return t('app.calendar') || 'Calendar';
     if (activeApp === 'contacts')  return t('app.contacts') || 'Contacts';
+    if (activeApp === 'notes')     return t('app.notes');
     if (activeApp === 'tasks')     return t('app.tasks') || 'Tasks';
     if (activeApp === 'approvals') return t('app.approvals') || 'Approvals';
     if (activeApp === 'chat')      return t('app.chat') || 'Chat';
