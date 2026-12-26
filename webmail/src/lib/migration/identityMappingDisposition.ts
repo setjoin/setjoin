@@ -199,6 +199,7 @@ export function assessIdentityMappingDisposition(inventory: MigrationInventory) 
 		else if (!mapping) issue = 'missing-identity';
 		else issue = checkItem(item, mapping, scopeId, asOf);
 
+		const custody = issue ? null : ownerReview?.custody;
 		return Object.freeze({
 			itemId, sourceId, ownerId: item.ownerId, issue,
 			requested: ownerReview?.action ?? null,
@@ -206,7 +207,16 @@ export function assessIdentityMappingDisposition(inventory: MigrationInventory) 
 			targetId: issue ? null : ownerReview?.targetId ?? null,
 			access: issue ? 'none' : item.effectiveTargetAccess,
 			evidenceId: ownerReview?.evidenceId ?? null,
-			custody: !issue && ownerReview?.custody ? Object.freeze({ ...ownerReview.custody }) : null
+			custody: custody ? Object.freeze<SourceCustody>({
+				custodianId: custody.custodianId,
+				custodianActive: custody.custodianActive,
+				approvedByAdminId: custody.approvedByAdminId,
+				lookupId: custody.lookupId,
+				verifiedItemId: custody.verifiedItemId,
+				verificationId: custody.verificationId,
+				access: custody.access,
+				reviewOn: custody.reviewOn
+			}) : null
 		});
 	});
 	return Object.freeze({
