@@ -35,6 +35,7 @@ pub mod mapi_rop;
 pub mod mapi_rop_bounds;
 pub mod mapi_rop_codec;
 pub mod mapi_session_engine;
+pub mod mapi_submit_message;
 pub mod oab_binpatch;
 pub mod oab_manifest_verifier;
 #[cfg(feature = "wire")]
