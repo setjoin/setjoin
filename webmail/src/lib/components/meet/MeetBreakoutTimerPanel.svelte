@@ -356,7 +356,7 @@
 
 	@media (forced-colors: active) {
 		section, .controls :global(.sj-dialog) { border: 1px solid ButtonBorder; box-shadow: none; }
-		li { border: 1px solid ButtonBorder; }
+		li { border-block-start-color: ButtonBorder; }
 		.clock [role='status']::before { border: 1px solid CanvasText; }
 		.controls :global(:is(button, input)) { border-color: ButtonBorder; box-shadow: none; }
 		.controls :global(button:is(:disabled, [aria-disabled='true'])) {

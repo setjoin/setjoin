@@ -111,7 +111,9 @@ describe('Breakout room snapshots', () => {
 		expect(focus('forced-colors: active')?.style.outline).toMatch(/2px solid Highlight/i);
 		expect(focus('forced-colors: active')?.style.boxShadow).toBe('none');
 		const forced = rules('forced-colors: active');
-		expect(forced.find(rule => rule.selectorText === 'li')?.style.border).toMatch(/^1px solid ButtonBorder$/i);
+		const divider = forced.find(rule => rule.selectorText === 'li')?.style;
+		expect(divider?.getPropertyValue('border-block-start-color')).toMatch(/^ButtonBorder$/i);
+		expect(divider?.getPropertyValue('border')).toBe('');
 		expect(forced.find(rule => rule.selectorText.includes('::before'))?.style.border).toMatch(/^1px solid CanvasText$/i);
 	});
 });
