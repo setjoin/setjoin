@@ -2,6 +2,7 @@
 //! is solely the BER codec. Each request is handled in this process.
 mod cancel;
 mod directory;
+pub mod dynamic_dl_eval;
 mod filter;
 mod tls;
 mod wire;
