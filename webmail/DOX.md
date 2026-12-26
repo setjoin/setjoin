@@ -2995,6 +2995,25 @@ performs no installation comparison. No live server, UI, database, Odoo or
 migration execution occurs. Historical compatibility and host verification
 remain pending.
 
+#### ERP company membership bootstrap (T03.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCompanyBootstrap.ts)
+and [test cases](src/lib/erp/erpCompanyBootstrap.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+One synthetic sequence uses a single active administrator grant scoped to
+the organization, actor, device and permitted companies. A distinct formal
+employee can receive a first assignment without a mailbox or prior company
+transaction. Guests and customers cannot grant or receive membership.
+
+Each change requires matching counters and a unique receipt. Replay checks
+the complete history from revision zero, preserves unaffected companies and
+requires an explicit regrant after withdrawal. A successful simulation returns
+a frozen membership and receipt with a new revision and selection generation.
+The current generation is an external observation and can advance between
+changes. Denials expose no partial membership. No selection cache or business
+transaction changes. There is no live server, UI, database, Odoo or migration
+execution. Host verification and acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
