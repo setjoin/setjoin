@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(22);
+SELECT plan(45);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98201,'exchange-assessment.test',true);
@@ -33,7 +33,7 @@ SELECT throws_ok(
 SELECT lives_ok(
   $$SELECT exchange_assessment_run_create(
     98201,(SELECT id FROM exchange_assessment_projects WHERE name='Replacement'),'EX2019-ONPREM-INITIAL','26c4218b97c770ad8b0b7a5e976f5c95949299a909aace622d6cdc252c19a963',1,
-    'cf6f4a008b80a10314b120fb058802bae42386c92af7fa187d18745cf7f50f09',1,'1')$$,
+    'b76179d92bb2bea9686bfed7dd7cc4cc2944e62ef1b624e7e1400b7622396941',1,'1')$$,
   'run binds the installed registry digest'
 );
 SELECT is((SELECT generation FROM exchange_assessment_runs),1::bigint,'first run generation is one');
@@ -75,9 +75,9 @@ SELECT throws_ok(
 -- transitioning run 1 (2 -> 3) would hit 23505 before V301.
 SELECT lives_ok(
   $$SELECT exchange_assessment_run_create(
-    98201,(SELECT id FROM exchange_assessment_projects WHERE name='Replacement'),'EX2019-ONPREM-INITIAL','26c4218b97c770ad8b0b7a5e976f5c95949299a909aace622d6cdc252c19a963',1,
-    'cf6f4a008b80a10314b120fb058802bae42386c92af7fa187d18745cf7f50f09',1,'1')$$,
-  'second run in same project starts at generation 3'
+    98201,(SELECT id FROM exchange_assessment_projects WHERE name='Replacement'),'EXSE-CU1-ONPREM','62fdce3e33a65a16d9df35faf1cb670428a02660b3b4964d92e22c09306d62eb',1,
+    'b76179d92bb2bea9686bfed7dd7cc4cc2944e62ef1b624e7e1400b7622396941',1,'1')$$,
+  'CU1 run in same project starts at generation 3'
 );
 SELECT lives_ok(
   $$SELECT exchange_assessment_run_transition(98201,(SELECT id FROM exchange_assessment_runs ORDER BY id ASC LIMIT 1),2,'uploading',NULL)$$,
@@ -87,6 +87,127 @@ SELECT lives_ok(
   $$SELECT exchange_assessment_run_transition(98201,(SELECT id FROM exchange_assessment_runs ORDER BY id DESC LIMIT 1),3,'preflight',NULL)$$,
   'second run transitions 3 -> 4 cleanly (#216)'
 );
+
+-- Use only a transactional T0 fixture. An unassessed CU1 cell supplies no evidence.
+SELECT ok(EXISTS (
+  SELECT 1 FROM exchange_registry_snapshots s,
+    LATERAL jsonb_array_elements(s.projection->'supportCells') cell
+  WHERE s.registry_version=1 AND s.source_digest=s.projection->>'sourceDigest'
+    AND cell @> '{"id":"EXSE-CU1-ONPREM","namedCU":"CU1","admission":"unassessed"}'
+    AND cell->'buildAllowlist'='[]'::jsonb
+    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.projection->'capabilities') c
+                    WHERE c->>'claimMaximum' IS DISTINCT FROM 'experimental')
+), 'CU1 has no admitted builds or claims above experimental');
+
+SET LOCAL TIME ZONE 'UTC';
+CREATE TEMP VIEW cu1_run AS
+  SELECT id,generation,support_cell_digest FROM exchange_assessment_runs
+  WHERE support_cell_id='EXSE-CU1-ONPREM';
+SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),4,'blocked','needs_review');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98202,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','native','waived','invalid',now())$$,
+  'BZ317',NULL,'authorization precedes waiver validation');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','waived','past',now()-interval '1 second')$$,
+  'BZ316',NULL,'a past waiver is rejected');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','waived','boundary',now())$$,
+  'BZ316',NULL,'expiry at the transaction timestamp is already expired');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','waived','missing',NULL)$$,
+  'BZ316',NULL,'a waiver needs an expiry');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','waived','unbounded','infinity')$$,
+  'BZ316',NULL,'a waiver must have a finite expiry');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','accepted','reviewed',now()+interval '1 day')$$,
+  'BZ316',NULL,'only a waiver may carry an expiry');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-UNKNOWN','none','waived','unknown',now()+interval '1 day')$$,
+  'BZ316',NULL,'an unknown capability cannot be waived');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','transformed','waived','overclaim',now()+interval '1 day')$$,
+  'BZ316',NULL,'a waiver cannot raise alternative to transformed');
+SELECT throws_ok(
+  $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','native','accepted','overclaim')$$,
+  'BZ316',NULL,'acceptance also respects the mapping ceiling');
+SELECT ok((SELECT generation=5 FROM cu1_run)
+  AND NOT EXISTS (SELECT 1 FROM exchange_assessment_decisions WHERE run_id=(SELECT id FROM cu1_run))
+  AND NOT EXISTS (SELECT 1 FROM admin_audit_log WHERE action='exchange.assessment.decision.set'),
+  'rejected decisions leave generation, decisions and audit unchanged');
+
+SELECT is((exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
+    'EX-ROOM-LISTS','alternative','waived','temporary',now()+interval '1 day')->>'waiverExpiresAt')::timestamptz,
+  now()+interval '1 day','decision returns the future waiver expiry');
+CREATE FUNCTION pg_temp.cu1_claim() RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+  SELECT item FROM cu1_run r
+  CROSS JOIN LATERAL jsonb_array_elements(
+    exchange_assessment_claim_resolve(98201,r.id,r.generation)->'projection'->'rows') item
+  WHERE item->>'capabilityId'='EX-ROOM-LISTS'
+$$;
+SELECT is(pg_temp.cu1_claim()->>'claimState','unassessed','a waiver cannot replace missing evidence');
+
+WITH artifact AS (
+  INSERT INTO exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id)
+  SELECT id,'report_json','exchange/cu1-fixture.json',repeat('e',64),'standard','test-key' FROM cu1_run
+  RETURNING id,run_id
+)
+INSERT INTO exchange_assessment_evidence(run_id,capability_id,tier,artifact_id,support_cell_digest,case_ids,captured_at,expires_at)
+SELECT r.id,'EX-ROOM-LISTS','T0',a.id,r.support_cell_digest,ARRAY['CU1-T0'],now(),now()+interval '2 days'
+FROM cu1_run r JOIN artifact a ON a.run_id=r.id;
+SELECT ok(pg_temp.cu1_claim() @> '{"mapping":"alternative","decision":"waived","claimState":"experimental","evidenceTier":"T0"}',
+  'current T0 evidence and waiver are capped at experimental');
+SELECT is((pg_temp.cu1_claim()->>'waiverExpiresAt')::timestamptz,now()+interval '1 day',
+  'claim and decision project the same expiry');
+SET LOCAL TIME ZONE 'Asia/Shanghai';
+SELECT pg_temp.cu1_claim();
+SELECT is((SELECT count(*) FROM exchange_assessment_claim_snapshots
+           WHERE run_id=(SELECT id FROM cu1_run) AND projection->'rows' @>
+             '[{"capabilityId":"EX-ROOM-LISTS","claimState":"experimental"}]'),
+  1::bigint,'a different session time zone does not change the waiver digest');
+
+-- Model old rows without sleeps or a generation bump.
+UPDATE exchange_assessment_decisions SET waiver_expires_at=now()
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a stored waiver stops qualifying at equality');
+SELECT ok(NOT EXISTS (
+  SELECT 1 FROM exchange_assessment_claim_snapshots
+  WHERE run_id=(SELECT id FROM cu1_run) AND invalidated_at IS NULL
+    AND projection->'rows' @> '[{"capabilityId":"EX-ROOM-LISTS","claimState":"experimental"}]'
+), 'resolution retires the previously publishable digest');
+UPDATE exchange_assessment_decisions SET waiver_expires_at=NULL
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a legacy waiver without expiry is stale');
+UPDATE exchange_assessment_decisions SET waiver_expires_at=now()+interval '1 day',outcome_mapping='native'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT ok(pg_temp.cu1_claim() @> '{"claimState":"stale","mapping":"none"}',
+  'a legacy overclaim cannot expose a native mapping or current claim');
+
+-- Exercise ceilings below experimental in this rolled-back registry only.
+UPDATE exchange_assessment_decisions SET outcome_mapping='alternative'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+UPDATE exchange_registry_snapshots s SET projection=jsonb_set(s.projection,'{capabilities}',(
+  SELECT jsonb_agg(CASE WHEN c->>'id'='EX-ROOM-LISTS'
+      THEN jsonb_set(c,'{claimMaximum}','"unsupported"') ELSE c END ORDER BY n)
+  FROM jsonb_array_elements(s.projection->'capabilities') WITH ORDINALITY AS cells(c,n)
+)) WHERE s.registry_version=1;
+SELECT is(pg_temp.cu1_claim()->>'claimState','unsupported','a waiver cannot lift an unsupported claim ceiling');
+SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),6,
+  'EX-ROOM-LISTS','none','accepted','reviewed');
+SELECT ok(NOT (pg_temp.cu1_claim() ? 'waiverExpiresAt'),
+  'a non-waiver clears the old expiry from the projection');
+UPDATE exchange_assessment_decisions SET waiver_expires_at=now()+interval '1 day'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a legacy acceptance carrying an expiry fails closed');
 
 SELECT * FROM finish();
 ROLLBACK;

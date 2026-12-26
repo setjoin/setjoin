@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 pub mod exchange;
 pub mod exchange_artifact;
+pub mod exchange_claim;
 pub mod import_export;
 pub mod lifecycle;
 pub mod mailboxes;
