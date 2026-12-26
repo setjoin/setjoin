@@ -3099,6 +3099,24 @@ Execution remains on hold pending the original team's formal G1 and scope
 approval. No live server, UI, database, Odoo or migration execution occurs.
 The model neither assigns assertions nor selects representative samples.
 
+#### ERP test and assertion evidence (T24.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT24b.test.ts) supply the inventory, T23
+G1-GO receipt and full G2 scope approval for one company, source commit,
+evidence scope and revision. The curator grant must be active on the simulated
+execution date. Expiry is exclusive.
+
+T24.AC1.b retains evidence from excluded sources under the original source
+key with the owner, contributing addons, stable anchor and exclusion basis.
+T24.AC3 accounts for each test and assertion separately. A null assertion
+key denotes the test itself. Missing decisions, declared gaps and mappings
+without an inventory match remain unresolved and traceable in both directions.
+Only supplied fixtures are compared. The model cannot expand source scope,
+verify capabilities, decide G2 or authorize extraction. Live server, UI,
+database, Odoo and migration execution remain on hold.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
