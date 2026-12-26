@@ -2806,7 +2806,8 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => crate::functions_x03::evaluate(name, args.into_iter().map(Value::coerce_number))
+            .unwrap_or_else(|| Value::error(ERR_NAME)),
     }
 }
 

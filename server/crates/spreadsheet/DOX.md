@@ -368,7 +368,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+C02 built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -378,9 +378,33 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### X03 trigonometric and hyperbolic functions
+
+`src/functions_x03.rs` (#1082) uses C02 scalar numeric coercion and returns
+a finite number or a worksheet error. Angles use radians unless converted
+by `DEGREES` or `RADIANS`. All functions take one argument except `ATAN2`.
+Wrong arity and nonnumeric text yield `#VALUE!`. Domain violations and
+non-finite results yield `#NUM!` before an enclosing function runs.
+
+- `ACOS` and `ASIN` accept [-1, 1], `ACOSH` accepts x ≥ 1, `ATANH` requires
+  |x| < 1 and `ACOTH` requires |x| > 1. `ACOT` uses the branch from 0 to π.
+  `ATAN` and `ASINH` accept any finite scalar.
+- `ATAN2(x, y)` returns an angle in (-π, π] with the negative x-axis at π.
+  The origin gives `#DIV/0!`.
+- `SIN`, `COS`, `TAN`, `SINH`, `COSH` and `TANH` use binary64 inputs.
+  `COT`, `COTH`, `CSC`, `CSCH`, `SEC` and `SECH` require |x| < 2²⁷.
+  Zero gives `#DIV/0!` for the first four. Near-pole inputs retain their
+  finite results without snapping to zero. These six functions plus
+  `ACOT` and `ACOTH` also accept the OOXML `_xlfn.` prefix.
+
+`tests/x03_trig.rs` records a synthetic input, edit and expected values for
+each name. It compares numbers within max(1e-15, 2e-14 × |expected|) and
+checks types and errors exactly. Each case uses both absent and deliberately
+wrong XLSX caches, exercises an upstream formula and a dependent through
+incremental and full recalculation, and checks saved and reopened values.
+Native Windows Excel LTSC 2024 comparison remains unverified.
 
 ### Defined-name API
 
@@ -617,9 +641,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The X03 matrix runs separately with
+`cargo test --locked -p setjoin-spreadsheet --test x03_trig`. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
