@@ -2973,6 +2973,22 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP export and download records (T34)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT34.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic scenarios](src/lib/erp/erpCardT34.test.ts) replay one T08 job effect.
+Creation confirms the row count, ordered fields and filter revision. Generation
+reconciles pages with the complete ordered result. Generation and download each
+require current company, subject, grant, field and source evidence.
+
+Exact retries share one task. A matching committed download audit permits one
+simulated delivery. A failed check or cancellation ends the replay. Dates are
+exclusive cutoffs, and retention records when removal is due. The model returns
+no usable file reference. All evidence comes from fixtures. T08 integration and
+live verification remain pending. No server, UI, database, Odoo or migration
+runs, and T28 file storage and T84 templates remain outside this model.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
