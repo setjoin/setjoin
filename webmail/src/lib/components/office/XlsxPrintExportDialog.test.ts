@@ -252,8 +252,7 @@ describe('XLSX print area and PDF export', () => {
 		expect(form).toHaveAttribute('aria-busy', 'true');
 		expect(submit).toBeDisabled();
 		next.resolve();
-		await tick();
-		expect(screen.queryByRole('dialog')).toBeNull();
+		await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 	});
 
 	it('prevents duplicate exports and allows retry without exposing failure details', async () => {
