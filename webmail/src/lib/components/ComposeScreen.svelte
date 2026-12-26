@@ -23,7 +23,7 @@
 	import { loadGroups } from '$lib/stores/contactGroups';
 	import { mentionsAttachment } from '$lib/utils/attachmentReminder';
 	import SensitivityPicker from './mail/SensitivityPicker.svelte';
-	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
+	import { composeSensitivity } from '$lib/mail/sensitivity';
 	import type { EmailAddress } from '$lib/types/jmap';
 	import { t, formatDate, formatDateTime } from '$lib/i18n';
 	import Icon from './Icon.svelte';
@@ -1047,12 +1047,20 @@
 	}
 
 	async function loadReplyContext(replyToId: string) {
+		const owner = session?.id;
+		const account = compose.sharedAccountId;
+		const edit = revision;
+		const current = () => !closed && mountedLogin() && session?.id === owner &&
+			session?.opts.replyTo === replyToId && compose.sharedAccountId === account && revision === edit;
 		try {
 			await loadSession();
-			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
-			if (email) {
+			if (!current()) return;
+			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, undefined, account);
+			if (current() && email?.id === replyToId) {
 				if (!compose.to) compose.to = email.from?.[0]?.email || '';
-				if (blocks(messagePolicy(email), 'forward')) return;
+				const sensitivity = composeSensitivity(email);
+				if (sensitivity === 'restricted') return;
+				if (compose.sensitivity === 'normal') compose.sensitivity = sensitivity;
 				const replyBodyHTML = email.bodyHTML || '';
 				const replyBodyText = email.bodyText || email.preview || '';
 				if (editorRef) {
@@ -1071,6 +1079,7 @@
 				}
 			}
 		} catch (e) {
+			if (!current()) return;
 			console.error('Failed to load reply context', e);
 			replyContextFailed = true;
 		}
@@ -1090,8 +1099,7 @@
 				compose.replyTo = email.replyTo?.[0]?.email || '';
 				compose.subject = email.subject || '';
 				compose.priority = email.priority === 1 ? 'high' : email.priority === -1 ? 'low' : 'normal';
-				const policy = messagePolicy(email);
-				compose.sensitivity = policy.kind === 'advisory' ? policy.label : 'restricted';
+				compose.sensitivity = composeSensitivity(email);
 				compose.readReceipt = email.readReceiptRequested || false;
 				compose.scheduledAt = email.scheduledAt ? new Date(email.scheduledAt).toISOString().slice(0, 16) : '';
 				if (email.voteOptions?.length) { compose.useVoting = true; compose.voteOptions = email.voteOptions; }
@@ -1293,9 +1301,11 @@
 				return;
 			}
 			if (!current()) return;
-			error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e)
-				: e instanceof MailWriteIssue && e.reason === 'unavailable' ? t('mail.write_offline')
-				: t('compose.send_failed');
+			if (e instanceof MailWriteIssue && e.reason === 'unavailable') {
+				error = e.code === 'sensitivity' ? t('sensitivity.unavailable') : t('mail.write_offline');
+			} else {
+				error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e) : t('compose.send_failed');
+			}
 		} finally {
 			write.finish(outcome);
 			if (!closed) sending = false;
@@ -2036,7 +2046,7 @@
 					</div>
 				{/if}
 				<Switch label={t('compose.read_receipt')} checked={compose.readReceipt} onchange={() => (compose.readReceipt = !compose.readReceipt)} />
-				<SensitivityPicker {compose} disabled={writeBlocked || exitSaveBusy} />
+				<SensitivityPicker {compose} disabled={writeBlocked || exitSaveBusy} onChange={edited} />
 
 				<!-- Task 6: Meeting -->
 				<h3 class="cp-section-head">{t('compose.meeting')}</h3>

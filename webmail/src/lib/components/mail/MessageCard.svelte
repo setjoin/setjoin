@@ -698,7 +698,7 @@
 		emailId={email.id}
 		rawUrl={downloadBlocked ? undefined : `/api/messages/${email.id}/download`}
 		open
-		onResend={forwardBlocked ? undefined : onResend}
+		onResend={policy.kind === 'enforceable' || contextForwardBlocked ? undefined : onResend}
 		onClose={() => (showDelivery = false)}
 	/>
 {/if}

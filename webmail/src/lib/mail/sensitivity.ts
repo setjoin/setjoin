@@ -1,4 +1,5 @@
 import type { Email } from '$lib/types/jmap';
+import type { ComposeOpts } from '$lib/stores/compose';
 
 export const advisoryLabels = ['normal', 'personal', 'private', 'confidential'] as const;
 export type AdvisoryLabel = typeof advisoryLabels[number];
@@ -60,6 +61,41 @@ export function threadContext(message: Email, thread: readonly Email[]): Email {
 	return withKnownSensitivity(message, thread.find((item) => item.id === message.id));
 }
 
+export function threadWithListSensitivity(thread: Email[], rows: readonly Email[]): Email[] {
+	if (!thread.length || !rows.length) return thread;
+	const byId = new Map(rows.map((row) => [row.id, row]));
+	return thread.map((card) => withKnownSensitivity(card, byId.get(card.id)));
+}
+
+export function composeSensitivity(message: Email): SensitivityChoice {
+	const policy = messagePolicy(message);
+	return policy.kind === 'advisory' ? policy.label : 'restricted';
+}
+
+interface InboxMessages {
+	selectedEmail: Email | null;
+	threadEmails: readonly Email[];
+	emails: readonly Email[];
+}
+
+// A nudge can refer to a different message than the current selection.
+export function composeSource(id: string, inbox: InboxMessages): Email | undefined {
+	const selected = inbox.selectedEmail?.id === id ? inbox.selectedEmail : undefined;
+	const card = inbox.threadEmails.find((item) => item.id === id);
+	const row = inbox.emails.find((item) => item.id === id);
+	const source = selected ?? card ?? row;
+	return source && withKnownSensitivity(withKnownSensitivity(source, card), row);
+}
+
+export function withReplySensitivity(opts: ComposeOpts, inbox: InboxMessages): ComposeOpts {
+	const source = opts.replyTo && composeSource(opts.replyTo, inbox);
+	if (!source) return opts;
+	const policy = messagePolicy(source);
+	// A newly authored reply can be sent without copying the restricted body.
+	if (policy.kind === 'enforceable') return { ...opts, omitReplyQuote: true };
+	return { ...opts, sensitivity: opts.sensitivity ?? policy.label };
+}
+
 // Setjoin has no protected submission transport. Even a complete set of
 // explicit grants cannot authorize the ordinary EmailSubmission/set path.
 export function submissionRefusal(
@@ -68,9 +104,16 @@ export function submissionRefusal(
 	grants?: ReadonlyMap<string, RecipientAuthorization>,
 ) {
 	if (policy.kind === 'advisory') return null;
+	const normalized = new Map<string, RecipientAuthorization>();
+	for (const [address, grant] of grants ?? []) {
+		const key = address.trim().toLowerCase();
+		const previous = normalized.get(key);
+		if (previous === 'unauthorized' || (previous === 'unknown' && grant === 'authorized')) continue;
+		normalized.set(key, grant);
+	}
 	let authorization: RecipientAuthorization = recipients.length ? 'authorized' : 'unknown';
 	for (const { email } of recipients) {
-		const grant = grants?.get(email);
+		const grant = normalized.get(email.trim().toLowerCase());
 		if (grant === 'unauthorized') {
 			authorization = grant;
 			break;

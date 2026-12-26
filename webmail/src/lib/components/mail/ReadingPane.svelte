@@ -733,7 +733,7 @@
 					onReplyAll={onReplyAll}
 					onForward={onForward}
 					contextForwardBlocked={blocks(policy, 'forward')}
-					onResend={onResend}
+					onResend={policy.kind === 'advisory' ? onResend : undefined}
 					onVoteResponse={onVoteResponse}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
@@ -743,7 +743,7 @@
 
 		<!-- Quick Steps (A2) -->
 		<!-- A macro can forward mail and its server-side definition can change. -->
-		{#if quickSteps.length > 0 && onApplyQuickStep && !blocks(policy, 'forward')}
+		{#if quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import { forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+import type { Email } from '$lib/types/jmap';
 import {
 	actions, advisoryLabels, blocks, messagePolicy, requestedPolicy, submissionRefusal, threadContext, withKnownSensitivity,
-	type RecipientAuthorization, type SensitivityPolicy,
+	withReplySensitivity, type RecipientAuthorization, type SensitivityPolicy,
 } from './sensitivity';
 
 describe('mail sensitivity', () => {
@@ -56,5 +58,57 @@ describe('mail sensitivity', () => {
 			expect(submissionRefusal(policy, recipients, grants)?.authorization).toBe('unauthorized');
 			grants.set(email, 'authorized');
 		}
+	});
+
+	it('normalizes grant lookups and keeps denial across differently cased duplicates', () => {
+		const recipients = [{ email: '  Alice@EXAMPLE.test ' }];
+		const policy = requestedPolicy('restricted');
+		const grants = new Map<string, RecipientAuthorization>([['alice@example.test', 'authorized']]);
+		expect(submissionRefusal(policy, recipients, grants)).toEqual({ reason: 'unavailable', authorization: 'authorized' });
+		grants.set('ALICE@example.test ', 'unauthorized');
+		grants.set('Alice@example.test', 'authorized');
+		expect(submissionRefusal(policy, recipients, grants)?.authorization).toBe('unauthorized');
+	});
+});
+
+describe('message reuse', () => {
+	const row: Email = {
+		id: 'source', mailboxIds: {}, subject: 'Report', preview: 'Private preview',
+		bodyHTML: '<p>Private markup</p>', bodyText: 'Private body',
+	};
+	const reply = { replyTo: row.id, to: 'author@example.test' };
+	const unrelated: Email = { ...row, id: 'other' };
+	const partial = [
+		{ blocked: ['download'] }, { blocked: ['print'] }, { blocked: ['download', 'print'] },
+	] as const;
+
+	it.each(partial)('refuses resend and forward prefills without leaking the body for $blocked', ({ blocked }) => {
+		const source: Email = { ...row, sensitivityPolicy: { kind: 'enforceable', blocked } };
+		expect(resendPrefill(source)).toMatchObject({ sensitivity: 'restricted', body: '' });
+		expect(forwardPrefill(source)).toEqual({ subject: 'Fwd: Report', sensitivity: 'restricted', body: '' });
+	});
+
+	it.each(partial)('omits quotes from reply, reply all and non-selected nudges for $blocked', ({ blocked }) => {
+		const source: Email = { ...row, sensitivityPolicy: { kind: 'enforceable', blocked } };
+		const selected = { selectedEmail: source, threadEmails: [row], emails: [row] };
+		const all = { ...reply, cc: 'others@example.test' };
+		expect(withReplySensitivity(reply, selected)).toEqual({ ...reply, omitReplyQuote: true });
+		expect(withReplySensitivity(all, selected)).toEqual({ ...all, omitReplyQuote: true });
+		for (const inbox of [
+			{ selectedEmail: unrelated, threadEmails: [source], emails: [row] },
+			{ selectedEmail: unrelated, threadEmails: [row], emails: [source] },
+			{ selectedEmail: null, threadEmails: [], emails: [source] },
+		]) {
+			expect(withReplySensitivity(reply, inbox)).toEqual({ ...reply, omitReplyQuote: true });
+		}
+	});
+
+	it('keeps advisory labels, content and recipients despite an unrelated restricted selection', () => {
+		const source: Email = { ...row, sensitivity: 'Confidential' };
+		const selectedEmail: Email = { ...unrelated, sensitivityPolicy: { kind: 'enforceable', blocked: ['print'] } };
+		expect(resendPrefill(source)).toMatchObject({ sensitivity: 'confidential', body: row.bodyHTML });
+		expect(forwardPrefill(source)).toMatchObject({ sensitivity: 'confidential', body: row.preview });
+		expect(withReplySensitivity(reply, { selectedEmail, threadEmails: [], emails: [source] }))
+			.toEqual({ ...reply, sensitivity: 'confidential' });
 	});
 });

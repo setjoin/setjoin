@@ -693,7 +693,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Minimize** places a session in `ComposeDock`. Selecting its title restores only that session through `composeStore.restore(id)`.
 
-**Reply/forward.** Reply context comes from `emailGet`. The inbox seeds a forward with the subject and preview. See [mail sensitivity](#mail-sensitivity) for restrictions on reuse.
+**Reply/forward.** Reply context comes from `emailGet`. The inbox seeds an advisory forward with the subject and preview. See [mail sensitivity](#mail-sensitivity) for restrictions on reuse.
 
 #### Mail sensitivity
 
@@ -711,9 +711,15 @@ No current server integration supplies or enforces this policy. Unreadable
 policy metadata blocks all three actions. Per-message controls cover
 forwarding and resend, attachment and raw downloads, and printing. The
 forward shortcut checks the selected message. Combine restrictions across
-projections of the same message ID. When forwarding is blocked, omit reply
-quotes and withhold Quick Steps because a macro can forward mail and change
-after loading. These local controls provide no DRM, Purview or OME
+selected, thread and list projections of the source ID, including replies
+from nudges. Advisory labels follow inline and full replies, forwards and resends.
+
+Any enforceable policy prevents resend and automatic quoting. Withhold
+Quick Steps because a macro can forward mail and change after loading.
+When forwarding itself is blocked, refuse the action. If other restrictions
+apply, open a refused forward without the original preview. Revoking raw
+download access clears cached content and cancels pending reads.
+These local controls provide no DRM, Purview or OME
 guarantees and cannot protect copies outside webmail.
 
 ---

@@ -59,18 +59,22 @@
 	let rawLoading = $state(false);
 	let rawError = $state<string | null>(null);
 	let rawText = $state<string | null>(null);
+	let rawAccess: AbortController | null = null;
 
 	async function ensureRaw() {
-		if (!rawUrl || rawText !== null || rawLoading) return;
+		if (!rawAccess || !rawUrl || rawText !== null || rawLoading) return;
+		const { signal } = rawAccess;
 		rawLoading = true;
 		rawError = null;
 		try {
-			const res = await httpRequest(rawUrl, { method: 'GET' });
-			rawText = await res.text();
+			const res = await httpRequest(rawUrl, { method: 'GET', signal });
+			if (signal.aborted) return;
+			const text = await res.text();
+			if (!signal.aborted) rawText = text;
 		} catch (e) {
-			rawError = e instanceof Error ? e.message : 'Unknown error';
+			if (!signal.aborted) rawError = e instanceof Error ? e.message : 'Unknown error';
 		} finally {
-			rawLoading = false;
+			if (!signal.aborted) rawLoading = false;
 		}
 	}
 
@@ -88,7 +92,14 @@
 	]);
 
 	$effect(() => {
-		if (!rawUrl && (activeTab === 'headers' || activeTab === 'raw')) activeTab = 'flow';
+		// Each grant has its own lifetime, even when the same URL is restored.
+		const access = open && rawUrl ? new AbortController() : null;
+		rawAccess = access;
+		rawText = null;
+		rawError = null;
+		rawLoading = false;
+		activeTab = 'flow';
+		return () => access?.abort();
 	});
 
 	function handleTabChange(id: string) {

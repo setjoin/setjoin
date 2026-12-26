@@ -192,6 +192,11 @@ export class ComposeStore {
 		// Neither GAL membership nor S/MIME availability grants usage rights.
 		return submissionRefusal(policy, [this.to, this.cc, this.bcc].flatMap((raw) => this.parseAddrList(raw)));
 	}
+	#checkSensitivity() {
+		if (this.sensitivityRefusal) {
+			throw new MailWriteIssue('unavailable', 'Protected submission is unavailable', 'sensitivity');
+		}
+	}
 	sendTags = $state<string[]>([]);
 	plainTextOnly = $state(false);
 	smimeEncrypt = $state(false);
@@ -317,7 +322,7 @@ export class ComposeStore {
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
 	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
-		if (this.sensitivityRefusal) throw new MailWriteIssue('unavailable');
+		this.#checkSensitivity();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
@@ -409,7 +414,7 @@ export class ComposeStore {
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
-		if (this.sensitivityRefusal) throw new MailWriteIssue('unavailable');
+		this.#checkSensitivity();
 		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
@@ -504,7 +509,7 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
-		if (this.sensitivityRefusal) throw new MailWriteIssue('unavailable');
+		this.#checkSensitivity();
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
 		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
 		let staged: string | null = null;

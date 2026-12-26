@@ -811,6 +811,8 @@ describe('ReadingPane sensitivity', () => {
 		});
 		expect(view.getByText('Blocked here: Download')).toBeVisible();
 		expect(view.container.querySelector('a[download], .sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.queryByText('Send copy')).toBeNull();
+		await view.rerender({ ...input, emails: [email] });
 		expect(view.getByText('Send copy')).toBeVisible();
 	});
 
