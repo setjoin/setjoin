@@ -25,7 +25,7 @@ const MAX_BLOCKS: usize = 32_768;
 const MAX_CELLS: usize = 65_536;
 const MAX_TEXT: usize = 1_048_576;
 const MAX_FRAGMENTS: usize = 262_144;
-const MAX_XML: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_XML: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum FlowError {
@@ -124,7 +124,7 @@ struct Body {
     end: usize,
 }
 
-struct Package {
+pub(crate) struct Package {
     bytes: Vec<u8>,
     images: BTreeSet<String>,
 }
@@ -136,9 +136,8 @@ pub struct FlowDocument {
     modified: bool,
 }
 
-impl FlowDocument {
-    /// Validate an entire DOCX, including every embedded picture reference.
-    pub fn open(bytes: &[u8]) -> Result<Self> {
+impl Package {
+    pub(crate) fn read(bytes: &[u8]) -> Result<(Self, String)> {
         let mut images = BTreeSet::new();
         let inspection = package::inspect(
             bytes,
@@ -151,14 +150,39 @@ impl FlowDocument {
         }
         let xml = String::from_utf8(inspection.document_xml.ok_or(Invalid("missing document"))?)
             .map_err(|_| Invalid("document encoding"))?;
-        let body = parse::body(&xml, Some(&images))?;
+        Ok((
+            Self {
+                bytes: bytes.to_vec(),
+                images,
+            },
+            xml,
+        ))
+    }
+
+    pub(crate) fn save(&self, xml: &str, modified: bool) -> Result<Vec<u8>> {
+        if !modified {
+            return Ok(self.bytes.clone());
+        }
+        save::rewrite_package(&self.bytes, xml.as_bytes(), &Limits::default())
+            .map_err(FlowError::Save)
+    }
+}
+
+impl FlowDocument {
+    /// Validate an entire DOCX, including every embedded picture reference.
+    pub fn open(bytes: &[u8]) -> Result<Self> {
+        let (package, xml) = Package::read(bytes)?;
+        let mut document = Self::from_part(xml, Some(&package))?;
+        document.package = Some(package);
+        Ok(document)
+    }
+
+    pub(crate) fn from_part(xml: String, package: Option<&Package>) -> Result<Self> {
+        let body = parse::body(&xml, package.map(|p| &p.images))?;
         Ok(Self {
             xml,
             body,
-            package: Some(Package {
-                bytes: bytes.to_vec(),
-                images,
-            }),
+            package: None,
             modified: false,
         })
     }
@@ -188,11 +212,7 @@ impl FlowDocument {
             .package
             .as_ref()
             .ok_or(Invalid("standalone part has no package"))?;
-        if !self.modified {
-            return Ok(package.bytes.clone());
-        }
-        save::rewrite_package(&package.bytes, self.xml.as_bytes(), &Limits::default())
-            .map_err(FlowError::Save)
+        package.save(&self.xml, self.modified)
     }
 
     pub fn table(&self, block: usize) -> Result<&Table> {
