@@ -2127,6 +2127,17 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Rule Health (#804, post-GA)
+
+`src/lib/rules/ruleHealthDiagnostics.ts` is a pure, default-OFF Stage-0 model.
+Synthetic delivery classes, location changes and forwarding links support
+shadow, conflict and loop checks. High regret requires at least three rescues
+and a rate of at least 10%. Dead rules require complete zero-match history
+over at least 60 enabled days. Seven-day attribution alone is insufficient.
+Confirmation returns only a cleanup intent or a scoped dismissal for replay.
+Live EdgeContract and setjoind/Postgres integration, tenant isolation checks,
+durable dismissals, UI and Playwright E2E verification remain pending.
+
 ### Admin console (`src/routes/admin/`)
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
