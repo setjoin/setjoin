@@ -89,32 +89,59 @@
 		return () => media.removeEventListener('change', refresh);
 	});
 
+	function soundValue(sound: PptxTransition['sound']) {
+		return typeof sound === 'string' ? sound : 'play:' + sound.relId;
+	}
+
 	function draftOf(source: PptxTransition) {
 		return {
 			effect: source.effect,
 			variant: source.variant,
 			duration: String(source.durationMs / 1000),
-			sound: typeof source.sound === 'string' ? source.sound : 'play:' + source.sound.relId,
+			sound: soundValue(source.sound),
 			auto: source.advanceAfterMs !== null,
 			delay: String((source.advanceAfterMs ?? 5000) / 1000)
 		};
 	}
 
-	// A new slide or access state owns a fresh draft, confirmation and async result.
-	function createEditor(id: TransitionChange['slideId'], source: PptxTransition, locked: boolean) {
-		const state = $state({
-			id, locked, saved: source, draft: draftOf(source), category: effects[source.effect].category,
-			confirming: false, busy: false, message: '', failed: false
-		});
-		return state;
-	}
-
 	const source = $derived(value !== 'unknown' && Object.hasOwn(effects, value.effect)
 		&& Object.hasOwn(effects[value.effect].variants, value.variant) ? value : null);
-	const editor = $derived(createEditor(slideId, revoked ? initial : source ?? initial, readOnly));
+	const incoming = $derived(revoked || !source ? null : $state.snapshot(source));
+
+	function sameTransition(a: PptxTransition | null, b: PptxTransition | null) {
+		if (!a || !b) return a === b;
+		return a.effect === b.effect && a.variant === b.variant && soundValue(a.sound) === soundValue(b.sound)
+			&& Object.is(a.durationMs, b.durationMs) && Object.is(a.advanceAfterMs, b.advanceAfterMs);
+	}
+
+	function createEditor() {
+		const saved = incoming ?? initial;
+		return {
+			id: slideId, locked: readOnly, revoked, incoming, saved,
+			draft: draftOf(saved), category: effects[saved.effect].category,
+			confirming: false, pending: null as PptxTransition | null, message: '', failed: false
+		};
+	}
+
+	let editor = $state(createEditor());
+	$effect.pre(() => {
+		if (editor.id === slideId && editor.locked === readOnly && editor.revoked === revoked) {
+			if (sameTransition(incoming, editor.incoming)) return;
+			// A controlled parent can echo the transition before or after onSave resolves.
+			if (incoming && editor.incoming &&
+				(sameTransition(incoming, editor.pending) || sameTransition(incoming, editor.saved))) {
+				editor.incoming = incoming;
+				return;
+			}
+		}
+		// A different slide, access mode or external transition owns its own async result.
+		editor = createEditor();
+	});
+
 	const draft = $derived(editor.draft);
 	const selected = $derived(effects[draft.effect]);
-	const disabled = $derived(editor.locked || revoked || !source || editor.busy);
+	const busy = $derived(editor.pending !== null);
+	const disabled = $derived(editor.locked || revoked || !source || busy);
 	const variants = $derived(Object.entries(selected.variants).map(([value, label]) => ({ value, label })));
 	const soundOptions = $derived([
 		{ value: 'none', label: 'No sound' }, { value: 'stopPrevious', label: 'Stop previous sound' },
@@ -124,7 +151,8 @@
 	function milliseconds(text: string) {
 		const seconds = Number(text);
 		const ms = Math.round(seconds * 1000);
-		return text.trim() && ms / 1000 === seconds ? ms : NaN;
+		if (!text.trim() || ms / 1000 !== seconds) return NaN;
+		return ms === 0 ? 0 : ms;
 	}
 
 	const duration = $derived(milliseconds(draft.duration));
@@ -140,7 +168,7 @@
 		if (revoked) return 'Access to this presentation was revoked.';
 		if (!source) return 'This transition is unsupported and will be preserved.';
 		if (readOnly) return 'This presentation is read-only.';
-		if (editor.busy) return 'Saving transition…';
+		if (busy) return 'Saving transition…';
 		return error || editor.message || selected.label + ' selected.';
 	});
 
@@ -157,7 +185,7 @@
 	}
 
 	function navigate(event: KeyboardEvent, index: number) {
-		if (disabled || editor.confirming) return;
+		if (disabled || editor.confirming || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const last = categories.length - 1;
 		switch (event.key) {
 			case 'ArrowLeft': index = index === 0 ? last : index - 1; break;
@@ -172,7 +200,7 @@
 	}
 
 	function cancel() {
-		if (editor.busy || editor.confirming) return;
+		if (busy || editor.confirming) return;
 		editor.draft = draftOf(editor.saved);
 		editor.category = effects[editor.saved.effect].category;
 		editor.message = '';
@@ -190,7 +218,7 @@
 			advanceAfterMs: draft.auto ? delay : null
 		};
 		current.confirming = false;
-		current.busy = true;
+		current.pending = transition;
 		current.failed = false;
 		try {
 			await onSave({ slideId: current.id, scope, transition });
@@ -200,7 +228,7 @@
 			current.failed = true;
 			current.message = 'Could not save the transition. Try again.';
 		} finally {
-			current.busy = false;
+			current.pending = null;
 		}
 	}
 </script>
@@ -243,7 +271,7 @@
 			<div class="duration">
 				<input type="range" aria-label="Adjust duration" min="0.1" max="10" step="0.001"
 					value={durationError ? 0.1 : duration / 1000} {disabled}
-					aria-valuetext={durationError ? undefined : draft.duration + ' seconds'}
+					aria-valuetext={durationError ? undefined : duration / 1000 + ' seconds'}
 					oninput={e => edit({ duration: e.currentTarget.value })} />
 				<Input id="{uid}-duration" type="number" min="0.1" max="10" step="0.001" required
 					value={draft.duration} {disabled} aria-invalid={!!durationError}
@@ -274,8 +302,8 @@
 	<p role="status" aria-live="polite" aria-atomic="true" id="{uid}-status"
 		class:error={!disabled && (!!error || editor.failed)}>{status}</p>
 	<footer>
-		{#if onCancel || !disabled || editor.busy}
-			<Button variant="ghost" disabled={editor.busy} onclick={cancel}>{disabled && !editor.busy ? 'Close' : 'Cancel'}</Button>
+		{#if onCancel || !disabled || busy}
+			<Button variant="ghost" disabled={busy} onclick={cancel}>{disabled && !busy ? 'Close' : 'Cancel'}</Button>
 		{/if}
 		{#if !revoked && source}
 			<Button variant="secondary" disabled={disabled || !!error} aria-haspopup="dialog"

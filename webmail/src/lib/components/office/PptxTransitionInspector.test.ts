@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
-import PptxTransitionInspector, { type PptxTransition } from './PptxTransitionInspector.svelte';
+import PptxTransitionInspector, { type PptxTransition, type TransitionChange } from './PptxTransitionInspector.svelte';
 
 const fade: PptxTransition = {
 	effect: 'fade', variant: 'smooth', durationMs: 1200, sound: 'none', advanceAfterMs: null
@@ -54,6 +54,11 @@ describe('PptxTransitionInspector', () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 7, value: fade, onSave });
 		tab('Subtle').focus();
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+			expect(await fireEvent.keyDown(tab('Subtle'), { key: 'ArrowLeft', [modifier]: true })).toBe(true);
+			expect(tab('Subtle')).toHaveFocus();
+			expect(tab('Subtle')).toHaveAttribute('aria-selected', 'true');
+		}
 		await fireEvent.keyDown(tab('Subtle'), { key: 'ArrowLeft' });
 		expect(tab('Morph')).toHaveFocus();
 		expect(tab('Subtle')).toHaveAttribute('tabindex', '-1');
@@ -106,6 +111,43 @@ describe('PptxTransitionInspector', () => {
 		});
 	});
 
+	it('keeps drafts and save announcements when a controlled parent replaces the value', async () => {
+		const pending = Promise.withResolvers<void>();
+		let parentValue: PptxTransition = { ...fade, sound: { relId: 'rId8' } };
+		const { rerender } = render(PptxTransitionInspector, {
+			slideId: 1, value: parentValue, sounds: [{ relId: 'rId8', name: 'Chime' }],
+			onSave: async ({ scope, transition }: TransitionChange): Promise<void> => {
+				parentValue = structuredClone(transition);
+				if (scope === 'slide') {
+					await rerender({ value: parentValue });
+					await pending.promise;
+				}
+			}
+		});
+		await input(duration(), '2.5');
+		await rerender({ value: structuredClone(parentValue) });
+		expect(duration()).toHaveValue(2.5);
+		await fireEvent.click(button('Save'));
+		expect(button('Save')).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Saving transition');
+		pending.resolve();
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Transition saved.'));
+		await rerender({ value: structuredClone(parentValue) });
+		expect(screen.getByRole('status')).toHaveTextContent('Transition saved.');
+
+		await input(duration(), '3');
+		await fireEvent.click(button('Apply to all'));
+		await fireEvent.click(button('Apply to all slides'));
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Transition applied to all slides.'));
+		await rerender({ value: parentValue });
+		expect(screen.getByRole('status')).toHaveTextContent('Transition applied to all slides.');
+		await input(duration(), '4');
+		await fireEvent.click(button('Cancel'));
+		expect(duration()).toHaveValue(3);
+		await rerender({ value: fade });
+		expect(duration()).toHaveValue(1.2);
+	});
+
 	it('blocks empty or out-of-range duration and accepts both endpoints', async () => {
 		const onSave = vi.fn();
 		render(PptxTransitionInspector, { slideId: 1, value: fade, onSave });
@@ -118,6 +160,8 @@ describe('PptxTransitionInspector', () => {
 			await fireEvent.click(button('Save'));
 		}
 		expect(onSave).not.toHaveBeenCalled();
+		await input(duration(), '2.500');
+		expect(screen.getByRole('slider')).toHaveAttribute('aria-valuetext', '2.5 seconds');
 		for (const value of ['0.1', '1.125', '10']) {
 			await input(duration(), value);
 			expect(screen.getByRole('slider')).toHaveValue(value);
@@ -141,9 +185,11 @@ describe('PptxTransitionInspector', () => {
 		await fireEvent.click(screen.getByRole('radio', { name: 'On click' }));
 		expect(button('Save')).toBeEnabled();
 		await fireEvent.click(screen.getByRole('radio', { name: 'Automatically after' }));
-		await input(delay(), '0');
-		await fireEvent.click(button('Save'));
-		expect(onSave).toHaveBeenCalledWith({ slideId: 4, scope: 'slide', transition: { ...fade, advanceAfterMs: 0 } });
+		for (const value of ['-0', '0']) {
+			await input(delay(), value);
+			await fireEvent.click(button('Save'));
+			expect(onSave).toHaveBeenLastCalledWith({ slideId: 4, scope: 'slide', transition: { ...fade, advanceAfterMs: 0 } });
+		}
 	});
 
 	it('traps focus and requires explicit confirmation for the whole deck', async () => {
