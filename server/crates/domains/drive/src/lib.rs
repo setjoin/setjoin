@@ -19,6 +19,7 @@ pub mod git_shallow_cap;
 pub mod git_smart_http;
 pub mod git_submodule_guard;
 pub mod git_subrepo_mount;
+pub mod git_tag_gpg_guard;
 pub mod git_tag_policy;
 pub mod git_version_graph;
 pub mod lfs_gc_sweep_guard;
