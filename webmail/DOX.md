@@ -1292,6 +1292,20 @@ writes and permits rollback only at unchanged, fenced snapshot revisions.
 Live server enforcement and snapshot retention, admin UI, device replay and
 an approved isolated OneDrive comparison remain unverified.
 
+### Post-cutover file recovery (H10, #1169)
+
+`src/lib/migration/filePostCutoverDelta.ts` and its tests are a default-OFF,
+pure TypeScript Stage-0 model using synthetic observations. Each file has
+independent contiguous source and target cursors and before/after receipts.
+Stop on gaps or conflicting replay. Deletions retain tombstones. Effective
+readers require both grants and exclude everyone revoked during the run.
+Only a simulated pause and approval of the current snapshot can yield a
+reverse proposal against an unchanged source version. Unsafe cases retain
+both branches for forward repair. The model performs no writes.
+
+Live server pause, authorization and replay, review UI, device checks and
+approved isolated OneDrive comparison remain pending.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
