@@ -2060,6 +2060,16 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### Webmail 16 migration, import and export (#906)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail16MailMigration.ts)
+and [synthetic tests](src/lib/acceptance/webmail16MailMigration.test.ts) are default-OFF.
+They model job recovery, scoped assessment and mailbox results, source receipts,
+CSV review and cancellation retries. Unknown counts stay unknown. A lost reply
+requires review before replay. Views omit credentials and raw errors.
+Live server, UI and E2E verification remain pending, including narrow screens,
+keyboard and screen reader checks. Permissions and rollout gates are unchanged.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
