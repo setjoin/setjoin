@@ -103,6 +103,7 @@ pub mod objects;
 mod ooxml;
 pub mod review;
 mod slide;
+pub mod slide_diff;
 mod slideshow;
 mod spatial;
 mod spatial_render;
