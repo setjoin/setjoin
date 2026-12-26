@@ -29,6 +29,7 @@ pub mod resource_booking_itip;
 pub mod room_equipment_buffer;
 pub mod room_policy;
 pub mod scheduling_engine;
+pub mod series_dst_verifier;
 pub mod sql;
 pub mod task_dependency_dag;
 pub mod vcard_merge;
