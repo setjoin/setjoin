@@ -1801,6 +1801,20 @@ when the admission or reconnect reports an active recording.
 
 - **MEET-DP1 — presentation session lifetime:** the existing `PresentationStore` captures the original Meeting identity and retires superseded asynchronous work on cancellation, replacement, suspension and teardown. Checkpoint/manifest/text/mutation success, rejection and finally paths cannot promote departed work; source/page/presenter text checks and monotone checkpoint promotion preserve current authorized state. The store owns the frozen refresher's injected timers (cancelled on retirement) and rendition polling timers. A late accepted preparation drains through the existing authorized end transport using its ORIGINAL Meeting/presentation IDs; no credentials are retained. One attempt runs per cancellation or explicit retry, duplicate attempts coalesce, and failures survive session reset separately from current presentation state. `MeetApp` renders the existing persistent Retry toast for those retained cleanup failures; retry uses current server authorization and success removes the record. The room effect suspends while whiteboard/breakout mode is active and reauthorizes on connected main-stage return even without an existing live session; local checkpoint promotion does not retrigger that effect. Picker dismissal cancels initial pending preparation and PREPARING/READY work, while preserving an already ACTIVE session. An authorized ACTIVE checkpoint finishes preview immediately even when the start reply is still pending; an older reply cannot replace the checkpoint or announce stale state. Controlled deferred transport and actual dialog Close/Escape tests cover cancellation, reordered results, old errors/finally, timer teardown and original-identity retry; they do not qualify the still-absent manifest route or admit rollout. Reducer, frozen-envelope and transport contracts remain required.
 
+#### Controlled meeting recap and search (G24, #1194)
+
+`src/lib/collab/meetingRecapSearch.ts` is a default-OFF, Stage 0 pure model
+with synthetic fixtures only. Indexing and each read require approved membership,
+organization approval for the exact processor and location, AI consent and
+separate recording or transcript consent. Only readable, unexpired source
+versions qualify. Replace both views on every read, clearing them on denial.
+Generated extracts and keyword hits carry citations and require human review.
+The model cannot send messages or create commitments.
+
+Live server authorization, index invalidation, AI processing, UI and second-device
+checks remain pending. No isolated comparison with Teams or an approved recap
+service has run.
+
 ---
 
 ### Window sharing and control (G11, #1186)
