@@ -47,32 +47,28 @@ impl MessagePolicy {
         requiretls_parameters: &[&str],
         tls_required_values: &[&str],
     ) -> Result<Self, Rejection> {
-        let required = match requiretls_parameters {
-            [] => false,
-            [token] if token.eq_ignore_ascii_case(REQUIRETLS) => true,
+        let policy = match requiretls_parameters {
+            [] => Self::Unspecified,
+            [token] if token.eq_ignore_ascii_case(REQUIRETLS) => match inbound {
+                Inbound::Plaintext => return Err(Rejection::EncryptionRequired),
+                Inbound::Tls => return Err(Rejection::RequireTlsNotAdvertised),
+                Inbound::TlsWithRequireTls => Self::RequireTls,
+            },
             _ => return Err(Rejection::InvalidRequireTlsParameter),
         };
         match tls_required_values {
-            [] => {}
+            [] => Ok(policy),
             [value]
                 if value.len() <= MAX_HEADER_VALUE_BYTES
                     && value.trim_matches([' ', '\t']).eq_ignore_ascii_case("No") =>
             {
-                return if required {
+                if policy == Self::RequireTls {
                     Err(Rejection::ConflictingDirectives)
                 } else {
                     Ok(Self::TlsRequiredNo)
-                };
+                }
             }
-            _ => return Err(Rejection::InvalidTlsRequiredHeader),
-        }
-        if !required {
-            return Ok(Self::Unspecified);
-        }
-        match inbound {
-            Inbound::Plaintext => Err(Rejection::EncryptionRequired),
-            Inbound::Tls => Err(Rejection::RequireTlsNotAdvertised),
-            Inbound::TlsWithRequireTls => Ok(Self::RequireTls),
+            _ => Err(Rejection::InvalidTlsRequiredHeader),
         }
     }
 }
@@ -199,10 +195,12 @@ mod tests {
             (Inbound::Plaintext, Rejection::EncryptionRequired),
             (Inbound::Tls, Rejection::RequireTlsNotAdvertised),
         ] {
-            assert_eq!(
-                MessagePolicy::from_smtp(session, &["REQUIRETLS"], &[]),
-                Err(reason)
-            );
+            for headers in [&[][..], &["No"], &["Yes"], &["No", "No"]] {
+                assert_eq!(
+                    MessagePolicy::from_smtp(session, &["REQUIRETLS"], headers),
+                    Err(reason)
+                );
+            }
         }
     }
 

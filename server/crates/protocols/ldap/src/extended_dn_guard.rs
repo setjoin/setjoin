@@ -59,6 +59,7 @@ pub fn parse_extended_dn<'a>(
     tenant_domain_sid_hex: &str,
 ) -> Result<ExtendedDn<'a>, ExtendedDnError> {
     use ExtendedDnError::*;
+    let expected = tenant_domain(tenant_domain_sid_hex)?;
     if value.len() > MAX_EXTENDED_DN_BYTES {
         return Err(LimitExceeded);
     }
@@ -71,17 +72,14 @@ pub fn parse_extended_dn<'a>(
         .filter(|id| *id != [0; GUID_BYTES])
         .ok_or(InvalidGuid)?;
     let sid = decode_hex::<OBJECT_SID_BYTES>(sid).ok_or(InvalidSid)?;
-    let tenant = decode_hex::<DOMAIN_SID_BYTES>(tenant_domain_sid_hex).ok_or(InvalidTenantSid)?;
-    check_domain(sid, tenant)?;
+    check_domain(sid, expected)?;
     validate_dn(dn).map_err(|_| InvalidDn)?;
     Ok(ExtendedDn { guid, sid, dn })
 }
 
-fn check_domain(
-    sid: [u8; OBJECT_SID_BYTES],
-    tenant: [u8; DOMAIN_SID_BYTES],
-) -> Result<(), ExtendedDnError> {
-    use ExtendedDnError::*;
+fn tenant_domain(hex: &str) -> Result<[u8; 12], ExtendedDnError> {
+    use ExtendedDnError::InvalidTenantSid;
+    let tenant = decode_hex::<DOMAIN_SID_BYTES>(hex).ok_or(InvalidTenantSid)?;
     // Revision, subauthority count, big-endian NT authority, then little-endian
     // subauthorities. The two counts differ, so a raw prefix check is wrong.
     let [1, 4, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, expected @ ..] = tenant else {
@@ -90,6 +88,11 @@ fn check_domain(
     if expected == [0; 12] {
         return Err(InvalidTenantSid);
     }
+    Ok(expected)
+}
+
+fn check_domain(sid: [u8; OBJECT_SID_BYTES], expected: [u8; 12]) -> Result<(), ExtendedDnError> {
+    use ExtendedDnError::*;
     let [1, 5, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0, actual @ .., a, b, c, d] = sid else {
         return Err(InvalidSid);
     };
@@ -235,6 +238,7 @@ mod tests {
     #[test]
     fn requires_a_complete_trusted_domain_and_matches_every_component() {
         let value = entry("CN=private");
+        let oversized = "x".repeat(MAX_EXTENDED_DN_BYTES + 1);
         for tenant in [
             "",
             SID,
@@ -243,7 +247,9 @@ mod tests {
             "010400000000000515000000000000000000000000000000",
             "0104000000000005150000000100000002000000ab00000z",
         ] {
-            assert_eq!(parse_extended_dn(&value, tenant), Err(InvalidTenantSid));
+            for input in [value.as_str(), "bad envelope", oversized.as_str()] {
+                assert_eq!(parse_extended_dn(input, tenant), Err(InvalidTenantSid));
+            }
         }
         for tenant in [
             DOMAIN.replace("01000000", "03000000"),

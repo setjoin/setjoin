@@ -18,6 +18,7 @@ mod hooks;
 pub mod id_command_guard;
 mod idle;
 pub mod idle_notify;
+pub mod idle_rate_guard;
 pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;

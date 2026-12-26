@@ -62,7 +62,7 @@ pub struct Rule {
 }
 
 /// Authenticated OCSP/CRL evidence bound to the same leaf. All times in this
-/// module are Unix seconds.
+/// module are non-negative Unix seconds.
 #[derive(Clone, Copy)]
 pub enum Revocation {
     Good { this_update: i64, next_update: i64 },
@@ -117,6 +117,7 @@ pub struct Request<'a> {
 /// Closed diagnostic vocabulary without rule, provider or recipient data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Denial {
+    InvalidTime,
     InvalidInventory,
     InvalidPriority,
     DuplicatePriority,
@@ -179,12 +180,13 @@ impl Certificate {
         self.trusted_chain
             && self.mailbox_matches
             && self.encryption_capable
+            && self.not_before >= 0
             && self.not_before <= now
             && now <= self.not_after
             && matches!(
                 self.revocation,
                 Revocation::Good { this_update, next_update }
-                    if this_update <= now && now < next_update
+                    if this_update >= 0 && this_update <= now && now < next_update
             )
     }
 }
@@ -192,6 +194,9 @@ impl Certificate {
 /// Check one proposed plan at a trusted time. Never negotiate a fallback or
 /// return partial approval for a subset of recipients.
 pub fn evaluate(request: &Request<'_>, now: i64) -> Result<Protection, Denial> {
+    if now < 0 {
+        return Err(Denial::InvalidTime);
+    }
     if request.rule_count > MAX_RULES || request.rule_count != request.rules.len() {
         return Err(Denial::InvalidInventory);
     }
@@ -226,6 +231,7 @@ pub fn evaluate(request: &Request<'_>, now: i64) -> Result<Protection, Denial> {
                 },
             ) if rights == required
                 && cipher == plan.cipher
+                && valid_from >= 0
                 && valid_from <= now
                 && now < valid_until => {}
             (Method::Ome(_), _) => return Err(Denial::PolicyNotReady),
@@ -389,6 +395,56 @@ mod tests {
             ..OME
         });
         assert_eq!(evaluate(&input, 10), Err(Denial::CipherRejected));
+    }
+
+    #[test]
+    fn unix_epoch_is_valid_but_negative_times_are_not() {
+        let rules = [rule(1, RequireEncryption(Aes256Gcm))];
+        let certificate = |not_before, this_update| Recipient {
+            readiness: Readiness::Smime(Certificate {
+                not_before,
+                revocation: Revocation::Good {
+                    this_update,
+                    next_update: 1,
+                },
+                ..CERT
+            }),
+            ..READY
+        };
+        for (not_before, this_update) in [(-1, 0), (0, -1)] {
+            let recipients = [certificate(not_before, this_update)];
+            assert_eq!(
+                evaluate(&request(&rules, &recipients), 0),
+                Err(Denial::CertificateNotReady)
+            );
+        }
+        assert_eq!(
+            evaluate(&request(&rules, &[certificate(0, 0)]), 0),
+            Ok(SMIME)
+        );
+        assert_eq!(
+            evaluate(&request(&rules, &[certificate(-1, -1)]), -1),
+            Err(Denial::InvalidTime)
+        );
+        for valid_from in [-1, 0] {
+            let recipients = [Recipient {
+                readiness: Readiness::Ome {
+                    rights: DoNotForward,
+                    cipher: OME.cipher,
+                    valid_from,
+                    valid_until: 1,
+                },
+                ..READY
+            }];
+            let mut input = request(&rules, &recipients);
+            input.proposed = Some(OME);
+            let expected = if valid_from == 0 {
+                Ok(OME)
+            } else {
+                Err(Denial::PolicyNotReady)
+            };
+            assert_eq!(evaluate(&input, 0), expected);
+        }
     }
 
     #[test]

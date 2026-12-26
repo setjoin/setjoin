@@ -23,6 +23,7 @@ pub mod export_chain_guard;
 pub mod export_throttle_plan;
 pub mod hold_audit_chain;
 pub mod hold_expiry_alerts;
+pub mod hold_quota_guard;
 pub mod hold_scope_resolver;
 pub mod journal_rule;
 pub mod journal_wrap_envelope;

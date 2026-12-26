@@ -107,11 +107,11 @@ impl SpfGuard {
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_+".contains(&b))
             })
-            || domain.contains('_')
+            || domain.ends_with('.')
         {
             return Err(PermError(Violation::InvalidSender));
         }
-        let origin = canonical_name(domain).map_err(|_| PermError(Violation::InvalidSender))?;
+        let origin = canonical_host(domain).map_err(|_| PermError(Violation::InvalidSender))?;
         Ok(Self {
             local: local.to_owned(),
             origin,
@@ -197,7 +197,7 @@ impl SpfGuard {
         let Some(next) = left.checked_sub(1) else {
             return self.fail(PermError(Violation::AddressLimit));
         };
-        let name = canonical_name(host).inspect_err(|&e| self.failure = Some(e))?;
+        let name = canonical_host(host).inspect_err(|&e| self.failure = Some(e))?;
         self.addresses_left = Some(next);
         self.pending = Some(Pending::Single);
         Ok(name)
@@ -339,6 +339,16 @@ fn append(out: &mut String, text: &str) -> Result<(), SpfError> {
     }
     out.push_str(text);
     Ok(())
+}
+
+// Policy names such as _spf.example.org are valid DNS operands, but neither
+// envelope domains nor MX/PTR address targets may contain underscores.
+fn canonical_host(input: &str) -> Result<String, SpfError> {
+    let host = canonical_name(input)?;
+    if host.contains('_') {
+        return Err(PermError(Violation::InvalidName));
+    }
+    Ok(host)
 }
 
 fn canonical_name(input: &str) -> Result<String, SpfError> {
@@ -533,6 +543,21 @@ mod tests {
     }
 
     #[test]
+    fn mx_and_ptr_targets_require_host_labels() -> Result<(), SpfError> {
+        for term in [Mx, Ptr] {
+            let mut g = guard()?;
+            g.begin_lookup(term, "%{d}")?;
+            g.record_result(Answer)?;
+            assert_eq!(g.begin_address("MX-1.Example.org.")?, "mx-1.example.org");
+            g.record_result(Answer)?;
+            let error = PermError(Violation::InvalidName);
+            assert_eq!(g.begin_address("mx.bad_label.example.org."), Err(error));
+            assert_eq!(g.finish(), Err(error));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn sender_segments_must_fit_local_macro_labels() -> Result<(), SpfError> {
         for local in ["a".repeat(63), format!("{}.b", "a".repeat(62))] {
             let sender = format!("{local}@example.org");
@@ -609,6 +634,7 @@ mod tests {
         for sender in [
             "",
             "@example.org",
+            "a@example.org.",
             "a@@example.org",
             "a..b@example.org",
             "%{d}@example.org",
