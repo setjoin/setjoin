@@ -191,6 +191,11 @@ impl Session {
         let mut caps = String::from("IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE");
         if self.authed {
             caps.push_str(" CONDSTORE QRESYNC");
+        } else if self.secure && self.server.auth_hooks.is_some() {
+            caps.push_str(" AUTH=XOAUTH2 AUTH=OAUTHBEARER");
+        }
+        if self.server.mailbox_changes.is_some() {
+            caps.push_str(" IDLE");
         }
         if !self.secure && self.server.tls.is_some() {
             caps.push_str(" STARTTLS");
@@ -304,13 +309,20 @@ impl Session {
     /// or `Err(LineError::Closed)` so the caller can reject oversized lines and close the
     /// connection rather than parsing trailing bytes as new commands (#224).
     pub(crate) async fn continuation(&mut self) -> Result<Vec<u8>, LineError> {
+        self.continuation_limited(crate::conn::MAX_LINE).await
+    }
+
+    pub(crate) async fn continuation_limited(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<u8>, LineError> {
         if !self.flush().await {
             return Err(LineError::Closed);
         }
         let mut closed = self.close_rx.clone();
         let line = tokio::select! {
             _ = async { let _ = closed.wait_for(|v| *v).await; } => return Err(LineError::Closed),
-            line = timeout(READ_TIMEOUT, self.conn.read_line()) => line,
+            line = timeout(READ_TIMEOUT, self.conn.read_line_limited(limit)) => line,
         };
         match line {
             Ok(Ok(line)) => Ok(line),
@@ -1208,6 +1220,52 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plaintext_never_advertises_or_accepts_bearer_even_without_a_certificate() {
+        use crate::{AuthHooks, ThreatPolicy, WebhookPolicy};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{TcpListener, TcpStream};
+
+        struct Deny;
+        impl AuthHooks for Deny {}
+        // Lazy pool. A transport refusal must happen before any database use.
+        let pool = setjoin_pg::AppPool::from_dsn("", 1).unwrap();
+        let server = Server::new(
+            TxFactory::new(pool),
+            ThreatPolicy::Unwired,
+            WebhookPolicy::Unwired,
+        )
+        .with_auth_hooks(Arc::new(Deny));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle(Arc::new(server), socket));
+        let mut client = BufReader::new(stream);
+        timeout(Duration::from_secs(5), async {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("* OK [CAPABILITY "));
+            assert!(!line.contains("AUTH="));
+            for name in ["XOAUTH2", "OAUTHBEARER"] {
+                let command = format!("x AUTHENTICATE {name}\r\n");
+                client
+                    .get_mut()
+                    .write_all(command.as_bytes())
+                    .await
+                    .unwrap();
+                line.clear();
+                client.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "x NO [PRIVACYREQUIRED] Must issue STARTTLS first\r\n");
+            }
+            drop(client);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn split_args_retains_quoted_arguments() {

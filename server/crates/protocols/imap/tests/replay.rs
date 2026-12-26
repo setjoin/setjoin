@@ -246,7 +246,7 @@ fn command(name: &str, line: &str, state: &mut State, fx: &mut Effects) -> Vec<S
         }
         "AUTHENTICATE" if args.is_empty() => format!("{tag} BAD mechanism required"),
         "AUTHENTICATE" if args.starts_with("XOAUTH2") => {
-            format!("{tag} NO Only AUTH=PLAIN supported")
+            format!("{tag} {PRIVACY}")
         }
         "AUTHENTICATE" => "+ ".into(),
         _ => panic!("unplanned command in {name}"),

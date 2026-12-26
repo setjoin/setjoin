@@ -1,8 +1,8 @@
-//! LOGIN and AUTHENTICATE PLAIN use shared account and app-password
-//! verification. Invalid encodings are refused before credential lookup.
+//! Password and bearer credentials share threat checks and IMAP admission.
 use crate::{
-    conn::LineError,
+    conn::{LineError, MAX_LINE},
     hooks::{ConnectionMeta, ThreatAction, ThreatPolicy, WebhookPolicy},
+    oauth::{self, Mechanism},
     session::{split_args, Session},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -23,10 +23,9 @@ const POLICY: Policy = match ProtocolSurface::Imap.basic_policy() {
     None => unreachable!(),
 };
 
-#[derive(Clone, Copy)]
-enum Style {
-    Login,
-    Authenticate,
+enum Credential<'a> {
+    Password(&'a str),
+    Bearer(&'a str),
 }
 
 pub(crate) async fn login(s: &mut Session, tag: &str, args: &str) {
@@ -57,7 +56,11 @@ pub(crate) async fn login(s: &mut Session, tag: &str, args: &str) {
     }
     let email = parts[0].trim_matches('"');
     let password = parts[1].trim_matches('"');
-    credentials(s, tag, email, password, Style::Login).await;
+    let reply = match credentials(s, email, Credential::Password(password)).await {
+        Ok(()) => format!("OK [CAPABILITY {}] LOGIN completed", s.capabilities()),
+        Err(reason) => reason,
+    };
+    s.reply(tag, &reply);
 }
 
 /// Returns `false` when the connection must close (e.g. EOF or oversized
@@ -75,26 +78,31 @@ pub(crate) async fn authenticate(s: &mut Session, tag: &str, args: &str) -> bool
         s.reply(tag, "BAD mechanism required");
         return true;
     };
+    if let Some(kind) = Mechanism::parse(mechanism) {
+        // Even a certificate-free development listener must refuse bearer tokens.
+        if !s.secure {
+            s.reply(tag, "NO [PRIVACYREQUIRED] Must issue STARTTLS first");
+            return true;
+        }
+        let initial = fields.next();
+        if fields.next().is_some() || !args.is_ascii() || args.bytes().any(|b| b.is_ascii_control())
+        {
+            s.reply(tag, "BAD Invalid SASL arguments");
+            return true;
+        }
+        return bearer(s, tag, kind, initial).await;
+    }
     if !mechanism.eq_ignore_ascii_case("PLAIN") {
-        s.reply(tag, "NO Only AUTH=PLAIN supported");
+        s.reply(tag, "NO Unsupported authentication mechanism");
         return true;
     }
     // RFC 3501 / RFC 9051 §7.5: empty base64 challenge (`+ \r\n`) so stock
     // SASL clients (including CPython imaplib) decode it cleanly (#224).
     s.reply("+", "");
-    let line = match s.continuation().await {
+    let line = match sasl_line(s, tag, MAX_LINE).await {
         Ok(line) => line,
-        Err(LineError::TooLong) => {
-            s.reply(tag, "BAD Continuation line too long");
-            let _ = s.flush().await;
-            return false;
-        }
-        Err(LineError::Closed) => return false,
+        Err(keep_open) => return keep_open,
     };
-    if line == b"*\r\n" {
-        s.reply(tag, "BAD Authentication cancelled");
-        return true;
-    }
     let Some(decoded) = line
         .strip_suffix(b"\r\n")
         .and_then(|bytes| STANDARD.decode(bytes).ok())
@@ -111,9 +119,72 @@ pub(crate) async fn authenticate(s: &mut Session, tag: &str, args: &str) -> bool
         s.reply(tag, "BAD Invalid PLAIN credentials");
         return true;
     }
-    let (email, password) = (parts[1].to_string(), parts[2].to_string());
-    credentials(s, tag, &email, &password, Style::Authenticate).await;
+    match credentials(s, parts[1], Credential::Password(parts[2])).await {
+        Ok(()) => s.reply(tag, "OK AUTHENTICATE completed"),
+        Err(reason) => s.reply(tag, &reason),
+    }
     true
+}
+
+async fn bearer(s: &mut Session, tag: &str, kind: Mechanism, initial: Option<&str>) -> bool {
+    let continuation;
+    let encoded = if let Some(initial) = initial {
+        initial.as_bytes()
+    } else {
+        s.reply("+", "");
+        continuation = match sasl_line(s, tag, oauth::MAX_ENCODED + 2).await {
+            Ok(line) => line,
+            Err(keep_open) => return keep_open,
+        };
+        let Some(bytes) = continuation.strip_suffix(b"\r\n") else {
+            s.reply(tag, "BAD Invalid base64");
+            return true;
+        };
+        bytes
+    };
+    let Some(decoded) = oauth::decode(encoded) else {
+        s.reply(tag, "BAD Invalid base64");
+        return true;
+    };
+    let Some(request) = kind.request(&decoded) else {
+        s.reply(tag, "BAD Invalid bearer credentials");
+        return true;
+    };
+    let email = request.authzid.as_deref().unwrap_or_default();
+    if credentials(s, email, Credential::Bearer(request.token))
+        .await
+        .is_ok()
+    {
+        s.reply(tag, "OK AUTHENTICATE completed");
+        return true;
+    }
+    // Complete the SASL failure exchange before returning to command framing.
+    s.reply("+", &STANDARD.encode(kind.error_json()));
+    match sasl_line(s, tag, b"AQ==\r\n".len()).await {
+        Ok(line) if line == kind.ack() => {
+            s.reply(tag, "NO [AUTHENTICATIONFAILED] Authentication failed")
+        }
+        Ok(_) => s.reply(tag, "BAD Invalid SASL acknowledgement"),
+        Err(keep_open) => return keep_open,
+    }
+    true
+}
+
+/// On error, return whether the command loop can safely read another tag.
+async fn sasl_line(s: &mut Session, tag: &str, limit: usize) -> Result<Vec<u8>, bool> {
+    match s.continuation_limited(limit).await {
+        Ok(line) if line == b"*\r\n" => {
+            s.reply(tag, "BAD Authentication cancelled");
+            Err(true)
+        }
+        Ok(line) => Ok(line),
+        Err(LineError::TooLong) => {
+            s.reply(tag, "BAD Continuation line too long");
+            s.flush().await;
+            Err(false)
+        }
+        Err(LineError::Closed) => Err(false),
+    }
 }
 
 async fn log_event(
@@ -146,7 +217,11 @@ async fn webhook(s: &Session, success: bool, email: &str, provider: &str, ip: &s
     }
 }
 
-async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, style: Style) {
+async fn credentials(
+    s: &mut Session,
+    email: &str,
+    credential: Credential<'_>,
+) -> Result<(), String> {
     let authenticated_at = SystemTime::now();
     // Bare canonical IP for PostgreSQL INET column in auth_event_log (#224);
     // never pass `host:port` (which fails `::inet` cast and silently drops rows).
@@ -177,8 +252,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                     audit_ip.as_deref(),
                 )
                 .await;
-                s.reply(tag, "NO Authentication temporarily unavailable");
-                return;
+                return Err("NO Authentication temporarily unavailable".into());
             }
             ThreatAction::RateLimited => {
                 log_event(
@@ -190,214 +264,141 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                     audit_ip.as_deref(),
                 )
                 .await;
-                s.reply(
-                    tag,
-                    "NO Too many authentication attempts \u{2014} try again later",
-                );
-                return;
+                return Err("NO Too many authentication attempts \u{2014} try again later".into());
             }
             ThreatAction::Allow => {}
         }
     }
-    let verdict = setjoin_authz::basic::verify(
-        &s.server.tx_factory,
-        &s.server.passwords,
-        email,
-        password,
-        POLICY,
-    )
-    .await;
-    match verdict {
-        Verdict::AppPassword(user) => {
-            meta.app_password = true;
-            admit(
-                s,
-                tag,
-                user.user_id,
+    let (verified, provider) = match credential {
+        Credential::Password(password) => {
+            match setjoin_authz::basic::verify(
+                &s.server.tx_factory,
+                &s.server.passwords,
                 email,
-                &client_ip,
-                audit_ip.as_deref(),
-                &mut meta,
-                true,
-                authenticated_at,
-                style,
+                password,
+                POLICY,
             )
-            .await;
-        }
-        Verdict::AccountPassword(user) => {
-            log_event(
-                s,
-                Some(user.user_id),
-                "login",
-                "bcrypt",
-                email,
-                audit_ip.as_deref(),
-            )
-            .await;
-            webhook(s, true, email, "bcrypt", &client_ip).await;
-            admit(
-                s,
-                tag,
-                user.user_id,
-                email,
-                &client_ip,
-                audit_ip.as_deref(),
-                &mut meta,
-                false,
-                authenticated_at,
-                style,
-            )
-            .await;
-        }
-        Verdict::Refused => {
-            if let Some(gate) = &gate {
-                gate.record_result(&meta, false, 0).await;
+            .await
+            {
+                Verdict::AppPassword(user) => {
+                    meta.app_password = true;
+                    (Some(user), "app_password")
+                }
+                Verdict::AccountPassword(user) => (Some(user), "bcrypt"),
+                Verdict::Refused => (None, "bcrypt"),
             }
-            log_event(
-                s,
-                None,
-                "login_failed",
-                "bcrypt",
-                email,
-                audit_ip.as_deref(),
-            )
-            .await;
-            webhook(s, false, email, "bcrypt", &client_ip).await;
-            s.reply(tag, "NO Authentication failed");
         }
+        Credential::Bearer(token) => {
+            let identity = oauth::verify(s.server.auth_hooks.as_deref(), email, token).await;
+            // Bearer authentication uses the existing token audit provider.
+            (identity, "jwt")
+        }
+    };
+    let Some(user) = verified else {
+        if let Some(gate) = &gate {
+            gate.record_result(&meta, false, 0).await;
+        }
+        log_event(
+            s,
+            None,
+            "login_failed",
+            provider,
+            email,
+            audit_ip.as_deref(),
+        )
+        .await;
+        webhook(s, false, email, provider, &client_ip).await;
+        return Err("NO Authentication failed".into());
+    };
+    // The client may omit the GS2 authorization identity. Only the verifier
+    // supplies the account used for authorization and principal minting.
+    let email = if matches!(credential, Credential::Bearer(_)) {
+        meta.username.clone_from(&user.email);
+        user.email.as_str()
+    } else {
+        email
+    };
+    let user = user.user_id;
+    if !meta.app_password {
+        log_event(s, Some(user), "login", provider, email, audit_ip.as_deref()).await;
+        webhook(s, true, email, provider, &client_ip).await;
     }
-}
-
-/// Identity installation and post-credential checks. The app
-/// password branch dispatches its webhook after the threat evaluation; the
-/// password branch already dispatched it.
-#[allow(clippy::too_many_arguments)]
-async fn admit(
-    s: &mut Session,
-    tag: &str,
-    user: i64,
-    email: &str,
-    client_ip: &str,
-    audit_ip: Option<&str>,
-    meta: &mut ConnectionMeta,
-    app: bool,
-    authenticated_at: SystemTime,
-    style: Style,
-) {
-    s.reset_selected();
-    s.principal = None;
-    s.authed = true;
-    s.user_id = user;
-    if let ThreatPolicy::Enforced(gate) = s.server.threat.clone() {
-        gate.record_result(meta, true, user).await;
+    if let Some(gate) = gate {
+        gate.record_result(&meta, true, user).await;
         meta.user_id = user;
-        let (action, reason) = gate.evaluate_post_auth(meta).await;
-        if action == ThreatAction::Reject {
+        let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
+        if action != ThreatAction::Allow {
             log_event(
                 s,
                 Some(user),
                 "login_failed",
                 "conditional_access",
                 email,
-                audit_ip,
+                audit_ip.as_deref(),
             )
             .await;
-            s.authed = false;
-            s.user_id = 0;
-            s.principal = None;
-            s.reply(tag, &format!("NO [{reason}] Access blocked by policy"));
-            return;
+            return Err(format!("NO [{reason}] Access blocked by policy"));
         }
     }
-    if app {
-        webhook(s, true, email, "app_password", client_ip).await;
+    if meta.app_password {
+        webhook(s, true, email, provider, &client_ip).await;
     }
-    let tx_factory = s.server.tx_factory.clone();
-    let Ok(actor) = ActorId::new(user) else {
-        deny(s, tag, "NO internal error");
-        return;
-    };
-    let Ok(user_principal) = tx_factory
+    admit(s, user, email, &client_ip, authenticated_at).await
+}
+
+/// Install the session identity only after every authorization check succeeds.
+async fn admit(
+    s: &mut Session,
+    user: i64,
+    email: &str,
+    client_ip: &str,
+    authenticated_at: SystemTime,
+) -> Result<(), String> {
+    let tx_factory = &s.server.tx_factory;
+    let actor = ActorId::new(user).map_err(|_| "NO internal error")?;
+    let user_principal = tx_factory
         .mint_capability_user(actor, email, client_ip)
         .await
-    else {
-        deny(s, tag, "NO internal error");
-        return;
-    };
-    if deny_if_imap_disabled(s, tag, &tx_factory, &user_principal, user).await
-        || deny_if_policy_gate_blocks(s, tag, user).await
-    {
-        return;
-    }
-    let principal = match tx_factory
+        .map_err(|_| "NO internal error")?;
+    check_imap_enabled(tx_factory, &user_principal, user).await?;
+    check_policy_gate(s, user).await?;
+    let principal = tx_factory
         .mint_capability_primary_mailbox(actor, email, client_ip)
         .await
-    {
-        Ok(principal) => principal,
-        Err(PrincipalError::MailboxBlocked) => {
-            deny(s, tag, "NO Mailbox access suspended");
-            return;
-        }
-        Err(PrincipalError::Forbidden(_)) => {
-            deny(s, tag, "NO Mailbox access unavailable");
-            return;
-        }
-        Err(_) => {
-            deny(s, tag, "NO internal error");
-            return;
-        }
-    };
-    if principal.require_read().is_err() {
-        deny(s, tag, "NO Mailbox access unavailable");
-        return;
-    }
-    meta.device_bound = false;
-    // Release-then-acquire: hand back any slot before taking the new identity's.
-    s.release = None;
-    match s.server.users.try_acquire(user) {
-        Ok(slot) => s.release = Some(slot),
-        Err(()) => {
-            s.reply(tag, "NO Too many connections from this account");
-            s.authed = false;
-            s.user_id = 0;
-            s.principal = None;
-            return;
-        }
-    }
+        .map_err(|err| match err {
+            PrincipalError::MailboxBlocked => "NO Mailbox access suspended",
+            PrincipalError::Forbidden(_) => "NO Mailbox access unavailable",
+            _ => "NO internal error",
+        })?;
+    principal
+        .require_read()
+        .map_err(|_| "NO Mailbox access unavailable")?;
+    let slot = s
+        .server
+        .users
+        .try_acquire(user)
+        .map_err(|()| "NO Too many connections from this account")?;
+    s.reset_selected();
+    s.release = Some(slot);
+    s.authed = true;
+    s.user_id = user;
     s.user_principal = Some(user_principal);
     s.user_email = email.to_owned();
     s.client_ip = client_ip.to_owned();
     s.principal = Some(principal);
-    s.session_release = None;
-    if let Some(registry) = s.server.registry.clone() {
-        s.session_release = Some(registry.register(user, authenticated_at, s.close_tx.clone()));
-    }
-    let text = match style {
-        Style::Login => format!("OK [CAPABILITY {}] LOGIN completed", s.capabilities()),
-        Style::Authenticate => "OK AUTHENTICATE completed".to_string(),
-    };
-    s.reply(tag, &text);
+    s.session_release = s
+        .server
+        .registry
+        .as_ref()
+        .map(|registry| registry.register(user, authenticated_at, s.close_tx.clone()));
+    Ok(())
 }
 
-fn deny(s: &mut Session, tag: &str, msg: &str) -> bool {
-    s.authed = false;
-    s.user_id = 0;
-    s.user_email.clear();
-    s.client_ip.clear();
-    s.user_principal = None;
-    s.principal = None;
-    s.reply(tag, msg);
-    true
-}
-
-/// Fail-open only when no row exists; any database error fails closed.
-async fn deny_if_imap_disabled(
-    s: &mut Session,
-    tag: &str,
+async fn check_imap_enabled(
     tx_factory: &setjoin_authz::principals::TxFactory,
     user_principal: &UserPrincipal,
     user: i64,
-) -> bool {
+) -> Result<(), &'static str> {
     let rows = tx_factory
         .run_user_read_pipelined(
             user_principal,
@@ -405,40 +406,30 @@ async fn deny_if_imap_disabled(
             &[(&user, Type::INT8)],
         )
         .await;
-    match rows {
-        Err(_) => deny(s, tag, "NO internal error"),
-        Ok(rows) => match rows.first() {
-            None => false,
-            Some(row) => match row.try_get::<_, bool>(0) {
-                Ok(true) => false,
-                Ok(false) => deny(s, tag, "NO IMAP access disabled for this account by policy"),
-                Err(_) => deny(s, tag, "NO internal error"),
-            },
+    match rows.map_err(|_| "NO internal error")?.first() {
+        None => Ok(()),
+        Some(row) => match row.try_get::<_, bool>(0) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("NO IMAP access disabled for this account by policy"),
+            Err(_) => Err("NO internal error"),
         },
     }
 }
 
-async fn deny_if_policy_gate_blocks(s: &mut Session, tag: &str, user: i64) -> bool {
-    match policy_gate::check_protocol_post_auth(
+async fn check_policy_gate(s: &Session, user: i64) -> Result<(), &'static str> {
+    policy_gate::check_protocol_post_auth(
         s.server.tx_factory.app_pool(),
         ProtocolSurface::Imap,
         user,
     )
     .await
-    {
-        Ok(()) => false,
-        Err(GateDenial::SessionRevoked) => deny(s, tag, "NO Session revoked"),
-        Err(GateDenial::ProtocolDisabled(_)) => deny(s, tag, "NO IMAP disabled by administrator"),
-        Err(GateDenial::DeviceLockdown) => deny(
-            s,
-            tag,
-            "NO Device not enrolled — contact your administrator",
-        ),
-        Err(GateDenial::EntitlementDenied(_)) => {
-            deny(s, tag, "NO Mail access disabled for this account by policy")
-        }
-        Err(GateDenial::NoPrimaryMailbox) => deny(s, tag, "NO Mailbox access unavailable"),
-        Err(GateDenial::MailboxBlocked) => deny(s, tag, "NO Mailbox access suspended"),
-        Err(_) => deny(s, tag, "NO internal error"),
-    }
+    .map_err(|reason| match reason {
+        GateDenial::SessionRevoked => "NO Session revoked",
+        GateDenial::ProtocolDisabled(_) => "NO IMAP disabled by administrator",
+        GateDenial::DeviceLockdown => "NO Device not enrolled — contact your administrator",
+        GateDenial::EntitlementDenied(_) => "NO Mail access disabled for this account by policy",
+        GateDenial::NoPrimaryMailbox => "NO Mailbox access unavailable",
+        GateDenial::MailboxBlocked => "NO Mailbox access suspended",
+        _ => "NO internal error",
+    })
 }
