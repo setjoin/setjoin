@@ -1629,6 +1629,21 @@ and channel pin changes require current pin permission. Neither intent writes da
 Live server enforcement and search parity, UI wiring, second-device revocation
 and an authorized isolated Teams comparison remain unverified.
 
+#### Chat attachment revocation (G13 #1181)
+
+`src/lib/collab/chatAttachmentRevocation.ts` and its synthetic tests describe a
+pure Stage 0 model. Chat attachments are OFF by default and require approval outside
+minimal SP-A. Readable text alone grants no file access. Download, attachment
+search and cached handles require current membership, the admission history
+floor, the bound chat space and the original message and file versions. Removal
+invalidates handles immediately in the model. Rejoining cannot revive old shares.
+External links confer no chat rights. Ordinary Drive grants remain separate.
+There is no claim of recalling plaintext already delivered.
+
+Pending work includes live server enforcement, UI verification of the shared
+version (the UI currently resolves the node head), device cache invalidation
+and an approved comparison with Teams and a controlled file service in isolation.
+
 ---
 
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
