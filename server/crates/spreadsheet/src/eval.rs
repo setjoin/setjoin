@@ -33,6 +33,8 @@ mod info;
 
 pub(crate) use info::uses_sheet_layout;
 
+mod legacy;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2595,6 +2597,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "PERCENTILE" | "PERCENTRANK" | "QUARTILE" | "RANK" | "COVAR" | "FTEST" | "CHITEST" | "TTEST" | "ZTEST" | "NORMSDIST" | "NORMSINV" | "CEILING" | "FLOOR" | "CHIDIST" | "CHIINV" | "TINV" | "CRITBINOM" | "EXPONDIST" | "GAMMAINV" | "NEGBINOMDIST" | "POISSON" | "LOGINV" | "LOGNORMDIST" | "NORMINV" | "CONFIDENCE" | "FDIST" | "FINV" | "TDIST" | "BINOMDIST" | "GAMMADIST" | "HYPGEOMDIST" | "NORMDIST" | "WEIBULL" | "BETADIST" | "BETAINV" => legacy::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "INFO" | "ISREF" | "ISFORMULA" | "SHEET" | "SHEETS" | "TYPE" | "ERROR.TYPE" | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT" | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD" | "N" | "CELL" | "NA") => info::evaluate(name, args, sheet_index, ctx),
         "PI" if args.is_empty() => Value::Number(std::f64::consts::PI),
         "PI" => Value::error(ERR_VALUE),

@@ -2157,6 +2157,72 @@ incremental recalculation after editing A1, full recalculation and save/reopen.
 **Native Windows Excel LTSC 2024 parity remains pending**, including empty
 `DPRODUCT`, `DGET` errors, computed criteria, wildcard and error-cell behavior.
 
+### Legacy statistics and rounding (X27, #1101)
+
+`eval/legacy.rs` dispatches these compatibility names after normal argument
+evaluation. The successor names below identify the intended semantics.
+The implementation does not require those functions to exist on this branch.
+
+| Legacy signature | Successor and compatibility behavior |
+| --- | --- |
+| `BETADIST(x,alpha,beta,[A],[B])` | `BETA.DIST` with cumulative fixed to TRUE. Arguments four and five are bounds, defaulting to 0 and 1. There is no PDF flag. |
+| `BETAINV(p,alpha,beta,[A],[B])` | `BETA.INV` on the same optional interval. |
+| `BINOMDIST(k,n,p,cumulative)` | `BINOM.DIST` with integer successes and trials. FALSE selects mass and TRUE selects cumulative probability. |
+| `CRITBINOM(n,p,alpha)` | `BINOM.INV`, the smallest success count whose CDF reaches alpha. Both p and alpha must be strictly between 0 and 1 or the result is `#NUM!`. |
+| `EXPONDIST(x,lambda,cumulative)` | `EXPON.DIST` with rate lambda and a required density/CDF flag. |
+| `GAMMADIST(x,alpha,beta,cumulative)`, `GAMMAINV(p,alpha,beta)` | `GAMMA.DIST` and `GAMMA.INV` with shape alpha and scale beta. Only the forward call takes a density/CDF flag. |
+| `HYPGEOMDIST(sample_s,number_sample,pop_s,number_pop)` | Four arguments only. `HYPGEOM.DIST` with cumulative fixed to FALSE (mass). |
+| `NEGBINOMDIST(number_f,number_s,prob_s)` | Three arguments only. `NEGBINOM.DIST` with cumulative fixed to FALSE (mass). |
+| `POISSON(x,mean,cumulative)` | `POISSON.DIST` with the required mass/CDF flag. |
+| `LOGINV(p,mean,sd)`, `LOGNORMDIST(x,mean,sd)` | `LOGNORM.INV` and CDF-only `LOGNORM.DIST`. Mean and SD describe the logarithm. |
+| `NORMDIST(x,mean,sd,cumulative)`, `NORMINV(p,mean,sd)` | `NORM.DIST` with a required density/CDF flag and `NORM.INV` for the lower-tail quantile. |
+| `NORMSDIST(z)`, `NORMSINV(p)` | One argument each. Standard normal CDF only (`NORM.S.DIST` with TRUE) and `NORM.S.INV`. |
+| `WEIBULL(x,alpha,beta,cumulative)` | `WEIBULL.DIST` with shape, scale and a required density/CDF flag. |
+| `CHIDIST(x,df)`, `CHIINV(p,df)` | Right-tail `CHISQ.DIST.RT` and `CHISQ.INV.RT`. |
+| `FDIST(x,df1,df2)`, `FINV(p,df1,df2)` | Right-tail `F.DIST.RT` and `F.INV.RT` in numerator/denominator order. |
+| `TDIST(x,df,tails)` | Negative x gives `#NUM!`. One tail means `T.DIST.RT`, two means `T.DIST.2T`. |
+| `TINV(p,df)` | `T.INV.2T`, with `0 < p <= 1` and nonnegative result. `T.INV` uses a different tail. |
+| `CONFIDENCE(alpha,sd,size)` | `CONFIDENCE.NORM`, the normal interval half-width using population SD. |
+| `CHITEST(actual,expected)`, `FTEST(a,b)` | `CHISQ.TEST` uses rectangular dimensions for degrees of freedom. Matching ranges with no numeric pairs give `#DIV/0!`. `F.TEST` compares sample variances with a two-sided probability. |
+| `TTEST(a,b,tails,type)` | `T.TEST` with one or two tails. Types 1, 2 and 3 select paired, pooled and Welch tests respectively. |
+| `ZTEST(array,x,[sigma])` | `Z.TEST` gives a one-sided upper-tail probability. Explicit sigma ≤ 0 gives `#NUM!`. Omitting sigma uses sample SD, so a singleton or zero sample variance gives `#DIV/0!`. An empty sample gives `#N/A`. |
+| `COVAR(a,b)` | `COVARIANCE.P` divides by the number of numeric pairs. |
+| `MODE(values...)` | `MODE.SNGL` returns the first tied mode or `#N/A` without repeats. |
+| `PERCENTILE(array,k)`, `QUARTILE(array,quart)` | `PERCENTILE.INC` and `QUARTILE.INC` interpolate with both endpoints included. |
+| `PERCENTRANK(array,x,[significance])` | `PERCENTRANK.INC` uses the first matching position and truncates to three decimals by default. |
+| `RANK(number,ref,[order])` | `RANK.EQ` gives ties the same rank. Default or zero order ranks largest first. |
+| `STDEV(values...)`, `VAR(values...)` | `STDEV.S` and `VAR.S` use the sample divisor n−1. |
+| `STDEVP(values...)`, `VARP(values...)` | `STDEV.P` and `VAR.P` use the population divisor n. |
+| `CEILING(number,significance)`, `FLOOR(number,significance)` | Two required arguments. The sign of significance controls direction, unlike `.PRECISE` and the optional mode of `.MATH`. |
+
+The rounding profile returns zero for a zero number, including (0,0).
+For nonzero numbers, zero significance gives zero for `CEILING` and
+`#DIV/0!` for `FLOOR`. Positive numbers with negative significance give
+`#NUM!`. For −3 and +2, ceiling gives −2 and floor gives −4. For −3 and
+−2, ceiling gives −4 and floor gives −2.
+
+Negative counts and negative `QUARTILE` indices give `#NUM!` before
+truncation, including fractions between −1 and 0. Nonnegative counts,
+quartile indices and worksheet degrees of freedom truncate toward zero. Array
+statistics use the evaluator's numeric reference filtering. Paired operations
+materialize both rectangles under the existing array limits to retain blank
+positions. The incomplete beta and gamma routines have a 4,096-step limit.
+`BINOMDIST` and `CRITBINOM` use incomplete beta for the CDF when either
+power at the cutoff falls below 1e-290, even for 53 or fewer trials. This
+preserves subnormal probabilities when a power alone would underflow.
+Student t and F right tails use log ratios and evaluate the leading
+incomplete beta term in log space when the correction is below machine
+precision. `TINV` and `FINV` use the same tails across the full finite
+positive range. Inverse searches bisect ordered floats in at most 63 steps.
+Nonconvergence and nonfinite results give `#NUM!`. After X14–X20 merge,
+consolidate shared numerical kernels and sample handling with their owners
+while preserving these signature and tail checks.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test x27_legacy_compat`
+for synthetic clean and forged XLSX caches, edits to A1, incremental and full
+recalculation and save/reopen. **Native Windows Excel LTSC 2024 parity is
+pending**, including rounding at zero, distribution boundaries and test errors.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
