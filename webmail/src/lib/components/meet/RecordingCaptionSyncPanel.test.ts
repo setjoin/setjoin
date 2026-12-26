@@ -1,0 +1,215 @@
+import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setLocale } from '$lib/i18n';
+import Panel, { type RecordingCaptionTrack } from './RecordingCaptionSyncPanel.svelte';
+import source from './RecordingCaptionSyncPanel.svelte?raw';
+
+const interval = (startMs: number, endMs: number) => ({ startMs, endMs });
+const track = {
+	label: 'English',
+	cues: [interval(0, 500), interval(0, 200), interval(250, 700)],
+	consentGaps: [],
+	driftMs: 0,
+	driftToleranceMs: 100,
+} as const satisfies RecordingCaptionTrack;
+
+function setup(snapshot: RecordingCaptionTrack | null = track) {
+	const onRecheck = vi.fn<() => void | Promise<void>>();
+	const view = render(Panel, { props: { track: snapshot, onRecheck } });
+	return { ...view, onRecheck, status: screen.getByRole('status') };
+}
+
+afterEach(() => {
+	cleanup();
+	setLocale('en');
+});
+
+describe('Recording caption sync', () => {
+	it('allows equal starts and overlapping WebVTT cues in a read-only report', () => {
+		render(Panel, { props: { track } });
+		expect(screen.getByRole('region', { name: 'Caption sync' })).toBeVisible();
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Cue start times are in order.');
+		expect(status).toHaveTextContent(/Caption offset\s*0 ms/);
+		expect(status).toHaveTextContent(/WebVTT cues\s*3/);
+		expect(status).toHaveTextContent(/missing consent\s*0/);
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each([
+		[-101, '-101 ms', 'Captions appear too early.'],
+		[-100, '-100 ms', ''],
+		[100, '+100 ms', ''],
+		[101, '+101 ms', 'Captions appear too late.'],
+	] as const)('checks signed drift of %i ms against an inclusive tolerance', (driftMs, delta, warning) => {
+		const { status } = setup({ ...track, driftMs });
+		expect(status).toHaveTextContent(delta);
+		expect(status).toHaveTextContent('±100 ms');
+		if (warning) {
+			expect(status).toHaveTextContent(warning);
+			expect(screen.getByRole('button')).toHaveAccessibleDescription(/check the timing before playback/);
+		} else {
+			expect(status).not.toHaveTextContent(/too early|too late|before playback/);
+		}
+	});
+
+	it('counts each intersecting cue once, including regressions, without reading caption payloads', async () => {
+		const readText = vi.fn(() => 'withheld words');
+		const cues = [
+			interval(0, 100),   // Ends exactly at the first gap.
+			interval(100, 101),
+			interval(190, 350), // Spans two gaps.
+			interval(200, 300), // Between the two gaps.
+			interval(400, 450),
+			interval(50, 150),  // Regresses into the first gap.
+		].map(range => ({ ...range, get text() { return readText(); } }));
+		const consentGaps = [interval(100, 200), interval(300, 400)];
+		const { status, container, onRecheck, rerender } = setup({ ...track, cues, consentGaps, driftMs: -150 });
+		expect(status).toHaveTextContent('Cue start times are out of order.');
+		expect(status).toHaveTextContent('Captions appear too early.');
+		expect(status).toHaveTextContent(/WebVTT cues\s*6/);
+		expect(status).toHaveTextContent(/missing consent\s*3/);
+		await fireEvent.click(screen.getByRole('button'));
+		expect(onRecheck).toHaveBeenCalledExactlyOnceWith();
+		expect(container.innerHTML).not.toContain('withheld words');
+		await rerender({ track: { ...track, cues, consentGaps: [interval(0, 450)] } });
+		expect(status).toHaveTextContent(/missing consent\s*6/);
+		expect(container.innerHTML).not.toContain('withheld words');
+		expect(readText).not.toHaveBeenCalled();
+	});
+
+	it('isolates the label and removes formatting, bidi and control characters before display', () => {
+		setup({ ...track, label: ' \u202eالعربية\u2069\u0000\u0085\n\u2028\u200b <img src=x> ' });
+		const label = screen.getByText('العربية <img src=x>');
+		expect(label.tagName).toBe('BDI');
+		expect(label).toHaveAttribute('dir', 'auto');
+		expect(label.textContent).toBe('العربية <img src=x>');
+		expect(screen.queryByRole('img')).toBeNull();
+	});
+
+	it('keeps a live status on null and moves focus before removing the action on revocation', async () => {
+		const { rerender, status, onRecheck } = setup(null);
+		expect(status).toHaveTextContent('Caption timing unavailable.');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ track });
+		const button = screen.getByRole('button', { name: 'Check again' });
+		button.focus();
+		await rerender({ track: null });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent('Caption timing unavailable.');
+		expect(status).not.toHaveTextContent(/English|WebVTT|offset/);
+		expect(screen.getByRole('heading')).toHaveFocus();
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(onRecheck).not.toHaveBeenCalled();
+	});
+
+	it('retains focus on callback removal and leaves other panels alone', async () => {
+		const first = setup();
+		const second = render(Panel, { props: { track, onRecheck: vi.fn() } });
+		const [button, other] = screen.getAllByRole('button');
+		other.focus();
+		await first.rerender({ track: null });
+		expect(button).not.toBeInTheDocument();
+		expect(other).toHaveFocus();
+		await second.rerender({ onRecheck: undefined });
+		expect(screen.getAllByRole('heading')[1]).toHaveFocus();
+	});
+
+	it('withholds the whole report for malformed, incomplete or excessive metadata', async () => {
+		const { rerender, status, onRecheck } = setup();
+		for (const invalid of [
+			{ label: 'x'.repeat(257) }, { cues: [] }, { cues: [null] }, { cues: [interval(-1, 0)] },
+			{ cues: [interval(10, 10)] }, { cues: [interval(20, 10)] }, { cues: [interval(0, 86_400_001)] },
+			{ cues: [interval(0.1, 1)] }, { cues: Array(86_401).fill(interval(0, 1)) },
+			{ consentGaps: undefined }, { consentGaps: [interval(0, NaN)] },
+			{ consentGaps: [interval(5, 10), interval(4, 6)] },
+			{ consentGaps: [interval(0, 10), interval(9, 15)] },
+			{ driftMs: Infinity }, { driftMs: '0' }, { driftToleranceMs: -1 }, { driftToleranceMs: NaN },
+		]) {
+			await rerender({ track: { ...track, ...invalid } as unknown as RecordingCaptionTrack });
+			expect(status).toHaveTextContent(/^Caption timing unavailable\.$/);
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+		expect(onRecheck).not.toHaveBeenCalled();
+	});
+
+	it('blocks duplicate checks, keeps focus and never echoes callback errors', async () => {
+		const { status, onRecheck } = setup();
+		const request = Promise.withResolvers<void>();
+		onRecheck.mockReturnValueOnce(request.promise);
+		const button = screen.getByRole('button');
+		button.focus();
+		await fireEvent.click(button);
+		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
+		await fireEvent.click(button);
+		expect(onRecheck).toHaveBeenCalledOnce();
+		request.reject(new Error('withheld words'));
+		await screen.findByText('Timing check failed. Please try again.');
+		expect(document.body.innerHTML).not.toContain('withheld words');
+		expect(button).toHaveFocus();
+		await fireEvent.click(button);
+		expect(onRecheck).toHaveBeenCalledTimes(2);
+		expect(status).not.toHaveTextContent('failed');
+	});
+
+	it('ignores late failures after replacement', async () => {
+		const { onRecheck, rerender, status } = setup();
+		const request = Promise.withResolvers<void>();
+		onRecheck.mockReturnValueOnce(request.promise);
+		await fireEvent.click(screen.getByRole('button'));
+		await rerender({ track: { ...track, label: 'French' } });
+		request.reject(new Error());
+		await tick();
+		expect(status).toHaveTextContent('French');
+		expect(status).not.toHaveTextContent('failed');
+		expect(screen.getByRole('button')).toHaveAttribute('aria-busy', 'false');
+	});
+
+	it('switches formal warnings, number formatting and actions in place', async () => {
+		const { status } = setup({ ...track, driftMs: 1200 });
+		const button = screen.getByRole('button');
+		button.focus();
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('Die Untertitel erscheinen zu spät.');
+		expect(status).toHaveTextContent('Bitte prüfen Sie');
+		expect(status).toHaveTextContent('+1.200 ms');
+		expect(button).toHaveAccessibleName('Erneut prüfen');
+		setLocale('zh');
+		await tick();
+		expect(status).toHaveTextContent('字幕显示过晚。');
+		expect(status).toHaveTextContent('请您在播放前检查字幕时间。');
+		expect(status).toHaveTextContent('+1,200 ms');
+		expect(button).toHaveAccessibleName('重新检查');
+		expect(button).toHaveFocus();
+	});
+});
+
+describe('Caption sync accessibility styles', () => {
+	it('wraps actions, enlarges touch targets and supplies system focus colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const media = (query: string) => Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === query)?.cssRules;
+		const style = (rules: CSSRuleList | undefined, selector: string) =>
+			Array.from(rules ?? []).find((rule): rule is CSSStyleRule =>
+				rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
+		const button = 'section :global(button)';
+		const focus = 'h2:focus-visible, section :global(button:focus-visible)';
+		expect(style(sheet.cssRules, button)?.height).toBe('auto');
+		expect(style(sheet.cssRules, button)?.whiteSpace).toBe('normal');
+		const touch = style(media('(pointer: coarse), (max-width: 767px)'), button);
+		expect(touch?.minWidth).toBe('var(--touch-target-min)');
+		expect(touch?.minHeight).toBe('var(--touch-target-min)');
+		const normal = style(media('(forced-colors: none)'), focus);
+		expect(normal?.outline).toBe('none');
+		expect(normal?.boxShadow).toBe('var(--focus-ring)');
+		const forced = media('(forced-colors: active)');
+		expect(style(forced, focus)?.boxShadow).toBe('none');
+		expect(style(forced, focus)?.outline).toMatch(/2px solid Highlight/i);
+		expect(style(forced, button)?.borderColor).toBe('buttonborder');
+		expect(style(forced, "section :global(button[aria-disabled='true'])")?.color).toBe('graytext');
+	});
+});
