@@ -18,6 +18,7 @@ pub mod org_freebusy;
 pub mod recurrence_dst;
 pub mod room_policy;
 pub mod sql;
+pub mod vcard_merge;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
