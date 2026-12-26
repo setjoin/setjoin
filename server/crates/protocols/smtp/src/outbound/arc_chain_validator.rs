@@ -53,15 +53,18 @@ struct PendingSet<'a> {
 pub fn parse_arc_chain<'a>(headers: &[(&str, &'a str)]) -> Result<Vec<ArcSet<'a>>, ArcError> {
     let mut sets = BTreeMap::<u8, PendingSet<'a>>::new();
     for &(name, value) in headers {
+        let seal = name.eq_ignore_ascii_case(SEAL);
+        let signature = name.eq_ignore_ascii_case(SIGNATURE);
+        let is_arc = seal || signature || name.eq_ignore_ascii_case(RESULTS);
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
-            || value.chars().any(char::is_control)
+            || value
+                .chars()
+                .any(|c| c.is_control() && (is_arc || c != '\t'))
         {
             return Err(ArcError::InvalidHeader);
         }
-        let seal = name.eq_ignore_ascii_case(SEAL);
-        let signature = name.eq_ignore_ascii_case(SIGNATURE);
-        if !seal && !signature && !name.eq_ignore_ascii_case(RESULTS) {
+        if !is_arc {
             continue;
         }
         let (prefix, payload) = value.split_once(';').ok_or(ArcError::InvalidInstance)?;
@@ -229,7 +232,9 @@ fn check_method(result: &str) -> Result<(), ArcError> {
 }
 
 fn valid_domain(domain: &str) -> bool {
-    let last = domain.rsplit_once('.').map_or(domain, |(_, label)| label);
+    let Some((_, last)) = domain.rsplit_once('.') else {
+        return false;
+    };
     domain.len() <= 253
         && !last.bytes().all(|b| b.is_ascii_digit())
         && domain.split('.').all(|label| {
@@ -242,7 +247,7 @@ fn valid_domain(domain: &str) -> bool {
         })
 }
 
-/// Bare ASCII DNS names only. Compare complete labels at any depth.
+/// Bare ASCII DNS names with at least two labels. Compare complete labels at any depth.
 #[must_use]
 pub fn is_trusted_sealer(domain: &str, trusted_sealers: &[&str]) -> bool {
     valid_domain(domain)
@@ -512,6 +517,33 @@ mod tests {
             TRUSTED
         ));
         assert!(!is_trusted_sealer("example.org", &["example.org", "bad\n"]));
+    }
+
+    #[test]
+    fn single_labels_cannot_sign_or_grant_suffix_trust() {
+        assert!(!is_trusted_sealer("example.org", &["org"]));
+        assert!(!is_trusted_sealer("example.org", &["example.org", "org"]));
+        let [seal, signature, _] = FIRST;
+        for ((name, value), domain) in [(seal, "Example.ORG"), (signature, "signer.test")] {
+            let invalid = value.replace(domain, "localhost");
+            assert_eq!(
+                parse_arc_chain(&[(name, &invalid)]),
+                Err(ArcError::InvalidTags)
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_values_allow_tabs_but_reject_other_controls() {
+        let mut headers = FIRST.to_vec();
+        headers.push(("Subject", "one\ttwo"));
+        assert_eq!(evaluate_arc_chain(&headers, TRUSTED), ArcCv::Pass);
+        for bad in ["one\ntwo", "one\rtwo", "one\0two", "one\u{85}two"] {
+            assert_eq!(
+                parse_arc_chain(&[("Subject", bad)]),
+                Err(ArcError::InvalidHeader)
+            );
+        }
     }
 
     #[test]

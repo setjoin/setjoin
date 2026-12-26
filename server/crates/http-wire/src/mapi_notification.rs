@@ -214,9 +214,6 @@ impl RopRegisterNotification {
         r.opcode(ROP_REGISTER_NOTIFICATION)?;
         let [logon_id, input_handle_index, output_handle_index] = r.bytes()?;
         let event_mask = r.word()?;
-        if r.byte()? != 0 {
-            return Err(Error::InvalidFlags);
-        }
         let target = if r.boolean()? {
             Target::WholeStore
         } else {
@@ -250,7 +247,6 @@ impl RopRegisterNotification {
             self.output_handle_index,
         ];
         out.extend(self.event_mask.to_le_bytes());
-        out.push(0); // Reserved
         out.push(u8::from(self.target == Target::WholeStore));
         let (folder_id, message_id) = match self.target {
             Target::WholeStore => return Ok(out),
@@ -835,28 +831,37 @@ mod tests {
 
     #[test]
     fn register_layout_targets_and_response() {
-        assert_eq!(REQUEST.encode().unwrap(), [0x29, 3, 0, 1, 0x3e, 0, 0, 1]);
-        for target in [
-            Target::WholeStore,
-            Target::Folder(5),
-            Target::Message {
-                folder_id: 5,
-                message_id: 23,
-            },
+        // MS-OXCROPS §2.2.14.1.1 places WantWholeStore immediately after NotificationTypes.
+        for (target, bytes) in [
+            (Target::WholeStore, [0x29, 3, 0, 1, 0x3e, 0, 1].as_slice()),
+            (
+                Target::Folder(5),
+                &[
+                    0x29, 3, 0, 1, 0x3e, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+            (
+                Target::Message {
+                    folder_id: 5,
+                    message_id: 23,
+                },
+                &[
+                    0x29, 3, 0, 1, 0x3e, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
         ] {
             let request = RopRegisterNotification { target, ..REQUEST };
-            let bytes = request.encode().unwrap();
-            assert_eq!(RopRegisterNotification::decode(&bytes), Ok(request));
-            check_boundaries(&bytes, |b| RopRegisterNotification::decode(b).is_ok());
+            assert_eq!(request.encode().unwrap(), bytes);
+            assert_eq!(RopRegisterNotification::decode(bytes), Ok(request));
+            check_boundaries(bytes, |b| RopRegisterNotification::decode(b).is_ok());
         }
-        for invalid in [
-            [0x2a, 3, 0, 1, 2, 0, 0, 1],
-            [0x29, 3, 0, 1, 0, 0, 0, 1],
-            [0x29, 3, 0, 1, 2, 1, 0, 1],
-            [0x29, 3, 0, 1, 2, 0, 1, 1],
-            [0x29, 3, 0, 1, 2, 0, 0, 2],
+        for (invalid, error) in [
+            ([0x2a, 3, 0, 1, 2, 0, 1], Error::InvalidOpcode),
+            ([0x29, 3, 0, 1, 0, 0, 1], Error::InvalidMask),
+            ([0x29, 3, 0, 1, 2, 1, 1], Error::InvalidMask),
+            ([0x29, 3, 0, 1, 2, 0, 2], Error::InvalidFlags),
         ] {
-            assert!(RopRegisterNotification::decode(&invalid).is_err());
+            assert_eq!(RopRegisterNotification::decode(&invalid), Err(error));
         }
         let bytes = [0x29, 1, 5, 0, 7, 0x80];
         let response = RopRegisterNotificationResponse::decode(&bytes).unwrap();
