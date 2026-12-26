@@ -494,6 +494,17 @@ Live server evidence and enforcement, UI and device wiring, and isolated
 Outlook Classic comparisons with test certificates and attachment digests
 remain pending. This helper performs no scanning, verification or delivery.
 
+#### Webmail 12 Stage-0 acceptance (#902)
+
+The [pure TypeScript model](src/lib/acceptance/webmail12MailOperations.ts)
+and [synthetic tests](src/lib/acceptance/webmail12MailOperations.test.ts)
+cover draft exit and stale receipts, Trash, navigation, saved searches,
+sample layout measurements and notification archive. Location and snooze
+each allow at most one tag. Archive removes location and preserves snooze
+and ordinary labels. This contract stays default OFF and changes no runtime
+permissions or behavior. Live server, UI and browser E2E verification remain
+pending, including draft recovery, localization, layout and push actions.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
