@@ -1022,6 +1022,19 @@ scope or ordering changes and replace earlier pages when `restarted` is true.
 revocation, server checks at open time and isolated OneDrive comparison remain
 pending. The projection cannot recall downloaded plaintext copies.
 
+### Drive retention and disposition preview (#1003)
+
+[`retentionLifecycle.ts`](src/lib/drive/retentionLifecycle.ts) and its
+[synthetic tests](src/lib/drive/retentionLifecycle.test.ts) model per-file and
+per-version decisions with an explicit clock. Each action needs a fresh,
+scoped policy and effective hold lookup. Holds block destructive actions.
+Review approval requires a separate disposition check. Trash, admin-bin
+purge and history pruning have distinct effects. Export checks each item
+and source retirement requires coverage of every listed governance rule.
+The pure preview emits minimal audit metadata and proves no destruction or
+recall of downloaded copies. Live server enforcement and receipts, UI and
+device integration, and isolated OneDrive comparison remain pending.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
