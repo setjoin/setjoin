@@ -7,3 +7,4 @@ pub mod meet_office_session;
 pub mod office_deck_broadcast;
 pub mod slide_overlay_plan;
 pub mod transcript_retention_plan;
+pub mod watermark_burn_policy;
