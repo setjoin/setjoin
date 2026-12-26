@@ -63,7 +63,9 @@ impl Catalog {
     }
 
     pub fn by_class(&self, class: Classification) -> impl Iterator<Item = &'static Entry> {
-        self.entries.iter().filter(move |entry| entry.class == class)
+        self.entries
+            .iter()
+            .filter(move |entry| entry.class == class)
     }
 }
 
