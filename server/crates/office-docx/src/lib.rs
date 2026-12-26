@@ -67,7 +67,8 @@
 //! Paragraph or run moves/reordering, style-definition/theme edits, changes to
 //! an existing paragraph's properties or an existing run's formatting (replace
 //! runs with explicit or kept formatting instead), and non-body parts remain
-//! outside this slice. Tables, images/drawings, headers/footers,
+//! outside this slice. The opt-in [`flow`] editor handles tables and images.
+//! For B01 [`Document`], tables, images/drawings, headers/footers,
 //! footnotes/endnotes, comments, hyperlinks, fields, content controls,
 //! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
 //! embedded objects, macros, custom XML, pagination/layout elements, font
@@ -124,6 +125,7 @@
 
 mod error;
 pub mod export_pdf;
+pub mod flow;
 pub mod mail_merge;
 mod model;
 mod package;

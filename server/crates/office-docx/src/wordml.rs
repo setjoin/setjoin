@@ -578,7 +578,7 @@ fn reject_attributes(
     }
 }
 
-fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
+pub(crate) fn parse_run_style(rpr: Node<'_, '_>) -> RunStyle {
     let mut style = RunStyle::default();
     for child in rpr.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
