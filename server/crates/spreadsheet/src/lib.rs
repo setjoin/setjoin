@@ -126,6 +126,7 @@ mod limits;
 mod model;
 pub mod monthly_report;
 pub mod monthly_report_recovery;
+pub mod named_range_guard;
 pub mod named_range_scope;
 mod names;
 pub mod pivot;

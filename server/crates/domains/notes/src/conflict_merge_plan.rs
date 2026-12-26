@@ -289,7 +289,7 @@ pub fn plan_merge(
         .fields
         .decode()
         .map_err(RecoveryError::InvalidContent)?;
-    if base.revision == head.revision && base_page != head_page {
+    if base.revision == head.revision && (base_page != head_page || base.grants != head.grants) {
         return Err(RecoveryError::InvalidHistory);
     }
     let local_page = local
@@ -657,6 +657,23 @@ mod tests {
             ..head
         };
         assert_eq!(plan_merge(TENANT, &original, base, local, deleted), denied);
+    }
+
+    #[test]
+    fn identical_revisions_must_have_identical_grants() {
+        let live = access(PageId::SharedCopy(ID));
+        let old = doc(&["old"]);
+        let edit = doc(&["edit"]);
+        let (mut base, local, mut head) = inputs(&live, &old, &edit, &old);
+        let mut earlier = live.grants.clone();
+        earlier.insert(11, Role::Reader);
+        base.grants = &earlier;
+        assert!(plan_merge(TENANT, &live, base, local, head).is_ok());
+        head.revision = base.revision;
+        assert_eq!(
+            plan_merge(TENANT, &live, base, local, head),
+            Err(RecoveryError::InvalidHistory)
+        );
     }
 
     #[test]

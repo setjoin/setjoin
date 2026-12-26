@@ -83,7 +83,10 @@ fn validate_headers(headers: &HeaderMap) -> Result<Option<usize>, StatusCode> {
     let Some(raw) = lengths.next() else {
         return Ok(None);
     };
-    if lengths.next().is_some() || raw.len() > 20 || !raw.as_bytes().iter().all(u8::is_ascii_digit)
+    if lengths.next().is_some()
+        || raw.len() > 20
+        || (raw.len() > 1 && raw.as_bytes().starts_with(b"0"))
+        || !raw.as_bytes().iter().all(u8::is_ascii_digit)
     {
         return Err(BAD);
     }
@@ -292,6 +295,25 @@ mod tests {
             refused(check(req).await, 415).await;
         }
         Ok(())
+    }
+
+    #[test]
+    fn rejects_ambiguous_framing_before_reading() {
+        for (name, value) in [
+            (header::CONTENT_LENGTH, "00"),
+            (header::CONTENT_LENGTH, "020"),
+            (header::TRANSFER_ENCODING, "chunked"),
+            (header::TRAILER, "Digest"),
+        ] {
+            let mut req = post(Vec::new());
+            req.headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+            assert_eq!(validate_headers(req.headers()), Err(BAD));
+        }
+        let mut req = post(Vec::new());
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+        assert_eq!(validate_headers(req.headers()), Ok(Some(0)));
     }
 
     #[tokio::test]
