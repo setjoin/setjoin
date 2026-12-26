@@ -1888,6 +1888,27 @@ independent product comparison remain pending approval and evidence.
 
 ---
 
+### Collaboration endpoint accessibility (G25, #1195)
+
+The [Stage 0 matrix](src/lib/collab/endpointA11yMatrix.ts) and
+[synthetic tests](src/lib/collab/endpointA11yMatrix.test.ts) are pure TypeScript.
+G25 stays OFF by default. Web and desktop share member expectations for join,
+mute, captions, share and leave across EN/ZH/DE, including focus, shortcuts,
+screen reader feedback and forced colors. Unavailable captions require a visible
+and announced reason. Checking status never starts captions or transcription.
+
+Live UI, server authorization, licensing, second endpoint and device checks
+remain pending. Track mobile, virtual desktops and meeting hardware separately.
+Isolated Teams and Skype for Business comparisons with Windows assistive devices
+await approval. Replay independent copies of the same synthetic sample with
+matching keyboard, reader, display and headset settings. Retain redacted sample
+ID and digest, builds, role, language, region, configuration, steps, reference
+and observed outcomes, differences and review decisions. Missing evidence stays
+pending. Unexplained differences block acceptance and intentional differences
+need an approved decision reference.
+
+---
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
