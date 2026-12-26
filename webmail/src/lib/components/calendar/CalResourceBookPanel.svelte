@@ -24,6 +24,10 @@
 		return Number.isSafeInteger(n) && n >= min && n <= max;
 	}
 
+	function formatNumber(formatter: Intl.NumberFormat, n: number) {
+		return formatter.format(n || 0).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+	}
+
 	function snapshot(report: CalResourceBookReport | null) {
 		if (!report || typeof report !== 'object' || Array.isArray(report) || !Object.hasOwn(report, 'resources')) return null;
 		const { resources } = report;
@@ -105,9 +109,9 @@
 		const minutes = new Intl.NumberFormat(language, { style: 'unit', unit: 'minute' });
 		const count = new Intl.NumberFormat(language);
 		return {
-			days: (n: number) => days.format(n || 0),
-			minutes: (n: number) => minutes.format(n || 0),
-			count: (n: number) => count.format(n || 0)
+			days: (n: number) => formatNumber(days, n),
+			minutes: (n: number) => formatNumber(minutes, n),
+			count: (n: number) => formatNumber(count, n)
 		};
 	});
 
@@ -269,10 +273,12 @@
 		.resource-book :global(button.sj-btn:not([aria-disabled='true']):hover) {
 			border-color: var(--text-primary);
 		}
-		.resource-book :global(button.sj-btn[aria-disabled='true']) {
-			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
-			color: var(--text-secondary);
+		.resource-book :global(button.sj-btn[aria-disabled='true']),
+		.resource-book :global(button.sj-btn[aria-disabled='true']:hover),
+		.resource-book :global(button.sj-btn[aria-disabled='true']:active) {
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
 		}
 		h2:focus, .resource-book :global(button.sj-btn:focus-visible) {
 			outline: none;
@@ -291,7 +297,9 @@
 		.resource-book :global(button.sj-btn:not([aria-disabled='true']):hover) {
 			border-color: Highlight;
 		}
-		.resource-book :global(button.sj-btn[aria-disabled='true']) {
+		.resource-book :global(button.sj-btn[aria-disabled='true']),
+		.resource-book :global(button.sj-btn[aria-disabled='true']:hover),
+		.resource-book :global(button.sj-btn[aria-disabled='true']:active) {
 			background: ButtonFace;
 			color: GrayText;
 			border-color: GrayText;
