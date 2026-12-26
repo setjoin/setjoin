@@ -12,7 +12,16 @@ const status: DriveGitNotesPolicyStatus = {
 	objectQuota: 2000,
 };
 
-afterEach(() => setLocale('en'));
+function expectQuota(text: string) {
+	const quota = screen.getAllByRole('definition')[1].querySelector('span');
+	expect(quota).toBeVisible();
+	expect(quota?.textContent).toBe(text);
+}
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	setLocale('en');
+});
 
 describe('DriveGitNotesPolicyPanel', () => {
 	it('shows only isolated names, audit protection and object counts', () => {
@@ -29,6 +38,24 @@ describe('DriveGitNotesPolicyPanel', () => {
 		expect(container.innerHTML).not.toContain('private-');
 	});
 
+	it('isolates both quota counts and removes controls, format characters and separators', () => {
+		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
+		const format = new Intl.NumberFormat('en').format;
+		vi.spyOn(prototype, 'format', 'get')
+			.mockReturnValue((n: number) => '\u2066\u0000' + format(n) + '\u0085\u2028\u2029\u2069');
+		render(DriveGitNotesPolicyPanel, { status });
+		const quota = screen.getAllByRole('definition')[1];
+		expect(Array.from(quota.querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
+			.toEqual(['1,234', '2,000']);
+		expectQuota('1,234 of 2,000');
+	});
+
+	it('normalizes negative zero in both object counts', () => {
+		render(DriveGitNotesPolicyPanel, { status: { ...status, usedObjects: -0, objectQuota: -0 } });
+		expectQuota('0 of 0');
+		expect(screen.getByText('Quota reached')).toBeVisible();
+	});
+
 	it.each([true, false])('uses numeric SVG dimensions when auditNotesLocked is %s', auditNotesLocked => {
 		render(DriveGitNotesPolicyPanel, { status: { ...status, auditNotesLocked } });
 		const [audit] = screen.getAllByRole('definition');
@@ -43,10 +70,10 @@ describe('DriveGitNotesPolicyPanel', () => {
 		const { rerender } = render(DriveGitNotesPolicyPanel, { status: empty });
 		expect(screen.getByText('No namespaces are allowed.')).toBeVisible();
 		expect(screen.getByText('Unlocked')).toBeVisible();
-		expect(screen.getByText('0 of 0')).toBeVisible();
+		expectQuota('0 of 0');
 		expect(screen.getByText('Quota reached')).toBeVisible();
 		await rerender({ status: { ...status, objectQuota: 1000 } });
-		expect(screen.getByText('1,234 of 1,000')).toBeVisible();
+		expectQuota('1,234 of 1,000');
 		expect(screen.getByText('Quota exceeded')).toBeVisible();
 		expect(screen.queryByText('Quota reached')).toBeNull();
 	});
@@ -84,6 +111,26 @@ describe('DriveGitNotesPolicyPanel', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Git notes policy is unavailable.');
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(container.innerHTML).not.toMatch(/refs\/|Locked|1,234|[\p{Bidi_Control}\p{Zl}\p{Zp}]/u);
+	});
+
+	it.each(Object.keys(status))('withholds the policy when %s is inherited', field => {
+		const inherited = { ...status };
+		Object.setPrototypeOf(inherited, status);
+		Reflect.deleteProperty(inherited, field);
+		render(DriveGitNotesPolicyPanel, { status: inherited, onRefresh: vi.fn() });
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('definition')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('rejects an inherited namespace in a sparse allowlist', () => {
+		const allowedNamespaces = [...status.allowedNamespaces];
+		Object.setPrototypeOf(allowedNamespaces, status.allowedNamespaces);
+		Reflect.deleteProperty(allowedNamespaces, 1);
+		render(DriveGitNotesPolicyPanel, { status: { ...status, allowedNamespaces } });
+		expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
 	});
 
 	it.each([
@@ -139,7 +186,7 @@ describe('DriveGitNotesPolicyPanel', () => {
 		await tick();
 		expect(button).toBeEnabled();
 		expect(screen.getByRole('status')).toBeEmptyDOMElement();
-		expect(screen.getByText('12 of 2,000')).toBeVisible();
+		expectQuota('12 of 2,000');
 	});
 
 	it('localizes retry feedback and counts without disclosing callback errors', async () => {
@@ -158,7 +205,7 @@ describe('DriveGitNotesPolicyPanel', () => {
 		setLocale('de');
 		await tick();
 		expect(screen.getByRole('region', { name: 'Richtlinie für Git-Notizen' })).toHaveAttribute('lang', 'de');
-		expect(screen.getByText('1.234 von 2.000')).toBeVisible();
+		expectQuota('1.234 von 2.000');
 		expect(live).toHaveTextContent('Versuchen Sie es erneut.');
 		await fireEvent.click(screen.getByRole('button', { name: 'Richtlinie aktualisieren' }));
 		expect(live).toBeEmptyDOMElement();

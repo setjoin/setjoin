@@ -3,6 +3,7 @@ pub mod abr_ladder_validator;
 pub mod accepted_drain_adapter;
 #[cfg(test)]
 mod accepted_drain_adapter_tests;
+pub mod audio_track_guard;
 pub mod breakout_room_plan;
 pub mod caption_sync_guard;
 pub mod chapter_export_guard;
@@ -17,6 +18,7 @@ pub mod playback_token_guard;
 pub mod retention_gc_planner;
 pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
+pub mod thumbnail_acl_guard;
 pub mod thumbnail_scrub_budget;
 pub mod transcript_redact_plan;
 pub mod transcript_retention_plan;

@@ -7,6 +7,7 @@
 //! (`booking_*`, `calendar_free_busy_multi`); this crate only calls them the way
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
+pub mod attendee_limit_guard;
 pub mod booking_mail;
 pub mod booking_slots;
 pub mod carddav;
@@ -15,6 +16,7 @@ pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
 pub mod delegate_booking_audit;
+pub mod delegate_window_cap;
 pub mod freebusy_cache_guard;
 pub mod freebusy_horizon_guard;
 pub mod freebusy_sharing_policy;

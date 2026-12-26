@@ -128,6 +128,10 @@ fn mailbox(value: &str) -> bool {
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
                 })
+                // reqwest's URL parser uses url::Host for HTTPS hosts. The
+                // label checks above exclude URL delimiters and escapes.
+                && reqwest::Url::parse(&format!("https://{domain}"))
+                    .is_ok_and(|url| url.domain().is_some())
         })
 }
 
@@ -165,7 +169,8 @@ impl Signed<'_> {
 }
 
 /// Apply the recipient domain's signature, encryption and TLS requirements.
-/// The shared policy owns the key, digest and content cipher allowlists.
+/// The shared policy sets the key, digest and content cipher allowlists.
+/// CMS also requires the key to support its specific role.
 /// Any error blocks delivery, including fallback to signed-only or plaintext.
 pub fn evaluate(
     domain: &str,
@@ -191,6 +196,9 @@ pub fn evaluate(
         signed.check(evidence.now_unix)?;
     }
     if let Some(encrypted) = encryption {
+        if encrypted.cms.recipient.key == PublicKey::Ed25519 {
+            return Err(Rejection::Policy(PolicyError::WeakKey(Layer::Encryption)));
+        }
         encrypted.validity.check(
             evidence.now_unix,
             Layer::Encryption,
@@ -358,6 +366,16 @@ mod tests {
     }
 
     #[test]
+    fn ed25519_cannot_encrypt_for_a_recipient() {
+        let mut encryption = ENCRYPTED;
+        encryption.cms.recipient.key = PublicKey::Ed25519;
+        assert_eq!(
+            encrypted(encryption),
+            Err(Refused(PolicyError::WeakKey(Layer::Encryption)))
+        );
+    }
+
+    #[test]
     fn signature_scheme_must_match_the_key_and_digest() {
         let mut signature = SIGNED;
         signature.algorithm = SignatureAlgorithm::Unknown;
@@ -421,6 +439,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn numeric_hosts_are_invalid_in_both_mailbox_sources() {
+        for address in [
+            "a@192.0.2.1",
+            "a@3221225985",
+            "a@0300.0.2.1",
+            "a@0x7f.0x1",
+            "a@example.123",
+        ] {
+            assert_eq!(
+                signed(Signed {
+                    from: address,
+                    ..SIGNED
+                }),
+                Err(Rejection::InvalidFrom)
+            );
+            assert_eq!(
+                signed(Signed {
+                    signer_emails: &[SIGNED.from, address],
+                    ..SIGNED
+                }),
+                Err(Rejection::InvalidSignerEmails)
+            );
+        }
+        assert!(mailbox("a@123.example"));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! IMAP listener for the in-process server. Session commands (#343),
 //! message operations (#344) and folder changes (#345) share one connection,
 //! scoped principal and selected mailbox.
+pub mod acl_admin_guard;
 pub mod acl_rights_matrix;
 mod append;
 pub mod appendlimit_guard;
@@ -18,6 +19,7 @@ mod hooks;
 pub mod id_command_guard;
 mod idle;
 pub mod idle_notify;
+pub mod idle_rate_guard;
 pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;

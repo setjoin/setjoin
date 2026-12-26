@@ -15,6 +15,7 @@ pub mod message_edit_ledger;
 pub mod message_rate_guard;
 pub mod offline_sync;
 pub mod outbound_webhook_guard;
+pub mod pin_limit_guard;
 pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
 pub mod reaction_rate_guard;
@@ -25,6 +26,7 @@ pub mod sql;
 pub mod thread_depth_budget;
 pub mod thread_summary;
 pub mod thread_unread_cursor;
+pub mod upload_scan_gate;
 pub mod webhook_replay_guard;
 pub use sql::SQL_CONTRACTS;
 

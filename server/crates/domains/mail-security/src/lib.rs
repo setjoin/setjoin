@@ -8,8 +8,10 @@
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
 pub mod arc_chain_validator;
+pub mod arc_signer_policy;
 pub mod bimi_cache_guard;
 pub mod bimi_vmc_policy;
+pub mod cert_pin_rotate;
 pub mod certificate;
 pub mod dane_tlsa_guard;
 pub mod dkim_key_rotation_plan;

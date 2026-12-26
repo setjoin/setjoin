@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
+use setjoin_contracts::ids::ActorId;
 
 // Match the Exchange search facade and its KQL and scope budgets.
 pub const MAX_MAILBOXES: usize = 256;
@@ -81,6 +82,17 @@ impl<'a> Plan<'a> {
     }
 }
 
+fn require_direct_user(
+    guest: bool,
+    impersonator: Option<ActorId>,
+    agent_grant_id: Option<&str>,
+) -> Result<(), Error> {
+    if guest || impersonator.is_some() || agent_grant_id.is_some() {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
 /// Use principals minted for the same authenticated request. A global search
 /// grant still limits this operation to the verified user's own domain.
 pub fn admit<'a>(
@@ -89,7 +101,8 @@ pub fn admit<'a>(
     resolved: &[Location],
     request: Request<'a>,
 ) -> Result<Plan<'a>, Error> {
-    if user.is_guest() || admin.actor() != user.user() || admin.generation() != user.generation() {
+    require_direct_user(user.is_guest(), user.impersonator(), user.agent_grant_id())?;
+    if admin.actor() != user.user() || admin.generation() != user.generation() {
         return Err(Error::Forbidden);
     }
     admit_for(
@@ -110,26 +123,29 @@ fn admit_for<'a>(
     if !has_global(&["compliance.write"]) {
         return Err(Error::Forbidden);
     }
-    let mut ids = request.mailbox_ids;
+    let ids = request.mailbox_ids;
     if ids.is_empty() || ids.len() > MAX_MAILBOXES {
         return Err(Error::InvalidMailboxCount);
+    }
+    let mut remaining = ids;
+    while let Some((&mailbox_id, rest)) = remaining.split_first() {
+        if mailbox_id <= 0 || rest.contains(&mailbox_id) {
+            return Err(Error::InvalidMailbox);
+        }
+        remaining = rest;
     }
     // Equal lengths plus a match for every distinct requested ID prove an
     // exact bijection, regardless of lookup order. Never admit a partial set.
     if resolved.len() != ids.len() {
         return Err(Error::Forbidden);
     }
-    while let Some((&mailbox_id, rest)) = ids.split_first() {
-        if mailbox_id <= 0 || rest.contains(&mailbox_id) {
-            return Err(Error::InvalidMailbox);
-        }
+    for &mailbox_id in ids {
         if !resolved.contains(&Location {
             tenant_id,
             mailbox_id,
         }) {
             return Err(Error::Forbidden);
         }
-        ids = rest;
     }
     let width = request
         .end_unix_seconds
@@ -238,6 +254,23 @@ mod tests {
     }
 
     #[test]
+    fn only_direct_users_can_start_searches() {
+        let actor = ActorId::new(7).unwrap();
+        assert_eq!(require_direct_user(false, None, None), Ok(()));
+        for (guest, impersonator, grant) in [
+            (true, None, None),
+            (false, Some(actor), None),
+            (false, None, Some("grant")),
+            (false, None, Some("")),
+        ] {
+            assert_eq!(
+                require_direct_user(guest, impersonator, grant),
+                Err(Error::Forbidden)
+            );
+        }
+    }
+
+    #[test]
     fn requires_global_search_start_permission_before_request_validation() {
         let malformed = Request {
             mailbox_ids: &[],
@@ -276,15 +309,21 @@ mod tests {
                 Some(Error::Forbidden)
             );
         }
-        for mailbox_ids in [&[0, 12], &[-1, 12], &[12, 12]] {
-            assert_eq!(
-                start(Request {
-                    mailbox_ids,
-                    ..REQUEST
-                })
-                .err(),
-                Some(Error::InvalidMailbox)
-            );
+    }
+
+    #[test]
+    fn invalid_ids_take_precedence_over_missing_or_mismatched_resolution() {
+        for mailbox_ids in [&[0, 12], &[-1, 12], &[12, 12], &[99, 0]] {
+            let request = Request {
+                mailbox_ids,
+                ..REQUEST
+            };
+            for resolved in [&[][..], &[SECOND], &[SECOND, FIRST]] {
+                assert_eq!(
+                    admit_for(Some(7), writer, resolved, request).err(),
+                    Some(Error::InvalidMailbox)
+                );
+            }
         }
     }
 
