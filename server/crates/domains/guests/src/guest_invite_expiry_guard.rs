@@ -305,10 +305,13 @@ impl GuestInviteExpiryGuard {
         }
         let mailbox = policy.mailbox(live.email)?;
         let token = token_hash(token)?;
-        if live.binding.invite_id <= self.last_issued || self.pending.len() >= self.capacity {
+        if live.binding.invite_id <= self.last_issued {
             return Err(Denied);
         }
         self.advance(now);
+        if self.pending.len() >= self.capacity {
+            return Err(Denied);
+        }
         let mut duplicate = false;
         for entry in &self.pending {
             duplicate |= (entry.token == token)
