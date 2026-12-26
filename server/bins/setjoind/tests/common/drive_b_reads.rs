@@ -38,9 +38,19 @@ impl VersionRequest<'_> {
             "search" => {
                 json!({"items":[{"id":node,"spaceId":space,"parentId":null,"kind":"file","name":"proposal.docx","sizeBytes":10,"contentType":"application/octet-stream","createdAt":file["created_at"]}]})
             }
-            "list_versions" if self.case == "foreign" => json!([]),
             "list_versions" => {
-                json!([{"id":version,"parentVersionId":null,"conflictOf":null,"sha256":"a".repeat(64),"size":10,"contentType":"application/octet-stream","author":owner,"deviceLabel":"test","note":"v1","previewStatus":"none","createdAt":utc(&v["created_at"])?,"branchId":null,"labels":[]}])
+                let draft = &state["versions"][1];
+                let branch = &state["branches"][0];
+                json!([
+                    {"id":draft["id"],"parentVersionId":version,"conflictOf":null,"sha256":"b".repeat(64),
+                     "size":0,"contentType":null,"author":owner,"authorName":"Drive author","deviceLabel":"laptop",
+                     "note":null,"previewStatus":"none","createdAt":utc(&draft["created_at"])?,
+                     "branchId":branch["id"],"labels":[]},
+                    {"id":version,"parentVersionId":null,"conflictOf":null,"sha256":"a".repeat(64),
+                     "size":10,"contentType":"application/octet-stream","author":owner,"authorName":"Drive author",
+                     "deviceLabel":"test","note":"v1","previewStatus":"none","createdAt":utc(&v["created_at"])?,
+                     "branchId":null,"labels":["Approved","Reviewed"]}
+                ])
             }
             "list_branches" => {
                 let branch = &state["branches"][0];
@@ -79,13 +89,13 @@ impl VersionRequest<'_> {
         let version = self.seed.version;
         let v = &state["versions"][0];
         let mut events = vec![
-            json!({"occurredAt":v["created_at"],"sourceRank":10,"sourceId":version,"source":"version","kind":"version.accepted","details":{"versionId":version,"parentVersionId":null,"conflictOf":null,"branchId":null,"authorUserId":self.owner(),"deviceLabel":"test","note":"v1","sha256":"a".repeat(64),"size":10,"previewStatus":"none"}}),
+            json!({"occurredAt":v["created_at"],"sourceRank":10,"sourceId":version,"source":"version","kind":"version.accepted","details":{"versionId":version,"parentVersionId":null,"conflictOf":null,"branchId":null,"authorUserId":self.owner(),"authorName":"Drive author","deviceLabel":"test","note":"v1","sha256":"a".repeat(64),"size":10,"previewStatus":"none"}}),
         ];
         for a in rows(state, "audit")? {
             if (a["target_type"] == "node" && a["target_id"] == node)
                 || (a["target_type"] == "version" && a["target_id"] == version)
             {
-                events.push(json!({"occurredAt":a["occurred_at"],"sourceRank":30,"sourceId":a["id"],"source":"audit","kind":a["action"],"details":{"eventId":a["id"],"actorUserId":self.owner(),"targetType":a["target_type"],"targetId":a["target_id"],"before":a["before_state"],"after":a["after_state"],"notes":a["notes"]}}));
+                events.push(json!({"occurredAt":a["occurred_at"],"sourceRank":30,"sourceId":a["id"],"source":"audit","kind":a["action"],"details":{"eventId":a["id"],"actorUserId":self.owner(),"actorName":"Drive author","targetType":a["target_type"],"targetId":a["target_id"],"before":a["before_state"],"after":a["after_state"],"notes":a["notes"]}}));
             }
         }
         for c in rows(state, "changes")?

@@ -32,6 +32,7 @@ pub struct OfflineCore {
     // reaches open connections directly for the byte-plane import/fetch/push/
     // serve paths — it never re-keys or re-opens, only reads/writes rows.
     pub(crate) stores: Mutex<HashMap<String, (Connection, String)>>,
+    a01_workspace: a01::A01Workspace,
     /// Loopback render servers, one per app_key (drive.rs, ARCH-017). pub(crate).
     pub(crate) serves: Mutex<HashMap<String, drive::ServeHandle>>,
 }
@@ -53,6 +54,7 @@ impl OfflineCore {
             guard,
             registered,
             stores: Mutex::new(HashMap::new()),
+            a01_workspace: a01::A01Workspace::default(),
             serves: Mutex::new(HashMap::new()),
         })
     }
@@ -314,6 +316,9 @@ impl OfflineCore {
             .lock()
             .map_err(|_| OfflineError::Database("lock poisoned".into()))?;
         if let Some((conn, path)) = guard.remove(&app_key) {
+            if app_key == a01::MAIL_APP_KEY {
+                self.a01_workspace.invalidate(None);
+            }
             drop(conn); // close before deleting
             wipe_db_files(&path)?;
         }

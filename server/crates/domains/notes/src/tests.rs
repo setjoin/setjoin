@@ -18,17 +18,17 @@ fn audit_actions_and_operation_catalogues_are_closed_and_unique() {
     actions.sort_unstable();
     actions.dedup();
     assert_eq!(actions.len(), AUDIT_ACTIONS.len());
-    assert_eq!(AUDIT_ACTIONS.len(), 12);
+    assert_eq!(AUDIT_ACTIONS.len(), 14);
     let mut kinds = OPERATION_KINDS.to_vec();
     kinds.sort_unstable();
     kinds.dedup();
     assert_eq!(kinds.len(), OPERATION_KINDS.len());
-    assert_eq!(OPERATION_KINDS.len(), 12);
+    assert_eq!(OPERATION_KINDS.len(), 15);
     let mut outcomes = RECEIPT_OUTCOMES.to_vec();
     outcomes.sort_unstable();
     outcomes.dedup();
     assert_eq!(outcomes.len(), RECEIPT_OUTCOMES.len());
-    assert_eq!(RECEIPT_OUTCOMES.len(), 8);
+    assert_eq!(RECEIPT_OUTCOMES.len(), 11);
     assert_eq!(FEATURE_KEY, "feature.notes");
 }
 
@@ -363,7 +363,7 @@ fn sql_contract_catalog_is_unique_and_typed() {
         assert!(contract.columns[0].name.is_none());
         assert!(contract.params.len() <= 13);
     }
-    assert_eq!(SQL_CONTRACTS.len(), 18);
+    assert_eq!(SQL_CONTRACTS.len(), 23);
 }
 
 #[test]
@@ -382,9 +382,35 @@ fn canonical_edge_cases_cover_remaining_validation_branches() {
     assert!(category_matches(&[], ""));
     // validate_category_filter None, valid normalized, and > CATEGORY_LEN_MAX
     assert_eq!(validate_category_filter(None).unwrap(), None);
+    assert_eq!(validate_category_filter(Some("   \t\n ")).unwrap(), None);
     assert_eq!(
         validate_category_filter(Some("  Work   Items ")).unwrap(),
         Some("Work Items".into())
+    );
+    assert_eq!(normalize_optional_search_query("   ").unwrap(), "");
+    assert_eq!(
+        normalize_optional_search_query("bad\u{0000}").unwrap_err(),
+        NotesError::InvalidQuery
+    );
+    assert_eq!(
+        normalize_optional_search_query(&"a".repeat(SEARCH_QUERY_MAX + 1)).unwrap_err(),
+        NotesError::InvalidQuery
+    );
+    assert_eq!(
+        validate_mail_source(1, 2, "2024-06-15T09:00:00Z").unwrap(),
+        "2024-06-15T09:00:00Z"
+    );
+    assert_eq!(
+        validate_mail_source(0, 2, "2024-06-15T09:00:00Z").unwrap_err(),
+        NotesError::InvalidRequest
+    );
+    assert_eq!(
+        validate_mail_source(1, 0, "2024-06-15T09:00:00Z").unwrap_err(),
+        NotesError::InvalidRequest
+    );
+    assert_eq!(
+        validate_mail_source(1, 2, "not-a-date").unwrap_err(),
+        NotesError::InvalidRequest
     );
     assert_eq!(
         validate_category_filter(Some(&"a".repeat(CATEGORY_LEN_MAX + 1))).unwrap_err(),

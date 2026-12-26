@@ -111,9 +111,35 @@ all 15 operations.
   `server/tests/conformance/tests/reducer_concurrency.rs`.
 - Schema migration framing: `cargo test -p setjoin-schema`.
 
+## E01 Quick Notes & Zero-Copy Mail Refs (V015, #998, ARCH-045)
+
+`sql/dbschema/V015__notes_quick_notes_mail_refs.sql` adds
+`public.notes_page_email_refs` (zero copied mail metadata, no FK to
+`mailboxes`/`messages`, owner-only `ENABLE` + `FORCE ROW LEVEL SECURITY` with
+`SELECT`/`INSERT`/`DELETE` only and no `UPDATE` policy or grant to
+`setjoin_app`), extends `notes_operation_receipts` (`result_ref_id`,
+`quick_page_from_mail`/`page_mail_ref_attach`/`page_mail_ref_detach`,
+`existing`/`attached`/`detached`), and expands `notes_audit_actions()` to 14
+events (`page.mail_ref_attach`, `page.mail_ref_detach`).
+
+Live authorization resolves on every read through worker-owned
+`SECURITY DEFINER STABLE` helpers `notes_mail_ref_can_read(bigint,bigint,bigint,timestamptz)`
+and 5-arg `notes_mail_ref_resolve_one(uuid,bigint,bigint,bigint,timestamptz)`
+(pinned `search_path`, no `PUBLIC EXECUTE`), requiring active Notes account,
+`mail` entitlement, active mailbox lifecycle, owner or mail delegate
+(`read`/`send_as`/`send_on_behalf`/`full_access`), non-deleted message, and
+absence of active quarantine. Both `available` and `inaccessible` states carry
+note-side `id` so tombstones remain detachable while omitting all mail metadata
+when inaccessible.
+
+Additional HTTP routes (family 23, now 21 registrations):
+`GET /api/notes/quick`, `POST /api/notes/quick`,
+`POST /api/notes/quick/from-mail`, `GET /api/notes/by-mail`,
+`POST /api/notes/{pageId}/mail-refs`, and
+`DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
+cross-page attach conflicts return `notes_mail_ref_conflict`.
+
 ## Out of scope (W2+)
 
-E01 `notes_page_email_refs` source linking, quick-list/from-mail routes,
-Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, release
-registry compatibility digests, and live PostgreSQL/pgTAP execution in this
-Windows sandbox (no Postgres/psql; bash unavailable).
+Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release
+registry compatibility digests.

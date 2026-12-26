@@ -19,9 +19,10 @@ mod tests;
 pub use sql::SQL_CONTRACTS;
 
 use canonical::{
-    empty_document, normalize_categories, normalize_required_title, normalize_search_query,
-    normalize_title, search_text as derive_search_text, validate_category_filter, validate_color,
-    validate_content, validate_search_cursor, NotesError,
+    empty_document, normalize_categories, normalize_optional_search_query,
+    normalize_required_title, normalize_title, search_text as derive_search_text,
+    validate_category_filter, validate_color, validate_content, validate_mail_source,
+    validate_search_cursor, NotesError,
 };
 use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 
 pub const FEATURE_KEY: &str = "feature.notes";
 /// Closed audit action catalogue mirrored by `notes_audit_actions()`.
-pub const AUDIT_ACTIONS: [&str; 12] = [
+pub const AUDIT_ACTIONS: [&str; 14] = [
     "notebook.create",
     "notebook.rename",
     "notebook.delete",
@@ -49,9 +50,11 @@ pub const AUDIT_ACTIONS: [&str; 12] = [
     "page.move",
     "page.copy",
     "page.delete",
+    "page.mail_ref_attach",
+    "page.mail_ref_detach",
 ];
 /// Closed idempotency receipt operation kinds mirrored by the receipt CHECK.
-pub const OPERATION_KINDS: [&str; 12] = [
+pub const OPERATION_KINDS: [&str; 15] = [
     "notebook_create",
     "notebook_rename",
     "notebook_delete",
@@ -64,9 +67,12 @@ pub const OPERATION_KINDS: [&str; 12] = [
     "page_copy",
     "page_delete",
     "quick_page_create",
+    "quick_page_from_mail",
+    "page_mail_ref_attach",
+    "page_mail_ref_detach",
 ];
 /// Closed receipt outcome vocabulary mirrored by the receipt CHECK.
-pub const RECEIPT_OUTCOMES: [&str; 8] = [
+pub const RECEIPT_OUTCOMES: [&str; 11] = [
     "created",
     "renamed",
     "deleted",
@@ -75,6 +81,9 @@ pub const RECEIPT_OUTCOMES: [&str; 8] = [
     "moved",
     "copied",
     "conflict_copy",
+    "existing",
+    "attached",
+    "detached",
 ];
 
 fn invalid() -> StatementFailure {
@@ -246,8 +255,11 @@ pub async fn search(
     user: &UserPrincipal,
     query: &SearchQuery<'_>,
 ) -> Result<Value, StatementFailure> {
-    let q = normalize_search_query(query.q).map_err(failed)?;
+    let q = normalize_optional_search_query(query.q).map_err(failed)?;
     let category = validate_category_filter(query.category).map_err(failed)?;
+    if q.is_empty() && category.is_none() {
+        return Err(failed(NotesError::InvalidQuery));
+    }
     let notebook = parse_optional_uuid(query.notebook_id).map_err(failed)?;
     let section = parse_optional_uuid(query.section_id).map_err(failed)?;
     let cursor = validate_search_cursor(query.cursor).map_err(failed)?;
@@ -271,6 +283,52 @@ pub async fn search(
         )
         .await?;
     decode_required(rows)
+}
+
+pub struct QuickListQuery<'a> {
+    pub category: Option<&'a str>,
+    pub limit: i32,
+    pub cursor: Option<&'a str>,
+}
+
+pub async fn quick_list(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    query: &QuickListQuery<'_>,
+) -> Result<Value, StatementFailure> {
+    let category = validate_category_filter(query.category).map_err(failed)?;
+    let cursor = validate_search_cursor(query.cursor).map_err(failed)?;
+    if !(1..=canonical::SEARCH_LIMIT_MAX).contains(&query.limit) {
+        return Err(failed(NotesError::InvalidQuery));
+    }
+    let actor = user.user().get();
+    let rows = factory
+        .run_user_read_contract(
+            user,
+            &sql::QUICK_LIST,
+            &[&actor, &category, &query.limit, &cursor],
+        )
+        .await?;
+    decode_required(rows)
+}
+
+pub async fn page_get_by_mail(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: &str,
+) -> Result<Option<Value>, StatementFailure> {
+    let received_at = validate_mail_source(mailbox_id, message_id, received_at).map_err(failed)?;
+    let actor = user.user().get();
+    let rows = factory
+        .run_user_read_contract(
+            user,
+            &sql::PAGE_GET_BY_MAIL,
+            &[&actor, &mailbox_id, &message_id, &received_at],
+        )
+        .await?;
+    decode_optional(rows)
 }
 
 pub async fn notebook_create(
@@ -926,6 +984,196 @@ pub async fn page_delete(
             &env,
             deadline(),
             &sql::PAGE_DELETE,
+            params,
+            decode_required,
+        )
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn quick_page_from_mail(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: &str,
+    title: &str,
+    content: &Value,
+    categories: &[String],
+    color: Option<&str>,
+    operation: [u8; 16],
+    request_id: Option<&str>,
+    ip: Option<&str>,
+) -> CommandOutcome<Value, StatementFailure> {
+    let received_at = match validate_mail_source(mailbox_id, message_id, received_at) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let title = match normalize_title(title) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    if let Err(error) = validate_content(content) {
+        return rejected(error);
+    }
+    if let Err(error) = derive_search_text(content) {
+        return rejected(error);
+    }
+    let content_json = match serde_json::to_string(content) {
+        Ok(value) => value,
+        Err(_) => return rejected(NotesError::InvalidDocument),
+    };
+    let categories = match normalize_categories(categories) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let color = match validate_color(color) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let category_json = match serde_json::to_string(&categories) {
+        Ok(value) => value,
+        Err(_) => return rejected(NotesError::InvalidCategory),
+    };
+    let mb_text = mailbox_id.to_string();
+    let msg_text = message_id.to_string();
+    let digest = request_digest(
+        "quick_page_from_mail",
+        &[
+            ("mailboxId", &mb_text),
+            ("messageId", &msg_text),
+            ("receivedAt", &received_at),
+            ("title", &title),
+            ("content", &content_json),
+            ("categories", &category_json),
+            ("color", color.as_deref().unwrap_or("")),
+        ],
+    );
+    let env = envelope(user.user(), user.generation(), operation, &digest);
+    let operation_text = uuid_text(operation);
+    let actor = user.user().get();
+    let params: &[&(dyn ToSql + Sync)] = &[
+        &actor,
+        &mailbox_id,
+        &message_id,
+        &received_at,
+        &title,
+        &content_json,
+        &categories,
+        &color,
+        &operation_text,
+        &digest,
+        &request_id,
+        &ip,
+    ];
+    factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &sql::QUICK_PAGE_FROM_MAIL,
+            params,
+            decode_required,
+        )
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn page_mail_ref_attach(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    page_id: &str,
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: &str,
+    operation: [u8; 16],
+    request_id: Option<&str>,
+    ip: Option<&str>,
+) -> CommandOutcome<Value, StatementFailure> {
+    let page_id = match parse_uuid(page_id) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let received_at = match validate_mail_source(mailbox_id, message_id, received_at) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let mb_text = mailbox_id.to_string();
+    let msg_text = message_id.to_string();
+    let digest = request_digest(
+        "page_mail_ref_attach",
+        &[
+            ("pageId", &page_id),
+            ("mailboxId", &mb_text),
+            ("messageId", &msg_text),
+            ("receivedAt", &received_at),
+        ],
+    );
+    let env = envelope(user.user(), user.generation(), operation, &digest);
+    let operation_text = uuid_text(operation);
+    let actor = user.user().get();
+    let params: &[&(dyn ToSql + Sync)] = &[
+        &actor,
+        &page_id,
+        &mailbox_id,
+        &message_id,
+        &received_at,
+        &operation_text,
+        &digest,
+        &request_id,
+        &ip,
+    ];
+    factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &sql::PAGE_MAIL_REF_ATTACH,
+            params,
+            decode_required,
+        )
+        .await
+}
+
+pub async fn page_mail_ref_detach(
+    factory: &TxFactory,
+    user: &UserPrincipal,
+    page_id: &str,
+    ref_id: &str,
+    operation: [u8; 16],
+    request_id: Option<&str>,
+    ip: Option<&str>,
+) -> CommandOutcome<Value, StatementFailure> {
+    let page_id = match parse_uuid(page_id) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let ref_id = match parse_uuid(ref_id) {
+        Ok(value) => value,
+        Err(error) => return rejected(error),
+    };
+    let digest = request_digest(
+        "page_mail_ref_detach",
+        &[("pageId", &page_id), ("refId", &ref_id)],
+    );
+    let env = envelope(user.user(), user.generation(), operation, &digest);
+    let operation_text = uuid_text(operation);
+    let actor = user.user().get();
+    let params: &[&(dyn ToSql + Sync)] = &[
+        &actor,
+        &page_id,
+        &ref_id,
+        &operation_text,
+        &digest,
+        &request_id,
+        &ip,
+    ];
+    factory
+        .run_user_write_contract_pipelined(
+            user,
+            &env,
+            deadline(),
+            &sql::PAGE_MAIL_REF_DETACH,
             params,
             decode_required,
         )

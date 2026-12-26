@@ -43,7 +43,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     author.set_run_text(0, 1, "Agreement — 协议（作者）")?;
     author.set_paragraph_text(
         1,
-        "双方同意于 2027 年 4 月 15 日前交付 “星河” Phase 2；\t签字：Party A & Party B\n  ",
+        "双方同意于 2024 年 7 月 15 日前交付 “星河” Phase 2；\t签字：Party A & Party B\n  ",
     )?;
     let written = author.save_as_new_file(Path::new(authored_path))?;
     println!("authored: wrote {written} bytes to {authored_path}");
@@ -54,7 +54,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     colleague.set_run_text(
         2,
         0,
-        "第二段（同事修订）：交付日期顺延至 2027 年 4 月 30 日。",
+        "第二段（同事修订）：交付日期顺延至 2024 年 7 月 30 日。",
     )?;
     colleague.set_paragraph_text(4, "English closing paragraph — colleague.")?;
     let written = colleague.save_as_new_file(Path::new(colleague_path))?;

@@ -2061,6 +2061,16 @@ pub struct ApplyStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachMailRefRequest {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditVerifyResult {
     pub checked: i64,
     pub broken: Vec<i64>,
@@ -2361,6 +2371,22 @@ pub struct CreatePageRequest {
         deserialize_with = "deserialize_optional_nullable"
     )]
     pub after_page_id: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateQuickPageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub color: Option<Option<String>>,
 }
 
 /// Identifier of a newly created rule.
@@ -3803,6 +3829,13 @@ pub struct DriveVersion {
     pub content_type: Option<Option<String>>,
     pub author: i64,
     #[serde(
+        rename = "authorName",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub author_name: Option<Option<String>>,
+    #[serde(
         rename = "deviceLabel",
         default,
         skip_serializing_if = "Option::is_none",
@@ -4498,6 +4531,40 @@ pub struct MovePageRequest {
     pub expected_target_tree_version: Option<i64>,
 }
 
+/// Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteMailRef {
+    pub id: String,
+    pub state: String,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<i64>,
+    #[serde(
+        rename = "receivedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub received_at: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub subject: Option<Option<String>>,
+    #[serde(rename = "fromAddr", default, skip_serializing_if = "Option::is_none")]
+    pub from_addr: Option<String>,
+    #[serde(
+        rename = "fromName",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub from_name: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
 /// Reducer outcome payload for Notes mutations and conflict copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteMutation {
@@ -4506,6 +4573,8 @@ pub struct NoteMutation {
     pub id: Option<String>,
     #[serde(rename = "pageId", default, skip_serializing_if = "Option::is_none")]
     pub page_id: Option<String>,
+    #[serde(rename = "refId", default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
     #[serde(
         rename = "notebookId",
         default,
@@ -4656,6 +4725,8 @@ pub struct NotePage {
     pub copied_from_page_id: Option<String>,
     #[serde(rename = "containerKind")]
     pub container_kind: String,
+    #[serde(rename = "mailRefs")]
+    pub mail_refs: Vec<NoteMailRef>,
 }
 
 /// Search hit summary. Contains no mail source data.
@@ -4675,9 +4746,14 @@ pub struct NotePageSummary {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
     pub revision: i64,
+    pub categories: Vec<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub color: Option<String>,
     #[serde(
         rename = "conflictOfPageId",
         deserialize_with = "deserialize_required_nullable"
@@ -4685,6 +4761,45 @@ pub struct NotePageSummary {
     pub conflict_of_page_id: Option<String>,
     #[serde(rename = "containerKind")]
     pub container_kind: String,
+}
+
+/// Quick-note card projection with live-resolved mail references.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteQuickItem {
+    #[serde(rename = "pageId")]
+    pub page_id: String,
+    #[serde(rename = "notebookId")]
+    pub notebook_id: String,
+    #[serde(rename = "sectionId")]
+    pub section_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    pub content: BTreeMap<String, serde_json::Value>,
+    #[serde(rename = "contentSchemaVersion")]
+    pub content_schema_version: i32,
+    pub revision: i64,
+    pub categories: Vec<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub color: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(rename = "mailRefs")]
+    pub mail_refs: Vec<NoteMailRef>,
+}
+
+/// Quick-notes list result page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoteQuickList {
+    pub items: Vec<NoteQuickItem>,
+    #[serde(
+        rename = "nextCursor",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub next_cursor: Option<String>,
 }
 
 /// Authorized same-source search result page.
@@ -5017,6 +5132,8 @@ pub struct PushStatusResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutVersionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
     #[serde(rename = "versionId")]
     pub version_id: i64,
     pub conflict: bool,
@@ -5032,6 +5149,28 @@ pub struct PutVersionResult {
     pub head_version_id: Option<i64>,
     #[serde(rename = "wormPending")]
     pub worm_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuickPageFromMailRequest {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    #[serde(rename = "messageId")]
+    pub message_id: i64,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub categories: Option<Vec<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub color: Option<Option<String>>,
 }
 
 /// Reference to the raw RFC 5322 message download.
@@ -6183,12 +6322,16 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/me/sharing/delegates"),
     ("DELETE", "/api/me/sharing/delegates/{userId}"),
     ("GET", "/api/messages/{emailId}/trace"),
+    ("GET", "/api/notes/by-mail"),
     ("GET", "/api/notes/notebooks"),
     ("POST", "/api/notes/notebooks"),
     ("DELETE", "/api/notes/notebooks/{id}"),
     ("PATCH", "/api/notes/notebooks/{id}"),
     ("POST", "/api/notes/notebooks/{id}/sections"),
     ("GET", "/api/notes/notebooks/{id}/tree"),
+    ("GET", "/api/notes/quick"),
+    ("POST", "/api/notes/quick"),
+    ("POST", "/api/notes/quick/from-mail"),
     ("GET", "/api/notes/search"),
     ("DELETE", "/api/notes/sections/{id}"),
     ("PATCH", "/api/notes/sections/{id}"),
@@ -6197,6 +6340,8 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/notes/{pageId}"),
     ("PATCH", "/api/notes/{pageId}"),
     ("POST", "/api/notes/{pageId}/copy"),
+    ("POST", "/api/notes/{pageId}/mail-refs"),
+    ("DELETE", "/api/notes/{pageId}/mail-refs/{refId}"),
     ("POST", "/api/notes/{pageId}/move"),
     ("GET", "/api/offline/size-estimate"),
     ("GET", "/api/settings/rule-templates"),

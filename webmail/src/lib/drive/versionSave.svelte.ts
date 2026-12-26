@@ -16,8 +16,9 @@
 import * as api from './api';
 import { DriveError, type DriveNode, type DriveVersion, type PutVersionResult } from './api';
 import { uploadFile } from './upload';
-import { uploadOrchestrator, uploadErrorMessage } from './uploadOrchestrator.svelte';
-import { driveErrorMessage } from './errors';
+import { uploadOrchestrator } from './uploadOrchestrator.svelte';
+import { editorErrorKey, isAccessLostError, isUnauthorizedError, isUnknownOutcomeError } from './errors';
+import { t } from '$lib/i18n';
 
 export type PendingGxpUpload = { kind: 'new'; files: File[] } | { kind: 'version'; file: File };
 
@@ -25,6 +26,18 @@ export interface SaveAsBranchPrompt {
 	file: File;
 	nodeId: number;
 	holderLabel: string;
+	note?: string;
+}
+
+export type VersionStatus = { message: string; urgent?: boolean; saving?: boolean };
+
+export function versionReceipt(result: PutVersionResult, success: string): VersionStatus {
+	if (result.replayed) {
+		return result.conflict
+			? { message: 'drive.version.conflictReplay', urgent: true }
+			: { message: 'drive.version.replayed' };
+	}
+	return result.conflict ? { message: 'drive.office.fork', urgent: true } : { message: success };
 }
 
 export interface VersionSaveDeps {
@@ -34,10 +47,13 @@ export interface VersionSaveDeps {
 	/** DriveApp's own new-file upload (creates the node, hands off to the
 	 *  orchestrator) — fire-and-forget, same as the pre-extraction call site. */
 	startNewUpload: (file: File, note?: string) => void;
-	onVersionsUpdated: (versions: DriveVersion[]) => void;
-	reloadListing: () => void | Promise<void>;
+	onHeadChanged: (head: number | null) => void;
+	onSessionExpired: () => void;
+	onAccessLost: (error: unknown) => void;
+	refreshSelectedFile: () => Promise<void>;
 	onWormPending: (result: PutVersionResult) => void;
-	onError: (message: string) => void;
+	onStatus?: (status: VersionStatus) => void;
+	onError: (key: string) => void;
 }
 
 export class VersionSaveFlow {
@@ -85,33 +101,76 @@ export class VersionSaveFlow {
 		this.pendingGxpUpload = null;
 	}
 
+	private current(spaceId: number, nodeId: number): boolean {
+		return this.deps.getSpaceId() === spaceId && this.deps.getSelectedFile()?.id === nodeId;
+	}
+
+	private async saved(spaceId: number, nodeId: number, result: PutVersionResult, message: string) {
+		if (!this.current(spaceId, nodeId)) return;
+		this.deps.onHeadChanged(result.headVersionId);
+		this.deps.onWormPending(result);
+		this.deps.onStatus?.(versionReceipt(result, message));
+		await this.deps.refreshSelectedFile();
+	}
+
+	private async failed(error: unknown, fallback = 'drive.upload.failed') {
+		if (isUnauthorizedError(error)) return this.deps.onSessionExpired();
+		if (isAccessLostError(error)) return this.deps.onAccessLost(error);
+		if (isUnknownOutcomeError(error)) {
+			this.deps.onError('drive.errors.unknownOutcome');
+			await this.deps.refreshSelectedFile();
+			return;
+		}
+		this.deps.onError(editorErrorKey(error, fallback));
+	}
+
+	async restoreAsNew(version: DriveVersion): Promise<void> {
+		const spaceId = this.deps.getSpaceId();
+		const node = this.deps.getSelectedFile();
+		if (spaceId === null || !node) return;
+		this.deps.onStatus?.({ message: 'drive.version.restoring', saving: true });
+		let result: PutVersionResult;
+		try {
+			result = await api.restoreVersion(node.id, version.id, {
+				baseVersionId: node.headVersionId ?? null,
+				note: t('drive.version.restoreAsNew'),
+			});
+		} catch (error) {
+			if (this.current(spaceId, node.id)) await this.failed(error, 'common.error');
+			return;
+		}
+		await this.saved(spaceId, node.id, result, 'drive.version.restored');
+	}
+
 	async handleUploadNewVersion(file: File, note?: string): Promise<void> {
 		const spaceId = this.deps.getSpaceId();
 		const node = this.deps.getSelectedFile();
 		if (spaceId === null || !node) return;
+		this.deps.onStatus?.({ message: 'drive.office.saving', saving: true });
 		const outcome = await uploadOrchestrator.start(spaceId, node.id, file, {
 			baseVersionId: node.headVersionId ?? null,
 			contentType: file.type || null,
 			note,
-		});
+		}, () => this.current(spaceId, node.id));
+		if (!this.current(spaceId, node.id)) return;
 		if (!outcome.ok) {
 			if (outcome.error instanceof DriveError && outcome.error.code === 'BZ149') {
 				// A hard lock: drop the tray entry (it's not a real error — the
 				// user gets the save-as-branch prompt instead) and offer it.
 				uploadOrchestrator.remove(outcome.id);
+				this.deps.onStatus?.({ message: 'drive.office.conflict', urgent: true });
 				this.saveAsBranchPrompt = {
+					note,
 					file,
 					nodeId: node.id,
 					holderLabel: outcome.error.extensions.holderId ? `#${outcome.error.extensions.holderId}` : '',
 				};
 				return;
 			}
-			this.deps.onError(uploadErrorMessage(outcome.error));
+			await this.failed(outcome.error);
 			return;
 		}
-		this.deps.onWormPending(outcome.result);
-		this.deps.onVersionsUpdated(await api.listVersions(node.id));
-		await this.deps.reloadListing();
+		await this.saved(spaceId, node.id, outcome.result, note ? 'drive.office.noted' : 'drive.office.saved');
 	}
 
 	dismissSaveAsBranch(): void {
@@ -126,20 +185,24 @@ export class VersionSaveFlow {
 			this.saveAsBranchPrompt = null;
 			return;
 		}
-		const { file, nodeId } = prompt;
+		const { file, nodeId, note } = prompt;
+		this.deps.onStatus?.({ message: 'drive.office.saving', saving: true });
 		this.saveAsBranchPrompt = null;
+		let result: PutVersionResult;
 		try {
 			const branchName = `web ${new Date().toISOString().slice(0, 10)}`;
 			const { branchId } = await api.createBranch(nodeId, branchName, node.headVersionId ?? 0);
-			await uploadFile(spaceId, nodeId, file, {
+			if (!this.current(spaceId, nodeId)) return;
+			result = await uploadFile(spaceId, nodeId, file, {
+				note,
 				baseVersionId: node.headVersionId ?? null,
 				contentType: file.type || null,
 				branchId,
 			});
-			this.deps.onVersionsUpdated(await api.listVersions(nodeId));
-			await this.deps.reloadListing();
 		} catch (e) {
-			this.deps.onError(driveErrorMessage(e));
+			if (this.current(spaceId, nodeId)) await this.failed(e);
+			return;
 		}
+		await this.saved(spaceId, nodeId, result, 'drive.office.branch');
 	}
 }

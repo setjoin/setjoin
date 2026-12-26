@@ -44,7 +44,7 @@ impl CsvOptions {
 /// RFC-4180: quoted fields may contain delimiters, CR/LF and `""` escapes; a
 /// quote anywhere else or text after a closing quote is rejected. Field bytes
 /// are preserved verbatim, so leading zeros (`00123`) and ISO date strings
-/// (`2026-12-23`) stay text. Column-count mismatches are preserved as ragged
+/// (`2024-06-15`) stay text. Column-count mismatches are preserved as ragged
 /// rows for per-row diagnostics instead of being silently repaired.
 pub fn parse_csv(bytes: &[u8], options: &CsvOptions) -> Result<DataTable, MailMergeError> {
     let limits = &options.limits;

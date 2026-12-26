@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount, onDestroy, tick } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { get } from 'svelte/store';
 	import { SvelteSet } from 'svelte/reactivity';
 	import { goto } from '$app/navigation';
@@ -11,7 +11,11 @@
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { parseError } from '$lib/errors';
 	import { validate, required, maxLength, normalize } from '$lib/validation';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, ListSkeleton, EmptyState, Menu, showToast } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, ListSkeleton, EmptyState, Menu } from '$lib/components/ui';
+	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
+	import { offline } from '$lib/offline/state.svelte';
+	import { unlockMail } from '$lib/offline/biometric';
+	import { taskPrivacy, verifyTaskAccess, showTaskReceipt } from '$lib/stores/tasksPrivacy.svelte';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
@@ -247,12 +251,60 @@
 		},
 	});
 
-	onMount(async () => {
+	let verifying = $state(taskPrivacy.needsCheck);
+	let verificationFailed = $state(false);
+	let verifiedBoardLoaded = false;
+	let unlocking = $state(false);
+
+	// BiometricUnlock only renders its lock dialog in offline mode. The same
+	// native vault must unlock a session that has since come back online.
+	async function unlockOnline() {
+		if (unlocking || !taskPrivacy.locked) return;
+		unlocking = true;
 		try {
-			await loadSession();
+			const result = await unlockMail();
+			if (result !== 'ok' && taskPrivacy.locked) offline.setLockState(result);
+		} finally {
+			unlocking = false;
+		}
+	}
+
+	$effect(() => {
+		const locked = taskPrivacy.locked;
+		const epoch = taskPrivacy.epoch;
+		untrack(() => {
 			if (!alive) return;
-			await loadLists();
-			if (!alive) return;
+			if (locked) {
+				mounted = false;
+				verifying = true;
+				personalAccess++;
+				clearTaskSurface();
+			} else {
+				void initialize(epoch);
+			}
+		});
+	});
+
+	async function initialize(epoch: number) {
+		const current = () => alive && !taskPrivacy.locked && epoch === taskPrivacy.epoch;
+		const rechecking = taskPrivacy.needsCheck;
+		verificationFailed = false;
+		try {
+			if (rechecking) {
+				if (!await verifyTaskAccess(current)) {
+					if (current()) verificationFailed = true;
+					return;
+				}
+				if (!current()) return;
+				verifiedBoardLoaded = true;
+				personalLoading = false;
+				verifying = false;
+			} else {
+				await loadSession();
+				if (!current()) return;
+				await loadLists();
+				if (!current()) return;
+			}
 			// Cross-tab/device reactivity via SyncCoordinator (#555): re-fetch on
 			// Task SyncWakeup, legacy StateChange, and reconnect catch-up.
 			offTasksSync = getWebmailSyncCoordinator('member').register(
@@ -262,29 +314,46 @@
 					dataTypes: ['Task'],
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async (signal) => {
-						if (!alive || signal.aborted) return;
+						if (!current() || signal.aborted) return;
 						await refreshTasks(signal);
-						if (!alive || signal.aborted) return;
+						if (!current() || signal.aborted) return;
 						onTaskListPush(null);
 					},
 				}),
 			);
 		} catch (e) {
-			if (alive) error = parseError(e).message;
+			if (!current()) return;
+			if (verifying) verificationFailed = true;
+			else error = parseError(e).message;
 		} finally {
-			// Flip mounted last so the $effect performs the single initial
-			// task load (and every subsequent search/filter change reload).
-			if (alive) mounted = true;
+			if (current()) {
+				mounted = !verifying;
+				if (rechecking) {
+					await tick();
+					if (current() && document.activeElement === document.body) {
+						if (verificationFailed) retryHost?.querySelector('button')?.focus();
+						else focusStatusFilterFallback();
+					}
+				}
+			}
 		}
-	});
+	}
+	let retryHost = $state<HTMLDivElement | null>(null);
 
 	const offLifetime = taskLifetime.subscribe((next) => {
 		if (next === lifetime) return;
 		retired = true;
 		alive = false;
+		clearTaskSurface();
+	});
+
+	function clearTaskSurface() {
 		tasksRefreshSeq++;
 		offTasksSync?.();
 		offTasksSync = null;
+		statusReceipt = null;
+		dialogReturnFocus = null;
+		draggingId = null;
 		retireTaskModal();
 		closeListDialog();
 		pendingDeleteTask = null;
@@ -294,7 +363,7 @@
 		assignedErrors = {};
 		personalRefreshError = '';
 		listRefreshError = null;
-	});
+	}
 	onDestroy(() => {
 		offLifetime();
 		alive = false;
@@ -650,7 +719,7 @@
 	]);
 
 	async function runPersonalRefresh(signal?: AbortSignal, rethrowIfCurrent = false, ownsRead?: () => boolean): Promise<boolean> {
-		if (!alive || signal?.aborted) return false;
+		if (!alive || taskPrivacy.locked || verifying || signal?.aborted) return false;
 		const seq = ++tasksRefreshSeq;
 		const isCurrent = () => alive && seq === tasksRefreshSeq && !signal?.aborted && (ownsRead?.() ?? true);
 		personalRefreshError = '';
@@ -667,6 +736,7 @@
 			if (!isCurrent() || (e as Error)?.name === 'AbortError') return false;
 			if (isTaskAccessLoss(e)) {
 				personalAccess++;
+				if ($activeView.kind === 'personal') statusReceipt = null;
 				if (modalActionTarget?.kind === 'personal') retireTaskModal();
 				const pendingDelete = pendingDeleteTask;
 				if (pendingDelete?.target.kind === 'personal') {
@@ -692,6 +762,10 @@
 		// Dependencies tracked automatically by Svelte via store accesses
 		void $searchText; void $statusFilter;
 		if (!mounted || !alive) return;
+		if (verifiedBoardLoaded) {
+			verifiedBoardLoaded = false;
+			return;
+		}
 		refreshTasks();
 	});
 
@@ -718,7 +792,8 @@
 	const modalTaskId = $derived(modalMode === 'create' ? 'new' : editingTask?.id ?? 'new');
 	const modalSaving = $derived(modalActionTarget ? taskActions.isTaskBusy(modalActionTarget, modalTaskId) : false);
 	const modalDirty = $derived(
-		showModal && modalMode !== 'detail' && (formSnapshot !== modalBaseline || modalSaving)
+		showModal && modalMode !== 'detail' && (formSnapshot !== modalBaseline || modalSaving ||
+			!!(formErrors.startAt || formErrors.dueAt || formErrors.reminderAt))
 	);
 
 	function currentActionTarget(): ActionTarget | null {
@@ -775,22 +850,45 @@
 		return false;
 	}
 
-	/** A status move can destroy the focused control (kanban card changes
-	 *  column, or a status filter removes the row). Land on the same task's
-	 *  new control, else the filter that explains where the row went. */
-	function restoreFocusAfterStatusMove(taskId: string): void {
-		const active = document.activeElement;
-		if (active instanceof HTMLElement && active.isConnected && active !== document.body) return;
-		const surface = taskElement(taskId);
-		if (surface?.classList.contains('list-row')) {
-			const checkbox = surface.querySelector<HTMLInputElement>('input[type="checkbox"]');
-			if (checkbox) { checkbox.focus(); return; }
+	// Use rendered order, including indented subtasks and locally filtered lists.
+	function followingTasks(id: string): string[] {
+		const ids: string[] = [];
+		let next = taskElement(id)?.nextElementSibling;
+		while (next instanceof HTMLElement) {
+			if (next.dataset.taskId) ids.push(next.dataset.taskId);
+			next = next.nextElementSibling;
 		}
-		if (surface?.classList.contains('task-card')) {
-			const action = surface.querySelector<HTMLElement>('.card-actions button:not([disabled])');
-			if (action) { action.focus(); return; }
+		return ids;
+	}
+
+	function focusStatusAction(ids: string[]): void {
+		for (const id of ids) {
+			const control = taskElement(id)?.querySelector<HTMLElement>(
+				'input[type="checkbox"], .card-actions button, select'
+			);
+			if (!control || control.matches(':disabled, [aria-disabled="true"]')) continue;
+			control.focus();
+			if (document.activeElement === control) return;
 		}
 		focusStatusFilterFallback();
+	}
+
+	// Transfer focus before the keyed row is detached, including optimistic
+	// assigned moves. Keep the post-render recovery for newly mounted controls.
+	$effect.pre(() => {
+		const rows = $activeView.kind === 'assigned' ? visibleAssignedTasks : visibleBoardTasks;
+		const active = document.activeElement;
+		const row = active?.closest<HTMLElement>('.list-row, .assigned-row');
+		const id = row?.dataset.taskId;
+		if (!id || taskPrivacy.locked || taskElement(id) !== row || rows.some(item => item.id === id)) return;
+		const surviving = new SvelteSet(rows.map(item => item.id));
+		focusStatusAction(followingTasks(id).filter(next => surviving.has(next)));
+	});
+
+	function restoreFocusAfterStatusMove(taskId: string, following: string[] = []): void {
+		const active = document.activeElement;
+		if (active instanceof HTMLElement && active.isConnected && active !== document.body) return;
+		focusStatusAction([taskId, ...following]);
 	}
 
 	// ── Shared task lists (Phase 1): sidebar nav + list CRUD dialog ──
@@ -820,6 +918,7 @@
 	$effect(() => {
 		void compactScopeValue;
 		localStatusFilter = null;
+		statusReceipt = null;
 	});
 	const compactManageList = $derived(
 		$activeView.kind === 'list'
@@ -954,10 +1053,12 @@
 		if (!pendingDeleteList || deletingList) return;
 		deletingList = true;
 		const target = pendingDeleteList;
+		const epoch = taskPrivacy.epoch;
 		try {
 			await deleteTaskList(target.id);
-			pendingDeleteList = null;
+			if (pendingDeleteList === target) pendingDeleteList = null;
 		} catch (e) {
+			if (!alive || epoch !== taskPrivacy.epoch) return;
 			error = parseError(e).message;
 			pendingDeleteList = null;
 		} finally {
@@ -974,6 +1075,7 @@
 	}
 
 	function openCreateModalNow() {
+		formErrors = {};
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		dialogReturnFocus = null;
@@ -1003,6 +1105,7 @@
 	}
 
 	function openEditModal(task: Task) {
+		formErrors = {};
 		modalEpoch += 1;
 		modalActionTarget = currentActionTarget();
 		captureDialogOpener();
@@ -1126,6 +1229,17 @@
 		goto(`/inbox?t=${id}`);
 	}
 
+	// A partial native date reports value="" while the other segments are
+	// still present. Don't let Input echo that empty value back and erase
+	// the browser's badInput flag (or the user's remaining segments).
+	function preservePartialDate(event: Event) {
+		const field = event.target;
+		if (field instanceof HTMLInputElement && field.type === 'datetime-local' && field.validity.badInput) {
+			event.stopPropagation();
+			formErrors[field.name] = t('tasks.form.invalidDate');
+		}
+	}
+
 	async function saveTask() {
 		const target = modalActionTarget;
 		if (!target || taskActions.isTaskBusy(target, modalTaskId)) return;
@@ -1137,8 +1251,17 @@
 			title: [required(t('tasks.form.titleRequired')), maxLength(255)],
 			description: [maxLength(5000)],
 		}, { title: normalize(form.title), description: normalize(form.description) });
-		if (!result.valid) {
-			formErrors = result.errors;
+		// Partial datetime-local entries expose an empty value AND badInput.
+		// A genuinely empty optional field remains valid.
+		const errors: Record<string, string> = result.valid ? {} : result.errors;
+		for (const field of ['startAt', 'dueAt', 'reminderAt']) {
+			const input = taskFormElement?.elements.namedItem(field);
+			if (input instanceof HTMLInputElement && !input.validity.valid) {
+				errors[field] = t('tasks.form.invalidDate');
+			}
+		}
+		if (Object.keys(errors).length) {
+			formErrors = errors;
 			await tick();
 			if (alive) taskFormElement?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
 			return;
@@ -1203,7 +1326,9 @@
 				// Update path uses NULLIF(...,'') so a present '' clears the parent
 				// (back to top-level); the reducer rejects self/cross-tenant parents.
 				data.parentId = form.parentId;
-				const updated = await taskActions.update(target, editingTask.id, data, 'update', ownsRead);
+				const taskId = editingTask.id;
+				const updated = await taskActions.update(target, taskId, data, 'update', ownsRead);
+				if (ownsRead() && actionTargetEquals(target, currentActionTarget())) retireStatus(taskId);
 				if (ownsDialog()) {
 					if (JSON.stringify(form) === submitted) closeModal();
 					else modalBaseline = submitted;
@@ -1341,15 +1466,17 @@
 		// The restore action belongs to this session, even after leaving Tasks.
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
-		const sameSession = () => get(taskLifetime) === lifetime && !coordinator.disposed && coordinator.sessionGeneration === generation;
+		const epoch = taskPrivacy.epoch;
+		const sameSession = () => epoch === taskPrivacy.epoch && get(taskLifetime) === lifetime && !coordinator.disposed && coordinator.sessionGeneration === generation;
 		const belongsToTarget = () => sameSession() && isTargetAccessible(target, access);
 		try {
 			const completion = await taskActions.remove(target, task, belongsToTarget);
 			if (!belongsToTarget()) return;
 			const recipe = completion.value;
+			if (actionTargetEquals(target, currentActionTarget())) retireStatus(task.id);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 			let consumed = false;
-			showToast(t('tasks.receipt.deleted'), {
+			showTaskReceipt(t('tasks.receipt.deleted'), {
 				actionLabel: t('tasks.receipt.restore'),
 				onAction: async () => {
 					if (consumed || !belongsToTarget()) return;
@@ -1358,10 +1485,10 @@
 						const restored = await taskActions.restoreCopy(recipe, belongsToTarget);
 						if (!belongsToTarget()) return;
 						reportRefreshErrorIfCurrent(recipe.target, restored.refreshError, access);
-						showToast(t('tasks.receipt.restored'), { variant: 'success' });
+						showTaskReceipt(t('tasks.receipt.restored'), { variant: 'success' });
 					} catch {
 						if (!belongsToTarget()) return;
-						showToast(t('tasks.receipt.unconfirmed'), { variant: 'danger', durationMs: 8000 });
+						showTaskReceipt(t('tasks.receipt.unconfirmed'), { variant: 'danger', durationMs: 8000 });
 					}
 				}
 			});
@@ -1385,23 +1512,65 @@
 		}
 	});
 
+	type StatusReceipt = {
+		id: string;
+		status: Task['status'];
+		message: string;
+		undo?: () => void;
+	};
+	let statusReceipt = $state.raw<StatusReceipt | null>(null);
+
+	function retireStatus(id: string) {
+		if (statusReceipt?.id === id) statusReceipt = null;
+	}
+
+	// A personal query may omit a just-completed row by design. Shared and
+	// assigned filters are local, so an absent source row means access is gone.
+	$effect(() => {
+		const receipt = statusReceipt;
+		if (!receipt) return;
+		const rows = $activeView.kind === 'assigned' ? $assignedTasks : boardTasks;
+		const row = rows.find(item => item.id === receipt.id);
+		if (row ? row.status !== receipt.status : $activeView.kind !== 'personal' || (!$statusFilter && !$searchText)) {
+			retireStatus(receipt.id);
+		}
+	});
+
+	function announceStatus(id: string, title: string, status: Task['status'], undo?: () => void) {
+		const message = title + ' — ' + statusLabel(status);
+		if (statusReceipt?.id === id && statusReceipt.status === status) return;
+		statusReceipt = { id, status, message, undo };
+	}
+
 	async function moveStatus(task: Task, newStatus: Task['status']) {
 		const target = currentActionTarget();
-		if (!target || taskActions.isTaskBusy(target, task.id)) return;
+		if (!target || task.status === newStatus || taskActions.isTaskBusy(target, task.id)) return;
+		const following = followingTasks(task.id);
 		const access = captureTargetAccess(target);
 		const coordinator = getWebmailSyncCoordinator('member');
 		const generation = coordinator.sessionGeneration;
 		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
+		const onBoard = () => isCurrent() && actionTargetEquals(target, currentActionTarget());
+		error = '';
 		try {
 			const completion = await taskActions.update(target, task.id, { status: newStatus }, 'move', isCurrent);
+			if (!onBoard()) return;
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
-			if (!isCurrent()) return;
-			await tick();
-			if (!isCurrent()) return;
-			restoreFocusAfterStatusMove(task.id);
+			// Completing a recurring task can create another occurrence. Reopening
+			// the original would not undo that side effect.
+			const undo = newStatus === 'completed' && !task.recurrenceRule && !completion.refreshError
+				? () => {
+					if (!onBoard() || statusReceipt?.undo !== undo) return;
+					void moveStatus({ ...task, status: newStatus }, task.status);
+				}
+				: undefined;
+			announceStatus(task.id, task.title, newStatus, undo);
 		} catch (e) {
-			if (e instanceof TasksActionConflictError) return;
-			if (alive && actionTargetEquals(target, currentActionTarget()) && isTargetAccessible(target, access)) error = parseError(e).message;
+			if (e instanceof TasksActionConflictError || !onBoard()) return;
+			error = parseError(e).message;
+		} finally {
+			await tick();
+			if (onBoard()) restoreFocusAfterStatusMove(task.id, following);
 		}
 	}
 
@@ -1419,6 +1588,7 @@
 		const isCurrent = () => alive && !coordinator.disposed && coordinator.sessionGeneration === generation && isTargetAccessible(target, access);
 		try {
 			const completion = await taskActions.update(target, id, patch, 'reorder', isCurrent);
+			if (patch.status && isCurrent() && actionTargetEquals(target, currentActionTarget())) retireStatus(id);
 			reportRefreshErrorIfCurrent(target, completion.refreshError, access);
 		} catch (e) {
 			if (e instanceof TasksActionConflictError) return;
@@ -1514,7 +1684,7 @@
 	}
 
 	function isTargetAccessible(target: ActionTarget, access: number | null): boolean {
-		if (get(taskLifetime) !== lifetime) return false;
+		if (taskPrivacy.locked || verifying || get(taskLifetime) !== lifetime) return false;
 		if (target.kind !== 'list') return access === personalAccess;
 		if (access === null || listEpoch(target.listId) !== access) return false;
 		return get(taskLists).some((list) => list.id === target.listId);
@@ -1588,6 +1758,18 @@
 		return action + ' — ' + task.title;
 	}
 
+	function schedule(value: string) {
+		return Number.isNaN(Date.parse(value)) ? t('tasks.form.invalidDate') : formatDateTime(value);
+	}
+
+	function taskDescription(task: Task) {
+		return [
+			statusLabel(task.status),
+			task.dueAt && t('tasks.form.due') + ' ' + schedule(task.dueAt),
+			task.reminderAt && t('tasks.form.reminder') + ' ' + schedule(task.reminderAt),
+		].filter(Boolean).join(' · ');
+	}
+
 	const statusFilterOptions = $derived([
 		{ value: '', label: t('tasks.board.allStatuses') },
 		...statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))
@@ -1648,10 +1830,34 @@
 	}
 </script>
 
-{#if !retired}
+{#if !retired && taskPrivacy.locked}
+	{#if offline.needsUnlock}
+		<BiometricUnlock />
+	{:else}
+		<div class="task-receipt">
+			<span role="alert" aria-live="assertive">{t(offline.lockState === 'failed' ? 'offline.unlock.failed' : 'offline.status.locked')}</span>
+			<Button disabled={unlocking} onclick={unlockOnline}>{t('offline.unlock.cta')}</Button>
+		</div>
+	{/if}
+{:else if !retired && verifying}
+	{#if verificationFailed}
+		<div class="error-banner" bind:this={retryHost}>
+			<span role="alert" aria-live="assertive">{t('tasks.keyboard.verifyFailed')}</span>
+			<Button variant="secondary" onclick={() => initialize(taskPrivacy.epoch)}>{t('common.retry')}</Button>
+		</div>
+	{:else}
+		<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
+	{/if}
+{:else if !retired}
 	<div class="task-surface">
+	<div class="task-receipt">
+		<div role={loading && !statusReceipt ? undefined : 'status'} aria-live="polite" aria-atomic="true">{#key statusReceipt?.id}{statusReceipt?.message ?? ''}{/key}</div>
+		{#if statusReceipt?.undo}
+			<Button variant="secondary" size="sm" aria-disabled={isTaskBusy(statusReceipt.id)} onclick={statusReceipt.undo}>{t('common.undo')}</Button>
+		{/if}
+	</div>
 	{#if viewError}
-		<div class="error-banner" role="alert">
+		<div class="error-banner" role="alert" aria-live="assertive">
 			{viewError}
 			{#if refreshError && $activeView.kind !== 'personal'}
 				<Button variant="secondary" disabled={loading} onclick={() => setActiveView($activeView)}>{t('common.retry')}</Button>
@@ -1793,7 +1999,7 @@
 				{:else}
 					<ul class="assigned-list">
 						{#each visibleAssignedTasks as row (row.id)}
-							<li class="assigned-row">
+							<li class="assigned-row" data-task-id={row.id} use:trackTaskNode={row.id}>
 								<div class="assigned-row-main">
 									<span class="list-title" class:done={row.status === 'completed'}>{row.title}</span>
 									<span class="assigned-provenance">
@@ -1808,16 +2014,22 @@
 									aria-label={t('tasks.assigned.title') + ': ' + row.title}
 									value={row.status}
 									onchange={async (e) => {
-										const status = (e.currentTarget as HTMLSelectElement).value;
+										const status = (e.currentTarget as HTMLSelectElement).value as Task['status'];
+										if (status === row.status) return;
+										const epoch = taskPrivacy.epoch;
+										const current = () => alive && epoch === taskPrivacy.epoch && !taskPrivacy.locked && $activeView.kind === 'assigned';
+										const following = followingTasks(row.id);
 										try {
 											await setAssignedStatus(row.id, status);
-											if (alive && $activeView.kind === 'assigned' && assignedErrors[row.id]) {
+											const confirmed = $assignedTasks.find(item => item.id === row.id);
+											if (current() && confirmed?.status === status) announceStatus(row.id, confirmed.title, status);
+											if (current() && assignedErrors[row.id]) {
 												const next = { ...assignedErrors };
 												delete next[row.id];
 												assignedErrors = next;
 											}
 										} catch (err) {
-											if (alive && $activeView.kind === 'assigned') {
+											if (current()) {
 												assignedErrors = {
 													...assignedErrors,
 													[row.id]: { taskTitle: row.title, message: parseError(err).message },
@@ -1825,7 +2037,7 @@
 											}
 										} finally {
 											await tick();
-											if (alive) restoreFocusAfterStatusMove(row.id);
+											if (current()) restoreFocusAfterStatusMove(row.id, following);
 										}
 									}}
 									options={statusColumns.map((s) => ({ value: s, label: statusLabel(s) }))}
@@ -1893,8 +2105,10 @@
 										</div>
 										<h4 class="card-title" aria-label={task.title}>
 											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												aria-describedby="{uid}-schedule-{task.id}"
 												onclick={() => openDetailModal(task)}>{task.title}</button>
 										</h4>
+										<span id="{uid}-schedule-{task.id}" hidden>{taskDescription(task)}</span>
 										{#if checklistProgress(task).total > 0}
 											{@const clp = checklistProgress(task)}
 											<span class="checklist-badge">
@@ -1961,15 +2175,20 @@
 												type="checkbox"
 												aria-label={taskLabel(t(task.status === 'completed' ? 'tasks.board.reopenTask' : 'tasks.board.complete'), task)}
 												checked={task.status === 'completed'}
-												disabled={isTaskBusy(task.id)}
-												onclick={() => moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed')}
+												aria-disabled={isTaskBusy(task.id)}
+												onclick={(event) => {
+													event.preventDefault();
+													void moveStatus(task, task.status === 'completed' ? 'needs-action' : 'completed');
+												}}
 											/>
 										</label>
 									</td>
 									<td>
 										<div class="list-title" class:done={task.status === 'completed'} class:sub-title={isChild}>
 											<button type="button" class="task-open" aria-label={taskLabel(t('tasks.board.view'), task)}
+												aria-describedby="{uid}-schedule-{task.id}"
 												onclick={() => openDetailModal(task)}>{task.title}</button>
+											<span id="{uid}-schedule-{task.id}" hidden>{taskDescription(task)}</span>
 											{#if !isChild}
 												{@const prog = childProgress(task.id)}
 												{#if prog.total > 0}
@@ -2035,9 +2254,10 @@
 		onClose={requestCloseModal}
 	>
 		{#snippet children()}
-			<form class="tasks-form" bind:this={taskFormElement} onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
+			<form class="tasks-form" novalidate bind:this={taskFormElement} oninputcapture={preservePartialDate}
+				onsubmit={(e) => { e.preventDefault(); saveTask(); }}>
 				{#if formServerError}
-					<div class="error-banner" role="alert" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
+					<div class="error-banner" role="alert" aria-live="assertive" tabindex="-1" bind:this={formServerErrorElement}>{formServerError}</div>
 				{/if}
 				<div class="form-group">
 					<Input label={t('tasks.form.title')} bind:value={form.title} placeholder={t('tasks.form.titlePlaceholder')} maxlength={255} required error={formErrors.title} />
@@ -2062,11 +2282,14 @@
 				</div>
 				<div class="form-row">
 					<div class="form-group">
-						<Input label={t('tasks.form.start')} type="datetime-local" bind:value={form.startAt} />
-						<Input label={t('tasks.form.due')} type="datetime-local" bind:value={form.dueAt} />
+						<Input label={t('tasks.form.start')} name="startAt" type="datetime-local" bind:value={form.startAt}
+							error={formErrors.startAt} oninput={() => delete formErrors.startAt} />
+						<Input label={t('tasks.form.due')} name="dueAt" type="datetime-local" bind:value={form.dueAt}
+							error={formErrors.dueAt} oninput={() => delete formErrors.dueAt} />
 					</div>
 					<div class="form-group">
-						<Input label={t('tasks.form.reminder')} type="datetime-local" bind:value={form.reminderAt} />
+						<Input label={t('tasks.form.reminder')} name="reminderAt" type="datetime-local" bind:value={form.reminderAt}
+							error={formErrors.reminderAt} oninput={() => delete formErrors.reminderAt} />
 					</div>
 				</div>
 				<div class="form-row">
@@ -2208,7 +2431,13 @@
 						{#if editingTask.dueAt}
 							<div class="detail-field">
 								<span class="field-label">{t('tasks.due')}</span>
-								<span class:overdue={isOverdue(editingTask.dueAt)}>{formatDateTime(editingTask.dueAt)}</span>
+								<span class:overdue={isOverdue(editingTask.dueAt)}>{schedule(editingTask.dueAt)}</span>
+							</div>
+						{/if}
+						{#if editingTask.reminderAt}
+							<div class="detail-field">
+								<span class="field-label">{t('tasks.form.reminder')}</span>
+								<span>{schedule(editingTask.reminderAt)}</span>
 							</div>
 						{/if}
 						{#if editingTask.assigneeName || editingTask.assigneeEmail}
@@ -2449,6 +2678,19 @@
 		min-height: 0;
 	}
 	.task-surface :global(.pim-shell) { min-height: 0; }
+
+	.task-receipt {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--space-2);
+		color: var(--text-primary);
+		background: var(--surface-card);
+		overflow-wrap: anywhere;
+	}
+	.task-receipt:has([role="status"]:not(:empty)) {
+		padding: var(--space-2) var(--space-4);
+	}
 
 	@container (max-width: 767px) {
 		.task-surface :global(.pim-topbar) {
@@ -2786,6 +3028,10 @@
 	}
 
 	@media (forced-colors: active) {
+		.task-view-row.is-active, .task-view-row-btn[aria-current='page'] {
+			background: Highlight;
+			color: HighlightText;
+		}
 		.task-open:focus-visible {
 			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);

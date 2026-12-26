@@ -12,8 +12,8 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const ORIGIN: &str = "https://mail.example.test";
-/// 2026-12-23T09:00:00Z — the A01 synthetic fixture's last successful sync.
-const SYNC_AT: i64 = 1_798_016_400_000;
+/// 2024-06-15T09:00:00Z — the synthetic inbox's last successful sync.
+const SYNC_AT: i64 = 1_718_442_000_000;
 const DAY_MS: i64 = 86_400_000;
 
 fn open_core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
@@ -27,13 +27,7 @@ fn open_core(dir: &tempfile::TempDir, pass: &str) -> Arc<OfflineCore> {
     core
 }
 
-fn owner_with_inbox(
-    core: &OfflineCore,
-    account: &str,
-    email: &str,
-    sync_at: i64,
-    now: i64,
-) -> (String, String) {
+fn unsynced_inbox(core: &OfflineCore, account: &str, email: &str, now: i64) -> (String, String) {
     let owner = core
         .a01_register_owner(&A01OwnerRecord::new(
             ORIGIN,
@@ -54,6 +48,17 @@ fn owner_with_inbox(
         "inbox",
     ))
     .expect("mailbox snapshot");
+    (owner, mailbox_id)
+}
+
+fn owner_with_inbox(
+    core: &OfflineCore,
+    account: &str,
+    email: &str,
+    sync_at: i64,
+    now: i64,
+) -> (String, String) {
+    let (owner, mailbox_id) = unsynced_inbox(core, account, email, now);
     let mut status = A01SyncStatusRecord::new(
         owner.as_str(),
         account,
@@ -330,7 +335,20 @@ fn cold_start_coverage_search_and_uncached_notice_cover_w01() {
 
     let not_downloaded = session.get_body("s1", now).unwrap();
     assert_eq!(not_downloaded.state, A01BodyState::NotDownloaded);
+    assert!(not_downloaded.subject.is_none());
+    assert!(not_downloaded.snippet.is_none());
     assert!(not_downloaded.body.is_none());
+    for query in [
+        "仅服务器",
+        "subject:仅服务器",
+        "from:dave",
+        "server only preview",
+    ] {
+        let miss = session.search(query, 50, 0, now).unwrap();
+        assert_eq!(miss.state, A01SearchState::NoLocalMatchWithUncached);
+        assert_eq!(miss.total, 0);
+        assert!(miss.hits.is_empty());
+    }
 
     let missing = session.get_body("never-cached", now).unwrap();
     assert_eq!(missing.state, A01BodyState::NotDownloaded);
@@ -340,6 +358,25 @@ fn cold_start_coverage_search_and_uncached_notice_cover_w01() {
     let list = session.list(50, 0, now).unwrap();
     assert_eq!(list.access, A01AccessState::Allowed);
     assert_eq!(list.total, 4);
+    let wire = serde_json::to_value(&list).unwrap();
+    assert_eq!(wire["coverage"]["lastSuccessfulSyncAt"], SYNC_AT);
+    assert_eq!(wire["coverage"]["offlineLeaseExpiresAt"], now + 30 * DAY_MS);
+    assert_eq!(wire["coverage"]["cacheIncomplete"], true);
+    assert_eq!(wire["coverage"]["windowDays"], 30);
+    assert_eq!(wire["rows"][0]["cacheState"], "bodyCached");
+    assert_eq!(wire["rows"][2]["cacheState"], "metadataOnly");
+    assert_eq!(wire["rows"][3]["cacheState"], "notDownloaded");
+    assert_eq!(
+        serde_json::to_value(&not_downloaded).unwrap()["state"],
+        "notDownloaded"
+    );
+    for secret in ["仅服务器", "server only preview", "dave@example.test"] {
+        assert!(!wire.to_string().contains(secret));
+    }
+    assert_eq!(
+        session.get_body("c2", now).unwrap().body.unwrap().text_body,
+        "第二封正文 内容二"
+    );
     let states: Vec<(&str, A01CacheState)> = list
         .rows
         .iter()
@@ -583,10 +620,14 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
     assert!(a_only_under_b.body.is_none());
     let list_b = session.list(50, 0, now).unwrap();
     assert_eq!(list_b.total, 4);
-    assert!(list_b
-        .rows
-        .iter()
-        .all(|r| r.from == "b-sender@example.test"));
+    for row in &list_b.rows {
+        if row.id == "s1" {
+            assert_eq!(row.cache_state, A01CacheState::NotDownloaded);
+            assert!(row.subject.is_empty() && row.snippet.is_empty() && row.from.is_empty());
+        } else {
+            assert_eq!(row.from, "b-sender@example.test");
+        }
+    }
     let list_b_json = serde_json::to_string(&list_b).unwrap();
     assert!(!list_b_json.contains("唯一A预算"));
     assert!(!list_b_json.contains("A专属正文"));
@@ -650,11 +691,18 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
 
     // Wiping owner A removes A's rows/admission but leaves B readable.
     reopened.a01_wipe_owner(&owner_a).unwrap();
+    assert_eq!(session.search("预算", 50, 0, now).unwrap().hits.len(), 2);
     let mut session_a = A01Session::open(reopened.clone(), owner_a.as_str(), "7");
     assert_eq!(session_a.unlock(now).unwrap(), A01AccessState::NotAdmitted);
     let after_wipe = session_a.search("预算", 50, 0, now).unwrap();
     assert_eq!(after_wipe.access, A01AccessState::NotAdmitted);
     assert!(after_wipe.hits.is_empty());
+    // Even a failed replacement invalidates the old reader. B's data survives.
+    assert_eq!(
+        session.search("预算", 50, 0, now).unwrap().access,
+        A01AccessState::Locked
+    );
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
     let b_still = session.search("预算", 50, 0, now).unwrap();
     assert_eq!(b_still.hits.len(), 2);
     assert_eq!(b_still.coverage.messages, 4);
@@ -672,11 +720,306 @@ fn account_switch_lock_license_and_owner_wipe_fail_closed_cover_w02() {
 }
 
 #[test]
+fn search_distinguishes_a_complete_miss_from_a_missing_page_and_failed_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SYNC_AT + 5_000;
+    let core = open_core(&dir, "search-pages");
+    let (owner, inbox) = unsynced_inbox(&core, "7", "a@example.test", now);
+    let mut status = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT));
+    status.updated_at = SYNC_AT;
+    core.a01_set_sync_status(&status).unwrap();
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let partial = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(partial.state, A01SearchState::NoLocalMatchWithUncached);
+    assert!(partial.uncached_notice.unwrap().contains("complete sync"));
+    status.updated_at = SYNC_AT + 1;
+    status.last_complete_at = Some(SYNC_AT);
+    core.a01_set_sync_status(&status).unwrap();
+    for id in ["c2", "c1"] {
+        cached_inbox_message(
+            &core,
+            &owner,
+            "7",
+            &inbox,
+            id,
+            "A01预算",
+            "sender",
+            "",
+            "50%_off",
+            SYNC_AT,
+        );
+    }
+    let miss = session.search("50x_off", 50, 0, now).unwrap();
+    assert_eq!(miss.state, A01SearchState::NoLocalMatch);
+    assert!(!miss.incomplete && !miss.coverage.cache_incomplete);
+    assert!(miss.uncached_notice.is_none());
+    let first = session.search("50%_off", 1, 0, now).unwrap();
+    assert_eq!(first.hits[0].id, "c1");
+    assert!(first.truncated);
+    let second = session.search("50%_off", 1, 1, now).unwrap();
+    assert_eq!(second.hits[0].id, "c2");
+    assert!(!second.truncated);
+    let past_end = session.search("预算", 5, usize::MAX, now).unwrap();
+    assert_eq!(past_end.state, A01SearchState::Hits);
+    assert_eq!(past_end.total, 2);
+    assert!(past_end.hits.is_empty() && !past_end.truncated);
+    assert!(session.list(5, usize::MAX, now).unwrap().rows.is_empty());
+
+    upsert_message(
+        &core,
+        &owner,
+        "7",
+        &inbox,
+        "u1",
+        "预算",
+        "sender",
+        "secret",
+        SYNC_AT,
+        A01CacheState::NotDownloaded,
+    );
+    for (limit, offset) in [(0, 0), (1, 2)] {
+        let page = session.search("预算", limit, offset, now).unwrap();
+        assert_eq!(page.state, A01SearchState::Hits);
+        assert_eq!(page.total, 2);
+        assert!(page.hits.is_empty() && page.incomplete);
+        assert_eq!(page.truncated, offset == 0);
+        let notice = page.uncached_notice.unwrap();
+        assert!(notice.contains("not downloaded"));
+        assert!(!notice.contains("No locally cached body matched"));
+    }
+    let unknown = session.search("server-only", 50, 0, now).unwrap();
+    assert_eq!(unknown.state, A01SearchState::NoLocalMatchWithUncached);
+    assert_eq!(unknown.coverage.not_downloaded, 1);
+    assert_eq!(unknown.coverage.metadata_only, 0);
+    assert!(unknown.uncached_notice.unwrap().contains("cannot confirm"));
+    status.updated_at += 1;
+    status.window_start_at = Some(SYNC_AT - DAY_MS);
+    status.window_days = 1;
+    core.a01_set_sync_status(&status).unwrap();
+    // A failed or interrupted attempt must not replace success with the time
+    // of the attempt, or forget the preceding successful sync on restart.
+    status.updated_at += 1;
+    status.last_successful_sync_at = None;
+    status.last_complete_at = None;
+    status.window_start_at = None;
+    status.window_days = 0;
+    status.last_error = "disconnected".into();
+    core.a01_set_sync_status(&status).unwrap();
+    drop(session);
+    drop(core);
+    let reopened = open_core(&dir, "search-pages");
+    let mut session = A01Session::open(reopened.clone(), &owner, "7");
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+    let failed = session.coverage(now).unwrap();
+    assert_eq!(failed.last_sync_at, Some(SYNC_AT));
+    assert_eq!(failed.last_complete_at, Some(SYNC_AT));
+    assert_eq!(failed.window_start_at, Some(SYNC_AT - DAY_MS));
+    assert_eq!(failed.window_days, Some(1));
+    assert!(failed.incomplete);
+    status.last_error.clear();
+    status.running = "syncing".into();
+    status.updated_at += 1;
+    reopened.a01_set_sync_status(&status).unwrap();
+    let interrupted = session.coverage(now).unwrap();
+    assert_eq!(interrupted.last_sync_at, Some(SYNC_AT));
+    assert!(interrupted.incomplete);
+}
+
+#[test]
+fn sync_success_keeps_its_own_window_and_completion_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "checkpoint");
+    let (owner, inbox) = owner_with_inbox(&core, "7", "a@example.test", SYNC_AT, SYNC_AT);
+    let mut session = A01Session::open(core.clone(), &owner, "7");
+    let now = SYNC_AT + DAY_MS;
+    assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
+
+    // This delivery arrived later but describes an older, unrestricted sync.
+    let mut stale = A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT - 100));
+    stale.last_complete_at = stale.last_successful_sync_at;
+    stale.updated_at = SYNC_AT + 2_000;
+    core.a01_set_sync_status(&stale).unwrap();
+    let limited = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(limited.state, A01SearchState::NoLocalMatchWithUncached);
+    assert_eq!(limited.coverage.last_sync_at, Some(SYNC_AT));
+    assert_eq!(limited.coverage.last_complete_at, Some(SYNC_AT + 1_000));
+    assert_eq!(limited.coverage.window_days, Some(30));
+
+    // A first page in the expanded range cannot borrow completion from 30 days.
+    let mut expanded =
+        A01SyncStatusRecord::new(&owner, "7", &inbox, "inbox", Some(SYNC_AT + 3_000));
+    expanded.updated_at = SYNC_AT + 3_000;
+    core.a01_set_sync_status(&expanded).unwrap();
+    let partial = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(partial.state, A01SearchState::NoLocalMatchWithUncached);
+    assert_eq!(
+        partial.coverage.last_sync_at,
+        expanded.last_successful_sync_at
+    );
+    assert_eq!(partial.coverage.last_complete_at, None);
+    assert_eq!(partial.coverage.window_days, Some(0));
+    expanded.updated_at += 1;
+    expanded.last_complete_at = Some(SYNC_AT);
+    core.a01_set_sync_status(&expanded).unwrap();
+    assert_eq!(
+        session.search("预算", 50, 0, now).unwrap().state,
+        A01SearchState::NoLocalMatchWithUncached
+    );
+    expanded.updated_at += 1;
+    expanded.last_complete_at = Some(expanded.updated_at);
+    core.a01_set_sync_status(&expanded).unwrap();
+    core.a01_set_sync_status(&stale).unwrap();
+    let complete = session.search("预算", 50, 0, now).unwrap();
+    assert_eq!(complete.state, A01SearchState::NoLocalMatch);
+    assert!(!complete.incomplete);
+}
+
+#[test]
+fn replacement_lock_and_expiry_retire_open_readers_even_if_the_license_is_renewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SYNC_AT + 1_000;
+    let core = open_core(&dir, "workspace");
+    let (a, folder_a) = owner_with_inbox(&core, "7", "a@example.test", SYNC_AT, now);
+    // Different owners can reuse every local mailbox, message and subject key.
+    let b = core
+        .a01_register_owner(&A01OwnerRecord::new(
+            "https://other.example.test",
+            2,
+            "7",
+            "b@example.test",
+            SYNC_AT,
+            now,
+        ))
+        .unwrap();
+    core.a01_set_offline_license(&b, "7", now + DAY_MS, false, now)
+        .unwrap();
+    core.a01_put_mailbox(&A01MailboxRecord::new(&b, "7", &folder_a, "inbox"))
+        .unwrap();
+    for (owner, sender) in [(&a, "alice"), (&b, "bob")] {
+        cached_inbox_message(
+            &core,
+            owner,
+            "7",
+            &folder_a,
+            "c1",
+            "A01预算",
+            sender,
+            &format!("{sender} preview"),
+            &format!("{sender} body"),
+            SYNC_AT,
+        );
+    }
+    let assert_hidden = |session: &A01Session, access: A01AccessState| {
+        assert!(!session.is_unlocked());
+        let search = session.search("预算", 10, 0, now).unwrap();
+        assert_eq!(search.state, A01SearchState::Denied);
+        assert_eq!(search.access, access);
+        assert!(search.hits.is_empty() && search.incomplete);
+        assert_eq!((search.total, search.coverage.messages), (0, 0));
+        let list = session.list(10, 0, now).unwrap();
+        assert!(list.rows.is_empty());
+        assert_eq!(list.coverage.last_sync_at, None);
+        assert_eq!(list.coverage.offline_lease_expires_at, None);
+        let read = session.get_body("c1", now).unwrap();
+        assert_eq!(read.state, A01BodyState::Denied);
+        assert_eq!(read.offline_lease_expires_at, None);
+        assert!(read.subject.is_none() && read.snippet.is_none() && read.body.is_none());
+    };
+    let mut old = A01Session::open(core.clone(), &a, "7");
+    assert_eq!(old.unlock(now).unwrap(), A01AccessState::Allowed);
+    assert_eq!(
+        old.get_body("c1", now).unwrap().body.unwrap().text_body,
+        "alice body"
+    );
+    let mut current = A01Session::open(core.clone(), &b, "7");
+    assert_eq!(current.unlock(now).unwrap(), A01AccessState::Allowed);
+    assert_hidden(&old, A01AccessState::Locked);
+    let page = current.list(10, 0, now).unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.rows[0].from, "bob");
+    assert_eq!(page.coverage.last_sync_at, None);
+    assert_eq!(page.coverage.offline_lease_expires_at, Some(now + DAY_MS));
+    assert_eq!(
+        current.search("预算", 10, 0, now).unwrap().hits[0].snippet,
+        "bob preview"
+    );
+    assert_eq!(current.search("alice", 10, 0, now).unwrap().total, 0);
+    assert_eq!(
+        current.get_body("c1", now).unwrap().body.unwrap().text_body,
+        "bob body"
+    );
+    current.switch_account(&a, "7");
+    assert_hidden(&current, A01AccessState::Locked);
+    assert_eq!(current.unlock(now).unwrap(), A01AccessState::Allowed);
+    assert_hidden(&old, A01AccessState::Locked);
+    let expiry = now + 30 * DAY_MS;
+    let opened = current.get_body("c1", expiry - 1).unwrap();
+    assert_eq!(opened.state, A01BodyState::BodyCached);
+    assert_eq!(opened.offline_lease_expires_at, Some(expiry));
+    current.lock();
+    assert_hidden(&current, A01AccessState::Locked);
+    assert_eq!(
+        current.unlock(expiry).unwrap(),
+        A01AccessState::LicenseExpired
+    );
+    assert_hidden(&current, A01AccessState::LicenseExpired);
+    core.a01_set_offline_license(&a, "7", expiry + DAY_MS, false, expiry)
+        .unwrap();
+    assert_hidden(&current, A01AccessState::LicenseExpired);
+    assert_eq!(current.unlock(expiry).unwrap(), A01AccessState::Allowed);
+    assert_eq!(
+        current.coverage(expiry + DAY_MS).unwrap().access,
+        A01AccessState::LicenseExpired
+    );
+    assert_hidden(&current, A01AccessState::LicenseExpired);
+    assert_hidden(&old, A01AccessState::Locked);
+
+    let renewed = expiry + DAY_MS;
+    core.a01_set_offline_license(&a, "7", renewed + DAY_MS, false, renewed)
+        .unwrap();
+    assert_eq!(current.unlock(renewed).unwrap(), A01AccessState::Allowed);
+    core.wipe("mail".into()).unwrap();
+    assert!(!current.is_unlocked());
+    assert!(current.unlock(expiry).is_err());
+    core.open_store(
+        "mail".into(),
+        dir.path().join("mail.db").to_string_lossy().into_owned(),
+        "standard".into(),
+    )
+    .unwrap();
+    owner_with_inbox(&core, "7", "a@example.test", SYNC_AT, now);
+    assert_hidden(&current, A01AccessState::Locked);
+}
+
+#[test]
+fn ambiguous_inbox_never_silently_selects_one_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = open_core(&dir, "scope");
+    let (owner, inbox) = owner_with_inbox(&core, "7", "a@example.test", SYNC_AT, SYNC_AT);
+    cached_inbox_message(
+        &core, &owner, "7", &inbox, "c1", "预算", "sender", "preview", "body", SYNC_AT,
+    );
+    core.a01_put_mailbox(&A01MailboxRecord::new(&owner, "7", "other", "inbox"))
+        .unwrap();
+    let mut session = A01Session::open(core, &owner, "7");
+    assert_eq!(session.unlock(SYNC_AT).unwrap(), A01AccessState::Allowed);
+    let search = session.search("预算", 10, 0, SYNC_AT).unwrap();
+    assert_eq!(search.state, A01SearchState::ScopeUnconfirmed);
+    assert!(search.hits.is_empty() && search.uncached_notice.is_some());
+    assert!(session.list(10, 0, SYNC_AT).unwrap().rows.is_empty());
+    assert_eq!(
+        session.get_body("c1", SYNC_AT).unwrap().state,
+        A01BodyState::ScopeUnconfirmed
+    );
+}
+
+#[test]
 fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
     let dir = tempfile::tempdir().unwrap();
     let now = SYNC_AT + 20_000;
     let core = open_core(&dir, "a01-pass-gap");
-    let (owner, inbox) = owner_with_inbox(&core, "7", "gap@example.test", SYNC_AT, now);
+    let (owner, inbox) = unsynced_inbox(&core, "7", "gap@example.test", now);
     cached_inbox_message(
         &core,
         &owner,
@@ -736,7 +1079,7 @@ fn coverage_gaps_never_report_bare_no_local_match_without_notice() {
     for (idx, (label, last_sync, incomplete, window_days, window_start_at, reason)) in
         cases.into_iter().enumerate()
     {
-        // Use strictly increasing updated_at past owner_with_inbox's initial SYNC_AT
+        // Use strictly increasing updated_at values
         // so incomplete=true from an earlier case does not stick on equal timestamps.
         set_status(
             last_sync,
@@ -819,6 +1162,8 @@ fn non_positive_clock_fails_closed_even_with_future_license() {
         assert!(fresh.get_body("c1", bad_now).unwrap().body.is_none());
 
         // An already-unlocked session also fails closed on the bad clock.
+        assert!(!session.is_unlocked());
+        assert_eq!(session.unlock(now).unwrap(), A01AccessState::Allowed);
         let search = session.search("预算", 50, 0, bad_now).unwrap();
         assert_eq!(
             search.access,

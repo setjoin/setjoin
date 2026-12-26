@@ -1,7 +1,7 @@
 import { writable } from 'svelte/store';
 import { localeCode, t } from '$lib/i18n';
 import { taskGet, taskQuery, taskSet, loadSession } from '$lib/jmap/client';
-import type { Task, JmapMethodResponse } from '$lib/types/jmap';
+import type { Task, JmapSession } from '$lib/types/jmap';
 
 export const tasks = writable<Task[]>([]);
 export const viewMode = writable<'kanban' | 'list'>('kanban');
@@ -14,7 +14,10 @@ export function isTaskAccessLoss(error: unknown): boolean {
 		('jmapType' in error && error.jmapType === 'forbidden');
 }
 
+let resetRevision = 0;
+
 export function reset() {
+	resetRevision++;
 	tasksLoadSeq += 1;
 	tasks.set([]);
 	viewMode.set('kanban');
@@ -36,15 +39,18 @@ let tasksLoadSeq = 0;
 export interface LoadTasksOptions {
 	isCurrent?: () => boolean;
 	signal?: AbortSignal;
+	acceptSession?: (session: JmapSession) => boolean;
 }
 
 export async function fetchTasks(
 	filter?: Record<string, unknown>,
-	isCurrent?: () => boolean
+	isCurrent?: () => boolean,
+	acceptSession?: LoadTasksOptions['acceptSession']
 ): Promise<Task[]> {
 	if (isCurrent && !isCurrent()) return [];
-	await loadSession();
+	const session = await loadSession();
 	if (isCurrent && !isCurrent()) return [];
+	if (acceptSession && !acceptSession(session)) throw new DOMException('Access changed', 'AbortError');
 	const f = filter || {};
 	const ids = await taskQuery(f, 500, { verify: true });
 	if (isCurrent && !isCurrent()) return [];
@@ -64,7 +70,7 @@ export async function loadTasks(
 		(opts?.isCurrent ? opts.isCurrent() : true);
 	if (!stillCurrent()) return false;
 	try {
-		const list = await fetchTasks(filter, stillCurrent);
+		const list = await fetchTasks(filter, stillCurrent, opts?.acceptSession);
 		if (!stillCurrent()) return false;
 		tasks.set(list);
 		return true;
@@ -75,20 +81,25 @@ export async function loadTasks(
 	}
 }
 
-export async function createTask(taskData: Partial<Task>): Promise<string | undefined> {
+// A privacy or session reset can happen while discovery is in flight.
+async function writeTask(create: Record<string, Partial<Task>> | null, update: Record<string, Partial<Task>> | null, destroy: string[] | null) {
+	const revision = resetRevision;
 	await loadSession();
-	const result = (await taskSet({ k1: taskData as Task }, null, null, { verify: true })) as JmapMethodResponse;
+	if (revision !== resetRevision) throw new DOMException('Task view retired', 'AbortError');
+	return taskSet(create, update, destroy, { verify: true });
+}
+
+export async function createTask(taskData: Partial<Task>): Promise<string | undefined> {
+	const result = await writeTask({ k1: taskData }, null, null);
 	return result.created?.k1?.id;
 }
 
 export async function updateTask(id: string, patch: Partial<Task>): Promise<void> {
-	await loadSession();
-	await taskSet(null, { [id]: patch }, null, { verify: true });
+	await writeTask(null, { [id]: patch }, null);
 }
 
 export async function deleteTask(id: string): Promise<void> {
-	await loadSession();
-	await taskSet(null, null, [id], { verify: true });
+	await writeTask(null, null, [id]);
 }
 
 /**

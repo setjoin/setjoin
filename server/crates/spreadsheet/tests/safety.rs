@@ -205,6 +205,40 @@ fn xml_dtds_and_external_entities_are_rejected() {
 }
 
 #[test]
+fn changing_the_pivot_date_system_invalidates_formula_caches() -> setjoin_spreadsheet::Result<()> {
+    use setjoin_spreadsheet::DateSystem;
+
+    let mut book = Workbook::with_date_system(DateSystem::Excel1904);
+    let cell = a1("A1");
+    book.set_formula(0, cell, "DATE(1904,1,1)")?;
+    book.recalculate()?;
+    assert!(book.date_1904());
+    assert_eq!(
+        book.cell(0, cell).unwrap().cached,
+        Some(CellValue::Number(0.0))
+    );
+    for (enabled, system, serial) in [
+        (false, DateSystem::Excel1900, 1462.0),
+        (true, DateSystem::Excel1904, 0.0),
+    ] {
+        book.set_date_1904(enabled)?;
+        assert_eq!(book.date_system(), system);
+        let mut reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        assert_eq!(reopened.date_system(), system);
+        assert_eq!(reopened.cell(0, cell).unwrap().cached, None);
+        for candidate in [&mut book, &mut reopened] {
+            assert_eq!(candidate.recalculate_incremental()?.recalculated, 1);
+            assert_eq!(
+                candidate.cell(0, cell).unwrap().cached,
+                Some(CellValue::Number(serial))
+            );
+            assert_eq!(candidate.serial_day(serial)?, (1904, 1, 1));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
     let base = handcrafted();
 
@@ -282,10 +316,19 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
     );
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
-            xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
+            xml.replace(
+                "<workbookPr/>",
+                "<workbookPr date1904=\"1\"><ext/></workbookPr>",
+            )
         }),
-        "1904 date system",
+        "unsupported workbook property child in a 1904 workbook",
     );
+    let alternate = replace_part_text(&base, "xl/workbook.xml", |xml| {
+        xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
+    });
+    let alternate = Workbook::from_bytes(&alternate).expect("1904 workbook");
+    assert!(alternate.date_1904());
+    assert!(alternate.date1904());
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
             xml.replace("name=\"First\"", "name=\"First\" state=\"hidden\"")

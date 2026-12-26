@@ -8258,6 +8258,82 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Delivery
+  /api/notes/by-mail:
+    get:
+      operationId: NotesOperations_getPageByMail
+      description: Look up the caller's note linked to a live-authorized email. Returns 404 when unlinked or unauthorized.
+      parameters:
+        - name: mailboxId
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: messageId
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: receivedAt
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NotePage'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
   /api/notes/notebooks:
     get:
       operationId: NotesOperations_listNotebooks
@@ -8658,14 +8734,252 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Notes
+  /api/notes/quick:
+    get:
+      operationId: NotesOperations_listQuickNotes
+      description: List the caller's quick notes with live-resolved mail references.
+      parameters:
+        - name: category
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteQuickList'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+    post:
+      operationId: NotesOperations_createQuickPage
+      description: Create a quick note in the caller's protected quick-notes container. Requires Idempotency-Key.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.CreateQuickPageRequest'
+  /api/notes/quick/from-mail:
+    post:
+      operationId: NotesOperations_createQuickPageFromMail
+      description: Create a quick note linked to a live-authorized email, or return the existing linked page (outcome='existing'). Requires Idempotency-Key.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.QuickPageFromMailRequest'
   /api/notes/search:
     get:
       operationId: NotesOperations_searchNotes
-      description: Search the caller's authorized Notes by title and body-derived text.
+      description: Search the caller's authorized Notes by title and body-derived text, or by category.
       parameters:
         - name: q
           in: query
-          required: true
+          required: false
           schema:
             type: string
           explode: false
@@ -9267,6 +9581,167 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Notes.CopyPageRequest'
+  /api/notes/{pageId}/mail-refs:
+    post:
+      operationId: NotesOperations_attachMailRef
+      description: Attach a live-authorized zero-copy email reference to a page. Requires Idempotency-Key.
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.AttachMailRefRequest'
+  /api/notes/{pageId}/mail-refs/{refId}:
+    delete:
+      operationId: NotesOperations_detachMailRef
+      description: Detach a mail reference (including an inaccessible tombstone) by its note-side reference id. Requires Idempotency-Key.
+      parameters:
+        - name: pageId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: refId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.NoteMutation'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
   /api/notes/{pageId}/move:
     post:
       operationId: NotesOperations_movePage
@@ -19456,6 +19931,10 @@ components:
         author:
           type: integer
           format: int64
+        authorName:
+          anyOf:
+            - type: string
+            - type: 'null'
         deviceLabel:
           anyOf:
             - type: string
@@ -19640,6 +20119,8 @@ components:
         - headVersionId
         - wormPending
       properties:
+        replayed:
+          type: boolean
         versionId:
           type: integer
           format: int64
@@ -19704,6 +20185,21 @@ components:
       enum:
         - ok
       description: Exact readiness verdict literal.
+    Notes.AttachMailRefRequest:
+      type: object
+      required:
+        - mailboxId
+        - messageId
+        - receivedAt
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
     Notes.CopyPageRequest:
       type: object
       required:
@@ -19746,6 +20242,22 @@ components:
           anyOf:
             - type: string
             - type: 'null'
+    Notes.CreateQuickPageRequest:
+      type: object
+      properties:
+        title:
+          type: string
+        content:
+          type: object
+          additionalProperties: {}
+        categories:
+          type: array
+          items:
+            type: string
+        color:
+          anyOf:
+            - type: string
+            - type: 'null'
     Notes.MovePageRequest:
       type: object
       required:
@@ -19774,6 +20286,40 @@ components:
         expectedTargetTreeVersion:
           type: integer
           format: int64
+    Notes.NoteMailRef:
+      type: object
+      required:
+        - id
+        - state
+      properties:
+        id:
+          type: string
+        state:
+          type: string
+          enum:
+            - available
+            - inaccessible
+        mailboxId:
+          type: integer
+          format: int64
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        subject:
+          anyOf:
+            - type: string
+            - type: 'null'
+        fromAddr:
+          type: string
+        fromName:
+          anyOf:
+            - type: string
+            - type: 'null'
+        snippet:
+          type: string
+      description: Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.
     Notes.NoteMutation:
       type: object
       required:
@@ -19784,6 +20330,8 @@ components:
         id:
           type: string
         pageId:
+          type: string
+        refId:
           type: string
         notebookId:
           type: string
@@ -19884,6 +20432,7 @@ components:
         - conflictBaseRevision
         - copiedFromPageId
         - containerKind
+        - mailRefs
       properties:
         id:
           type: string
@@ -19939,6 +20488,10 @@ components:
             - type: 'null'
         containerKind:
           type: string
+        mailRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteMailRef'
       description: Full page projection including canonical v1 content.
     Notes.NotePageSummary:
       type: object
@@ -19948,8 +20501,11 @@ components:
         - sectionId
         - parentPageId
         - title
+        - createdAt
         - updatedAt
         - revision
+        - categories
+        - color
         - conflictOfPageId
         - containerKind
       properties:
@@ -19967,11 +20523,21 @@ components:
           type: string
         snippet:
           type: string
+        createdAt:
+          type: string
         updatedAt:
           type: string
         revision:
           type: integer
           format: int64
+        categories:
+          type: array
+          items:
+            type: string
+        color:
+          anyOf:
+            - type: string
+            - type: 'null'
         conflictOfPageId:
           anyOf:
             - type: string
@@ -19979,6 +20545,70 @@ components:
         containerKind:
           type: string
       description: Search hit summary. Contains no mail source data.
+    Notes.NoteQuickItem:
+      type: object
+      required:
+        - pageId
+        - notebookId
+        - sectionId
+        - title
+        - content
+        - contentSchemaVersion
+        - revision
+        - categories
+        - color
+        - createdAt
+        - updatedAt
+        - mailRefs
+      properties:
+        pageId:
+          type: string
+        notebookId:
+          type: string
+        sectionId:
+          type: string
+        title:
+          type: string
+        snippet:
+          type: string
+        content:
+          type: object
+          additionalProperties: {}
+        contentSchemaVersion:
+          type: integer
+          format: int32
+        revision:
+          type: integer
+          format: int64
+        categories:
+          type: array
+          items:
+            type: string
+        color:
+          anyOf:
+            - type: string
+            - type: 'null'
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+        mailRefs:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteMailRef'
+      description: Quick-note card projection with live-resolved mail references.
+    Notes.NoteQuickList:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.NoteQuickItem'
+        nextCursor:
+          type: string
+      description: Quick-notes list result page.
     Notes.NoteSearchResult:
       type: object
       required:
@@ -20006,6 +20636,34 @@ components:
             type: object
             additionalProperties: {}
       description: Notebook/section/page tree projection. Sections carry pages in server order.
+    Notes.QuickPageFromMailRequest:
+      type: object
+      required:
+        - mailboxId
+        - messageId
+        - receivedAt
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        messageId:
+          type: integer
+          format: int64
+        receivedAt:
+          type: string
+        title:
+          type: string
+        content:
+          type: object
+          additionalProperties: {}
+        categories:
+          type: array
+          items:
+            type: string
+        color:
+          anyOf:
+            - type: string
+            - type: 'null'
     Notes.RenameRequest:
       type: object
       required:

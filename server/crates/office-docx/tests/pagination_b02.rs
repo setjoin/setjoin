@@ -122,7 +122,7 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
     // Width 720 holds "甲方（" by raw width, so "（" is a real Kinsoku choice.
     let mut document = LayoutDocument::new(simple_section(720, 4000));
     document.append_paragraph(mixed_paragraph(
-        "甲方（Party A）：星河科技有限公司。Contract 2027。",
+        "甲方（Party A）：星河科技有限公司。Contract 2024。",
     ));
     let layout = document
         .layout(&table, &cfg)
@@ -152,7 +152,7 @@ fn kinsoku_boundaries_prevent_forbidden_line_breaks() {
     }
     let mut document = LayoutDocument::new(simple_section(720, 4000));
     document.append_paragraph(
-        mixed_paragraph("甲方（Party A）：星河科技有限公司。Contract 2027。").with_kinsoku(false),
+        mixed_paragraph("甲方（Party A）：星河科技有限公司。Contract 2024。").with_kinsoku(false),
     );
     let layout = document
         .layout(&table, &cfg)
@@ -1345,7 +1345,7 @@ fn cjk_latin_contract_reflows_after_b01_paragraph_insert_and_delete() {
 
     // Insert a long mixed Chinese/English clause through the B01 editor.
     let mut edited = original.clone();
-    let inserted_text = "新增条款：Party B shall deliver the complete set of contract documents 中文附件 in 2027 年 4 月 15 日前，and the parties shall cooperate on the 星河 project. ";
+    let inserted_text = "新增条款：Party B shall deliver the complete set of contract documents 中文附件 in 2024 年 7 月 15 日前，and the parties shall cooperate on the 星河 project. ";
     edited
         .insert_paragraph(
             1,
@@ -1435,7 +1435,7 @@ fn layout_is_deterministic_across_repeats_and_metric_table_order() {
     let mut document = LayoutDocument::new(section);
     document.append_paragraph(
         mixed_paragraph(
-            &"合同条款：Party A and Party B agree to the 2027 delivery schedule. ".repeat(50),
+            &"合同条款：Party A and Party B agree to the 2024 delivery schedule. ".repeat(50),
         )
         .with_spacing(120, 120)
         .with_indents(200, 100, 100)

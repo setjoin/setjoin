@@ -33,10 +33,49 @@ model NotePageSummary {
   parentPageId: string | null;
   title: string;
   snippet?: string;
+  createdAt: string;
   updatedAt: string;
   revision: int64;
+  categories: string[];
+  color: string | null;
   conflictOfPageId: string | null;
   containerKind: string;
+}
+
+@doc("Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.")
+model NoteMailRef {
+  id: string;
+  state: "available" | "inaccessible";
+  mailboxId?: int64;
+  messageId?: int64;
+  receivedAt?: string;
+  subject?: string | null;
+  fromAddr?: string;
+  fromName?: string | null;
+  snippet?: string;
+}
+
+@doc("Quick-note card projection with live-resolved mail references.")
+model NoteQuickItem {
+  pageId: string;
+  notebookId: string;
+  sectionId: string;
+  title: string;
+  snippet?: string;
+  content: Record<unknown>;
+  contentSchemaVersion: int32;
+  revision: int64;
+  categories: string[];
+  color: string | null;
+  createdAt: string;
+  updatedAt: string;
+  mailRefs: NoteMailRef[];
+}
+
+@doc("Quick-notes list result page.")
+model NoteQuickList {
+  items: NoteQuickItem[];
+  nextCursor?: string;
 }
 
 @doc("Authorized same-source search result page.")
@@ -65,6 +104,7 @@ model NotePage {
   conflictBaseRevision: int64 | null;
   copiedFromPageId: string | null;
   containerKind: string;
+  mailRefs: NoteMailRef[];
 }
 
 @doc("Reducer outcome payload for Notes mutations and conflict copies.")
@@ -72,6 +112,7 @@ model NoteMutation {
   outcome: string;
   id?: string;
   pageId?: string;
+  refId?: string;
   notebookId?: string;
   sectionId?: string;
   parentPageId?: string | null;
@@ -147,6 +188,29 @@ model CopyPageRequest {
   targetSectionId: string;
   targetParentPageId?: string | null;
   title?: string | null;
+}
+
+model CreateQuickPageRequest {
+  title?: string;
+  content?: Record<unknown>;
+  categories?: string[];
+  color?: string | null;
+}
+
+model QuickPageFromMailRequest {
+  mailboxId: int64;
+  messageId: int64;
+  receivedAt: string;
+  title?: string;
+  content?: Record<unknown>;
+  categories?: string[];
+  color?: string | null;
+}
+
+model AttachMailRefRequest {
+  mailboxId: int64;
+  messageId: int64;
+  receivedAt: string;
 }
 
 @tag("Notes")
@@ -302,11 +366,11 @@ interface NotesOperations {
     | InternalServerProblem
     | ServiceUnavailableProblem;
 
-  @doc("Search the caller's authorized Notes by title and body-derived text.")
+  @doc("Search the caller's authorized Notes by title and body-derived text, or by category.")
   @get
   @route("/search")
   searchNotes(
-    @query q: string,
+    @query q?: string,
     @query notebookId?: string,
     @query sectionId?: string,
     @query category?: string,
@@ -318,6 +382,114 @@ interface NotesOperations {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("List the caller's quick notes with live-resolved mail references.")
+  @get
+  @route("/quick")
+  listQuickNotes(
+    @query category?: string,
+    @query limit?: int32,
+    @query cursor?: string,
+  ):
+    | NoteQuickList
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("Create a quick note in the caller's protected quick-notes container. Requires Idempotency-Key.")
+  @post
+  @route("/quick")
+  createQuickPage(
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: CreateQuickPageRequest,
+  ):
+    | NoteCreatedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("Create a quick note linked to a live-authorized email, or return the existing linked page (outcome='existing'). Requires Idempotency-Key.")
+  @post
+  @route("/quick/from-mail")
+  createQuickPageFromMail(
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: QuickPageFromMailRequest,
+  ):
+    | NoteMutationResponse
+    | NoteCreatedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | PayloadTooLargeProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("Look up the caller's note linked to a live-authorized email. Returns 404 when unlinked or unauthorized.")
+  @get
+  @route("/by-mail")
+  getPageByMail(
+    @query mailboxId: int64,
+    @query messageId: int64,
+    @query receivedAt: string,
+  ):
+    | NotePage
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("Attach a live-authorized zero-copy email reference to a page. Requires Idempotency-Key.")
+  @post
+  @route("/{pageId}/mail-refs")
+  attachMailRef(
+    @path pageId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: AttachMailRefRequest,
+  ):
+    | NoteMutationResponse
+    | NoteCreatedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @doc("Detach a mail reference (including an inaccessible tombstone) by its note-side reference id. Requires Idempotency-Key.")
+  @delete
+  @route("/{pageId}/mail-refs/{refId}")
+  detachMailRef(
+    @path pageId: string,
+    @path refId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+  ):
+    | NoteMutationResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;
