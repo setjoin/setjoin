@@ -335,11 +335,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
+A scalar formula result is a `CellValue` of type finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. Scalar coercion of a multi-cell range yields `#VALUE!`. C04 handles
+array results, spills and explicit implicit intersection.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -378,9 +378,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See also C05 for `SUBTOTAL` and
+[X04 worksheet functions](#x04-worksheet-functions). Unknown functions return `#NAME?`.
 
 ### Defined-name API
 
@@ -614,12 +613,12 @@ formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
 coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+`tests/formula_recalc.rs`, `tests/safety.rs`, `tests/c04_spill.rs`,
+`tests/c05_tables_names.rs`, `tests/print_pdf_c08.rs`,
+`tests/x04_matrix_comb.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -886,6 +885,40 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   `insert_rows` / `append_table_row` only so standalone summary formulas below
   a table never accidentally self-reference).
 
+## X04 worksheet functions
+
+`src/functions_x04.rs` (#1083) receives evaluated C02 arguments. C04 places
+the resulting arrays. Errors propagate from inputs and non-finite numeric
+results yield `#NUM!`. Work and output cells count against the evaluator
+budgets, including intermediate results consumed by other functions.
+
+- `MDETERM` returns a number. `MINVERSE`, `MMULT` and `MUNIT` return rectangular
+  arrays in row-major order. A 1×1 result displays as a scalar. Each axis
+  is limited to 100 before dense expansion. Oversize inputs, nonpositive
+  truncated identity sizes and singular determinant or inverse inputs yield
+  `#NUM!`. Elimination uses scaled partial pivoting with a relative threshold
+  of matrix order times binary64 epsilon. Blanks, text, booleans, nonsquare
+  determinant or inverse arguments and incompatible products yield `#VALUE!`.
+- `COMBIN`, `COMBINA`, `FACT`, `FACTDOUBLE`, `GCD`, `LCM` and `MULTINOMIAL`
+  truncate numeric inputs toward zero. Negative arguments yield `#NUM!`
+  except that `FACTDOUBLE` accepts values down to −1. Factorial limits are
+  170 and 300 respectively. Integer operands, binomial totals and LCM
+  results must be below 2^53. Combinations use the smaller symmetric index
+  and reject 1,024 or more iterations. Multinomials multiply binomials.
+  The evaluator accepts the OOXML aliases `_xlfn.COMBINA` and `_xlfn.MUNIT`.
+- `SERIESSUM` uses numeric coefficients in row-major order starting at
+  exponent `n` with step `m`. `SUMX2MY2`, `SUMX2PY2` and `SUMXMY2` require
+  identical shapes (`#N/A` on mismatch). They skip a whole pair if either
+  entry is blank, text or logical. Input errors still propagate. These four
+  functions cap each dense input at 65,536 cells (`#VALUE!` beyond the cap).
+
+`tests/x04_matrix_comb.rs` records synthetic inputs and expected numbers for
+each function before and after editing A1. It checks clean and deliberately
+poisoned XLSX caches, incremental and full recalculation, inverse products,
+save/reopen and error transitions. Types, errors and spill dimensions are
+exact. Each numeric comparison allows absolute and relative tolerances of
+1e-12. Native Windows Excel LTSC 2024 verification remains pending for all 15.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -896,13 +929,10 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   insert/delete is implemented from the documented rules here and is not
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
-  C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  Synthetic tests cover the C02 core, C04 spill behaviour and X04 functions.
+  Volatile functions, locale/date formatting parity, Excel's General-format
+  text rendering for numbers and complex currency/accounting rounding
+  remain outside the profile. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

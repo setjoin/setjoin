@@ -956,7 +956,7 @@ impl Value {
         }
     }
 
-    fn coerce_number(self) -> std::result::Result<f64, String> {
+    pub(crate) fn coerce_number(self) -> std::result::Result<f64, String> {
         match self.scalar()? {
             Self::Empty => Ok(0.0),
             Self::Number(number) => Ok(number),
@@ -1184,7 +1184,7 @@ impl EvalBudget {
     }
 }
 
-struct EvalContext<'a> {
+pub(crate) struct EvalContext<'a> {
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
@@ -1210,7 +1210,7 @@ struct EvalContext<'a> {
 }
 
 impl EvalContext<'_> {
-    fn charge(&mut self, units: usize) -> bool {
+    pub(crate) fn charge(&mut self, units: usize) -> bool {
         let allowed = self.budget.charge(units);
         if !allowed {
             self.truncated = true;
@@ -1223,7 +1223,7 @@ impl EvalContext<'_> {
         self.charge(text.len().max(1))
     }
 
-    fn charge_range_elements(&mut self, elements: usize) -> bool {
+    pub(crate) fn charge_range_elements(&mut self, elements: usize) -> bool {
         let allowed = self.budget.charge_value_elements(elements);
         if !allowed {
             self.truncated = true;
@@ -1849,7 +1849,7 @@ fn materialize_origin_dense(
     Ok((rows, cols, values))
 }
 
-fn materialize_value_to_array(
+pub(crate) fn materialize_value_to_array(
     value: Value,
     ctx: &mut EvalContext<'_>,
 ) -> std::result::Result<(usize, usize, Vec<Value>, Option<RangeOrigin>), Value> {
@@ -2432,6 +2432,11 @@ fn malformed_arity_error(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    if let Some(function) = crate::functions_x04::lookup(name) {
+        return match function(args, ctx) {
+            Ok(value) | Err(value) => value,
+        };
+    }
     match name {
         "SUM" => {
             let mut total = 0.0;
