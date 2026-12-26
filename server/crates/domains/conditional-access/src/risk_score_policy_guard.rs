@@ -150,10 +150,15 @@ impl RiskScorePolicyGuard {
         if writer.tenant_id != self.tenant_id || (writer.actor, writer.generation) != admin {
             return Err(Error::Forbidden);
         }
-        self.check_time(now)?;
+        if now < 0 {
+            return Err(Error::InvalidTime);
+        }
         if !has_global(&crate::POLICY_WRITE) || classes.len() != 1 || !classes.contains("security")
         {
             return Err(Error::Forbidden);
+        }
+        if now < self.last_now {
+            return Err(Error::InvalidTime);
         }
         if !thresholds.valid() {
             return Err(Error::InvalidThresholds);
