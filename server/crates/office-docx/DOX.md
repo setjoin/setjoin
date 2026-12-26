@@ -512,8 +512,42 @@ batch and advances revisions on every upstream change, including reversions.
 The gate is in memory only. Restart requires fresh approval. B10 provides
 attachment metadata only, so any future delivery must verify payload bytes
 against those digests. `tests/mail_merge_b11.rs` uses synthetic batches.
-Native Word comparison, isolated approval service and B12 delivery remain
-unverified. This slice sends no mail.
+Native Word comparison and the isolated approval service remain unverified.
+
+## Synthetic mail merge delivery (B12 / #1172)
+
+`mail_merge::delivery::BatchDelivery` owns the B11 gate and exclusively
+borrows one `SyntheticSink` per batch. The trusted caller supplies the original
+approval deadline when creating the sink, current time in the same units
+and fresh grants and revisions. B11 has no clock. At or after the deadline
+the ledger closes. The authenticated initiator must separately confirm the
+displayed B11 digest under either policy. The digest covers the complete
+binding above. B12 adds no new approval format.
+
+Each wave checks B11 before the first submission and borrows the batch
+immutably. The caller samples controls, time and authority before every
+recipient. Changed facts go back through B11. Pause and stop preserve the
+queue. Resume requires the initiator and a fresh release check. Cancellation,
+revocation, expiry and invalidation prevent further dispatch. Keep the
+session alive to reconcile outstanding items even after a terminal halt.
+Inspect `recipients()` and `counts()` after interrupted waves, including errors.
+
+Only Pending rows can submit. Keys hash the v1 delivery domain, then the
+length-prefixed snapshot digest, ASCII-lowercase recipient address and draft
+digest. The private sink records keys and outcomes only. InFlight stays
+separate from Unknown. A lost reply, timeout or disconnect requires a
+ledger lookup. Late evidence must match key and attempt. Only verified
+non-acceptance allows a retry. A rejection or third verified miss is final.
+The B11 ceiling is 1,000 rows. Ledger capacity must cover the full batch,
+with no eviction. A wave and the combined outstanding queue each cap at 64.
+
+`tests/mail_merge_b12.rs` checks both policies and reconciles synthetic
+acceptances against independently encoded approved keys. Duplicate requests
+must reuse the same ledger and snapshot. State is in memory only. Loss of
+the ledger requires independent reconciliation and fresh review before any
+replay. No mail, attachment bytes or network traffic leave the crate.
+Word and Outlook Classic LTSC 2024 comparison and end-to-end testing with
+a real isolated SMTP sink remain **UNVERIFIED / NOT RUN**.
 
 ## Verification
 
@@ -738,7 +772,7 @@ refusal.
   revisions, comments, authors, and timestamps before DOCX and `CleanCopy` PDF
   emission. Native Microsoft Word,
   Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and
-  B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
+  end-to-end delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
   SMTP/network, DB, or runtime wiring is included.
 - B08 (#1072): native Microsoft Word LTSC 2024 + host PDF reader visual
   comparison (page count, fonts, clickable links, selection order, CleanCopy vs
