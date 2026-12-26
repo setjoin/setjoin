@@ -3909,6 +3909,42 @@ mod tests {
     }
 
     #[test]
+    fn x10_referenced_callback_errors_keep_their_literals() {
+        let mut book = workbook();
+        for literal in [ERR_DIV0, ERR_REF, ERR_NA, ERR_NAME] {
+            let error = CellValue::Error(literal.into());
+            book.set_cell_value(0, addr("A1"), error.clone()).unwrap();
+            assert_eq!(eval(&book, 0, "BYROW({1,2},A1)"), error);
+        }
+    }
+
+    #[test]
+    fn x10_cycles_survive_unused_inputs_and_error_handlers() {
+        // Evaluate without graph preemption. A1 has no computed overlay entry.
+        let mut book = workbook();
+        book.set_formula(0, addr("A1"), "A1+1").unwrap();
+        book.set_defined_name("Cycle", "Cycle").unwrap();
+        for expression in [
+            "BYROW({1,2},A1)",
+            "LET(x,Cycle,1)",
+            "LAMBDA(x,1)(Cycle)",
+            "REDUCE(Cycle,{1,2},LAMBDA(a,v,v))",
+            "REDUCE(0,{1,2},LAMBDA(a,v,IF(v=1,Cycle,42)))",
+            "SUM(SCAN(Cycle,{1,2},LAMBDA(a,v,v)))",
+            "SUM(MAP(Cycle,LAMBDA(x,1)))",
+            "SUM(BYROW(Cycle,LAMBDA(x,1)))",
+            "SUM(BYCOL(Cycle,LAMBDA(x,1)))",
+        ] {
+            let formula = format!("IFERROR({expression},99)");
+            assert_eq!(
+                eval(&book, 0, &formula),
+                CellValue::Error(ERR_VALUE.into()),
+                "{formula}"
+            );
+        }
+    }
+
+    #[test]
     fn cycle_errors_are_not_masked_by_unknown_or_malformed_calls() {
         let definitions = vec![("Loop".to_owned(), "Loop".to_owned())];
         let workbook = workbook();

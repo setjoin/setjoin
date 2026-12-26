@@ -562,7 +562,8 @@ struct ExpansionContext<'a> {
     expansions: &'a mut BTreeMap<(usize, u32), Rc<NameExpansion>>,
     local_tainted_cache: BTreeMap<(usize, u32), LocalTaintedExpansion>,
     interner: &'a mut NameInterner,
-    name_stack: Vec<u32>,
+    /// Active (name ID, is a LAMBDA definition) frames.
+    name_stack: Vec<(u32, bool)>,
     caller_cell: Option<CellAddr>,
     collector: &'a mut Collector,
 }
@@ -675,6 +676,10 @@ fn resolve_reference_region(
 }
 
 impl ExpansionContext<'_> {
+    fn has_ordinary_frame_from(&self, index: usize) -> bool {
+        self.name_stack[index..].iter().any(|(_, lambda)| !lambda)
+    }
+
     fn collect_expression(
         &mut self,
         expression: &Expr,
@@ -833,15 +838,12 @@ impl ExpansionContext<'_> {
         else {
             return Ok(());
         };
-        if let Some(stack_index) = self.name_stack.iter().position(|entry| *entry == name_id) {
-            // A recursive closure is already constructed when its body runs.
-            // Still taint partial mutual expansions so they cannot be reused
-            // without the caller's transitive dependencies.
+        if let Some(stack_index) = self.name_stack.iter().position(|(id, _)| *id == name_id) {
+            // Only a loop entirely through already constructed closures is
+            // recursive invocation. An ordinary name in the loop needs its
+            // own unfinished value, regardless of which name closed the loop.
             output.merge_cycle(Some(stack_index));
-            if !matches!(definition, Some(Expr::Call { name, .. }) if name.eq_ignore_ascii_case("LAMBDA"))
-            {
-                output.name_cycle = true;
-            }
+            output.name_cycle |= self.has_ordinary_frame_from(stack_index);
             return Ok(());
         }
         let Some(program) = definition else {
@@ -861,15 +863,23 @@ impl ExpansionContext<'_> {
         if !self.name_stack.is_empty() {
             if let Some(cached) = self.local_tainted_cache.get(&key) {
                 self.collector.charge(self.name_stack.len().max(1))?;
-                let deps_match = cached
-                    .stack_deps
-                    .iter()
-                    .all(|(idx, id)| self.name_stack.get(*idx) == Some(id));
-                if deps_match {
+                let deps_match = cached.stack_deps.iter().all(|(idx, id)| {
+                    self.name_stack
+                        .get(*idx)
+                        .is_some_and(|(active, _)| active == id)
+                });
+                // A sibling path can insert an ordinary frame between the
+                // same recursive target and this call without changing IDs
+                // in stack_deps. Re-evaluate that formerly lambda-only loop.
+                let mixed_path = !cached.expansion.name_cycle
+                    && cached.expansion.min_cycle_stack.is_some_and(|index| {
+                        index < self.name_stack.len() && self.has_ordinary_frame_from(index)
+                    });
+                if deps_match && !mixed_path {
                     let overlap_count = self
                         .name_stack
                         .iter()
-                        .filter(|active| cached.expansion.used_names.contains(active))
+                        .filter(|(active, _)| cached.expansion.used_names.contains(active))
                         .count();
                     if overlap_count == cached.stack_deps.len() {
                         reusable = Some(Rc::clone(&cached.expansion));
@@ -877,24 +887,15 @@ impl ExpansionContext<'_> {
                 }
             }
         }
-        // A cached cyclic expansion can reach a defined name that is active on
-        // the current caller's stack. Reusing it there would hide the cycle
-        // from the caller and charge the expansion's full depth again, so
-        // fall through and re-expand against the active stack instead.
+        // Even a previously cycle-free expansion must be revisited if it
+        // depends on an ordinary name currently being evaluated.
         if reusable.is_none() {
-            let cached_hit = self.expansions.get(&key).cloned();
-            if let Some(cached) = cached_hit {
-                if cached.name_cycle {
-                    self.collector.charge(self.name_stack.len().max(1))?;
-                    if !self
-                        .name_stack
-                        .iter()
-                        .any(|active| cached.used_names.contains(active))
-                    {
-                        reusable = Some(cached);
-                    }
-                } else {
-                    reusable = Some(cached);
+            if let Some(cached) = self.expansions.get(&key) {
+                self.collector.charge(self.name_stack.len())?;
+                if !self.name_stack.iter().any(|(active, lambda)| {
+                    (cached.name_cycle || !lambda) && cached.used_names.contains(active)
+                }) {
+                    reusable = Some(Rc::clone(cached));
                 }
             }
         }
@@ -902,7 +903,9 @@ impl ExpansionContext<'_> {
             cached
         } else {
             let stack_base = self.name_stack.len();
-            self.name_stack.push(name_id);
+            let is_lambda =
+                matches!(program, Expr::Call { name, .. } if name.eq_ignore_ascii_case("LAMBDA"));
+            self.name_stack.push((name_id, is_lambda));
             let mut collected = Collected::default();
             let program_base = depth + 1;
             let caller = std::mem::take(&mut self.locals);
@@ -947,8 +950,8 @@ impl ExpansionContext<'_> {
                         .name_stack
                         .iter()
                         .enumerate()
-                        .filter(|(_, id)| expansion.used_names.contains(id))
-                        .map(|(idx, id)| (idx, *id))
+                        .filter(|(_, (id, _))| expansion.used_names.contains(id))
+                        .map(|(idx, (id, _))| (idx, *id))
                         .collect();
                     self.local_tainted_cache.insert(
                         key,

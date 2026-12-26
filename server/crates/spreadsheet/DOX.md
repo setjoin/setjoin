@@ -849,8 +849,11 @@ Returning an unapplied closure to a cell gives `#CALC!`.
 
 `src/recalc.rs` tracks named callees, free names and cell references in
 arguments and bodies. Declaration sites and shadowed locals add no external
-edges. Recursive calls to defined names whose definition is a `LAMBDA` run
-under a call budget. Ordinary name and cell cycles retain C02 reporting.
+edges. Only loops made entirely of `LAMBDA` definitions use the recursion
+budget. A loop through any ordinary name retains C02 cycle reporting, even
+when another caller already expanded the same names. Referenced callback
+errors keep their literals. Unused bindings, arguments, fold seeds and array
+inputs cannot hide an internal cycle from error handlers.
 Each formula allows 32 simultaneous invocations, 64 expression levels for
 X10 calls and active callback evaluation, 1,024 closures and 65,536 retained
 parameter and capture entries. Exhaustion stops evaluation with `#NUM!`

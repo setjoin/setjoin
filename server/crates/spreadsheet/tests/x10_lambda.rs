@@ -105,6 +105,39 @@ fn recursive_names_are_callable_and_ordinary_cycles_still_block() {
 }
 
 #[test]
+fn x10_mixed_name_cycles_block_both_callers_in_either_order() {
+    for definition in ["LAMBDA(x,Bad+x)", "LAMBDA(x,LET(y,Bad,42))"] {
+        for [first, second] in [["Fn(2)", "Bad"], ["Bad", "Fn(2)"]] {
+            let mut book = Workbook::new();
+            book.set_defined_name("Fn", definition).unwrap();
+            book.set_defined_name("Bad", "Fn(1)").unwrap();
+            formula(&mut book, "B1", first);
+            formula(&mut book, "B2", second);
+            let report = book.recalculate().unwrap();
+            assert!(report.has_cycles(), "{definition}, {first}");
+            assert_eq!(report.cycle_cells.len(), 2);
+            for (cell, address) in report.cycle_cells.iter().zip(["B1", "B2"]) {
+                assert_eq!((cell.sheet_index, cell.address), (0, a1(address)));
+                check(&book, address, CellValue::Error("#VALUE!".into()));
+            }
+        }
+    }
+}
+
+#[test]
+fn x10_recursive_cache_cannot_hide_an_ordinary_sibling_path() {
+    let mut book = Workbook::new();
+    // Back first closes an all-lambda loop, then closes one through Bad.
+    book.set_defined_name("Fn", "LAMBDA(x,Back(x)+Bad)")
+        .unwrap();
+    book.set_defined_name("Back", "LAMBDA(x,Fn(x))").unwrap();
+    book.set_defined_name("Bad", "Back(1)").unwrap();
+    formula(&mut book, "B1", "Fn(2)");
+    assert!(book.recalculate().unwrap().has_cycles());
+    check(&book, "B1", CellValue::Error("#VALUE!".into()));
+}
+
+#[test]
 fn callee_edits_and_mutual_recursion_track_transitive_dependencies() {
     let mut book = Workbook::new();
     book.set_defined_name("SUM", "SUM").unwrap();

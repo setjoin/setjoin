@@ -4,8 +4,9 @@
 use std::rc::Rc;
 
 use super::{
-    evaluate_expr, materialize_value_to_array, value_range_elements, value_work_units, BTreeMap,
-    EvalContext, Expr, Value, ERR_CALC, ERR_NAME, ERR_NUM, ERR_VALUE, MAX_SPILL_CELLS,
+    contains_cycle_error, evaluate_expr, materialize_value_to_array, value_range_elements,
+    value_work_units, BTreeMap, EvalContext, Expr, Value, ERR_CALC, ERR_CYCLE, ERR_NAME, ERR_NUM,
+    ERR_VALUE, MAX_SPILL_CELLS,
 };
 
 const MAX_CALLS_DEEP: usize = 32;
@@ -133,7 +134,7 @@ fn capture<'a>(args: &'a [Expr], ctx: &mut EvalContext<'a>) -> Result<Value> {
 }
 
 fn function<'a>(value: Value, arity: usize, ctx: &EvalContext<'a>) -> Result<Rc<Closure<'a>>> {
-    match value {
+    match value.dereference() {
         Value::Lambda(index) => ctx
             .lambdas
             .closures
@@ -141,7 +142,7 @@ fn function<'a>(value: Value, arity: usize, ctx: &EvalContext<'a>) -> Result<Rc<
             .filter(|f| f.params.len() == arity)
             .cloned()
             .ok_or_else(|| Value::error(ERR_VALUE)),
-        Value::Error(_) => Err(value),
+        error @ Value::Error(_) => Err(error),
         _ => Err(Value::error(ERR_VALUE)),
     }
 }
@@ -179,6 +180,9 @@ impl<'a> Closure<'a> {
         if ctx.lambdas.stopped || ctx.truncated {
             return Err(Value::error(ERR_NUM));
         }
+        if contains_cycle_error(&result) {
+            return Err(Value::error(ERR_CYCLE));
+        }
         Ok(result)
     }
 }
@@ -196,9 +200,12 @@ pub(super) fn apply<'a>(
     };
     let mut values = Vec::with_capacity(args.len());
     for expr in args {
-        values.push(
-            (!matches!(expr, Expr::Missing)).then(|| evaluate_expr(expr, sheet, ctx, depth + 1)),
-        );
+        let arg =
+            (!matches!(expr, Expr::Missing)).then(|| evaluate_expr(expr, sheet, ctx, depth + 1));
+        if arg.as_ref().is_some_and(contains_cycle_error) {
+            return Value::error(ERR_CYCLE);
+        }
+        values.push(arg);
     }
     f.invoke(values, sheet, ctx, depth)
         .unwrap_or_else(|error| error)
@@ -219,6 +226,9 @@ fn let_value<'a>(
     for [id, expr] in pairs.as_chunks::<2>().0 {
         let name = binding_name(id, false, ctx)?;
         let value = evaluate_expr(expr, sheet, ctx, depth + 1);
+        if contains_cycle_error(&value) {
+            return Err(Value::error(ERR_CYCLE));
+        }
         if ctx.truncated || ctx.lambdas.stopped {
             return Err(value);
         }
@@ -317,6 +327,9 @@ pub(super) fn evaluate<'a>(
                 .first()
                 .filter(|expr| !matches!(expr, Expr::Missing))
                 .map(|expr| evaluate_expr(expr, sheet, ctx, depth + 1));
+            if seed.as_ref().is_some_and(contains_cycle_error) {
+                return Err(Value::error(ERR_CYCLE));
+            }
             let array = Matrix::new(evaluate_expr(input, sheet, ctx, depth + 1), ctx)?;
             let f = function(evaluate_expr(callback, sheet, ctx, depth + 1), 2, ctx)?;
             let scan = name == "SCAN";
@@ -379,6 +392,9 @@ struct Matrix {
 
 impl Matrix {
     fn new(value: Value, ctx: &mut EvalContext<'_>) -> Result<Self> {
+        if contains_cycle_error(&value) {
+            return Err(Value::error(ERR_CYCLE));
+        }
         let (rows, cols, values, _) = materialize_value_to_array(value, ctx)?;
         if rows == 0 || cols == 0 || rows.checked_mul(cols) != Some(values.len()) {
             return Err(Value::error(ERR_CALC));
