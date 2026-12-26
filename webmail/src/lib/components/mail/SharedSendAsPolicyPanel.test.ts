@@ -49,7 +49,7 @@ describe('Shared mailbox delegation', () => {
 	it('isolates formatted numbers and removes controls, bidi marks and line separators', () => {
 		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
 		vi.spyOn(prototype, 'format', 'get')
-			.mockReturnValue(() => '\u0000\u0085\u061c\u202e1\u2028,\u2029234\u2069');
+			.mockReturnValue(() => '\u0000\u0085\u061c\u202e1\u2028,\u2029234\u2069\u034f');
 		render(Panel, { props: { report } });
 		expect(counts()).toEqual(['1,234', '1,234', '1,234']);
 	});
@@ -229,9 +229,10 @@ describe('Shared send-as styles', () => {
 		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
 		for (const suffix of ['', ':hover', ':active']) {
 			const disabled = '.shared-sendas :global(button.sj-btn[aria-disabled="true"]' + suffix + ')';
-			expect(style(disabled)).toBeUndefined();
+			if (suffix === '') expect(style(disabled)?.cursor).toBe('wait');
+			else expect(style(disabled)).toBeUndefined();
 			expect(style(disabled, normal)).toMatchObject({
-				background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)'
+				background: 'var(--surface-disabled)', borderColor: 'var(--border-active)'
 			});
 			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
@@ -243,7 +244,7 @@ describe('Shared send-as styles', () => {
 			expect(style(selector)).toBeUndefined();
 			expect(style(selector, normal)).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
 			expect(style(selector, forced)).toMatchObject({
-				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+				outline: 'var(--space-0-5) solid Highlight', outlineOffset: 'var(--space-0-5)', boxShadow: 'none'
 			});
 		}
 		for (const selector of ['.shared-sendas', button]) {

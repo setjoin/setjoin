@@ -283,8 +283,9 @@ describe('DKIM panel styles', () => {
 		expect(style('.dkim-state::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		for (const suffix of ['', ':hover', ':active']) {
 			const disabled = '.dkim-rotation :global(button.sj-btn[aria-disabled="true"]' + suffix + ')';
+			if (suffix === '') expect(style(disabled)?.cursor).toBe('wait');
 			expect(style(disabled, normal)?.background).toBe('var(--surface-disabled)');
-			expect(style(disabled, normal)?.borderColor).toBe('var(--border-disabled)');
+			expect(style(disabled, normal)?.borderColor).toBe('var(--border-active)');
 			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}

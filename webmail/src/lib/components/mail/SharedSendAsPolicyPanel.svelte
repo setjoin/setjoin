@@ -103,7 +103,7 @@
 	const view = $derived(snapshot(report));
 	const rows = $derived(view?.rows.map(({ key, count }) => ({
 		key, label: copy[key], hint: copy[`${key}Hint`],
-		value: formatNumber(count || 0).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '')
+		value: formatNumber(count || 0).replace(/[\p{Cc}\p{Cf}\u2028\u2029\u034f]/gu, '')
 	})));
 	const action = $derived(view && typeof onRefresh === 'function' ? { run: onRefresh } : null);
 	let phase = $state<'pending' | 'complete' | 'failed'>();
@@ -230,6 +230,7 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+	.shared-sendas :global(button.sj-btn[aria-disabled='true']) { cursor: wait; }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.shared-sendas :global(button.sj-btn) {
@@ -246,9 +247,8 @@
 		.shared-sendas :global(button.sj-btn[aria-disabled='true']),
 		.shared-sendas :global(button.sj-btn[aria-disabled='true']:hover),
 		.shared-sendas :global(button.sj-btn[aria-disabled='true']:active) {
-			cursor: wait;
 			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
+			border-color: var(--border-active);
 			color: var(--text-secondary);
 		}
 		h2:focus, .shared-sendas :global(button.sj-btn:focus-visible) {
@@ -276,8 +276,8 @@
 			border-color: GrayText;
 		}
 		h2:focus, .shared-sendas :global(button.sj-btn:focus-visible) {
-			outline: 2px solid Highlight;
-			outline-offset: 2px;
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}
 	}

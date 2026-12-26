@@ -209,6 +209,7 @@
 	.ediscovery-hold :global(button.sj-btn:hover:not([aria-disabled='true'])) {
 		border-color: var(--border-active);
 	}
+	.ediscovery-hold :global(button.sj-btn[aria-disabled='true']) { cursor: wait; }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.ediscovery-hold :global(button.sj-btn) {
@@ -221,9 +222,8 @@
 		.ediscovery-hold :global(button.sj-btn[aria-disabled='true']),
 		.ediscovery-hold :global(button.sj-btn[aria-disabled='true']:hover),
 		.ediscovery-hold :global(button.sj-btn[aria-disabled='true']:active) {
-			cursor: wait;
 			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
+			border-color: var(--border-active);
 			color: var(--text-secondary);
 		}
 		h2:focus, .ediscovery-hold :global(button.sj-btn:focus-visible) {

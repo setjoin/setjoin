@@ -281,9 +281,10 @@ describe('Panel styles', () => {
 	it('keeps busy controls distinct even on hover and reserves GrayText for those controls', () => {
 		for (const suffix of ['', ':hover', ':active']) {
 			const disabled = '.ediscovery-hold :global(button.sj-btn[aria-disabled="true"]' + suffix + ')';
-			expect(style(disabled)).toBeUndefined();
+			if (suffix === '') expect(style(disabled)?.cursor).toBe('wait');
+			else expect(style(disabled)).toBeUndefined();
 			expect(style(disabled, normal)?.background).toBe('var(--surface-disabled)');
-			expect(style(disabled, normal)?.borderColor).toBe('var(--border-disabled)');
+			expect(style(disabled, normal)?.borderColor).toBe('var(--border-active)');
 			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}

@@ -307,7 +307,7 @@
 		.dkim-rotation :global(button.sj-btn[aria-disabled='true']:hover),
 		.dkim-rotation :global(button.sj-btn[aria-disabled='true']:active) {
 			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
+			border-color: var(--border-active);
 			color: var(--text-secondary);
 		}
 		h2:focus, .dkim-rotation :global(button.sj-btn:focus-visible) {
