@@ -2061,6 +2061,17 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### Collaboration acceptance evidence (#1122)
+
+`src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
+fixtures only. Frozen submissions, independent signed reviews and withdrawals
+retain coded outcomes and digests. The latest submission per scenario, role and
+locale supersedes earlier records. Changes to version, build, policy, flags,
+artifact digest or expected outcome require a rerun. Expiry starts on the named
+UTC day. Even a reviewed match leaves the product unverified and the pilot closed.
+Live server authorization, signature and artifact verification, persistence,
+UI integration and device checks remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
