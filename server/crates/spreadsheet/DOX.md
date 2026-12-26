@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X10)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -291,8 +291,10 @@ parentheses, unary `+`/`-`, postfix `%` (chainable, dividing by 100), `^`
 (left-associative). Numeric literals must be finite decimal/exponent values;
 text literals use doubled `""` escaping; error literals come from
 `ERROR_LITERALS`; `TRUE`/`FALSE` literals and zero-argument `TRUE()`/`FALSE()`
-are supported. Function calls accept omitted arguments between commas
-(evaluated as empty). Parser and evaluator recursion is bounded to 256
+are supported. Function calls accept omitted arguments between commas.
+X10 retains omission metadata for lambda arguments. The parser uses
+precedence climbing and counts postfix applications in the AST depth.
+Parser and evaluator recursion is bounded to 256
 expression levels, including nested defined-name expansion and iterative
 binary/postfix chains counted while wrapping AST nodes, and AST drops are
 iterative; a formula over the bound or with invalid syntax evaluates to
@@ -313,9 +315,10 @@ as their numeric 1900-system serial.
 An unqualified reference inside a defined name resolves against the sheet of
 the formula using the name (the same deterministic caller-sheet context used
 by dependency extraction), while qualified references keep their sheet target.
-Defined-name recursion is detected internally (never recursing without bound)
+Ordinary defined-name recursion is detected internally
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
-reports the affected cells. Defined-name evaluation is memoized per caller
+reports the affected cells. X10 handles recursive lambda bodies separately.
+Defined-name evaluation is memoized per caller
 sheet and runs under a bounded work budget for each formula cell. Each
 recalculation run enforces per-cell work, materialized-value-element and
 defined-name cache-byte budgets plus overall work and element budgets across all
@@ -336,11 +339,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
+Each output cell holds a scalar `CellValue` such as a finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. C04 handles rectangular results, spills and explicit `@` intersection.
+Scalar coercion of a multi-cell range yields `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -386,8 +389,8 @@ per-function acceptance and semantics not listed here evaluates to `#NAME?`.
 ### Defined-name API
 
 `Workbook::{defined_names, defined_name, set_defined_name,
-remove_defined_name}` expose workbook-scoped defined names; sheet-scoped
-(`localSheetId`) names remain refused. `validate_defined_name` enforces Excel's
+remove_defined_name}` expose workbook-scoped defined names. C05 also supports
+sheet-scoped names. `validate_defined_name` enforces Excel's
 naming shape (1–255 characters; starts with a letter, `_` or `\`; remaining
 letters/digits/`_`/`.`/`\`; not `TRUE`/`FALSE`; not an A1 cell reference;
 XML-safe) and `set_defined_name` validates the formula length, XML safety and
@@ -617,12 +620,10 @@ formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
 coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+`tests/formula_recalc.rs`, `tests/x10_lambda.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -807,6 +808,68 @@ Run the same crate commands listed under Verification.
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
+## Lexical functions and array callbacks (X10, #1138)
+
+`src/eval/lambda.rs` evaluates closures in memory for one formula. The parser
+accepts immediate and chained application such as
+`LAMBDA(x,LAMBDA(y,x+y))(2)(3)`. A closure captures its lexical bindings at
+construction. It can be passed, called by name or returned by another call.
+Returning an unapplied closure to a cell gives `#CALC!`.
+
+- `LET` takes 1–126 name/value pairs and a final expression. It evaluates
+  each value once in order. Bindings are case-insensitive and shadow earlier
+  ones. A defined name starts with a fresh lexical scope on the caller's
+  sheet. Built-in calls retain priority over workbook names.
+- `LAMBDA` takes 0–253 distinct parameters and a body. Both binders use the
+  defined-name validator and reject R1C1 identifiers. A cell reference such
+  as `A1` in a declaration, duplicate parameters and arity errors yield
+  `#VALUE!`. Invalid identifier strings give `#NAME?`. LET reserves `r` and
+  `c`. Parameters permit those index names and reject periods.
+- An explicit empty slot counts toward arity, as in
+  `LAMBDA(x,y,ISOMITTED(y))(1,)`. Only a reference to an omitted parameter
+  yields true. A blank cell, empty string, LET binding or unrelated
+  expression yields false. Too few or too many slots give `#VALUE!`.
+- `BYROW` and `BYCOL` pass a single horizontal or vertical slice and return
+  one column or row respectively. Each callback must produce a scalar,
+  single-cell reference or 1×1 array. The engine unwraps 1×1 arrays, keeps
+  individual error values and rejects empty or larger arrays, multi-cell
+  ranges and closures with `#CALC!` for the whole call. The same rule
+  applies to each output position of `MAKEARRAY`, `MAP` and `SCAN`.
+- `MAKEARRAY` accepts positive integral row and column counts and calls a
+  two-parameter function with one-based row and column indices. Invalid
+  dimensions give `#VALUE!`. `MAP` accepts 1–253 inputs and one parameter
+  per input. Each axis must match or have extent one for broadcasting.
+  Incompatible shapes give `#VALUE!`. Dense range inputs include blanks.
+- `REDUCE` and `SCAN` pass the accumulator and current value in row-major
+  order. With a missing leading slot or the two-argument form, the first
+  item seeds the fold and becomes the first prefix. An explicit seed starts
+  processing at the first item. REDUCE returns the final value, including
+  a rectangular accumulator. SCAN returns all prefixes in the input shape.
+  Empty matrices give `#CALC!`.
+
+`src/recalc.rs` tracks named callees, free names and cell references in
+arguments and bodies. Declaration sites and shadowed locals add no external
+edges. Recursive calls to defined names whose definition is a `LAMBDA` run
+under a call budget. Ordinary name and cell cycles retain C02 reporting.
+Each formula allows 32 simultaneous invocations, 64 expression levels for
+X10 calls and active callback evaluation, 1,024 closures and 65,536 retained
+parameter and capture entries. Exhaustion stops evaluation with `#NUM!`
+even under `IFERROR`. Closure indices avoid recursive ownership. Generated
+matrices check the 65,536-cell C04 ceiling before allocation (`#VALUE!` on
+excess). Calls, scope copies, input reads and output allocation also consume
+C02 work and element budgets. Exhausting those aborts recalculation with
+`Error::LimitExceeded` before committing partial results.
+
+Array outputs use C04 placement, `#SPILL!` diagnostics, recovery and ghost
+invalidation. Formula parsing recognizes `_xlfn.` on calls and `_xlpm.` on
+identifiers and callable parameters. The writer preserves authored spellings
+and adds no compatibility prefixes or Excel metadata parts.
+`cargo test --locked --offline -p setjoin-spreadsheet --test x10_lambda`
+covers the nine functions, recursion, limits, blocking, clean and poisoned
+XLSX caches, incremental A1 and name edits, full recalculation and save/reopen.
+**Native Windows Excel LTSC 2024 parity remains pending**, including the
+error, omission, broadcasting, prefix and dynamic-array round-trip cases.
+
 ## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
 
 C05 adds pure workbook-level table, scope, validation, formatting-priority and
@@ -967,12 +1030,10 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  Array evaluation and function coverage follow C04, C05 and X10 above.
+  Volatile functions, locale/date formatting parity, Excel's General-format
+  text rendering for numbers and complex-currency/accounting rounding remain
+  outside this profile. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

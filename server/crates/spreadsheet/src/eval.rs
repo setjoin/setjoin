@@ -8,10 +8,8 @@
 //! literal cells and formulas with explicit Excel-style coercion and error
 //! propagation rules.
 //!
-//! Dynamic arrays, structured/external/3D references and functions outside the
-//! small built-in set in this module are outside the C02 profile: unsupported
-//! references are refused by the C01 scanner/reader and an unknown function
-//! evaluates to `#NAME?`.
+//! C04 adds spill evaluation, C05 structured references and X10 lexical
+//! closures and array callbacks. Unknown functions evaluate to `#NAME?`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -29,6 +27,8 @@ use crate::table::{
     StructuredRef,
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
+
+mod lambda;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -141,6 +141,11 @@ pub(crate) enum Expr {
         name: String,
         args: Vec<Expr>,
     },
+    /// Postfix application of an expression, including a returned closure.
+    Invoke {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
 }
 
 impl Drop for Expr {
@@ -166,6 +171,10 @@ fn detach_expr_children(expr: &mut Expr, stack: &mut Vec<Expr>) {
             stack.push(std::mem::replace(right.as_mut(), Expr::Missing));
         }
         Expr::Call { args, .. } => stack.append(args),
+        Expr::Invoke { callee, args } => {
+            stack.push(std::mem::replace(callee.as_mut(), Expr::Missing));
+            stack.append(args);
+        }
         Expr::Array { values, .. } => stack.append(values),
         Expr::Number(_)
         | Expr::Text(_)
@@ -192,7 +201,7 @@ pub(crate) fn parse_formula(text: &str) -> std::result::Result<Expr, String> {
     if parser.pos >= parser.formula.len() {
         return Err("formula must not be empty".to_owned());
     }
-    let expr = parser.parse_comparison()?;
+    let expr = parser.parse_binary(1)?;
     parser.skip_whitespace();
     if parser.pos != parser.formula.len() {
         return Err(format!(
@@ -223,7 +232,10 @@ fn expr_depth(expr: &Expr) -> usize {
                 stack.push((left, depth + 1));
                 stack.push((right, depth + 1));
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { args, .. } | Expr::Invoke { args, .. } => {
+                if let Expr::Invoke { callee, .. } = node {
+                    stack.push((callee, depth + 1));
+                }
                 for arg in args {
                     stack.push((arg, depth + 1));
                 }
@@ -282,133 +294,39 @@ impl<'a> Parser<'a> {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn parse_comparison(&mut self) -> std::result::Result<Expr, String> {
-        let mut left = self.parse_concat()?;
-        let mut wraps = 0usize;
+    // Precedence climbing avoids retaining a frame for every unused
+    // precedence level at every nested call. All binary operators here
+    // are left-associative.
+    fn parse_binary(&mut self, minimum: u8) -> std::result::Result<Expr, String> {
+        let mut left = self.parse_unary()?;
+        let mut wraps = 0;
         loop {
             self.skip_whitespace();
             let rest = &self.formula[self.pos..];
-            let (op, length) = if rest.starts_with("<>") {
-                (BinaryOp::Ne, 2)
-            } else if rest.starts_with("<=") {
-                (BinaryOp::Le, 2)
-            } else if rest.starts_with(">=") {
-                (BinaryOp::Ge, 2)
-            } else if rest.starts_with('=') {
-                (BinaryOp::Eq, 1)
-            } else if rest.starts_with('<') {
-                (BinaryOp::Lt, 1)
-            } else if rest.starts_with('>') {
-                (BinaryOp::Gt, 1)
-            } else {
-                break;
+            let (op, precedence, length) = match rest.as_bytes() {
+                [b'<', b'>', ..] => (BinaryOp::Ne, 1, 2),
+                [b'<', b'=', ..] => (BinaryOp::Le, 1, 2),
+                [b'>', b'=', ..] => (BinaryOp::Ge, 1, 2),
+                [b'=', ..] => (BinaryOp::Eq, 1, 1),
+                [b'<', ..] => (BinaryOp::Lt, 1, 1),
+                [b'>', ..] => (BinaryOp::Gt, 1, 1),
+                [b'&', ..] => (BinaryOp::Concat, 2, 1),
+                [b'+', ..] => (BinaryOp::Add, 3, 1),
+                [b'-', ..] => (BinaryOp::Sub, 3, 1),
+                [b'*', ..] => (BinaryOp::Mul, 4, 1),
+                [b'/', ..] => (BinaryOp::Div, 4, 1),
+                [b'^', ..] => (BinaryOp::Power, 5, 1),
+                _ => break,
             };
+            if precedence < minimum {
+                break;
+            }
             self.pos += length;
             self.enter()?;
             wraps += 1;
-            let right = self.parse_concat()?;
+            let right = self.parse_binary(precedence + 1)?;
             left = Expr::Binary {
                 op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        for _ in 0..wraps {
-            self.leave();
-        }
-        Ok(left)
-    }
-
-    fn parse_concat(&mut self) -> std::result::Result<Expr, String> {
-        let mut left = self.parse_additive()?;
-        let mut wraps = 0usize;
-        loop {
-            self.skip_whitespace();
-            if self.peek() != Some('&') {
-                break;
-            }
-            self.pos += 1;
-            self.enter()?;
-            wraps += 1;
-            let right = self.parse_additive()?;
-            left = Expr::Binary {
-                op: BinaryOp::Concat,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        for _ in 0..wraps {
-            self.leave();
-        }
-        Ok(left)
-    }
-
-    fn parse_additive(&mut self) -> std::result::Result<Expr, String> {
-        let mut left = self.parse_multiplicative()?;
-        let mut wraps = 0usize;
-        loop {
-            self.skip_whitespace();
-            let op = match self.peek() {
-                Some('+') => BinaryOp::Add,
-                Some('-') => BinaryOp::Sub,
-                _ => break,
-            };
-            self.pos += 1;
-            self.enter()?;
-            wraps += 1;
-            let right = self.parse_multiplicative()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        for _ in 0..wraps {
-            self.leave();
-        }
-        Ok(left)
-    }
-
-    fn parse_multiplicative(&mut self) -> std::result::Result<Expr, String> {
-        let mut left = self.parse_power()?;
-        let mut wraps = 0usize;
-        loop {
-            self.skip_whitespace();
-            let op = match self.peek() {
-                Some('*') => BinaryOp::Mul,
-                Some('/') => BinaryOp::Div,
-                _ => break,
-            };
-            self.pos += 1;
-            self.enter()?;
-            wraps += 1;
-            let right = self.parse_power()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        for _ in 0..wraps {
-            self.leave();
-        }
-        Ok(left)
-    }
-
-    fn parse_power(&mut self) -> std::result::Result<Expr, String> {
-        let mut left = self.parse_unary()?;
-        let mut wraps = 0usize;
-        loop {
-            self.skip_whitespace();
-            if self.peek() != Some('^') {
-                break;
-            }
-            self.pos += 1;
-            self.enter()?;
-            wraps += 1;
-            let right = self.parse_unary()?;
-            left = Expr::Binary {
-                op: BinaryOp::Power,
                 left: Box::new(left),
                 right: Box::new(right),
             };
@@ -450,13 +368,20 @@ impl<'a> Parser<'a> {
         let mut wraps = 0usize;
         loop {
             self.skip_whitespace();
-            if self.peek() != Some('%') {
+            let Some(operator @ ('%' | '(')) = self.peek() else {
                 break;
-            }
+            };
             self.pos += 1;
             self.enter()?;
             wraps += 1;
-            value = Expr::Percent(Box::new(value));
+            value = if operator == '%' {
+                Expr::Percent(Box::new(value))
+            } else {
+                Expr::Invoke {
+                    callee: Box::new(value),
+                    args: self.parse_arguments()?,
+                }
+            };
         }
         for _ in 0..wraps {
             self.leave();
@@ -479,7 +404,7 @@ impl<'a> Parser<'a> {
         match character {
             '(' => {
                 self.pos += 1;
-                let inner = self.parse_comparison()?;
+                let inner = self.parse_binary(1)?;
                 self.skip_whitespace();
                 if self.peek() != Some(')') {
                     return Err("missing closing parenthesis".to_owned());
@@ -540,9 +465,12 @@ impl<'a> Parser<'a> {
                     return self.parse_reference_shape(Some(sheet));
                 }
                 if self.formula.as_bytes().get(run_end) == Some(&b'(') {
-                    let name = self.formula[self.pos..run_end].to_owned();
+                    let name = lambda::identifier(&self.formula[self.pos..run_end], true);
                     self.pos = run_end + 1;
-                    return self.parse_call(name);
+                    return Ok(Expr::Call {
+                        name,
+                        args: self.parse_arguments()?,
+                    });
                 }
                 if self.formula.as_bytes().get(run_end) == Some(&b'[') {
                     let table_name = self.formula[self.pos..run_end].to_owned();
@@ -647,19 +575,19 @@ impl<'a> Parser<'a> {
         Ok(Expr::Number(number))
     }
 
-    fn parse_call(&mut self, name: String) -> std::result::Result<Expr, String> {
+    fn parse_arguments(&mut self) -> std::result::Result<Vec<Expr>, String> {
         let mut args = Vec::new();
         self.skip_whitespace();
         if self.peek() == Some(')') {
             self.pos += 1;
-            return Ok(Expr::Call { name, args });
+            return Ok(args);
         }
         loop {
             self.skip_whitespace();
             match self.peek() {
                 Some(',') | Some(')') => args.push(Expr::Missing),
                 None => return Err("unterminated function call".to_owned()),
-                _ => args.push(self.parse_comparison()?),
+                _ => args.push(self.parse_binary(1)?),
             }
             self.skip_whitespace();
             match self.peek() {
@@ -673,7 +601,7 @@ impl<'a> Parser<'a> {
                 _ => return Err("expected ',' or ')' in function call".to_owned()),
             }
         }
-        Ok(Expr::Call { name, args })
+        Ok(args)
     }
 
     fn parse_reference_or_name(&mut self, run_end: usize) -> std::result::Result<Expr, String> {
@@ -701,7 +629,7 @@ impl<'a> Parser<'a> {
                 },
             }));
         }
-        let identifier = self.formula[start..run_end].to_owned();
+        let identifier = lambda::identifier(&self.formula[start..run_end], false);
         self.pos = run_end;
         Ok(Expr::Name(identifier))
     }
@@ -866,6 +794,8 @@ pub(crate) struct RangeOrigin {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Value {
     Empty,
+    /// Index into the current evaluation's closure arena. Never serialized.
+    Lambda(usize),
     Number(f64),
     Text(String),
     Bool(bool),
@@ -966,7 +896,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Lambda(_) | Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -980,7 +910,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Lambda(_) | Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -994,7 +924,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Lambda(_) | Self::Reference(_) => Err(ERR_VALUE.to_owned()),
         }
     }
 }
@@ -1063,6 +993,7 @@ fn coerce_empty_for_comparison(value: Value, other: &Value) -> Value {
         | Value::Range(_)
         | Value::RangeRef { .. }
         | Value::Array { .. }
+        | Value::Lambda(_)
         | Value::Reference(_) => value,
     }
 }
@@ -1075,7 +1006,7 @@ fn type_rank(value: &Value) -> std::result::Result<u8, String> {
         Value::Empty => Ok(0),
         Value::Error(literal) => Err(literal.clone()),
         Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } => Err(ERR_VALUE.to_owned()),
-        Value::Reference(_) => Err(ERR_VALUE.to_owned()),
+        Value::Lambda(_) | Value::Reference(_) => Err(ERR_VALUE.to_owned()),
     }
 }
 
@@ -1185,6 +1116,7 @@ impl EvalBudget {
 }
 
 struct EvalContext<'a> {
+    lambdas: lambda::State<'a>,
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
@@ -1255,7 +1187,7 @@ fn value_work_units(value: &Value) -> usize {
             total.saturating_add(value_work_units(item))
         }),
         Value::Reference(inner) => 1usize.saturating_add(value_work_units(inner)),
-        Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
+        Value::Lambda(_) | Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
     }
 }
 
@@ -1284,17 +1216,20 @@ fn value_cache_bytes(value: &Value) -> usize {
             total.saturating_add(value_cache_bytes(item))
         }),
         Value::Reference(inner) => overhead.saturating_add(value_cache_bytes(inner)),
-        Value::Empty | Value::Number(_) | Value::Bool(_) => overhead,
+        Value::Lambda(_) | Value::Empty | Value::Number(_) | Value::Bool(_) => overhead,
     }
 }
 
 /// Evaluate an AST in the context of `sheet_index`.
-fn evaluate_expr(
-    expr: &Expr,
+fn evaluate_expr<'a>(
+    expr: &'a Expr,
     sheet_index: usize,
-    ctx: &mut EvalContext<'_>,
+    ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Value {
+    if ctx.lambdas.exhausted(depth) {
+        return Value::error(ERR_NUM);
+    }
     if ctx.truncated {
         return Value::error(ERR_VALUE);
     }
@@ -1333,6 +1268,9 @@ fn evaluate_expr(
                 }
                 if !ctx.charge_range_elements(1) {
                     return Value::error(ERR_VALUE);
+                }
+                if is_array_like(&value) || matches!(value, Value::Lambda(_)) {
+                    return Value::error(ERR_CALC);
                 }
                 evaluated.push(value.dereference());
             }
@@ -1427,8 +1365,17 @@ fn evaluate_expr(
             evaluate_binary_or_array(*op, left, right, ctx)
         }
         Expr::Call { name, args } => evaluate_call(name, args, sheet_index, ctx, depth),
+        Expr::Invoke { callee, args } => {
+            if !ctx.lambdas.enter(depth) {
+                return Value::error(ERR_NUM);
+            }
+            let function = evaluate_expr(callee, sheet_index, ctx, depth + 1);
+            lambda::apply(function, args, sheet_index, ctx, depth)
+        }
     };
-    if ctx.truncated {
+    if ctx.lambdas.exhausted(depth) {
+        Value::error(ERR_NUM)
+    } else if ctx.truncated {
         Value::error(ERR_VALUE)
     } else {
         value
@@ -1544,7 +1491,13 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContex
 }
 
 fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, depth: usize) -> Value {
+    if !ctx.charge_text(name) {
+        return Value::error(ERR_VALUE);
+    }
     let folded = name.to_lowercase();
+    if let Some(value) = lambda::lookup(&folded, ctx) {
+        return value;
+    }
     let key = (sheet_index, folded.clone());
     if let Some((cost, elements)) = ctx
         .name_cache
@@ -1577,7 +1530,10 @@ fn evaluate_name(name: &str, sheet_index: usize, ctx: &mut EvalContext<'_>, dept
     };
     let hits_before = ctx.cycle_hits;
     ctx.name_stack.push(resolved_scope);
+    // Workbook definitions have their own lexical root, even on a cache miss.
+    let caller = std::mem::take(&mut ctx.lambdas.scope);
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
+    ctx.lambdas.scope = caller;
     ctx.name_stack.pop();
     if !ctx.truncated && ctx.cycle_hits == hits_before && !contains_cycle_error(&value) {
         // Cloning a range or text-heavy value into the cache materializes
@@ -2206,18 +2162,90 @@ fn read_cell_value(
     Value::from_cell_value(&cell.value)
 }
 
-fn evaluate_call(
+/// Keep ordinary function calls independent of similarly spelled workbook
+/// names. The graph and evaluator must make the same resolution decision.
+pub(crate) fn is_builtin(upper: &str) -> bool {
+    matches!(
+        upper,
+        "SUM"
+            | "PRODUCT"
+            | "AVERAGE"
+            | "MIN"
+            | "MAX"
+            | "COUNT"
+            | "COUNTA"
+            | "SUBTOTAL"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "ABS"
+            | "INT"
+            | "SQRT"
+            | "LOG10"
+            | "LN"
+            | "POWER"
+            | "MOD"
+            | "ROUND"
+            | "CONCAT"
+            | "CONCATENATE"
+            | "LEN"
+            | "UPPER"
+            | "LOWER"
+            | "TRIM"
+            | "LEFT"
+            | "RIGHT"
+            | "MID"
+            | "VALUE"
+            | "TRUE"
+            | "FALSE"
+            | "IF"
+            | "IFERROR"
+            | "IFNA"
+            | "ISERROR"
+            | "ISNA"
+            | "ISBLANK"
+            | "LET"
+            | "LAMBDA"
+            | "ISOMITTED"
+            | "BYCOL"
+            | "BYROW"
+            | "MAKEARRAY"
+            | "MAP"
+            | "REDUCE"
+            | "SCAN"
+    )
+}
+
+fn evaluate_call<'a>(
     name: &str,
-    args: &[Expr],
+    args: &'a [Expr],
     sheet_index: usize,
-    ctx: &mut EvalContext<'_>,
+    ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Value {
     if ctx.truncated {
         return Value::error(ERR_VALUE);
     }
+    if !ctx.charge_text(name) {
+        return Value::error(ERR_VALUE);
+    }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        "LET" | "LAMBDA" | "ISOMITTED" | "BYCOL" | "BYROW" | "MAKEARRAY" | "MAP" | "REDUCE"
+        | "SCAN" => {
+            if !ctx.lambdas.enter(depth) {
+                return Value::error(ERR_NUM);
+            }
+            return lambda::evaluate(&upper, args, sheet_index, ctx, depth)
+                .unwrap_or_else(|error| error);
+        }
+        _ if !is_builtin(&upper) && lambda::is_bound(name, sheet_index, ctx) => {
+            if !ctx.lambdas.enter(depth) {
+                return Value::error(ERR_NUM);
+            }
+            let function = evaluate_name(name, sheet_index, ctx, depth);
+            return lambda::apply(function, args, sheet_index, ctx, depth);
+        }
         "IF" => {
             if args.len() != 2 && args.len() != 3 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
@@ -2247,7 +2275,7 @@ fn evaluate_call(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            return value.scalar().unwrap_or_else(Value::Error);
+            return value.dereference();
         }
         "IFERROR" | "IFNA" => {
             if args.len() != 2 {
@@ -2280,7 +2308,7 @@ fn evaluate_call(
             if ctx.truncated {
                 return Value::error(ERR_VALUE);
             }
-            return fallback.scalar().unwrap_or_else(Value::Error);
+            return fallback.dereference();
         }
         "SUBTOTAL" => {
             if args.len() < 2 {
@@ -2410,10 +2438,10 @@ fn evaluate_call(
 /// Arguments of a malformed-arity call are still evaluated in order so a
 /// cycle or missing formula-cell result cannot be hidden behind the arity
 /// error and masked by an outer error handler.
-fn malformed_arity_error(
-    args: &[Expr],
+fn malformed_arity_error<'a>(
+    args: &'a [Expr],
     sheet_index: usize,
-    ctx: &mut EvalContext<'_>,
+    ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Value {
     for argument in args {
@@ -2856,6 +2884,7 @@ fn collect_reference_number(
     apply: &mut impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
 ) -> std::result::Result<(), Value> {
     match item {
+        Value::Lambda(_) => Err(Value::error(ERR_CALC)),
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Number(number) => apply(state, number),
         Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
@@ -2894,6 +2923,7 @@ fn collect_reference_plain_number(
     output: &mut Vec<f64>,
 ) -> std::result::Result<(), Value> {
     match item {
+        Value::Lambda(_) => Err(Value::error(ERR_CALC)),
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Number(number) => {
             output.push(number);
@@ -2918,6 +2948,7 @@ fn count_numbers(value: Value) -> std::result::Result<usize, Value> {
             .count()),
         Value::Reference(inner) => Ok(usize::from(matches!(*inner, Value::Number(_)))),
         Value::Error(literal) => Err(Value::Error(literal)),
+        Value::Lambda(_) => Err(Value::error(ERR_CALC)),
         Value::Number(_) => Ok(1),
         Value::Text(ref text) if parse_number_text(text).is_some() => Ok(1),
         Value::Bool(_) => Ok(1),
@@ -2982,6 +3013,7 @@ fn collect_reference_boolean(
     output: &mut Vec<bool>,
 ) -> std::result::Result<(), Value> {
     match item {
+        Value::Lambda(_) => Err(Value::error(ERR_CALC)),
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Bool(flag) => {
             output.push(flag);
@@ -3043,6 +3075,7 @@ fn append_within_text_limit(output: &mut String, units: &mut usize, text: &str) 
 /// arrays are outside the C02 profile; an empty reference result becomes 0.
 pub(crate) fn finalize_value(value: Value) -> CellValue {
     match value {
+        Value::Lambda(_) => CellValue::Error(ERR_CALC.to_owned()),
         Value::Empty => CellValue::Number(0.0),
         Value::Number(number) => {
             if number.is_finite() {
@@ -3101,6 +3134,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
     let empty_spills = BTreeMap::new();
     let empty_blocked = BTreeMap::new();
     let mut ctx = EvalContext {
+        lambdas: lambda::State::default(),
         workbook,
         names,
         overlay,
@@ -3136,6 +3170,7 @@ pub(crate) fn evaluate_for_spill_with_budget(
     let sheet_index = location.sheet_index;
     let anchor = location.address;
     let mut ctx = EvalContext {
+        lambdas: lambda::State::default(),
         workbook,
         names,
         overlay,
@@ -3362,6 +3397,7 @@ pub(crate) fn evaluate_formula_text(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        lambdas: lambda::State::default(),
         workbook: wb,
         names: &names,
         overlay: &overlay,
@@ -3411,6 +3447,7 @@ pub(crate) fn evaluate_list_source(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        lambdas: lambda::State::default(),
         workbook: wb,
         names: &names,
         overlay: &overlay,

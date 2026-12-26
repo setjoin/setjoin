@@ -449,19 +449,10 @@ impl NameInterner {
 }
 
 impl Collected {
-    fn record_cycle(&mut self, stack_index: usize) {
-        self.name_cycle = true;
-        self.min_cycle_stack = Some(match self.min_cycle_stack {
-            Some(current) => current.min(stack_index),
-            None => stack_index,
-        });
-    }
-
     fn merge_cycle(&mut self, index: Option<usize>) {
         let Some(index) = index else {
             return;
         };
-        self.name_cycle = true;
         self.min_cycle_stack = Some(match self.min_cycle_stack {
             Some(current) => current.min(index),
             None => index,
@@ -532,6 +523,10 @@ fn charge_expression_ast(expression: &Expr, collector: &mut Collector) -> Result
                     stack.push(argument);
                 }
             }
+            Expr::Invoke { callee, args } => {
+                stack.push(callee);
+                stack.extend(args);
+            }
             Expr::Array { values, .. } => {
                 for value in values {
                     stack.push(value);
@@ -561,6 +556,7 @@ struct LocalTaintedExpansion {
 }
 
 struct ExpansionContext<'a> {
+    locals: Vec<String>,
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     expansions: &'a mut BTreeMap<(usize, u32), Rc<NameExpansion>>,
@@ -770,7 +766,41 @@ impl ExpansionContext<'_> {
                 self.collect_expression(left, context_sheet, depth + 1, output)?;
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { name, args }
+                if name.eq_ignore_ascii_case("LET") || name.eq_ignore_ascii_case("LAMBDA") =>
+            {
+                let base = self.locals.len();
+                if let Some((body, bindings)) = args.split_last() {
+                    let stride = if name.eq_ignore_ascii_case("LET") {
+                        2
+                    } else {
+                        1
+                    };
+                    for binding in bindings.chunks_exact(stride) {
+                        self.collector.charge(1)?;
+                        if let Some(value) = binding.get(1) {
+                            self.collect_expression(value, context_sheet, depth + 1, output)?;
+                        }
+                        if let Expr::Name(local) = &binding[0] {
+                            self.locals.push(local.to_lowercase());
+                        }
+                    }
+                    self.collect_expression(body, context_sheet, depth + 1, output)?;
+                }
+                self.locals.truncate(base);
+                Ok(())
+            }
+            // ISOMITTED inspects the parameter slot, never an external value.
+            Expr::Call { name, .. } if name.eq_ignore_ascii_case("ISOMITTED") => Ok(()),
+            Expr::Call { args, .. } | Expr::Invoke { args, .. } => {
+                if let Expr::Invoke { callee, .. } = expression {
+                    self.collect_expression(callee, context_sheet, depth + 1, output)?;
+                } else if let Expr::Call { name, .. } = expression {
+                    // Keep unresolved callees in the reverse index for later name edits.
+                    if !crate::eval::is_builtin(&name.to_ascii_uppercase()) {
+                        self.collect_name(name, context_sheet, depth, output)?;
+                    }
+                }
                 for argument in args {
                     self.collect_expression(argument, context_sheet, depth + 1, output)?;
                 }
@@ -790,7 +820,10 @@ impl ExpansionContext<'_> {
         output: &mut Collected,
     ) -> Result<()> {
         let folded = name.to_lowercase();
-        self.collector.charge(1)?;
+        self.collector.charge(1 + self.locals.len())?;
+        if self.locals.contains(&folded) {
+            return Ok(());
+        }
         let name_id = self.interner.intern(&folded, self.collector)?;
         output.used_names.insert(name_id);
         let names = self.names;
@@ -801,7 +834,14 @@ impl ExpansionContext<'_> {
             return Ok(());
         };
         if let Some(stack_index) = self.name_stack.iter().position(|entry| *entry == name_id) {
-            output.record_cycle(stack_index);
+            // A recursive closure is already constructed when its body runs.
+            // Still taint partial mutual expansions so they cannot be reused
+            // without the caller's transitive dependencies.
+            output.merge_cycle(Some(stack_index));
+            if !matches!(definition, Some(Expr::Call { name, .. }) if name.eq_ignore_ascii_case("LAMBDA"))
+            {
+                output.name_cycle = true;
+            }
             return Ok(());
         }
         let Some(program) = definition else {
@@ -865,7 +905,9 @@ impl ExpansionContext<'_> {
             self.name_stack.push(name_id);
             let mut collected = Collected::default();
             let program_base = depth + 1;
+            let caller = std::mem::take(&mut self.locals);
             self.collect_expression(program, context_sheet, program_base, &mut collected)?;
+            self.locals = caller;
             self.name_stack.pop();
             let relative_max_depth = collected.max_depth.saturating_sub(program_base);
             let combined_depth_exceeded =
@@ -1021,6 +1063,7 @@ impl DependencyGraph {
         let mut reverse_entries = 0usize;
         {
             let mut context = ExpansionContext {
+                locals: Vec::new(),
                 workbook,
                 names: &names,
                 expansions: &mut expansions,
@@ -1407,6 +1450,7 @@ impl DependencyGraph {
         let interner = &mut self.interner;
         let mut collector = Collector::new();
         let mut context = ExpansionContext {
+            locals: Vec::new(),
             workbook,
             names,
             expansions,
