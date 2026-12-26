@@ -93,6 +93,7 @@ mod slide;
 mod slideshow;
 mod transition;
 mod transition_render;
+pub mod zoom;
 
 #[cfg(test)]
 mod proptest_test;

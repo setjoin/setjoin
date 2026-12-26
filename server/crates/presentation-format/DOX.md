@@ -270,6 +270,38 @@ read-only in the PPTX slice and are supplied by the caller.
   second display blanks the old and new destinations in order before
   rebinding.
 
+## Zoom and nonlinear navigation (#1105)
+
+`src/zoom/` implements D11 in memory. **Zoom navigation is excluded from
+the slide-transition catalog.** A host supplies `SummaryZoom` tiles and
+`ZoomLink` settings, one `ZoomNavigator` per show and the current
+`PresentationSnapshot::sections` alongside its `SlideshowController`.
+Summary and slide links use `SlideId`. Section links use the exact
+`p14:section/@id` and follow visible members in current display order.
+Anonymous sections keep their place in the partition without becoming
+link targets. A summary projection preserves authored tile order and
+reports a typed error in place of each broken destination. Selection
+resolves the identity again against the live deck.
+
+- With `return_to_zoom`, Next returns after the destination slide or the
+  final visible member of a section. Back pops one level and exits fullscreen
+  at the root. Left/PageUp act as Back inside Zoom. Escape exits the show
+  and restores focus. A successful one-way jump or Home/End clears the
+  stack. A self-jump leaves it unchanged.
+- Missing or hidden destinations and return slides, ambiguous identities,
+  inconsistent partitions and stale current slides fail without changing
+  the slide or stack. Limits are 32 return levels, 1,000 each of slides,
+  sections and summary tiles, and 256 bytes per section ID.
+- Projections and return frames contain identities and diagnostics only.
+  The existing controller routes output. Only `audience_frames` go to
+  audience displays. Speaker notes stay in the private presenter path.
+
+`tests/zoom_d11.rs` covers synthetic keyboard and explicit navigation,
+reordering, broken links, limits and display isolation. Route Next through
+`advance` or `handle_key`. The controller's independent timer and manual-click
+paths do not process Zoom returns. PPTX Zoom persistence, visual rendering,
+host wiring and native PowerPoint LTSC 2024 comparison remain unverified.
+
 ## Slide transitions, sound, timing and unknown preservation (#1104)
 
 `src/transition.rs` adds the pure D05 per-slide transition slice (`SlideTransition`,
