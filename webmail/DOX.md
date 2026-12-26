@@ -910,6 +910,18 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
 
+#### Contact presence and DND (G08, #1176)
+
+`src/lib/collab/presenceDndControl.ts` is a default-OFF, pure Stage 0 model
+with synthetic tests only. It omits cross-tenant, external, federated and
+ungranted views. Local grants expose presence or just free/busy, without
+meeting details or location. A disconnected or stale session (120 seconds
+in the fixture) yields unknown. Manual DND counts as busy and takes priority
+on a live session. Cancellation or expiry restores current calendar and
+device state. Live server authorization and calendar integration, UI,
+multi-device checks and approved isolated comparisons with Skype for Business
+and Teams remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
