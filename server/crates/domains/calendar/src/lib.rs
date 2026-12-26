@@ -17,6 +17,7 @@ pub mod imip;
 pub mod org_freebusy;
 pub mod room_policy;
 pub mod sql;
+pub mod vcard_merge;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
