@@ -16,6 +16,7 @@ pub mod capture;
 pub mod ink;
 pub mod onenote_import;
 pub mod outlook_import;
+pub mod page_merge;
 #[cfg(test)]
 mod proptest_test;
 pub mod recovery;

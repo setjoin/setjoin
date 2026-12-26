@@ -1725,6 +1725,8 @@ const zh: Record<string, string> = {
   "shell.page.settings_templates": "模板",
   "shell.page.admin_mam_device_details": "MAM 设备详情",
   "shell.page.admin_exchange_migration": "Exchange 迁移",
+  "shell.page.drive_versions": "云盘版本图",
+  "shell.page.notes_imports": "便签导入",
   "shell.page.admin_server_updates": "服务器更新",
   "shell.page.admin_identity_audit": "身份审计",
   "shell.page.admin_identity_conflicts": "身份冲突",

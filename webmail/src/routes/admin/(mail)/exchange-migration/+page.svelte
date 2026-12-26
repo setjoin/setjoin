@@ -7,6 +7,8 @@
 	import { mailJson, verifyReceipt } from '$lib/admin/mailReceipts';
 	import { classifyAdminUnavailable, getUnavailableStatus } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
+	import ExchangeAbpReceivePanel from '$lib/components/admin/ExchangeAbpReceivePanel.svelte';
+	import ExchangeCutoverShadowPanel, { type MigrationSnapshot } from '$lib/components/admin/ExchangeCutoverShadowPanel.svelte';
 	import ExchangeSeParityDashboard from '$lib/components/admin/ExchangeSeParityDashboard.svelte';
 	import SendConnectorEditor from '$lib/components/admin/SendConnectorEditor.svelte';
 	import MigrationBatchConsole from '$lib/components/migration/MigrationBatchConsole.svelte';
@@ -19,18 +21,27 @@
 	const copy = {
 		en: {
 			readiness: 'Readiness', connector: 'Send connector', batches: 'Migration batches',
+			cutover: 'Cutover & Shadow', abp: 'ABP & Connectors',
+			cutoverPreview: 'Read-only preview. Live migration data is unavailable. The assessment phase is a placeholder.',
+			abpPreview: 'Read-only preview. No mailbox is selected. Live policy, connector and quota data is unavailable.',
 			drafts: 'Version rules are drafts only. They are discarded when you leave this page.',
 			defaults: 'Live connector settings are unavailable. The form shows read-only defaults.',
 			unavailable: 'Batch status and actions are unavailable here.'
 		},
 		zh: {
 			readiness: '就绪评估', connector: '发送连接器', batches: '迁移批次',
+			cutover: '切换与影子同步', abp: 'ABP 与连接器',
+			cutoverPreview: '只读预览。无法获取实时迁移数据。“评估”仅为占位阶段。',
+			abpPreview: '只读预览。尚未选择邮箱，无法获取当前策略、连接器和配额数据。',
 			drafts: '版本规则仅为草稿，离开此页面后将丢弃。',
 			defaults: '无法获取当前连接器设置。表单仅显示只读的默认值。',
 			unavailable: '此处无法查看批次状态或执行批次操作。'
 		},
 		de: {
 			readiness: 'Bereitschaft', connector: 'Sendeconnector', batches: 'Migrationsbatches',
+			cutover: 'Umschaltung und Schattenbetrieb', abp: 'ABP und Connectors',
+			cutoverPreview: 'Schreibgeschützte Vorschau. Aktuelle Migrationsdaten sind nicht verfügbar. Die Phase „Bewertung“ ist ein Platzhalter.',
+			abpPreview: 'Schreibgeschützte Vorschau. Kein Postfach ausgewählt. Aktuelle Daten zu Richtlinien, Connectors und Kontingenten sind nicht verfügbar.',
 			drafts: 'Versionsregeln sind Entwürfe. Beim Verlassen dieser Seite werden sie verworfen.',
 			defaults: 'Die aktuellen Connectoreinstellungen sind nicht verfügbar. Das Formular zeigt schreibgeschützte Standardwerte.',
 			unavailable: 'Batchstatus und Aktionen sind hier nicht verfügbar.'
@@ -39,7 +50,12 @@
 	const labels = $derived(copy[$locale]);
 	const title = $derived(t('shell.page.admin_exchange_migration'));
 	const uid = $props.id();
-	const sections = ['readiness', 'connector', 'batches'] as const;
+	const sections = ['readiness', 'connector', 'batches', 'cutover', 'abp'] as const;
+	// The registry provides no run evidence. Invalid counts render as unknown, including loss.
+	const unavailableRun: MigrationSnapshot = {
+		runId: '', phase: 'Assessment', authorityEpoch: Number.NaN,
+		writeFences: {}, reconciliation: [], unexplainedLoss: Number.NaN
+	};
 	type Section = typeof sections[number];
 	type View =
 		| { status: 'loading' | 'denied' }
@@ -112,7 +128,7 @@
 	}
 </script>
 
-<div class="migration">
+<div class="migration" lang={$locale}>
 	<h1>{title}</h1>
 	{#if $authInitializing || ($authenticated && !$sessionResolved) || view.status === 'loading'}
 		<ListSkeleton rows={3} label={t('loading.admin')} />
@@ -157,6 +173,14 @@
 					<div lang="en"><MigrationBatchConsole batches={[]} readOnly error={labels.unavailable} /></div>
 					<a href="/admin/migration">{t('admin.migration.subtitle')}</a>
 				</div>
+				<div role="tabpanel" id="{uid}-cutover-panel" aria-labelledby="{uid}-cutover" hidden={active !== 'cutover'} tabindex="0">
+					<p>{labels.cutoverPreview}</p>
+					<ExchangeCutoverShadowPanel snapshot={unavailableRun} />
+				</div>
+				<div role="tabpanel" id="{uid}-abp-panel" aria-labelledby="{uid}-abp" hidden={active !== 'abp'} tabindex="0">
+					<p>{labels.abpPreview}</p>
+					<ExchangeAbpReceivePanel />
+				</div>
 			{/if}
 		{/key}
 	{/if}
@@ -195,7 +219,7 @@
 		color: var(--text-accent);
 		font-weight: var(--weight-semibold);
 	}
-	:is(button, summary, a):focus-visible { outline: none; box-shadow: var(--focus-ring); }
+	:is(button, summary, a, [role="tabpanel"]):focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		button, summary, a { min-height: var(--touch-target-min); }
@@ -205,6 +229,6 @@
 	@media (forced-colors: active) {
 		.tabs { border-color: ButtonBorder; }
 		button[aria-selected="true"] { border-bottom-color: Highlight; }
-		:is(button, summary, a):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+		:is(button, summary, a, [role="tabpanel"]):focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}
 </style>
