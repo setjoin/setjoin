@@ -29,6 +29,7 @@
 	const owner = $derived(allowed
 		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision } : null);
 	let revoked = $state(false);
+	const showPanel = $derived(!!owner && !revoked);
 
 	// A login can end before discovery updates. Retire its listener with this owner.
 	$effect.pre(() => {
@@ -43,11 +44,15 @@
 
 <div class="oof-schedule">
 	<h1 class="sr-only">{text.title}</h1>
+	<p role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+		{#if !$sessionResolved}{t('common.loading')}{/if}
+	</p>
+	<p role="alert" aria-atomic="true">{#if $sessionResolved && !showPanel}{text.denied}{/if}</p>
 	{#if !$sessionResolved}
-		<ListSkeleton rows={2} label={t('common.loading')} />
-	{:else if !owner || revoked}
-		<p role="alert">{text.denied}</p>
-	{:else}
+		<div aria-hidden="true">
+			<ListSkeleton rows={2} label={t('common.loading')} />
+		</div>
+	{:else if showPanel}
 		<a href="/settings">{t('settings.title')}</a>
 		<Card>
 			{#key owner}
@@ -69,6 +74,9 @@
 		color: var(--text-primary);
 		overflow-wrap: anywhere;
 	}
+	p { margin: 0; }
+	p:not(:empty) { margin-bottom: var(--space-3); }
+	p[role="alert"] { color: var(--danger-fg); }
 	a {
 		display: inline-flex;
 		align-items: center;

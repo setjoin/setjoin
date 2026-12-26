@@ -15,7 +15,9 @@ function expectDenied() {
 	expect(screen.getByRole('alert')).toHaveTextContent('These settings are unavailable for this account.');
 	expect(screen.queryByRole('region')).toBeNull();
 	expect(screen.queryByRole('link')).toBeNull();
-	expect(screen.queryByRole('status')).toBeNull();
+	const status = screen.getByRole('status');
+	expect(status).toHaveAttribute('aria-busy', 'false');
+	expect(status).toBeEmptyDOMElement();
 }
 
 beforeEach(() => {
@@ -34,21 +36,33 @@ afterEach(() => {
 });
 
 describe('/settings/oof-schedule', () => {
-	it('keeps one heading through discovery, panel display and Mail withdrawal', async () => {
+	it('keeps the heading and live regions mounted through discovery, panel display and Mail withdrawal', async () => {
 		sessionResolved.set(false);
-		await renderAsUser(Page, {}, member);
+		const { container } = await renderAsUser(Page, {}, member);
 		const heading = screen.getByRole('heading', { level: 1 });
+		const status = screen.getByRole('status');
+		const alert = screen.getByRole('alert');
 		expect(heading).toHaveClass('sr-only');
-		expect(screen.getByRole('status', { name: 'Loading...' })).toHaveAttribute('aria-busy', 'true');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
+		expect(status).toHaveAttribute('aria-busy', 'true');
+		expect(status).toHaveTextContent('Loading...');
+		expect(alert).toHaveAttribute('aria-atomic', 'true');
+		expect(alert).toBeEmptyDOMElement();
+		expect(container.querySelector('[aria-hidden="true"] .sj-skeleton')).toBeVisible();
 		expect(screen.queryByRole('region')).toBeNull();
 		expect(screen.queryByRole('link')).toBeNull();
-		expect(screen.queryByRole('alert')).toBeNull();
 
 		sessionResolved.set(true);
 		await tick();
 		const previous = panel();
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
-		expect(screen.getByRole('status')).not.toHaveAttribute('aria-busy');
+		expect(screen.getAllByRole('status')).toContain(status);
+		expect(status).toHaveAttribute('aria-busy', 'false');
+		expect(status).toBeEmptyDOMElement();
+		expect(screen.getByRole('alert')).toBe(alert);
+		expect(alert).toBeEmptyDOMElement();
+		expect(container.querySelector('.sj-skeleton')).toBeNull();
+
 		jmapSession.update(session => session && {
 			...session, effectiveCapabilities: { apps: { mail: false }, features: {} }
 		});
@@ -56,6 +70,8 @@ describe('/settings/oof-schedule', () => {
 		expect(previous).not.toBeInTheDocument();
 		expectDenied();
 		expect(screen.getByRole('heading', { level: 1 })).toBe(heading);
+		expect(screen.getByRole('status')).toBe(status);
+		expect(screen.getByRole('alert')).toBe(alert);
 		expect(globalThis.fetch).not.toHaveBeenCalled();
 	});
 
@@ -67,10 +83,14 @@ describe('/settings/oof-schedule', () => {
 			}, mode === 'missing capabilities' ? { effectiveCapabilities: undefined } : {
 				isGuest: mode === 'guest session'
 			});
+			const status = screen.getByRole('status');
+			const alert = screen.getByRole('alert');
 			if (mode === 'signed out') user.set(null);
 			sessionResolved.set(true);
 			await tick();
 			expectDenied();
+			expect(screen.getByRole('status')).toBe(status);
+			expect(screen.getByRole('alert')).toBe(alert);
 			expect(globalThis.fetch).not.toHaveBeenCalled();
 		}
 	);
@@ -79,7 +99,7 @@ describe('/settings/oof-schedule', () => {
 		const { container } = await renderAsUser(Page, {}, member);
 		expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings');
 		expect(within(panel()).getByRole('status')).toHaveTextContent('Automatic reply settings are unavailable.');
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
 		expect(container.querySelector('button, input, select, textarea, form')).toBeNull();
 		expect(container).not.toHaveTextContent(/example\.test|saved|scheduled|off\b/i);
 		expect(globalThis.fetch).not.toHaveBeenCalled();
@@ -123,12 +143,18 @@ describe('/settings/oof-schedule', () => {
 		user.set({ ...authUser, userId: 2 });
 		await tick();
 		const active = panel();
+		const status = screen.getAllByRole('status').find(node => node.hasAttribute('aria-busy'));
+		const alert = screen.getByRole('alert');
+		expect(status).toBeEmptyDOMElement();
+		expect(alert).toBeEmptyDOMElement();
 		previous.abort();
 		await tick();
 		expect(panel()).toBe(active);
 		current.abort();
 		await tick();
 		expectDenied();
+		expect(screen.getByRole('status')).toBe(status);
+		expect(screen.getByRole('alert')).toBe(alert);
 	});
 
 	it('rejects an already aborted login and recovers with a fresh owner', async () => {
@@ -141,13 +167,13 @@ describe('/settings/oof-schedule', () => {
 		authGeneration.update(value => value + 1);
 		await tick();
 		expect(panel()).toBeVisible();
-		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
 	});
 
 	it('translates the schedule, settings link and status without replacing the panel', async () => {
 		await renderAsUser(Page, {}, member);
 		const original = panel();
-		const status = screen.getByRole('status');
+		const status = within(original).getByRole('status');
 		for (const [language, title, settings, message] of [
 			['en', 'Automatic reply schedule', 'Settings', 'Automatic reply settings are unavailable.'],
 			['zh', '自动回复时间安排', '设置', '自动回复设置暂不可用。'],
@@ -158,7 +184,7 @@ describe('/settings/oof-schedule', () => {
 			expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(title);
 			expect(screen.getByRole('link', { name: settings })).toHaveAttribute('href', '/settings');
 			expect(screen.getByRole('region')).toBe(original);
-			expect(screen.getByRole('status')).toBe(status);
+			expect(within(original).getByRole('status')).toBe(status);
 			expect(status).toHaveTextContent(message);
 		}
 	});
