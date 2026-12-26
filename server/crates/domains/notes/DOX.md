@@ -139,6 +139,25 @@ Additional HTTP routes (family 23, now 21 registrations):
 `DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
 cross-page attach conflicts return `notes_mail_ref_conflict`.
 
+## Freeform canvas (E07, #1111)
+
+`src/canvas.rs` reopens a trusted in-memory layout containing document
+coordinates, layers, links, viewport and source IDs. Never send a snapshot
+to a reader. Keyboard traversal, screen readers and export use top, left,
+then block ID. Painting uses layer then ID. Search locates text, one-based
+table cells, image descriptions or supplied recognition text, and one-based
+printout pages including blank pages in the numbering.
+
+Bind `Access` to the verified viewer on every operation. Check the containing
+page, resolve each private original, shared copy and email reference separately,
+and deny on failure. Mail requires both Notes and mail access. Keep distinct
+sources in separate blocks. Hidden blocks and links to inaccessible targets
+are omitted. Export returns a fresh filtered projection.
+
+`tests/e07_canvas.rs` uses synthetic inputs only. Live authorization, storage,
+UI and assistive technology, file rendering and native OneNote comparison
+remain unverified. No runtime wiring or change to `feature.notes`.
+
 ## E08 Ink and recognition (#1148)
 
 `src/ink.rs` replays strokes in strictly increasing sequence with finite

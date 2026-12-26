@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod canonical;
+pub mod canvas;
 pub mod ink;
 pub mod onenote_import;
 #[cfg(test)]
