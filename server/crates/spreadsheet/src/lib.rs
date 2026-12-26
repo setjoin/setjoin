@@ -97,6 +97,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod array_formula_budget_cap;
 mod calc_mode;
 pub mod chart_axis_bounds;
 pub mod chart_series_budget;
