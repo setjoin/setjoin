@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/sve
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, { type SupervisionReviewItem } from './SupervisionReviewPanel.svelte';
+import panelSource from './SupervisionReviewPanel.svelte?raw';
 
 const item: SupervisionReviewItem = {
 	id: 'review-37',
@@ -92,6 +93,25 @@ describe('Supervision queue', () => {
 });
 
 describe('Review decisions', () => {
+	it('lets decision labels wrap at zoom and keeps both touch dimensions', () => {
+		render(Panel, { props: { items: [item], onDisposition: vi.fn() } });
+		expect(screen.getByRole('group', { name: 'Message 1' })).toHaveClass('actions');
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const isButton = (rule: CSSRule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.actions :global(button)';
+		const base = rules.find(isButton);
+		expect(base?.style.height).toBe('auto');
+		expect(base?.style.minHeight).toBe('var(--control-height)');
+		expect(base?.style.whiteSpace).toBe('normal');
+		const media = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(pointer: coarse), (max-width: 767px)');
+		const touch = Array.from(media?.cssRules ?? []).find(isButton);
+		expect(touch?.style.minWidth).toBe('var(--touch-target-min)');
+		expect(touch?.style.minHeight).toBe('var(--touch-target-min)');
+	});
+
 	it.each(['Approve', 'Escalate', 'Flag'] as const)('emits only the selected key and %s for a held message', async disposition => {
 		const onDisposition = vi.fn();
 		render(Panel, { props: { items: [item, held], onDisposition } });

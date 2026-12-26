@@ -86,7 +86,7 @@
 			start: '开始时间 (UTC)', end: '结束时间 (UTC)', time: '请输入有效的 UTC 日期和时间。',
 			order: '结束时间必须晚于开始时间。',
 			required: '请输入回复内容。', limit: '请缩短回复内容，按 UTF-8 编码最多为 64 KiB。',
-			readOnly: '你只能查看这些设置，无法更改。',
+			readOnly: '您只能查看这些设置，无法更改。',
 			unavailable: '自动回复设置暂不可用。'
 		},
 		de: {
@@ -241,6 +241,11 @@
 		grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--datetime-picker-min-width)), 1fr));
 	}
 	.actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+	.oof-form :global(button) {
+		height: auto;
+		min-height: var(--control-height);
+		white-space: normal;
+	}
 	.oof-form :global(:is(input, select, textarea, button):focus-visible) {
 		outline: var(--space-0-5) solid var(--accent);
 		outline-offset: var(--space-0-5);
