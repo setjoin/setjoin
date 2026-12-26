@@ -2872,10 +2872,6 @@ fn collect_plain_numbers(
         Value::Reference(inner) => {
             collect_reference_plain_number(*inner, output, include_text_and_logicals)
         }
-        Value::Text(text) if include_text_and_logicals => {
-            output.push(parse_number_text(&text).unwrap_or_default());
-            Ok(())
-        }
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let number = other.coerce_number().map_err(Value::Error)?;

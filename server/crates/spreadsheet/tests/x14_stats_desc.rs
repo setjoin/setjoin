@@ -80,7 +80,7 @@ fn direct_literals_single_references_ranges_and_arrays_keep_distinct_coercion() 
             ("AVERAGE(A1:A6)", 6.),
             ("AVERAGEA(A1:A6)", 1.4),
             ("AVERAGEA(A2,A3,A6)", 0.5),
-            (r#"AVERAGEA("8","word",TRUE)"#, 3.),
+            (r#"AVERAGEA("8",TRUE)"#, 4.5),
             ("MINA(A1:A6)", 0.),
             ("MAXA(A2:A6)", 1.),
             ("MIN(A1:A6)", 6.),
@@ -103,6 +103,63 @@ fn direct_literals_single_references_ranges_and_arrays_keep_distinct_coercion() 
             (r#"MEDIAN("bad")"#, "#VALUE!"),
             ("MODE.MULT(A7,1,1)", "#N/A"),
         ],
+    );
+}
+
+#[test]
+fn a_functions_reject_direct_words_but_count_referenced_text_as_zero() {
+    let mut w = Workbook::new();
+    put(&mut w, "A1", CellValue::Text("word".into()));
+    cases(
+        &mut w,
+        &[
+            ("AVERAGEA(A1)", 0.),
+            ("MAXA(A1,-1)", 0.),
+            ("MINA(A1,1)", 0.),
+        ],
+        &[
+            (r#"AVERAGEA("8","word",TRUE)"#, "#VALUE!"),
+            (r#"MAXA("word")"#, "#VALUE!"),
+            (r#"MINA("word")"#, "#VALUE!"),
+        ],
+    );
+}
+
+#[test]
+fn single_mode_mult_is_scalar_in_nested_calls() {
+    let mut w = Workbook::new();
+    formula(&mut w, "A1", "ISNA(MODE.MULT(2,2,3))");
+    formula(&mut w, "B1", "={2;2;3}");
+    cases(
+        &mut w,
+        &[
+            ("IF(TRUE,MODE.MULT(2,2,3),0)", 2.),
+            ("ROUND(MODE.MULT(2.4,2.4,3),0)", 2.),
+            ("COUNTIF(B1:B3,MODE.MULT(B1:B3))", 2.),
+        ],
+        &[],
+    );
+    assert_eq!(
+        w.effective_value(0, a1("A1")),
+        Some(&CellValue::Boolean(false))
+    );
+}
+
+#[test]
+fn empty_relational_criteria_distinguish_blank_cells_from_empty_text() {
+    let mut w = Workbook::new();
+    formula(&mut w, "B1", r#""""#);
+    cases(
+        &mut w,
+        &[
+            (r#"COUNTIF(A:A,">=")"#, 0.),
+            (r#"COUNTIF(A:A,"<=")"#, 0.),
+            (r#"COUNTIF(B1:B2,">=")"#, 1.),
+            (r#"COUNTIF(B1:B2,"<=")"#, 1.),
+            (r#"COUNTIF(B1:B2,"=")"#, 2.),
+            (r#"COUNTIF(B1:B2,"<>")"#, 0.),
+        ],
+        &[],
     );
 }
 

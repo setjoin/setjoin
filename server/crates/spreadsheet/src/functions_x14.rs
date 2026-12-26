@@ -254,10 +254,10 @@ fn modes(sample: &mut [f64], multiple: bool, ctx: &mut EvalContext<'_>) -> Value
     let mut tied = runs
         .filter(|run| run.len() == frequency)
         .map(|run| Value::Number(run[0]));
-    if !multiple {
+    let rows = tied.clone().count();
+    if !multiple || rows == 1 {
         return tied.next().unwrap_or_else(|| Value::error(ERR_NA));
     }
-    let rows = tied.clone().count();
     if rows > MAX_SPILL_CELLS {
         if check_shape_boundary(rows as u32, 1, ctx) {
             return Value::error(ERR_SPILL);

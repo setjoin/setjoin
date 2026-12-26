@@ -398,9 +398,9 @@ dependency.
   `DEVSQ`, `MODE.SNGL` and `MODE.MULT` skip referenced or array text,
   logicals and blanks. They coerce direct numeric text and logicals and
   propagate sample errors. `AVERAGEA`, `MINA` and `MAXA` skip blanks, count
-  referenced text as zero and use 1/0 for true/false. Direct numeric text
-  converts to its number and other direct text contributes zero to these
-  three functions. Variadic calls accept up to 255 arguments.
+  text in references and arrays as zero and use 1/0 for true/false. Direct
+  numeric text converts to its number. Other direct text yields `#VALUE!`.
+  Variadic calls accept up to 255 arguments.
 - `COUNTIF`, `COUNTIFS`, `AVERAGEIF`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`
   align references by relative row and column. All ranges must have the
   same shape, including an explicit `AVERAGEIF` result range. Bad shapes or
@@ -413,6 +413,7 @@ dependency.
   character and `~` to escape `*`, `?` or `~`. Numeric equality also compares
   numeric text. A blank criterion cell supplies zero. An empty string or
   `"="` matches blanks and empty strings, while `"<>"` excludes both.
+  The criteria `">="` and `"<="` both match empty strings and exclude blank cells.
   Whole-column counts include implicit blanks without materializing them.
   Wildcard retries consume the evaluation work budget.
 - `GEOMEAN` averages logarithms and `HARMEAN` scales reciprocals by the
@@ -426,8 +427,9 @@ dependency.
   `GEOMEAN`, `HARMEAN`, `TRIMMEAN`, `MEDIAN`, `AVEDEV` and `DEVSQ`.
 - Both modes return `#N/A` without repeats. `MODE.SNGL` chooses the smallest
   tied mode. `MODE.MULT` returns distinct tied modes in ascending order in
-  one column through C04. One mode produces a scalar. The evaluator accepts
-  the OOXML `_xlfn.` prefix on both modes and on `MINIFS` and `MAXIFS`.
+  one column through C04. One mode produces a scalar even in nested calls.
+  The evaluator accepts the OOXML `_xlfn.` prefix on both modes and on
+  `MINIFS` and `MAXIFS`.
 
 Run `cargo test -p setjoin-spreadsheet --test x14_stats_desc` from `server/`.
 The synthetic suite checks all 23 functions with clean and poisoned XLSX

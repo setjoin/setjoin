@@ -208,7 +208,11 @@ impl Criterion {
             }
             (Value::Bool(b), Value::Bool(x)) => Some(x.cmp(b)),
             (Value::Error(e), Value::Error(x)) => Some(x.cmp(e)),
-            (Value::Text(t), Value::Empty) if t.is_empty() => Some(Ordering::Equal),
+            (Value::Text(t), Value::Empty)
+                if t.is_empty() && matches!(self.op, Op::Eq | Op::Ne) =>
+            {
+                Some(Ordering::Equal)
+            }
             (Value::Text(t), Value::Text(x)) => {
                 if !ctx.charge_text(x) {
                     return false;
