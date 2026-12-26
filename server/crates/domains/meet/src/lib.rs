@@ -8,6 +8,7 @@ pub mod dial_in_pstn_policy;
 pub mod host_transfer_guard;
 pub mod http;
 pub mod live_caption_policy;
+pub mod live_poll_guard;
 pub mod livekit;
 pub mod lobby_guest_policy;
 pub mod rtc;
