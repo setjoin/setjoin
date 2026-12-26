@@ -81,6 +81,7 @@
 					{:else}
 						<button
 							class="fl-row__main"
+							data-drive-node-id={node.id}
 							onclick={(event) => (node.kind === 'folder' ? onOpenFolder(node.id) : onSelectFile(node, event.currentTarget))}
 							onkeydown={(e) => {
 								if (e.key === 'F2' && allows(node, 'rename')) startRename(node);

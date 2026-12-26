@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { setLocale, switchLocale } from '$lib/i18n';
 import DriveApp from './DriveApp.svelte';
 import { uploadOrchestrator } from '$lib/drive/uploadOrchestrator.svelte';
 import type { PutVersionResult } from '$lib/drive/api';
@@ -24,6 +25,7 @@ vi.mock('$lib/jmap/websocket', () => ({ subscribeEvent: () => () => {} }));
 
 afterEach(() => {
 	vi.unstubAllGlobals();
+	setLocale('en');
 	vi.clearAllMocks();
 	uploadOrchestrator.uploads = [];
 });
@@ -37,16 +39,21 @@ async function enter(button: HTMLElement) {
 
 const receipt = { versionId: 22, headVersionId: 22, branchId: null, conflict: false, wormPending: false };
 
-async function open(name: string, fileFamily: string, family: string, overlay: boolean, gxp = false) {
+async function openFile(name: string, fileFamily: string, overlay: boolean, gxp = false, localOpenAllowed = false) {
 	vi.stubGlobal('matchMedia', (query: string) => ({ matches: overlay && query.includes('1279'), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
 	const capabilities = ['traverse', 'list_children', 'read_metadata', 'modify_content', 'download', 'preview'];
 	api.listSpaces.mockResolvedValue([{ id: 7, name: 'Product', classification: gxp ? 'gxp' : 'regular', role: 'manager', usedBytes: 0, quotaBytes: 4096, changeSeq: 2, rootCapabilities: capabilities }]);
 	api.tree.mockResolvedValue([{ id: 12, spaceId: 7, parentId: null, kind: 'file', name, headVersionId: 21, branchCount: 0, lock: null, capabilities }]);
 	api.listVersions.mockResolvedValue([{ id: 21, labels: [], branchId: null, size: 12, createdAt: '2024-06-15T10:00:00Z' }]);
-	api.officeChoices.mockResolvedValue({ fileFamily, choices: [{ fileFamily, mode: 'edit_online', providerId: fileFamily, available: true }] });
+	api.officeChoices.mockResolvedValue({ fileFamily, localOpenAllowed, choices: [{ fileFamily, mode: 'edit_online', providerId: fileFamily, available: true }] });
 	render(DriveApp);
 	const trigger = await screen.findByRole('button', { name });
 	await enter(trigger);
+	return trigger;
+}
+
+async function open(name: string, fileFamily: string, family: string, overlay: boolean, gxp = false) {
+	const trigger = await openFile(name, fileFamily, overlay, gxp);
 	const pane = await screen.findByRole(overlay ? 'dialog' : 'complementary', { name: 'Version history · ' + family + ' · ' + name });
 	const controls = within(pane);
 	if (overlay) {
@@ -81,6 +88,28 @@ async function open(name: string, fileFamily: string, family: string, overlay: b
 }
 
 describe('Office entry in Drive', () => {
+	it.each([
+		['zh', 'Word 文档 (DOCX)', '使用 word 编辑', '在新标签页中打开编辑器。', '使用 Writer 打开', '打开桌面编辑器。'],
+		['de', 'Word-Dokument (DOCX)', 'In word bearbeiten', 'Öffnet den Editor in einem neuen Tab.', 'In Writer öffnen', 'Öffnet den Desktop-Editor.'],
+	] as const)('names the web and authorized Electron handoffs in %s', async (locale, family, web, webHint, local, localHint) => {
+		await switchLocale(locale);
+		const openOffice = vi.fn().mockResolvedValue(undefined);
+		vi.stubGlobal('setjoinNative', {
+			capabilities: ['driveMirror'],
+			driveMirror: { version: 3, officeChoices: async () => [{ id: 'libreoffice', label: 'Writer' }], openOffice },
+		});
+		const trigger = await openFile('Draft.docx', 'word', false, false, true);
+		const context = family + ' · Draft.docx';
+		expect(await screen.findByRole('button', { name: web })).toHaveAccessibleDescription(context + ' ' + webHint);
+		const desktop = await screen.findByRole('button', { name: local });
+		expect(desktop).toHaveAccessibleDescription(context + ' ' + localHint);
+		expect(api.officeChoices).toHaveBeenCalledWith(12, 'electron');
+		await enter(desktop);
+		expect(openOffice).toHaveBeenCalledWith(7, 12, 'libreoffice');
+		await fireEvent.keyDown(desktop, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
 	it('DOCX · Word inline entry, denied launch, label keyboard handling, save and return', async () => {
 		const { launch, pick, controls, urgent, polite, exit } = await open('Draft.docx', 'word', 'Word document (DOCX)', false);
 		api.officeLaunch.mockRejectedValue({ status: 403 });

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { tick } from 'svelte';
 	import * as api from '$lib/drive/api';
 	import {
 		type DriveSpace,
@@ -125,6 +126,7 @@
 	}
 
 	function handleSessionExpired() {
+		fileTrigger = null;
 		listingGen += 1;
 		fileVersionGen += 1;
 		listing = [];
@@ -145,6 +147,7 @@
 	}
 
 	async function openSearchResult(item: DriveSearchItem) {
+		fileTrigger = null;
 		searchQuery = '';
 		driveSearch.clear();
 		if (selectedSpaceId !== item.spaceId) {
@@ -297,7 +300,7 @@
 	// the dialog markup and this glue: which space/file is selected, the tree
 	// reload, and the shared version/banner state.
 	let versionStatus = $state<VersionStatus>();
-	let fileTrigger: HTMLElement | null = null;
+	let fileTrigger: HTMLButtonElement | null = null;
 	const versionSave = new VersionSaveFlow({
 		getSpaceId: () => selectedSpaceId,
 		getSelectedFile: () => selectedFile,
@@ -325,6 +328,7 @@
 	}
 
 	function selectSpace(id: number) {
+		fileTrigger = null;
 		fileVersionGen += 1;
 		quickView = null;
 		virtualAnchor = null;
@@ -365,6 +369,7 @@
 	}
 
 	function selectQuickView(view: 'shared' | 'shares' | 'requests') {
+		fileTrigger = null;
 		quickView = view;
 		virtualAnchor = null;
 		selectedFile = null;
@@ -379,6 +384,7 @@
 			quickError = t('drive.quick.invalidItem');
 			return;
 		}
+		fileTrigger = null;
 		selectedSpaceId = spaceId;
 		quickView = null;
 		virtualAnchor = item;
@@ -463,6 +469,7 @@
 		targetTrail: Array<{ id: number; name: string }>,
 		knownCaps?: api.DriveCapability[],
 	) {
+		fileTrigger = null;
 		const targetSpaceId = selectedSpaceId;
 		if (targetSpaceId === null) return;
 		const gen = ++listingGen;
@@ -605,6 +612,7 @@
 	}
 
 	function toggleTrashView() {
+		fileTrigger = null;
 		fileVersionGen += 1;
 		deletedView = !deletedView;
 		listing = [];
@@ -656,12 +664,33 @@
 		}
 	}
 
+	async function closeVersionDrawer() {
+		const trigger = fileTrigger;
+		const nodeId = selectedFile?.id;
+		const gen = ++fileVersionGen;
+		fileTrigger = null;
+		selectedFile = null;
+		versions = [];
+		versionsError = '';
+		branchDrawerOpen = false;
+		if (!trigger || nodeId == null) return;
+
+		// A responsive overlay can have replaced the inline heading it captured.
+		// Wait for its focus trap to release before returning to the file list.
+		await tick();
+		if (gen !== fileVersionGen) return;
+		const button = trigger.isConnected ? trigger
+			: document.querySelector<HTMLButtonElement>(`[data-drive-node-id="${nodeId}"]`);
+		if (button && document.activeElement !== button) button.focus();
+	}
+
 	function retryVersions() {
 		if (!selectedFile) return;
 		void selectFile(selectedFile);
 	}
 
 	function openAccess(node: DriveNode) {
+		fileTrigger = null;
 		fileVersionGen += 1;
 		selectedFile = null;
 		versions = [];
@@ -1078,7 +1107,7 @@
 			});
 			surfaceWormPending(result);
 			versions = await api.listVersions(selectedFile.id);
-			await loadListing();
+			await loadListing({ background: true });
 		} catch (e) {
 			bannerError = driveErrorMessage(e);
 		}
@@ -1372,15 +1401,7 @@
 									loading={versionsLoading}
 									classification={selectedSpace.classification}
 									canWrite={selectedCanModify}
-									onClose={() => {
-										fileTrigger?.focus();
-										fileTrigger = null;
-										fileVersionGen += 1;
-										selectedFile = null;
-										versions = [];
-										versionsError = '';
-										branchDrawerOpen = false;
-									}}
+									onClose={closeVersionDrawer}
 									onOpenBranches={() => (branchDrawerOpen = true)}
 									onRestoreAsNew={handleRestoreAsNew}
 									onUploadNewVersion={(file) => versionSave.requestUploadNewVersion(file)}

@@ -872,12 +872,24 @@
 		outline-offset: var(--space-0-5);
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		:global(.version-drawer .sj-btn) {
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	@media (forced-colors: active) {
 		:global(.version-drawer :focus-visible) {
 			outline-color: Highlight;
 		}
 		.vd__row, .vd__label-input, .vd__upload {
 			border-color: CanvasText;
+		}
+		.vd__row[aria-current="true"] {
+			forced-color-adjust: auto;
+			background-color: Canvas;
+			color: CanvasText;
+			border: var(--space-0-5) solid Highlight;
 		}
 		.vd__label-remove {
 			color: ButtonText;
