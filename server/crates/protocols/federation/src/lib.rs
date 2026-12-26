@@ -7,6 +7,7 @@ pub mod log;
 pub mod oidc_discovery_pin_guard;
 pub mod receiver;
 pub mod saml_assertion_window_guard;
+pub mod scim_webhook_hmac_guard;
 pub mod sender;
 pub mod service;
 pub mod spam;
