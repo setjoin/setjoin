@@ -1952,6 +1952,19 @@ transfer stays disabled. Live server enforcement and admin readback, participant
 UI, media and second-device checks, and an approved isolated Teams comparison
 remain pending. No rollout or live authorization is implied.
 
+### Recording and compliance migration (H13, #1197)
+
+The [pure Stage 0 preview](src/lib/migration/recordingComplianceMigration.ts)
+and [synthetic cases](src/lib/migration/recordingComplianceMigration.test.ts)
+default OFF. Recordings, transcripts, captions and investigation records each
+need custodian approval for archive or conversion, consent, matching retention
+and holds, verified SHA-256 digests and custody evidence. Playback, search and
+export audiences can only narrow. Expiry requires review. Failed items require
+approved read-only source review or stay blocked. The preview writes nothing
+and never certifies migration completion.
+
+Live server enforcement, custodian UI, second-device checks and an approved
+isolated Teams comparison of media, captions, access, expiry and holds remain pending.
 
 ### Webinars and large events (G19, #1198)
 
