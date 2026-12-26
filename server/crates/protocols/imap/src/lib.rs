@@ -20,6 +20,7 @@ pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_plan;
 pub mod quota_move;
+pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
