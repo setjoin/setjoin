@@ -199,7 +199,8 @@ impl Role {
             Self::Requester => ("audit.export", "audit"),
             Self::Approver => ("compliance.write", "security"),
         };
-        if sod_classes.is_some_and(|classes| classes.len() != 1 || !classes.contains(required_class))
+        if sod_classes
+            .is_some_and(|classes| classes.len() != 1 || !classes.contains(required_class))
             || !has_global(&[permission])
         {
             return Err(Error::Forbidden);

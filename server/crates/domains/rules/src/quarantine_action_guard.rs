@@ -347,38 +347,84 @@ mod tests {
         }
         // Global admin (admin_scope == None) requires global_any.
         assert_eq!(
-            require_tenant_grant(5, Some(5), None, true, 1, |_| false, Some(&security), |_, _| {
-                panic!("global admin without global_any reached grant lookup")
-            }),
+            require_tenant_grant(
+                5,
+                Some(5),
+                None,
+                true,
+                1,
+                |_| false,
+                Some(&security),
+                |_, _| { panic!("global admin without global_any reached grant lookup") }
+            ),
             Err(Denial::Forbidden)
         );
         assert_eq!(
-            require_tenant_grant(5, Some(5), None, true, 1, |r| r == [PERMISSION], Some(&security), |id, req| id == 5 && req == PERMISSION),
+            require_tenant_grant(
+                5,
+                Some(5),
+                None,
+                true,
+                1,
+                |r| r == [PERMISSION],
+                Some(&security),
+                |id, req| id == 5 && req == PERMISSION
+            ),
             Ok(())
         );
         // Multi-role principal (assignments > 1) requires global_any to prevent OU confinement bypass.
         assert_eq!(
-            require_tenant_grant(5, Some(5), Some(5), true, 2, |_| false, Some(&security), |_, _| {
-                panic!("multi-role OU-confined admin reached grant lookup")
-            }),
+            require_tenant_grant(
+                5,
+                Some(5),
+                Some(5),
+                true,
+                2,
+                |_| false,
+                Some(&security),
+                |_, _| { panic!("multi-role OU-confined admin reached grant lookup") }
+            ),
             Err(Denial::Forbidden)
         );
         assert_eq!(
-            require_tenant_grant(5, Some(5), Some(5), true, 2, |r| r == [PERMISSION], Some(&security), |id, req| id == 5 && req == PERMISSION),
+            require_tenant_grant(
+                5,
+                Some(5),
+                Some(5),
+                true,
+                2,
+                |r| r == [PERMISSION],
+                Some(&security),
+                |id, req| id == 5 && req == PERMISSION
+            ),
             Ok(())
         );
         // Zero assignments always rejected.
         assert_eq!(
-            require_tenant_grant(5, Some(5), Some(5), true, 0, |_| true, Some(&security), |_, _| {
-                panic!("zero-assignment admin reached grant lookup")
-            }),
+            require_tenant_grant(
+                5,
+                Some(5),
+                Some(5),
+                true,
+                0,
+                |_| true,
+                Some(&security),
+                |_, _| { panic!("zero-assignment admin reached grant lookup") }
+            ),
             Err(Denial::Forbidden)
         );
         for sod in [None, Some(&security)] {
             assert_eq!(
-                require_tenant_grant(5, Some(5), Some(5), false, 1, |_| true, sod, |_, _| {
-                    panic!("object-scoped role reached grant lookup")
-                }),
+                require_tenant_grant(
+                    5,
+                    Some(5),
+                    Some(5),
+                    false,
+                    1,
+                    |_| true,
+                    sod,
+                    |_, _| { panic!("object-scoped role reached grant lookup") }
+                ),
                 Err(Denial::Forbidden)
             );
             for grant in ["*", "mail.pipeline", "mail.security", "security.read", ""] {

@@ -190,12 +190,7 @@ mod tests {
 
     #[test]
     fn roles_reject_foreign_tokens_even_among_valid_offers() {
-        for (owner, token) in [
-            (Https, H2),
-            (Https, HTTP1),
-            (Imap, IMAP),
-            (Smtp, SMTP),
-        ] {
+        for (owner, token) in [(Https, H2), (Https, HTTP1), (Imap, IMAP), (Smtp, SMTP)] {
             for role in [Https, Imap, Smtp] {
                 for mode in [Required, Optional] {
                     let selected = role.select(mode, Some([token]));
