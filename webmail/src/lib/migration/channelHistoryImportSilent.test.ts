@@ -107,6 +107,39 @@ describe('silent channel history import (H06, #1184)', () => {
 		expect(firstRun.archive.messages).toEqual([root, gap]);
 	});
 
+	it('rejects different message IDs at one position within a batch, across imports or in prior state', () => {
+		const collision = { ...gap, seq: root.seq };
+		const { archive } = restore({ ...request, messages: [root] });
+		for (const mode of ['preview', 'restore'] as const) {
+			const input = { ...request, mode, messages: [reply, collision] };
+			const conflict = { status: 'blocked', reason: 'message-conflict', notifications: silent };
+			expect(channelHistoryImportSilent({ ...input, messages: [root, collision] })).toEqual(conflict);
+			expect(channelHistoryImportSilent(input, archive)).toEqual(conflict);
+			const invalid = { ...archive, messages: [root, collision] };
+			expect(channelHistoryImportSilent({ ...input, messages: [] }, invalid)).toEqual({
+				status: 'blocked', reason: 'invalid-source', notifications: silent,
+			});
+		}
+		expect(archive.messages).toEqual([root]);
+	});
+
+	it('keeps the first occurrence of each attachment ID before comparing retries', () => {
+		const message = { ...reply, attachmentIds: [3, 1, 3, 1] };
+		const { archive } = restore({ ...request, messages: [message] });
+		const unique = { ...reply, attachmentIds: [3, 1] };
+		expect(archive.messages).toEqual([unique]);
+		expect(restore({ ...request, messages: [unique] }, archive).duplicates).toBe(1);
+		expect(readImportedChannelHistory(archive, reader).map((row) => row.attachmentIds)).toEqual([[3, 1]]);
+	});
+
+	it('rejects empty or padded source IDs even on the first import', () => {
+		for (const sourceId of ['', ' ', ' synthetic-h06', 'synthetic-h06\t']) {
+			expect(channelHistoryImportSilent({ ...request, sourceId })).toEqual({
+				status: 'blocked', reason: 'invalid-source', notifications: silent,
+			});
+		}
+	});
+
 	it('rejects invalid provenance, positions and event chronology without a partial import', () => {
 		const { archive } = restore({ ...request, messages: [root] });
 		for (const input of [
@@ -142,6 +175,31 @@ describe('silent channel history import (H06, #1184)', () => {
 		]) {
 			expect(readImportedChannelHistory(archive, { ...reader, ...change })).toEqual([]);
 		}
+	});
+
+	it('requires explicit suppression and valid identities even when archive and reader agree', () => {
+		const { archive } = restore();
+		for (const value of [false, undefined, 1]) {
+			const altered = { ...archive };
+			Reflect.set(altered, 'suppressNotifications', value);
+			expect(readImportedChannelHistory(altered, reader)).toEqual([]);
+		}
+		for (const change of [
+			{ teamId: 0 }, { teamId: 1.5 }, { teamId: Number.MAX_SAFE_INTEGER + 1 },
+			{ sourceId: '' }, { sourceId: ' ' }, { sourceId: ' synthetic-h06' }, { sourceId: 'synthetic-h06 ' },
+		]) {
+			expect(readImportedChannelHistory({ ...archive, ...change }, { ...reader, ...change })).toEqual([]);
+		}
+	});
+
+	it('scrubs deleted content on read even when the archive retains a readable attachment', () => {
+		const { archive } = restore();
+		const retained = { ...archive, messages: [deleted] };
+		const visible = readImportedChannelHistory(retained, reader);
+		expect(visible).toEqual([{
+			...deleted, sourceId: channel.sourceId, parentMessageId: null, body: null, attachmentIds: [],
+		}]);
+		for (const row of visible) expect(Object.isFrozen(row.attachmentIds)).toBe(true);
 	});
 
 	it('owns and freezes nested output without freezing or retaining caller arrays', () => {

@@ -106,8 +106,35 @@ function reviewTarget(row: RollingCandidate, finalRound: number): string {
 }
 
 function snapshot(row: RollingCandidate): RollingCandidate {
-	const review = row.review && Object.freeze({ ...row.review });
-	return Object.freeze({ ...row, review });
+	const { review } = row;
+	return Object.freeze({
+		slot: row.slot,
+		round: row.round,
+		kind: row.kind,
+		product: row.product,
+		scope: row.scope,
+		applicable: row.applicable,
+		changeId: row.changeId,
+		source: row.source,
+		sourceRef: row.sourceRef,
+		publishedOn: row.publishedOn,
+		verifiedOn: row.verifiedOn,
+		verified: row.verified,
+		fromVersion: row.fromVersion,
+		toVersion: row.toVersion,
+		basis: row.basis,
+		expected: row.expected,
+		actual: row.actual,
+		difference: row.difference,
+		duplicateOf: row.duplicateOf,
+		review: review && Object.freeze({
+			ownerId: review.ownerId,
+			receiptRef: review.receiptRef,
+			decidedOn: review.decidedOn,
+			decision: review.decision,
+			target: review.target
+		})
+	});
 }
 
 export function adjudicateRollingAudit(candidates: readonly RollingCandidate[], window: AuditWindow) {

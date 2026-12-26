@@ -158,6 +158,56 @@ describe('OneDrive synthetic inventory', () => {
 });
 
 describe('OneDrive manifest boundaries', () => {
+	const grant = { principalId: 'a', source: 'direct', external: false, role: 'owner', canDownload: true } as const;
+	const link = { linkId: 'staff', audience: 'internal', role: 'read', canDownload: false } as const;
+	const malformed: readonly [keyof OneDriveItem, unknown][] = [
+		['name', null],
+		['previousName', 42],
+		['kind', 'shortcut'],
+		['deleted', 0],
+		['desktop', 'pending'],
+		['protection', 'unclassified'],
+		['retention', 'expired'],
+		['versions', [null]],
+		['permissions', undefined],
+		['permissions', [null]],
+		['permissions', [{ ...grant, principalId: 7 }]],
+		['permissions', [{ ...grant, source: 'implicit' }]],
+		['permissions', [{ ...grant, external: 0 }]],
+		['permissions', [{ ...grant, role: 'admin' }]],
+		['permissions', [{ ...grant, canDownload: 'false' }]],
+		['links', {}],
+		['links', [null]],
+		['links', [{ ...link, linkId: false }]],
+		['links', [{ ...link, audience: 'public' }]],
+		['links', [{ ...link, role: 'owner' }]],
+		['links', [{ ...link, canDownload: 1 }]],
+	];
+
+	it.each(malformed)('rejects malformed %s evidence %j without publishing totals', (field, value) => {
+		const item = { ...file, [field]: value };
+		const result = assessOneDrivePreflightRisk(selection, [{ ...whole, items: [folder, item] }]);
+		expect(result).toMatchObject({ status: 'rejected', reason: 'invalid-item', blocked: true });
+		expect(result).not.toHaveProperty('rows');
+		expect(result).not.toHaveProperty('capacity');
+	});
+
+	it('rejects repeated link IDs within one item even when the grants agree', () => {
+		for (const duplicate of [link, { ...link, role: 'edit' } as const]) {
+			const item = { ...file, links: [link, duplicate] };
+			expect(assessOneDrivePreflightRisk(selection, [{ ...whole, items: [folder, item] }]))
+				.toMatchObject({ status: 'rejected', reason: 'invalid-item', blocked: true });
+		}
+	});
+
+	it('allows the same internal link ID on distinct items', () => {
+		const result = assess([
+			{ ...folder, links: [link] },
+			{ ...file, desktop: 'downloaded', permissions: [grant], links: [link] },
+		]);
+		expect(result.blocked).toBe(false);
+	});
+
 	it('only returns a retry cursor for gaps and identifies omissions at the terminal page', () => {
 		const gap = assessOneDrivePreflightRisk(selection, [first, first]);
 		expect(gap).toMatchObject({ status: 'incomplete', retryCursor: 'second', liveScan: 'pending', blocked: true });

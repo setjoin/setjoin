@@ -31,7 +31,8 @@ describe('zero-legacy cutover Stage 0', () => {
 		expect(report.pendingChecks).toEqual(ids);
 		expect(report.blockers).toEqual(ids);
 		expect(report.stage0Ready).toBe(false);
-		expect(report.enabled).toBe(false);
+		const enabled: false = report.enabled;
+		expect(enabled).toBe(false);
 	});
 
 	it('accepts complete evidence in either order without authorizing cutover', () => {

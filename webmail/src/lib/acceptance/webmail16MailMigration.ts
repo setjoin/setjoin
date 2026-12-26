@@ -60,6 +60,8 @@ export function personalMigration(input: Readonly<{
 		? previous : null;
 	const expected = createdId ?? (fallback && !isTerminal(fallback.status) ? fallback.id : null);
 	const current = latest && latest.status !== 'none' ? latest : null;
+	const priorTerminal = input.created === 'unconfirmed' && previous !== null
+		&& previous.status !== 'none' && isTerminal(previous.status) && previous.id === current?.id;
 	const verified = current !== null && (!created || createdId !== null)
 		&& (expected === null || current.id === expected);
 	const job = verified ? current : fallback;
@@ -70,7 +72,7 @@ export function personalMigration(input: Readonly<{
 		progress: job ? progressOf(job, input.total) : null,
 		stale: !verified && job !== null,
 		actions: Object.freeze(verified ? legalActions(current.status) : []),
-		next: empty ? 'setup' : !verified ? 'check-status'
+		next: empty ? 'setup' : !verified || priorTerminal ? 'check-status'
 			: isTerminal(current.status) ? 'review-result' : 'track',
 		// A failed multipart write can already have stored the ICS file.
 		upload: created?.upload === 'failed' ? 'failed-review-files' : created?.upload ?? 'none',
@@ -128,7 +130,9 @@ export function assessmentStatus(input: Readonly<{
 	const { selected, read, review } = input;
 	const ready = selected !== null && typeof read !== 'string' && sameRun(selected, read);
 	const bound = ready && review && sameRun(selected, review) && input.allowed ? review : null;
-	const invalidDigest = !!bound?.digest && !/^[a-f0-9]{64}$/.test(bound.digest.value ?? '');
+	const invalidDigest = bound?.digest
+		? !/^[a-f0-9]{64}$/.test(bound.digest.value ?? '')
+		: bound?.impact === 'delete-artifact';
 	return Object.freeze({
 		locale: input.locale, documentLanguage: input.documentLanguage,
 		status: ready ? 'ready' : typeof read === 'string' ? read : 'loading',
@@ -257,10 +261,12 @@ type AdminJob = Readonly<{ id: number; userId: number; source: CsvSourceKey; sta
 type JobsRead = Readonly<{ sequence: number; at: string; rows: readonly AdminJob[] }>;
 
 export function jobsStatus(sequence: number, read: JobsRead | null, lastGood?: JobsRead) {
-	const fresh = read?.sequence === sequence && positive(sequence)
+	const validSequence = positive(sequence);
+	const fresh = read?.sequence === sequence && validSequence
 		&& read.rows.every(row => positive(row.id) && positive(row.userId))
 		&& new Set(read.rows.map(row => row.id)).size === read.rows.length;
-	const snapshot = fresh ? read : lastGood && lastGood.sequence < sequence ? lastGood : null;
+	const snapshot = fresh ? read : validSequence && lastGood && positive(lastGood.sequence)
+		&& lastGood.sequence < sequence ? lastGood : null;
 	const rows = Object.freeze((snapshot?.rows ?? []).map(({ id, userId, source, status }) =>
 		Object.freeze({ id, userId, source, status })));
 	return Object.freeze({
@@ -341,8 +347,7 @@ export function cancellationStatus(
 	for (const result of results) {
 		if (result.batchId !== batchId) continue;
 		const previous = outcomes.get(result.id);
-		if (previous === 'confirmed') continue;
-		outcomes.set(result.id, previous && previous !== result.status && result.status !== 'confirmed'
+		outcomes.set(result.id, previous !== undefined && previous !== result.status
 			? 'unconfirmed' : result.status);
 	}
 	const items = phase !== 'finished' ? [] : targets.map(target => {

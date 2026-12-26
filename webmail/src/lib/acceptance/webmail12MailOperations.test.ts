@@ -169,6 +169,14 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 		const skip = { x: 0, y: 0, width: 44, height: 44 };
 		const filter = { ...skip, x: 44 };
 		expect(usableTouchTargets(320, skip, [filter])).toBe(true);
+		expect(usableTouchTargets(88, skip, [filter])).toBe(true);
+		for (const width of [87, -1, NaN, Infinity, -Infinity]) {
+			expect(usableTouchTargets(width, skip, [filter])).toBe(false);
+		}
+		expect(usableTouchTargets(320, { ...skip, x: -1 }, [filter])).toBe(false);
+		expect(usableTouchTargets(320, skip, [{ ...filter, y: Infinity }])).toBe(false);
+		expect(usableTouchTargets(320, skip, [{ ...filter, y: Number.MAX_VALUE, height: Number.MAX_VALUE }]))
+			.toBe(false);
 		expect(usableTouchTargets(320, { ...skip, width: 43 }, [filter])).toBe(false);
 		expect(usableTouchTargets(320, skip, [{ ...filter, height: 43 }])).toBe(false);
 		expect(usableTouchTargets(320, skip, [filter, { ...filter, x: 87 }])).toBe(false);
@@ -179,6 +187,15 @@ describe('W12 T20 · personal saved searches and mail navigation', () => {
 			lightContrast: 4.5, darkContrast: 7, tourTarget: skip, pointer: { x: 20, y: 20 },
 		};
 		expect(usableGuidance(sample)).toBe(true);
+		expect(usableGuidance({ ...sample, pointer: { x: 0, y: 0 } })).toBe(true);
+		for (const value of [-1, NaN, Infinity, -Infinity]) {
+			expect(usableGuidance({ ...sample, compose: { ...sample.compose, x: value } })).toBe(false);
+			expect(usableGuidance({ ...sample, view: { ...sample.view, height: value } })).toBe(false);
+			expect(usableGuidance({ ...sample, tourTarget: { ...skip, y: value } })).toBe(false);
+			expect(usableGuidance({ ...sample, tourTarget: { ...skip, width: value } })).toBe(false);
+			expect(usableGuidance({ ...sample, pointer: { x: value, y: 20 } })).toBe(false);
+			expect(usableGuidance({ ...sample, lightContrast: value })).toBe(false);
+		}
 		for (const change of [
 			{ arrowAttached: false }, { darkContrast: 4.49 }, { lightContrast: 4 }, { searchLabel: '' },
 			{ currentFilterVisible: false }, { copyableOperator: '' }, { tourTarget: filter },
@@ -279,6 +296,21 @@ describe('W12 T73 · synthetic notification archive', () => {
 				write: 'archive', focus: '/inbox?t=m1',
 			});
 		}
+	});
+
+	it('trims message IDs before encoding focus links and leaves blank IDs empty', () => {
+		for (const action of ['open', 'reply', 'archive'] as const) {
+			const blank = { action, messageId: ' \t ' } as const;
+			expect(notificationClick(mail, blank, [], origin, session, archived)).toEqual({
+				items: mail, outcome: 'focus', write: null, focus: '/inbox?t=',
+			});
+			const padded = { action, messageId: '  a/b c  ' } as const;
+			expect(notificationClick(mail, padded, [], origin, null, null).focus).toBe('/inbox?t=a%2Fb%20c');
+		}
+		const paddedArchive = { ...click, messageId: ' m1 ' } as const;
+		expect(notificationClick(mail, paddedArchive, [], origin, session, archived)).toEqual({
+			items: mail, outcome: 'missing', write: null, focus: '/inbox?t=m1',
+		});
 	});
 
 	it('keeps ordinary clicks, reply and missing message IDs on the focus path', () => {

@@ -226,7 +226,7 @@ describe('W03 synthetic layout and feedback', () => {
 	it('requires distinct reachable menu triggers and restores the right focus on Escape', () => {
 		expect(nav.globalMenuKey).toBe('shell.view_menu');
 		expect(nav.consoleMenuKey).toBe('admin.sidebar.open_menu');
-		for (const width of [320, 390, 640, 767]) {
+		for (const width of [320, 390, 640, 767, 767.5]) {
 			const view = { ...phone, width, height: 360 };
 			expect(assess(nav, view)).toEqual([]);
 			expect(assess(nav, { ...view, drawers: { global: globalDrawer } })).toEqual(['missing-trigger']);
@@ -238,12 +238,13 @@ describe('W03 synthetic layout and feedback', () => {
 		})).toEqual(['drawer-focus']);
 	});
 
-	it('enforces both dimensions at 767 or on coarse pointers and preserves fine desktop density', () => {
+	it('enforces both dimensions below 768 or on coarse pointers and preserves fine desktop density', () => {
 		const desktop = { ...phone, width: 768, drawers: {} };
 		for (const [width, height] of [[43, 44], [44, 43], [18, 26]] as const) {
 			const controls = [{ x: 0, y: 100, width, height }];
 			expect(assess(nav, { ...desktop, controls })).toEqual([]);
 			expect(assess(nav, { ...phone, width: 767, controls })).toEqual(['hit-area']);
+			expect(assess(nav, { ...phone, width: 767.5, controls })).toEqual(['hit-area']);
 			expect(assess(nav, { ...desktop, coarsePointer: true, controls })).toEqual(['hit-area']);
 		}
 		expect(assess(nav, { ...phone, controls: [{ x: 277, y: 50, width: 44, height: 44 }] }))
@@ -278,6 +279,21 @@ describe('W03 synthetic layout and feedback', () => {
 			const table = { ...region.table, ...change };
 			expect(assess(nav, { ...phone, scrollRegions: [{ ...region, table }] })).toEqual(['table-actions']);
 		}
+	});
+
+	it('rejects invalid Assist protected areas even when they appear clear of the trigger', () => {
+		const area = Object.freeze({ x: 0, y: 44, width: 0.5, height: 0.5 });
+		const check = (box: NonNullable<Webmail03Page['assist']>['protectedAreas'][number]) => assess(nav, {
+			...phone, assist: { ...assist, protectedAreas: [...assist.protectedAreas, box] },
+		});
+		expect(check(area)).toEqual([]);
+		for (const field of ['x', 'y', 'width', 'height'] as const) {
+			for (const value of [-1, NaN, Infinity]) {
+				expect(check({ ...area, [field]: value })).toEqual(['assist-obstruction']);
+			}
+		}
+		expect(check({ ...area, width: 0 })).toEqual(['assist-obstruction']);
+		expect(check({ ...area, height: 0 })).toEqual(['assist-obstruction']);
 	});
 
 	it('keeps Assist clear of work and checks color modes, reply language and incremental speech', () => {

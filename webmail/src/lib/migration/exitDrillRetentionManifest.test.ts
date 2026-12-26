@@ -120,6 +120,33 @@ describe('H14 synthetic exit drill and source retention', () => {
 		expect(build({ ...batch, drill: tooSlow }, asOf).exitBlockers).toEqual(['rollback-too-slow']);
 	});
 
+	it('blocks drill timing, renewal and exit when the review day is invalid', () => {
+		const reviews = reviewsFor(batch);
+		// The first two strings sort between the drill and renewal dates.
+		for (const day of ['2024-06-2', '2024-06-15T00:00:00Z', '2024-06-31', '']) {
+			const result = build(batch, day, reviews);
+			expect(result.drill.rollbackSeconds).toBeNull();
+			expect(result.drill.issues).toEqual(expect.arrayContaining([
+				'missing-stop', 'missing-recovery', 'late-write-not-rejected', 'invalid-rollback-window'
+			]));
+			expect(result.unmigrated[0].issues).toEqual(['invalid-or-overdue-renewal']);
+			expect(result.exitBlockers).toEqual(expect.arrayContaining(['invalid-review-day', 'unsafe-retention']));
+			expect(result.reviewBlockers).toContain('invalid-review-scope');
+			expect(result.reviewTarget).toBeNull();
+			expect(result.syntheticDecision).toBe('pending');
+		}
+	});
+
+	it('requires a valid review day even without retained rows or an exit request', () => {
+		const allMigrated = { ...batch, migratedIds: batch.sourceIds, unmigrated: [] };
+		for (const decision of ['request-source-exit', 'observe', 'rollback'] as const) {
+			const result = build({ ...allMigrated, decision }, '2024-02-30');
+			expect(result.exitBlockers).toContain('invalid-review-day');
+			expect(result.reviewTarget).toBeNull();
+			expect(result.syntheticDecision).toBe('pending');
+		}
+	});
+
 	it('leaves missing scope, shared copies or a single reviewer pending', () => {
 		for (const change of [
 			{ migrationAuthorizationId: '' }, { environmentId: '' }, { candidateBuild: '' },
@@ -150,6 +177,35 @@ describe('H14 synthetic exit drill and source retention', () => {
 		});
 		expect(accepted.syntheticDecision).toBe('request-source-exit');
 		expect(accepted.externalComparison).toBe('pending');
+	});
+
+	it('keeps reviews valid across key reordering and ignores undeclared metadata', () => {
+		const reviews = reviewsFor(batch);
+		const { configurationRef, ...scope } = batch.scope;
+		const { renewOn, ...row } = retained;
+		const { historicalPermissions, ...cycle } = drill;
+		const reordered = {
+			decision: batch.decision,
+			drill: { historicalPermissions, ...cycle, note: 'local' },
+			unmigrated: [{ renewOn, ...row, note: 'local' }],
+			migratedIds: batch.migratedIds, verifiedExportIds: batch.verifiedExportIds,
+			sourceIds: batch.sourceIds,
+			scope: { configurationRef, ...scope, note: 'local' },
+			note: 'local'
+		};
+		const result = build(reordered, asOf, reviews);
+		expect(result.reviewTarget).toBe(reviews.admin.target);
+		expect(result.syntheticDecision).toBe('request-source-exit');
+	});
+
+	it('keeps caller serialization hooks from hiding changed evidence', () => {
+		const reviews = reviewsFor(batch);
+		const replacement = { ...drill, restoreReceipt: 'replacement', toJSON: () => drill };
+		const result = build({ ...batch, drill: replacement }, asOf, reviews);
+		expect(result.exitBlockers).toEqual([]);
+		expect(result.reviewTarget).not.toBeNull();
+		expect(result.reviewTarget).not.toBe(reviews.admin.target);
+		expect(result.syntheticDecision).toBe('pending');
 	});
 
 	it('invalidates reviews after a change of batch, decision, evidence or review day', () => {

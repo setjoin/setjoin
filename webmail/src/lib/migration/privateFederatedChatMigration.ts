@@ -97,8 +97,10 @@ function canRead(record: SourceRecord, participant: Identity): boolean {
 /** Operator review only. Even a complete preview grants no live access. */
 export function previewPrivateFederatedChatMigration(snapshot: PrivateChatMigrationSnapshot) {
 	function stop(reason: StopReason) {
+		const integrityFailure = reason === 'invalid-roster' || reason === 'invalid-history';
 		const disposition: 'out-of-scope' | 'source-read-only' | 'blocked' = reason === 'channel'
-			? 'out-of-scope' : snapshot.sourceReadOnlyApproved === true ? 'source-read-only' : 'blocked';
+			? 'out-of-scope'
+			: !integrityFailure && snapshot.sourceReadOnlyApproved === true ? 'source-read-only' : 'blocked';
 		return Object.freeze({ disposition, reason, participants: Object.freeze([]), effects });
 	}
 

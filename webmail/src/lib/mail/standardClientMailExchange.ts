@@ -149,10 +149,14 @@ export interface ReconnectedClient {
 	readonly snapshot: MailboxSnapshot | null;
 }
 
+function validReconciliationId(id: string): boolean {
+	return id.length > 0 && id === id.trim();
+}
+
 function validSnapshot(snapshot: MailboxSnapshot): boolean {
 	const { folders, flags, sentCopies } = snapshot;
 	return folders.length > 0 && new Set(folders.map(folder => folder.id)).size === folders.length &&
-		folders.every(folder => folder.id.trim() && Number.isSafeInteger(folder.count) &&
+		folders.every(folder => validReconciliationId(folder.id) && Number.isSafeInteger(folder.count) &&
 			folder.count >= (folder.containsSample ? 1 : 0)) &&
 		folders.some(folder => folder.containsSample) === (flags !== null) &&
 		Number.isSafeInteger(sentCopies) && sentCopies >= 0;
@@ -187,7 +191,7 @@ export function reconcileStandardClients(
 		if (!validReference) return 'invalid-reference';
 		const gate = standardClientAccess(client.protocol, 'folders', access);
 		if (gate !== 'synthetic') return gate;
-		if (!client.clientId.trim() || ids.has(client.clientId)) return 'invalid-client';
+		if (!validReconciliationId(client.clientId) || ids.has(client.clientId)) return 'invalid-client';
 		ids.add(client.clientId);
 		if (!client.reconnected || !client.snapshot) return 'pending';
 		return compareMailbox(expected, client.snapshot);

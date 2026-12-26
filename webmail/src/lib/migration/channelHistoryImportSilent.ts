@@ -66,6 +66,11 @@ function positive(id: number): boolean {
 	return Number.isSafeInteger(id) && id > 0;
 }
 
+function validChannel({ sourceId, teamId, channelId }: SourceChannel): boolean {
+	return typeof sourceId === 'string' && sourceId.length > 0 && sourceId === sourceId.trim()
+		&& positive(teamId) && positive(channelId);
+}
+
 // Accept calendar dates and UTC instants without normalizing the source text.
 function timestamp(value: string): number {
 	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z)?$/.test(value)) {
@@ -96,7 +101,7 @@ function copyMessage(row: HistoricalMessage, channelId: number): HistoricalMessa
 		channelId, messageId, seq, originalAuthorId, sentAt, editedAt, deletedAt,
 		parentMessageId, quotedMessageId,
 		body: deletedAt === null ? body : null,
-		attachmentIds: Object.freeze(deletedAt === null ? [...attachmentIds] : []),
+		attachmentIds: Object.freeze(deletedAt === null ? [...new Set<number>(attachmentIds)] : []),
 	});
 }
 
@@ -114,16 +119,20 @@ export function channelHistoryImportSilent(
 		return blocked('isolation-required');
 	}
 	const { sourceId, teamId, channelId } = request;
-	if (typeof sourceId !== 'string' || !sourceId.trim() || !positive(teamId) || !positive(channelId)
+	if (!validChannel(request)
 		|| (previous && (previous.kind !== 'imported-history' || !sameChannel(previous, request)))) {
 		return blocked('invalid-source');
 	}
 
 	const records = new Map<number, HistoricalMessage>();
+	const positions = new Set<number>();
 	for (const row of previous?.messages ?? []) {
 		const message = copyMessage(row, channelId);
-		if (!message || records.has(message.messageId)) return blocked('invalid-source');
+		if (!message || records.has(message.messageId) || positions.has(message.seq)) {
+			return blocked('invalid-source');
+		}
 		records.set(message.messageId, message);
+		positions.add(message.seq);
 	}
 	const initialSize = records.size;
 	for (const row of request.messages) {
@@ -131,17 +140,20 @@ export function channelHistoryImportSilent(
 		if (!message) return blocked('invalid-source');
 		const existing = records.get(message.messageId);
 		// Compare only the fixed fields in copyMessage, including the original position.
-		if (existing && JSON.stringify(existing) !== JSON.stringify(message)) {
-			return blocked('message-conflict');
+		if (existing) {
+			if (JSON.stringify(existing) !== JSON.stringify(message)) return blocked('message-conflict');
+			continue;
 		}
+		if (positions.has(message.seq)) return blocked('message-conflict');
 		records.set(message.messageId, message);
+		positions.add(message.seq);
 	}
 	const created = records.size - initialSize;
 	const duplicates = request.messages.length - created;
 	if (request.mode === 'preview') {
 		return Object.freeze({ status: 'preview', wouldCreate: created, duplicates, notifications });
 	}
-	const messages = Object.freeze([...records.values()].sort((a, b) => a.seq - b.seq));
+	const messages = Object.freeze([...records.values()].sort((a, b) => a.seq - b.seq || a.messageId - b.messageId));
 	const archive = Object.freeze({
 		kind: 'imported-history', suppressNotifications: true, sourceId, teamId, channelId, messages,
 	} as const);
@@ -162,7 +174,8 @@ export function readImportedChannelHistory(
 	archive: ChannelHistoryArchive,
 	reader: ChannelHistoryReader,
 ): readonly VisibleMessage[] {
-	if (archive.kind !== 'imported-history' || !sameChannel(archive, reader)) return Object.freeze([]);
+	if (archive.kind !== 'imported-history' || archive.suppressNotifications !== true
+		|| !validChannel(archive) || !sameChannel(archive, reader)) return Object.freeze([]);
 	const visible = channelHistoryWindow(reader, reader.intervals, archive.messages);
 	const byId = new Map(visible.map((row) => [row.messageId, row]));
 	const source = new Set(reader.sourceReadableAttachmentIds);
@@ -178,8 +191,9 @@ export function readImportedChannelHistory(
 			sentAt: original.sentAt,
 			editedAt: original.editedAt,
 			deletedAt: original.deletedAt,
-			body: original.body,
-			attachmentIds: Object.freeze(row.attachmentIds.filter((id) => source.has(id) && target.has(id))),
+			body: original.deletedAt === null ? original.body : null,
+			attachmentIds: Object.freeze(original.deletedAt === null
+				? row.attachmentIds.filter((id) => source.has(id) && target.has(id)) : []),
 		}));
 	}
 	return Object.freeze(result);

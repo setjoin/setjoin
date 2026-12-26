@@ -70,6 +70,19 @@ describe('H01 synthetic migration project', () => {
 		}
 	});
 
+	it('denies frozen project copies even when the grant and result bind to the copy', () => {
+		for (const override of [
+			{}, { projectId: '' }, { sourceId: 'source\n1' }, { organizationId: '*' }, { ownerId: ' ' },
+		]) {
+			const copy = Object.freeze({ ...project, ...override });
+			const view = reviewMigrationInventory(
+				copy, 'files', now, { ...files, project: copy }, { ...result, project: copy },
+			);
+			expectBlocked(view, 'denied');
+			expect(view.expiresAtMs).toBeNull();
+		}
+	});
+
 	it('never inherits mailbox authority, desktop sign-in or the other inventory scope', () => {
 		expectBlocked(reviewMigrationInventory(project, 'files', now), 'denied');
 		for (const kind of ['mailbox', 'desktop-session'] as const) {
@@ -104,11 +117,18 @@ describe('H01 synthetic migration project', () => {
 		});
 	});
 
-	it('requires explicit coverage and rejects an entire mixed or malformed result', () => {
+	it('denies missing or malformed coverage before reporting expiry', () => {
 		for (const coveredObjectIds of [[], ['*'], ['file-1', ''], ['file-1', 'file-1']]) {
 			const grant = { ...files, coveredObjectIds };
-			expectBlocked(reviewMigrationInventory(project, 'files', now, grant, result), 'denied');
+			for (const time of [now, expiresAtMs, expiresAtMs + 1]) {
+				const view = reviewMigrationInventory(project, 'files', time, grant, result);
+				expectBlocked(view, 'denied');
+				expect(view.expiresAtMs).toBeNull();
+			}
 		}
+	});
+
+	it('rejects an entire mixed or malformed result', () => {
 		const mixed = { ...result, objectIds: ['file-1', 'file-3'] };
 		expect(reviewMigrationInventory(project, 'files', now, files, mixed)).toMatchObject({
 			status: 'out-of-scope', inventoriedObjectIds: [], targetWrites: false,

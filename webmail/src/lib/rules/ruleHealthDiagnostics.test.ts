@@ -157,6 +157,27 @@ describe('review and dismissal', () => {
 		}
 	});
 
+	it.each([
+		{ kind: 'shadowed', stopProcessing: true },
+		{ kind: 'conflicting', stopProcessing: false }
+	])('confirms a $kind merge across match class order changes', ({ kind, stopProcessing }) => {
+		const list = rule(2, {
+			stopProcessing, locationKey: 'archive', matchClasses: Object.freeze(['list'])
+		});
+		const direct = rule(10, {
+			stopProcessing, locationKey: 'archive', matchClasses: Object.freeze(['direct'])
+		});
+		const input = (...classes: readonly string[]) => snapshot(
+			list, direct, rule(11, { locationKey: 'inbox', matchClasses: Object.freeze(classes) })
+		);
+		const finding = soleFinding(input('direct', 'list'));
+		expect(finding).toMatchObject({ kind, ruleId: 11, relatedRuleIds: [2, 10] });
+		expect(Object.isFrozen(finding.relatedRuleIds)).toBe(true);
+		expect(confirmRuleHealthAction(input('list', 'direct'), {
+			finding, action: 'merge', confirmed: true
+		})).toEqual({ action: 'merge', finding });
+	});
+
 	it('rejects a merge when the reviewed blocking rule no longer matches', () => {
 		const input = snapshot(rule(1, { stopProcessing: true }), rule(3));
 		const finding = soleFinding(input);

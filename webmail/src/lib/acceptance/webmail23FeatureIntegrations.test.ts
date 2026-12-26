@@ -51,6 +51,17 @@ describe('W23 T62 registry and preset review', () => {
 		expect(previewPreset(unknown, [{ key: imap.key, enabled: false }], 'button')).toBeNull();
 	});
 
+	it('discards the entire registry when a key is blank or duplicated', () => {
+		for (const key of [' ', imap.key]) {
+			const failed = registry([imap, { ...smtp, key }], admin.permissions);
+			expect(failed).toEqual({
+				status: 'failed', rows: [], canRetry: true, canEdit: false, canEnforce: false
+			});
+			expect(Object.isFrozen(failed.rows)).toBe(true);
+			expect(findFeatures(failed)).toEqual([]);
+		}
+	});
+
 	it('finds stable names and keys across categories without conflating unknown with different', () => {
 		const policies: Feature[] = Array.from({ length: 80 }, (_, index) => ({
 			...smtp, name: 'Policy ' + index, key: 'policy.' + index, category: 'security_policy'
@@ -132,6 +143,11 @@ describe('W23 T63 Office setup and activation', () => {
 	const receipt = { providerId: draft.providerId, generation: 2, qualificationId: 'q1',
 		routeState: 'active_for_scope', scope: { type: 'all' } };
 	const active = { ...receipt, configSha256: configured.configSha256 };
+
+	it('requires a non-empty hostname label before .test', () => {
+		expect(reviewOffice({ ...draft, editorUrl: 'https://.test/editor' })).toBeNull();
+		expect(reviewOffice({ ...draft, editorUrl: 'https://a.test/editor' })).not.toBeNull();
+	});
 
 	it('allows corrections before first write and after save, invalidating prior checks on edit', () => {
 		expect(first.back).toBe('endpoints');
@@ -238,7 +254,8 @@ describe('W23 T66 synthetic webhook operations', () => {
 		expect(settleWebhook(busy, request, {
 			...receipt, reloaded: { ...newRow, isActive: false }
 		}).result).toBe('inactive');
-		for (const url of ['https://user:private@hooks.test/', 'https://hooks.test/?key=private']) {
+		for (const url of ['https://user:private@hooks.test/', 'https://hooks.test/?key=private',
+			'https://.test/', 'https://hooks..test/']) {
 			expect(reviewWebhook(list, { ...create, url }).review).toBeNull();
 			expect(subscriptions([{ ...a, url }]).rows).toEqual([]);
 		}

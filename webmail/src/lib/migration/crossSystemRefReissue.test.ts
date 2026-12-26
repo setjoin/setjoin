@@ -37,6 +37,8 @@ function blocked(changes: Partial<CrossSystemReview>, problem: Report['problems'
 	const result = reconcileCrossSystemRefs({ ...fixture, ...changes });
 	expect(result.problems).toContain(problem);
 	expect(result.reissue).toBeNull();
+	expect(result.references).toHaveLength((changes.references ?? fixture.references).length);
+	for (const ref of result.references) expect(ref.newUri).toBeNull();
 	return result;
 }
 
@@ -54,6 +56,14 @@ describe('H07 imported channel references', () => {
 		expect(report.reissue).toEqual({
 			...file, uri: mapping.newUri, scope: 'named', expiresAt, recipients: [viewer],
 		});
+	});
+
+	it('allows an expired old link when the replacement is still valid', () => {
+		const report = reconcileCrossSystemRefs({
+			...fixture, uriMap: [{ ...mapping, disposition: 'expired' }],
+		});
+		expect(report.reissue?.uri).toBe(mapping.newUri);
+		expect(report.references[0]).toMatchObject({ disposition: 'expired', newUri: mapping.newUri });
 	});
 
 	it('resolves aliases once and reports unknown retirement on the affected message', () => {
@@ -90,7 +100,6 @@ describe('H07 controlled reissue preview', () => {
 	it('requires approval, complete identity evidence and exact client readback', () => {
 		blocked({ syntheticReviewApproved: false }, 'review-off');
 		blocked({ approved: [] }, 'empty-audience');
-		blocked({ approved: [member, member] }, 'duplicate-identity');
 		blocked({ approved: [member, { ...guest, id: ' ' }] }, 'invalid-identity');
 		blocked({ source: { ...source, readers: [viewer, viewer, denied] } }, 'duplicate-identity');
 		blocked({ client: null }, 'missing-readback');
@@ -98,6 +107,18 @@ describe('H07 controlled reissue preview', () => {
 		blocked({ client: { ...target, versionId: 'v4' } }, 'wrong-version');
 		blocked({ client: { ...target, uri: mapping.oldUri } }, 'wrong-uri');
 		blocked({ client: { ...target, expiresAt: expiresAt - 1 } }, 'expiry-mismatch');
+	});
+
+	it('flags only the duplicated identity and keeps its first observation', () => {
+		const repeated = blocked({ approved: [member, member] }, 'duplicate-identity');
+		expect(repeated.readers[0]?.issues).toEqual(['duplicate-identity']);
+		const conflict = blocked({
+			source: { ...source, readers: [{ ...member, access: 'denied' }, viewer, denied] },
+		}, 'duplicate-identity');
+		expect(conflict.readers[0]).toMatchObject({
+			...member, source: 'denied', issues: ['duplicate-identity', 'access-expanded'],
+		});
+		expect(conflict.readers[1]).toMatchObject({ ...guest, issues: [] });
 	});
 
 	it('keeps only approved readers when a source audience is deliberately narrowed', () => {
