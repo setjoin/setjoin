@@ -15,6 +15,7 @@ pub mod message_edit_ledger;
 pub mod message_rate_guard;
 pub mod offline_sync;
 pub mod outbound_webhook_guard;
+pub mod pinned_msg_quota_guard;
 pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
 pub mod retention_purge_fence;
