@@ -172,7 +172,8 @@ fn parse_xml(xml: &str) -> Result<Document<'_>> {
     }
     // roxmltree reserves capacity from raw delimiter counts before checking
     // nodes_limit. Count even delimiters in comments and quoted values here.
-    if xml.matches('<').count() > MAX_NODES as usize {
+    let max_nodes = usize::try_from(MAX_NODES).map_err(|_| Error::Limit("XML nodes"))?;
+    if xml.matches('<').count() > max_nodes {
         return Err(Error::Limit("XML nodes"));
     }
     if xml.matches('=').count() > MAX_ATTRIBUTES || xml.matches("xmlns").count() > 256 {
@@ -266,7 +267,8 @@ fn read_graph(xml: &str) -> Result<(Graph, usize)> {
     }
 
     let mut styles = Graph::new();
-    let mut defaults = 0;
+    let mut defaults = None;
+    let mut seen_latent = false;
     for node in root.children().filter(Node::is_element) {
         match node.tag_name().name() {
             "style" => {
@@ -278,12 +280,16 @@ fn read_graph(xml: &str) -> Result<(Graph, usize)> {
                     return Err(Error::DuplicateId);
                 }
             }
-            "docDefaults" => defaults = property_count(node)?,
-            "latentStyles" => {}
+            "docDefaults" if defaults.is_some() => {
+                return Err(Error::Invalid("duplicate docDefaults"))
+            }
+            "docDefaults" => defaults = Some(property_count(node)?),
+            "latentStyles" if seen_latent => return Err(Error::Invalid("duplicate latentStyles")),
+            "latentStyles" => seen_latent = true,
             _ => return Err(Error::Invalid("styles child")),
         }
     }
-    Ok((styles, defaults))
+    Ok((styles, defaults.unwrap_or_default()))
 }
 
 fn identifier(node: Node<'_, '_>, name: &'static str) -> Result<String> {
@@ -505,6 +511,16 @@ mod tests {
             Some(Value::Set("22"))
         );
         assert!(matches!(guard.resolve("title"), Err(Error::MissingTarget)));
+        Ok(())
+    }
+
+    #[test]
+    fn graph_rejects_repeated_defaults_and_latent_styles_even_when_empty() -> Result<()> {
+        read_graph(&sheet("<w:docDefaults/><w:latentStyles/>"))?;
+        for tag in ["docDefaults", "latentStyles"] {
+            let xml = sheet(&format!("<w:{tag}/><w:style w:styleId='A'/><w:{tag}/>"));
+            assert!(matches!(read_graph(&xml), Err(Error::Invalid(_))));
+        }
         Ok(())
     }
 

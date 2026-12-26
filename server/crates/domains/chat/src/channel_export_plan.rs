@@ -13,6 +13,7 @@ use crate::{
     reaction_pin_policy::{Actor, Channel},
 };
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
+use setjoin_contracts::ids::{ActorId, Generation};
 use std::collections::HashMap;
 
 pub const MAX_MESSAGES: usize = 4_096;
@@ -118,6 +119,16 @@ impl ExportGrant {
     }
 }
 
+// Only the administrator's own session can exercise eDiscovery authority.
+fn matches_admin_session(
+    admin: (ActorId, Generation),
+    user: (ActorId, Generation),
+    impersonator: Option<ActorId>,
+    agent_grant_id: Option<&str>,
+) -> bool {
+    admin == user && impersonator.is_none() && agent_grant_id.is_none()
+}
+
 /// Use the verified user's domain as the tenant. A global grant never widens
 /// the selected tenant or implies channel membership. Check even empty exports.
 /// Supply messages in strictly increasing message ID order.
@@ -132,7 +143,14 @@ pub fn plan_channel_export<'a>(
         user_id: user.user().get(),
         guest: user.is_guest(),
     };
-    let admin = admin.filter(|a| a.actor() == user.user() && a.generation() == user.generation());
+    let admin = admin.filter(|a| {
+        matches_admin_session(
+            (a.actor(), a.generation()),
+            (user.user(), user.generation()),
+            user.impersonator(),
+            user.agent_grant_id(),
+        )
+    });
     grant.authorize(actor, |required| {
         admin.is_some_and(|a| a.require_global_permission(required).is_ok())
     })?;
@@ -388,6 +406,22 @@ mod tests {
                 denied.authorize(ACTOR, |_| true),
                 Err(ExportError::DlpDenied)
             );
+        }
+    }
+
+    #[test]
+    fn discovery_requires_a_matching_direct_admin_session() {
+        let actor = ActorId::new(ACTOR.user_id).unwrap();
+        let other = ActorId::new(9).unwrap();
+        let admin = (actor, Generation(1));
+        assert!(matches_admin_session(admin, admin, None, None));
+        for (user, impersonator, grant) in [
+            ((other, Generation(1)), None, None),
+            ((actor, Generation(2)), None, None),
+            (admin, Some(other), None),
+            (admin, None, Some("agent")),
+        ] {
+            assert!(!matches_admin_session(admin, user, impersonator, grant));
         }
     }
 

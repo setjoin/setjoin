@@ -83,6 +83,12 @@ fn additionally_protected(name: &str) -> bool {
             | "precedence"
             | "original-authentication-results"
             | "x-original-authentication-results"
+            | "x-authentication-results"
+            | "bimi-location"
+            | "bimi-indicator"
+            | "tls-required"
+            | "x-forefront-antispam-report"
+            | "x-microsoft-antispam"
             | "x-antiphish"
             | "errors-to"
             | "return-receipt-to"
@@ -197,6 +203,12 @@ mod tests {
     fn protected_names_override_explicit_permission_for_both_actions() {
         for name in [
             "Authentication-Results",
+            "X-Authentication-Results",
+            "BIMI-Location",
+            "BIMI-Indicator",
+            "TLS-Required",
+            "X-Forefront-Antispam-Report",
+            "X-Microsoft-Antispam",
             "dKiM-Signature",
             "ARC-Seal",
             "arc-Message-Signature",

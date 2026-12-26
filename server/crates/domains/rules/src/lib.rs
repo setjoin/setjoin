@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod attachment_sandbox_gate;
 pub mod authority;
+pub mod disclaimer_idempotence;
 pub mod dlp_pattern_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;

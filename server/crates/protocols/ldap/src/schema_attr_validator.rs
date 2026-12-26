@@ -35,6 +35,7 @@ pub enum ValidationError {
 #[derive(Clone, Copy)]
 enum Syntax {
     Text,
+    SingleText,
     ObjectClass,
     Dn,
     Membership,
@@ -58,8 +59,8 @@ const SCHEMA: &[(&str, &str, Syntax)] = &[
     ("distinguishedName", "2.5.4.49", Syntax::Dn),
     ("mail", "0.9.2342.19200300.100.1.3", Syntax::Mail),
     ("manager", "0.9.2342.19200300.100.1.10", Syntax::Dn),
-    ("displayName", "1.2.840.113556.1.2.13", Syntax::Text),
-    ("department", "1.2.840.113556.1.2.141", Syntax::Text),
+    ("displayName", "1.2.840.113556.1.2.13", Syntax::SingleText),
+    ("department", "1.2.840.113556.1.2.141", Syntax::SingleText),
     ("memberOf", "1.2.840.113556.1.2.102", Syntax::Membership),
     ("proxyAddresses", "1.2.840.113556.1.2.210", Syntax::Proxies),
 ];
@@ -100,11 +101,12 @@ pub fn validate_attributes(attributes: &[LdapPartialAttribute]) -> Result<(), Va
         }
         let count = attr.vals.len();
         remaining = remaining.checked_sub(count).ok_or(LimitExceeded)?;
-        if count == 0 || (matches!(syntax, Syntax::Dn | Syntax::Mail) && count != 1) {
+        let single = matches!(syntax, Syntax::SingleText | Syntax::Dn | Syntax::Mail);
+        if count == 0 || (single && count != 1) {
             return Err(InvalidCardinality);
         }
         let cap = match syntax {
-            Syntax::Text => MAX_LITERAL_BYTES,
+            Syntax::Text | Syntax::SingleText => MAX_LITERAL_BYTES,
             Syntax::ObjectClass => MAX_OID_BYTES,
             Syntax::Dn | Syntax::Membership => MAX_DN_BYTES,
             Syntax::Mail => MAX_SMTP_BYTES,
@@ -119,7 +121,7 @@ pub fn validate_attributes(attributes: &[LdapPartialAttribute]) -> Result<(), Va
             }
             let value = text(raw)?;
             match syntax {
-                Syntax::Text => {}
+                Syntax::Text | Syntax::SingleText => {}
                 Syntax::ObjectClass => validate_oid(value)?,
                 Syntax::Dn | Syntax::Membership => validate_dn(value)?,
                 Syntax::Mail => {
@@ -130,7 +132,9 @@ pub fn validate_attributes(attributes: &[LdapPartialAttribute]) -> Result<(), Va
                     .map_err(Address)?;
                 }
                 Syntax::Proxies => match value.split_once(':') {
-                    Some(("SMTP" | "smtp" | "SIP" | "X500", _)) => proxies.push(value),
+                    Some(("SMTP" | "smtp" | "SIP" | "sip" | "X500" | "x500", _)) => {
+                        proxies.push(value)
+                    }
                     _ => return Err(InvalidProxyPrefix),
                 },
             }
@@ -321,6 +325,10 @@ mod tests {
         assert_eq!(validate_attributes(&[]), Err(InvalidCardinality));
         for bad in [
             attr("cn", &[]),
+            attr("displayName", &["Ada", "Bob"]),
+            attr("2.16.840.1.113730.3.1.241", &["Ada", "Bob"]),
+            attr("department", &["Sales", "Sales"]),
+            attr("1.2.840.113556.1.2.141", &["Sales", "Finance"]),
             attr("mail", &["a@example.org", "b@example.org"]),
             attr("manager", &["cn=a", "cn=b"]),
         ] {
@@ -453,9 +461,18 @@ mod tests {
 
     #[test]
     fn validates_both_prefix_case_and_payload() {
-        for value in [
+        let proxies = [
+            PRIMARY,
             "x500:/o=Example/ou=Group/cn=Ada",
             "sip:a@example.org",
+        ];
+        assert_eq!(
+            validate_attributes(&[attr("proxyAddresses", &proxies)]),
+            Ok(())
+        );
+        for value in [
+            "X500x:/o=Example/ou=Group/cn=Ada",
+            "Sip:a@example.org",
             "Smtp:a@example.org",
             " SMTP:a@example.org",
             "SMTP :a@example.org",
@@ -471,6 +488,8 @@ mod tests {
             "smtp:",
             "smtp:a..b@example.org",
             "SIP:a@@b",
+            "sip:a@@b",
+            "x500:cn=a",
             "X500:cn=a",
             "X500:/o=x/cn=y",
         ] {

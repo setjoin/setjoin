@@ -15,6 +15,7 @@ pub mod dlp;
 pub mod dmarc;
 pub mod exchange_smime_facade;
 pub mod http;
+pub mod mtasts_cache_guard;
 pub mod quarantine;
 pub mod queue;
 pub mod received;
