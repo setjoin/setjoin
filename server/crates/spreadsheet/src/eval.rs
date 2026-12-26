@@ -2306,7 +2306,7 @@ fn evaluate_call(
                 if ctx.boundary_overflow.is_none() {
                     ctx.boundary_overflow = saved_boundary;
                 }
-                return value.dereference();
+                return value.scalar().unwrap_or_else(Value::Error);
             }
             // The boundary error was caught; do not leak it onto fallback results.
             ctx.boundary_overflow = saved_boundary;
@@ -4032,6 +4032,7 @@ mod tests {
             "IFERROR(IF(TRUE,B1:B2,1),42)",
             "IFERROR((B1:B2)+(1/0),42)",
             "IFERROR(B1:B2,42)",
+            "IFERROR(IFNA(B1:B2,0),42)",
             "IFERROR((1/0)+Loop,10)",
             "IFERROR((1/0)+B1,10)",
         ] {

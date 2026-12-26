@@ -4,7 +4,7 @@ mod support;
 
 use setjoin_spreadsheet::{
     CellValue::{self, Boolean, Number, Text},
-    Workbook,
+    SpillBlockerKind, Workbook,
 };
 use support::{a1, replace_part_text};
 
@@ -57,6 +57,9 @@ fn conditionals_select_only_the_first_match_and_report_visited_errors() {
             ("SWITCH(\"abc\",\"a*\",1,2)", Number(2.0)),
             ("SWITCH(1,\"1\",1,TRUE,2,3)", Number(3.0)),
             ("SWITCH(TRUE,1,2,TRUE,3)", Number(3.0)),
+            ("SWITCH(A1,0,7,8)", Number(7.0)),
+            ("SWITCH(A1,\"\",7,8)", Number(7.0)),
+            ("SWITCH(A1,FALSE,7,8)", Number(7.0)),
             ("SWITCH(0,1,2)", error("#N/A")),
             ("SWITCH(1/0,#REF!,2,3)", error("#DIV/0!")),
             ("SWITCH(1,#REF!,2,1,3)", error("#REF!")),
@@ -64,6 +67,7 @@ fn conditionals_select_only_the_first_match_and_report_visited_errors() {
             ("SWITCH(2,1,3,#NUM!)", error("#NUM!")),
             ("SWITCH(1,2)", error("#VALUE!")),
             ("IFNA(NA(),42)", Number(42.0)),
+            ("NA(1)", error("#VALUE!")),
             ("IFNA(IFS(FALSE,0),42)", Number(42.0)),
             ("IFNA(1/0,42)", error("#DIV/0!")),
             ("IFNA(SQRT(-1),42)", error("#NUM!")),
@@ -77,6 +81,68 @@ fn conditionals_select_only_the_first_match_and_report_visited_errors() {
             ("IFNA(#N/A)", error("#VALUE!")),
             ("IFERROR(0,1,2)", error("#VALUE!")),
         ],
+    );
+}
+
+#[test]
+fn switch_accepts_at_most_126_pairs_without_a_default() {
+    let pairs = "0,7,".repeat(125);
+    check(
+        Workbook::new(),
+        &[
+            (&format!("SWITCH(1,{pairs}1,8)"), Number(8.0)),
+            (&format!("SWITCH(1,{pairs}1,8,1,9)"), error("#VALUE!")),
+        ],
+    );
+}
+
+#[test]
+fn error_handlers_reject_non_scalar_inputs_before_spill_execution() {
+    for formula in [
+        "=IFERROR({#DIV/0!},99)",
+        "=IFNA({#N/A},99)",
+        "=IFERROR(A1:A2/0,99)",
+        "=IFERROR(A1:A2,99)",
+        "=IFNA(A1:A2,99)",
+        "=IFERROR(A:A,99)",
+    ] {
+        let mut workbook = Workbook::new();
+        workbook
+            .set_cell_value(0, a1("A1"), Number(1.0))
+            .expect("A1");
+        workbook
+            .set_cell_value(0, a1("A2"), Number(2.0))
+            .expect("A2");
+        let anchor = a1("B1");
+        workbook.set_formula(0, anchor, formula).expect(formula);
+        workbook.recalculate().expect(formula);
+        assert_eq!(
+            workbook.effective_value(0, anchor),
+            Some(&error("#VALUE!")),
+            "{formula}"
+        );
+        assert!(workbook.spill_ranges(0).is_empty(), "{formula}");
+        assert!(workbook.spill_diagnostic(0, anchor).is_none(), "{formula}");
+        assert_eq!(
+            workbook.evaluate_cell(0, anchor).expect(formula),
+            error("#VALUE!"),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn ifna_preserves_boundary_overflow_from_its_input() {
+    let mut workbook = Workbook::new();
+    let anchor = a1("B2");
+    workbook
+        .set_formula(0, anchor, "=IFNA(A:A+1,42)")
+        .expect("B2");
+    workbook.recalculate().expect("boundary overflow");
+    assert_eq!(workbook.effective_value(0, anchor), Some(&error("#SPILL!")));
+    assert_eq!(
+        workbook.spill_diagnostic(0, anchor).map(|d| d.kind),
+        Some(SpillBlockerKind::Boundary)
     );
 }
 
@@ -145,6 +211,7 @@ fn scalar_logicals_and_range_aggregates_distinguish_text_blanks_and_errors() {
             ("IFNA(A8,8)", error("#REF!")),
             ("IFNA(A9,9)", Number(9.0)),
             ("IFNA(A1,9)", Number(0.0)),
+            ("IFERROR(A2,1)", Text("FALSE".into())),
             ("AND(TRUE,IFERROR(A2,1))", Boolean(false)),
         ],
     );

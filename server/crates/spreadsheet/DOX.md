@@ -404,6 +404,10 @@ preserves the authored spelling. Invalid argument counts yield `#VALUE!`.
   `value.rs::ERROR_LITERALS`, including `#GETTING_DATA`. `IFNA` catches only
   `#N/A`, including the result of `NA()`. Error-looking text stays text.
   The fallback runs only on a caught error and its own errors propagate.
+  Both return paths dereference single cells. A multi-cell range or array
+  (even a one-element array) yields `#VALUE!` without spilling. This scalar
+  check happens after fallback selection. An input expression that already
+  raised a boundary `#SPILL!` retains its diagnostic through `IFNA`.
   Internal cycles and resource limits remain outside both handlers.
 - `TRUE()` and `FALSE()` take no arguments. `NOT` takes one. Scalar tests
   and `NOT` treat blanks and zero as false, nonzero numbers as true and
