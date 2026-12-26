@@ -21,6 +21,7 @@
 	}
 
 	const maxRow = 1_048_576;
+	const formulaCodes = ['#REF!', '#DIV/0!', '#SPILL!', '#VALUE!', '#NAME?', '#N/A', '#NUM!'];
 
 	function cell(value: string) {
 		const match = /^\$?([a-zA-Z]{1,3})\$?([1-9]\d{0,6})$/.exec(value);
@@ -71,12 +72,14 @@
 	let open = $state(true);
 	let scope = $state<XlsxPrintOptions['scope']>('active-sheet');
 	let customArea = $state('');
+	let areaTouched = $state(false);
 	let headers = $state('');
 	let scaling = $state<XlsxPrintOptions['scaling']>('actual');
 	let orientation = $state<XlsxPrintOptions['orientation']>('portrait');
 	let gridlines = $state(false);
 	let headings = $state(false);
-	let exporting = $state(false);
+	let activeExport = $state<symbol>();
+	const exporting = $derived(activeExport !== undefined);
 	let failed = $state(false);
 
 	const locked = $derived(readOnly || revoked || exporting);
@@ -89,14 +92,12 @@
 	// Only known codes may appear in the dialog. Never echo formula text or cell content.
 	const findings = $derived.by(() => {
 		if (formulaErrors == null) return null;
-		let ref = false;
-		let division = false;
+		const recognized = new Set<string>();
 		for (const error of formulaErrors) {
 			const code = error.trim().toUpperCase();
-			if (code === '#REF!') ref = true;
-			if (code === '#DIV/0!') division = true;
+			if (formulaCodes.includes(code)) recognized.add(code);
 		}
-		const codes = [ref && '#REF!', division && '#DIV/0!'].filter(Boolean).join(', ');
+		const codes = formulaCodes.filter(code => recognized.has(code)).join(', ');
 		return { hasErrors: formulaErrors.length > 0, codes };
 	});
 
@@ -109,7 +110,9 @@
 	$effect(() => {
 		if (readOnly || revoked) approved = undefined;
 		if (revoked) {
+			activeExport = undefined;
 			customArea = '';
+			areaTouched = false;
 			headers = '';
 			failed = false;
 		}
@@ -132,24 +135,31 @@
 
 	function cancel() {
 		if (!open) return;
+		activeExport = undefined;
 		open = false;
 		onCancel();
 	}
 
+	function touchArea() {
+		areaTouched = true;
+	}
+
 	async function exportPdf() {
+		if (scope === 'custom' && !locked) touchArea();
 		if (!canExport) return;
-		exporting = true;
+		const request = Symbol();
+		activeExport = request;
 		failed = false;
 		try {
 			await onExport({
 				scope, activeSheet, printArea, repeatHeaderRows, scaling, orientation, gridlines, headings,
 				formulaErrorsAcknowledged: approved === review
 			});
-			open = false;
+			if (activeExport === request && !revoked) open = false;
 		} catch {
-			failed = true;
+			if (activeExport === request && !revoked) failed = true;
 		} finally {
-			exporting = false;
+			if (activeExport === request) activeExport = undefined;
 		}
 	}
 </script>
@@ -192,7 +202,8 @@
 							{:else if scope === 'custom'}
 								<Input label="Print area on {activeSheet}" mono bind:value={customArea} disabled={locked}
 									placeholder="A1:F24" required
-									error={invalidArea ? 'Enter a cell or an ordered range from A1 to XFD1048576.' : undefined} />
+									oninput={touchArea} onblur={touchArea} oninvalid={touchArea}
+									error={areaTouched && invalidArea ? 'Enter a cell or an ordered range from A1 to XFD1048576.' : undefined} />
 							{:else}
 								<bdi>{activeSheet}</bdi>
 							{/if}
@@ -237,6 +248,7 @@
 			{#if !revoked && !readOnly}
 				{#if exporting}Exporting PDF…
 				{:else if !findings}Waiting for the formula check.
+				{:else if scope === 'custom' && !areaTouched && !invalidRows}Enter a print area.
 				{:else if invalidArea || invalidRows}Check the print range and header rows.
 				{:else if findings.hasErrors && approved !== review}Review the formula errors before exporting.
 				{:else}Ready to export.

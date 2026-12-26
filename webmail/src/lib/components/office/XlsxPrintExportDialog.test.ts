@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
-import type { ComponentProps } from 'svelte';
+import { tick, type ComponentProps } from 'svelte';
 import XlsxPrintExportDialog, { type XlsxPrintOptions } from './XlsxPrintExportDialog.svelte';
 
 type Props = ComponentProps<typeof XlsxPrintExportDialog>;
@@ -103,6 +103,19 @@ describe('XLSX print area and PDF export', () => {
 		}));
 	});
 
+	it.each(['blur', 'submit'])('defers the empty custom area error until %s', async trigger => {
+		const { form, submit, onExport } = show();
+		await fireEvent.click(tab('Custom print area'));
+		const area = screen.getByLabelText('Print area on Revenue');
+		expect(area).not.toHaveAttribute('aria-invalid', 'true');
+		expect(submit).toBeDisabled();
+		if (trigger === 'blur') await fireEvent.blur(area);
+		else await fireEvent.submit(form);
+		expect(area).toHaveAttribute('aria-invalid', 'true');
+		expect(area).toHaveAccessibleDescription(/ordered range/);
+		expect(onExport).not.toHaveBeenCalled();
+	});
+
 	it('checks both axes and Excel limits and submits a normalized A1 range', async () => {
 		const { submit, form, onExport } = show();
 		await fireEvent.click(tab('Custom print area'));
@@ -183,9 +196,9 @@ describe('XLSX print area and PDF export', () => {
 
 	it('displays only recognized codes and clears approval when access changes', async () => {
 		const { rerender, submit, form, onExport, onCancel } = show({
-			formulaErrors: ['#REF!', '#DIV/0!', 'sensitive cell content']
+			formulaErrors: ['#REF!', '#DIV/0!', ' #spill! ', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#REF!', 'sensitive cell content']
 		});
-		expect(screen.getByRole('alert')).toHaveTextContent('#REF!, #DIV/0!');
+		expect(screen.getByRole('alert')).toHaveTextContent('(#REF!, #DIV/0!, #SPILL!, #VALUE!, #NAME?, #N/A, #NUM!)');
 		expect(form).not.toHaveTextContent('sensitive cell content');
 		await fireEvent.click(acknowledge());
 		await rerender({ readOnly: true });
@@ -207,6 +220,40 @@ describe('XLSX print area and PDF export', () => {
 		expect(onExport).not.toHaveBeenCalled();
 		await fireEvent.keyDown(form, { key: 'Escape' });
 		expect(onCancel).toHaveBeenCalledOnce();
+	});
+
+	it('keeps the revocation alert open when a pending export succeeds', async () => {
+		const { submit, form, onExport, rerender } = show();
+		const pending = Promise.withResolvers<void>();
+		onExport.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(submit);
+		expect(form).toHaveAttribute('aria-busy', 'true');
+		await rerender({ revoked: true });
+		expect(form).toHaveAttribute('aria-busy', 'false');
+		pending.resolve();
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('revoked');
+		expect(submit).toBeDisabled();
+	});
+
+	it('ignores a revoked export failure while a new export is pending', async () => {
+		const { submit, form, onExport, rerender } = show();
+		const first = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		onExport.mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+		await fireEvent.click(submit);
+		await rerender({ revoked: true });
+		await rerender({ revoked: false });
+		await fireEvent.click(submit);
+		expect(onExport).toHaveBeenCalledTimes(2);
+		first.reject(new Error('Superseded export'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(form).toHaveAttribute('aria-busy', 'true');
+		expect(submit).toBeDisabled();
+		next.resolve();
+		await tick();
+		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
 	it('prevents duplicate exports and allows retry without exposing failure details', async () => {
