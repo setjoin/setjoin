@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C14, X01–X29)
+# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -7,7 +7,8 @@ it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
 authentication, database, migration, network or runtime-switch dependencies and
 is **not wired into any binary, route or flag**. Its only authority is its
-caller; Drive/version authority and conflict handling remain outside it. C02
+caller. Drive/version authority remains external. [C16](#offline-co-authoring-c16-1173)
+compares immutable revisions locally and leaves resolution to the caller. C02
 adds the pure in-memory expression parser/evaluator, dependency graph,
 dirty-propagation incremental recalculation, full recalculation, defined-name
 API and relative copy shifting under the same library-only boundary. C03 adds
@@ -36,8 +37,8 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   template) with canonical parts: `[Content_Types].xml`, `_rels/.rels`,
   `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, `xl/worksheets/sheetN.xml`,
   optional `xl/styles.xml`, `xl/sharedStrings.xml`, `xl/theme/themeN.xml`,
-  `docProps/core.xml`, `docProps/app.xml`, and the table, internal pivot and chart
-  parts below. Other ZIP entries are refused.
+  `docProps/core.xml`, `docProps/app.xml`, and the table, internal pivot, chart
+  and annotation parts below. Other ZIP entries are refused.
 - One or more **visible** worksheets, each selected by `sheetId`, `r:id`, and
   canonical part name. Hidden/veryHidden sheets, duplicate names (case
   insensitive), duplicate ids and missing relationships are refused.
@@ -85,10 +86,9 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   `mc:Ignorable`/`x14ac`. Row/column edits translate `mergeCells` ranges and
   column groups as described in the grid-edit section; all other layout
   fragments stay verbatim. Unsupported worksheet children, worksheet relationships
-  other than tables, internal pivot tables and C07 drawings, `sheetProtection`,
-  worksheet-level autofilters outside tables, other drawings, comments,
-  extensions and any dangling `r:` attributes are
-  refused.
+  other than tables, internal pivots, C07 drawings and C16 annotation links,
+  `sheetProtection`, worksheet-level autofilters outside tables, other drawings
+  and comments, extensions and dangling `r:` attributes are refused.
 - Refused workbook features include protection, external references, external
   pivot caches, macros/VBA, calculation chains, additional views, hidden sheets and
   unknown elements. `xl/calcChain.xml` is refused rather than dropped. Theme
@@ -698,10 +698,13 @@ coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
-C04–C09 and X01–X29 suites under `tests/`) and deterministic `proptest`
+C04–C09, C11–C14, C16 and X01–X29 suites under `tests/`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
+`tests/card_interactions.rs` covers chart and note drawings on the same sheet,
+manual and automatic what-if trials, X02 goal seeking, X10 dependencies,
+receipt consistency, model admission and exchange refusals.
 See [What-if analysis](#what-if-analysis-c13-1079) for the C13 integration suite.
 C03 tests use synthetic fixed inputs and exact binary fractions for
 the convergence boundary. They compare incremental, full and reopened runs,
@@ -3160,8 +3163,8 @@ unsupported. There is no runtime wiring or add-in execution.
   imported `<v>` supplies an answer. `RunLimits` shares a `CancelToken` and
   at most 16,000,000 work units across the operation. Before cloning, the
   engine charges for cells, text, extra parts, defined-name XML, sheet layout,
-  spill values, chart definitions and pivot definitions, preserved XML, imported display values
-  and retained cache cells. Tableau work and full recalculations draw from
+  spill values, chart and pivot definitions, annotation messages, preserved
+  XML, imported display values and retained cache cells. Tableau work and full recalculations draw from
   the same budget. The hard iteration ceiling is 65,536 scenario rows,
   table trials, objective samples or simplex pivots, including final search
   verification. Copies admit at most 256 sheets and
@@ -3205,7 +3208,10 @@ including ZIP metadata. Keep the original under its existing access controls.
   unsupported edit ranges and any fidelity difference require preservation.
   This library supplies no cross-format encoder, password prompt, signature
   validation, macro execution, link fetch, formula evaluation or disk extraction.
-  The editable XLSX reader and its refusal rules remain separate.
+  The editable XLSX reader and its refusal rules remain separate. C16 thread
+  and person XML participate in exact member verification. Legacy note VML
+  remains opaque. The conservative macro check also flags the empty `macro`
+  attribute on C07 graphic frames. Either risk blocks copy approval.
 - `src/exchange/package.rs` and `xml.rs` identify canonical workbook parts
   and content-type overrides for XLSX, XLSM and XLSB, and the ODS media type
   and spreadsheet root. Other `mimetype` payloads are opaque. Override part
@@ -3243,6 +3249,78 @@ receipts, repackaging, corruption and limit cases. Native Excel LTSC 2024
 open, protection behavior, conversion and reopen parity remain pending in
 an authorized isolated environment with active content disabled.
 
+## Offline co-authoring (C16, #1173)
+
+`collab` is an in-memory candidate for two-author comparison. It performs no
+I/O. Use `Workbook::set_threaded_comment` or `set_legacy_note` with a worksheet
+index, a validated `CellAddr` and the complete replacement, or `None` for
+explicit removal. `Sheet::threaded_comments` and `legacy_notes` are independent
+maps. The same cell can carry both, even when it has no value. A thread has
+one root, ordered direct replies and a resolved flag. Each message and note
+retains its author, text and Gregorian calendar day such as `2024-06-15`.
+Sheet copy, move, undo and redo carry the annotations. Grid edits translate anchors
+atomically and refuse deletion or overflow of an annotated cell. Cell clearing
+and range copying leave annotations in place.
+
+- `collab/package.rs` and `package/decode.rs` handle canonical
+  `xl/threadedComments/threadedCommentN.xml`, `xl/persons/person.xml`,
+  `xl/commentsN.xml`, `xl/drawings/vmlDrawingN.vml`, relationships and content
+  types. N is the sheet ID. The workbook person relationship requires the
+  ID `sjPeople`. Thread dates use midnight UTC. Legacy note dates
+  use an ignorable Setjoin attribute since native notes lack a date field.
+  Person and message IDs are deterministic package-local links regenerated
+  on save. Reopening requires exact regeneration of these annotation parts.
+  Keep other inputs read-only, including arbitrary Excel-generated markup,
+  rich text, mentions, nested replies and custom VML.
+- Per sheet, allow 256 threads, 256 notes, 64 replies per thread, 1,024
+  messages total and 512 KiB of combined UTF-8 author, date and body data.
+  Annotation and revision author labels are at most 256 bytes and reject
+  leading or trailing whitespace. Each body is at most 16 KiB. Annotation
+  parts are capped at 4 MiB each and 16 MiB combined. The XML reader limits
+  each parsed annotation document to 65,536 nodes and five element levels.
+  VML is compared directly to the generated shapes.
+- Capture each author's exact XLSX with `Revision::new(author, base, bytes)`.
+  `collab::compare(base, &left, &right)` verifies the declared common base
+  SHA-256 and distinct author labels. `Comparison::versions()` retains both
+  immutable packages in input order for either classification. Use
+  `Revision::verify_original` to check exact bytes and the receipt in
+  `sha256()`. These hashes cannot authenticate labels or prove ancestry.
+  The caller owns durable storage and must retain inputs on any error.
+- `collab/compare.rs` compares authored cell values, formulas, styles, array
+  anchors, merges and complete annotations against the base, including
+  removals. It follows transitive formula inputs, including scoped names and
+  table references. Recalculated and blocked spill rectangles determine the
+  affected range, independently of the cached XML `ref`. A spill that appears,
+  disappears or changes size counts as an edit at its formula anchor even
+  when only an input changed. Merge edits and spill anchors expand against
+  both the original and revised ranges. For explicit array anchors, comparison
+  also reserves the calculated shape selected by a top-level `IFERROR` or
+  `IFNA` in case an earlier revision spills it. X09 still returns `#VALUE!`
+  for these arrays. Comparison creates no spill cells or display caches.
+  Any shared rectangle on the same sheet, including a shared input or
+  same-anchor edit, yields `Conflict`. `conflicts()` enumerates the target and
+  affected range for each side of every overlap. `conflict_notice()` names
+  both authors and formats those locations. Otherwise the result is
+  `Disjoint`. Neither outcome merges, selects a winner or overwrites a file.
+- Comparison requires stable sheet identities/order, names, tables and date
+  system. Unparseable formulas, dynamic `INDIRECT` or `OFFSET` references
+  (including literal targets folded by X06 and calls inside lambdas) and runtime pivot dependencies
+  (`GETPIVOTDATA`) refuse comparison. Layout, view, calculation settings,
+  validation, conditional formatting, chart and pivot metadata are outside
+  the classifier. The exact packages retain them.
+  Each input is limited to 16 MiB compressed, 32 MiB expanded, 100,000 cells,
+  100,000 formula references and 2,048 merge and array rectangles each.
+  Each side allows 2,048 affected regions, depth 64 and 2,000,000 scan units.
+  More than 8,192 conflict pairs or any exhausted budget returns a typed
+  error without publishing a partial comparison.
+
+Run `cargo test --locked -p setjoin-spreadsheet --test c16_collab` from
+`server/` for synthetic two-author cases. The crate property suite also
+checks annotation round trips. Native Excel LTSC 2024 reopen and isolated
+live collaboration service parity remain pending, including concurrent
+sorting, permission revocation and verification from a second terminal.
+There is no live merge, access control, deployment or rollout here.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -3262,7 +3340,7 @@ an authorized isolated environment with active content disabled.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
 - Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
-  rich text, comments, drawings outside C07, external pivots, worksheet-level
+  rich text, comments and drawings outside C07/C16, external pivots, worksheet-level
   autofilters outside tables, protection, macros, external links,
   `calcChain`, custom XML/metadata parts, hidden sheets, templates
   and non-canonical package layouts. (C05 adds structured tables with table
@@ -3293,7 +3371,7 @@ an authorized isolated environment with active content disabled.
   row-layout attributes are not copied. These are documented
   content-preserving normalizations, not byte-identical round trips.
 - No runtime wiring, HTTP/Drive version handoff, P01 read-only triage UX,
-  persistence, concurrency or authentication is included; those need their
+  persistence, live concurrency or authentication is included; those need their
   owning owners' approval. The pure crate has no I/O beyond explicit
   `open`/`save_new` paths.
 

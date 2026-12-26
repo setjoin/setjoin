@@ -97,6 +97,7 @@ pub(crate) struct SheetLayout {
 /// One worksheet.
 #[derive(Clone, Debug)]
 pub struct Sheet {
+    pub(crate) annotations: crate::collab::Annotations,
     pub(crate) name: String,
     pub(crate) sheet_id: u32,
     pub(crate) rel_id: String,
@@ -273,6 +274,7 @@ impl Workbook {
         validate_sheet_name(name)?;
         let mut workbook = Self::blank();
         workbook.sheets.push(Sheet {
+            annotations: Default::default(),
             name: name.to_owned(),
             sheet_id: 1,
             rel_id: "rId1".to_owned(),
@@ -599,6 +601,7 @@ impl Workbook {
         self.ensure_name_available(name)?;
         let (sheet_id, part, rel_id) = self.allocate_sheet_identity()?;
         let sheet = Sheet {
+            annotations: Default::default(),
             name: name.to_owned(),
             sheet_id,
             rel_id,
@@ -1183,6 +1186,7 @@ impl Workbook {
         let names_before = names::parse_defined_names(self.meta.defined_names.as_deref())?;
         self.shift_pivots(sheet_index, edit)?;
         self.shift_charts(&edited_name, edit)?;
+        self.sheets[sheet_index].annotations.shift(edit)?;
         transform_dirty_for_grid_edit(&mut self.calc, sheet_index, edit);
 
         // Move rows and cells first, so formula text can be translated at the

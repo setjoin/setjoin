@@ -43,8 +43,8 @@
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!
-//! VBA/macros, external links, drawings outside the [chart profile](charts), pictures/OLE/controls,
-//! comments, worksheet-level autofilters outside tables,
+//! VBA/macros, external links, pictures/OLE/controls, drawings and comments
+//! outside the [chart](charts) and [annotation](collab) profiles, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system. Linked pivots refresh with charts.
@@ -55,6 +55,7 @@
 //! independently of XLSX loading and formula calculation.
 //! [`data_model`] evaluates explicit in-memory relational reports and
 //! provides read-only refusal receipts for unsupported model sources.
+//! [`exchange`] inspects immutable sources and verifies lossless copies.
 //! [`whatif`] provides in-memory scenarios, data tables and bounded solving.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
@@ -97,6 +98,7 @@
 mod address;
 mod calc_mode;
 pub mod charts;
+pub mod collab;
 mod conditional_format;
 pub mod data_model;
 mod date;
@@ -116,8 +118,8 @@ mod names;
 pub mod pivot;
 pub mod power_query;
 pub mod print_pdf;
-mod receipt;
 mod recalc;
+mod receipt;
 mod spill;
 mod styles;
 mod sum;

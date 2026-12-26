@@ -123,6 +123,16 @@ impl<'a> Budget<'a> {
             }
         }
         for sheet in book.sheets() {
+            let threads = sheet
+                .threaded_comments()
+                .values()
+                .flat_map(|thread| std::iter::once(&thread.root).chain(&thread.replies));
+            let notes = sheet.legacy_notes().values().map(|note| &note.body);
+            for message in threads.chain(notes) {
+                self.charge(
+                    1 + message.author.len() + message.timestamp.len() + message.text.len(),
+                )?;
+            }
             let layout = &sheet.layout;
             for (name, xml) in layout
                 .root_attrs

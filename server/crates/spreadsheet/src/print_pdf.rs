@@ -36,7 +36,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::address::CellAddr;
-use crate::date::ExcelDate;
+use crate::date::{parse_iso_date, ExcelDate};
 use crate::format::HorizontalAlignment;
 use crate::model::{Sheet, Workbook};
 use crate::receipt::{hex_lower, Sha256};
@@ -984,45 +984,6 @@ enum NumericText {
     PrecisionLost,
     Integer(i64),
     Decimal(f64),
-}
-
-fn parse_iso_date(raw: &str) -> Option<ExcelDate> {
-    let bytes = raw.as_bytes();
-    let parse_digits = |range: std::ops::Range<usize>| -> Option<u32> {
-        let slice = bytes.get(range)?;
-        if !slice.iter().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let text = std::str::from_utf8(slice).ok()?;
-        text.parse::<u32>().ok()
-    };
-    if bytes.len() < 10 {
-        return None;
-    }
-    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
-        return None;
-    }
-    let year = parse_digits(0..4)?;
-    let month = parse_digits(5..7)?;
-    let day = parse_digits(8..10)?;
-    let year = i32::try_from(year).ok()?;
-    if bytes.len() == 10 {
-        return ExcelDate::from_ymd(year, month, day).ok();
-    }
-    if bytes.len() == 19 {
-        let separator = bytes.get(10).copied()?;
-        if separator != b' ' && separator != b'T' {
-            return None;
-        }
-        if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
-            return None;
-        }
-        let hour = parse_digits(11..13)?;
-        let minute = parse_digits(14..16)?;
-        let second = parse_digits(17..19)?;
-        return ExcelDate::from_ymd_hms(year, month, day, hour, minute, second).ok();
-    }
-    None
 }
 
 fn is_suspicious_literal(raw: &str) -> bool {
@@ -3975,6 +3936,7 @@ mod coverage_tests {
             .before_data
             .push(("cols".to_owned(), cols_xml.to_owned()));
         Sheet {
+            annotations: Default::default(),
             name: "Sheet1".to_owned(),
             sheet_id: 1,
             rel_id: "rId1".to_owned(),
