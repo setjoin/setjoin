@@ -1,3 +1,4 @@
+import { readMail } from '$lib/mail/protectedMail';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -577,6 +578,27 @@ describe('jmap client', () => {
 		] as const)('rejects %s without manufacturing an empty page', async (_case, fields) => {
 			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response('Email/query', fields)));
 			await expect(page()).rejects.toThrow('Unconfirmed mail response');
+		});
+
+		it('keeps hosted decryption out of partial and unconfirmed reads', async () => {
+			const list = [{ id: '7', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
+				bodyText: 'secret', preview: 'secret', attachments: [{ blobId: 'secret' }] }];
+			const fetch = vi.fn().mockResolvedValue(response('Email/get', { list }));
+			vi.stubGlobal('fetch', fetch);
+			const workspace = new AbortController();
+			for (const props of [undefined, ['id', 'preview'], ['id', 'attachments']]) {
+				const [row] = await emailGet(['7'], props, workspace.signal, '42');
+				expect(JSON.parse(fetch.mock.calls.at(-1)?.[1].body).methodCalls[0][1].properties).toContain('cryptoType');
+				expect(JSON.stringify(row)).not.toContain('secret');
+				expect(readMail(row, '42', 'preview').error?.code).toBe('unauthorized');
+			}
+			const [full] = await emailGet(['7'], ['id', 'bodyText'], workspace.signal, '42');
+			expect(readMail(full, '42', 'preview').email.bodyText).toBe('secret');
+			fetch.mockResolvedValueOnce(response('Email/get', { list, accountId: undefined }));
+			const [unconfirmed] = await emailGet(['7'], ['id', 'bodyText'], workspace.signal, '42');
+			expect(readMail(unconfirmed, '42', 'preview').error?.code).toBe('unauthorized');
+			workspace.abort();
+			expect(readMail(full, '42', 'preview').error?.code).toBe('unauthorized');
 		});
 
 		it('accepts partial, reordered hydration with an explicitly vanished message', async () => {

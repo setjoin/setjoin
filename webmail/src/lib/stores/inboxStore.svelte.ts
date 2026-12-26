@@ -19,6 +19,7 @@ import { captureMailLogin, mailLoginSignal, onlineMailPrimary } from '$lib/offli
 import type { Email, EmailBundle, Mailbox } from '$lib/types/jmap';
 import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 import type { ReceiptPolicy } from '$lib/mail/readReceipt';
+import { isCiphertext } from '$lib/mail/protectedMail';
 import type { QuickStep, SavedSearch } from '$lib/types/jmap';
 import { savedSearchList, savedSearchSet, savedSearchDelete } from '$lib/jmap/savedsearches';
 import {
@@ -530,7 +531,7 @@ export class InboxStore {
 							const byId = new SvelteMap(snippets.map(s => [s.emailId, s] as const));
 							fetched = fetched.map(email => {
 								const snippet = byId.get(email.id);
-								return snippet
+								return snippet && !isCiphertext(email)
 									? { ...email, searchSubject: snippet.subject, searchPreview: snippet.preview }
 									: email;
 							});

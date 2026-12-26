@@ -546,6 +546,16 @@ const de: Record<string, string> = {
   "compose.voting": "Abstimmungsschaltflächen",
   "compose.voting_option_placeholder": "Option {n}",
   "compose.voting_add": "+ Option hinzufügen",
+  "protection.modes": "Standardversand bietet keine Nachrichtenverschlüsselung. S/MIME verwendet Zertifikate. OpenPGP, OME und Purview-Schutz sind nicht verfügbar.",
+  "protection.requested": "S/MIME angefordert. Der Server verarbeitet die ursprüngliche Nachricht und prüft vor der Verschlüsselung alle Empfänger.",
+  "protection.draft": "Verschlüsselte Entwürfe und Offlineversand sind nicht verfügbar. Lassen Sie den Editor bis zum Versand geöffnet.",
+  "protection.missing": "Versand gesperrt. Prüfen Sie Ihr S/MIME-Zertifikat unter Einstellungen → Sicherheit.",
+  "protection.expired": "Versand gesperrt. Erneuern Sie Ihr abgelaufenes S/MIME-Zertifikat.",
+  "protection.invalid": "Versand gesperrt. Fügen Sie ein gültiges S/MIME-Zertifikat hinzu.",
+  "protection.unsupported": "Webmail unterstützt diese Verschlüsselungsmethode nicht.",
+  "protection.unauthorized": "Für diese Sitzung und dieses Postfach ist die Entschlüsselung nicht autorisiert. Öffnen Sie die Nachricht im berechtigten Postfach erneut.",
+  "protection.blocked": "Nachrichtenvorschau, Anhangdownloads und Export sind gesperrt.",
+  "protection.reply": "Webmail kann die Verschlüsselung beim Antworten, Weiterleiten oder erneuten Senden nicht beibehalten.",
   "compose.smime_encrypt": "Verschlüsseln (S/MIME)",
   "compose.smime_sign": "Signieren (S/MIME)",
   "compose.quota_exceeded":
@@ -559,7 +569,7 @@ const de: Record<string, string> = {
   "compose.smime_no_cert_hint":
     "Noch kein Signaturzertifikat – fügen Sie eines unter Einstellungen → Sicherheit hinzu.",
   "compose.smime_encrypt_no_cert":
-    "Verschlüsselung an {addresses} nicht möglich – kein Zertifikat hinterlegt. Entfernen Sie den Empfänger, importieren Sie das Zertifikat unter Einstellungen → Sicherheit, oder deaktivieren Sie die Verschlüsselung.",
+    "Keine Verschlüsselung für {addresses} möglich. Prüfen Sie unter Einstellungen → Sicherheit, ob ein gültiges Empfängerzertifikat vorliegt.",
   "compose.smime_encrypt_no_sender_cert":
     "Fügen Sie unter Einstellungen → Sicherheit Ihr eigenes S/MIME-Zertifikat hinzu, um verschlüsselte E-Mails zu senden (Sie benötigen es zum Lesen Ihrer gesendeten Kopie).",
   "compose.smime_encrypt_no_journal_cert":

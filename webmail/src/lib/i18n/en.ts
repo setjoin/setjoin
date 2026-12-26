@@ -528,6 +528,16 @@ const en: Record<string, string> = {
   "compose.voting": "Use voting buttons",
   "compose.voting_option_placeholder": "Option {n}",
   "compose.voting_add": "+ Add option",
+  "protection.modes": "Standard delivery has no message encryption. S/MIME uses certificates. OpenPGP, OME and Purview protection are unavailable.",
+  "protection.requested": "S/MIME requested. The server processes the original message and checks all recipients before encryption.",
+  "protection.draft": "Encrypted drafts and offline sending are unavailable. Keep this editor open until you send.",
+  "protection.missing": "Sending blocked. Check your S/MIME certificate in Settings → Security.",
+  "protection.expired": "Sending blocked. Renew your expired S/MIME certificate.",
+  "protection.invalid": "Sending blocked. Add a valid S/MIME certificate.",
+  "protection.unsupported": "Webmail does not support this encryption method.",
+  "protection.unauthorized": "Decryption is not authorized for this session and mailbox. Reopen the message in the authorized mailbox.",
+  "protection.blocked": "Message preview, attachment downloads and export are blocked.",
+  "protection.reply": "Webmail cannot preserve encryption when replying, forwarding or resending.",
   "compose.smime_encrypt": "Encrypt (S/MIME)",
   "compose.smime_sign": "Sign (S/MIME)",
   "compose.quota_exceeded":
@@ -540,7 +550,7 @@ const en: Record<string, string> = {
   "compose.smime_no_cert_hint":
     "No signing certificate yet — add one in Settings → Security.",
   "compose.smime_encrypt_no_cert":
-    "Can't encrypt to {addresses} — no certificate on file. Remove them, import their certificate in Settings → Security, or turn off encryption.",
+    "Can't encrypt to {addresses}. Check for a valid recipient certificate in Settings → Security.",
   "compose.smime_encrypt_no_sender_cert":
     "Add your own S/MIME certificate in Settings → Security to send encrypted mail (you need it to read your Sent copy).",
   "compose.smime_encrypt_no_journal_cert":

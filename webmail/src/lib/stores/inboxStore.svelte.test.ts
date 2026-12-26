@@ -51,6 +51,7 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 	savedSearchDelete: (...a: unknown[]) => savedSearchDelete(...a),
 }));
 
+import { protectRead, readMail } from '$lib/mail/protectedMail';
 import { InboxStore } from './inboxStore.svelte';
 
 // ── Fixtures ──
@@ -90,6 +91,21 @@ beforeEach(() => {
 
 afterEach(() => {
 	vi.useRealTimers();
+});
+
+it('revokes current and retained encrypted cards before returning to the same mailbox', () => {
+	const store = new InboxStore();
+	store.accountOverride = '42';
+	const mail = em('1', { cryptoType: 'smime-encrypted', decryptState: 'decrypted', bodyText: 'private' });
+	store.selectedEmail = protectRead(mail, '42', store.workspaceSignal);
+	store.threadEmails = [store.selectedEmail];
+	const retained = store.threadEmails[0];
+	expect(readMail(retained, '42', 'preview').email.bodyText).toBe('private');
+	store.accountOverride = null;
+	expect(store.selectedEmail).toBeNull();
+	expect(store.threadEmails).toEqual([]);
+	store.accountOverride = '42';
+	expect(readMail(retained, '42', 'preview').error?.code).toBe('unauthorized');
 });
 
 describe('InboxStore.loadEmails — standard Email/query path', () => {

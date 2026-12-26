@@ -1,3 +1,4 @@
+import { isCiphertext, withKnownEncryption } from './protectedMail';
 import type { Email } from '$lib/types/jmap';
 import type { ComposeOpts } from '$lib/stores/compose';
 
@@ -47,6 +48,7 @@ export function blocks(policy: SensitivityPolicy, action: RestrictedAction): boo
 // only same-message restrictions, preserving the caller's body and identity.
 export function withKnownSensitivity(message: Email, other?: Email): Email {
 	if (!other || message === other || message.id !== other.id) return message;
+	message = withKnownEncryption(message, other);
 	const known = messagePolicy(other);
 	const current = messagePolicy(message);
 	if (known.kind === 'advisory') {
@@ -68,6 +70,7 @@ export function threadWithListSensitivity(thread: Email[], rows: readonly Email[
 }
 
 export function composeSensitivity(message: Email): SensitivityChoice {
+	if (isCiphertext(message)) return 'restricted';
 	const policy = messagePolicy(message);
 	return policy.kind === 'advisory' ? policy.label : 'restricted';
 }
@@ -92,7 +95,7 @@ export function withReplySensitivity(opts: ComposeOpts, inbox: InboxMessages): C
 	if (!source) return opts;
 	const policy = messagePolicy(source);
 	// A newly authored reply can be sent without copying the restricted body.
-	if (policy.kind === 'enforceable') return { ...opts, omitReplyQuote: true };
+	if (isCiphertext(source) || policy.kind === 'enforceable') return { ...opts, omitReplyQuote: true };
 	return { ...opts, sensitivity: opts.sensitivity ?? policy.label };
 }
 

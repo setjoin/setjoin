@@ -1,4 +1,5 @@
 import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeLiveSnapshot } from '$lib/stores/compose';
+import type { EncryptionMode } from '$lib/mail/protectedMail';
 import { isAdvisoryLabel, type SensitivityChoice } from '$lib/mail/sensitivity';
 
 export const DRAFT_RECOVERY_STORAGE_KEY = 'sj-401-draft-recovery';
@@ -17,6 +18,7 @@ export interface RecoveredDraft {
 	body?: string;
 	priority?: 'high' | 'normal' | 'low';
 	sensitivity?: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories?: string[];
 	scheduledAt?: string;
 	readReceipt?: boolean;
@@ -112,6 +114,7 @@ function toRecoveredDraft(live: ComposeLiveSnapshot): RecoveredDraft | null {
 	if (live.subject.trim()) draft.subject = live.subject;
 	if (hasBody) draft.body = cleanedBody;
 	if (live.priority && live.priority !== 'normal') draft.priority = live.priority;
+	if (live.encryptionMode && live.encryptionMode !== 'standard') draft.encryptionMode = live.encryptionMode;
 	if (live.sensitivity && live.sensitivity !== 'normal') draft.sensitivity = live.sensitivity;
 	if (Array.isArray(live.categories) && live.categories.length > 0) {
 		draft.categories = live.categories.filter((c) => typeof c === 'string' && c.length > 0);
@@ -151,6 +154,11 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 	if (hasBody) draft.body = cleanedBody;
 	if (item.priority === 'high' || item.priority === 'normal' || item.priority === 'low') {
 		draft.priority = item.priority;
+	}
+	if (item.encryptionMode !== undefined) {
+		const mode = item.encryptionMode;
+		if (mode !== 'standard' && mode !== 'smime' && mode !== 'pgp' && mode !== 'ome' && mode !== 'purview') return null;
+		draft.encryptionMode = mode;
 	}
 	if (isAdvisoryLabel(item.sensitivity) || item.sensitivity === 'restricted') {
 		draft.sensitivity = item.sensitivity;

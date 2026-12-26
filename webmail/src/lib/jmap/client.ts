@@ -1,4 +1,5 @@
 // JMAP HTTP client (RFC 8620)
+import { protectRead } from "$lib/mail/protectedMail";
 import { mailLoginGeneration, mailLoginSignal } from "$lib/offline/mailLogin";
 import { httpRequest, typedFetch } from "$lib/http";
 import { attachDeviceProofHeaders } from "$lib/native/deviceProof";
@@ -704,6 +705,7 @@ export const FULL_EMAIL_PROPS = [
   "hasAttachment",
   "preview",
   "keywords",
+  "cryptoType",
   "bodyText",
   "bodyHTML",
   "inlineImages",
@@ -738,6 +740,12 @@ export async function emailGetWithState(
   signal?: AbortSignal,
   options?: MailReadOptions | string | null,
 ): Promise<EmailGetResult> {
+  const login = mailLoginSignal();
+  // Include protection metadata on partial reads too (including native prefetch).
+  if (properties && !properties.includes("cryptoType") &&
+      properties.some(key => ["preview", "bodyText", "bodyHTML", "attachments"].includes(key))) {
+    properties = [...properties, "cryptoType"];
+  }
   const context = mailPageContext(options, signal);
   const data = await jmapCall(
     [
@@ -755,6 +763,7 @@ export async function emailGetWithState(
             "subject",
             "receivedAt",
             "hasAttachment",
+            "cryptoType",
             "preview",
             "keywords",
           ],
@@ -771,8 +780,13 @@ export async function emailGetWithState(
   // `state` is a plain RFC 8620 Email/get response field; the shared response
   // type does not carry it yet (unvalidated wire cast, same as emailChanges).
   const raw = resp as unknown as Record<string, unknown>;
+  const full = properties?.includes("bodyText") && !login.aborted &&
+    resp.accountId === context.accountId && data.methodResponses.length === 1 &&
+    data.methodResponses[0][0] === "Email/get" && data.methodResponses[0][2] === "0" && !resp.type;
+  const requested = new Set(ids);
   return {
-    list: (resp.list as Email[]) ?? [],
+    list: ((resp.list as Email[]) ?? []).map(mail =>
+      protectRead(mail, full && requested.has(mail.id) ? context.accountId : null, signal)),
     state: String(raw.state ?? ""),
   };
 }

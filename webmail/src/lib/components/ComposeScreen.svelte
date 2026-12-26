@@ -26,6 +26,7 @@
 	import { loadGroups } from '$lib/stores/contactGroups';
 	import { mentionsAttachment } from '$lib/utils/attachmentReminder';
 	import SensitivityPicker from './mail/SensitivityPicker.svelte';
+	import { isCiphertext, ProtectionError, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
 	import { composeSensitivity } from '$lib/mail/sensitivity';
 	import type { EmailAddress } from '$lib/types/jmap';
 	import { t, formatDate, formatDateTime } from '$lib/i18n';
@@ -91,7 +92,7 @@
 	// cross this exact own insertion and never a real user edit.
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
-	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; current: Current } | null>(null);
+	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; encryptionMode: EncryptionMode; current: Current } | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
 	// their mailbox and can be opened independently in another compose window.
 	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
@@ -115,6 +116,9 @@
 	let sentCopyPicker = $state<SentCopyPicker>();
 	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
+	const encryptionRequested = $derived(compose.encryptionMode !== 'standard');
+	const draftBlocked = $derived(sensitivityBlocked || encryptionRequested);
+	const encryptionError = $derived(compose.encryptionError);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
 	let sent = $state(false);
@@ -325,13 +329,7 @@
 	// The attachment cap + upload state (compose.uploading/compose.uploadErrors) + handleFiles live
 	// in ComposeStore now; MAX_ATTACH_BYTES is imported for the over-cap indicator.
 	let dragActive = $state(false); // dashed scrim over the compose main while a file is dragged over it
-	let hasDefaultCert = $state(false);
-	// P4-5: recipients that can't receive encrypted mail (no usable cert on file),
-	// surfaced as a toggle-time hint when Encrypt is on. Populated by the recipient
-	// cert-presence API (Phase 2/P6 lane); stays [] until that endpoint lands, so
-	// the hint simply doesn't show. The send-time fail-closed check is the
-	// authoritative gate that blocks the send and names every gap.
-	let encryptNoCertRecipients = $state<string[]>([]);
+	const hasDefaultCert = $derived(compose.certificates.some(c => c?.isDefault));
 	let showSignatureMenu = $state(false);
 	let showTemplateMenu = $state(false);
 	let showOrganizationTemplates = $state(false);
@@ -516,6 +514,7 @@
 		compose.subject = opts.subject ?? '';
 		compose.priority = opts.priority ?? 'normal';
 		compose.sensitivity = opts.sensitivity ?? 'normal';
+		compose.encryptionMode = opts.encryptionMode ?? 'standard';
 		compose.categories = opts.categories ?? [];
 		compose.attachments = opts.attachments ?? [];
 		compose.scheduledAt = opts.scheduledAt ?? '';
@@ -539,12 +538,12 @@
 		sent = false;
 		compose.editingDraftId = opts.draftId ?? null;
 		initialDraftKey = opts.draftId ? draftKey(sharedId, opts.draftId) : null;
-		showMore = false;
+		showMore = compose.encryptionMode !== 'standard';
 		scheduleMode = 'now';
 		compose.sendTags = [];
 		assistBusy = false;
 		assistHint = '';
-		hasDefaultCert = false;
+		compose.certificates = [];
 
 		if (opts.isRecoveredSnapshot) {
 			showCc = Boolean(opts.cc);
@@ -569,14 +568,13 @@
 		loadMailboxes();
 		loadSignatures();
 		loadTemplates();
-		// F2: load S/MIME cert state so we can warn at toggle-time (not just at Send).
-		// Non-critical — a failure simply leaves hasDefaultCert false (no hint shown).
-		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', {
+		// No certificate evidence means no encrypted submission.
+		typedFetch<{ certs?: Certificate[] }>('/auth/me/smime/certs', {
 			signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
 		})
 			.then((data) => {
 				if (closed || !mountedLogin()) return;
-				hasDefaultCert = (data.certs ?? []).some((c) => c.isDefault);
+				compose.certificates = Array.isArray(data.certs) ? data.certs : [];
 			})
 			.catch(() => {});
 		// Load personal contact groups so "send to group" is searchable in the
@@ -616,6 +614,7 @@
 			body: editorRef?.getHTML() || compose.bodyHtml,
 			priority: compose.priority,
 			sensitivity: compose.sensitivity,
+			encryptionMode: compose.encryptionMode,
 			categories: [...compose.categories],
 			scheduledAt: compose.scheduledAt,
 			readReceipt: compose.readReceipt,
@@ -719,6 +718,7 @@
 			compose.bodyText,
 			compose.priority,
 			compose.sensitivity,
+			compose.encryptionMode,
 			compose.categories,
 			compose.attachments.map((a) => [a.name, a.size, a.blobId, a.uploadId, a.status, a.inline]),
 			compose.scheduledAt,
@@ -810,7 +810,7 @@
 		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
 		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
 	);
-	const exitRetryBlocked = $derived(sensitivityBlocked || exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
+	const exitRetryBlocked = $derived(draftBlocked || exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
 
 	async function attemptExitSave() {
 		if (exitSaveBusy || !session || closed) return;
@@ -1130,6 +1130,11 @@
 			if (!current()) return;
 			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, signal, account);
 			if (current() && email?.id === replyToId) {
+				if (isCiphertext(email)) {
+					compose.sensitivity = 'restricted';
+					error = t('protection.reply');
+					return;
+				}
 				if (!compose.to) compose.to = email.from?.[0]?.email || '';
 				const sensitivity = composeSensitivity(email);
 				if (sensitivity === 'restricted') return;
@@ -1167,6 +1172,11 @@
 			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
 			if (signal.aborted || !mountedLogin()) return;
 			if (!email) return;
+			if (isCiphertext(email)) {
+				compose.sharedDraftReadOnly = true;
+				draftLoadError = t('protection.blocked');
+				return;
+			}
 			const editorHydration = compose.applyHydration(hydration, () => {
 				compose.fromEmail = email.from?.[0]?.email || userEmail || '';
 				compose.to = email.to?.map((a: { name?: string; email: string }) => a.name ? `${a.name} <${a.email}>` : a.email).join(', ') || '';
@@ -1238,7 +1248,7 @@
 	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
 		// buildMsg omits incomplete attachments. A receipt for that partial
 		// payload must never mark the editor as safe to close.
-		if (sensitivityBlocked || writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
+		if (draftBlocked || writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
 		const edit = revision;
 		const snapshot = draftFingerprint();
 		const write = beginWrite('saving');
@@ -1265,7 +1275,7 @@
 	}
 
 	async function handleSend() {
-		if (sensitivityBlocked || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1304,6 +1314,7 @@
 		if (!write) return;
 		const account = compose.sharedAccountId;
 		const from = compose.fromEmail;
+		const encryptionMode = compose.encryptionMode;
 		let outcome: ReplyOutcome = 'failed';
 		sending = true;
 		if (draftTimer) clearTimeout(draftTimer);
@@ -1357,7 +1368,7 @@
 			const afterReset = captureEditor();
 			const grant = sharedAccounts.find((entry) => entry.id === account);
 			const valid = () => afterReset() && (!account || (!!grant && sharedAccounts.includes(grant)));
-			const ticket = { id: emailId, account, from, current: valid };
+			const ticket = { id: emailId, account, from, encryptionMode, current: valid };
 			cancelTicket = ticket;
 			undoSendEmailId = emailId;
 			undoCountdown = onSendUndoWindowSeconds;
@@ -1392,7 +1403,9 @@
 				return;
 			}
 			if (!current()) return;
-			if (e instanceof MailWriteIssue && e.reason === 'unavailable') {
+			if (e instanceof ProtectionError) {
+				error = t(`protection.${e.code}`);
+			} else if (e instanceof MailWriteIssue && e.reason === 'unavailable') {
 				error = e.code === 'sensitivity' ? t('sensitivity.unavailable') : t('mail.write_offline');
 			} else {
 				error = e instanceof SubmissionMarkerError ? mapSubmissionMarker(e) : t('compose.send_failed');
@@ -1457,11 +1470,11 @@
 			if (!ticket.current()) return;
 			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
 			filing = null;
-			composeStore.open(
-				ticket.account
-					? { draftId: ticket.id, restored: true, accountId: ticket.account, from: ticket.from }
-					: { draftId: ticket.id, restored: true },
-			);
+			composeStore.open({
+				draftId: ticket.id, restored: true,
+				...(ticket.account ? { accountId: ticket.account, from: ticket.from } : {}),
+				...(ticket.encryptionMode !== 'standard' ? { encryptionMode: ticket.encryptionMode } : {}),
+			});
 		} catch {
 			if (ticket.current()) {
 				if (filing) cancelTicket = ticket;
@@ -2089,7 +2102,7 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={sensitivityBlocked || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
@@ -2212,6 +2225,12 @@
 				{/if}
 				<Switch label={t('compose.read_receipt')} checked={compose.readReceipt} onchange={() => (compose.readReceipt = !compose.readReceipt)} />
 				<SensitivityPicker {compose} disabled={writeBlocked || exitSaveBusy} onChange={edited} />
+				{#if encryptionRequested}
+					<p class="cp-smime-hint" role={encryptionError ? 'alert' : 'status'}>
+						{encryptionError ? t(`protection.${encryptionError.code}`) : t('protection.requested')}
+						{t('protection.draft')}
+					</p>
+				{/if}
 
 				<!-- Task 6: Meeting -->
 				<h3 class="cp-section-head">{t('compose.meeting')}</h3>
@@ -2290,13 +2309,15 @@
 			{/each}
 		</div>
 	{/if}
-						<Switch label={t('compose.smime_encrypt')} checked={compose.smimeEncrypt} onchange={() => (compose.smimeEncrypt = !compose.smimeEncrypt)} />
+						<Switch label={t('compose.smime_encrypt')} description={t('protection.modes')}
+							checked={compose.encryptionMode === 'smime'} disabled={writeBlocked || exitSaveBusy || encryptionError?.code === 'unsupported'}
+							onchange={(event) => {
+								compose.encryptionMode = event.currentTarget.checked ? 'smime' : 'standard';
+								edited();
+							}} />
 						<Switch label={t('compose.smime_sign')} checked={compose.smimeSign} onchange={() => (compose.smimeSign = !compose.smimeSign)} />
 						{#if compose.smimeSign && !hasDefaultCert}
 							<p class="cp-smime-hint">{t('compose.smime_no_cert_hint')}</p>
-						{/if}
-						{#if compose.smimeEncrypt && encryptNoCertRecipients.length > 0}
-							<p class="cp-smime-hint">{t('compose.smime_encrypt_no_cert_hint', { addresses: encryptNoCertRecipients.join(', ') })}</p>
 						{/if}
 						<Switch label={t('compose.plainTextOnly')} checked={compose.plainTextOnly} onchange={() => (compose.plainTextOnly = !compose.plainTextOnly)} />
 						<div class="cp-categories">
@@ -2351,6 +2372,8 @@
 	<p>{t('compose.exit_reason')}</p>
 	{#if sensitivityBlocked}
 		<p role="alert">{t('sensitivity.unavailable')}</p>
+	{:else if encryptionRequested}
+		<p role="alert">{t('protection.draft')}</p>
 	{:else if exitSaveBusy}
 		<p role="status">{t('compose.exit_saving')}</p>
 	{:else if exitSaveOutcome !== 'idle'}
@@ -2362,7 +2385,7 @@
 	{/if}
 	{#snippet footer()}
 		<div class="draft-exit-actions">
-		<Button variant="primary" size="sm" disabled={sensitivityBlocked || exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
+		<Button variant="primary" size="sm" disabled={draftBlocked || exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
 			{t('compose.exit_saveAndClose')}
 		</Button>
 		{#if exitSaveOutcome === 'failed' && !exitRetryBlocked}
@@ -2535,7 +2558,7 @@
 	.cp-sig-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.cp-sig-empty { padding: 6px 10px; font-size: var(--text-xs); color: var(--text-caption); }
 	.cp-undo-hint { font-size: var(--text-2xs); color: var(--text-caption); }
-	.cp-smime-hint { font-size: var(--text-2xs); color: var(--text-caption); margin: 2px 0 0; }
+	.cp-smime-hint { font-size: var(--text-sm); color: var(--text-caption); margin: var(--space-1) 0 0; }
 	.draft-save-error { color: var(--danger-fg); font-size: var(--text-xs); font-weight: 500; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
 
 	.undo-toast { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--surface-card); border: 1px solid var(--border-default); border-radius: var(--radius-md); box-shadow: var(--shadow-md); font-size: var(--text-sm); margin-top: 8px; }

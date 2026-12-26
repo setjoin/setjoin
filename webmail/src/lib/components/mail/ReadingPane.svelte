@@ -22,6 +22,7 @@
 	import QuickStepsBar from '$lib/components/QuickStepsBar.svelte';
 	import { LOCATION_ROLES } from '$lib/stores/tagHelpers';
 	import { resolveReceiptAction, type ReceiptPolicy } from '$lib/mail/readReceipt';
+	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
 	import { printMessage } from '$lib/mail/printMessage';
 	import { blocks, messagePolicy, threadContext, withKnownSensitivity } from '$lib/mail/sensitivity';
 	import { t, locale } from '$lib/i18n';
@@ -139,8 +140,8 @@
 		readReceiptPolicy = 'ask',
 		userEmail = '',
 		accountId = '',
-		composeDisabled = false,
-		composeDisabledReason = '',
+		composeDisabled: readOnly = false,
+		composeDisabledReason: readOnlyReason = '',
 		senderControlEnabled = false,
 		mailWorkEnabled = false,
 		mailWorkCanCollaborate = false,
@@ -154,6 +155,10 @@
 	const cards = $derived(emails && emails.length ? emails : [email]);
 	const contextMessage = $derived(threadContext(email, cards));
 	const policy = $derived(messagePolicy(contextMessage));
+	const encrypted = $derived(isCiphertext(contextMessage));
+	const access = $derived(readMail(contextMessage, accountId, 'preview'));
+	const composeDisabled = $derived(readOnly || encrypted);
+	const composeDisabledReason = $derived(encrypted ? t('protection.reply') : readOnlyReason);
 
 	// Expanded cards. Seed to the newest message; reset whenever the newest changes
 	// (thread switch, or the thread finishing its cross-folder fetch). Uses the same
@@ -186,8 +191,8 @@
 	// MAM watermark: show iff the native shell is present AND the policy requires it.
 	const watermarkOn = $derived(isNative() && offline.watermarkEnabled);
 
-	// ── Copilot assist: ONE Sparkles menu — Summarize + Translate (always enabled) ──
-	const featureAssist = true;
+	// Keep decrypted content out of summarization, translation and suggested replies.
+	const featureAssist = $derived(!encrypted);
 	type AssistMode = 'summary' | 'translation';
 	let assistMode = $state<AssistMode>('summary');
 	let assistResult = $state('');
@@ -212,7 +217,7 @@
 	};
 
 	async function runAssist(mode: AssistMode) {
-		if (assistLoading) return;
+		if (!featureAssist || assistLoading) return;
 		const login = captureMailLogin();
 		const key = replyKey;
 		const current = () => login() && !closed && key === replyKey;
@@ -286,7 +291,7 @@
 	let tagSearch = $state('');
 	let newTagName = $state('');
 	let replyText = $state('');
-	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id]));
+	let replyKey = $derived(JSON.stringify(['reply', accountId, email.id, encrypted]));
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
 	let closed = false;
@@ -606,7 +611,7 @@
 				...(featureAssist
 					? [{ id: 'assist', label: t('mail.assist'), kind: 'menu' as const, priority: 5, width: 30, align: 'end' as const, icon: iconAssist, menuItems: assistMenuItems, onMenuSelect: (id: string) => runAssist(id === 'translate' ? 'translation' : 'summary') }]
 					: []),
-				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, disabled: blocks(policy, 'print'), onclick: () => printMessage(contextMessage) },
+				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, disabled: !!access.error || blocks(policy, 'print'), onclick: () => { printMessage(contextMessage, accountId); } },
 				{ id: 'star', label: isStarred ? 'Unstar' : 'Star', kind: 'icon', pinned: true, priority: 10, width: 26, align: 'end', active: isStarred, icon: iconStar, onclick: onStar }
 			]}
 		/>
@@ -636,7 +641,7 @@
 
 		<!-- Copilot assist panel: summary OR translation.
 		     PLAIN TEXT only — never {@html}. -->
-		{#if assistLoading || assistResult || assistError}
+		{#if featureAssist && (assistLoading || assistResult || assistError)}
 			{@const panelTitle = assistMode === 'translation' ? t('mail.translate_title') : t('mail.summarize_title')}
 			<div class="sj-reading-body__summary" role="region" aria-label={panelTitle}>
 				<div class="sj-reading-body__summary-head">
@@ -671,7 +676,7 @@
 		{/if}
 
 		<!-- Subject -->
-		<h1 class="sj-reading-body__subject">{email.subject || '(no subject)'}</h1>
+		<h1 class="sj-reading-body__subject">{access.error ? t('inbox.encrypted_placeholder') : access.email.subject || '(no subject)'}</h1>
 
 		<!-- Follow-up due chip (A2) -->
 		{#if followUpDueLabel}
@@ -741,8 +746,8 @@
 					onReply={onReply}
 					onReplyAll={onReplyAll}
 					onForward={onForward}
-					contextForwardBlocked={blocks(policy, 'forward')}
-					onResend={policy.kind === 'advisory' ? onResend : undefined}
+					contextForwardBlocked={encrypted || blocks(policy, 'forward')}
+					onResend={!encrypted && policy.kind === 'advisory' ? onResend : undefined}
 					onVoteResponse={onVoteResponse}
 					composeDisabled={composeDisabled}
 					composeDisabledReason={composeDisabledReason}
@@ -752,7 +757,7 @@
 
 		<!-- Quick Steps (A2) -->
 		<!-- A macro can forward mail and its server-side definition can change. -->
-		{#if quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
+		{#if !encrypted && quickSteps.length > 0 && onApplyQuickStep && policy.kind === 'advisory'}
 			<div class="sj-reading-body__quicksteps">
 				<QuickStepsBar
 					quickSteps={quickSteps}

@@ -15,6 +15,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
+	import { isCiphertext, readMail } from '$lib/mail/protectedMail';
 	import SensitivityNotice from './SensitivityNotice.svelte';
 	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import SenderCard from './SenderCard.svelte';
@@ -65,7 +66,7 @@
 	}
 
 	let {
-		email,
+		email: source,
 		expanded,
 		onToggle,
 		accountId = '',
@@ -89,11 +90,14 @@
 	let showDelivery = $state(false);
 	// The attachment currently open in the inline preview dialog (image/PDF only).
 	let previewAtt = $state<Attachment | null>(null);
+	const access = $derived(readMail(source, accountId, 'preview'));
+	const email = $derived(access.email);
 	const policy = $derived(messagePolicy(email));
-	const forwardBlocked = $derived(contextForwardBlocked || blocks(policy, 'forward'));
-	const downloadBlocked = $derived(blocks(policy, 'download'));
+	const forwardBlocked = $derived(isCiphertext(source) || contextForwardBlocked || blocks(policy, 'forward'));
+	const downloadBlocked = $derived(!!readMail(source, accountId, 'attachment').error || blocks(policy, 'download'));
 	$effect(() => {
 		if (downloadBlocked) previewAtt = null;
+		if (access.error) showDelivery = false;
 	});
 	// Quoted-tail visibility (WAVE-5 #6). Per-card; the pill toggles it.
 	let showQuoted = $state(false);
@@ -119,7 +123,7 @@
 	// {imported,skipped,errors} result. Reuses the same import surface CsvImportModal
 	// drives, so jmap_state/push already fire on a successful import.
 	async function addToContacts(att: Attachment) {
-		if (addingContactBlobId) return;
+		if (downloadBlocked || addingContactBlobId) return;
 		addingContactBlobId = att.blobId;
 		try {
 			if (get(addressBooks).length === 0) await loadAddressBooks();
@@ -164,7 +168,7 @@
 	// unchanged otherwise. Row identity is the opaque transfer key (account +
 	// blob), never the filename; row STATE arrives from the E3/E4 controller
 	// through e5ui — this card can never invent a completion.
-	const e5TransfersActive = $derived(!downloadBlocked && e5ui.active && e5ui.durableTransferAvailable);
+	const e5TransfersActive = $derived(!isCiphertext(email) && !downloadBlocked && e5ui.active && e5ui.durableTransferAvailable);
 	function transferKey(blobId: string): string {
 		return `${accountId}:${blobId}`;
 	}
@@ -238,9 +242,7 @@
 
 	// SP1 P5 (D-F1): an encrypted message whose decrypt-on-read did NOT succeed shows
 	// a calm can't-decrypt panel instead of the body — never a blank pane, never red.
-	const cantDecrypt = $derived(
-		email.cryptoType === 'smime-encrypted' && email.decryptState !== 'decrypted',
-	);
+	const cantDecrypt = $derived(access.error);
 
 	// Visible (non-inline) attachments for the chip row.
 	const visibleAttachments = $derived(
@@ -354,7 +356,7 @@
 	}
 </script>
 
-<div class="sj-msg-card" class:sj-msg-card--expanded={expanded} class:no-print={blocks(policy, 'print')}>
+<div class="sj-msg-card" class:sj-msg-card--expanded={expanded} class:no-print={!!cantDecrypt || blocks(policy, 'print')}>
 	<SensitivityNotice {policy} />
 	{#if expanded}
 		<!-- Sender block. The avatar is its OWN trigger (SenderCard people-pane); the
@@ -397,11 +399,11 @@
 						<!-- SP1 P5 (D-F4): the Lock idiom is DISTINCT from the verified
 						     ShieldCheck — a decrypted encrypted message shows the Lock
 						     "Encrypted" chip ALONGSIDE (not instead of) a verified badge. -->
-						{#if email.cryptoType === 'smime-encrypted' && email.decryptState === 'decrypted'}
+						{#if isCiphertext(email) && !cantDecrypt}
 							<span class="sj-reading-body__smime-badge sj-reading-body__smime-badge--encrypted"
 								title={t('inbox.encrypted_indicator')}>
 								<Icon name="Lock" size={12} strokeWidth={1.75} />
-								{t('inbox.encrypted_indicator')}
+								{t('inbox.smime_encrypted')}
 							</span>
 						{/if}
 					</div>
@@ -444,11 +446,13 @@
 				>
 					<Icon name="Forward" size={15} strokeWidth={1.75} />
 				</IconButton>
-				<Menu items={moreMenuItems} onSelect={handleMoreMenuSelect} label="More actions" align="end">
-					{#snippet children()}
-						<Icon name="MoreHorizontal" size={16} strokeWidth={1.75} />
-					{/snippet}
-				</Menu>
+				{#if !cantDecrypt}
+					<Menu items={moreMenuItems} onSelect={handleMoreMenuSelect} label="More actions" align="end">
+						{#snippet children()}
+							<Icon name="MoreHorizontal" size={16} strokeWidth={1.75} />
+						{/snippet}
+					</Menu>
+				{/if}
 			</div>
 		</div>
 
@@ -469,18 +473,21 @@
 		<!-- Body -->
 		<div class="sj-reading-body__content">
 			{#if cantDecrypt}
-				<!-- SP1 P5 (D-F1): calm can't-decrypt panel — neutral, never red. The
-				     two variants explain WHY without alarm; no body / preview shown. -->
-				<div class="sj-reading-body__decrypt-state">
+				<div class="sj-reading-body__decrypt-state" role="status">
 					<Icon name="Lock" size={16} strokeWidth={1.75} />
-					{#if email.decryptState === 'no_key'}
+					{#if cantDecrypt.code === 'unauthorized'}
+						<p class="sj-reading-body__decrypt-msg">{t('protection.unauthorized')}</p>
+					{:else if cantDecrypt.code === 'unsupported'}
+						<p class="sj-reading-body__decrypt-msg">{t('protection.unsupported')}</p>
+					{:else if cantDecrypt.code === 'missing'}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_no_key')}</p>
 						<a class="sj-reading-body__decrypt-link" href="/settings/security">{t('inbox.decrypt_no_key_link')}</a>
-					{:else if email.decryptState === 'wrong_key'}
+					{:else if cantDecrypt.code === 'invalid'}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_wrong_key')}</p>
 					{:else}
 						<p class="sj-reading-body__decrypt-msg">{t('inbox.decrypt_error')}</p>
 					{/if}
+					<p class="sj-reading-body__decrypt-msg">{t('protection.blocked')}</p>
 				</div>
 			{:else}
 				{#if email.bodyHTML && sanitizedHTML}
@@ -613,7 +620,7 @@
 							</a>
 						{/if}
 					{/if}
-					{#if isVCard(att)}
+					{#if !isCiphertext(email) && isVCard(att)}
 						<IconButton
 							label={t('inbox.add_to_contacts')}
 							variant="ghost"
@@ -687,18 +694,18 @@
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />
 			{/if}
-			<span class="sj-msg-card__summary-preview">{email.preview ?? ''}</span>
+			<span class="sj-msg-card__summary-preview">{isCiphertext(email) ? t('inbox.encrypted_placeholder') : email.preview ?? ''}</span>
 			<span class="sj-msg-card__summary-date">{shortDate}</span>
 		</button>
 	{/if}
 </div>
 
-{#if showDelivery}
+{#if showDelivery && !cantDecrypt}
 	<DeliveryPanel
 		emailId={email.id}
 		rawUrl={downloadBlocked ? undefined : `/api/messages/${email.id}/download`}
 		open
-		onResend={policy.kind === 'enforceable' || contextForwardBlocked ? undefined : onResend}
+		onResend={policy.kind === 'enforceable' || forwardBlocked ? undefined : onResend}
 		onClose={() => (showDelivery = false)}
 	/>
 {/if}

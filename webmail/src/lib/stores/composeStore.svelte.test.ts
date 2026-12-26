@@ -578,7 +578,24 @@ describe('ComposeStore.mentionRecipient (@-mention in the body)', () => {
 });
 
 describe('ComposeStore.buildSubmission (slice 2b)', () => {
-	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', () => {
+	it.each(['smime', 'pgp', 'ome', 'purview'] as const)('never stages or falls back to plaintext for unavailable %s', async mode => {
+		vi.clearAllMocks();
+		const c = new ComposeStore();
+		c.encryptionMode = mode;
+		c.mailboxes = MAILBOXES;
+		c.to = 'a@example.test';
+		c.bodyText = 'secret';
+		const code = mode === 'smime' ? 'missing' : 'unsupported';
+		expect(() => c.buildMsg(null)).toThrow(code);
+		expect(() => c.buildSubmission('E9', '', 'now', 30)).toThrow(code);
+		await expect(c.saveDraft(null, '')).resolves.toBe('skipped');
+		await expect(c.createAndSubmit(null, '', 'now', 30)).rejects.toMatchObject({ operation: 'send', code });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+		c.switchSenderMailbox('shared');
+		expect(c.encryptionMode).toBe(mode);
+	});
+	it('omits envelope so server preserves to/cc/bcc, and carries scheduled-send + tag-on-send + S/MIME intents', ({ onTestFinished }) => {
 		const c = new ComposeStore();
 		c.fromEmail = 'me@corp.test';
 		c.to = 'a@x.test, b@y.test';
@@ -587,7 +604,10 @@ describe('ComposeStore.buildSubmission (slice 2b)', () => {
 		c.scheduledAt = '2024-06-15T09:00';
 		c.sendTags = ['tag1', 'tag2'];
 		c.smimeSign = true;
-		c.smimeEncrypt = true;
+		c.encryptionMode = 'smime';
+		vi.setSystemTime(new Date('2024-06-15'));
+		onTestFinished(() => { vi.useRealTimers(); });
+		c.certificates = [{ issuedAt: '2024-06-14', expiresAt: '2024-06-16', isDefault: true }];
 
 		const msg = c.buildMsg(null, 'fallback@corp.test');
 		expect(msg.from).toEqual([{ email: 'me@corp.test' }]);

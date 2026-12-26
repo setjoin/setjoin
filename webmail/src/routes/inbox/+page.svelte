@@ -21,6 +21,7 @@
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
 	import { selectionFromUrl, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+	import { isCiphertext } from '$lib/mail/protectedMail';
 	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
@@ -360,6 +361,11 @@
 	// bypass a merely-disabled toolbar button).
 	function openComposeInContext(opts: ComposeOpts = {}) {
 		if (sharedReadOnly) return;
+		const source = opts.replyTo && composeSource(opts.replyTo, store);
+		if (source && isCiphertext(source)) {
+			showToast(t('protection.reply'));
+			return;
+		}
 		opts = withReplySensitivity(opts, store);
 		// Multi-compose cap (QoL #18): open() returns null when 3 windows are already
 		// open — toast and ask the user to close one rather than silently no-op.
@@ -793,6 +799,10 @@
 
 	function forwardEmail() {
 		if (!selectedSource || !selectedPolicy) return;
+		if (isCiphertext(selectedSource)) {
+			showToast(t('protection.reply'));
+			return;
+		}
 		if (blocks(selectedPolicy, 'forward')) {
 			showToast(t('sensitivity.noForward'));
 			return;
@@ -804,7 +814,7 @@
 	// recipients/subject/body (resendPrefill carries no id — brand-new submission,
 	// never a reuse of the immutable bounced queue row / its Message-ID).
 	function resendEmail() {
-		if (!selectedSource || selectedPolicy?.kind !== 'advisory') return;
+		if (!selectedSource || isCiphertext(selectedSource) || selectedPolicy?.kind !== 'advisory') return;
 		openComposeInContext(resendPrefill(selectedSource));
 	}
 
@@ -861,7 +871,7 @@
 	// Apply a Quick Step macro to the selected message (A2). Plain confirmation
 	// toast (no undo) — a macro runs multiple actions, so a partial revert misleads.
 	async function applyQuickStepTo(id: string) {
-		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep || selectedPolicy?.kind !== 'advisory') return;
+		if (!guardMutate() || inSharedContext || !store.selectedEmail || !selectedSource || isCiphertext(selectedSource) || store.applyingQuickStep || selectedPolicy?.kind !== 'advisory') return;
 		const current = workspace();
 		if (!current()) return;
 		store.applyingQuickStep = id;
@@ -949,7 +959,7 @@
 		const owner = workspace(true);
 		const paneCurrent = () => epoch === paneEpoch && store.selectedEmail?.id === email?.id;
 		const visible = () => owner() && paneCurrent();
-		if (!email || !text.trim() || !visible()) return 'failed';
+		if (!email || isCiphertext(email) || !text.trim() || !visible()) return 'failed';
 		try {
 			const result = await actionStore.dispatch({
 				type: 'sendReply', email, text, selfEmail: $user?.email || '', paneCurrent,

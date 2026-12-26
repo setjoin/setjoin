@@ -2,6 +2,7 @@ import { renderEmailBodyHTML } from '$lib/sanitize';
 import { localeCode, t } from '$lib/i18n';
 import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { Email } from '$lib/types/jmap';
+import { readMail } from './protectedMail';
 import { blocks, messagePolicy } from './sensitivity';
 
 // Header fields + the plain-text body fallback are escaped via escapeHtml. The HTML
@@ -21,7 +22,9 @@ import { blocks, messagePolicy } from './sensitivity';
  * view never fetches trackers the reading pane blocked, and the CSP below backs
  * that up at the document level.
  */
-export function printMessage(email: Email): void {
+export function printMessage(message: Email, accountId = '') {
+	const { email, error } = readMail(message, accountId, 'export');
+	if (error) return error;
 	if (blocks(messagePolicy(email), 'print')) return;
 	const from = email.from?.[0];
 	const fromName = from?.name || from?.email || '';
