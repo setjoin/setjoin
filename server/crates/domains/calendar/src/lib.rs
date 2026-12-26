@@ -23,6 +23,7 @@ pub mod reminder_planner;
 pub mod resource_booking_itip;
 pub mod room_policy;
 pub mod sql;
+pub mod task_dependency_dag;
 pub mod vcard_merge;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
