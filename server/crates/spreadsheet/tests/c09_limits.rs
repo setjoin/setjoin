@@ -404,3 +404,37 @@ fn large_range_work_and_memory_stop_after_staging_and_ignore_imported_caches() {
     );
     assert_eq!(raw, original);
 }
+
+#[test]
+fn lambda_invocations_check_the_callee_and_every_argument() {
+    let profile = LimitProfile {
+        max_rows: 10,
+        max_arguments: 2,
+        max_nesting_depth: 3,
+        ..PROFILE
+    };
+    profile.check_formula("=LAMBDA(x,x)(A10)").unwrap();
+    assert_limit(
+        profile.check_formula("=LAMBDA(x,x)(A1048576)").unwrap_err(),
+        LimitKind::Rows,
+    );
+    assert_limit(
+        profile.check_formula("=LAMBDA(x,A1048576)(1)").unwrap_err(),
+        LimitKind::Rows,
+    );
+    assert_limit(
+        profile.check_formula("=LAMBDA(x,x)(1,2,3)").unwrap_err(),
+        LimitKind::Arguments,
+    );
+    profile.check_formula("=LAMBDA(x,x)(1)(2)").unwrap();
+    assert_limit(
+        profile.check_formula("=LAMBDA(x,x)(1)(2)(3)").unwrap_err(),
+        LimitKind::NestingDepth,
+    );
+    assert_limit(
+        profile
+            .check_formula("=LAMBDA(x,x)(SUM(SUM(SUM(1))))")
+            .unwrap_err(),
+        LimitKind::NestingDepth,
+    );
+}

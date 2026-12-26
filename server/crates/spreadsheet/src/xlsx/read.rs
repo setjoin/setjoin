@@ -14,6 +14,7 @@ use super::{
     SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
 use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
@@ -628,6 +629,7 @@ struct ParsedSheet {
     data_validations: Vec<DataValidationRule>,
     conditional_formats: Vec<ConditionalFormatRule>,
     table_part_rel_ids: Vec<String>,
+    drawing_id: Option<String>,
 }
 
 fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
@@ -668,13 +670,17 @@ fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
                 )));
             }
         }
-        if rel_type != REL_TYPE_TABLE && rel_type != pivots::TABLE_REL {
+        if !matches!(
+            rel_type,
+            REL_TYPE_TABLE | pivots::TABLE_REL | charts::DRAWING_REL
+        ) {
             return Err(Error::Unsupported(format!(
                 "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
             )));
         }
         let resolved = resolve_target("xl/worksheets", target)?;
         if (rel_type == REL_TYPE_TABLE && !is_table_part(&resolved))
+            || (rel_type == charts::DRAWING_REL && !charts::drawing_path(&resolved))
             || (rel_type == pivots::TABLE_REL && !pivots::table_path(&resolved))
         {
             return Err(Error::Unsupported(format!(
@@ -720,6 +726,7 @@ fn parse_sheet(
     let mut next_cf_id: u32 = 1;
     let mut total_cf_sqref: usize = 0;
     let mut table_part_rel_ids: Vec<String> = Vec::new();
+    let mut drawing_id = None;
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
@@ -788,6 +795,16 @@ fn parse_sheet(
                 )?;
                 conditional_formats.append(&mut parsed);
             }
+            "drawing" => {
+                if drawing_id.is_some() || child.attributes().len() != 1 || child.has_children() {
+                    return Err(Error::Unsupported("non-canonical worksheet drawing".into()));
+                }
+                drawing_id = Some(
+                    rel_id(child)
+                        .ok_or_else(|| Error::Invalid("missing drawing r:id".into()))?
+                        .to_owned(),
+                );
+            }
             "tableParts" => {
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
@@ -849,6 +866,7 @@ fn parse_sheet(
         data_validations,
         conditional_formats,
         table_part_rel_ids,
+        drawing_id,
     })
 }
 
@@ -921,6 +939,8 @@ fn parse_sheet_data(
         }
         let open = remove_attr(&remove_attr(start_tag, "r"), "spans");
         let mut row = Row {
+            hidden: parse_bool_attr(row_node.attribute("hidden").unwrap_or("0"))
+                .ok_or_else(|| Error::Invalid("invalid row visibility".into()))?,
             open,
             cells: BTreeMap::new(),
         };
@@ -1240,7 +1260,8 @@ fn parse_cell(
             }
         }
         let cached = match value_node {
-            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?,
+            Some(value_node) => parse_formula_cache(value_node, cell_type, part)?
+                .map(|value| crate::eval::guard_imported_cache(formula, value)),
             None => None,
         };
         return Ok((
@@ -1410,6 +1431,45 @@ fn parse_formula_cache(
 }
 
 /// Parse `xl/workbook.xml` into metadata, sheet descriptors and the active index.
+fn calculation_settings(
+    meta: &WorkbookMeta,
+) -> Result<(
+    Option<crate::CalcMode>,
+    Option<crate::IterationSettings>,
+    bool,
+)> {
+    let mut mode = None;
+    let mut iteration = None;
+    let mut full = false;
+    for (name, value) in meta.calc_pr.iter().flatten() {
+        let invalid = || Error::Invalid(format!("invalid calcPr {name}"));
+        match name.as_str() {
+            "calcMode" => {
+                mode = Some(match value.as_str() {
+                    "auto" => crate::CalcMode::Automatic,
+                    "manual" => crate::CalcMode::Manual,
+                    "autoNoTable" => crate::CalcMode::AutomaticExceptTables,
+                    _ => return Err(invalid()),
+                })
+            }
+            "fullCalcOnLoad" => full = parse_bool_attr(value).ok_or_else(invalid)?,
+            "iterate" | "iterateCount" | "iterateDelta" => {
+                let settings = iteration.get_or_insert_with(crate::IterationSettings::default);
+                match name.as_str() {
+                    "iterate" => settings.iterate = parse_bool_attr(value).ok_or_else(invalid)?,
+                    "iterateCount" => {
+                        settings.max_iterations = value.trim().parse().map_err(|_| invalid())?
+                    }
+                    _ => settings.max_change = value.trim().parse().map_err(|_| invalid())?,
+                }
+                settings.validate()?;
+            }
+            _ => {}
+        }
+    }
+    Ok((mode, iteration, full))
+}
+
 fn parse_workbook_xml(
     xml: &str,
     worksheet_rels: &BTreeMap<String, String>,
@@ -1655,15 +1715,28 @@ fn parse_workbook_xml(
                         "{WORKBOOK_PART}: <calcPr> child elements are not supported"
                     )));
                 }
+                if child.range().len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+                    return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+                }
                 let mut attrs = Vec::new();
+                let mut prefixes = BTreeSet::new();
+                let mut namespace_bytes = 0usize;
                 for attribute in child.attributes() {
-                    if attribute.namespace().is_some() {
-                        return Err(Error::Unsupported(format!(
-                            "{WORKBOOK_PART}: namespaced calcPr attribute {:?} is not supported",
-                            attribute.name()
-                        )));
+                    let name = &xml[attribute.range_qname()];
+                    if let (Some(uri), Some((prefix, _))) =
+                        (attribute.namespace(), name.split_once(':'))
+                    {
+                        if prefix != "xml" && prefixes.insert(prefix) {
+                            namespace_bytes = namespace_bytes.saturating_add(uri.len());
+                            if namespace_bytes > crate::calc_mode::MAX_CALC_PR_BYTES {
+                                return Err(Error::LimitExceeded(
+                                    "calcPr namespace byte limit".into(),
+                                ));
+                            }
+                            attrs.push((format!("xmlns:{prefix}"), uri.to_owned()));
+                        }
                     }
-                    attrs.push((attribute.name().to_owned(), attribute.value().to_owned()));
+                    attrs.push((name.to_owned(), attribute.value().to_owned()));
                 }
                 meta.calc_pr = Some(attrs);
             }
@@ -1733,6 +1806,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     }
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_uncompressed: usize = 0;
+    let mut chart_bytes = 0;
     for index in 0..entry_count {
         let mut file = archive
             .by_index(index)
@@ -1764,7 +1838,18 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         let remaining = limits
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed);
-        let part_limit = remaining.min(limits.max_part_bytes);
+        let chart_part = name.starts_with("xl/charts/") || name.starts_with("xl/drawings/");
+        let mut part_limit = remaining.min(limits.max_part_bytes);
+        if chart_part {
+            part_limit = part_limit
+                .min(crate::charts::MAX_XML_BYTES)
+                .min(crate::charts::MAX_BOOK_XML.saturating_sub(chart_bytes));
+            if declared > part_limit as u64 {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
+        }
         let mut data = Vec::new();
         let read_result = {
             let mut limited = (&mut file).take((part_limit as u64).saturating_add(1));
@@ -1786,6 +1871,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             }
         })?;
         if data.len() > part_limit {
+            if chart_part {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
             if part_limit == limits.max_part_bytes {
                 return Err(Error::LimitExceeded(format!(
                     "part {name:?} exceeds {} uncompressed bytes",
@@ -1805,6 +1895,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
                 "uncompressed parts exceed {} bytes",
                 limits.max_uncompressed_bytes
             )));
+        }
+        if chart_part {
+            chart_bytes += data.len();
         }
         entries.insert(name, data);
     }
@@ -1855,6 +1948,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     .collect();
     let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut reports = Vec::new();
+    let mut drawings = BTreeMap::new();
     let mut seen_table_parts: BTreeSet<String> = BTreeSet::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
@@ -1862,8 +1956,14 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             if entries.contains_key(&rels_path) {
                 let rels_xml = read_part_utf8(&entries, &rels_path)?;
                 let mut table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
-                table_rels.retain(|_, path| {
-                    if pivots::table_path(path) {
+                table_rels.retain(|id, path| {
+                    if charts::drawing_path(path) {
+                        drawings
+                            .entry(sheet.name.clone())
+                            .or_insert_with(Vec::new)
+                            .push((id.clone(), path.clone()));
+                        false
+                    } else if pivots::table_path(path) {
                         reports.push((sheet.name.clone(), path.clone()));
                         false
                     } else {
@@ -1890,6 +1990,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         reports,
         meta.date_1904,
     )?;
+    let chart_defs = charts::read(&entries, &mut expected, &drawings, &meta)?;
     if let Some((_, path)) = &workbook_rels.styles {
         expected.insert(path.clone());
     }
@@ -1966,6 +2067,21 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        if parsed.drawing_id.as_ref()
+            != drawings
+                .get(&raw.name)
+                .and_then(|v| v.first())
+                .map(|(id, _)| id)
+        {
+            return Err(Error::Invalid("unmatched worksheet drawing".into()));
+        }
+        for row in parsed.rows.values_mut() {
+            for cell in row.cells.values_mut() {
+                if let CellValue::Date(date) = &mut cell.value {
+                    *date = date.in_system(meta.date_1904);
+                }
+            }
+        }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
                 if let Some(style) = styles.dxf(dxf_id) {
@@ -2071,13 +2187,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     // A source package that asks for recalculation on open keeps that request
     // across a clean save; otherwise a re-open followed by save would silently
     // drop `fullCalcOnLoad` while formula caches are still absent.
-    let full_calc_on_load = meta.calc_pr.as_ref().is_some_and(|attributes| {
-        attributes.iter().any(|(name, value)| {
-            name == "fullCalcOnLoad"
-                && (value.trim() == "1" || value.trim().eq_ignore_ascii_case("true"))
-        })
-    });
-
+    let (mode, iteration, full_calc_on_load) = calculation_settings(&meta)?;
     let mut book = Workbook {
         sheets,
         active,
@@ -2091,6 +2201,8 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         drop_caches_on_save: false,
         full_calc_on_load,
         calc: crate::recalc::CalcState {
+            mode,
+            iteration,
             array_anchors,
             ..Default::default()
         },
@@ -2100,6 +2212,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         undo: crate::undo::UndoHistory::default(),
     };
     crate::pivot::display::quarantine(&mut book)?;
+    for def in chart_defs {
+        book.add_chart(def)?;
+    }
     Ok(book)
 }
 
@@ -3756,10 +3871,6 @@ mod tests {
             (
                 workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr><foo/></calcPr>"),
                 format!("{WORKBOOK_PART}: <calcPr> child elements are not supported"),
-            ),
-            (
-                workbook_xml("<sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets><calcPr xmlns:x=\"urn:x\" x:foo=\"1\"/>"),
-                format!("{WORKBOOK_PART}: namespaced calcPr attribute \"foo\" is not supported"),
             ),
             (
                 workbook_xml("<externalReferences/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),

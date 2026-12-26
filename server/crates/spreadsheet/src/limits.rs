@@ -206,9 +206,12 @@ impl LimitProfile {
         while let Some((node, depth)) = stack.pop() {
             bytes = bytes.saturating_add(size_of::<Expr>());
             match node {
-                Expr::Call { args, .. } => {
+                Expr::Call { args, .. } | Expr::Invoke { args, .. } => {
                     check(LimitKind::Arguments, args.len(), self.max_arguments)?;
                     check(LimitKind::NestingDepth, depth + 1, self.max_nesting_depth)?;
+                    if let Expr::Invoke { callee, .. } = node {
+                        stack.push((callee, depth + 1));
+                    }
                     stack.extend(args.iter().map(|arg| (arg, depth + 1)));
                 }
                 Expr::Array { values, .. } => {
