@@ -14,6 +14,8 @@ vi.mock('$lib/jmap/client', () => ({ assistComplete: vi.fn(), resetJmapAuthConte
 import { isNative } from '$lib/native';
 import { offline } from '$lib/offline/state.svelte';
 import { e5ui } from '$lib/offline/e5ui.svelte';
+import { tick } from 'svelte';
+import { protectRead } from '$lib/mail/protectedMail';
 import { printMessage } from '$lib/mail/printMessage';
 import { assistComplete } from '$lib/jmap/client';
 import { jmapSession } from '$lib/stores/session';
@@ -1007,12 +1009,59 @@ describe('ReadingPane — S/MIME verdict badge (A10)', () => {
 });
 
 describe('ReadingPane — encrypted read states (D-F1 / D-F4 Lock idiom)', () => {
+	const ciphertext = makeEmail({
+		receivedAt: '2024-06-15', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
+		subject: 'secret subject', bodyText: 'secret body', preview: 'secret preview',
+		smimeStatus: 'valid', smimeSignerCn: 'secret signer',
+		bodyHTML: '<p>residual html</p>', attachments: [
+			{ name: 'secret.pdf', type: 'application/pdf', blobId: 'private' },
+			{ name: 'secret.zip', type: 'application/zip', blobId: 'archive' },
+		],
+	});
+
+	it('revokes the open document, attachments and print on mailbox change', async () => {
+		const open = vi.spyOn(window, 'open').mockReturnValue(null);
+		const workspace = new AbortController();
+		const email = protectRead(ciphertext, '42', workspace.signal);
+		const input = { email, accountId: '42', mailboxes: [], currentRole: null, actions: acts() };
+		const view = render(ReadingPane, input);
+		expect(view.container).toHaveTextContent('secret body');
+		expect(view.container).not.toHaveTextContent('residual html');
+		expect(view.container.querySelector('a[download]')).toBeVisible();
+		await fireEvent.click(view.getByRole('button', { name: 'Print' }));
+		expect(open).toHaveBeenCalledTimes(1);
+		await fireEvent.click(view.getByText('secret.pdf'));
+		expect(view.getByRole('dialog')).toBeVisible();
+		workspace.abort();
+		await tick();
+		expect(view.queryByRole('dialog')).toBeNull();
+		expect(view.container).not.toHaveTextContent('secret');
+		expect(view.container.querySelector('a[download],iframe')).toBeNull();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(printMessage(email, '42')).toMatchObject({ operation: 'export', code: 'unauthorized' });
+		expect(open).toHaveBeenCalledTimes(1);
+		open.mockRestore();
+	});
+
+	it.each(['no_key', 'wrong_key', 'error', 'decrypted'] as const)('blocks unbound %s even when content is present', async decryptState => {
+		const email = { ...ciphertext, decryptState };
+		const input = { email, accountId: '43', mailboxes: [], currentRole: null, actions: acts() };
+		const view = render(ReadingPane, input);
+		expect(view.getByText(/attachment downloads and export/).closest('[role="status"]')).toBeVisible();
+		expect(view.container).not.toHaveTextContent('secret');
+		expect(view.container.querySelector('a[download],iframe,.sj-reading-body__attachment-chip')).toBeNull();
+		expect(view.getByRole('button', { name: 'Print' })).toBeDisabled();
+		expect(view.queryByText('Inspect delivery')).toBeNull();
+		await view.rerender({ ...input, emails: [email, makeEmail({ id: '2' })] });
+		expect(view.container).not.toHaveTextContent('secret');
+	});
+
 	it('decrypted: renders a Lock "Encrypted" chip AND the decrypted body', () => {
 		const { container } = render(ReadingPane, {
-			email: makeEmail({
+			accountId: '42', email: protectRead(makeEmail({
 				cryptoType: 'smime-encrypted', decryptState: 'decrypted',
 				bodyText: 'the decrypted body',
-			}),
+			}), '42', new AbortController().signal),
 			mailboxes: [], currentRole: null, actions: acts(),
 		});
 		const chip = container.querySelector('.sj-reading-body__smime-badge--encrypted');
@@ -1023,10 +1072,10 @@ describe('ReadingPane — encrypted read states (D-F1 / D-F4 Lock idiom)', () =>
 
 	it('signed + encrypted: shows BOTH the verified ShieldCheck badge and the Lock chip', () => {
 		const { container } = render(ReadingPane, {
-			email: makeEmail({
+			accountId: '42', email: protectRead(makeEmail({
 				smimeStatus: 'valid', cryptoType: 'smime-encrypted', decryptState: 'decrypted',
 				bodyText: 'signed and encrypted body',
-			}),
+			}), '42', new AbortController().signal),
 			mailboxes: [], currentRole: null, actions: acts(),
 		});
 		expect(container.querySelector('.sj-reading-body__smime-badge--verified')).not.toBeNull();

@@ -501,6 +501,16 @@ const zh: Record<string, string> = {
   "compose.voting": "使用投票按钮",
   "compose.voting_option_placeholder": "选项 {n}",
   "compose.voting_add": "+ 添加选项",
+  "protection.modes": "普通投递不加密邮件内容。S/MIME 使用证书。此处不支持 OpenPGP、OME 或 Purview 保护。",
+  "protection.requested": "已请求 S/MIME 加密。服务器会处理原始邮件，并在加密前检查所有收件人。",
+  "protection.draft": "无法保存加密草稿或离线发送。发送前请保持编辑器打开。",
+  "protection.missing": "已阻止发送。请在“设置 → 安全”中检查 S/MIME 证书。",
+  "protection.expired": "已阻止发送。请续订已过期的 S/MIME 证书。",
+  "protection.invalid": "已阻止发送。请添加有效的 S/MIME 证书。",
+  "protection.unsupported": "网页邮箱不支持此加密方式。",
+  "protection.unauthorized": "当前会话和邮箱无权解密。请在获授权的邮箱中重新打开邮件。",
+  "protection.blocked": "已禁止预览邮件、下载附件和导出。",
+  "protection.reply": "回复、转发或重新发送时，网页邮箱无法保留加密。",
   "compose.smime_encrypt": "加密 (S/MIME)",
   "compose.smime_sign": "签名 (S/MIME)",
   "compose.quota_exceeded": "已达到每日发送上限，明天可以继续发送。",
@@ -510,7 +520,7 @@ const zh: Record<string, string> = {
   "compose.smime_sign_failed": "无法对此邮件签名，请重试。",
   "compose.smime_no_cert_hint": "尚无签名证书——请在设置 → 安全中添加。",
   "compose.smime_encrypt_no_cert":
-    "无法加密发送至 {addresses}——对方没有证书记录。请移除该收件人、在设置 → 安全中导入其证书，或关闭加密。",
+    "无法加密发送至 {addresses}。请前往“设置 → 安全”检查收件人的证书是否有效。",
   "compose.smime_encrypt_no_sender_cert":
     "请在设置 → 安全中添加您自己的 S/MIME 证书以发送加密邮件（您需要它来阅读已发送副本）。",
   "compose.smime_encrypt_no_journal_cert":

@@ -41,6 +41,7 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { encryptionFailure, type Certificate, type EncryptionMode } from '$lib/mail/protectedMail';
 import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib/mail/sensitivity';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
@@ -226,14 +227,20 @@ export class ComposeStore {
 		// Neither GAL membership nor S/MIME availability grants usage rights.
 		return submissionRefusal(policy, [this.to, this.cc, this.bcc].flatMap((raw) => this.parseAddrList(raw)));
 	}
-	#checkSensitivity() {
+	#checkProtection() {
+		const error = this.encryptionError;
+		if (error) throw error;
 		if (this.sensitivityRefusal) {
 			throw new MailWriteIssue('unavailable', 'Protected submission is unavailable', 'sensitivity');
 		}
 	}
 	sendTags = $state<string[]>([]);
 	plainTextOnly = $state(false);
-	smimeEncrypt = $state(false);
+	encryptionMode = $state<EncryptionMode>('standard');
+	certificates = $state<Certificate[]>([]);
+	get encryptionError() {
+		return encryptionFailure(this.encryptionMode, this.certificates);
+	}
 	smimeSign = $state(false);
 	mailboxes = $state<Mailbox[]>([]);
 	/** #13 shared-mailbox use-surface: the delegated mailbox's accountId when
@@ -357,7 +364,7 @@ export class ComposeStore {
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
 	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
-		this.#checkSensitivity();
+		this.#checkProtection();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
@@ -411,7 +418,7 @@ export class ComposeStore {
 			msg.voteOptions = this.voteOptions.filter((v) => v.trim());
 		}
 		if (this.voteResponse) (msg as Record<string, unknown>).voteResponse = this.voteResponse;
-		if (this.smimeEncrypt) msg.smimeEncrypt = true;
+		if (this.encryptionMode === 'smime') msg.smimeEncrypt = true;
 		// Staged (already-uploaded) attachments → the Email/set create object the
 		// reducer reads at jmap_email_set_create (v_obj->'attachments' → message_attachments).
 		// Omitting this silently drops every outbound attachment (regression the e2e
@@ -449,7 +456,7 @@ export class ComposeStore {
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
-		this.#checkSensitivity();
+		this.#checkProtection();
 		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
@@ -470,7 +477,7 @@ export class ComposeStore {
 		// C3 / P4-5: carry the sign/encrypt intents so the submission handler runs
 		// S/MIME signing / the fail-closed encrypt cert-availability check.
 		if (this.smimeSign) sub.signSMIME = true;
-		if (this.smimeEncrypt) sub.encryptSMIME = true;
+		if (this.encryptionMode === 'smime') sub.encryptSMIME = true;
 		if (this.sharedDraftSession) {
 			sub.draftSessionId = this.sharedDraftSession.id;
 			sub.draftLeaseEpoch = this.sharedDraftSession.leaseEpoch;
@@ -500,7 +507,7 @@ export class ComposeStore {
 		const fingerprint = () => JSON.stringify([
 			this.#hydrationGeneration, this.#editRevision, this.#hydrationFingerprint(),
 			this.fromEmail, this.sendTags, this.plainTextOnly, this.smimeSign,
-			this.smimeEncrypt, this.attachments,
+			this.attachments,
 		]);
 		const original = fingerprint();
 		const ticket = Symbol();
@@ -544,7 +551,7 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
-		this.#checkSensitivity();
+		this.#checkProtection();
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
 		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
 		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
@@ -552,7 +559,7 @@ export class ComposeStore {
 		}
 		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
 		const account = copy?.accountId ?? sender;
-		const options = copy ? { current, onlineOnly: true } : { current };
+		const options = copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
 		try {
 			await loadSession();
@@ -1277,7 +1284,7 @@ export class ComposeStore {
 		this.voteResponse = '';
 		this.sendTags = [];
 		this.plainTextOnly = false;
-		this.smimeEncrypt = false;
+		this.encryptionMode = 'standard';
 		this.smimeSign = false;
 		this.editingDraftId = null;
 		this.sharedDraftSession = null;
@@ -1363,6 +1370,7 @@ export class ComposeStore {
 			this.bodyText,
 			this.priority,
 			this.sensitivity,
+			this.encryptionMode,
 			this.scheduledAt,
 			this.readReceipt,
 			this.useVoting,
@@ -1398,7 +1406,8 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
-		if (this.sensitivityRefusal) return 'skipped';
+		// Ordinary saved drafts cannot round-trip the encryption request.
+		if (this.sensitivityRefusal || this.encryptionMode !== 'standard') return 'skipped';
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {

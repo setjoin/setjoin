@@ -6,6 +6,7 @@
 	import PersonCard from '$lib/components/PersonCard.svelte';
 	import SnoozePicker from '$lib/components/SnoozePicker.svelte';
 	import { t, localeCode } from '$lib/i18n';
+	import { isCiphertext } from '$lib/mail/protectedMail';
 	import { sanitizeSnippet } from '$lib/mail/searchSnippet';
 	import { getOpenSwipeRowId, setOpenSwipeRowId } from './mailRowSwipe.svelte';
 	import type { Email, Mailbox } from '$lib/types/jmap';
@@ -56,11 +57,8 @@
 
 	const senderEmail = $derived(email.from?.[0]?.email ?? '');
 
-	const subject = $derived(email.subject || '(no subject)');
-	// SP1 P5 (D-F1): an encrypted message never shows a plaintext snippet — the
-	// body is encrypted-at-rest, so the list shows a Lock placeholder instead of a
-	// blank row (and the preview, NULL server-side, is never leaked).
-	const isEncrypted = $derived(email.cryptoType === 'smime-encrypted');
+	const isEncrypted = $derived(isCiphertext(email));
+	const subject = $derived(isEncrypted ? t('inbox.encrypted_placeholder') : email.subject || '(no subject)');
 	const snippet = $derived(isEncrypted ? '' : (email.preview ?? ''));
 
 	/** Format ISO timestamp to a short display string (mono). */
@@ -332,12 +330,12 @@
 			{/if}
 		</span>
 		<div class="sj-mailrow__time-row">
-			{#if email.smimeStatus === 'valid'}
+			{#if !isEncrypted && email.smimeStatus === 'valid'}
 				<span class="sj-mailrow__verified" aria-label={t('inbox.smime_verified')} title={t('inbox.smime_verified')}>
 					<Icon name="ShieldCheck" size={12} strokeWidth={1.75} />
 				</span>
 			{/if}
-			{#if email.hasAttachment}
+			{#if !isEncrypted && email.hasAttachment}
 				<span class="sj-mailrow__paperclip" aria-label="Has attachment">
 					<Icon name="Paperclip" size={12} strokeWidth={1.75} />
 				</span>
@@ -358,7 +356,7 @@
 		onclick={handleRowClick}
 		onkeydown={handleKeyDown}
 	>
-		{#if email.searchSubject}
+		{#if !isEncrypted && email.searchSubject}
 			<!-- @html is safe: sanitizeSnippet escapes everything, re-allows only <mark> -->
 			<!-- eslint-disable-next-line svelte/no-at-html-tags -->
 			{@html sanitizeSnippet(email.searchSubject)}
@@ -372,7 +370,7 @@
 		{#if isEncrypted}
 			<span class="sj-mailrow__encrypted">
 				<Icon name="Lock" size={12} strokeWidth={1.75} class="sj-mailrow__lock" />
-				<span class="sj-mailrow__encrypted-text">{t('inbox.encrypted_placeholder')}</span>
+				<span class="sj-mailrow__encrypted-text">{email.cryptoType === 'smime-encrypted' ? t('inbox.smime_encrypted') : t('protection.unsupported')}</span>
 			</span>
 		{:else if email.searchPreview}
 			<!-- @html is safe: sanitizeSnippet escapes everything, re-allows only <mark> -->

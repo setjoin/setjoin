@@ -21,6 +21,8 @@ import { clearToasts, toasts } from '$lib/components/ui';
 import ComposeScreen from './ComposeScreen.svelte';
 import ComposeDock from './ComposeDock.svelte';
 
+const usableCert = { isDefault: false, issuedAt: '2024-06-14', expiresAt: '2024-06-16' };
+
 // Capture the email create payload so the plain-text-only HTML-drop is asserted at
 // the JMAP boundary (the load-bearing behavior). Mocks are file-wide but inert for
 // the render-only tests (they never reach handleSend).
@@ -2860,7 +2862,14 @@ describe('ComposeScreen — S/MIME sign submission (C3)', () => {
 		});
 	});
 
-	it('shows smime_encrypt_no_cert message NAMING the recipients when encrypt is on (fail-closed)', async () => {
+	it('shows smime_encrypt_no_cert message NAMING the recipients when encrypt is on (fail-closed)', async ({ onTestFinished }) => {
+		vi.setSystemTime(new Date('2024-06-15'));
+		onTestFinished(() => { vi.useRealTimers(); });
+		stubFetchRoutes([
+			['/auth/me/smime/certs', { certs: [usableCert] }],
+			['/auth/me', { email: 'me@corp.test', delegates: [] }],
+			['/api/settings/signatures-list', []],
+		]);
 		emailSubmissionSetMock.mockResolvedValueOnce({
 			notCreated: {
 				'sub-1': { type: 'smime_encrypt_no_cert', description: 'server prose ignored', addresses: ['nocert@ext.example', 'also@ext.example'] }
@@ -2981,6 +2990,7 @@ describe('ComposeScreen — S/MIME sign submission (C3)', () => {
 
 // ── P4-5: smimeEncrypt marker mapping (D-F2) ──
 describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', () => {
+	let certs: typeof usableCert[];
 	function lastSubmissionCreatePayload(): Record<string, unknown> | undefined {
 		const calls = emailSubmissionSetMock.mock.calls;
 		for (let i = calls.length - 1; i >= 0; i--) {
@@ -2992,6 +3002,8 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 
 	beforeEach(() => {
 		closeCompose();
+		vi.setSystemTime(new Date('2024-06-15'));
+		certs = [usableCert];
 		jmapSession.set(null);
 		emailSetMock.mockClear();
 		emailSubmissionSetMock.mockClear();
@@ -2999,11 +3011,42 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 			if (url === '/api/settings/signatures-list')
 				return Promise.resolve({ ok: true, status: 200, json: async () => [], text: async () => '' });
 			if (url === '/auth/me/smime/certs')
-				return Promise.resolve({ ok: true, status: 200, json: async () => ({ certs: [] }), text: async () => '' });
+				return Promise.resolve({ ok: true, status: 200, json: async () => ({ certs }), text: async () => '' });
 			return Promise.resolve({ ok: true, status: 200, json: async () => ({ delegates: [], email: 'me@corp.test' }), text: async () => '' });
 		}));
 	});
-	afterEach(() => vi.unstubAllGlobals());
+	afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+	it.each(['ome', 'purview', 'pgp'] as const)('refuses a recovered %s request with a valid S/MIME certificate', async encryptionMode => {
+		openCompose({ to: 'a@example.test', subject: 'Protected', encryptionMode, isRecoveredSnapshot: true });
+		render(ComposeScreen);
+		await screen.findByTestId('compose-screen');
+		expect(screen.getByText(/does not support this encryption method/)).toBeVisible();
+		expect(screen.getByText('Send').closest('button')).toBeDisabled();
+		expect(emailSetMock).not.toHaveBeenCalled();
+		expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['missing', []],
+		['expired', [{ ...usableCert, issuedAt: '2024-06-14', expiresAt: '2024-06-15' }]],
+		['invalid', [{ ...usableCert, expiresAt: 'invalid' }]],
+	] as const)('refuses a %s sender certificate before staging, including keyboard send', async (reason, fixtures) => {
+		certs = [...fixtures];
+		openCompose({ to: 'a@example.test', subject: 'Protected' });
+		render(ComposeScreen);
+		const dialog = await screen.findByTestId('compose-screen');
+		await fireEvent.click(screen.getByText('More'));
+		expect(screen.getByText(t('protection.modes'))).toBeVisible();
+		await fireEvent.click(screen.getByText('Encrypt (S/MIME)'));
+		expect(screen.getByText((_, node) => node?.getAttribute('role') === 'alert' &&
+			node.textContent.includes(t('protection.' + reason)))).toBeVisible();
+		expect(screen.getByText('Send').closest('button')).toBeDisabled();
+		await fireEvent.keyDown(dialog, { key: 'Enter', ctrlKey: true });
+		expect(composeStore.collectLiveSnapshots()[0].encryptionMode).toBe('smime');
+		expect(emailSetMock).not.toHaveBeenCalled();
+		expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+	});
 
 	it('shows smime_encrypt_no_cert message naming the recipients when that marker is returned', async () => {
 		emailSubmissionSetMock.mockResolvedValueOnce({
@@ -3023,10 +3066,17 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 		await fireEvent.click(screen.getByText('Send'));
 		await waitFor(() => {
 			// Must name the addresses; must NOT show the raw server description.
-			const errEl = screen.queryByText((c) => c.includes('alice@ext.test'));
-			expect(errEl).toBeInTheDocument();
+			const errEl = screen.getByText(/Can't encrypt to alice@ext\.test, bob@ext\.test/);
+			expect(errEl).toHaveAttribute('role', 'alert');
+			expect(screen.getByText('Send').closest('button')).toBeEnabled();
 			expect(screen.queryByText('no cert')).not.toBeInTheDocument();
 		});
+		expect(emailSubmissionSetMock).toHaveBeenCalledTimes(1);
+		expect(lastSubmissionCreatePayload()).toMatchObject({ encryptSMIME: true });
+		expect(composeStore.collectLiveSnapshots()[0].encryptionMode).toBe('smime');
+		await fireEvent.click(screen.getByText('Send'));
+		await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2));
+		expect(lastSubmissionCreatePayload()).toMatchObject({ encryptSMIME: true });
 	});
 
 	it('shows smime_encrypt_no_sender_cert message directing user to Settings', async () => {
@@ -3108,6 +3158,7 @@ describe('ComposeScreen — S/MIME encrypt notCreated marker mapping (P4-5)', ()
 		await waitFor(() => {
 			const sub = lastSubmissionCreatePayload();
 			expect(sub!['encryptSMIME']).toBe(true);
+			expect(emailSubmissionSetMock.mock.calls.at(-1)?.[2]).toMatchObject({ onlineOnly: true });
 		});
 	});
 });

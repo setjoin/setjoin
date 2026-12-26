@@ -1,6 +1,7 @@
 import { mailLoginGeneration } from '$lib/offline/mailLogin';
 import { mailTeardownPending } from '$lib/offline/personalSession';
 import { writable, get } from 'svelte/store';
+import type { EncryptionMode } from '$lib/mail/protectedMail';
 import type { SensitivityChoice } from '$lib/mail/sensitivity';
 
 export interface ComposeAttachment {
@@ -29,6 +30,7 @@ export interface ComposeOpts {
 	expanded?: boolean;
 	priority?: 'high' | 'normal' | 'low';
 	sensitivity?: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories?: string[];
 	attachments?: ComposeAttachment[];
 	scheduledAt?: string;
@@ -56,6 +58,7 @@ export interface ComposeLiveSnapshot {
 	body: string;
 	priority: 'high' | 'normal' | 'low';
 	sensitivity: SensitivityChoice;
+	encryptionMode?: EncryptionMode;
 	categories: string[];
 	scheduledAt: string;
 	readReceipt: boolean;
@@ -111,6 +114,7 @@ function createComposeStore() {
 			body: opts.body ?? '',
 			priority: opts.priority ?? 'normal',
 			sensitivity: opts.sensitivity ?? 'normal',
+			encryptionMode: opts.encryptionMode,
 			categories: opts.categories ? [...opts.categories] : [],
 			scheduledAt: opts.scheduledAt ?? '',
 			readReceipt: opts.readReceipt ?? false,
