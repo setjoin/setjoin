@@ -9,6 +9,7 @@ pub mod chat_export;
 pub mod content;
 pub mod custodian_bundle;
 pub mod custody_transfer_receipt;
+pub mod discovery_scope_cap;
 pub mod disposition_review_flow;
 pub mod dlp_exchange_policy;
 pub mod ediscovery_bundle_verify;
