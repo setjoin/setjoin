@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use roxmltree::{Document, Node, ParsingOptions};
@@ -88,7 +89,8 @@ pub fn validate(document_xml: &str, comments_xml: Option<&str>) -> Result<Counts
 
 fn definitions(xml: &str) -> Result<HashMap<CommentId, Stage>> {
     let mut stages = HashMap::new();
-    let comments = parse(xml, "comments")?;
+    let xml = normalize_declaration(xml)?;
+    let comments = parse(&xml, "comments")?;
     for comment in comments.root_element().children().filter(Node::is_element) {
         if !comment.has_tag_name((W, "comment")) {
             return Err(Error::InvalidMarkup);
@@ -133,7 +135,8 @@ fn definitions(xml: &str) -> Result<HashMap<CommentId, Stage>> {
 }
 
 fn check_anchors(xml: &str, stages: &mut HashMap<CommentId, Stage>) -> Result<()> {
-    let document = parse(xml, "document")?;
+    let xml = normalize_declaration(xml)?;
+    let document = parse(&xml, "document")?;
     let mut children = document.root_element().children().filter(Node::is_element);
     let body = children
         .next()
@@ -148,7 +151,7 @@ fn check_anchors(xml: &str, stages: &mut HashMap<CommentId, Stage>) -> Result<()
             _ => continue,
         };
         let id = comment_id(node)?;
-        if node.attributes().len() != 1 || node.children().any(|c| c.is_element() || c.is_text()) {
+        if node.attributes().len() != 1 || node.has_children() {
             return Err(Error::InvalidMarkup);
         }
         let mut parent = node.parent_element().ok_or(Error::InvalidMarkup)?;
@@ -227,6 +230,26 @@ fn preflight(xml: &str) -> Result<()> {
     Ok(())
 }
 
+// roxmltree 0.21 recognizes only a literal space after "<?xml". Normalize
+// the other XML 1.0 S bytes there, leaving declaration validation to the parser.
+fn normalize_declaration(xml: &str) -> Result<Cow<'_, str>> {
+    let Some(rest) = xml
+        .strip_prefix('\u{feff}')
+        .unwrap_or(xml)
+        .strip_prefix("<?xml")
+        .and_then(|s| s.strip_prefix(['\t', '\r', '\n']))
+    else {
+        return Ok(Cow::Borrowed(xml));
+    };
+    let mut normalized = String::new();
+    normalized
+        .try_reserve_exact(xml.len())
+        .map_err(|_| Error::Limit)?;
+    normalized.push_str("<?xml ");
+    normalized.push_str(rest);
+    Ok(Cow::Owned(normalized))
+}
+
 fn parse<'a>(xml: &'a str, root: &str) -> Result<Document<'a>> {
     preflight(xml)?;
     let doc = Document::parse_with_options(
@@ -247,9 +270,9 @@ fn parse<'a>(xml: &'a str, root: &str) -> Result<Document<'a>> {
 
 fn forbidden(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}'
+        || matches!(c, '\u{ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+            | '\u{feff}' | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
 }
 
 fn check_nodes(doc: &Document<'_>, xml: &str) -> Result<()> {
@@ -458,10 +481,37 @@ mod tests {
     }
 
     #[test]
+    fn anchor_markers_must_be_empty_even_of_xml_comments() {
+        for name in ["commentRangeStart", "commentRangeEnd", "commentReference"] {
+            let marker = format!("<w:{name} w:id='7'/>");
+            let empty = format!("<w:{name} w:id='7'></w:{name}>");
+            let xml = anchor("7").replace(&marker, &empty);
+            assert_eq!(check(&xml, DEFINITION), Ok(Counts { comments: 1 }));
+            let hidden = empty.replace("><", "><!--hidden--><");
+            assert_eq!(
+                check(&xml.replace(&empty, &hidden), DEFINITION),
+                Err(Error::InvalidMarkup)
+            );
+        }
+    }
+
+    #[test]
     fn rejects_literal_and_decoded_controls_in_text_and_metadata() {
         for bad in [
-            "\n", "\t", "&#13;", "&#x7f;", "\u{85}", "&#x61c;", "\u{200f}", "\u{2028}", "&#x2029;",
-            "\u{202e}", "&#x2066;",
+            "\n",
+            "\t",
+            "&#13;",
+            "&#x7f;",
+            "\u{85}",
+            "&#x61c;",
+            "\u{200f}",
+            "\u{2028}",
+            "&#x2029;",
+            "\u{202e}",
+            "&#x2066;",
+            "&#x34f;",
+            "&#x180e;",
+            "&#xe0001;",
         ] {
             assert!(check(&anchor("7"), &definition(bad)).is_err());
             assert!(check(&anchor("7"), &definition("").replace("Reviewer", bad)).is_err());
@@ -508,6 +558,20 @@ mod tests {
             ),
             Err(Error::Limit)
         );
+    }
+
+    #[test]
+    fn declaration_accepts_xml_whitespace_only_at_the_start_of_each_part() {
+        for space in [" ", "\t", "\n", "\r", "\r\n"] {
+            let declaration = format!("<?xml{space}version='1.0'?>");
+            let doc = format!("{declaration}{}", document(&anchor("7")));
+            let defs = format!("\u{feff}{declaration}{}", comments(DEFINITION));
+            assert_eq!(validate(&doc, Some(&defs)), Ok(Counts { comments: 1 }));
+            assert!(check(&declaration, "").is_err());
+        }
+        for invalid in ["<?xml\t?>", "<?xml\u{a0}version='1.0'?>", "<?target data?>"] {
+            assert!(validate(&format!("{invalid}{}", document("")), None).is_err());
+        }
     }
 
     #[test]

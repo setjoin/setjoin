@@ -16,7 +16,8 @@ pub struct Counts {
     pub total_recipients: u32,
 }
 
-/// Positive inclusive limits per mailbox. The burst must be shorter than
+/// Positive inclusive limits per mailbox, allowing at least one recipient
+/// per message in each window. The burst must be shorter than
 /// 24 hours and its limits cannot exceed the corresponding daily limits.
 /// Storage limits apply tenant-wide with at least one record per mailbox
 /// of configured capacity. Live records are never evicted to admit a send.
@@ -111,7 +112,9 @@ impl SendQuotaWindow {
         }
         if !(1..WINDOW_SECONDS).contains(&policy.burst_seconds)
             || !(1..=policy.daily.messages).contains(&policy.burst.messages)
-            || !(1..=policy.daily.total_recipients).contains(&policy.burst.total_recipients)
+            || policy.daily.total_recipients < policy.daily.messages
+            || !(policy.burst.messages..=policy.daily.total_recipients)
+                .contains(&policy.burst.total_recipients)
             || !(1..=MAX_MAILBOXES).contains(&policy.max_mailboxes)
             || !(policy.max_mailboxes..=MAX_CHARGES).contains(&policy.max_charges)
         {
@@ -263,6 +266,14 @@ mod tests {
             },
             Policy {
                 burst: counts(1, 0),
+                ..POLICY
+            },
+            Policy {
+                daily: counts(7, 6),
+                ..POLICY
+            },
+            Policy {
+                burst: counts(3, 2),
                 ..POLICY
             },
             Policy {
