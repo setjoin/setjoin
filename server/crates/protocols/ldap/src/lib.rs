@@ -6,6 +6,7 @@ pub mod address_list_eval;
 pub mod anr_resolver;
 mod cancel;
 mod directory;
+pub mod dirsync_cookie_plan;
 pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
