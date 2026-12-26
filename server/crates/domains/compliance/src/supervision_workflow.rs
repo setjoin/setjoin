@@ -139,7 +139,7 @@ struct Entry {
 }
 
 impl Entry {
-    fn next(&self, actor: Actor, step: Step) -> Result<State, Error> {
+    fn check_reviewer(&self, actor: Actor) -> Result<(), Error> {
         let reviewer = actor.reviewer;
         if reviewer.user_id <= 0
             || !reviewer.active
@@ -151,7 +151,12 @@ impl Entry {
         {
             return Err(Error::IneligibleReviewer);
         }
-        let assigned = self.reviewer_id == Some(reviewer.user_id);
+        Ok(())
+    }
+
+    fn next(&self, actor: Actor, step: Step) -> Result<State, Error> {
+        self.check_reviewer(actor)?;
+        let assigned = self.reviewer_id == Some(actor.reviewer.user_id);
         if self.state == State::Escalated {
             if assigned {
                 return Err(Error::IneligibleReviewer);
@@ -273,6 +278,24 @@ impl ReviewQueue {
         }))
     }
 
+    fn entry_mut(
+        &mut self,
+        key: ReviewKey,
+        actor: Actor,
+        controls: &Controls<'_>,
+    ) -> Result<&mut Entry, Error> {
+        if key.tenant_id != self.tenant_id
+            || actor.tenant_id != self.tenant_id
+            || controls.tenant_id != self.tenant_id
+        {
+            return Err(Error::TenantMismatch);
+        }
+        self.entries
+            .iter_mut()
+            .find(|e| e.key == key)
+            .ok_or(Error::UnknownReview)
+    }
+
     /// Review uses administrative mailbox access. Start reads the item and
     /// subsequent steps update review metadata. Refuse unaudited actions.
     pub fn apply(
@@ -283,20 +306,55 @@ impl ReviewQueue {
         occurred_at_us: i64,
         controls: &Controls<'_>,
     ) -> Result<Receipt, Error> {
-        if key.tenant_id != self.tenant_id
-            || actor.tenant_id != self.tenant_id
-            || controls.tenant_id != self.tenant_id
-        {
+        let entry = self.entry_mut(key, actor, controls)?;
+        let to = entry.next(actor, step)?;
+        entry.commit(actor, to, occurred_at_us, controls)
+    }
+
+    /// Return stale work to the escalation pool. Supply an independently
+    /// verified, current snapshot of the assignee for this message. The
+    /// supervisor does not claim the item or change an existing disposition.
+    pub fn reassign_stale(
+        &mut self,
+        key: ReviewKey,
+        supervisor: Actor,
+        assignee: Actor,
+        occurred_at_us: i64,
+        controls: &Controls<'_>,
+    ) -> Result<Receipt, Error> {
+        if assignee.tenant_id != self.tenant_id {
             return Err(Error::TenantMismatch);
         }
-        let entry = self
-            .entries
-            .iter_mut()
-            .find(|e| e.key == key)
-            .ok_or(Error::UnknownReview)?;
-        let to = entry.next(actor, step)?;
+        let entry = self.entry_mut(key, supervisor, controls)?;
+        entry.check_reviewer(supervisor)?;
+        let current = assignee.reviewer;
+        if !supervisor.can_review_escalations
+            || supervisor.reviewer.user_id == current.user_id
+            || entry.reviewer_id != Some(current.user_id)
+            || (current.active && !current.conflict_of_interest)
+        {
+            return Err(Error::IneligibleReviewer);
+        }
+        if !matches!(
+            entry.state,
+            State::Assigned | State::InReview | State::InEscalatedReview
+        ) {
+            return Err(Error::InvalidTransition);
+        }
+        entry.commit(supervisor, State::Escalated, occurred_at_us, controls)
+    }
+}
+
+impl Entry {
+    fn commit(
+        &mut self,
+        actor: Actor,
+        to: State,
+        occurred_at_us: i64,
+        controls: &Controls<'_>,
+    ) -> Result<Receipt, Error> {
         if occurred_at_us < 0
-            || entry
+            || self
                 .last_action_us
                 .is_some_and(|last| occurred_at_us < last)
         {
@@ -304,26 +362,28 @@ impl ReviewQueue {
         }
         // Without authoritative search membership, even a search-specific
         // hold can cover this message. Recheck independently at both gates.
-        if matches!(step, Step::Dispose(_) | Step::Close)
+        if matches!(to, State::Dispositioned(_) | State::Closed(_))
             && controls
                 .holds
-                .active_for_mailbox(entry.key.mailbox_id)
+                .active_for_mailbox(self.key.mailbox_id)
                 .next()
                 .is_some()
         {
             return Err(Error::LegalHold);
         }
         let access = MailboxAccess {
-            tenant_id: self.tenant_id,
-            mailbox_id: entry.key.mailbox_id,
-            owner_user_id: entry.owner_user_id,
+            tenant_id: self.key.tenant_id,
+            mailbox_id: self.key.mailbox_id,
+            owner_user_id: self.owner_user_id,
             actor_user_id: actor.reviewer.user_id,
             admin_access: true,
-            action: match step {
-                Step::Start => Action::MailItemsAccessed,
-                Step::Escalate | Step::Dispose(_) | Step::Close => Action::Update,
+            action: match to {
+                State::InReview | State::InEscalatedReview => Action::MailItemsAccessed,
+                State::Assigned | State::Escalated | State::Dispositioned(_) | State::Closed(_) => {
+                    Action::Update
+                }
             },
-            message_id: Some(entry.key.message_id),
+            message_id: Some(self.key.message_id),
             occurred_at_us,
         };
         let action = match controls
@@ -336,16 +396,20 @@ impl ReviewQueue {
             _ => return Err(Error::AuditRequired),
         };
         let receipt = Receipt {
-            sampled: entry.sampled,
-            lexicon_hit: entry.lexicon_hit,
-            from: Some(entry.state),
+            sampled: self.sampled,
+            lexicon_hit: self.lexicon_hit,
+            from: Some(self.state),
             to,
             audit_action: Some(action),
         };
-        entry.reviewer_id = Some(actor.reviewer.user_id);
-        entry.escalated |= to == State::Escalated;
-        entry.state = to;
-        entry.last_action_us = Some(occurred_at_us);
+        // Escalation excludes the former assignee, even when a supervisor
+        // acted on their behalf. Only an audited start changes the assignee.
+        if matches!(to, State::InReview | State::InEscalatedReview) {
+            self.reviewer_id = Some(actor.reviewer.user_id);
+        }
+        self.escalated |= to == State::Escalated;
+        self.state = to;
+        self.last_action_us = Some(occurred_at_us);
         Ok(receipt)
     }
 }
@@ -531,6 +595,138 @@ mod tests {
             );
         }
         assert_eq!(queue.enqueue(INPUT, ROSTER), Err(Error::DuplicateReview));
+    }
+
+    #[test]
+    fn stale_assignee_is_excluded_from_an_audited_escalation_even_after_reactivation() {
+        let mut fixture = Fixture::default();
+        let mut queue = assigned();
+        let key = INPUT.key();
+        let mut inactive = PRIMARY;
+        inactive.reviewer.active = false;
+        assert_eq!(
+            queue.reassign_stale(key, SENIOR, inactive, 1, &fixture.controls()),
+            Ok(Receipt {
+                sampled: false,
+                lexicon_hit: true,
+                from: Some(State::Assigned),
+                to: State::Escalated,
+                audit_action: Some(Action::Update),
+            })
+        );
+        assert!(
+            queue.pending(INPUT.tenant_id).unwrap().next() == Some((key, State::Escalated, None))
+        );
+        let elevated = Actor {
+            can_review_escalations: true,
+            ..PRIMARY
+        };
+        assert_eq!(
+            queue.apply(key, elevated, Step::Start, 2, &fixture.controls()),
+            Err(Error::IneligibleReviewer)
+        );
+        assert_eq!(
+            queue
+                .apply(key, SENIOR, Step::Start, 2, &fixture.controls())
+                .unwrap()
+                .to,
+            State::InEscalatedReview
+        );
+        fixture.place(1, INPUT.mailbox_id, Some(123));
+        assert_eq!(
+            queue.apply(key, SENIOR, DISPOSE, 3, &fixture.controls()),
+            Err(Error::LegalHold)
+        );
+        fixture.release(1);
+        let disposed = queue
+            .apply(key, SENIOR, DISPOSE, 3, &fixture.controls())
+            .unwrap();
+        assert_eq!(disposed.to, State::Dispositioned(Disposition::Violation));
+        let mut stale_senior = SENIOR;
+        stale_senior.reviewer.active = false;
+        assert_eq!(
+            queue.reassign_stale(key, elevated, stale_senior, 4, &fixture.controls()),
+            Err(Error::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn forced_escalation_requires_verified_conflict_and_eligible_audited_supervisor() {
+        let mut fixture = Fixture::default();
+        let key = INPUT.key();
+        let mut queue = assigned();
+        let started = queue
+            .apply(key, PRIMARY, Step::Start, 2, &fixture.controls())
+            .unwrap();
+        assert_eq!(started.to, State::InReview);
+        let mut conflicted = PRIMARY;
+        conflicted.reviewer.conflict_of_interest = true;
+        let mut foreign = conflicted;
+        foreign.tenant_id = 1111;
+        assert_eq!(
+            queue.reassign_stale(key, SENIOR, foreign, 3, &fixture.controls()),
+            Err(Error::TenantMismatch)
+        );
+        let mut wrong = conflicted;
+        wrong.reviewer.user_id = 1010;
+        for assignee in [PRIMARY, wrong] {
+            assert_eq!(
+                queue.reassign_stale(key, SENIOR, assignee, 3, &fixture.controls()),
+                Err(Error::IneligibleReviewer)
+            );
+        }
+        for supervisor in [
+            Actor {
+                can_review_escalations: false,
+                ..SENIOR
+            },
+            Actor {
+                reviewer: PRIMARY.reviewer,
+                ..SENIOR
+            },
+            Actor {
+                reviewer: reviewer(INPUT.message.sender_user_id),
+                ..SENIOR
+            },
+            Actor {
+                reviewer: Reviewer {
+                    conflict_of_interest: true,
+                    ..SENIOR.reviewer
+                },
+                ..SENIOR
+            },
+        ] {
+            assert_eq!(
+                queue.reassign_stale(key, supervisor, conflicted, 3, &fixture.controls()),
+                Err(Error::IneligibleReviewer)
+            );
+        }
+        assert_eq!(
+            queue.reassign_stale(key, SENIOR, conflicted, 1, &fixture.controls()),
+            Err(Error::InvalidTimestamp)
+        );
+        fixture.audit.admin.remove(&Action::Update);
+        assert_eq!(
+            queue.reassign_stale(key, SENIOR, conflicted, 5, &fixture.controls()),
+            Err(Error::AuditRequired)
+        );
+        fixture.audit.admin.insert(Action::Update);
+        fixture
+            .bypass
+            .insert(INPUT.tenant_id, SENIOR.reviewer.user_id)
+            .unwrap();
+        assert_eq!(
+            queue.reassign_stale(key, SENIOR, conflicted, 5, &fixture.controls()),
+            Err(Error::AdminBypassWarning)
+        );
+        assert!(fixture
+            .bypass
+            .remove(INPUT.tenant_id, SENIOR.reviewer.user_id));
+        let receipt = queue
+            .reassign_stale(key, SENIOR, conflicted, 3, &fixture.controls())
+            .unwrap();
+        assert_eq!(receipt.from, Some(State::InReview));
+        assert_eq!(receipt.to, State::Escalated);
     }
 
     #[test]

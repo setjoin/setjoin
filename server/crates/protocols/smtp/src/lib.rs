@@ -16,6 +16,7 @@ mod message;
 mod oauth;
 pub mod outbound;
 pub mod receive_connector;
+pub mod received_header_privacy;
 mod reducer_reply;
 pub mod smime;
 pub mod smime_policy;

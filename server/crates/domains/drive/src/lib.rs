@@ -13,6 +13,7 @@ pub mod lfs_multipart_plan;
 pub mod lfs_pointer;
 pub mod part_b;
 pub mod part_c;
+pub mod quota_ledger_plan;
 pub mod sql;
 pub mod sync_conflict_policy;
 pub mod watch;

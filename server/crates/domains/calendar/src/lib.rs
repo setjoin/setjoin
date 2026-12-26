@@ -29,6 +29,7 @@ pub mod scheduling_engine;
 pub mod sql;
 pub mod task_dependency_dag;
 pub mod vcard_merge;
+pub mod vtimezone_validator;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 

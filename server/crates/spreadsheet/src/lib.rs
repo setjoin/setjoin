@@ -112,6 +112,7 @@ pub mod exchange;
 mod format;
 mod formula;
 pub mod formula_audit;
+pub mod formula_security_guard;
 mod functions_x02;
 mod functions_x03;
 mod functions_x04;
