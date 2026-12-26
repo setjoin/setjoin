@@ -86,6 +86,11 @@
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
 	const view = $derived(project(report));
+	const separator = $derived($locale === 'zh' ? '' : ' ');
+	const policy = $derived(view ? [
+		view.signedAnnotatedTagsRequired ? text.required : text.optional,
+		view.immutableReleaseTags ? text.immutable : text.mutable,
+	].join(separator) : text.unavailable);
 	const number = $derived(new Intl.NumberFormat($locale));
 
 	function formatCount(n: number) {
@@ -121,8 +126,9 @@
 	<header bind:this={header}>
 		<h2 id="{uid}-title" bind:this={heading} tabindex="-1">{text.title}</h2>
 		{#if refresh}
-			<Button variant="secondary" aria-disabled={refresh.state === 'pending'}
-				aria-describedby="{uid}-status" onclick={() => void reload()}>
+			<Button variant="secondary" aria-describedby="{uid}-status"
+				aria-disabled={refresh.state === 'pending'} aria-busy={refresh.state === 'pending'}
+				onclick={() => void reload()}>
 				{#snippet icon()}<Icon name="RefreshCw" size={16} strokeWidth={1.75} aria-hidden={true} />{/snippet}
 				{text.refresh}
 			</Button>
@@ -132,13 +138,9 @@
 		{#if view}
 			<span class="tag-gpg-dot" aria-hidden="true"
 				data-protected={view.signedAnnotatedTagsRequired && view.immutableReleaseTags}></span>
-			{view.signedAnnotatedTagsRequired ? text.required : text.optional}
-			{view.immutableReleaseTags ? text.immutable : text.mutable}
-			{#if refresh?.state}
-				<span class="tag-gpg-feedback">{text[refresh.state]}</span>
-			{/if}
-		{:else}
-			{text.unavailable}
+		{/if}
+		{policy}{#if refresh?.state}
+			<span class="tag-gpg-feedback">{separator}{text[refresh.state]}</span>
 		{/if}
 	</p>
 	{#if view}
@@ -230,12 +232,7 @@
 	.tag-gpg :global(button.sj-btn:not([aria-disabled='true']):hover) {
 		border-color: var(--text-primary);
 	}
-	.tag-gpg :global(button.sj-btn[aria-disabled='true']),
-	.tag-gpg :global(button.sj-btn[aria-disabled='true']:hover),
-	.tag-gpg :global(button.sj-btn[aria-disabled='true']:active) {
-		background: var(--surface-disabled);
-		border-color: var(--border-disabled);
-		color: var(--text-secondary);
+	.tag-gpg :global(button.sj-btn[aria-disabled='true']) {
 		cursor: not-allowed;
 	}
 
@@ -247,6 +244,13 @@
 	}
 
 	@media (forced-colors: none) {
+		.tag-gpg :global(button.sj-btn[aria-disabled='true']),
+		.tag-gpg :global(button.sj-btn[aria-disabled='true']:hover),
+		.tag-gpg :global(button.sj-btn[aria-disabled='true']:active) {
+			background: var(--surface-disabled);
+			border-color: var(--border-disabled);
+			color: var(--text-secondary);
+		}
 		h2:focus, .tag-gpg :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
