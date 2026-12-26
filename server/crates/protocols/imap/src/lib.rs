@@ -7,6 +7,7 @@ mod append;
 pub mod appendlimit_guard;
 mod auth;
 pub mod compress_deflate_budget;
+pub mod compress_ratio_guard;
 pub mod condstore_sync_guard;
 mod conn;
 pub mod connection_budget;
@@ -39,6 +40,7 @@ mod registry {
     pub use setjoin_threat::registry::*;
 }
 pub mod search_ast_planner;
+pub mod select_mailbox_acl_guard;
 mod session;
 pub mod shared_namespace;
 pub mod sort_collation_plan;
