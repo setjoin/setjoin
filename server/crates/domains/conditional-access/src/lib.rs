@@ -15,6 +15,7 @@ pub mod locations;
 pub mod policies;
 pub mod policy;
 pub mod risk;
+pub mod session_lifetime_cap_guard;
 pub mod sql;
 pub mod strengths;
 
