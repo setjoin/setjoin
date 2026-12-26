@@ -36,7 +36,8 @@ Both held-mail wrappers require the worker pool for cross-mailbox delivery.
 Check DLP before submitting external mail for approval. Reject blocked mail
 without creating a request. Check the current policy again at release.
 A blocking DLP exception leaves the request pending. V017 worker-prepared mail also binds
-the original authority and policy. Lost authority or invalidated encrypted evidence
+the original authority and policy. A changed policy on encrypted mail requires
+new preparation and raises BZ005. Lost authority or a replaced grant
 commits `apply_failed` with the reviewer decision and no successful release receipt.
 Neither an approval nor a preview can override a block in First Core GA.
 [#852](https://github.com/setjoin/setjoin/issues/852) tracks evaluation after GA.

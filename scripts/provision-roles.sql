@@ -217,6 +217,8 @@ BEGIN
     SELECT to_regprocedure(signature)
       FROM (VALUES
         -- V017 worker-only mail functions.
+        ('public.mail_external_ndr(bigint,text)'),
+        ('public.mail_submission_held(bigint,bigint,timestamptz)'),
         ('public.mail_approval_evidence_guard()'),
         ('public.smtp_submit_resolved(bigint,bigint,text,text,text,jsonb,jsonb,text,text,text,text,text,bigint,boolean,jsonb,text,text,text,text)'),
         ('public.mail_grant_instance_guard()'),
@@ -228,6 +230,7 @@ BEGIN
         ('public.mail_delegation_admin_grant(bigint,bigint,text,text,text)'),
         ('public.mail_delegation_admin_revoke(bigint,bigint,bigint,text)'),
         ('public.mail_attachment_readable(text,bigint,bigint)'),
+        ('public.mail_source_fingerprint(bigint,bigint,timestamptz,text)'),
         ('public.mail_source_fingerprint(bigint,bigint,timestamptz)'),
         ('public.mail_policy_fingerprint(bigint)'),
         ('public.mail_submit_identity(bigint,bigint,text,text,boolean)'),
@@ -242,10 +245,7 @@ BEGIN
         ('public.mail_work_record_first_response(bigint,bigint,text,uuid,bigint,timestamptz,bigint,bigint,timestamptz)'),
         ('public.webhook_mail_committed_publish(bigint,bigint,bigint,timestamptz,uuid,text,text,text,text,integer)'),
         ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)'),
-        ('public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)'),
         ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)'),
-        ('public.scheduled_action_send(public.scheduled_actions)'),
-        ('public.mail_external_approval_decide(bigint,bigint,text,text)'),
         ('public.mail_inline_submit(bigint,bigint,text,jsonb,jsonb)'),
         ('public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)'),
         -- End V017

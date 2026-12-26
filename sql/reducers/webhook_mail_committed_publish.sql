@@ -140,7 +140,8 @@ BEGIN
   SELECT m.id,mb.user_id,mb.id INTO v_message_id,v_user_id,v_mailbox_id
   FROM public.messages m
   JOIN public.mailboxes mb ON mb.id=p_submission_mailbox_id
-  JOIN public.mailbox_audit_log a ON a.mailbox_id=mb.id AND a.message_id=m.id
+  JOIN public.mailbox_audit_log a ON a.mailbox_id=mb.id AND a.message_id IS NOT DISTINCT FROM (a.details->>'shared_message_id')::bigint
+      AND (a.details->>'canonical_message_id')::bigint=m.id
     AND a.occurred_at=p_message_received_at AND a.action='delegated_send'
     AND a.details->>'handoff_id'=p_handoff_id::text
     AND a.details->>'canonical_mailbox_id'=m.mailbox_id::text

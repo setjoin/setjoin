@@ -42,7 +42,8 @@ fresh_a03() {
 fresh_a03
 pg_prove -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" \
   sql/tests/a03_*.pg sql/tests/rls_a03_shared_send.pg \
-  sql/tests/{a05_recipient_resolution_bcc,send_authz,send,jmap_email_submission,scheduled_action_send,message_cancel,mail_dlp_before_approval,mail_external_approval,mail_work_business_time,rls_mailbox_delegates,mailbox_delete_journal_lock_order}.pg
+  sql/tests/{approval_lifecycle,rule_replay_handoff,rule_replies,shared_mailbox_no_type,mail_dlp_before_approval}.pg \
+  sql/tests/{a05_recipient_resolution_bcc,send_authz,send,jmap_email_submission,scheduled_action_send,message_cancel,mail_external_approval,mail_work_business_time,rls_mailbox_delegates,mailbox_delete_journal_lock_order}.pg
 fresh_a03
 bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME"
 ```
@@ -96,7 +97,7 @@ Outlook or Exchange evidence belong to subsequent acceptance work.
 ## Slice inventory
 
 The [signature registry](reducers/README.md#v017-delegated-submission) maps each
-V017 definition to its canonical file and role. The following paths are relative
+V017 definition to its canonical file and role. This inventory records the original implementation at 9d7c2b22a before review fixes. The following paths are relative
 to the repository root.
 
 ### Modified (58)

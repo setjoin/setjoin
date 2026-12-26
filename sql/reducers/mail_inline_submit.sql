@@ -6,13 +6,19 @@ DECLARE
   v_email jsonb := p_creation->'inlineEmail';
   v_live jsonb;
   v_identity jsonb;
-  v_at timestamptz := (p_creation->>'sendAt')::timestamptz;
-  v_undo int := (p_creation->>'onSendUndoWindowSeconds')::int;
+  v_at timestamptz;
+  v_undo int;
+  v_use_undo boolean;
+  v_private boolean;
   v_sent bigint;
   v_size bigint;
 BEGIN
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,v_email#>>'{from,0,email}',
     p_creation->>'delegateMode',true);
+  -- Validate types before the lock query casts any client field.
+  PERFORM public.mail_inline_prepare(p_mailbox_id,p_user_id,p_creation);
+  v_at := (p_creation->>'sendAt')::timestamptz;
+  v_undo := (p_creation->>'onSendUndoWindowSeconds')::int;
   PERFORM 1 FROM jsonb_array_elements(v_email->'attachments') part
     JOIN public.messages m ON m.id=(part->>'sourceMessageId')::bigint
       AND m.received_at=(part->>'sourceReceivedAt')::timestamptz
@@ -31,7 +37,8 @@ BEGIN
      OR p_prepared->'attachments' IS DISTINCT FROM v_live->'attachments' THEN
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
-  IF v_undo>0 AND v_at IS NULL THEN v_at := now()+make_interval(secs=>v_undo); END IF;
+  v_use_undo := COALESCE(v_undo>0,false) AND (v_at IS NULL OR v_at<=now());
+  IF v_use_undo THEN v_at := now()+make_interval(secs=>v_undo); END IF;
   v_size := COALESCE((p_prepared->>'size')::bigint,octet_length(p_prepared->>'raw_ref'));
   PERFORM set_config('app.webhook_origin','jmap_submission',true);
   PERFORM set_config('app.webhook_envelope_rcpts','',true);
@@ -39,9 +46,14 @@ BEGIN
     v_identity->>'authorized_from',COALESCE(v_email->'to','[]'),COALESCE(v_email->'cc','[]'),
     COALESCE(v_email->'bcc','[]'),v_email->>'subject',NULL,NULL,v_email#>>'{bodyValues,text,value}',
     v_email#>>'{bodyValues,html,value}',v_size,v_live->'attachments'<>'[]',v_at,false,false,NULL,NULL,
-    v_identity->>'mode',jsonb_build_object('inline',true,'submit_only',true,'attachments',v_live->'attachments'));
+    v_identity->>'mode',jsonb_build_object('inline',true,'submit_only',true,'attachments',v_live->'attachments',
+      'undo',v_use_undo,
+      'authority',v_identity,'prepared_wire',encode(sha256(convert_to(p_prepared->>'raw_ref','UTF8')),'hex')));
+  SELECT delegated_sent_policy='delegate_only' AND NOT COALESCE(v_at>now(),false)
+    INTO v_private FROM public.mailboxes WHERE id=p_mailbox_id;
   RETURN jsonb_build_object(p_creation_id,jsonb_build_object(
-    'id',COALESCE(v_sent::text,p_prepared->>'message_id'),'emailId',v_sent::text,
+    'id',CASE WHEN v_private THEN p_prepared->>'message_id' ELSE COALESCE(v_sent::text,p_prepared->>'message_id') END,
+    'emailId',CASE WHEN NOT v_private THEN v_sent::text END,
     'undoStatus',CASE WHEN v_at>now() AND v_sent IS NOT NULL THEN 'pending' ELSE 'final' END,
     'sendAt',v_at,'heldForApproval',v_sent IS NULL));
 END;

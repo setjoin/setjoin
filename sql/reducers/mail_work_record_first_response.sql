@@ -68,7 +68,8 @@ BEGIN
     WHERE a.mailbox_id=p_mailbox_id AND a.actor_user_id=p_actor_user_id
       AND a.id=p_audit_id AND a.occurred_at=p_audit_occurred_at AND a.action='delegated_send'
       AND a.details->>'thread_id'=p_thread_id AND a.details->>'wire_message_id'=m.message_id
-      AND a.details->>'handoff_id'=p_handoff_id::text AND a.message_id=m.id
+      AND a.details->>'handoff_id'=p_handoff_id::text AND a.message_id IS NOT DISTINCT FROM (a.details->>'shared_message_id')::bigint
+      AND (a.details->>'canonical_message_id')::bigint=m.id
       AND a.details->>'canonical_mailbox_id'=m.mailbox_id::text
       AND (a.details->>'canonical_received_at')::timestamptz=m.received_at
   ) THEN

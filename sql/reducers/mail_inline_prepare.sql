@@ -24,9 +24,28 @@ BEGIN
      OR jsonb_array_length(v_email->'attachments')>100 THEN
     RAISE EXCEPTION 'Invalid inline submission' USING ERRCODE='BZ301';
   END IF;
+  IF (p_creation ? 'sendAt' AND (
+        jsonb_typeof(p_creation->'sendAt') <> 'string'
+        OR p_creation->>'sendAt' !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+        OR NOT pg_input_is_valid(p_creation->>'sendAt','timestamptz')))
+     OR (p_creation ? 'onSendUndoWindowSeconds' AND (
+        jsonb_typeof(p_creation->'onSendUndoWindowSeconds') <> 'number'
+        OR p_creation->>'onSendUndoWindowSeconds' !~ '^[0-9]+$'
+        OR NOT pg_input_is_valid(p_creation->>'onSendUndoWindowSeconds','integer'))) THEN
+    RAISE EXCEPTION 'Invalid scheduling fields' USING ERRCODE='BZ301';
+  END IF;
   v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,
     v_email#>>'{from,0,email}',p_creation->>'delegateMode',false);
   FOR v_part IN SELECT value FROM jsonb_array_elements(v_email->'attachments') LOOP
+    IF jsonb_typeof(v_part->'size') IS DISTINCT FROM 'number'
+       OR v_part->>'size' !~ '^[0-9]+$' OR NOT pg_input_is_valid(v_part->>'size','bigint')
+       OR (v_part ?| ARRAY['sourceMessageId','sourceReceivedAt'] AND (
+         COALESCE(v_part->>'sourceMessageId','') !~ '^[1-9][0-9]*$'
+         OR NOT pg_input_is_valid(v_part->>'sourceMessageId','bigint')
+         OR COALESCE(v_part->>'sourceReceivedAt','') !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?(Z|[+-][0-9]{2}:[0-9]{2})$'
+         OR NOT pg_input_is_valid(v_part->>'sourceReceivedAt','timestamptz'))) THEN
+      RAISE EXCEPTION 'Invalid attachment size or source key' USING ERRCODE='BZ301';
+    END IF;
     SELECT b.size_bytes INTO v_size FROM public.blobs b WHERE b.sha256=v_part->>'blobId'
       AND (public.blob_uploaded_by(p_user_id,b.sha256) OR (
         public.mail_attachment_readable(b.sha256,p_user_id,p_mailbox_id)

@@ -716,16 +716,17 @@ BEGIN
     END IF;
     PERFORM 1 FROM public.message_attachments a WHERE a.message_id=v_source.id
       AND a.received_at=v_source.received_at FOR SHARE;
-    IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true'))
-       AND (v_source.held OR v_mailbox.litigation_hold) THEN
-      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
-    END IF;
     SELECT jsonb_agg(jsonb_build_object('filename',a.filename,'size_bytes',a.size_bytes) ORDER BY a.id)
     INTO v_dlp_attachments FROM public.message_attachments a
     WHERE a.message_id=v_source.id AND a.received_at=v_source.received_at;
   ELSE
     v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
       NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
+  END IF;
+  IF (v_future OR (v_delegated AND (v_fire OR v_mailbox.delegated_sent_policy='delegate_only'
+          OR v_source.id IS NOT NULL)))
+     AND public.mail_submission_held(p_mailbox_id,p_source_message_id,p_source_received_at) THEN
+    RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
   v_policy := public.mail_policy_fingerprint(p_mailbox_id);
@@ -737,16 +738,45 @@ BEGIN
     'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
     'approved',v_approved,'staged_charge',0,
     'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  -- An owner can detach a reply without changing the wire. Compare all
+  -- other fields against the scheduled source, but never use the saved
+  -- header as authority for rescue.
+  IF NOT v_delegated AND NOT p_is_encrypted AND p_in_reply_to IS NOT NULL THEN
+    v_evidence := v_evidence || jsonb_build_object('reply_header',p_in_reply_to);
+  END IF;
+  IF v_fire AND NOT v_delegated AND NOT p_is_encrypted AND p_in_reply_to IS NULL
+     AND p_context ? 'reply_header' THEN
+    v_evidence := v_evidence || jsonb_build_object('source_fingerprint',
+      public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at,p_context->>'reply_header'));
+  END IF;
   IF (v_fire OR v_approved) AND p_context ? 'version' AND (
        p_context->>'version'<>'17'
        OR (v_delegated OR p_is_encrypted) AND (
           v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint'
-          OR v_evidence->>'wire_fingerprint' IS DISTINCT FROM p_context->>'wire_fingerprint')
-       OR (v_approved OR p_is_encrypted) AND p_context->>'policy' IS DISTINCT FROM v_policy) THEN
+          OR v_evidence->>'wire_fingerprint' IS DISTINCT FROM p_context->>'wire_fingerprint')) THEN
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
-  IF v_delegated AND NOT p_is_encrypted THEN
-    p_raw_ref := public.mail_render_wire(p_raw_ref,v_identity);
+  IF (v_fire OR v_approved) AND p_is_encrypted AND p_context ? 'version'
+     AND p_context->>'policy' IS DISTINCT FROM v_policy THEN
+    RAISE EXCEPTION 'Encrypted submission requires a new policy review'
+      USING ERRCODE='BZ005', HINT='{"type":"dlp_blocked"}';
+  END IF;
+  IF v_delegated THEN
+    -- Only a trusted preparation bound to this identity may vouch for an
+    -- opaque object. Raw inline wire is normalized even without Rust.
+    IF p_context->'authority'=v_identity AND p_context->>'prepared_wire'=v_evidence->>'wire_fingerprint' THEN
+      v_evidence := v_evidence || jsonb_build_object('prepared_wire',p_context->>'prepared_wire');
+      IF NOT p_is_encrypted AND v_source.id IS NOT NULL AND p_raw_ref IS DISTINCT FROM v_source.raw_ref THEN
+        v_evidence := v_evidence || jsonb_build_object('prepared_raw_ref',p_raw_ref,'prepared_size',p_size_bytes);
+      END IF;
+    ELSIF p_is_encrypted THEN
+      RAISE EXCEPTION 'Unverified encrypted wire' USING ERRCODE='BZ003';
+    ELSE
+      p_raw_ref := public.mail_render_wire(p_raw_ref,v_identity);
+    END IF;
+  END IF;
+  IF p_context->>'undo'='true' THEN
+    v_evidence := v_evidence || jsonb_build_object('undo',true);
   END IF;
   v_snapshot := jsonb_build_object('authority',v_identity,'source_id',p_source_message_id,
     'source_at',p_source_received_at,'message_id',p_message_id,'subject',p_subject,
@@ -770,8 +800,11 @@ BEGIN
     END IF;
   END IF;
   v_unprocessed := v_snapshot;
-  v_dlp_enabled := COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
-  IF v_fire AND (p_context ? 'version') AND ((p_context->>'is_encrypted')::boolean IS DISTINCT FROM p_is_encrypted OR p_context->>'source_fingerprint' IS DISTINCT FROM v_evidence->>'source_fingerprint') THEN
+  v_dlp_enabled := current_setting('app.skip_dlp',true) IS DISTINCT FROM 'true'
+    AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
+  IF v_fire AND (p_context ? 'version') AND (
+      (p_context->>'is_encrypted')::boolean IS DISTINCT FROM p_is_encrypted OR
+      p_context->>'source_fingerprint' IS DISTINCT FROM v_evidence->>'source_fingerprint') THEN
     RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   IF p_is_encrypted AND (v_fire OR v_approved) THEN
@@ -788,8 +821,10 @@ BEGIN
       RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
     END IF;
   ELSE
-    v_snapshot := public.mail_outbound_evaluate(p_user_id,p_mailbox_id,v_snapshot,
-      CASE WHEN v_future THEN 'schedule' WHEN v_approved THEN 'approval_replay' ELSE 'dispatch' END);
+    IF current_setting('app.skip_rules',true) IS DISTINCT FROM 'true' THEN
+      v_snapshot := public.mail_outbound_evaluate(p_user_id,p_mailbox_id,v_snapshot,
+        CASE WHEN v_future THEN 'schedule' WHEN v_approved THEN 'approval_replay' ELSE 'dispatch' END);
+    END IF;
     IF v_dlp_enabled THEN
       SELECT to_jsonb(d) - 'reason' INTO v_verdict FROM public.dlp_check_outbound(
         p_mailbox_id,v_mailbox.domain_id,p_subject,v_snapshot->>'body_text',p_body_html,v_dlp_attachments,NULL) d;
@@ -876,6 +911,9 @@ BEGIN
               RAISE EXCEPTION 'Policy now requires approval' USING ERRCODE='BZ003';
             END IF;
             IF p_context ? 'inline' AND NOT v_future THEN
+              IF public.mail_submission_held(p_mailbox_id,NULL,NULL) THEN
+                RAISE EXCEPTION 'Cannot retire a held inline stage' USING ERRCODE='BZ003';
+              END IF;
               v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_unprocessed,false);
               p_source_message_id := (v_stage->>'id')::bigint;
               p_source_received_at := (v_stage->>'received_at')::timestamptz;
@@ -895,9 +933,9 @@ BEGIN
                 'p_raw_ref',         v_original_raw,
                 'p_message_id',      p_message_id,
                 'p_from_addr',       p_from_addr,
-                'p_to_addrs',        p_to_addrs,
-                'p_cc_addrs',        p_cc_addrs,
-                'p_bcc_addrs',       p_bcc_addrs,
+                'p_to_addrs',        v_unprocessed->'to_addrs',
+                'p_cc_addrs',        v_unprocessed->'cc_addrs',
+                'p_bcc_addrs',       v_unprocessed->'bcc_addrs',
                 'p_subject',         p_subject,
                 'p_in_reply_to',     p_in_reply_to,
                 'p_references_hdr',  p_references_hdr,
@@ -949,15 +987,23 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Daily sending quota reached' USING ERRCODE='BZ004';
   END IF;
+  IF v_verdict->>'action'='notify_admin' THEN
+    v_snapshot := v_snapshot||jsonb_build_object('spam_headers',
+      COALESCE(v_snapshot->'spam_headers','{}')||jsonb_build_object('dlp_flag',true));
+  END IF;
   IF v_fire AND NOT v_delegated THEN
     v_id := v_source.id;
     v_dest := p_mailbox_id;
     UPDATE public.messages SET submission_handed_off=true,is_draft=false,scheduled_at=NULL,
       to_addrs=p_to_addrs,cc_addrs=p_cc_addrs,bcc_addrs=p_bcc_addrs,
-      body_text=v_snapshot->>'body_text',raw_ref=v_snapshot->>'raw_ref'
+      body_text=v_snapshot->>'body_text',raw_ref=v_snapshot->>'raw_ref',
+      spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
+        COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
     WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
     PERFORM public.tag_message(v_id,p_source_received_at,'Sent',p_mailbox_id,'schedule',true);
-    PERFORM public.tag_retention(v_id,p_source_received_at,p_mailbox_id);
+    IF current_setting('app.skip_retention',true) IS DISTINCT FROM 'true' THEN
+      PERFORM public.tag_retention(v_id,p_source_received_at,p_mailbox_id);
+    END IF;
     PERFORM public.notify_state_change(p_mailbox_id,public.get_tag_id('Sent',p_mailbox_id),v_id,'created');
   ELSE
     v_result := public.mail_sent_finalize(p_user_id,p_mailbox_id,v_snapshot,v_at);
@@ -966,7 +1012,7 @@ BEGIN
   END IF;
   IF v_delegated THEN
     INSERT INTO public.mailbox_audit_log(mailbox_id,actor_user_id,action,message_id,details,occurred_at)
-    VALUES(p_mailbox_id,p_user_id,'delegated_send',v_id,v_result||jsonb_build_object(
+    VALUES(p_mailbox_id,p_user_id,'delegated_send',(v_result->>'shared_message_id')::bigint,v_result||jsonb_build_object(
       'grant_instance',v_identity->'grant_instance','mode',v_identity->>'mode',
       'wire_message_id',p_message_id,'thread_id',v_snapshot->>'thread_id'),v_at)
     RETURNING id,occurred_at INTO v_audit,v_audit_at;
@@ -975,13 +1021,16 @@ BEGIN
   END IF;
   IF (v_verdict->>'violated')::boolean THEN
     INSERT INTO public.dlp_violations(policy_id,message_id,mailbox_id,violation_type,matched_text,action_taken)
-    VALUES((v_verdict->>'policy_id')::bigint,v_id,p_mailbox_id,'content_match','outbound policy',v_verdict->>'action');
+    VALUES((v_verdict->>'policy_id')::bigint,
+      CASE WHEN v_delegated THEN (v_result->>'shared_message_id')::bigint ELSE v_id END,p_mailbox_id,'content_match','outbound policy',v_verdict->>'action');
     IF v_verdict->>'action'='quarantine' THEN
       RAISE EXCEPTION 'Quarantine requires review' USING ERRCODE='BZ005';
     END IF;
   END IF;
-  PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',v_rcpts[1],
-    v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound');
+  IF current_setting('app.skip_journaling',true) IS DISTINCT FROM 'true' THEN
+    PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',v_rcpts[1],
+      v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound');
+  END IF;
   FOREACH v_rcpt IN ARRAY v_rcpts LOOP
     v_ordinal := v_ordinal+1;
     IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
@@ -1015,7 +1064,7 @@ BEGIN
       FROM jsonb_array_elements_text(v_snapshot->'forward');
   IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
     PERFORM public.delete_draft_message(v_source.id,v_source.received_at,p_mailbox_id,true);
-  ELSIF NOT v_delegated AND v_source.reply_parent_id IS NOT NULL THEN
+  ELSIF NOT v_delegated AND v_source.reply_parent_id IS NOT NULL AND NULLIF(v_source.in_reply_to,'') IS NOT NULL THEN
     PERFORM public.rule_rescue(p_mailbox_id,parent.id,parent.received_at,'reply',p_user_id)
       FROM public.verified_reply_parent(p_mailbox_id,v_source.reply_parent_id,
         v_source.reply_parent_received_at,v_source.in_reply_to) parent;

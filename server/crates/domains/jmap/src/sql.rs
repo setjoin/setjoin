@@ -329,7 +329,11 @@ pub const EMAIL_SET_OWNED_BLOBS: SqlContract = SqlContract {
 pub const HTTP_BLOB_ACCOUNT_READ: SqlContract = SqlContract {
     id: "jmap.http_blob_account_read",
     domain: "jmap",
-    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates WHERE mailbox_id=$1 AND user_id=$2 AND permission IN ('read','send_as','send_on_behalf','full_access'))",
+    sql: "SELECT EXISTS(SELECT 1 FROM mailbox_delegates md \
+          JOIN users actor ON actor.id=md.user_id AND actor.enabled \
+          JOIN mailboxes mb ON mb.id=md.mailbox_id AND mb.enabled \
+          WHERE md.mailbox_id=$1 AND md.user_id=$2 AND public.mailbox_lifecycle_access_allowed(mb.id) \
+          AND md.permission IN ('read','send_as','send_on_behalf','full_access'))",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
@@ -2230,7 +2234,7 @@ pub const SMIME_DRAFT: SqlContract = SqlContract {
     id: "jmap.smime.draft",
     domain: "jmap",
     sql: "SELECT COALESCE(i.auth->>'wire_from',''), \
-          CASE WHEN i.auth->>'mode'='owner' THEN m.raw_ref ELSE public.mail_render_wire(m.raw_ref,i.auth) END, \
+          m.raw_ref, \
           m.received_at, COALESCE(m.has_attachments,FALSE), i.auth::text, \
           public.mail_source_fingerprint(m.mailbox_id,m.id,m.received_at) \
           FROM messages m CROSS JOIN LATERAL (SELECT public.mail_submit_identity($3,m.mailbox_id,m.from_addr,$4,false) AS auth) i \
@@ -2347,16 +2351,15 @@ pub const SMIME_RECIPIENT_CERT: SqlContract = SqlContract {
 pub const SMIME_SENDER: SqlContract = SqlContract {
     id: "jmap.smime.sender",
     domain: "jmap",
-    sql: "SELECT COALESCE(m.from_addr, ''), mb.domain_id, \
+    sql: "SELECT mb.domain_id, \
                 COALESCE(m.to_addrs, '[]'::jsonb)::text, \
                 COALESCE(m.cc_addrs, '[]'::jsonb)::text, \
                 COALESCE(m.bcc_addrs, '[]'::jsonb)::text \
          FROM messages m \
          JOIN mailboxes mb ON mb.id = m.mailbox_id \
-         WHERE m.id = $1 AND m.mailbox_id = $2",
-    params: &[Type::INT8, Type::INT8],
+         WHERE m.id = $1 AND m.mailbox_id = $2 AND m.received_at = $3 AND NOT m.is_deleted",
+    params: &[Type::INT8, Type::INT8, Type::TIMESTAMPTZ],
     columns: &[
-        ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
         ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::TEXT),

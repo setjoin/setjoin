@@ -3,6 +3,8 @@ CREATE OR REPLACE FUNCTION public.mail_policy_fingerprint(
 ) RETURNS text LANGUAGE sql STABLE SECURITY INVOKER
 SET timezone = 'UTC' SET search_path = pg_catalog, public AS $$
 SELECT encode(sha256(convert_to(jsonb_build_array(
+  current_setting('app.skip_rules',true) IS NOT DISTINCT FROM 'true',
+  current_setting('app.skip_dlp',true) IS NOT DISTINCT FROM 'true',
   (SELECT jsonb_agg(to_jsonb(f) ORDER BY f.key) FROM public.feature_toggles f
     WHERE f.key IN ('feature.dlp','approval.mail_external')),
   (SELECT jsonb_agg(to_jsonb(dp) ORDER BY dp.priority,dp.id)

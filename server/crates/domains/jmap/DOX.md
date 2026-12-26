@@ -269,7 +269,13 @@ For [V017](../../../../sql/DOX.md#delegated-send-v017), use a delegated account
 with submission capability. A single inline creation requires the vendor mail
 capability in the batch, an explicit delegate mode and inline content. It cannot
 carry a draft id, patch or signing and encryption request. Existing drafts retain
-S/MIME preparation. The reducer verifies prepared authority, source fingerprint,
+S/MIME preparation. The adapter normalizes delegated originator and blind headers
+on inline and object-backed wire before assembly or crypto. Encryption requires
+exactly one live sender row at the original receipt timestamp. Cancellation of
+a prepared plain or signed delegated draft reopens the original source. When
+only the delegate retains a copy, the shared result uses the draft identifier
+or an inline submission identifier, with a null inline emailId.
+The reducer verifies prepared authority, source fingerprint,
 lease and attachment metadata under locks. Send-as projects the shared identity.
 Behalf projects shared From plus the actor as Sender.
 

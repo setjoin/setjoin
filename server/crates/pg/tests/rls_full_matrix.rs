@@ -3186,6 +3186,28 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                 }
             }
             GucMode::UserOnly => {
+                if probe.table == "approval_requests" {
+                    set_scope(app, Some(USER_A), Some(MAILBOX_A)).await;
+                    // Same visible owner row and target consumer, only worker evidence differs.
+                    app.query_one(
+                        "UPDATE approval_requests SET consumer_type='mail.external_send'
+                         WHERE id=930071 AND requester_user_id=910001 RETURNING id",
+                        &[],
+                    )
+                    .await
+                    .expect("owner row visible");
+                    let err = app.execute(
+                        "UPDATE approval_requests SET payload=jsonb_build_object('evidence','{}'::jsonb)
+                         WHERE id=930071 AND requester_user_id=910001",
+                        &[],
+                    ).await.expect_err("mail preparation requires worker authority");
+                    assert_eq!(err.code().map(|c| c.code()), Some("42501"));
+                    assert_eq!(
+                        err.as_db_error().map(|e| e.message()),
+                        Some("Worker preparation required")
+                    );
+                    rollback_tx(app).await;
+                }
                 // (USER_B, MAILBOX_A): matching mailbox_id must NOT unlock user-keyed table!
                 set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
                 let sel_swapped = select_count_in_tx(app, probe.table, probe.where_a).await;

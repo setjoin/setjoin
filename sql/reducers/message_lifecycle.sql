@@ -19,8 +19,11 @@ CREATE OR REPLACE FUNCTION message_schedule(
     p_send_at       TIMESTAMPTZ DEFAULT NULL,
     p_undo_window_s INT DEFAULT NULL,
     p_extra_payload JSONB DEFAULT NULL
-) RETURNS JSONB AS $$
+) RETURNS JSONB LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, public AS $$
 DECLARE
+    v_actor bigint := NULLIF(current_setting('app.current_user_id',true),'')::bigint;
+    v_worker boolean := public.rls_caller_is_privileged();
     v_msg            RECORD;
     v_scheduled_tag  BIGINT;
     v_drafts_tag     BIGINT;
@@ -29,10 +32,20 @@ DECLARE
     v_is_undo        BOOLEAN;
     v_action_id      UUID;
 BEGIN
-    IF NOT public.rls_caller_is_privileged() THEN
-      RAISE EXCEPTION 'Scheduled send requires worker authority' USING ERRCODE='BZ003';
+    -- The compatibility entry point accepts no worker evidence from an app
+    -- session. Require both scoped GUCs and a live owner under the parent locks.
+    IF NOT v_worker THEN
+      p_extra_payload := '{}';
+      IF v_actor IS NULL OR p_mailbox_id IS DISTINCT FROM NULLIF(current_setting('app.current_mailbox_id',true),'')::bigint
+         OR NOT EXISTS (SELECT 1 FROM public.users WHERE id=v_actor AND enabled FOR SHARE) THEN
+        RAISE EXCEPTION 'Owner scope required' USING ERRCODE='BZ003';
+      END IF;
     END IF;
-    PERFORM 1 FROM mailboxes WHERE id=p_mailbox_id FOR UPDATE;
+    PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id
+      AND (v_worker OR (user_id=v_actor AND enabled AND public.mailbox_lifecycle_access_allowed(id))) FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ003';
+    END IF;
 
     -- A local ID alone is ambiguous if it occurs in multiple partitions.
     SELECT m.id, m.received_at, m.is_draft, m.scheduled_at, m.submission_handed_off INTO v_msg
@@ -50,9 +63,17 @@ BEGIN
     END IF;
 
     v_received_at := v_msg.received_at;
+    IF NOT v_worker THEN
+      PERFORM public.mail_submit_identity(v_actor,p_mailbox_id,m.from_addr,'owner',false)
+        FROM public.messages m WHERE m.mailbox_id=p_mailbox_id AND m.id=p_message_id
+          AND m.received_at=v_received_at AND NOT m.is_deleted AND m.submission_handed_off IS FALSE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Unsent owner copy required' USING ERRCODE='BZ003';
+      END IF;
+    END IF;
 
-    SELECT id INTO v_scheduled_tag FROM tags WHERE mailbox_id = p_mailbox_id AND name = 'Scheduled';
-    SELECT id INTO v_drafts_tag    FROM tags WHERE mailbox_id = p_mailbox_id AND name = 'Drafts';
+    SELECT id INTO v_scheduled_tag FROM public.tags WHERE mailbox_id = p_mailbox_id AND name = 'Scheduled';
+    SELECT id INTO v_drafts_tag    FROM public.tags WHERE mailbox_id = p_mailbox_id AND name = 'Drafts';
 
     -- Determine effective send time and whether this is an undo-send window.
     IF p_undo_window_s IS NOT NULL AND p_undo_window_s > 0 THEN
@@ -60,7 +81,7 @@ BEGIN
         v_is_undo := TRUE;
     ELSIF p_send_at IS NOT NULL AND p_send_at > now() THEN
         v_effective_send := p_send_at;
-        v_is_undo := FALSE;
+        v_is_undo := COALESCE((p_extra_payload->>'undo')::boolean,false);
     ELSE
         -- Immediate send: no deferred action needed.
         v_effective_send := NULL;
@@ -68,6 +89,9 @@ BEGIN
     END IF;
 
     IF v_effective_send IS NOT NULL THEN
+        IF public.mail_submission_held(p_mailbox_id,p_message_id,v_received_at) THEN
+            RAISE EXCEPTION 'Cannot schedule held mail' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+        END IF;
         IF public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
                 v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
             RAISE invalid_parameter_value USING MESSAGE = 'Message has already been submitted';
@@ -75,13 +99,13 @@ BEGIN
 
         -- First fact: move the draft to the Scheduled tag (snooze exclusive group).
         IF v_drafts_tag IS NOT NULL THEN
-            DELETE FROM message_tags
+            DELETE FROM public.message_tags
             WHERE message_id = p_message_id
               AND received_at = v_received_at
               AND tag_id = v_drafts_tag;
         END IF;
 
-        INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+        INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary)
         VALUES (p_message_id, v_received_at, v_scheduled_tag, 'schedule', TRUE)
         ON CONFLICT (message_id, received_at, tag_id) DO UPDATE
             SET added_by = EXCLUDED.added_by, is_primary = EXCLUDED.is_primary;
@@ -94,7 +118,7 @@ BEGIN
         IF jsonb_typeof(p_extra_payload) IS DISTINCT FROM 'object' THEN
             p_extra_payload := '{}'::jsonb;
         END IF;
-        v_action_id := enqueue_scheduled_action(
+        v_action_id := public.enqueue_scheduled_action(
             'send', v_effective_send,
             p_extra_payload || jsonb_build_object(
                 'message_id', p_message_id, 'received_at', v_received_at, 'undo', v_is_undo),
@@ -114,7 +138,7 @@ BEGIN
         'actionId', v_action_id
     );
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 -- message_cancel: cancel a pending scheduled send / undo-send.
 -- Cancels the deferred `send` action and restores the Drafts tag.
@@ -148,6 +172,7 @@ BEGIN
     -- Claim the action before locking the copy, in the same order as dispatch.
     SELECT * INTO v_action FROM public.scheduled_actions a
      WHERE a.mailbox_id=p_mailbox_id AND a.action_kind='send' AND a.status IN ('pending','enqueued')
+       AND a.send_handed_off_at IS NULL
        AND a.payload @> jsonb_build_object('message_id',p_message_id)
        AND CASE WHEN pg_input_is_valid(a.payload->>'received_at','timestamptz')
                 THEN (a.payload->>'received_at')::timestamptz END=v_received_at
@@ -155,11 +180,16 @@ BEGIN
     IF NOT FOUND OR v_action.send_handed_off_at IS NOT NULL THEN
       RETURN jsonb_build_object('cancelled',false,'messageId',p_message_id::text);
     END IF;
+    IF v_actor IS NULL AND public.rls_caller_is_privileged() THEN
+      SELECT user_id INTO v_actor FROM public.mailboxes WHERE id=p_mailbox_id;
+    END IF;
+    PERFORM 1 FROM public.users WHERE id=v_actor AND enabled FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
     SELECT user_id INTO v_owner FROM public.mailboxes WHERE id=p_mailbox_id AND enabled
       AND public.mailbox_lifecycle_access_allowed(id) FOR UPDATE;
-    IF v_actor IS NULL AND public.rls_caller_is_privileged() THEN v_actor := v_owner; END IF;
-    IF NOT FOUND OR v_actor IS NULL OR NOT EXISTS (SELECT 1 FROM public.users
-        WHERE id=v_actor AND enabled FOR SHARE) THEN
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
     END IF;
     IF v_actor IS DISTINCT FROM v_owner AND NOT EXISTS (SELECT 1 FROM public.mailbox_delegates d
@@ -176,8 +206,12 @@ BEGIN
       END IF;
       v_memory := true;
     END IF;
-    IF EXISTS (SELECT 1 FROM public.messages m WHERE m.mailbox_id=p_mailbox_id AND m.id=p_message_id
-        AND m.received_at=v_received_at AND m.submission_handed_off FOR UPDATE) THEN
+    -- A second pending action is cancellable even if another action already
+    -- handed this copy off. Never retag or retire that completed copy.
+    SELECT m.is_draft, m.scheduled_at, m.submission_handed_off INTO v_msg
+      FROM public.messages m
+     WHERE m.mailbox_id=p_mailbox_id AND m.id=p_message_id AND m.received_at=v_received_at FOR UPDATE;
+    IF NOT FOUND THEN
       RETURN jsonb_build_object('cancelled',false,'messageId',p_message_id::text);
     END IF;
     DELETE FROM public.scheduled_actions a
@@ -193,6 +227,10 @@ BEGIN
 
     -- Multiple schedules can refer to the same copy. Removing a remaining
     -- action never retracts a handoff that already committed.
+    IF public.rule_replay_eligible(p_mailbox_id,p_message_id,v_received_at,
+        v_msg.is_draft,v_msg.scheduled_at,v_msg.submission_handed_off,true) THEN
+      RETURN jsonb_build_object('cancelled',true,'messageId',p_message_id::text);
+    END IF;
     IF v_memory THEN
       IF NOT EXISTS (SELECT 1 FROM public.messages m JOIN public.mailboxes mb ON mb.id=m.mailbox_id
         WHERE m.id=p_message_id AND m.received_at=v_received_at AND m.mailbox_id=p_mailbox_id
@@ -201,14 +239,6 @@ BEGIN
       END IF;
       PERFORM public.delete_draft_message(p_message_id,v_received_at,p_mailbox_id,true);
       RETURN jsonb_build_object('cancelled',true,'restore','memory','messageId',p_message_id::text);
-    END IF;
-    SELECT m.is_draft, m.scheduled_at, m.submission_handed_off INTO v_msg
-      FROM public.messages m
-     WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id AND m.received_at = v_received_at
-     FOR UPDATE;
-    IF NOT FOUND OR public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
-            v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
-        RETURN jsonb_build_object('cancelled', true, 'messageId', p_message_id::text);
     END IF;
 
     UPDATE public.messages SET submission_handed_off = false
@@ -375,7 +405,7 @@ $$ LANGUAGE plpgsql;
 
 -- V017 execution boundary (also enforced after role provisioning).
 ALTER FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.message_cancel(bigint,bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.message_cancel(bigint,bigint) TO setjoin_app, setjoin_worker;

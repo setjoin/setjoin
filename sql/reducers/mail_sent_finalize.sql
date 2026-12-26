@@ -22,6 +22,9 @@ BEGIN
   END IF;
   SELECT CASE WHEN v_identity->>'mode'='owner' THEN 'shared_only' ELSE delegated_sent_policy END
     INTO STRICT v_policy FROM public.mailboxes WHERE id=p_mailbox_id;
+  IF v_policy='delegate_only' AND public.mail_submission_held(p_mailbox_id,v_source_id,v_source_at) THEN
+    RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
   FOR v_dest IN SELECT id FROM public.mailboxes
     WHERE (id=p_mailbox_id AND v_policy<>'delegate_only')
        OR (id=v_personal AND user_id=p_user_id AND v_policy<>'shared_only')
@@ -59,7 +62,9 @@ BEGIN
       SELECT v_id,p_handoff_at,a.blob_sha256,a.content_type,a.filename,a.content_id,a.disposition,a.size_bytes
       FROM jsonb_populate_recordset(NULL::public.message_attachments,p_submission->'attachments') a;
     END IF;
-    PERFORM public.tag_retention(v_id,p_handoff_at,v_dest);
+    IF current_setting('app.skip_retention',true) IS DISTINCT FROM 'true' THEN
+      PERFORM public.tag_retention(v_id,p_handoff_at,v_dest);
+    END IF;
     PERFORM public.notify_state_change(v_dest,v_tag,v_id,'created');
     IF v_dest=p_mailbox_id THEN v_shared := v_id; ELSE v_personal_copy := v_id; END IF;
   END LOOP;

@@ -100,9 +100,9 @@ BEGIN
   IF NOT FOUND THEN
     RETURN jsonb_build_object('status','permanent_fail','note','stale action');
   END IF;
-  v_sent := public.send(v_actor,v_mailbox_id,v_msg.raw_ref,v_msg.message_id,v_msg.from_addr,
+  v_sent := public.send(v_actor,v_mailbox_id,COALESCE(v_context->>'prepared_raw_ref',v_msg.raw_ref),v_msg.message_id,v_msg.from_addr,
     v_to,v_cc,v_bcc,v_msg.subject,v_msg.in_reply_to,v_msg.references_hdr,v_msg.body_text,
-    v_msg.body_html,v_msg.size_bytes,v_msg.has_attachments,NULL,
+    v_msg.body_html,COALESCE((v_context->>'prepared_size')::bigint,v_msg.size_bytes),v_msg.has_attachments,NULL,
     COALESCE(v_msg.crypto_type='smime-encrypted',false),COALESCE((v_context->>'approved')::boolean,false),
     v_message_id,v_received_at,v_context#>>'{authority,mode}',
     v_context||jsonb_build_object('action_id',v_action.id,'dedup_key',v_dedup));
@@ -114,11 +114,12 @@ EXCEPTION
   WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ003' OR SQLSTATE 'BZ005' OR SQLSTATE 'BZ301'
        OR invalid_text_representation OR invalid_datetime_format OR datetime_field_overflow
        OR invalid_parameter_value OR numeric_value_out_of_range THEN
+    IF NOT public.rls_caller_is_privileged() THEN RAISE; END IF;
     RETURN jsonb_build_object('status','permanent_fail','note','send authority unavailable');
 END;
 $$ LANGUAGE plpgsql;
 
 -- V017 execution boundary (also enforced after role provisioning).
 ALTER FUNCTION public.scheduled_action_send(public.scheduled_actions) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.scheduled_action_send(public.scheduled_actions) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.scheduled_action_send(public.scheduled_actions) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.scheduled_action_send(public.scheduled_actions) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.scheduled_action_send(public.scheduled_actions) TO setjoin_app, setjoin_worker;

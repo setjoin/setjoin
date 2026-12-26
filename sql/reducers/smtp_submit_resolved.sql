@@ -39,7 +39,8 @@ BEGIN
   PERFORM set_config('app.webhook_envelope_rcpts',p_envelope::text,true);
   v_sent := public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_selector,
     v_to,v_cc,v_bcc,p_subject,p_in_reply_to,p_references,p_body_text,p_body_html,
-    p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity));
+    p_size,p_has_attachments,NULL,false,false,NULL,NULL,p_mode,jsonb_build_object('authority',v_identity,
+      'prepared_wire',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex')));
   IF v_sent IS NULL THEN
     RETURN QUERY SELECT NULL::bigint,NULL::bigint,NULL::bigint,false;
   ELSE

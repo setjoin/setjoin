@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(11);
+SELECT plan(15);
 \ir _a03_shared.sql
 
 SELECT mail_delegation_policy_set(:reviewer,:s,'delegate_only','account policy');
@@ -8,14 +8,28 @@ SELECT throws_ok(format('SELECT mail_delegation_policy_set(%s,%s,''both'',''deni
   'BZ114',NULL,'non-manager denied');
 SELECT is(current_setting('app.current_user_id'),:actor::text,'actor context restored on error');
 SELECT jmap_email_state AS old_state FROM mailboxes WHERE id=:s \gset
-SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))->'notCreated',
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb)) AS sent \gset
+SELECT is(:'sent'::jsonb->'notCreated',
   '{}'::jsonb,'delegate-only submission succeeds');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s),0::bigint,'no shared Sent or staging row');
 SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:s),:old_state::bigint,'no provisional shared email event');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d AND submission_handed_off),1::bigint,'one delegate survivor');
 SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:s AND actor_user_id=:actor
-  AND action='delegated_send' AND details->>'canonical_mailbox_id'=:d::text),1::bigint,'shared handoff audit');
+  AND action='delegated_send' AND message_id IS NULL AND details->>'canonical_mailbox_id'=:d::text),1::bigint,'shared handoff audit');
 SELECT is((SELECT count(*) FROM webhook_publications WHERE subject_mailbox_id=:d),0::bigint,'no personal webhook substitution');
+SELECT ok((:'sent'::jsonb#>'{created,x,emailId}')='null'::jsonb
+  AND (:'sent'::jsonb#>>'{created,x,id}') <> (SELECT id::text FROM messages WHERE mailbox_id=:d),
+  'shared submission never exposes the private survivor id');
+UPDATE mailboxes SET litigation_hold=true WHERE id=:s;
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('held',:'item'::jsonb))#>>'{notCreated,held,type}',
+  'forbidden','litigation hold requires a shared copy');
+UPDATE mailboxes SET litigation_hold=false WHERE id=:s;
+INSERT INTO retention_policies(name,domain_id,action) VALUES ('A03 retain',:domain,'hold');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('held',:'item'::jsonb))#>>'{notCreated,held,type}',
+  'forbidden','retention hold prevents delegate-only send');
+DELETE FROM retention_policies WHERE name='A03 retain' AND domain_id=:domain;
+SELECT throws_ok(format('SELECT send(%s,%s,''opaque'',''<opaque>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
+  :actor,:s,:'shared'),'BZ003',NULL,'unverified object key rejected');
 SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','new policy');
 SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('y',:'item'::jsonb))->'notCreated',
   '{}'::jsonb,'shared-only succeeds');

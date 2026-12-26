@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(13);
+SELECT plan(15);
 \ir _a03_shared.sql
 
 SELECT throws_ok(format('SELECT send(%s,%s,''raw'',''<bypass>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
@@ -38,5 +38,11 @@ SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:s),'live shared attach
 DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
 SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'revocation beats personal hash match');
 SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:d),'personal access independent');
+SELECT is(mail_render_wire(E'From: old@test\nSender: old@test\nBcc: hidden@test\n hidden\nResent-X: private\nReturn-Path: old@test\nDisposition-Notification-To: old@test\nSubject: ok\n\nbody',
+  '{"wire_from_name":"Shared","wire_from":"shared@test"}'),
+  E'From: "Shared" <shared@test>\r\nSubject: ok\r\n\r\nbody','LF draft normalized without private headers');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('bad',:'item'::jsonb ||
+  '{"onSendUndoWindowSeconds":"not an integer"}'))#>>'{notCreated,bad,type}',
+  'invalidProperties','invalid undo interval fails before dispatch');
 SELECT * FROM finish();
 ROLLBACK;

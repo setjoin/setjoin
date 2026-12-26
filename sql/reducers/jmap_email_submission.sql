@@ -41,6 +41,9 @@ DECLARE
   v_identity jsonb;
   v_prepared jsonb;
   v_extended boolean;
+  v_private boolean;
+  v_undo boolean;
+  v_preserve_source boolean;
   v_full boolean;
   v_lease boolean;
 BEGIN
@@ -96,6 +99,11 @@ BEGIN
             jsonb_build_object('type', 'invalidProperties',
               'description', 'envelope must be an object with a rcptTo array'));
           CONTINUE;
+        ELSIF (v_sub->'envelope') ? 'mailFrom' AND (
+            jsonb_typeof(v_sub#>'{envelope,mailFrom}') IS DISTINCT FROM 'object'
+            OR jsonb_typeof(v_sub#>'{envelope,mailFrom,email}') IS DISTINCT FROM 'string'
+            OR (v_sub#>>'{envelope,mailFrom,email}') !~ '^[^@[:space:]<>]+@[^@[:space:]<>]+$') THEN
+          RAISE EXCEPTION 'Invalid envelope.mailFrom' USING ERRCODE='BZ301';
         ELSIF NOT EXISTS (
           SELECT 1
           FROM jsonb_array_elements(v_sub->'envelope'->'rcptTo') AS rcpt
@@ -140,6 +148,10 @@ BEGIN
            v_msg.from_addr,v_sub->>'delegateMode',true) THEN
         RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
       END IF;
+      v_is_enc := COALESCE((p_is_encrypted ->> v_creation_id)::BOOLEAN,FALSE);
+      v_preserve_source := v_identity->>'mode'<>'owner' AND NOT v_is_enc;
+      SELECT v_identity->>'mode'<>'owner' AND delegated_sent_policy='delegate_only'
+        INTO v_private FROM public.mailboxes WHERE id=p_mailbox_id;
       IF jsonb_typeof(v_prepared)='object' THEN
         IF v_prepared->'authority' IS DISTINCT FROM v_identity OR v_prepared->>'source' IS DISTINCT FROM
            public.mail_source_fingerprint(p_mailbox_id,v_email_id,v_msg.received_at) THEN
@@ -148,8 +160,10 @@ BEGIN
         v_processed_ref := v_prepared->>'raw_ref';
         IF v_prepared ? 'size' THEN
           v_msg.size_bytes := (v_prepared->>'size')::bigint;
-          UPDATE public.messages SET size_bytes=v_msg.size_bytes WHERE mailbox_id=p_mailbox_id
-            AND id=v_email_id AND received_at=v_msg.received_at;
+          IF NOT v_preserve_source THEN
+            UPDATE public.messages SET size_bytes=v_msg.size_bytes WHERE mailbox_id=p_mailbox_id
+              AND id=v_email_id AND received_at=v_msg.received_at;
+          END IF;
         END IF;
       ELSE
         v_processed_ref := p_processed_raw_ref->>v_creation_id;
@@ -157,7 +171,11 @@ BEGIN
           RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
         END IF;
       END IF;
-      IF v_processed_ref IS NOT NULL AND v_processed_ref IS DISTINCT FROM v_msg.raw_ref THEN
+      IF v_preserve_source AND v_processed_ref IS NOT NULL THEN
+        -- Only the dispatch snapshot gets assembled bytes. Cancellation must
+        -- reopen the original draft, not its signed or multipart wire.
+        v_msg.raw_ref := v_processed_ref;
+      ELSIF v_processed_ref IS NOT NULL AND v_processed_ref IS DISTINCT FROM v_msg.raw_ref THEN
         -- lock the draft row for the swap (closes the concurrent-submission TOCTOU)
         SELECT raw_ref INTO v_old_raw_ref
           FROM messages WHERE id = v_email_id AND mailbox_id = p_mailbox_id
@@ -175,9 +193,6 @@ BEGIN
         v_msg.raw_ref := v_processed_ref;  -- REQUIRED: the immediate send() below passes the snapshot
       END IF;
 
-      -- SP1: did the Rust handler ENCRYPT this submission? Drives encrypted-at-rest:
-      -- send()/deliver() null the stored body columns when TRUE. NULL/omitted => FALSE.
-      v_is_enc := COALESCE((p_is_encrypted ->> v_creation_id)::BOOLEAN, FALSE);
 
       -- Keep cleartext for in-transaction DLP before any encrypted source is scrubbed. The worker scans
       -- p_body_text/p_body_html (step 5a) but stores NULL when p_is_encrypted, so
@@ -269,7 +284,9 @@ BEGIN
       IF v_sub ? 'sendAt' AND (v_sub->>'sendAt') IS NOT NULL THEN
         v_send_at := (v_sub->>'sendAt')::TIMESTAMPTZ;
       END IF;
-      IF v_identity->>'mode'<>'owner' AND v_send_at IS NULL AND (v_sub->>'onSendUndoWindowSeconds')::int>0 THEN
+      v_undo := (v_identity->>'mode'<>'owner' OR v_is_enc) AND COALESCE(v_send_at<=now(),true)
+        AND COALESCE((v_sub->>'onSendUndoWindowSeconds')::int,0)>0;
+      IF v_undo THEN
         v_send_at := now()+make_interval(secs=>(v_sub->>'onSendUndoWindowSeconds')::int);
       END IF;
       PERFORM set_config('app.webhook_origin','jmap_submission',true);
@@ -279,7 +296,9 @@ BEGIN
         v_sent_id := public.send(p_user_id,p_mailbox_id,v_msg.raw_ref,v_msg.message_id,v_msg.from_addr,
           v_to_addrs,v_cc_addrs,v_bcc_addrs,v_msg.subject,v_msg.in_reply_to,v_msg.references_hdr,
           v_clear_text,v_clear_html,v_msg.size_bytes,v_msg.has_attachments,v_send_at,v_is_enc,false,
-          v_email_id,v_msg.received_at,v_identity->>'mode',jsonb_build_object('authority',v_identity));
+          v_email_id,v_msg.received_at,v_identity->>'mode',jsonb_build_object('authority',v_identity,'undo',v_undo,
+            'prepared_wire',CASE WHEN v_processed_ref IS NOT NULL AND jsonb_typeof(v_prepared)='object'
+              THEN encode(sha256(convert_to(v_processed_ref,'UTF8')),'hex') END));
         IF v_send_at>now() AND v_sent_id IS NOT NULL THEN
           v_created := v_created||jsonb_build_object(v_creation_id,jsonb_build_object(
             'id',v_email_id::text,'emailId',v_email_id::text,'undoStatus','pending','sendAt',v_send_at));
@@ -367,7 +386,7 @@ BEGIN
         END IF;
 
         v_created := v_created || jsonb_build_object(v_creation_id, jsonb_build_object(
-          'id', COALESCE(v_sent_id, v_email_id)::TEXT,
+          'id', CASE WHEN v_private THEN v_email_id ELSE COALESCE(v_sent_id,v_email_id) END::text,
           'emailId', v_email_id::TEXT,
           -- T7: held for external-send approval → the client shows a "held" state and
           -- must NOT arm the undo-send timer (no scheduled/undo row exists — it is an
@@ -381,7 +400,9 @@ BEGIN
         -- 'destroyed' journal entry for the deleted draft on that same state seq
         -- so JMAP Email/changes & IMAP QRESYNC VANISHED observe the draft removal (#554).
         -- T7: skip deletion when held (v_sent_id IS NULL) — the draft must survive.
-        IF v_sent_id IS NOT NULL THEN
+        IF v_sent_id IS NOT NULL AND v_private THEN
+          PERFORM public.delete_draft_message(v_email_id,v_msg.received_at,p_mailbox_id,true);
+        ELSIF v_sent_id IS NOT NULL THEN
           DECLARE
             v_draft_tag_id BIGINT;
             v_cur_state    BIGINT;
@@ -410,7 +431,7 @@ BEGIN
         END IF;
 
         v_created := v_created || jsonb_build_object(v_creation_id, jsonb_build_object(
-          'id', COALESCE(v_sent_id, v_email_id)::TEXT,
+          'id', CASE WHEN v_private THEN v_email_id ELSE COALESCE(v_sent_id,v_email_id) END::text,
           'emailId', v_email_id::TEXT,
           -- T7: held for external-send approval (see above) → client shows "held",
           -- must NOT arm undo-send. v_sent_id IS NULL exactly when send() held it.

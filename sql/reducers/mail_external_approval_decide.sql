@@ -28,6 +28,15 @@ DECLARE
   v_origin text;
   v_previous_request text;
 BEGIN
+  -- Preserve consumer mismatch semantics without letting an app session
+  -- apply a real mail decision outside the worker transaction.
+  IF NOT public.rls_caller_is_privileged() THEN
+    IF NOT EXISTS (SELECT 1 FROM public.approval_requests
+       WHERE id=p_request_id AND consumer_type='mail.external_send') THEN
+      RAISE EXCEPTION 'approval request does not match mail.external_send' USING ERRCODE='BZ108';
+    END IF;
+    RAISE EXCEPTION 'Mail release requires worker authority' USING ERRCODE='42501';
+  END IF;
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
   SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
@@ -171,5 +180,5 @@ $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
 
 -- V017 execution boundary (also enforced after role provisioning).
 ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) TO setjoin_app, setjoin_worker;

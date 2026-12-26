@@ -500,16 +500,30 @@ administrator manages unbound mailboxes through the worker and supplies a reason
 The policy trigger checks the worker, actor and stored domain. The setter restores
 both transaction settings even when the command fails.
 
+Regenerate V017 from the signature table in the [reducer registry](reducers/README.md#v017-delegated-submission)
+with `node scripts/generate-a03-v017.mjs` after editing a delivered function.
+The registry includes the agent confirmation path and the live blob queries.
+The application can request a sanitized owner schedule under both authenticated
+scopes. Direct send-action DML and dispatch remain restricted. A redundant pending
+action can be cancelled after another action handed off the same source. That
+cleanup leaves the completed message, tags and journal intact.
+
 The worker verifies the actor, selected mailbox and selector, then locks the
 matching grant generation. It evaluates delegated transport rules and DLP before
 allocating Sent UIDs. Each retained mailbox pays its own storage quota and receives
 its own attachment metadata. The submitting mailbox pays daily quota once.
+Delegate-only delivery is refused under an applicable hold. The shared audit
+and DLP message columns stay null when the shared mailbox retains no Sent copy.
 Delegate-only delivery uses the personal copy for queue evidence and a shared
 audit record for first response. Publication always uses the submitting mailbox.
 
 A due action reserves its handoff in the same transaction as delivery. Revocation
 and grant replacement terminate stale work. Encrypted release requires matching
-policy, wire and source evidence. Replay authority failures preserve the reviewer
+policy, wire and source evidence. Changed encrypted policy raises BZ005 and
+leaves the request pending. Plain approval re-evaluates current policy from
+the original recipients. Denial and expiry retire unchanged, unheld inline
+stages. GC protects prepared wire in pending approval and scheduled action
+payloads independently of the editable draft. Replay authority failures preserve the reviewer
 decision as apply_failed. See the [verification and scope inventory](A03_VERIFICATION.md).
 
 ### Scheduled send / undo send

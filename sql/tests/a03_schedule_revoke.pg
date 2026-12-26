@@ -1,9 +1,11 @@
 BEGIN;
-SELECT plan(9);
+SELECT plan(16);
 \ir _a03_shared.sql
 
 SELECT (:'item'::jsonb||'{"onSendUndoWindowSeconds":60}') AS later \gset
 SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'later'::jsonb))#>>'{created,x,id}' AS staged \gset
+SELECT ok((SELECT (payload->>'undo')::boolean FROM scheduled_actions WHERE mailbox_id=:s
+  AND payload->>'message_id'=:'staged'),'undo window is preserved in action evidence');
 SELECT is(message_cancel(:s,:staged)->>'restore','memory','submit-only cancellation restores transient editor');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s),0::bigint,'cancellation leaves no Drafts row');
 SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'later'::jsonb));
@@ -21,6 +23,23 @@ SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a W
 SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a WHERE id=:'live'),'ok','idempotent replay');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),1::bigint,'local delivery once with no hot queue evidence');
 SELECT ok((SELECT send_handed_off_at IS NOT NULL FROM scheduled_actions WHERE id=:'live'),'durable handoff');
+
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'full_access',:reviewer);
+INSERT INTO messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,thread_id,raw_ref,is_draft,received_at)
+VALUES (:s,get_tag_id('Drafts',:s),'<editable>',:'shared','[{"email":"r@outside.example"}]',
+  'editable','draft/original',true,'2024-06-15') RETURNING id AS draft \gset
+SELECT jsonb_build_object('x',jsonb_build_object('emailId',:draft::text,'delegateMode','send_as',
+  'sendAt',now()+interval '1 hour')) AS submission,
+  jsonb_build_object('x',jsonb_build_object('raw_ref',repeat('7',64),'size',123,'authority',
+    mail_submit_identity(:actor,:s,:'shared','send_as',false),
+    'source',mail_source_fingerprint(:s,:draft,'2024-06-15'))) AS processed \gset
+SELECT is(jmap_email_submission_set(:s,:actor,:'submission',:'processed')#>>'{created,x,undoStatus}',
+  'pending','prepared delegated draft scheduled');
+SELECT is((SELECT raw_ref FROM messages WHERE mailbox_id=:s AND id=:draft),'draft/original','draft retains original');
+SELECT ok(blob_has_live_reference(repeat('7',64)),'prepared wire protected during schedule');
+SELECT is(message_cancel(:s,:draft)->>'restore','draft','full access restores editable source');
+SELECT is((SELECT raw_ref FROM messages WHERE mailbox_id=:s AND id=:draft),'draft/original','no assembled artifact on cancel');
+SELECT ok(NOT blob_has_live_reference(repeat('7',64)),'cancel releases prepared wire');
 
 SELECT * FROM finish();
 ROLLBACK;

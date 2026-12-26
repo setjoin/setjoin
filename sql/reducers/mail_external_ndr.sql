@@ -11,7 +11,30 @@ DECLARE
   v_p      jsonb;
   v_sender text;
 BEGIN
-  SELECT payload INTO v_p   FROM approval_requests WHERE id = p_request_id;
+  SELECT payload INTO v_p FROM public.approval_requests
+   WHERE id=p_request_id AND consumer_type='mail.external_send'
+     AND status IN ('denied','expired')
+     AND public.rls_caller_is_privileged();
+  IF NOT FOUND THEN RETURN; END IF;
+
+  -- Both denial and the expiry sweep arrive here under the request lock.
+  -- Retire only the unchanged stage created by this inline submission.
+  IF v_p#>>'{evidence,version}'='17' AND v_p#>>'{evidence,submit_only}'='true' THEN
+    PERFORM 1 FROM public.mailboxes WHERE id=(v_p->>'p_mailbox_id')::bigint FOR UPDATE;
+    PERFORM 1 FROM public.messages m
+      WHERE m.mailbox_id=(v_p->>'p_mailbox_id')::bigint
+        AND m.id=(v_p->>'p_source_message_id')::bigint
+        AND m.received_at=(v_p->>'p_source_received_at')::timestamptz
+        AND m.message_id=v_p->>'p_message_id' AND m.is_draft AND NOT m.is_deleted
+        AND m.submission_handed_off IS FALSE
+        AND NOT public.mail_submission_held(m.mailbox_id,m.id,m.received_at)
+        AND public.mail_source_fingerprint(m.mailbox_id,m.id,m.received_at)=v_p#>>'{evidence,source_fingerprint}'
+      FOR UPDATE;
+    IF FOUND THEN
+      PERFORM public.delete_draft_message((v_p->>'p_source_message_id')::bigint,
+        (v_p->>'p_source_received_at')::timestamptz,(v_p->>'p_mailbox_id')::bigint,true);
+    END IF;
+  END IF;
   SELECT email   INTO v_sender FROM mailboxes    WHERE id = (v_p->>'p_mailbox_id')::bigint;
 
   IF v_sender IS NOT NULL THEN
@@ -36,3 +59,7 @@ BEGIN
   END IF;
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+ALTER FUNCTION public.mail_external_ndr(bigint,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_external_ndr(bigint,text) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.mail_external_ndr(bigint,text) TO setjoin_worker;

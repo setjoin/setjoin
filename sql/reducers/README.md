@@ -1448,7 +1448,7 @@ the worker credential and grant no additional permissions.
 
 ### V017 delegated submission
 
-The [dispatch contract](../DOX.md#delegated-send-v017) and [PG17 checks](../A03_VERIFICATION.md) cover the following callable signatures. Worker execution is mandatory for delegated handoff, administrative commands and replay. The original send signature supports application owner calls. Trigger entries run on table writes. Lost authority uses `BZ002` or `BZ003`, quota uses `BZ004`, blocking policy uses `BZ005` and invalid input uses `BZ301`. Denied direct writes raise `42501`. A committed handoff notifies each actual destination. A revoke emits a targeted scope revocation.
+The [dispatch contract](../DOX.md#delegated-send-v017) and [PG17 checks](../A03_VERIFICATION.md) cover the following callable signatures. Worker execution is mandatory for delegated handoff, administrative commands and replay. The original send signature supports application owner calls. Owner scheduling discards caller evidence. Application entry to dispatch and approval wrappers is limited to explicit rejection. The worker rechecks the grant and wire before delivery. Trigger entries run on table writes. Lost authority uses `BZ002` or `BZ003`, quota uses `BZ004`, blocking policy uses `BZ005` and invalid input uses `BZ301`. Denied direct writes raise `42501`. A committed handoff notifies each actual destination. A revoke emits a targeted scope revocation.
 
 | Signature | Canonical file | Execute |
 |---|---|---|
@@ -1465,6 +1465,7 @@ The [dispatch contract](../DOX.md#delegated-send-v017) and [PG17 checks](../A03_
 | `public.mail_delegation_admin_grant(bigint,bigint,text,text,text)` | [mail_delegation_admin_grant.sql](mail_delegation_admin_grant.sql) | worker |
 | `public.mail_delegation_admin_revoke(bigint,bigint,bigint,text)` | [mail_delegation_admin_revoke.sql](mail_delegation_admin_revoke.sql) | worker |
 | `public.mail_attachment_readable(text,bigint,bigint)` | [mail_attachment_readable.sql](mail_attachment_readable.sql) | worker |
+| `public.mail_source_fingerprint(bigint,bigint,timestamptz,text)` | [mail_source_fingerprint.sql](mail_source_fingerprint.sql) | worker |
 | `public.mail_source_fingerprint(bigint,bigint,timestamptz)` | [mail_source_fingerprint.sql](mail_source_fingerprint.sql) | worker |
 | `public.mail_policy_fingerprint(bigint)` | [mail_policy_fingerprint.sql](mail_policy_fingerprint.sql) | worker |
 | `public.mail_submit_identity(bigint,bigint,text,text,boolean)` | [mail_submit_identity.sql](mail_submit_identity.sql) | worker |
@@ -1481,12 +1482,18 @@ The [dispatch contract](../DOX.md#delegated-send-v017) and [PG17 checks](../A03_
 | `public.message_to_jmap_email(public.messages)` | [message_to_jmap_email.sql](message_to_jmap_email.sql) | application and worker |
 | `public.jmap_email_set_create(bigint,jsonb)` | [jmap_email.sql](jmap_email.sql) | application and worker |
 | `public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)` | [mail_draft_submission_authorize.sql](mail_draft_submission_authorize.sql) | worker |
-| `public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)` | [message_lifecycle.sql](message_lifecycle.sql) | worker |
+| `public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)` | [message_lifecycle.sql](message_lifecycle.sql) | application and worker |
 | `public.message_cancel(bigint,bigint)` | [message_lifecycle.sql](message_lifecycle.sql) | application and worker |
 | `public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)` | [send.sql](send.sql) | application and worker |
 | `public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb)` | [send.sql](send.sql) | worker |
-| `public.scheduled_action_send(public.scheduled_actions)` | [scheduled_action_send.sql](scheduled_action_send.sql) | worker |
-| `public.mail_external_approval_decide(bigint,bigint,text,text)` | [mail_external_approval_decide.sql](mail_external_approval_decide.sql) | worker |
+| `public.scheduled_action_send(public.scheduled_actions)` | [scheduled_action_send.sql](scheduled_action_send.sql) | application and worker |
+| `public.mail_external_approval_decide(bigint,bigint,text,text)` | [mail_external_approval_decide.sql](mail_external_approval_decide.sql) | application and worker |
 | `public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)` | [smtp_submission_send.sql](smtp_submission_send.sql) | worker |
 | `public.mail_inline_submit(bigint,bigint,text,jsonb,jsonb)` | [mail_inline_submit.sql](mail_inline_submit.sql) | worker |
 | `public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb)` | [jmap_email_submission.sql](jmap_email_submission.sql) | worker |
+| `public.mail_submission_held(bigint,bigint,timestamptz)` | [mail_submission_held.sql](mail_submission_held.sql) | worker |
+| `public.mail_external_ndr(bigint,text)` | [mail_external_ndr.sql](mail_external_ndr.sql) | worker |
+| `public.agent_pending_action_claim_and_execute(bigint,uuid,inet)` | [agent_pending_action_claim_and_execute.sql](agent_pending_action_claim_and_execute.sql) | application and worker |
+| `public.blob_has_live_reference(text)` | [blob_gc.sql](blob_gc.sql) | worker |
+| `public.blob_gc_live_sources(text)` | [blob_gc.sql](blob_gc.sql) | worker |
+| `public.blob_live_catalog()` | [blob_gc.sql](blob_gc.sql) | owner and worker |
