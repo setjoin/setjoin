@@ -166,6 +166,7 @@ pub mod mail_merge_sanitizer;
 mod model;
 pub mod numbering_depth_cap;
 pub mod numbering_list_plan;
+pub mod numbering_part_guard;
 mod package;
 pub mod pagination;
 pub mod redline_review_gate;
