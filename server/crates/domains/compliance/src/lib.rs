@@ -18,6 +18,7 @@ pub mod dlp_exchange_policy;
 pub mod ediscovery_bundle_verify;
 pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
+pub mod ediscovery_hold_cap;
 pub mod exchange_governance_engine;
 pub mod export;
 pub mod export_chain_guard;
