@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import ChatFederationPolicyPanel, { type ChatFederationPolicy } from './ChatFederationPolicyPanel.svelte';
+import panelSource from './ChatFederationPolicyPanel.svelte?raw';
 
 const policy: ChatFederationPolicy = {
 	localDomain: 'home.test',
@@ -32,6 +33,30 @@ afterEach(() => {
 });
 
 describe('ChatFederationPolicyPanel', () => {
+	function style(selector: string, forced?: 'none' | 'active') {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === `(forced-colors: ${forced})`);
+		const rules = forced ? media?.cssRules : sheet.cssRules;
+		return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+			.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+	}
+
+	it('keeps the status dot visible and at full size in forced colors', () => {
+		expect(style('strong::before')).toMatchObject({ width: 'var(--space-2)', height: 'var(--space-2)' });
+		const dot = style("[role='status'] strong::before", 'active');
+		expect(dot?.getPropertyValue('forced-color-adjust')).toBe('none');
+		expect(dot?.background).toMatch(/^canvastext$/i);
+	});
+
+	it('uses the AA-tested danger pair when the available secondary action is pressed', () => {
+		// theme/tokens.test.ts checks this pair at 4.5:1 in both themes.
+		expect(style('.actions :global(.sj-btn)')?.color).toBe('var(--danger-fg)');
+		expect(style(".actions :global(.sj-btn:active:not([aria-disabled='true']))", 'none')?.background)
+			.toBe('var(--danger-bg)');
+	});
+
 	it('separates exact allow rules from blocks and shows guest permissions without granting management', () => {
 		render(ChatFederationPolicyPanel, { policy });
 		expect(screen.getByRole('region', { name: 'Chat federation' })).toHaveTextContent('home.test');
@@ -213,14 +238,18 @@ describe('ChatFederationPolicyPanel', () => {
 
 	it('keeps confirmation open while switching to formal Chinese and German copy', async () => {
 		render(ChatFederationPolicyPanel, { policy, onKillSwitch: vi.fn() });
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		const dialog = await openDialog();
 		setLocale('zh');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'zh');
 		expect(dialog).toHaveAccessibleName('要停用聊天联合吗？');
 		expect(dialog).toHaveTextContent('您将断开');
 		expect(screen.getByRole('button', { name: '确认并断开连接' })).toBeVisible();
 		setLocale('de');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'de');
 		expect(dialog).toHaveAccessibleName('Chatföderation deaktivieren?');
 		expect(dialog).toHaveTextContent('Sie trennen');
 		expect(screen.getByRole('button', { name: 'Bestätigen und trennen' })).toBeVisible();
