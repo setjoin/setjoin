@@ -132,11 +132,18 @@ describe('J01 first-round candidate review', () => {
 		});
 	});
 
-	it('requires a dated owner sign-off on exactly the reviewed proposal', () => {
-		for (const day of ['2024-02-28', '2024-02-30', '2024-06-16']) {
-			expect(result(signed({}, day)).blockers).toContain('owner-sign-off-required');
+	it('clears both sign-off fields when the owner ID or signing date is invalid', () => {
+		for (const review of [
+			signed({}, asOf, ' '), signed({}, '2024-02-28'), signed({}, '2024-02-30'), signed({}, '2024-06-16')
+		]) {
+			expect(result(review)).toMatchObject({
+				ownerId: null, signedOn: null, verdict: null, blockers: ['owner-sign-off-required']
+			});
 		}
-		expect(result(signed({}, asOf, ' ')).blockers).toContain('owner-sign-off-required');
+	});
+
+	it('keeps valid sign-off details but blocks changes to the reviewed proposal', () => {
+		expect(result(signed())).toMatchObject({ ownerId: 'owner-1', signedOn: asOf });
 		const edits: readonly Partial<FirstRoundCandidate>[] = [
 			{ originalId: 'fixture-2' }, { app: 'Word' }, { version: 'fixture-v2' },
 			{ applicability: 'Web' }, { evidenceUrl: 'https://example.invalid/evidence/2' },
@@ -144,7 +151,9 @@ describe('J01 first-round candidate review', () => {
 		];
 		for (const edit of edits) {
 			const changed = result({ ...signed(), candidate: { ...candidate, ...edit } });
-			expect(changed).toMatchObject({ verdict: null, blockers: ['review-changed'] });
+			expect(changed).toMatchObject({
+				ownerId: 'owner-1', signedOn: asOf, verdict: null, blockers: ['review-changed']
+			});
 		}
 	});
 

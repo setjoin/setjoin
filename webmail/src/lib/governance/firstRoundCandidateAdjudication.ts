@@ -121,9 +121,13 @@ function reviewCandidate(
 		blockers.push('invalid-duplicate');
 	}
 
-	if (!ownerSignOff || !validId(ownerSignOff.ownerId) || !validDay(ownerSignOff.signedOn) ||
-		ownerSignOff.signedOn < sourceDate || ownerSignOff.signedOn > asOf) {
+	let ownerId = ownerSignOff?.ownerId ?? null;
+	let signedOn = ownerSignOff?.signedOn ?? null;
+	if (!ownerSignOff || !validId(ownerId) || !signedOn || !validDay(signedOn) ||
+		signedOn < sourceDate || signedOn > asOf) {
 		blockers.push('owner-sign-off-required');
+		ownerId = null;
+		signedOn = null;
 	} else if (!sameSnapshot(candidate, ownerSignOff.reviewed)) {
 		blockers.push('review-changed');
 	}
@@ -131,8 +135,8 @@ function reviewCandidate(
 	const verdict = blockers.length === 0 ? proposedVerdict : null;
 	return Object.freeze({
 		candidate: Object.freeze({ ...candidate, sourceUrl, evidenceUrl }),
-		ownerId: ownerSignOff?.ownerId ?? null,
-		signedOn: ownerSignOff?.signedOn ?? null,
+		ownerId,
+		signedOn,
 		verdict,
 		disposition: disposition(verdict),
 		blockers: Object.freeze(blockers),
