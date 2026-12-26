@@ -30,6 +30,7 @@ pub mod hold_expiry_alerts;
 pub mod hold_quota_guard;
 pub mod hold_scope_resolver;
 pub mod journal_rule;
+pub mod journal_rule_scope_guard;
 pub mod journal_wrap_envelope;
 pub mod journal_wrap_policy;
 pub mod kql;
