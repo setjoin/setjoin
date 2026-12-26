@@ -481,7 +481,12 @@ fn header(mut node: Element<'_>) -> Result<(String, String), Error> {
         || key.starts_with("x-envelope-")
         || matches!(
             key.as_str(),
-            "x-original-to" | "x-received" | "x-antiphish" | "x-auto-response-suppress" | "x-loop"
+            "x-original-to"
+                | "x-original-authentication-results"
+                | "x-received"
+                | "x-antiphish"
+                | "x-auto-response-suppress"
+                | "x-loop"
         )
     {
         return Err(InvalidHeader);
@@ -491,6 +496,26 @@ fn header(mut node: Element<'_>) -> Result<(String, String), Error> {
         .and_then(|n| n.checked_sub(2))
         .ok_or(TooLarge)?;
     Ok((name, line(node.value()?, limit)?))
+}
+
+fn attachment_content_type(value: String) -> Result<String, Error> {
+    // RFC 6838 restricted names, without parameters or wildcard ranges.
+    fn valid_name(name: &str) -> bool {
+        name.len() <= 127
+            && name
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    }
+    let value = line(value, 255)?;
+    let (top, sub) = value.split_once('/').ok_or(InvalidAttachment)?;
+    if !valid_name(top) || !valid_name(sub) {
+        return Err(InvalidAttachment);
+    }
+    Ok(value)
 }
 
 fn sextet(byte: u8) -> Result<u8, Error> {
@@ -567,7 +592,7 @@ impl Budget {
         }
         let content_type = fields
             .remove("ContentType")
-            .map(|n| line(n.value()?, 255))
+            .map(|n| attachment_content_type(n.value()?))
             .transpose()?;
         let raw = fields.remove("Content").ok_or(InvalidAttachment)?.value()?;
         let content = decode_content(&raw, self.bytes.min(MAX_ATTACHMENT_BYTES))?;
@@ -1112,6 +1137,7 @@ mod tests {
             "x-SetJoin-Trace",
             "X-Envelope-From",
             "x-Original-To",
+            "X-Original-Authentication-Results",
             "X-Received",
             "X-AntiPhish",
             "x-Auto-Response-Suppress",
@@ -1126,6 +1152,28 @@ mod tests {
             messages[0].headers,
             [("X-Client-Note".into(), "note".into())]
         );
+    }
+
+    #[test]
+    fn attachment_content_type_requires_a_bare_media_type() {
+        let attachments = format!("<t:Attachments>{}</t:Attachments>", file("QQ=="));
+        let with_type = |value: &str| create("SaveOnly", &attachments.replace("text/plain", value));
+        assert!(with_type("application/vnd.Example-v1+json").is_ok());
+        for invalid in [
+            "",
+            "text",
+            "/plain",
+            "text/",
+            "text/plain/extra",
+            "text/ plain",
+            "text/plain; charset=utf-8",
+            "text/*",
+            "text/pláin",
+            "text/plain&#59;name=x",
+            &format!("text/{}", "a".repeat(128)),
+        ] {
+            assert_eq!(with_type(invalid), Err(InvalidAttachment), "{invalid}");
+        }
     }
 
     #[test]

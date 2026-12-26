@@ -106,7 +106,11 @@ impl ObjectFormat {
             Self::Sha1 => 40,
             Self::Sha256 => 64,
         };
-        if value.len() != width || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if value.len() != width
+            || !value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
             return Err(WireError::InvalidOid);
         }
         Ok(value.bytes().any(|b| b != b'0').then_some(value))
@@ -484,6 +488,24 @@ mod tests {
         let mut wire = request(&["command=ls-refs"], &["peel", "ref-prefix refs/"]);
         while wire.pop().is_some() {
             assert!(parse_request(&wire, Sha1).is_err());
+        }
+    }
+
+    #[test]
+    fn fetch_and_push_reject_uppercase_object_ids() {
+        for (format, id) in [(Sha1, ID), (Sha256, LONG_ID)] {
+            let mixed = id.replacen('a', "A", 1);
+            let fetch = request(
+                &["command=fetch", format.capability()],
+                &[&format!("want {mixed}")],
+            );
+            assert_eq!(parse_request(&fetch, format), Err(WireError::InvalidOid));
+            let mut push = packets(&[&format!(
+                "{id} {mixed} refs/heads/main\0{}",
+                format.capability()
+            )]);
+            push.extend_from_slice(b"0000");
+            assert_eq!(parse_push(&push, format), Err(WireError::InvalidOid));
         }
     }
 

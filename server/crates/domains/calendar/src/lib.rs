@@ -22,6 +22,7 @@ pub mod recurrence_dst;
 pub mod reminder_planner;
 pub mod resource_booking_itip;
 pub mod room_policy;
+pub mod scheduling_engine;
 pub mod sql;
 pub mod task_dependency_dag;
 pub mod vcard_merge;

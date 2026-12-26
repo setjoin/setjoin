@@ -8,6 +8,7 @@ pub mod content;
 pub mod custodian_bundle;
 pub mod dlp_exchange_policy;
 pub mod ediscovery_hold;
+pub mod exchange_governance_engine;
 pub mod export;
 pub mod journal_rule;
 pub mod kql;
