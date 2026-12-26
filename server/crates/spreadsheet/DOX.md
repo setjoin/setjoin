@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X08)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -235,8 +235,8 @@ the model, source file or existing destinations.
   - string literals, error literals (including an existing `#REF!`), function
     names that look like addresses (`LOG10`) and defined-name-like identifiers
     (`Rate`, `A1_total`) keep their bytes;
-  - dynamic-array spill postfix references (`A1#`) and R1C1-shaped tokens are
-    outside the translation profile and refuse the edit (`Unsupported`).
+  - single-cell spill references (`A1#`) shift with their anchors. Range
+    spill syntax and R1C1-shaped tokens refuse the edit (`Unsupported`).
 - **Merged ranges** follow the range rules: insertion at/before a merge moves
   it, insertion strictly inside grows it, deletion shrinks or removes it, and
   a merge that collapses to one cell is dropped. The `mergeCells` fragment is
@@ -336,11 +336,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+A scalar formula result is a finite `Number`, `Text`, `Boolean` or `Error`.
+An empty reference becomes `Number(0)` on output. Multi-cell results spill
+under C04. A function requiring a scalar rejects a multi-cell argument with
+`#VALUE!` unless explicitly intersected with `@`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -379,9 +379,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. C05 adds `SUBTOTAL` and X08 adds the array functions
+below. Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -408,8 +407,9 @@ literals, function names and defined-name identifiers. If either endpoint of a
 range or the referenced cell leaves the worksheet grid, the whole qualified
 token becomes `#REF!`. Whole-row ranges shift only on the row axis and
 whole-column ranges only on the column axis, honoring each endpoint's anchor.
-A zero offset returns the validated formula unchanged. Spill references
-(`A1#`), R1C1-shaped identifiers and ranges whose endpoints name different
+A zero offset returns the validated formula unchanged. Single-cell spill
+references shift with their anchors. Range spill syntax, R1C1-shaped
+identifiers and ranges whose endpoints name different
 sheets return `Error::Unsupported`.
 
 `Workbook::copy_cells` snapshots the source rectangle before writing, copies
@@ -620,9 +620,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The sections below describe the additional integration suites.
+Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -807,6 +806,64 @@ Run the same crate commands listed under Verification.
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
+## Array slicing, stacking and reshaping (X08, #1137)
+
+`src/eval/array_shape.rs` evaluates scalars, rectangular literals, ranges,
+spill references and nested arrays through C02 and C04. Calls are
+case-insensitive and accept the XLSX `_xlfn.` prefix. Formula text survives
+save/reopen. Only the final array needs space on the worksheet. C04 places
+multi-cell results, reports `#SPILL!` for obstructions and removes stale
+followers on resize. A one-cell result becomes a scalar. Empty arrays give
+`#CALC!`. Blank cells become zero on output. Errors in the input grid stay
+in their corresponding cells unless filtered out.
+
+Counts, dimensions, indices and ignore flags use scalar numeric coercion
+and must be integral. Invalid arity or parameters give `#VALUE!`. Errors
+in scalar controls propagate. A missing optional argument uses its default.
+
+- `CHOOSECOLS` and `CHOOSEROWS` accept one or more selectors, including
+  row or column vectors. Positive indices start at 1 and -1 selects the
+  last column or row. Order and duplicates are preserved. Zero or an
+  absolute index greater than the dimension gives `#VALUE!`.
+- `DROP` and `TAKE` count from the start for positive counts and from the
+  end for negative counts. An omitted axis stays intact. At least one
+  count is required. X08 checks an explicit zero on either supplied axis
+  before slicing that axis and returns `#VALUE!`. For example,
+  `TAKE(A1:B2,,1)` selects the first column and `TAKE(A1:B2,0,1)` gives
+  `#VALUE!`. The same distinction applies to `DROP`. Taking beyond the
+  dimension clamps to the full extent. Dropping the full extent or more
+  gives `#CALC!`.
+- `EXPAND(array,rows,[columns],[pad_with])` keeps the source at the top
+  left. Omitted dimensions keep their original size. A smaller dimension
+  gives `#VALUE!`. Padding defaults to `#N/A`.
+- `HSTACK` appends columns at the maximum input height. `VSTACK` appends
+  rows at the maximum input width. Both fill uncovered cells with `#N/A`.
+- `TOCOL` and `TOROW` scan rows first unless `scan_by_column` is true.
+  Ignore flags 0 (default), 1, 2 and 3 retain everything, skip blanks,
+  skip errors or skip both, respectively. Zero and empty text survive
+  blank filtering. An empty result gives `#CALC!`.
+- `TRANSPOSE` maps each input (row, column) to (column, row).
+  `WRAPCOLS` fills down each column and `WRAPROWS` fills across each row.
+  Both require a vector and a positive integer wrap count. A two-dimensional
+  input or a count below 1 gives `#VALUE!`. The last group is padded to the
+  count with the supplied scalar or `#N/A`.
+
+Dense buffers are limited to 65,536 cells. Saturating size arithmetic,
+work and element checks precede allocation. Repeated text is charged
+before copying. Limit failures abort recalculation atomically with
+`Error::LimitExceeded`, including inside `IFERROR`. Range slices read only
+selected coordinates from the live calculation overlay and literal cells.
+When ignoring blanks, row-order scans and vector scans can reuse sparse
+range items. Other flattening scans require a bounded dense input.
+
+Run `cargo test -p setjoin-spreadsheet --test x08_array_shape` from
+`server/`. The synthetic suite checks all twelve functions on clean and
+cache-poisoned XLSX data, incremental updates after editing A1, full
+recalculation, save/reopen, blockers and recovery. It also covers a forged
+follower, resizing, grid edges and resource limits. **Native Windows Excel
+LTSC 2024 parity remains pending**, including zero versus omitted counts
+and native reopen of the generated files.
+
 ## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
 
 C05 adds pure workbook-level table, scope, validation, formatting-priority and
@@ -967,12 +1024,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 covers dynamic arrays, spill and explicit implicit intersection.
+  X08 covers the array functions listed above. Volatile functions,
+  locale/date formatting parity, Excel's General-format text rendering for
+  numbers and complex-currency/accounting rounding remain unimplemented.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
