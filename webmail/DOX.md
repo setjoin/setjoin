@@ -3053,6 +3053,30 @@ Acceptance still requires approved, isolated host verification through T03 and
 the normal authorization path on PostgreSQL 18.6, including forced RLS, privileges,
 rollback and connection reuse. This model grants no memberships or rollout approval.
 
+#### ERP app entitlement lifecycle (T05.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpAppEntitlementLifecycle.ts)
+stays default OFF with `enabled: false`, `g0Status: 'no-go'` and
+`liveVerification: 'pending'`. The [synthetic cases](src/lib/erp/erpAppEntitlementLifecycle.test.ts)
+use one company's supplied catalog, membership bindings, grants and UTC day.
+Access requires an enabled switch, a current device and membership selection,
+and an active grant for the requested action and field. Both evidence receipts
+must match. Expiry takes effect at the start of the stated day.
+
+Admin, legacy and import commands share one simulated write path. Each
+attempt compares the catalog version and company entitlement revision with
+the latest supplied snapshot. A successful switch change preserves enabled
+dependencies. Emergency revocation bypasses switch protection and revokes
+the selected employee's grants for the app and its transitive dependents.
+The receipt identifies the affected apps and subject (null for company-wide
+changes) across open pages, subscriptions, deep links and downloads.
+Every success advances the shared revision. Callers must supply the returned
+snapshot to model the next attempt, including retries and delayed work.
+
+There is no live server, UI, database, Odoo or migration execution. Real
+catalog and account integration, atomic writes and delivery of invalidations
+remain unverified. Host verification and acceptance are on hold.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
