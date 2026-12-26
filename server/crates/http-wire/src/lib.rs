@@ -6,6 +6,7 @@ pub mod artifact;
 pub mod autodiscover;
 pub mod eas_folder_sync;
 pub mod eas_policy;
+pub mod eas_search;
 pub mod eas_sync;
 pub mod ews_availability;
 pub mod ews_create_item;
