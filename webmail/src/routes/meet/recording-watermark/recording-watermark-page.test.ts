@@ -230,7 +230,9 @@ describe('/meet/recording-watermark', () => {
 			height: 'auto', whiteSpace: 'normal'
 		});
 		const forced = '(forced-colors: active)';
-		expect(style('a', forced)).toMatchObject({ borderColor: 'buttonborder', boxShadow: 'none' });
+		expect(style('a', forced)).toMatchObject({
+			paddingInline: 'var(--space-1)', borderColor: 'buttonborder', boxShadow: 'none'
+		});
 		for (const focus of ['h1:focus-visible', 'a:focus-visible']) {
 			expect(style(focus, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
 			expect(style(focus, forced)?.outline).toMatch(/solid Highlight/i);
