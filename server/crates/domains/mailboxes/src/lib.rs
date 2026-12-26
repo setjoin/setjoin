@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod mailbox_quota;
 pub mod mailboxes;
 pub mod migration;
+pub mod oab_v4;
 pub use setjoin_mime as mimeutil;
 pub mod oof_engine;
 pub mod private_policy;
