@@ -733,6 +733,25 @@ repeated application. No release action is part of this fixture.
 
 ### Drive version checkouts
 
+[V016](dbschema/V016__p03_drive_version_history.sql) delivers file history
+and save receipts without new storage. The version list and history run with
+invoker rights, bind the authenticated user, check live metadata access and
+enforce the Chat history floor. A trashed file remains readable. A purged,
+missing or inaccessible file raises BZ139. An accessible empty file returns
+an empty list. Only `drive_node_actor_label` crosses identity RLS to resolve a
+visible participant's display name. It repeats the file and audit gates,
+including the space membership or admin requirement for audit events.
+Audit states and space events require `view_audit`. Office receipts use the
+same-file result version's author. Rejected receipts and change rows carry
+no attribution. See [request-role tests](tests/rls_drive_p03.pg).
+
+A fresh save returns `replayed: false`. A deduplicated save returns
+`replayed: true` with the original version and the current main head.
+An explicit restore base makes the same retry identifiable. Without a base
+the restore reducer takes a fresh snapshot on every call. V013 Office
+receipts report replay by provider operation key, so a new key can return
+`false` even when Drive reuses a version.
+
 [`drive_file_put_version`](reducers/drive_file_put_version.sql) checks the
 actor's `modify_content` capability and serializes saves on the target ref.
 Main uses `FOR UPDATE` on `drive_files`. A branch save takes `FOR NO KEY UPDATE`
@@ -1700,7 +1719,7 @@ responses; direct RLS reads of the lock table are deny-all and only reducers may
 return the current value to an authenticated, current launch. Accepted saves
 delegate to `drive_file_put_version`; stale bases create ordinary Drive branches
 and never move Main. `drive_file_history_query` is the current permission-filtered
-direct projection over immutable versions, branches, audit and Office receipts.
+direct projection over immutable versions, branches, audit, change events and Office receipts. See [V016 history visibility](#drive-version-checkouts).
 V221 is the generated feature-registry projection for those flags. pgTAP:
 `tests/office_foundation.pg` (RLS, launch, lock, replay, revoke, stale branch,
 history). Provider configuration stores only non-secret HTTPS discovery/editor/

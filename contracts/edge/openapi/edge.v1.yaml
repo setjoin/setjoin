@@ -19931,6 +19931,10 @@ components:
         author:
           type: integer
           format: int64
+        authorName:
+          anyOf:
+            - type: string
+            - type: 'null'
         deviceLabel:
           anyOf:
             - type: string
@@ -20115,6 +20119,8 @@ components:
         - headVersionId
         - wormPending
       properties:
+        replayed:
+          type: boolean
         versionId:
           type: integer
           format: int64

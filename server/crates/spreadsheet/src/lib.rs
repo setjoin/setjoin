@@ -1,5 +1,7 @@
 //! Setjoin's pure spreadsheet-engine seam: the XLSX slice for C01 (#994) plus
-//! formula evaluation and dependency-driven recalculation for C02 (#1028).
+//! formula evaluation and dependency-driven recalculation for C02 (#1028)
+//! with calculation modes, spills, tables, pivots, charts, print output,
+//! recalculation limits and worksheet functions X01 through X29.
 //!
 //! The crate owns workbook structure, sheet identity, sheet-reference
 //! rewriting, value/format classification and safe XLSX serialization. It has
@@ -17,9 +19,9 @@
 //!   `xl/sharedStrings.xml`, `xl/theme/themeN.xml` and `docProps/core.xml`/
 //!   `docProps/app.xml` parts, plus their package relationships;
 //! - multiple visible worksheets; text via shared or inline strings, finite
-//!   numbers, serial dates/times in date-formatted cells, booleans,
+//!   numbers, 1900/1904-system dates/times in date-formatted cells, booleans,
 //!   supported error literals, empty cells and cells with a style only;
-//! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
+//! - normal and single-anchor dynamic array formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
 //!   insert/delete edits translate cell, range, whole-row and whole-column
 //!   references (anchors preserved, deleted targets become `#REF!`), and
@@ -37,23 +39,25 @@
 //! - layout elements (`sheetPr`, `sheetViews`, `sheetFormatPr`, `cols`,
 //!   `mergeCells`, `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`)
 //!   and row attributes, preserved verbatim except that grid edits translate
-//!   `mergeCells`, column groups and row positions. Spill (`A1#`) and
+//!   `mergeCells`, column groups and row positions. Range spill (`A1:B2#`) and
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!
-//! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
+//! VBA/macros, external links, drawings outside the [chart profile](charts), pictures/OLE/controls,
 //! comments, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
-//! Internal pivots use the workbook date system and require explicit refresh.
+//! Internal pivots use the workbook date system. Linked pivots refresh with charts.
 //! See [`pivot`] for the public model.
+//! Lookup and reference formulas use the in-memory workbook only. Hyperlinks
+//! return display values and GETPIVOTDATA requires a current pivot snapshot.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
 //! [`Workbook::recalculate_incremental`] (dirty closure in topological order
 //! over parsed single-cell, range, cross-sheet and defined-name dependencies).
 //! Cached `<v>` values read from an XLSX package are never used as inputs to a
-//! calculation and are overwritten with real results; cycles resolve
+//! calculation and are overwritten with real results. Unless iteration is enabled, cycles resolve
 //! deterministically to the native Excel error `#VALUE!` and are listed in
 //! `RecalcReport::cycle_cells`; the non-native `#CYCLE!` literal is never
 //! accepted, cached or written to OOXML. Defined-name evaluation and
@@ -66,7 +70,9 @@
 //! or incremental runs, with cooperative cancellation and [`RecalcTelemetry`]
 //! on every exit. It rejects syntax and cycles before publishing results.
 //! The original calculation methods retain the C02 recovery behavior.
-//! Editing a literal value or formula, or inserting/deleting rows or columns,
+//! Explicit automatic modes refresh formulas on edits. Manual mode preserves
+//! visible caches with freshness available through [`Workbook::is_stale`].
+//! In the default batch API, editing a literal value or formula, or inserting/deleting rows or columns,
 //! discards every cached formula result on save and sets `fullCalcOnLoad`;
 //! sheet copies clear only rewritten formulas' caches and also request
 //! recalculation. After a recalculation, save writes the computed caches. A
@@ -84,12 +90,18 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod calc_mode;
+pub mod charts;
 mod conditional_format;
 mod date;
 mod error;
 mod eval;
 mod format;
 mod formula;
+mod functions_x02;
+mod functions_x03;
+mod functions_x04;
+mod functions_x11;
 mod grid;
 mod limits;
 mod model;
@@ -110,11 +122,16 @@ mod xml;
 mod proptest_test;
 
 pub use address::CellAddr;
+pub use calc_mode::{
+    CalcMode, IterationDiagnostic, IterationFailure, IterationSettings, VolatileContext,
+    MAX_ITERATIONS, MAX_ITERATION_CELLS,
+};
 pub use conditional_format::{
     AppliedCfRule, CfOperator, CfRuleKind, CfStyle, ConditionalFormatRule, EffectiveFormat,
 };
 pub use date::ExcelDate;
 pub use error::{Error, Result};
+pub use eval::functions_x13::DateSystem;
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
 pub use formula::{
     quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,

@@ -698,3 +698,63 @@ fn narrow_gap_uses_next_clear_line_and_huge_images_are_scaled_in_layout_only() {
     let l = layout(&fixture(&page), 4);
     assert_eq!(lines(&l.pages[0])[0].rect.y_twips, 620);
 }
+
+#[test]
+fn flow_and_toc_keep_image_and_style_admission_separate() {
+    use setjoin_office_docx::{captions::CaptionDocument, toc, Document};
+
+    let engine = toc::Engine::default();
+    let image = package(&paragraph(SQUARE, "logo"), REL);
+    assert!(FlowDocument::open(&image).is_ok());
+    assert!(CaptionDocument::open(&image).is_ok());
+    assert!(!Document::open(&image).unwrap().is_editable());
+    assert!(matches!(
+        engine.inspect(&image),
+        Err(toc::Error::ReadOnly(_))
+    ));
+
+    // B01 and flow preserve this opaque part. TOC cannot infer heading levels from it.
+    let opaque = support::package_with_parts("<w:p/>", &[("word/styles.xml", &[0xff])]);
+    assert!(Document::open(&opaque).unwrap().is_editable());
+    assert!(FlowDocument::open(&opaque).is_ok());
+    assert!(CaptionDocument::open(&opaque).is_ok());
+    assert!(matches!(
+        engine.inspect(&opaque),
+        Err(toc::Error::Invalid { .. })
+    ));
+}
+
+#[test]
+fn shared_settings_check_blocks_edits_across_package_readers() {
+    use setjoin_office_docx::{captions::CaptionDocument, exchange, templates, toc, Document};
+
+    let settings = support::settings_xml("<w:writeProtection/>");
+    let bytes =
+        support::package_with_parts("<w:p/>", &[("word/settings.xml", settings.as_bytes())]);
+    assert!(!Document::open(&bytes).unwrap().is_editable());
+    assert!(matches!(
+        FlowDocument::open(&bytes),
+        Err(FlowError::ReadOnly(_))
+    ));
+    assert!(matches!(
+        CaptionDocument::open(&bytes),
+        Err(FlowError::ReadOnly(_))
+    ));
+    assert!(matches!(
+        toc::Engine::default().inspect(&bytes),
+        Err(toc::Error::ReadOnly(_))
+    ));
+    assert!(matches!(
+        templates::TemplateDocument::open(&bytes),
+        Err(templates::Error::Locked)
+    ));
+    let plan = exchange::plan(&bytes).unwrap();
+    assert!(plan
+        .preview()
+        .findings
+        .contains(&exchange::Finding::EditingRestriction));
+    assert_eq!(
+        plan.preview().policy(exchange::Disposition::Import),
+        exchange::Policy::Refused
+    );
+}

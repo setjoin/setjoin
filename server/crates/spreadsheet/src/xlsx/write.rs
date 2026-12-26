@@ -14,6 +14,7 @@ use super::{
     ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
 use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
@@ -214,6 +215,11 @@ fn ensure_root_attrs(
     out
 }
 
+struct SheetLinks<'a> {
+    tables: &'a [&'a str],
+    drawing: bool,
+}
+
 fn write_sheet(
     sheet: &Sheet,
     shared_index: &BTreeMap<String, usize>,
@@ -221,18 +227,22 @@ fn write_sheet(
     array_refs: &BTreeMap<CellAddr, String>,
     validations: &[DataValidationRule],
     cf_rules: &[ConditionalFormatRule],
-    table_rel_ids: &[&str],
+    links: SheetLinks<'_>,
 ) -> Result<String> {
+    let table_rel_ids = links.tables;
     let mut out = String::with_capacity(1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    let root_attrs = ensure_root_attrs(&sheet.layout.root_attrs, !table_rel_ids.is_empty());
+    let root_attrs = ensure_root_attrs(
+        &sheet.layout.root_attrs,
+        links.drawing || !table_rel_ids.is_empty(),
+    );
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
 
     // Schema order: sheetPr, dimension, sheetViews, sheetFormatPr, cols,
     // sheetData, mergeCells, conditionalFormatting, dataValidations,
-    // printOptions, pageMargins, pageSetup, headerFooter, tableParts.
+    // printOptions, pageMargins, pageSetup, headerFooter, drawing, tableParts.
     for (name, xml) in &sheet.layout.before_data {
         if name == "sheetPr" {
             out.push_str(xml);
@@ -286,6 +296,9 @@ fn write_sheet(
         if name != "mergeCells" {
             out.push_str(xml);
         }
+    }
+    if links.drawing {
+        out.push_str(r#"<drawing r:id="rDrawing"/>"#);
     }
     if !table_rel_ids.is_empty() {
         out.push_str(&format!("<tableParts count=\"{}\">", table_rel_ids.len()));
@@ -375,21 +388,31 @@ fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
     }
     let (drop_caches, full_calc) = workbook.write_hints();
     let recalc = full_calc || drop_caches;
-    let mut calc_attrs: Vec<(String, String)> = workbook
-        .meta
-        .calc_pr
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(name, _)| name != "fullCalcOnLoad")
-        .collect();
-    if recalc {
-        calc_attrs.push(("fullCalcOnLoad".to_owned(), "1".to_owned()));
+    let mut attrs = workbook.meta.calc_pr.clone().unwrap_or_default();
+    let mut set = |key: &str, value: String| {
+        if let Some((_, old)) = attrs.iter_mut().find(|(name, _)| name == key) {
+            *old = value;
+        } else {
+            attrs.push((key.to_owned(), value));
+        }
+    };
+    if let Some(mode) = workbook.calc.mode {
+        set("calcMode", mode.xml().to_owned());
     }
-    if workbook.meta.calc_pr.is_some() || !calc_attrs.is_empty() {
-        out.push_str("<calcPr");
-        out.push_str(&attr_list(&calc_attrs));
-        out.push_str("/>");
+    if let Some(settings) = workbook.calc.iteration {
+        set("iterate", u8::from(settings.iterate).to_string());
+        set("iterateCount", settings.max_iterations.to_string());
+        set("iterateDelta", settings.max_change.to_string());
+    }
+    if recalc {
+        set("fullCalcOnLoad", "1".to_owned());
+    }
+    if workbook.meta.calc_pr.is_some() || !attrs.is_empty() {
+        let element = format!("<calcPr{}/>", attr_list(&attrs));
+        if element.len() > crate::calc_mode::MAX_CALC_PR_BYTES {
+            return Err(Error::LimitExceeded("calcPr exceeds XML byte limit".into()));
+        }
+        out.push_str(&element);
     }
     out.push_str(&pivots::workbook_links(workbook, false)?);
     out.push_str("</workbook>");
@@ -522,6 +545,7 @@ fn write_content_types(workbook: &Workbook) -> String {
         ));
     }
     out.push_str(&pivots::content_types(workbook));
+    out.push_str(&charts::content_types(workbook));
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -742,9 +766,12 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
-    // `full_calc_on_load` alone keeps existing caches; only an actual value or
-    // formula edit (`drop_caches_on_save`) discards them.
+    // A load-time calculation request alone keeps existing caches. Edits
+    // affecting formula results, including metadata reads, discard them.
     let write_caches = !drop_caches;
+    // A manual edit can leave a prior spill over a newly authored literal.
+    // Do not serialize that literal as an array follower to erase on reopen.
+    let stale_extents = workbook.drop_caches_on_save && write_caches;
 
     let mut shared: Vec<String> = Vec::new();
     let mut shared_index: BTreeMap<String, usize> = BTreeMap::new();
@@ -807,7 +834,9 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 continue;
             }
             let reference = match end_opt {
-                Some(end) if *end != *anchor => format!("{}:{}", anchor.to_a1(), end.to_a1()),
+                Some(end) if !stale_extents && *end != *anchor => {
+                    format!("{}:{}", anchor.to_a1(), end.to_a1())
+                }
                 _ => anchor.to_a1(),
             };
             array_refs.insert(*anchor, reference);
@@ -817,7 +846,14 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
         if write_caches {
             for ((spill_sheet, anchor), range) in &workbook.calc.spill.ranges {
                 if *spill_sheet == sheet_index {
-                    array_refs.insert(*anchor, range.to_a1_ref());
+                    array_refs.insert(
+                        *anchor,
+                        if stale_extents {
+                            anchor.to_a1()
+                        } else {
+                            range.to_a1_ref()
+                        },
+                    );
                 }
             }
             for (blocked_sheet, anchor) in workbook.calc.spill.blocked.keys() {
@@ -844,6 +880,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             .get(sheet_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let drawing = charts::sheet_link(workbook, sheet_index)?;
         sheet_xml.push((
             sheet.part.clone(),
             write_sheet(
@@ -853,10 +890,13 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 &array_refs,
                 validations,
                 cf_rules,
-                &table_rel_ids,
+                SheetLinks {
+                    tables: &table_rel_ids,
+                    drawing: !drawing.is_empty(),
+                },
             )?,
         ));
-        let reports = pivots::sheet_links(workbook, sheet_index)?;
+        let reports = pivots::sheet_links(workbook, sheet_index)? + &drawing;
         if !sheet_tables.is_empty() || !reports.is_empty() {
             if let Some(rels_path) = sheet_rels_part(&sheet.part) {
                 sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &reports)));
@@ -866,6 +906,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     pivots::write(workbook, &mut entries)?;
+    charts::write(workbook, &mut entries)?;
     entries.push((CONTENT_TYPES_PART.to_owned(), content_types.into_bytes()));
     entries.push((ROOT_RELS_PART.to_owned(), root_rels.into_bytes()));
     for extra in &workbook.extras {
@@ -1130,7 +1171,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\"/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(2.0)));
         write_row(&mut out, 1, &row, &shared, true, &no_arrays)
@@ -1140,7 +1181,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\" ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(3.0)));
         write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect("open row with cells");
@@ -1149,7 +1190,7 @@ mod tests {
         let mut out = String::new();
         let row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty self-closing row");
         assert_eq!(out, "<row r=\"5\"/>");
@@ -1157,7 +1198,7 @@ mod tests {
         let mut out = String::new();
         let row = Row {
             open: "<row ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty open row");
         assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
@@ -1165,7 +1206,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Empty));
         let error =
@@ -1178,7 +1219,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(0, cell(CellValue::Empty));
         let error =

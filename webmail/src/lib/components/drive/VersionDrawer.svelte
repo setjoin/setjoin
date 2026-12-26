@@ -14,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage, editorErrorKey } from '$lib/drive/errors';
+	import { driveErrorMessage, editorErrorKey, isUnauthorizedError, isAccessLostError } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -38,6 +38,8 @@
 		onView,
 		onLabelsChanged,
 		onRetryVersions,
+		onSessionExpired,
+		onAccessLost,
 	}: {
 		node: DriveNode;
 		versionStatus?: VersionStatus;
@@ -60,6 +62,8 @@
 		onLabelsChanged?: () => void;
 		/** Retry callback when loading the version list failed. */
 		onRetryVersions?: () => void;
+		onSessionExpired?: () => void;
+		onAccessLost?: (error: unknown) => void;
 	} = $props();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
@@ -67,12 +71,13 @@
 	let localOfficeChoices = $state<Array<{ id: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'; label: string }>>([]);
 	let officeLoading = $state(false);
 	const uid = $props.id();
+	const fileId = $derived(node.id);
 	const family = $derived(node.name.match(/\.(docx|xlsx|pptx)$/i)?.[1].toLowerCase());
 	const context = $derived(family ? t(`drive.office.${family}`) + ' · ' + node.name : node.name);
 	let notice = $state<VersionStatus>();
 	const message = $derived(notice ? t(notice.message) : '');
 	$effect(() => {
-		void node.id;
+		void fileId;
 		notice = versionStatus;
 	});
 
@@ -97,18 +102,18 @@
 	let officeRequestSeq = 0;
 
 	$effect(() => {
-		const nodeId = node.id;
+		const nodeId = fileId;
 		const reqId = ++officeRequestSeq;
 		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
 		officeLoading = false;
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
-			if (reqId !== officeRequestSeq || node.id !== nodeId) return;
+			if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
 			if (native && result.localOpenAllowed) {
 				const local = await getNative().driveMirror?.officeChoices() ?? [];
-				if (reqId !== officeRequestSeq || node.id !== nodeId) return;
+				if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 				localOfficeChoices = local;
 			}
 		}).catch(() => {
@@ -192,24 +197,28 @@
 	let branches = $state<DriveBranch[]>([]);
 	let branchesRequestSeq = 0;
 	$effect(() => {
-		const nodeId = node.id;
+		if (loading) return;
+		const nodeId = fileId;
+		void versions;
 		const reqId = ++branchesRequestSeq;
 		branches = [];
 		api
 			.listBranches(nodeId, { all: true })
 			.then((b) => {
-				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
+				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = b;
 			})
 			.catch(() => {
-				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
+				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = [];
 			});
+		return () => { branchesRequestSeq++; };
 	});
 
 	interface Lane {
 		branchId: number | null;
 		label: string;
+		status?: DriveBranch['status'];
 		versions: DriveVersion[];
 	}
 
@@ -227,7 +236,7 @@
 		for (const [branchId, vs] of byBranch) {
 			if (branchId === null) continue;
 			const b = branches.find((x) => x.id === branchId);
-			result.push({ branchId, label: b ? b.name : t('drive.branch.panel'), versions: vs });
+			result.push({ branchId, label: b?.name ?? t('drive.history.branch', { id: branchId }), status: b?.status, versions: vs });
 		}
 		return result;
 	});
@@ -263,8 +272,11 @@
 	]);
 
 	function isHistoryNotFound(e: unknown): boolean {
-		if (e instanceof api.DriveError) return e.status === 404;
-		return typeof e === 'object' && e !== null && 'status' in e && (e as { status?: unknown }).status === 404;
+		const error = e as { status?: number; code?: string; detail?: string } | null;
+		if (error?.status !== 404 || error.code) return false;
+		const detail = error.detail?.trim();
+		return !detail || detail.toLowerCase() === 'not found'
+			|| detail === t('errors.request_failed_status', { status: 404 });
 	}
 
 	function historyKey(item: api.DriveHistoryItem): string {
@@ -281,6 +293,8 @@
 				return t('drive.history.source.branch');
 			case 'activity':
 				return t('drive.history.source.activity');
+			case 'office':
+				return t('drive.history.source.office');
 			case 'audit':
 				return t('drive.history.source.audit');
 			case 'change':
@@ -292,32 +306,18 @@
 	}
 
 	function historyKindLabel(kind: string): string {
-		switch (kind.toLowerCase()) {
-			case 'version':
-			case 'version_created':
-			case 'save':
-				return t('drive.history.kind.version');
-			case 'branch':
-			case 'branch_created':
-			case 'branch_resolved':
-				return t('drive.history.kind.branch');
-			case 'rename':
-				return t('drive.history.kind.rename');
-			case 'move':
-				return t('drive.history.kind.move');
-			case 'restore':
-				return t('drive.history.kind.restore');
-			case 'lock':
-			case 'checkout':
-				return t('drive.history.kind.lock');
-			case 'acl':
-			case 'permission':
-				return t('drive.history.kind.permission');
-			case 'sync':
-				return t('drive.history.kind.sync');
-			default:
-				return kind;
-		}
+		const key = 'drive.history.kind.' + kind;
+		const label = t(key);
+		return label === key ? kind : label;
+	}
+
+	function historyActor(item: api.DriveHistoryItem): string {
+		const details = item.details;
+		const name = item.source === 'audit' ? details?.actorName
+			: item.kind === 'branch.created' ? details?.createdByName
+			: item.kind === 'branch.resolved' ? details?.resolvedByName
+			: details?.authorName;
+		return name?.trim() || t('drive.history.unknownAuthor');
 	}
 
 	function historyDetailsSummary(details: Record<string, unknown> | null): string {
@@ -361,7 +361,7 @@
 	}
 
 	async function loadHistory(reset = true): Promise<void> {
-		const id = node.id;
+		const id = fileId;
 		const requestId = ++historyRequestId;
 		if (reset) {
 			historyStatus = 'loading';
@@ -380,7 +380,7 @@
 				limit: HISTORY_LIMIT,
 				cursor: reset ? null : historyNextCursor,
 			});
-			if (requestId !== historyRequestId || id !== node.id) return;
+			if (requestId !== historyRequestId || id !== node?.id) return;
 			historyItems = reset ? result.items : [...historyItems, ...result.items];
 			historyHasMore = result.hasMore;
 			historyNextCursor = result.nextCursor;
@@ -388,13 +388,20 @@
 			historyGeneratedAt = result.generatedAt;
 			historyStatus = 'ready';
 		} catch (e) {
-			if (requestId !== historyRequestId || id !== node.id) return;
+			if (requestId !== historyRequestId || id !== node?.id) return;
 			if (isHistoryNotFound(e)) {
 				historyStatus = 'not-found';
 				historyError = '';
 			} else {
 				historyStatus = 'error';
-				historyError = driveErrorMessage(e, 'drive.history.loadFailed');
+				if (isUnauthorizedError(e) || isAccessLostError(e)) {
+					historyItems = [];
+					historyError = t(editorErrorKey(e));
+					if (isUnauthorizedError(e)) onSessionExpired?.();
+					else onAccessLost?.(e);
+				} else {
+					historyError = driveErrorMessage(e, 'drive.history.loadFailed');
+				}
 			}
 		} finally {
 			if (requestId === historyRequestId) historyLoadingMore = false;
@@ -411,8 +418,14 @@
 	}
 
 	$effect(() => {
-		void node.id;
+		void fileId;
 		historyTab = 'current';
+		compareTarget = null;
+	});
+
+	$effect(() => {
+		if (loading) return;
+		void versions;
 		void loadHistory(true);
 		return () => {
 			// Invalidate an in-flight response when the drawer switches files.
@@ -466,7 +479,7 @@
 	}
 
 	// ── P4: compare (Task 13) ────────────────────────────────────────────────
-	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId) ?? versions[0]);
+	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId));
 	let compareTarget = $state<DriveVersion | null>(null);
 
 	// ── P4 Task 14: soft auto-checkout on edit-open + explicit check-out ────
@@ -481,13 +494,14 @@
 	// counts, even through a called function), so the effect's own write
 	// re-triggers itself → effect_update_depth_exceeded. This effect must
 	// depend only on node/canWrite, never on driveLocks' internals.
+	// Keep the checkout through listing and head refreshes of the same file.
+	const checkoutId = $derived(canWrite ? fileId : null);
 	$effect(() => {
-		const id = node.id;
-		const name = node.name;
-		const versionId = node.headVersionId ?? null;
-		if (canWrite) {
-			untrack(() => void driveLocks.openForEdit(id, { name, versionId, branchId: null }));
-		}
+		const id = checkoutId;
+		if (id === null) return;
+		untrack(() => void driveLocks.openForEdit(id, {
+			name: node.name, versionId: node.headVersionId ?? null, branchId: null,
+		}));
 		return () => untrack(() => driveLocks.close());
 	});
 
@@ -651,6 +665,14 @@
 									</div>
 									<div class="vd__history-row-meta">
 										<span>{historySourceLabel(item.source)}</span>
+										{#if item.source !== 'change'}<span>{historyActor(item)}</span>{/if}
+										{#if item.details?.versionId != null || item.details?.resultVersionId != null}
+											<span>{t('drive.office.version', { id: String(item.details.versionId ?? item.details.resultVersionId) })}</span>
+										{/if}
+										{#if item.details?.parentVersionId != null}
+											<span>{t('drive.history.baseVersion', { id: String(item.details.parentVersionId) })}</span>
+										{/if}
+										{#if item.details?.deviceLabel}<span>{item.details.deviceLabel}</span>{/if}
 										{#if historyDetailsSummary(item.details)}
 											<span>{historyDetailsSummary(item.details)}</span>
 										{/if}
@@ -682,7 +704,7 @@
 						</div>
 						<div>
 							<dt>{t('drive.history.details.sources')}</dt>
-							<dd>{historyCoverage?.coveredSources.join(', ') || t('drive.history.current.none')}</dd>
+							<dd>{historyCoverage?.coveredSources.map(historySourceLabel).join(', ') || t('drive.history.current.none')}</dd>
 						</div>
 						<div>
 							<dt>{t('drive.history.details.omissions')}</dt>
@@ -699,7 +721,7 @@
 										<time datetime={item.occurredAt}>{formatDateTime(item.occurredAt)}</time>
 									</div>
 									<dl class="vd__details-fields">
-										<div><dt>{t('drive.history.details.source')}</dt><dd>{item.source}</dd></div>
+										<div><dt>{t('drive.history.details.source')}</dt><dd>{historySourceLabel(item.source)}</dd></div>
 										<div><dt>{t('drive.history.details.sourceId')}</dt><dd>{item.sourceId}</dd></div>
 										<div><dt>{t('drive.history.details.sourceRank')}</dt><dd>{item.sourceRank}</dd></div>
 									</dl>
@@ -720,21 +742,32 @@
 		{#if historyStatus !== 'ready' || historyTab !== 'details'}
 		{#each lanes as lane (lane.branchId ?? 'main')}
 			<section class="vd__lane" aria-label={lane.label}>
-				<h3 class="vd__lane-title">{lane.label}</h3>
+				<h3 class="vd__lane-title">
+					<span>{lane.label}</span>
+					{#if lane.status}
+						<span> · {t(`drive.branch.status.${lane.status}`)}</span>
+					{/if}
+				</h3>
 				<ol class="vd__list">
 					{#each lane.versions as version (version.id)}
 						{@const isCurrent = version.id === node.headVersionId}
 						<li class="vd__row" aria-current={isCurrent ? 'true' : undefined} aria-label={t('drive.office.version', { id: String(version.id) })}>
 							<div class="vd__row-head">
+								<strong>{t('drive.office.version', { id: String(version.id) })}</strong>
 								{#if isCurrent}
 									<Badge variant="accent" label={t('drive.version.current')} />
 								{/if}
 								{#if version.conflictOf != null}
 									<Badge variant="warning" label={t('drive.version.conflict')} />
 								{/if}
-								<span class="vd__meta">{formatDateTime(version.createdAt)}</span>
+								<time class="vd__meta" datetime={version.createdAt}>{formatDateTime(version.createdAt)}</time>
 							</div>
 							<div class="vd__row-body">
+								<span>{version.authorName?.trim() || t('drive.history.unknownAuthor')}</span>
+								{#if version.deviceLabel}<span>{version.deviceLabel}</span>{/if}
+								{#if version.parentVersionId != null}
+									<span>{t('drive.history.baseVersion', { id: String(version.parentVersionId) })}</span>
+								{/if}
 								<span class="vd__size">{formatBytes(version.size)}</span>
 								{#if version.note}<span class="vd__note">{version.note}</span>{/if}
 							</div>
@@ -809,13 +842,13 @@
 									<ExportRequestButton versionId={version.id} action="download" {classification} />
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
-								{#if !isCurrent}
+								{#if !isCurrent && currentVersion}
 									<Button variant="ghost" size="sm" onclick={() => (compareTarget = version)}>
 										{t('drive.compare.action')}
 									</Button>
 								{/if}
 								{#if canWrite && !isCurrent}
-									<Button variant="ghost" size="sm" onclick={() => onRestoreAsNew(version)}>
+									<Button variant="ghost" size="sm" aria-disabled={versionStatus?.saving} onclick={() => !versionStatus?.saving && onRestoreAsNew(version)}>
 										{t('drive.version.restoreAsNew')}
 									</Button>
 								{/if}
@@ -832,7 +865,7 @@
 {#if compareTarget && currentVersion}
 	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
 		<svelte:boundary>
-			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {onSessionExpired} />
 			{#snippet failed(error, reset)}
 				<ErrorFallback
 					{error}
@@ -1115,6 +1148,12 @@
 		border: 1px solid var(--border-subtle);
 		border-radius: var(--radius-sm);
 		padding: var(--space-2);
+	}
+	.vd__row-head,
+	.vd__row-body,
+	.vd__row-actions {
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
 	}
 	.vd__row-head {
 		display: flex;

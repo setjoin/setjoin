@@ -479,6 +479,44 @@ impl PresentationDocument {
         self.commit(entries)
     }
 
+    pub fn slide_animations(&self, slide: SlideId) -> Result<crate::AnimationTimeline, EditError> {
+        self.current()?
+            .state
+            .slides
+            .iter()
+            .find(|s| s.id == slide)
+            .map(|s| s.animations.clone())
+            .ok_or(EditError::UnknownSlide(slide))
+    }
+
+    /// Replace only the slide's animation sequence, in one validated revision.
+    pub fn set_slide_animations(
+        &mut self,
+        slide: SlideId,
+        timeline: crate::AnimationTimeline,
+    ) -> Result<(), EditError> {
+        let revision = self.current()?;
+        let state = revision
+            .state
+            .slides
+            .iter()
+            .find(|s| s.id == slide)
+            .ok_or(EditError::UnknownSlide(slide))?;
+        if state.animations == timeline {
+            return Ok(());
+        }
+        let ids: std::collections::BTreeSet<_> = state.shapes.iter().map(|s| s.id).collect();
+        timeline
+            .check_targets(|id| ids.contains(&id.0))
+            .map_err(|e| EditError::InvalidEdit(e.to_string()))?;
+        let xml = part_text(&revision.entries, &state.part).map_err(to_integrity)?;
+        let updated = crate::animation::splice_slide_timing(xml, &timeline)
+            .map_err(|e| EditError::InvalidEdit(e.to_string()))?;
+        let mut entries = revision.entries.clone();
+        entries.insert(state.part.clone(), updated.into_bytes());
+        self.commit(entries)
+    }
+
     /// Read the current revision's slide transition configuration for `slide`.
     pub fn slide_transition(&self, slide: SlideId) -> Result<Option<SlideTransition>, EditError> {
         let revision = self.current()?;
@@ -534,6 +572,7 @@ impl PresentationDocument {
         let updated =
             transition::splice_slide_transition(&xml, transition, allow_overwrite_unknown)
                 .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+        let updated = crate::animation::order_transition(updated)?;
         if updated == xml {
             return Ok(());
         }
@@ -604,6 +643,7 @@ impl PresentationDocument {
             }
             let updated = transition::splice_slide_transition(&xml, &transition, false)
                 .map_err(|error| EditError::InvalidEdit(error.to_string()))?;
+            let updated = crate::animation::order_transition(updated)?;
             if updated != xml {
                 changed_parts.push((slide_state.part.clone(), updated));
             }

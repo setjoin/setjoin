@@ -16,7 +16,7 @@ export function driveErrorMessage(e: unknown, fallbackKey = 'common.error'): str
 			const msg = t(key);
 			return msg !== key ? msg : (e.detail ?? t(fallbackKey));
 		}
-		if (e.status === 404) return t('admin.unavailable.feature_off.title');
+		if (e.status === 404) return t('drive.errors.BZ139');
 		if (e.status === 503) return t('admin.unavailable.service_unavailable.title');
 	}
 	return t(fallbackKey);
@@ -28,10 +28,7 @@ export function editorErrorKey(error: unknown, fallback = 'common.error'): strin
 		const { code } = error;
 		if (/^BZ(?:139|14[0-8]|150)$/.test(code)) return `drive.errors.${code}`;
 		if (code === 'BZ149') return 'drive.errors.BZ145';
-		if (code === 'BZ321') return 'drive.errors.BZ139';
-		if (code === 'BZ323') return 'drive.errors.BZ140';
-		if (/^BZ32[4-6]$/.test(code)) return 'drive.office.conflict';
-		if (code === 'BZ327') return 'admin.unavailable.service_unavailable.title';
+		if (/^BZ32[1-7]$/.test(code)) return `drive.errors.${code}`;
 	}
 	const status = (error as { status?: number } | null)?.status;
 	if (status === 401 || status === 410) return 'drive.errors.sessionExpired';
@@ -49,10 +46,16 @@ export function isUnknownOutcomeError(e: unknown): boolean {
 	if (e && typeof e === 'object') {
 		const status = (e as { status?: unknown }).status;
 		if (status === 502 || status === 504) return true;
+		if (status === 503 && (e as { detail?: string }).detail === 'commit outcome unknown') return true;
 		const name = (e as { name?: unknown }).name;
 		if (name === 'AbortError' || name === 'TimeoutError') return true;
 	}
 	return false;
+}
+
+export function isAccessLostError(error: unknown): boolean {
+	const status = (error as { status?: unknown } | null)?.status;
+	return status === 403 || status === 404;
 }
 
 /** True when a response indicates the session expired / is unauthorized (401). */

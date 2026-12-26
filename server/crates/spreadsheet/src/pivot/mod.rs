@@ -252,6 +252,9 @@ impl PivotTable {
     pub fn definition(&self) -> &PivotDefinition {
         &self.definition
     }
+    pub(crate) fn imported_end(&self) -> Option<CellAddr> {
+        self.imported_end
+    }
     /// Untrusted cached worksheet values, for explicitly marked stale previews only.
     pub fn imported_display(&self) -> &BTreeMap<CellAddr, CellValue> {
         &self.imported_display
@@ -284,12 +287,31 @@ impl Workbook {
 
     /// Change the interpretation of serials without changing stored numbers.
     pub fn set_date_1904(&mut self, enabled: bool) -> Result<()> {
+        if self.calculates_on_edit() && enabled != self.date_1904() {
+            return self.automatic_edit(|book| book.set_date_1904(enabled));
+        }
         let raw = self.meta.workbook_pr.as_deref().unwrap_or("<workbookPr/>");
         let start = crate::xml::start_tag_slice(raw, 0).ok_or_else(|| invalid("workbookPr"))?;
         let mut tag = crate::xml::set_attr(start, "date1904", if enabled { "1" } else { "0" });
         tag.push_str(&raw[start.len()..]);
         self.meta.workbook_pr = Some(tag);
-        self.meta.date_1904 = enabled;
+        if self.meta.date_1904 != enabled {
+            self.meta.date_1904 = enabled;
+            // Changing the epoch reinterprets existing serials, including dates used
+            // by calendar formulas, coupon schedules and depreciation.
+            for sheet in &mut self.sheets {
+                for row in sheet.rows.values_mut() {
+                    for cell in row.cells.values_mut() {
+                        if let CellValue::Date(date) = &mut cell.value {
+                            *date = ExcelDate::from_workbook_serial(date.serial(), enabled)?;
+                        }
+                    }
+                }
+            }
+            self.calc.dirty_all = true;
+            self.drop_caches_on_save = true;
+            self.full_calc_on_load = true;
+        }
         self.invalidate_pivots();
         Ok(())
     }
@@ -340,6 +362,9 @@ impl Workbook {
     }
 
     pub fn remove_pivot(&mut self, name: &str) -> bool {
+        if self.charts().iter().any(|c| c.links_pivot(name)) {
+            return false;
+        }
         let len = self.meta.pivots.len();
         self.meta
             .pivots
@@ -360,12 +385,66 @@ impl Workbook {
         }
         p.definition = definition;
         p.stale = true;
+        self.invalidate_charts();
         Ok(())
     }
 
     pub(crate) fn invalidate_pivots(&mut self) {
+        self.invalidate_charts();
         for p in &mut self.meta.pivots {
             p.stale = true;
+        }
+    }
+
+    // Volatile recalculation can change inputs or spill into a report without
+    // an edit. Use the pending spill state before it replaces the old one.
+    pub(crate) fn invalidate_recalculated_pivots(
+        &mut self,
+        assignments: &[((usize, CellAddr), CellValue)],
+        spill: &crate::spill::SpillState,
+    ) {
+        for index in 0..self.meta.pivots.len() {
+            let pivot = &self.meta.pivots[index];
+            if pivot.stale {
+                continue;
+            }
+            let display_blocked = self
+                .sheet_index(&pivot.definition.sheet)
+                .zip(pivot.current())
+                .is_none_or(|(sheet, snapshot)| {
+                    display::overlaps_spill(spill, sheet, pivot.definition.anchor, snapshot.end)
+                });
+            if display_blocked {
+                self.meta.pivots[index].stale = true;
+                continue;
+            }
+            let source = match &pivot.definition.source {
+                PivotSource::Range { sheet, start, end } => {
+                    self.sheet_index(sheet).map(|s| (s, *start, *end))
+                }
+                PivotSource::Table(name) => self
+                    .table_by_name(name)
+                    .map(|t| (t.sheet_index, t.start, t.end)),
+                PivotSource::Deleted => None,
+            };
+            let Some((sheet, start, end)) = source else {
+                self.meta.pivots[index].stale = true;
+                continue;
+            };
+            let inside = |&(s, addr): &(usize, CellAddr)| {
+                s == sheet
+                    && (start.row()..=end.row()).contains(&addr.row())
+                    && (start.column()..=end.column()).contains(&addr.column())
+            };
+            let old = &self.calc.spill.ghost_values;
+            let new = &spill.ghost_values;
+            let changed = assignments.iter().any(|(key, value)| {
+                inside(key) && self.effective_value(key.0, key.1) != Some(value)
+            }) || old
+                .iter()
+                .any(|(key, value)| inside(key) && new.get(key) != Some(value))
+                || new.keys().any(|key| inside(key) && !old.contains_key(key));
+            self.meta.pivots[index].stale = changed;
         }
     }
 
@@ -376,31 +455,45 @@ impl Workbook {
             .iter()
             .position(|p| sheet_names_equal(&p.definition.name, name))
             .ok_or_else(|| invalid("unknown pivot"))?;
-        self.meta.pivots[index].stale = true;
-        let attempt = self.build_pivot(index);
-        let pivot = &mut self.meta.pivots[index];
-        match attempt {
-            Ok(snapshot) => {
-                pivot.version = snapshot.version;
-                pivot.fingerprint = Some(snapshot.fingerprint);
-                pivot.headers = snapshot.fields.clone();
-                pivot.snapshot = Some(Arc::new(snapshot));
-                pivot.last_error = None;
-                pivot.imported_display.clear();
-                pivot.stale = false;
-                Ok(())
-            }
-            Err(err) => {
-                pivot.last_error = Some(err.to_string());
-                Err(err)
-            }
+        if !self.charts().is_empty() {
+            return self
+                .recalculate_charts(crate::recalc::RecalcMode::Full, Some(index))
+                .map(|_| ());
         }
+        let result = self.recalculate().and_then(|_| {
+            let version = self.meta.pivots[index]
+                .version
+                .checked_add(1)
+                .ok_or_else(|| invalid("version overflow"))?;
+            self.publish_pivot(index, version)
+        });
+        if let Err(err) = &result {
+            self.fail_pivot(index, err);
+        }
+        result
     }
 
-    fn build_pivot(&mut self, index: usize) -> Result<PivotSnapshot> {
-        // Rebuild the entire dependency graph first, including spill ghosts and
-        // formulas outside the source. Never fall back to imported <v> values.
-        self.recalculate()?;
+    pub(crate) fn fail_pivot(&mut self, index: usize, err: &Error) {
+        let pivot = &mut self.meta.pivots[index];
+        pivot.stale = true;
+        pivot.last_error = Some(err.to_string());
+    }
+
+    /// Both callers have already calculated cells, including spill ghosts.
+    pub(crate) fn publish_pivot(&mut self, index: usize, version: u64) -> Result<()> {
+        let snapshot = self.build_pivot(index, version)?;
+        let pivot = &mut self.meta.pivots[index];
+        pivot.version = snapshot.version;
+        pivot.fingerprint = Some(snapshot.fingerprint);
+        pivot.headers = snapshot.fields.clone();
+        pivot.snapshot = Some(Arc::new(snapshot));
+        pivot.last_error = None;
+        pivot.imported_display.clear();
+        pivot.stale = false;
+        Ok(())
+    }
+
+    fn build_pivot(&self, index: usize, version: u64) -> Result<PivotSnapshot> {
         let pivot = &self.meta.pivots[index];
         let def = &pivot.definition;
         if self.sheet_by_name(&def.sheet).is_none() {
@@ -512,10 +605,7 @@ impl Workbook {
         }
         let mut result = PivotSnapshot {
             definition: def.clone(),
-            version: pivot
-                .version
-                .checked_add(1)
-                .ok_or_else(|| invalid("version overflow"))?,
+            version,
             fingerprint: fingerprint.0,
             fields,
             records,
@@ -584,7 +674,7 @@ impl Workbook {
     }
 }
 
-fn shift(a: u32, b: u32, edit: GridEdit) -> Result<Option<(u32, u32)>> {
+pub(crate) fn shift(a: u32, b: u32, edit: GridEdit) -> Result<Option<(u32, u32)>> {
     match edit {
         GridEdit::DeleteRows { .. } | GridEdit::DeleteColumns { .. } => {
             Ok(shift_range_for_delete(a, b, edit.at(), edit.count()))

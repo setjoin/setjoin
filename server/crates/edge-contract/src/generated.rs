@@ -3829,6 +3829,13 @@ pub struct DriveVersion {
     pub content_type: Option<Option<String>>,
     pub author: i64,
     #[serde(
+        rename = "authorName",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
+    pub author_name: Option<Option<String>>,
+    #[serde(
         rename = "deviceLabel",
         default,
         skip_serializing_if = "Option::is_none",
@@ -5125,6 +5132,8 @@ pub struct PushStatusResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutVersionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
     #[serde(rename = "versionId")]
     pub version_id: i64,
     pub conflict: bool,

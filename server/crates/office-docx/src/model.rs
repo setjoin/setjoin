@@ -629,7 +629,7 @@ pub(crate) fn push_escaped_attr(out: &mut String, text: &str) {
 /// Values this slice writes into XML attributes must survive XML attribute
 /// normalization unchanged: non-empty, no surrounding whitespace, no
 /// tab/newline/CR and only XML 1.0 characters.
-fn is_attr_safe(value: &str) -> bool {
+pub(crate) fn is_attr_safe(value: &str) -> bool {
     !value.is_empty()
         && value.trim() == value
         && value.chars().all(|character| {
@@ -748,17 +748,10 @@ fn render_run_style(w_prefix: &str, style: &RunStyle) -> Result<String, EditErro
     Ok(out)
 }
 
-/// Locate the opening tag of a raw element slice and normalize a self-closing
-/// tag into an explicit opening tag. Returns `(open_tag, qname)` where `qname`
-/// includes any namespace prefix, e.g. `w:p`.
-pub(crate) fn opening_tag(raw: &str) -> Option<(String, String)> {
-    let bytes = raw.as_bytes();
-    if bytes.first() != Some(&b'<') {
-        return None;
-    }
+/// Slice up to the first unquoted `>`, which may also occur inside attribute values.
+pub(crate) fn tag_header(raw: &str) -> Option<&str> {
     let mut quote = 0u8;
-    let mut end = None;
-    for (index, &byte) in bytes.iter().enumerate().skip(1) {
+    for (index, byte) in raw.bytes().enumerate() {
         if quote != 0 {
             if byte == quote {
                 quote = 0;
@@ -766,18 +759,26 @@ pub(crate) fn opening_tag(raw: &str) -> Option<(String, String)> {
         } else if byte == b'\'' || byte == b'"' {
             quote = byte;
         } else if byte == b'>' {
-            end = Some(index);
-            break;
+            return Some(&raw[..index]);
         }
     }
-    let end = end?;
-    let before = &raw[..end];
+    None
+}
+
+/// Locate the opening tag of a raw element slice and normalize a self-closing
+/// tag into an explicit opening tag. Returns `(open_tag, qname)` where `qname`
+/// includes any namespace prefix, e.g. `w:p`.
+pub(crate) fn opening_tag(raw: &str) -> Option<(String, String)> {
+    if !raw.starts_with('<') {
+        return None;
+    }
+    let before = tag_header(raw)?;
     let self_closing = before.trim_end().ends_with('/');
     let opening = if self_closing {
         let without_slash = before.trim_end().strip_suffix('/')?;
         format!("{}>", without_slash.trim_end())
     } else {
-        raw[..=end].to_string()
+        raw[..=before.len()].to_string()
     };
     let qname = opening[1..]
         .split(|c: char| c.is_whitespace() || c == '>' || c == '/')

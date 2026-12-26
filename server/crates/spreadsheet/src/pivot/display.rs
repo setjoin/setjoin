@@ -7,11 +7,28 @@ fn intersects(a: CellAddr, b: CellAddr, c: CellAddr, d: CellAddr) -> bool {
     a.row() <= d.row() && b.row() >= c.row() && a.column() <= d.column() && b.column() >= c.column()
 }
 
+pub(super) fn overlaps_spill(
+    spill: &crate::spill::SpillState,
+    sheet: usize,
+    anchor: CellAddr,
+    end: CellAddr,
+) -> bool {
+    spill
+        .ranges
+        .values()
+        .any(|range| range.sheet_index == sheet && intersects(range.anchor, range.end, anchor, end))
+}
+
 fn destination(book: &Workbook, index: usize, end: CellAddr) -> Result<usize> {
     let def = book.pivot_tables()[index].definition();
     let sheet = book
         .sheet_index(&def.sheet)
         .ok_or_else(|| invalid("missing report sheet"))?;
+    // Check the full display rectangle on both refresh and save. Spill
+    // followers are absent from the authored worksheet rows.
+    if overlaps_spill(&book.calc.spill, sheet, def.anchor, end) {
+        return Err(invalid("location overlaps array"));
+    }
     let overlaps = |a, b| intersects(def.anchor, end, a, b);
     if book
         .tables()
@@ -119,7 +136,7 @@ pub(crate) fn stage(book: &Workbook) -> Result<Workbook> {
 }
 
 /// Lexicographic siblings, children before the subtotal for their prefix.
-pub(super) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
+pub(crate) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
     let mut keys: Vec<_> = grid
         .keys()
         .map(|(r, c)| if rows { r.as_slice() } else { c.as_slice() })
@@ -135,17 +152,24 @@ pub(super) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
     keys
 }
 
-fn caption(key: &[Item], level: usize) -> String {
+fn caption(key: &[Item], level: usize) -> CellValue {
     if let Some(v) = key.get(level) {
-        v.caption()
-    } else if key.len() == level {
-        if level == 0 {
-            "Grand Total".into()
-        } else {
-            "Subtotal".into()
+        // Date axes need real serials when a consumer rebuilds chart caches.
+        match v.value() {
+            value @ (CellValue::Number(_) | CellValue::Date(_)) => value.clone(),
+            _ => CellValue::Text(v.caption()),
         }
+    } else if key.len() == level {
+        CellValue::Text(
+            if level == 0 {
+                "Grand Total"
+            } else {
+                "Subtotal"
+            }
+            .into(),
+        )
     } else {
-        String::new()
+        CellValue::Empty
     }
 }
 
@@ -169,23 +193,20 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
             ));
         }
     }
-    for spill in book.spill_ranges(sheet) {
-        if intersects(spill.anchor, spill.end, d.anchor, s.end) {
-            return Err(invalid("location overlaps array"));
-        }
-    }
     let mut bytes = 0;
-    let mut title = |r, c, text: String| -> Result<()> {
-        if !text.is_empty() {
-            crate::value::validate_text(&text)?;
+    let mut title = |r, c, value: CellValue| -> Result<()> {
+        if let CellValue::Text(text) = &value {
+            crate::value::validate_text(text)?;
             bytes += text.len();
             bound(bytes, MAX_XML_BYTES, "display text")?;
-            s.display.insert(addr(r, c)?, CellValue::Text(text));
+        }
+        if !value.is_empty() {
+            s.display.insert(addr(r, c)?, value);
         }
         Ok(())
     };
     for (i, name) in d.rows.iter().enumerate() {
-        title(top - 1, i, name.clone())?;
+        title(top - 1, i, CellValue::Text(name.clone()))?;
     }
     for (i, key) in rows.iter().enumerate() {
         for level in 0..left {
@@ -198,7 +219,11 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
             for level in 0..d.columns.len() {
                 title(level, col, caption(key, level))?;
             }
-            title(top - 1, col, format!("{} of {name}", f.as_xml()))?;
+            title(
+                top - 1,
+                col,
+                CellValue::Text(format!("{} of {name}", f.as_xml())),
+            )?;
         }
     }
     let row_pos: BTreeMap<_, _> = rows
@@ -220,4 +245,42 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_rechecks_the_entire_display_even_if_the_pivot_looks_current() -> Result<()> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        let start = CellAddr::from_a1("A1")?;
+        let end = CellAddr::from_a1("A2")?;
+        book.set_cell_value(0, start, CellValue::Text("Amount".into()))?;
+        book.set_cell_value(0, end, CellValue::Number(42.0))?;
+        let source = PivotSource::Range {
+            sheet: "Data".into(),
+            start,
+            end,
+        };
+        let anchor = CellAddr::from_a1("C2")?;
+        let mut def = PivotDefinition::new("Summary", source, "Data", anchor);
+        def.values.push(("Amount".into(), TotalsRowFunction::Sum));
+        book.add_pivot(def)?;
+        book.refresh_pivot("Summary")?;
+
+        // Simulate a missed invalidation. Only the empty top-left corner
+        // overlaps, so checking individual projected cells would miss it.
+        book.set_formula(0, CellAddr::from_a1("C1")?, "SEQUENCE(2)")?;
+        book.recalculate()?;
+        book.meta.pivots[0].stale = false;
+        let snapshot = book.meta.pivots[0].current().expect("current snapshot");
+        assert!(!snapshot.display.contains_key(&anchor));
+        assert!(book.is_spilled_cell(0, anchor));
+        assert!(matches!(
+            book.to_bytes(),
+            Err(Error::Invalid(reason)) if reason.contains("location overlaps array")
+        ));
+        Ok(())
+    }
 }
