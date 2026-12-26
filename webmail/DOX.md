@@ -3164,6 +3164,24 @@ snapshot revision and ordered event IDs. A failed check withholds the whole
 selection. T08 integration and durable recording remain pending. This model
 performs no event writes, cleanup, live server, UI, DB, Odoo or migration execution.
 
+#### Explicit business partner and personal contact links (T36)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT36.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each [scenario](src/lib/erp/erpCardT36.test.ts) follows one explicit pair of
+company-scoped IDs. Matching names and emails never merge imports. A current
+receipt binds each action to its actor, device, membership, selection and link
+revision. Both grants must allow the displayed fields. Payment details and
+personal notes never cross the link.
+
+Linking captures a synthetic revision-one voucher with the selected fields.
+Amendments leave that snapshot intact. Unlinking, departure, revocation, rename
+or deletion closes this association permanently. A separate current voucher
+grant limits what another account can verify after closure. Fixtures supply
+the event history, grants and receipts. T27 sharing and T52 employment remain
+unchanged. Live T04/T05 checks are pending. No server, UI, database, Odoo or
+migration execution occurs.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
