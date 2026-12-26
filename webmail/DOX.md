@@ -1163,6 +1163,22 @@ in-memory model. It has no UI binding, durable authorization, persistence or
 delivery. It runs no legacy code and makes no compatibility claim. Comparison
 with approved samples in isolated original Office remains pending.
 
+### Named VBA and XLM4 migration assessment (#1049)
+
+[`assessVbaModules`](src/lib/extensions/vbaAssessment.ts) inventories uniquely
+named VBA exports and XLM4 sheet text. It keeps exact source and one-based
+line evidence for syntax, Office objects, functions, events and external
+dependencies. API, COM, process, network, filesystem and XLM4 findings take
+precedence (`Blocked`). Dynamic or unrecognized code needs `ManualReview`.
+Only direct numeric wrappers for Abs, Sqr, Sgn or Int can be
+`NativeReplacement` candidates. Other recognized code needs `RewriteRequired`.
+
+These heuristics neither resolve the full call graph nor run macros.
+English, Chinese and German summaries keep the original environment pending
+approved isolated comparisons of parameters, return values and trigger order.
+[Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
+only. Windows Excel and Word comparisons and external dependencies remain unverified.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
