@@ -5,6 +5,7 @@
 pub mod artifact;
 pub mod autodiscover;
 pub mod eas_activesync_air_filter;
+pub mod autodiscover_scp_plan;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
 pub mod eas_policy;
