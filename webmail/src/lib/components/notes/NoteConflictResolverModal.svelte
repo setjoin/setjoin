@@ -26,6 +26,15 @@
 	const result = $derived(reconnectPage(active, page, check));
 	const editable = $derived(result.state === 'conflict' && tab === 0 && !pending && !submitted);
 
+	let generation = 0;
+	$effect.pre(() => {
+		void result;
+		pending = false;
+		submitted = false;
+		failed = false;
+		return () => { generation += 1; };
+	});
+
 	function navigate(event: KeyboardEvent) {
 		let next: number;
 		switch (event.key) {
@@ -48,15 +57,16 @@
 			failed = true;
 			return;
 		}
+		const attempt = generation;
 		pending = true;
 		failed = false;
 		try {
 			await onResolve(choice);
-			submitted = true;
+			if (attempt === generation) submitted = true;
 		} catch {
-			failed = true;
+			if (attempt === generation) failed = true;
 		} finally {
-			pending = false;
+			if (attempt === generation) pending = false;
 		}
 	}
 </script>
