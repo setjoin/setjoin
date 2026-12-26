@@ -4,6 +4,8 @@
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod autodiscover;
+#[cfg(feature = "wire")]
+pub mod autodiscover_conformance;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
 pub mod eas_policy;
