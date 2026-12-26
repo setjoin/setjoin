@@ -86,6 +86,7 @@
 
 pub mod animation;
 mod archive;
+pub mod compat_365;
 mod complex_transition;
 mod complex_transition_render;
 #[cfg(test)]
