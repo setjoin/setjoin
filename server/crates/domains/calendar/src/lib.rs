@@ -19,6 +19,7 @@ pub mod freebusy_sharing_policy;
 pub mod http;
 pub mod ical_uid_dedup;
 mod ical_wire;
+pub mod ics_organizer_guard;
 pub mod imip;
 pub mod meeting_series_exceptions;
 pub mod org_freebusy;
