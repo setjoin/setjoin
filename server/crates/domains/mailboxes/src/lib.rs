@@ -7,6 +7,7 @@
 //! `encoding/json` field order, HTML-escaped, with the trailing newline of Go's
 //! `Encoder`.
 #![forbid(unsafe_code)]
+pub mod archive_mailbox_policy;
 pub mod cutover_preflight;
 pub mod cutover_receipt;
 pub mod delegate_send_policy;

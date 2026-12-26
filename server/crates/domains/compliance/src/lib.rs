@@ -18,6 +18,7 @@ pub mod mailbox_audit_log;
 pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
 pub mod retention;
+pub mod retention_label_cascade;
 pub mod retention_mrm;
 pub mod search;
 pub mod sql;

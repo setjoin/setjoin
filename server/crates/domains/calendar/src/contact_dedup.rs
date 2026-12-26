@@ -93,6 +93,9 @@ fn email_key(value: &str) -> Option<String> {
 }
 
 fn phone_key(value: &str) -> Option<String> {
+    if value.chars().any(char::is_control) {
+        return None;
+    }
     let value = value.trim();
     let number = match value.split_once(':') {
         Some((scheme, number)) if scheme.eq_ignore_ascii_case("tel") => number.trim(),
@@ -326,6 +329,9 @@ mod tests {
         for c in ['\t', '\r', '\n', '\0', '\u{85}'] {
             assert_eq!(email_key(&format!("{c}ada@example.org")), None);
             assert_eq!(email_key(&format!("ada@example.org{c}")), None);
+            assert_eq!(phone_key(&format!("{c}+1234567")), None);
+            assert_eq!(phone_key(&format!("+1234567{c}")), None);
+            assert_eq!(phone_key(&format!("tel:{c}+1234567")), None);
             assert_eq!(name_key(&format!("{c}Ada")), None);
             assert_eq!(name_key(&format!("Ada{c}")), None);
             assert_eq!(name_key(&format!("Ada{c}Lovelace")), None);

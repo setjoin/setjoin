@@ -13,6 +13,7 @@ pub mod gal_filter;
 pub mod paged_cookie_guard;
 pub mod proxy_address_resolver;
 mod tls;
+pub mod vlv_sort_plan;
 mod wire;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};

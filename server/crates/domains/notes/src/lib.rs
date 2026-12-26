@@ -14,6 +14,7 @@ pub mod canonical;
 pub mod canvas;
 pub mod capture;
 pub mod ink;
+pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
 pub mod notes_workspace_facade;
 pub mod onenote_import;
