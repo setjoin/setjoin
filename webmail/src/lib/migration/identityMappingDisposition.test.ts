@@ -184,6 +184,12 @@ describe('per-item disposition and custody', () => {
 		}
 	});
 
+	it('strips undeclared fields from the custody snapshot', () => {
+		const input = { ...custody, privateNote: 'internal', metadata: { tags: ['draft'] } };
+		const result = assess([{ ...retained, ownerReview: { ...retention, custody: input } }]);
+		expect(result.dispositions[0].custody).toStrictEqual(custody);
+	});
+
 	it('freezes an independent snapshot and never relies on the host clock', () => {
 		const input = { ...custody };
 		const result = assess([{ ...retained, ownerReview: { ...retention, custody: input } }]);
