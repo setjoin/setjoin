@@ -69,3 +69,51 @@ unlock/relock, refresh and unlock, with business rows observed after each step.
 WOPI routing splits escaped URI segments before decoding the file ID.
 An encoded slash stays inside that ID and fails numeric parsing. Check for
 400 with no storage read or dispatch to the contents route.
+
+## Native DOCX version handoff (#1066)
+
+`docx_handoff` is a domain API for callers that already have a P02
+[`Launch`](src/lib.rs) and its downloaded bytes. It adds no route or provider
+and leaves all feature defaults unchanged. Check `wopi_enabled` before opening.
+The launch must allow writes and identify a DOCX by extension and MIME type.
+`DocxHandoff::open` verifies size and SHA-256 and pins the actor and base version
+from that projection. A newer projection must never replace the original base.
+
+[B01](../../office-docx/DOX.md#contract) limits apply to input and output
+(32 MiB package, 512 entries, 64 MiB expanded, 8 MiB document XML). Only
+paragraph and run text edits are exposed. On open, the handoff reserves the
+actual uncompressed document XML size and caps named WordprocessingML prefixes
+at 64 UTF-8 bytes. Namespace URIs containing character references count as
+possible WordprocessingML bindings. Each edit charges the remaining XML budget
+for escaping, run markup, tabs and breaks using the longest possible prefix.
+Over-budget edits leave the document and budget unchanged.
+Review markup, anchors, comment parts and unknown
+objects are read-only in B01. Return the reasons and keep the original bytes.
+Editable review-package round trips and native Word qualification remain open.
+
+`prepare` reopens the output, checks text and formatting and freezes the bytes.
+Retry the same prepared save and operation key after a lost response. Keys are
+scoped by authenticated actor inside the V013 cohort, with a separator forbidden
+in HTTP headers. This keeps another writer's receipt out of the replay path.
+
+`submit` binds the sealed principal, launch token, live feature gates and
+write capability. Native writers serialize per space before Drive registration
+and quota charging. The scoped effect transaction registers distinct chunks
+in digest order, submits the ordered 4 MiB manifest and pinned base to
+`office_save_accept`, then calls the supplied storage callback under the chunk
+locks before commit. The callback must durably promote and verify each slice
+at the supplied key within the effect deadline. A failure aborts all database
+effects. Preserve canonical objects on failure or unknown commit. V013 replay
+skips storage and rolls back transient claims before reporting the previous
+commit. The returned conflict bit identifies a branch even on a replay.
+If Drive deduplicates the same edit under a different operation key, its
+locked space change sequence stays unchanged. The adapter rejects that
+attempt and rolls back the extra receipt, claims and session update.
+
+Run `cargo test --locked -p setjoin-office --lib` for synthetic B01 cases.
+With a disposable [conformance database](../../../tests/conformance/DOX.md),
+run `REQUIRE_DB=1 cargo test --locked -p setjoin-office --test docx_handoff`.
+The test uses real V013 and Drive rows with an in-memory storage callback.
+It checks both refs and authors, retry counts, upload claims, ACL-only edits,
+revocation, quota and storage failures. Live object storage and Word reopen
+require separate verification.
