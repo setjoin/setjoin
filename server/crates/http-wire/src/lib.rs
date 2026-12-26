@@ -13,6 +13,7 @@ pub mod eas_sync;
 pub mod ews_availability;
 pub mod ews_conversation;
 pub mod ews_create_item;
+pub mod ews_dispatch;
 pub mod ews_oof_settings;
 pub mod ews_soap;
 pub mod ews_subscription;
