@@ -49,13 +49,50 @@ fn binomial_endpoints_truncation_and_inverse_ties() {
         ("BINOM.DIST.RANGE(4,1,2,4)", 1.0),
         ("BINOM.DIST.RANGE(4,0,1,4)", 0.0),
         ("BINOM.INV(0,0.25,0.5)", 0.0),
-        ("BINOM.INV(3,0,0.9)", 0.0),
-        ("BINOM.INV(3.9,1,0.1)", 3.0),
+        ("BINOM.INV(3.9,0.5,0.9)", 3.0),
         ("BINOM.INV(4,0.5,0.0625)", 0.0),
         ("BINOM.INV(4,0.5,0.6875)", 2.0),
         ("BINOM.INV(4,0.5,0.687500000000001)", 3.0),
         ("BINOM.INV(999,0.5,0.5)", 499.0),
         ("BINOM.INV(1000,0.5,BINOM.DIST(482,1000,0.5,TRUE))", 482.0),
+    ]);
+    for formula in ["BINOM.INV(3,0,0.9)", "BINOM.INV(3.9,1,0.1)"] {
+        assert_eq!(
+            evaluate(formula),
+            CellValue::Error("#NUM!".into()),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn negative_fractional_counts_are_rejected_before_truncation() {
+    for formula in [
+        "BINOM.DIST(-0.5,4,0.5,0)",
+        "BINOM.DIST.RANGE(4,0.5,-0.5,2)",
+        "BINOM.INV(-0.5,0.5,0.5)",
+        "POISSON.DIST(-0.5,1,1)",
+        "HYPGEOM.DIST(-0.5,2,2,4,0)",
+        "NEGBINOM.DIST(-0.5,2,0.5,0)",
+        "PERMUT(4,-0.5)",
+        "PERMUT(-0.5,0)",
+        "PERMUTATIONA(-0.5,3)",
+        "PERMUTATIONA(4,-0.5)",
+    ] {
+        assert_eq!(
+            evaluate(formula),
+            CellValue::Error("#NUM!".into()),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn small_binomial_preserves_extreme_tail_masses() {
+    // Exact decimal references from C(50,25) * (p * (1-p))^25.
+    numbers(&[
+        ("BINOM.DIST(25,50,2e-13,FALSE)", 4.241636097773104e-304),
+        ("BINOM.DIST(25,50,1e-13,FALSE)", 1.2641060643743e-311),
     ]);
 }
 
@@ -64,7 +101,8 @@ fn distributions_and_permutations_obey_support() {
     numbers(&[
         ("POISSON.DIST(0,0,FALSE)", 1.0),
         ("POISSON.DIST(1,0,FALSE)", 0.0),
-        ("POISSON.DIST(2,0,TRUE)", 0.0),
+        ("POISSON.DIST(0,0,TRUE)", 1.0),
+        ("POISSON.DIST(2,0,TRUE)", 1.0),
         ("POISSON.DIST(2.9,2,FALSE)", 2.0 * (-2.0_f64).exp()),
         ("POISSON.DIST(2,2,TRUE)", 5.0 * (-2.0_f64).exp()),
         ("HYPGEOM.DIST(2.9,4.8,3.9,5.1,FALSE)", 0.6),

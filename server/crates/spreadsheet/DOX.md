@@ -386,22 +386,24 @@ Unknown function names evaluate to `#NAME?`.
 
 `src/eval/discrete.rs` accepts case-insensitive names with an optional
 `_xlfn.` prefix and returns scalar results. Scalar arguments use C02 number
-and boolean coercion. Counts truncate toward zero before domain checks.
+and boolean coercion. Negative counts, including negative fractions, give
+`#NUM!`. Nonnegative counts truncate toward zero before further checks.
 Wrong arity and failed coercion give `#VALUE!`, input errors propagate,
-and invalid domains and numeric overflow give `#NUM!`. Each `p` must lie
-in [0, 1]. A false cumulative flag requests the mass at the given count.
-A true flag sums through that count inclusively, with the zero-mean rule
-below. An omitted optional upper bound defaults to the lower bound.
+and invalid domains and numeric overflow give `#NUM!`. Probabilities lie
+in [0, 1] except for the stricter `BINOM.INV` bounds below. A false cumulative
+flag requests the mass at the given count. A true flag sums through that count
+inclusively. An omitted optional upper bound defaults to the lower bound.
 
 - `BINOM.DIST(k,n,p,cumulative)` requires `0 <= k <= n`.
   `BINOM.DIST.RANGE(n,p,lo,[hi])` sums the inclusive interval with
   `0 <= lo <= hi <= n`. The mass is concentrated at zero when `n=0`
   or `p=0`, and at `n` when `p=1`.
-- `BINOM.INV(n,p,alpha)` requires `n >= 0` and `0 < alpha < 1`.
+- `BINOM.INV(n,p,alpha)` requires `n >= 0`, `0 < p < 1` and `0 < alpha < 1`.
   Binary search returns the smallest count whose computed CDF is at
   least alpha, with no tolerance added to the comparison.
 - `POISSON.DIST(x,mean,cumulative)` requires nonnegative x and mean.
-  For zero mean, both flag values return 1 at x=0 and 0 at x>0.
+  For zero mean, the mass is 1 at x=0 and 0 at x>0. The cumulative
+  probability is 1 for every nonnegative x.
 - `HYPGEOM.DIST(k,m,s,n,cumulative)` draws m items from a population of
   n containing s successes. Both m and s must be in [1, n]. Even for a
   CDF, k must lie between `max(0,m+s-n)` and `min(m,s)` inclusive.
@@ -420,7 +422,8 @@ below. An omitted optional upper bound defaults to the lower bound.
   and both endpoints. Reversed or empty selections return zero.
 
 Distribution counts through `2^53 - 1` are supported (including f+s).
-Small binomials through n=50 use integer coefficients. Larger binomials,
+Binomials with `n <= 50` and `1e-5 <= p <= 1 - 1e-5` use integer
+coefficients and direct powers. Other nondegenerate binomials,
 Poisson, hypergeometric and negative binomial use log masses, a Stirling
 expansion and compensated log-sum-exp starting at the largest included
 mass. Each side stops at a log mass more than 50 below that peak. A peak

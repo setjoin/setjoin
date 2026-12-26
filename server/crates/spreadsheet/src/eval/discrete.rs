@@ -17,10 +17,11 @@ pub(super) fn evaluate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) 
 }
 
 fn count(value: Value) -> Result<u64, String> {
-    let n = value.coerce_number()?.trunc();
+    let n = value.coerce_number()?;
     if !(0.0..=MAX_COUNT as f64).contains(&n) {
         return Err(ERR_NUM.into());
     }
+    // The cast truncates only after rejecting negative fractions.
     Ok(n as u64)
 }
 
@@ -71,7 +72,10 @@ fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Number 
         "BINOM.INV" => {
             let [n, p, alpha] = args.try_into().map_err(|_| ERR_VALUE)?;
             let n = count(n)?;
-            let p = probability(p.coerce_number()?)?;
+            let p = p.coerce_number()?;
+            if !(p > 0.0 && p < 1.0) {
+                return Err(ERR_NUM.into());
+            }
             let alpha = alpha.coerce_number()?;
             if !(alpha > 0.0 && alpha < 1.0) {
                 return Err(ERR_NUM.into());
@@ -96,7 +100,7 @@ fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Number 
                 return Err(ERR_NUM.into());
             }
             if mean == 0.0 {
-                return Ok(if x == 0 { 1.0 } else { 0.0 });
+                return Ok(if cumulative || x == 0 { 1.0 } else { 0.0 });
             }
             terms.sum(if cumulative { 0 } else { x }, x, mean as u64, |k| {
                 log_poisson(k, mean)
@@ -146,11 +150,13 @@ fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Number 
         }
         "PERMUT" | "PERMUTATIONA" => {
             let [n, chosen] = args.try_into().map_err(|_| ERR_VALUE)?;
-            let n = n.coerce_number()?.trunc();
-            let chosen = chosen.coerce_number()?.trunc();
+            let n = n.coerce_number()?;
+            let chosen = chosen.coerce_number()?;
             if n < 0.0 || chosen < 0.0 {
                 return Err(ERR_NUM.into());
             }
+            let n = n.trunc();
+            let chosen = chosen.trunc();
             if name == "PERMUTATIONA" {
                 return Ok(n.powf(chosen));
             }
@@ -301,8 +307,9 @@ fn binomial(n: u64, p: f64, lo: u64, hi: u64, terms: &mut Terms<'_, '_>) -> Numb
         return Ok(if (lo..=hi).contains(&point) { 1.0 } else { 0.0 });
     }
     // Exact integer coefficients preserve small dyadic CDF ties in BINOM.INV.
-    // Even the intermediate numerator fits u64 for n <= 50.
-    if n <= 50 {
+    // For n <= 50 the intermediate numerator fits u64. Bounding p keeps
+    // both powers normal even at exponent 50, before scaling by choose.
+    if n <= 50 && (1e-5..=1.0 - 1e-5).contains(&p) {
         terms.charge((hi + 1) as usize)?;
         let mut sum = Sum::default();
         let mut choose = 1;
