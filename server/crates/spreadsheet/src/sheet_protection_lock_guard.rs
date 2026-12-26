@@ -152,14 +152,6 @@ pub enum Refusal {
 
 impl ProtectionPolicy<'_> {
     fn validate(&self, access: Access) -> Result<(), Refusal> {
-        if self.scope.tenant_id == 0
-            || self.scope.workbook_id == 0
-            || self.scope != access.scope
-            || self.sheet_count > MAX_SHEETS
-            || self.scope.sheet_index >= self.sheet_count
-        {
-            return Err(Refusal::InvalidScope);
-        }
         if self.ranges.len() > MAX_EDIT_RANGES {
             return Err(Refusal::TooManyRanges);
         }
@@ -175,10 +167,23 @@ impl ProtectionPolicy<'_> {
         Ok(())
     }
 
-    /// Only success authorizes the requested operation. Validate the entire
-    /// inventory even for inactive protection and workbook-only commands.
+    /// Check server access before inspecting protection metadata. Authorized
+    /// commands require a valid inventory even when protection is inactive.
     pub fn check(&self, access: Access, action: Action) -> Result<(), Refusal> {
-        self.validate(access)?;
+        if self.scope.tenant_id == 0
+            || self.scope.workbook_id == 0
+            || self.scope != access.scope
+            || self.sheet_count > MAX_SHEETS
+            || self.scope.sheet_index >= self.sheet_count
+        {
+            return Err(Refusal::InvalidScope);
+        }
+        if !access.acl.read {
+            return Err(Refusal::Denied(Denial::ReadAccess));
+        }
+        if !access.acl.edit {
+            return Err(Refusal::Denied(Denial::EditAccess));
+        }
         let grants = access.permissions;
         let granted = match action {
             Action::Edit { .. } => grants.edit,
@@ -192,6 +197,7 @@ impl ProtectionPolicy<'_> {
         if !granted {
             return Err(Refusal::MissingPermission);
         }
+        self.validate(access)?;
 
         // Deliberately supply no edit exceptions to the shared Excel policy.
         let index = self.scope.sheet_index;
@@ -368,6 +374,41 @@ mod tests {
                     assert!(p.check(Access { acl, ..EDITOR }, action).is_err());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn server_denials_hide_password_and_range_errors_after_scope_validation() {
+        let mut weak = policy(&[]);
+        weak.sheet_password = PasswordHash::Legacy;
+        let mut malformed = policy(&[]);
+        malformed.workbook_password = PasswordHash::Unknown;
+        let ranges = [ProtectedRange {
+            bounds: CellRange {
+                first_row: 0,
+                ..GRID
+            },
+            ..LOCK
+        }];
+        let action = Action::ChangeStructure;
+        for p in [policy(&[]), weak, malformed, policy(&ranges)] {
+            let mut access = EDITOR;
+            access.acl.read = false;
+            assert_eq!(
+                p.check(access, action),
+                Err(Refusal::Denied(Denial::ReadAccess))
+            );
+            access.acl.read = true;
+            access.acl.edit = false;
+            assert_eq!(
+                p.check(access, action),
+                Err(Refusal::Denied(Denial::EditAccess))
+            );
+            access.acl.edit = true;
+            access.permissions.change_structure = false;
+            assert_eq!(p.check(access, action), Err(Refusal::MissingPermission));
+            access.scope.tenant_id = 9;
+            assert_eq!(p.check(access, action), Err(Refusal::InvalidScope));
         }
     }
 
