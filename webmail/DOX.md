@@ -2973,6 +2973,22 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP mandatory audit metadata (T35.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35a.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35a.test.ts) cover authorization
+changes, cross-app writes, reversals, exports and outbound sends. Even the
+minimal policy keeps category, actor, organization, company, app, action,
+object key, version, result, UTC time and correlation key. Each fixture supplies
+one attempt, its current scoped grant and matching evidence. New actions require
+a matching audit write receipt. Submitted effects remain pending reconciliation
+when audit or channel evidence is missing or ambiguous. They never authorize a retry.
+
+Business content and audit reader permissions are out of scope. There is no live
+server, UI, database, Odoo or migration execution. T08 integration and verification
+at each actual write site remain pending. Synthetic cases cannot close T35.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
