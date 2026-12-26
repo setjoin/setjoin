@@ -45,6 +45,23 @@ Run `suite_admin` with the `devices::` and `mam::` groups against PostgreSQL.
 These tests check both steps of retries, scoped access, HEAD framing,
 side effects and the outcome of lost commit acknowledgements.
 
+### EAS and MDM client versions
+
+[ClientVersionPolicy](src/client_version_policy.rs) evaluates an effective
+policy in memory. It has no route, storage or authorization side effects.
+Callers supply Unix seconds and platform app floors separately from OS
+requirements. Invalid versions block before overrides. Family and platform
+names ignore ASCII case and surrounding spaces. User-Agent prefixes are
+literal and case-sensitive. Leading or trailing ASCII spaces in a prefix
+cause the policy to block with `invalid_policy` when the rule is evaluated.
+At expiry a rule stops matching. Block outranks
+quarantine, then allow, with the first rule winning ties. Without a match,
+the client must meet a single valid platform floor. Decision JSON contains
+only the action, reason code and optional numeric rule ID.
+
+Run `cargo test --locked -p setjoin-devices --lib client_version_policy`
+from `server/`.
+
 ## Slice mam (#311, default ON)
 
 Each [MAM write](src/mam.rs) calls one [invoker-rights reducer](../../../../sql/DOX.md#rust-mam-data-transactions-311)
