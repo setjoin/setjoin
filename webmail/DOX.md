@@ -1561,6 +1561,19 @@ Quotes, thread links, search, summary sources, attachments and offline recovery
 use the same visible message metadata. Live server enforcement, UI integration,
 second-device recovery and an authorized isolated Teams comparison remain pending.
 
+#### Cross-organization chat boundary (G18, #1189)
+
+[`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
+[synthetic cases](src/lib/collab/federationBoundary.test.ts) are a pure Stage 0
+model, default OFF. Both organizations must approve the exact partner domain,
+subject and route. Guests stay local. External chat, host-scoped shared channels
+and protocol federation have separate grants. Sends also require consent and
+bilateral message or file permission. Each retry checks both current policy
+revisions. Copy reports keep each side's retention, deletion and missing evidence
+distinct. The model creates no accounts and has no connection to live Chat.
+Server enforcement and cutoff, UI and second-device behavior, and isolated
+Teams and Skype for Business comparisons remain unverified.
+
 ---
 
 ### Team and channel membership (G05, #1166)
