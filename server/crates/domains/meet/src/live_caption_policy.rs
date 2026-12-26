@@ -313,7 +313,15 @@ impl LiveCaptionPolicy {
         if text.len() > MAX_LINE_BYTES
             || text.trim().is_empty()
             || text.chars().any(|c| {
-                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{061c}'
+                            | '\u{200b}'..='\u{200f}'
+                            | '\u{2028}'..='\u{202e}'
+                            | '\u{2060}'..='\u{2069}'
+                            | '\u{feff}'
+                    )
             })
         {
             return Err(Refusal::InvalidLine);
@@ -829,6 +837,32 @@ mod tests {
             .unwrap();
         assert_eq!(line.for_viewer(HOST), Ok(full.as_str()));
         assert!(line.transcript(LegalHold::Clear).unwrap().is_none());
+    }
+
+    #[test]
+    fn invisible_formatting_is_rejected_before_charging_or_translation() {
+        let mut policy = live(BOTH, &ROSTER);
+        for ch in ['\u{061c}', '\u{feff}']
+            .into_iter()
+            .chain('\u{200b}'..='\u{200f}')
+            .chain('\u{2060}'..='\u{2069}')
+        {
+            let text = format!("a{ch}b");
+            assert_eq!(
+                policy
+                    .line(SCOPE, HOST, Kind::Final, &text, Redaction::Cleared, 1)
+                    .err(),
+                Some(Refusal::InvalidLine),
+                "{ch:?}"
+            );
+        }
+        let permit = translation(&mut policy, HOST, 1);
+        assert_eq!(
+            policy
+                .line(SCOPE, HOST, permit, "a\u{200b}b", Redaction::Cleared, 1)
+                .err(),
+            Some(Refusal::InvalidLine)
+        );
     }
 
     #[test]

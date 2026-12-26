@@ -209,7 +209,18 @@ impl<'a> DeltaWindow<'a> {
 }
 
 fn in_scope(dn: &str, base: &str, allow_base: bool) -> bool {
+    // The Deleted Objects container shares the domain suffix but cannot
+    // establish a live DN or the original parent of a tombstone.
     if !valid_dn(dn, true) {
+        return false;
+    }
+    // Ignore case and repeated interior spaces in the CN value.
+    if dn.split(',').any(|rdn| {
+        rdn.split_once(' ').is_some_and(|(head, tail)| {
+            head.eq_ignore_ascii_case("CN=Deleted")
+                && tail.trim_start().eq_ignore_ascii_case("Objects")
+        })
+    }) {
         return false;
     }
     let mut parts = dn.rsplit(',');
@@ -576,6 +587,41 @@ mod tests {
             base,
             true
         ));
+    }
+
+    #[test]
+    fn domain_root_rejects_deleted_objects_at_any_depth() -> Result<(), SyncError> {
+        let base_dn = "DC=example,DC=org";
+        let source = DirSyncSource { base_dn, ..SOURCE };
+        let from = DirSyncCookie { base_dn, ..COOKIE };
+        for dn in [
+            "CN=Deleted Objects,DC=example,DC=org",
+            "CN=Ada,cN=dElEtEd ObJeCtS,DC=example,DC=org",
+            "CN=Ada,CN=Deleted  Objects,DC=example,DC=org",
+            "CN=Ada,CN=Deleted Objects,OU=People,DC=example,DC=org",
+        ] {
+            for change in [
+                Upsert { dn },
+                Tombstone {
+                    last_known_parent: dn,
+                },
+            ] {
+                let window = plan_dirsync(source, Some(from), 120, 60)?;
+                assert_eq!(
+                    window.validate_batch(DeltaBatch {
+                        from,
+                        ..batch(&[delta(41, LIVE), delta(42, change)])
+                    }),
+                    Err(OutOfScope)
+                );
+            }
+        }
+        assert!(in_scope(
+            "CN=Deleted Objects Archive,DC=example,DC=org",
+            base_dn,
+            false
+        ));
+        Ok(())
     }
 
     #[test]
