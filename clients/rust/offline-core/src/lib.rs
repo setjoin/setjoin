@@ -3,6 +3,7 @@ pub mod a02;
 pub mod blob;
 pub mod cipher;
 pub mod conflict;
+pub mod diagnostics;
 pub mod drive;
 pub mod migrations;
 pub mod multi_space;
