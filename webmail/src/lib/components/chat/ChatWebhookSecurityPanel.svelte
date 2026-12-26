@@ -69,10 +69,15 @@
 			const name = row.tenant.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim();
 			// Never merge or misattribute counts when stripping controls collapses two labels.
 			if (!name || tenants.some(entry => entry.name === name)) return null;
-			tenants.push({ name, rejected: row.rejected });
+			tenants.push({ name, rejected: row.rejected || 0 });
 		}
-		return { replayProtection, replayWindowSeconds, replayRejections, hmacRotation,
-			nonceCacheUsed, nonceCacheCapacity, tenants };
+		// Intl.NumberFormat preserves the sign of zero. Normalize only after validation.
+		return {
+			replayProtection, hmacRotation, nonceCacheCapacity, tenants,
+			replayWindowSeconds: replayWindowSeconds || 0,
+			replayRejections: replayRejections || 0,
+			nonceCacheUsed: nonceCacheUsed || 0,
+		};
 	}
 </script>
 
@@ -122,11 +127,12 @@
 	}
 </script>
 
-<section aria-labelledby={id}>
+<section aria-labelledby={id} lang={$locale}>
 	<header bind:this={header}>
 		<h2 id={id} tabindex="-1" bind:this={heading}>{copy.title}</h2>
 		{#if action}
-			<Button variant="secondary" disabled={phase === 'pending'} onclick={() => void refresh()}>
+			<Button variant="secondary" disabled={phase === 'pending'} aria-disabled={phase === 'pending'}
+				onclick={() => void refresh()}>
 				{copy.refresh}
 			</Button>
 		{/if}
@@ -213,33 +219,47 @@
 	dt, p { color: var(--text-secondary); }
 	dd { text-align: end; font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; }
 	.webhook-warning, [role='alert'] { color: var(--danger-fg); }
-	header :global(.sj-btn) {
+	header :global(button.sj-btn) {
 		height: auto;
 		min-height: var(--control-height);
 		max-width: 100%;
+		padding-block: var(--space-1);
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+	header :global(button.sj-btn[aria-disabled='true']),
+	header :global(button.sj-btn[aria-disabled='true']:hover) {
+		background: var(--surface-sunken);
+		border-color: var(--text-caption);
+		color: var(--text-secondary);
+	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		header :global(.sj-btn) {
+		header :global(button.sj-btn) {
 			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: none) {
-		h2:focus-visible, header :global(.sj-btn:focus-visible) {
+		h2:focus-visible, header :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
 	}
 
 	@media (forced-colors: active) {
-		section, h3, header :global(.sj-btn) { border-color: ButtonBorder; box-shadow: none; }
+		section, h3, header :global(button.sj-btn) { border-color: ButtonBorder; box-shadow: none; }
 		section, dt, p, .webhook-warning, [role='alert'] { color: CanvasText; }
-		header :global(.sj-btn:disabled) { color: GrayText; border-color: GrayText; }
-		h2:focus-visible, header :global(.sj-btn:focus-visible) {
+		strong::before { border: 1px solid CanvasText; }
+		header :global(button.sj-btn[aria-disabled='true']),
+		header :global(button.sj-btn[aria-disabled='true']:hover) {
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+			opacity: 1;
+		}
+		h2:focus-visible, header :global(button.sj-btn:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;
