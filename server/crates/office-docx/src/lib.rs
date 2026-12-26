@@ -112,7 +112,7 @@
 //! template preview, atomic changes and undo over bounded DOCX/DOTX packages.
 //! Its list, section and control model is separate from B01 and pagination.
 //!
-//! # Mail merge (B09 / #1026, B10 / #1131)
+//! # Mail merge (B09 / #1026, B10 / #1131, B11 / #1160, B12 / #1172)
 //!
 //! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
 //! placeholder mapping and isolated per-recipient previews with provenance
@@ -120,8 +120,9 @@
 //! zero/date preservation, strict per-row diagnostics and fail-closed formula
 //! status (B09), plus per-recipient independent DOCX, `CleanCopy` PDF and
 //! protected editable draft generation with surgical failed-row-only retries
-//! (B10). It has no UI wiring, outbound email, SMTP or runtime integration;
-//! native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
+//! (B10), batch approval (B11) and synthetic delivery (B12).
+//! There is no UI wiring, outbound email, SMTP or runtime integration.
+//! Native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
 //!
 //! # Contract PDF export (B08 / #1072)
 //!
@@ -142,6 +143,7 @@ pub mod branch_merge;
 pub mod captions;
 pub mod complex_objects;
 mod error;
+pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
 pub mod mail_merge;

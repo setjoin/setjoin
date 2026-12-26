@@ -109,7 +109,7 @@ fn zip_error(error: ZipError) -> String {
 /// before the ZIP reader allocates its entry table. A ZIP64 marker (`0xFFFF`)
 /// is treated as over the limit because any package that needs ZIP64 entry
 /// counts is far outside this slice.
-fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     let start = bytes.len().saturating_sub(65_557);
     let mut pos = bytes.len();
     while pos > start {

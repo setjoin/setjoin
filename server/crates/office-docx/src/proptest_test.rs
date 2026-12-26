@@ -64,6 +64,13 @@ proptest! {
         let _ = crate::flow::FlowDocument::open(&raw);
         let _ = crate::templates::TemplateDocument::open(&raw);
         let _ = crate::complex_objects::ObjectDocument::open(&raw);
+        for prefix in [br"{\rtf1 ".as_slice(), b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", b"PK\x03\x04"] {
+            let bytes = [prefix, &raw, b"}"].concat();
+            if let Ok(plan) = crate::exchange::plan(&bytes) {
+                let (_, output) = plan.execute(crate::exchange::Disposition::PreserveOriginal)?;
+                prop_assert!(matches!(output, crate::exchange::Output::Preserved(v) if v == bytes));
+            }
+        }
     }
 
     #[test]
@@ -101,6 +108,7 @@ proptest! {
             bytes.truncate(length);
         }
         let _ = Document::open(&bytes);
+        let _ = crate::exchange::plan(&bytes);
         let _ = crate::templates::TemplateDocument::open(&bytes);
         if let Ok(doc) = crate::complex_objects::ObjectDocument::open(&bytes) {
             prop_assert_eq!(doc.save(), bytes);

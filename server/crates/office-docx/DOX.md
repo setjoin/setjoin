@@ -339,7 +339,10 @@ PDF rendering remain outside this model.
 shift, raw ZIP part identity, reopen and subsequent edits, all four wrap
 modes, inline reading order, malformed input and resource ceilings.
 `src/proptest_test.rs` checks generated grid admission and layout after
-reopen. Native Word LTSC 2024 comparison remains pending isolated review.
+reopen. The flow integration tests also check that image admission stays
+separate from TOC style inspection and that write protection blocks edits
+through the body, flow, caption, TOC, template and exchange APIs.
+Native Word LTSC 2024 comparison remains pending isolated review.
 
 ## Captions and cross-references (B06 / #1130)
 
@@ -574,6 +577,23 @@ rejection, `w:moveFrom` `w:t` text, and threaded reply
 Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
 fragments and runtime/UI wiring remain **NOT** covered or verified.
 
+## Three-way review merge (B17 / #1074)
+
+Use `branch_merge::BranchMerge::compare` with a B04 base and two tracked
+copies in the same paragraph order. A change on one side carries forward
+automatically. When both sides change a paragraph, choose left, right,
+both in order, or a plain replacement of up to 4,096 UTF-8 bytes. Review
+attribution and comments stay with each retained paragraph. Choices can be
+undone until confirmation. Paired moves and unresolved merges are refused.
+
+The host binds the three distinct version IDs to immutable inputs.
+`BranchReadAuthority` must check live access to all three before and after
+each operation, failing closed on lookup errors. Confirmation returns an
+independent snapshot with a fresh ID. The host must reauthorize publication.
+Each input allows 1,024 paragraphs, 4,096 characters per paragraph, 512
+revisions and comments combined, and 4 MiB of expanded content. A separate
+work limit bounds repeated scans. See `tests/branch_merge_b17.rs`.
+
 ## Mail merge slice (B09 / #1026, Refs only)
 
 `src/mail_merge/` is a pure-library CSV/XLSX data-table, mapping and
@@ -589,7 +609,7 @@ crate), explicit `SourceEncoding`, the optional selected sheet name, validated
 headers (non-empty, unique exact and ASCII case-insensitive) and `DataRow`s
 with 1-based source row indices (header row is row 1). `CellValue` preserves
 text/leading zeros/date strings verbatim (`"00123"`, `"010-1234"`,
-`"2026-12-23"`), numeric raw lexemes, booleans, spreadsheet date serials plus
+`"2024-06-15"`), numeric raw lexemes, booleans, spreadsheet date serials plus
 resolved ISO string and `DateSystem` (`Excel1900`, `Excel1904` from
 `workbookPr/@date1904`), literal errors and empty cells. `FormulaStatus` is
 `Literal`, `ConfirmedValue { formula, value }`,
@@ -621,7 +641,7 @@ serials (for example 1900 serial 60) error instead of inventing a date, and
 second rounding carries across midnight into the next day. Time-only and
 elapsed-duration cells preserve their serial and format as `HH:MM:SS` without
 fabricating calendar dates: time-only formats wrap modulo 86,400 seconds
-(`0.999999` -> `00:00:00`, `46379.5` -> `12:00:00`) while elapsed-duration
+(`0.999999` -> `00:00:00`, `45458.5` -> `12:00:00`) while elapsed-duration
 formats stay unwrapped (`1.5` -> `36:00:00`). Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
@@ -776,6 +796,61 @@ the ledger requires independent reconciliation and fresh review before any
 replay. No mail, attachment bytes or network traffic leave the crate.
 Word and Outlook Classic LTSC 2024 comparison and end-to-end testing with
 a real isolated SMTP sink remain **UNVERIFIED / NOT RUN**.
+
+## Document exchange (B16 / #1027)
+
+`exchange::plan(&bytes)` inspects the supplied slice in memory. Show
+`Plan::preview()` and `Preview::policy(choice)` before calling
+`Plan::execute(choice)`. The plan borrows that exact source. There is no
+caller-supplied filename, replacement input or policy override. The preview
+reports font, field and content-control fidelity plus a set of independent
+protection, signature, active-content and unsupported-structure findings.
+Unknown means the payload is opaque. NotDetected is limited to the markers
+this reader recognizes.
+
+| Source | Import and convert-to-copy policy |
+| --- | --- |
+| Editable B01 DOCX with no findings | Import an editable model or return an independent byte-identical DOCX, including font definitions. |
+| Supported RTF 1 or ODT | Import or generate a plain-text DOCX. Formatting, font choices, styles and metadata are lost. |
+| Binary Word CFB | Preserve only. The reader recognizes ASCII and UTF-16LE stream markers including WordDocument, EncryptionInfo, EncryptedPackage and DRMEncryptedDataSpace. It does not traverse allocation tables or recover binary text. |
+| DOCM, protected, signed, encrypted, IRM, active or unsupported content | Refuse both operations. Fields and SDTs also require the original. |
+
+`PreserveOriginal` always returns the exact borrowed bytes of a planned
+input. Treat them as potentially active. A refusal returns a receipt and
+`Output::Refused` without an artifact. Unknown, malformed or over-budget
+inputs may fail planning with `ExchangeError`. No code opens a native
+application, extracts files, fetches templates, executes VBA, ActiveX, scripts
+or DDE, evaluates fields, decrypts data or validates signatures. Detection is
+conservative, including disabled editing restriction markers. It provides
+neither a malware verdict nor a determination of access rights.
+
+The RTF subset accepts ASCII syntax, basic formatting controls, font tables,
+escaped delimiters, paragraphs, tabs, line breaks and printable single-unit
+Unicode escapes with one question-mark fallback. ODT requires the text
+mimetype and standard office/text namespaces. The text body supports direct
+paragraphs and headings, spans, explicit spaces, tabs and line breaks.
+Generated packages use fresh XML and three stored ZIP entries dated
+2024-06-15. Import returns an independent editable `Document`.
+
+Receipts include the request, applied policy, full preview, original SHA-256
+and a content-addressed `sha256:<hex>` original ID. Store the receipt with
+the exported copy and retain its original separately. Only a successful
+conversion has a copy digest. `exchange::verify_copy` repeats the deterministic
+export and compares the complete receipt and payload. It checks consistency,
+without authenticating a publisher or storing a lookup record.
+
+The default 32 MiB input, 512 entries and 64 MiB total declared ZIP limits
+apply. Inspected entries must match their bounded declared sizes. XML parts
+are limited to 8 MiB, 100,000 nodes and depth 64 with DTDs disabled and
+conservative namespace and attribute budgets. RTF has a 256 KiB input limit
+and depth 64. Text conversion allows at most 256 KiB of decoded text,
+4,096 paragraphs and 8,192 tabs or breaks.
+
+`tests/b16_exchange.rs` covers synthetic classifications, independent reopen
+and edit, deterministic receipts, tampering, combined risks and limits.
+`src/proptest_test.rs` exercises arbitrary and mutated inputs. Native Word
+LTSC 2024 reopen, fidelity, signatures, protection and remote-licence
+comparisons remain pending. This library adds no rollout or runtime wiring.
 
 ## Verification
 
