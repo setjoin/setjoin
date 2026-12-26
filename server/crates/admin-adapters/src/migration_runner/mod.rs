@@ -22,6 +22,7 @@ pub mod cutover_orchestrator;
 pub mod delta_checkpoint;
 pub mod ews;
 pub mod ews_batch_plan;
+pub mod ews_throttle_budget;
 mod ews_xml;
 mod folder_i18n;
 pub mod imap;

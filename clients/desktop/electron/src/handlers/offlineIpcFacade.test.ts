@@ -1,0 +1,371 @@
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type CachedNote, NotesOfflineCache } from "./notesOfflineCache";
+import type { OfficeHandoffDeps } from "./officeHandoff";
+import { createOfflineIpcFacade, type OfflineIpcDependencies } from "./offlineIpcFacade";
+import { MAX_OFFLINE_STATUS_LISTENERS, type OfflineStatusSender } from "./offlineStatusEvents";
+
+const clientId = "abcdef01-2345-4678-9012-000000000001";
+const privateText = "private subject, body and token".repeat(500);
+const note: CachedNote = {
+	id: "page",
+	revision: 1,
+	title: "Example",
+	content: { type: "doc" },
+	role: "owner",
+	isShared: false,
+};
+
+function gate() {
+	let release!: () => void;
+	const promise = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	return { promise, release };
+}
+
+function editor() {
+	const editing = gate();
+	const wipeTemp = vi.fn<OfficeHandoffDeps["wipeTemp"]>().mockResolvedValue(undefined);
+	const unlock = vi.fn<OfficeHandoffDeps["unlock"]>().mockResolvedValue(undefined);
+	const deps: OfficeHandoffDeps = {
+		lock: async () => ({
+			status: "acquired",
+			filename: "Report.docx",
+			baseVersionId: 1,
+			contentSha256: "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5",
+		}),
+		authorized: async () => true,
+		download: async () => Buffer.from("original"),
+		writeTemp: async () => {},
+		edit: () => {
+			editing.release();
+			return new Promise<string>(() => {});
+		},
+		readTemp: async () => Buffer.alloc(0),
+		upload: async () => "Saved",
+		wipeTemp,
+		unlock,
+	};
+	return { deps, wipeTemp, unlock, editing: editing.promise };
+}
+
+describe("offline IPC account lifetime", () => {
+	let db: DatabaseSync;
+
+	beforeEach(() => {
+		vi.useFakeTimers();
+		db = new DatabaseSync(":memory:");
+	});
+	afterEach(() => {
+		db.close();
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	async function fixture(
+		overrides: Pick<OfflineIpcDependencies, "networkCost" | "office" | "onPurgeError"> = {},
+	) {
+		const notes = new NotesOfflineCache({
+			dbExec: (_, sql, params) =>
+				Number(db.prepare(sql).run(...(JSON.parse(params) as SQLInputValue[])).changes),
+			dbQuery: (_, sql, params) =>
+				JSON.stringify(db.prepare(sql).all(...(JSON.parse(params) as SQLInputValue[]))),
+		});
+		const wipe = vi.spyOn(notes, "wipeAccount");
+		const readMail = vi.fn<OfflineIpcDependencies["readMail"]>().mockResolvedValue("complete");
+		const flushOutbox = vi
+			.fn<OfflineIpcDependencies["flushOutbox"]>()
+			.mockResolvedValue("complete");
+		const purgeAccount = vi
+			.fn<OfflineIpcDependencies["purgeAccount"]>()
+			.mockResolvedValue(undefined);
+		const office = vi.fn<NonNullable<OfflineIpcDependencies["office"]>>();
+		const facade = createOfflineIpcFacade({
+			notes,
+			readMail,
+			flushOutbox,
+			purgeAccount,
+			networkCost: async () => "unmetered",
+			now: () => 100,
+			office,
+			...overrides,
+		});
+		const session = await facade.switchAccount("7");
+		if (!session) throw new Error("Expected active session");
+		return { facade, session, notes, wipe, readMail, flushOutbox, purgeAccount, office };
+	}
+
+	it("rejects aliases and unsafe identities before touching the current epoch", async () => {
+		const { facade, session, wipe, purgeAccount } = await fixture();
+		const aliases = ["", " ", " 7", "7 ", "7\n", "7\0", "07", "0", "-7", "+7", "7.0", "7e0"];
+		const invalid = /^Invalid offline account$/;
+		for (const bad of [...aliases, "0x7", "9007199254740992", "9".repeat(2000), 7, undefined, {}]) {
+			await expect(facade.switchAccount(bad as string)).rejects.toThrow(invalid);
+			await expect(facade.revokeAccount(bad as string)).rejects.toThrow(invalid);
+		}
+		expect(await facade.switchAccount("7")).toBe(session);
+		expect(wipe).not.toHaveBeenCalled();
+		expect(purgeAccount).not.toHaveBeenCalled();
+		expect(session.putNote(note)).toBe(true);
+	});
+
+	it("keeps claims in main and projects only bounded status events to subscribers", async () => {
+		const { session, flushOutbox, facade } = await fixture();
+		const { handlers } = session;
+		const send = vi.fn<OfflineStatusSender>();
+		session.subscribe(send);
+		expect(handlers.offline_mail_enqueue(clientId, privateText)).toBe(true);
+		expect(handlers.offline_mail_enqueue(clientId, privateText)).toBe(false);
+		expect(handlers.offline_mail_peek()).toEqual({ clientId, attempts: 0, dueAt: 100 });
+		await session.updateNetwork(true);
+		await handlers.offline_sync();
+		const [id, , outbox] = flushOutbox.mock.calls[0];
+		expect(id).toBe("7");
+		const claim = outbox.markSending(clientId);
+		if (!claim) throw new Error("Expected one send claim");
+		expect(claim.body).toBe(privateText);
+		expect(outbox.markSent(claim)).toBe(true);
+		expect(handlers.offline_mail_peek()).toBeNull();
+		expect(send.mock.calls).toEqual([
+			["offline_status", { app: "mail", status: "queued", toast: "default" }],
+			["offline_status", { app: "mail", status: "syncing", toast: null }],
+			["offline_status", { app: "mail", status: "sent", toast: "success" }],
+		]);
+		await facade.switchAccount(null);
+		expect(claim.signal.aborted).toBe(true);
+	});
+
+	it("releases listener capacity and stops delivery during a reentrant logout", async () => {
+		const { facade, session } = await fixture();
+		const send = vi.fn<OfflineStatusSender>();
+		const remove = Array.from({ length: MAX_OFFLINE_STATUS_LISTENERS }, () =>
+			session.subscribe(send),
+		);
+		expect(() => session.subscribe(send)).toThrow(/^Offline operation failed$/);
+		for (const unsubscribe of remove) {
+			unsubscribe();
+			unsubscribe();
+		}
+		session.subscribe(() => {
+			void facade.revokeAccount("7");
+		});
+		const unsubscribe = session.subscribe(send);
+		session.handlers.offline_mail_enqueue(clientId, privateText);
+		await facade.revokeAccount("7");
+		expect(send).not.toHaveBeenCalled();
+		unsubscribe();
+		expect(() => session.subscribe(send)).toThrow(/revoked/);
+	});
+
+	it("fences immediately, waits for late work, and admits only the latest target", async () => {
+		const { facade, session, notes, readMail, flushOutbox, purgeAccount } = await fixture();
+		const releaseRead = gate();
+		const purge = gate();
+		readMail.mockImplementationOnce(async () => {
+			await releaseRead.promise;
+			return "revoked";
+		});
+		purgeAccount.mockReturnValueOnce(purge.promise);
+		const oldNotes = notes.openAccount(7);
+		expect(session.putNote(note)).toBe(true);
+		expect(session.handlers.offline_note_get(note.id)).toEqual(note);
+		session.handlers.offline_mail_enqueue(clientId, privateText);
+		await session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const [, ctx] = readMail.mock.calls[0];
+		const outbox = flushOutbox.mock.calls[0][2];
+		const claim = outbox.markSending(clientId);
+		if (!claim) throw new Error("Expected queued mail");
+		const first = facade.switchAccount("8");
+		expect(ctx.signal.aborted).toBe(true);
+		expect(ctx.fence.isCommitAllowed()).toBe(false);
+		expect(claim.signal.aborted).toBe(true);
+		expect(outbox.markSent(claim)).toBe(false);
+		expect(() => oldNotes.get(note.id)).toThrow(/revoked/);
+		expect(() => session.putNote(note)).toThrow(/revoked/);
+		const last = facade.switchAccount("9");
+		const lateRevoke = facade.revokeAccount("7");
+		expect(purgeAccount).not.toHaveBeenCalled();
+		releaseRead.release();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(purgeAccount.mock.calls).toEqual([["7"]]);
+		purge.release();
+		expect(await first).toBeNull();
+		const next = await last;
+		await lateRevoke;
+		await facade.revokeAccount("7");
+		expect(next?.handlers.offline_mail_peek()).toBeNull();
+		const reopened = await facade.switchAccount("7");
+		expect(reopened?.handlers.offline_note_get(note.id)).toBeNull();
+		expect(reopened?.handlers.offline_mail_enqueue(clientId, "new")).toBe(true);
+		expect(() => session.handlers.offline_mail_cancel(clientId)).toThrow(/revoked/);
+		expect(() => session.putNote(note)).toThrow(/revoked/);
+		expect(reopened?.handlers.offline_mail_cancel(clientId)).toBe(true);
+	});
+
+	it("coalesces revocations and cancels an incoming account before opening Notes", async () => {
+		const { facade, notes, purgeAccount } = await fixture();
+		const open = vi.spyOn(notes, "openAccount");
+		const switched = facade.switchAccount("8");
+		await Promise.all([facade.revokeAccount("8"), facade.revokeAccount("7")]);
+		expect(await switched).toBeNull();
+		expect(open).not.toHaveBeenCalled();
+		expect(purgeAccount).toHaveBeenCalledOnce();
+	});
+
+	it("ignores an old link observation even after the same identity signs back in", async () => {
+		const cost = gate();
+		const { facade, session, flushOutbox } = await fixture({
+			networkCost: async () => {
+				await cost.promise;
+				return "unmetered";
+			},
+		});
+		const late = session.updateNetwork(true);
+		await facade.revokeAccount("7");
+		const next = await facade.switchAccount("7");
+		if (!next) throw new Error("Expected a new session");
+		cost.release();
+		await expect(late).rejects.toThrow(/revoked/);
+		await next.handlers.offline_sync();
+		expect(flushOutbox).not.toHaveBeenCalled();
+		await next.updateNetwork(true);
+		await next.handlers.offline_sync();
+		expect(flushOutbox).toHaveBeenCalledOnce();
+		await facade.switchAccount(null);
+	});
+
+	it.each(["readMail", "flushOutbox"] as const)("sweeps on %s revocation", async (work) => {
+		const f = await fixture();
+		f[work].mockResolvedValueOnce("revoked");
+		f.session.putNote(note);
+		await f.session.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(f.wipe.mock.calls).toEqual([[7]]);
+		expect(f.purgeAccount.mock.calls).toEqual([["7"]]);
+		expect(() => f.session.handlers.offline_mail_peek()).toThrow(/revoked/);
+		if (work === "flushOutbox") expect(f.readMail).not.toHaveBeenCalled();
+	});
+
+	it.each(["purgeAccount", "wipeAccount", "handoff.revoke"])(
+		"reports background %s failure once and keeps the account fenced even if reporting throws",
+		async (source) => {
+			const onPurgeError = vi.fn(() => {
+				throw new Error("Observer failed");
+			});
+			const f = await fixture({ onPurgeError });
+			let failedOpen: Promise<void> | undefined;
+			if (source === "purgeAccount") {
+				f.purgeAccount.mockRejectedValueOnce(new Error(privateText));
+			} else if (source === "wipeAccount") {
+				f.wipe.mockImplementationOnce(() => {
+					throw new Error(privateText);
+				});
+			} else {
+				const handoff = editor();
+				handoff.wipeTemp.mockRejectedValueOnce(new Error(privateText));
+				f.office.mockReturnValueOnce(handoff.deps);
+				const open = f.session.handlers.offline_office_open(1, 2, "libreoffice");
+				failedOpen = expect(open).rejects.toThrow(/^Offline Office operation failed$/);
+				await handoff.editing;
+			}
+			f.readMail.mockResolvedValueOnce("revoked");
+			await f.session.updateNetwork(true);
+			await vi.advanceTimersByTimeAsync(0);
+			await failedOpen;
+			expect(onPurgeError.mock.calls).toEqual([["7"]]);
+			expect(() => f.session.handlers.offline_mail_peek()).toThrow(/revoked/);
+			await f.facade.revokeAccount("7");
+			expect(f.wipe.mock.calls).toEqual([[7], [7]]);
+			expect(await f.facade.switchAccount("8")).not.toBeNull();
+		},
+	);
+
+	it("joins every editor wipe even after a synchronous failure", async () => {
+		const { facade, session, office, wipe, purgeAccount } = await fixture();
+		const first = editor();
+		const last = editor();
+		const slow = gate();
+		first.wipeTemp.mockImplementationOnce(() => {
+			throw new Error(privateText);
+		});
+		last.wipeTemp.mockReturnValueOnce(slow.promise);
+		office.mockReturnValueOnce(first.deps).mockReturnValueOnce(last.deps);
+		const open = session.handlers.offline_office_open;
+		const failed = expect(open(1, 2, "libreoffice")).rejects.toThrow(
+			/^Offline Office operation failed$/,
+		);
+		const revoked = open(1, 3, "libreoffice");
+		await Promise.all([first.editing, last.editing]);
+		const settled = vi.fn();
+		const changed = facade.switchAccount("8").finally(settled);
+		await failed;
+		expect(first.unlock).toHaveBeenCalledOnce();
+		expect(last.wipeTemp).toHaveBeenCalledOnce();
+		expect(settled).not.toHaveBeenCalled();
+		slow.release();
+		await expect(changed).rejects.toThrow(/^Offline account transition failed$/);
+		expect(await revoked).toBe("Revoked");
+		expect(last.unlock).toHaveBeenCalledOnce();
+		expect(wipe).toHaveBeenCalledWith(7);
+		expect(purgeAccount).toHaveBeenCalledWith("7");
+		expect(await facade.switchAccount("8")).not.toBeNull();
+		expect(first.wipeTemp).toHaveBeenCalledTimes(2);
+		expect(first.unlock).toHaveBeenCalledOnce();
+		expect(last.wipeTemp).toHaveBeenCalledOnce();
+	});
+
+	it("keeps admission closed after storage errors and retries a sanitized purge", async () => {
+		const { session, facade, wipe, purgeAccount, notes } = await fixture();
+		const open = vi.spyOn(notes, "openAccount");
+		wipe.mockImplementationOnce(() => {
+			throw new Error(privateText);
+		});
+		purgeAccount.mockRejectedValueOnce(new Error(privateText));
+		await expect(facade.switchAccount("8")).rejects.toMatchObject({
+			message: "Offline account transition failed",
+			stack: undefined,
+		});
+		expect(open).not.toHaveBeenCalled();
+		expect(() => session.handlers.offline_note_get("page")).toThrow(/revoked/);
+		await facade.revokeAccount("7");
+		expect(wipe.mock.calls).toEqual([[7], [7]]);
+		expect(purgeAccount.mock.calls).toEqual([["7"], ["7"]]);
+		expect(await facade.switchAccount("8")).not.toBeNull();
+	});
+
+	it("requires main to enable Office and emits only the Drive conflict projection", async () => {
+		const disabled = await fixture({ office: undefined });
+		const open = disabled.session.handlers.offline_office_open;
+		await expect(open(1, 2, "libreoffice")).rejects.toThrow(/^Invalid offline Office request$/);
+		await disabled.facade.switchAccount(null);
+		const { session, office } = await fixture();
+		const send = vi.fn<OfflineStatusSender>();
+		session.subscribe(send);
+		office.mockReturnValueOnce({ ...editor().deps, lock: async () => ({ status: "held" }) });
+		expect(await session.handlers.offline_office_open(1, 2, "libreoffice")).toBe("Conflict");
+		expect(send.mock.calls).toEqual([
+			["offline_status", { app: "drive", status: "conflict", toast: "danger" }],
+		]);
+	});
+
+	it("rejects untrusted inputs and never forwards arbitrary adapter diagnostics", async () => {
+		const { session, office } = await fixture();
+		const { offline_mail_enqueue: enqueue, offline_office_open: open } = session.handlers;
+		expect(() => enqueue(privateText, privateText)).toThrow(/^Offline operation failed$/);
+		const foreign = { ...note, accountId: 8 };
+		expect(() => session.putNote(foreign)).toThrow(/^Offline operation failed$/);
+		await expect(open(1, -1, "libreoffice")).rejects.toThrow(/^Invalid offline Office request$/);
+		await expect(open(1, 2, privateText)).rejects.toThrow(/Invalid/);
+		expect(office).not.toHaveBeenCalled();
+		office.mockImplementation(() => {
+			throw new Error(privateText);
+		});
+		await expect(open(1, 2, "libreoffice")).rejects.toMatchObject({
+			message: "Offline Office operation failed",
+			stack: undefined,
+		});
+		expect(office.mock.calls).toEqual([["7", 1, 2, "libreoffice"]]);
+	});
+});

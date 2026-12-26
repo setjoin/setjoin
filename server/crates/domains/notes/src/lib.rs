@@ -20,6 +20,7 @@ pub mod outlook_import;
 pub mod page_merge;
 #[cfg(test)]
 mod proptest_test;
+pub mod quick_capture_parser;
 pub mod recovery;
 pub mod sharing;
 pub mod sql;

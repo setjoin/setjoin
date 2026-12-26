@@ -147,6 +147,7 @@ pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
 pub mod mail_merge;
+pub mod mail_merge_eval;
 mod model;
 mod package;
 pub mod pagination;

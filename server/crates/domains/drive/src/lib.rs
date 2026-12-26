@@ -1,6 +1,7 @@
 //! F14 Drive and sharing. Identity is always the sealed verified principal.
 #![forbid(unsafe_code)]
 pub mod core;
+pub mod git_merge_trees;
 pub mod git_pack_index;
 pub mod git_smart_http;
 pub mod git_version_graph;

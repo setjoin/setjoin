@@ -5,6 +5,7 @@ pub mod channels;
 pub mod members;
 pub mod offline_sync;
 pub mod sql;
+pub mod thread_summary;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

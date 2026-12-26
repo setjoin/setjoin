@@ -72,6 +72,15 @@ describe("NotesOfflineCache", () => {
 		expect(second.get("' OR 1=1 --")).toBeNull();
 	});
 
+	it("rejects non-object pages before checking account tags", () => {
+		const account = cache.openAccount(1);
+		for (const input of [null, undefined, "note", 1, false, () => {}]) {
+			expect(() => account.put(input as unknown as CachedNote)).toThrow(
+				new TypeError("Invalid offline note"),
+			);
+		}
+	});
+
 	it("rejects a foreign account tag even when the page ID is valid", () => {
 		const account = cache.openAccount(1);
 		const foreign = { ...page(), accountId: 2 };

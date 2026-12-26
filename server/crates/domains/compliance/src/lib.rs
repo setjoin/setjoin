@@ -1,6 +1,7 @@
 //! Compliance (F04), foundation dependencies only. See DOX.md.
 #![forbid(unsafe_code)]
 pub mod audit;
+pub mod auto_expand_archive;
 pub mod chat;
 pub mod chat_export;
 pub mod content;
