@@ -18,8 +18,8 @@
 		unavailable: 'Archive checks are unavailable.',
 		passed: 'Archive passed the checks.',
 		blocked: 'Archive blocked.',
-		overLimit: 'Archive blocked. The uncompressed size exceeds the limit.',
-		unsafe: 'Archive blocked. Review the symbolic links and paths before trying again.',
+		overLimit: 'The uncompressed size exceeds the limit.',
+		unsafe: 'Review the symbolic links and paths before trying again.',
 		entryCount: 'Entries',
 		uncompressedBytes: 'Uncompressed size (bytes)',
 		maxUncompressedBytes: 'Size limit (bytes)',
@@ -36,8 +36,8 @@
 			unavailable: '暂时无法获取归档预检结果。',
 			passed: '归档已通过预检。',
 			blocked: '归档已被拦截。',
-			overLimit: '归档已被拦截。解压后大小超出限制。',
-			unsafe: '归档已被拦截。请您检查符号链接和路径后重试。',
+			overLimit: '解压后大小超出限制。',
+			unsafe: '请您检查符号链接和路径后重试。',
 			entryCount: '条目数',
 			uncompressedBytes: '解压后大小（字节）',
 			maxUncompressedBytes: '大小上限（字节）',
@@ -52,8 +52,8 @@
 			unavailable: 'Die Prüfergebnisse sind nicht verfügbar.',
 			passed: 'Das Archiv hat die Vorprüfung bestanden.',
 			blocked: 'Archiv blockiert.',
-			overLimit: 'Archiv blockiert. Die entpackte Größe überschreitet den Grenzwert.',
-			unsafe: 'Archiv blockiert. Prüfen Sie die symbolischen Links und Pfade vor dem nächsten Versuch.',
+			overLimit: 'Die entpackte Größe überschreitet den Grenzwert.',
+			unsafe: 'Prüfen Sie die symbolischen Links und Pfade vor dem nächsten Versuch.',
 			entryCount: 'Einträge',
 			uncompressedBytes: 'Entpackte Größe (Byte)',
 			maxUncompressedBytes: 'Größenlimit (Byte)',
@@ -69,7 +69,8 @@
 		'blockedSymlinks', 'blockedTraversals'] as const;
 
 	function project(status: DriveGitArchiveStatus | null) {
-		if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+		if (!status || typeof status !== 'object' || Array.isArray(status)
+			|| !Object.hasOwn(status, 'decision') || metrics.some(key => !Object.hasOwn(status, key))) return null;
 		const { decision, entryCount, uncompressedBytes, maxUncompressedBytes,
 			blockedSymlinks, blockedTraversals } = status;
 		const counts = { entryCount, uncompressedBytes, maxUncompressedBytes, blockedSymlinks, blockedTraversals };
@@ -82,8 +83,7 @@
 		const overLimit = uncompressedBytes > maxUncompressedBytes;
 		const unsafe = blockedSymlinks > 0 || blockedTraversals > 0;
 		if (decision === 'passed' && (overLimit || unsafe)) return null;
-		const message = overLimit ? 'overLimit' : unsafe ? 'unsafe' : decision;
-		return { counts, decision, message } as const;
+		return { counts, decision, overLimit, unsafe } as const;
 	}
 </script>
 
@@ -99,11 +99,16 @@
 
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
-	const number = $derived(new Intl.NumberFormat($locale, { signDisplay: 'never' }));
+	const number = $derived(new Intl.NumberFormat($locale));
 	const report = $derived(project(status));
+	const message = $derived(report ? [
+		text[report.decision],
+		report.overLimit && text.overLimit,
+		report.unsafe && text.unsafe
+	].filter(Boolean).join($locale === 'zh' ? '' : ' ') : text.unavailable);
 
 	function formatCount(value: number) {
-		return number.format(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+		return number.format(value || 0).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 	}
 
 	// Each report and callback pair owns its feedback, including late completions.
@@ -136,15 +141,16 @@
 	<header bind:this={header}>
 		<h2 bind:this={heading} tabindex="-1" id="{uid}-title">{text.title}</h2>
 		{#if refresh}
-			<Button variant="secondary" aria-disabled={refresh.state === 'pending'} onclick={() => void reload()}>
+			<Button variant="secondary" aria-describedby="{uid}-status" aria-busy={refresh.state === 'pending'}
+				aria-disabled={refresh.state === 'pending'} onclick={() => void reload()}>
 				{#snippet icon()}<Icon name="RefreshCw" size={16} strokeWidth={1.75} aria-hidden={true} />{/snippet}
 				{text.refresh}
 			</Button>
 		{/if}
 	</header>
-	<p role="status" aria-atomic="true">
+	<p id="{uid}-status" role="status" aria-atomic="true">
 		<span class="archive-dot" data-decision={report?.decision} aria-hidden="true"></span>
-		{report ? text[report.message] : text.unavailable}
+		{message}
 		{#if refresh?.state}
 			<span class="archive-feedback">{text[refresh.state]}</span>
 		{/if}
@@ -164,6 +170,8 @@
 <style>
 	.git-archive {
 		display: grid;
+		min-width: 0;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-3);
 		padding: var(--space-4);
 		border: 1px solid var(--border-default);
@@ -234,13 +242,17 @@
 		padding-block: var(--space-1);
 		white-space: normal;
 		overflow-wrap: anywhere;
+		border-color: var(--border-hover);
+	}
+	.git-archive :global(button.sj-btn:hover:not([aria-disabled='true'])) {
+		border-color: var(--border-active);
 	}
 	.git-archive :global(button.sj-btn[aria-disabled='true']),
 	.git-archive :global(button.sj-btn[aria-disabled='true']:hover),
 	.git-archive :global(button.sj-btn[aria-disabled='true']:active) {
-		background: var(--surface-card);
-		color: var(--text-caption);
-		border-color: var(--border-default);
+		background: var(--surface-disabled);
+		color: var(--text-secondary);
+		border-color: var(--border-disabled);
 		cursor: not-allowed;
 	}
 
@@ -268,6 +280,9 @@
 		}
 		.archive-dot {
 			border: 1px solid CanvasText;
+		}
+		.git-archive :global(button.sj-btn:hover:not([aria-disabled='true'])) {
+			border-color: Highlight;
 		}
 		.git-archive :global(button.sj-btn[aria-disabled='true']),
 		.git-archive :global(button.sj-btn[aria-disabled='true']:hover),
