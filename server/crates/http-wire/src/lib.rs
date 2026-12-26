@@ -26,6 +26,7 @@ pub mod mapi_nspi;
 pub mod mapi_rop;
 pub mod mapi_rop_codec;
 pub mod oab_binpatch;
+pub mod oab_manifest_verifier;
 #[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;
