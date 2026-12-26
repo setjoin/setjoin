@@ -1,0 +1,138 @@
+<svelte:options runes={true} />
+
+<script lang="ts" module>
+	import type { ComponentProps } from 'svelte';
+	import MeetOfficeDeckPresenter from '$lib/components/meet/MeetOfficeDeckPresenter.svelte';
+	import MeetRecordingCueTimeline from '$lib/components/meet/MeetRecordingCueTimeline.svelte';
+	import type { AuthUser } from '$lib/stores/auth';
+
+	export const MEET_RECORDINGS = Symbol('meet-recordings');
+
+	export interface RecordingView {
+		recordingId: number;
+		deck: ComponentProps<typeof MeetOfficeDeckPresenter>;
+		timeline: ComponentProps<typeof MeetRecordingCueTimeline>;
+	}
+
+	// The meeting host supplies an authorized pair, publishes null on disconnect
+	// or revocation, and stops the subscription when the route aborts it.
+	export type MeetRecordingsHost = (
+		owner: { user: AuthUser; authGeneration: number; discoveryRevision: number },
+		signal: AbortSignal,
+		publish: (view: RecordingView | null) => void
+	) => void;
+</script>
+
+<script lang="ts">
+	import { getContext, untrack } from 'svelte';
+	import { EmptyState } from '$lib/components/ui';
+	import { locale } from '$lib/i18n';
+	import { authGeneration, user } from '$lib/stores/auth';
+	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
+
+	const copy = $derived({
+		en: {
+			title: 'Meet recordings', checking: 'Checking access…',
+			unavailable: 'Recordings unavailable',
+			detail: 'The timeline is available when a live presentation and its recording are connected.',
+			back: 'Back to Meet'
+		},
+		zh: {
+			title: '会议录制', checking: '正在检查访问权限…',
+			unavailable: '录制暂不可用',
+			detail: '连接到正在进行的演示及其录制后，即可查看时间轴。',
+			back: '返回会议'
+		},
+		de: {
+			title: 'Meet-Aufnahmen', checking: 'Zugriff wird geprüft…',
+			unavailable: 'Aufnahmen nicht verfügbar',
+			detail: 'Die Zeitleiste erscheint, sobald die laufende Präsentation und ihre Aufnahme verbunden sind.',
+			back: 'Zurück zu Meet'
+		}
+	}[$locale]);
+
+	const host = getContext<MeetRecordingsHost | undefined>(MEET_RECORDINGS);
+	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('meet'));
+	const owner = $derived(allowed && $user
+		? { user: $user, authGeneration: $authGeneration, discoveryRevision: $discoveryRevision }
+		: null);
+	let view = $state.raw<RecordingView | null>(null);
+
+	$effect.pre(() => {
+		const scope = owner;
+		if (!scope || !host) return;
+		const controller = new AbortController();
+		const { signal } = controller;
+		try {
+			untrack(() => host(scope, signal, (next) => {
+				if (!signal.aborted && owner === scope) view = next;
+			}));
+		} catch {
+			controller.abort();
+			view = null;
+		}
+		return () => {
+			controller.abort();
+			view = null;
+		};
+	});
+
+	const active = $derived.by(() => {
+		if (!owner || !view || view.deck?.revoked || !view.deck?.presentation?.enabled) return null;
+		const status = view.deck.presentation.checkpoint?.status;
+		if (status !== 'ACTIVE' && status !== 'DEGRADED') return null;
+		const player = view.timeline;
+		if (!Number.isSafeInteger(view.recordingId) || view.recordingId <= 0 ||
+			!player || !Number.isSafeInteger(player.durationUs) || player.durationUs <= 0 ||
+			!Number.isSafeInteger(player.currentUs) || player.currentUs < 0 || player.currentUs > player.durationUs ||
+			!Array.isArray(player.cues) || typeof player.onSeek !== 'function') return null;
+		return view;
+	});
+</script>
+
+<h1 class="sr-only">{copy.title}</h1>
+<div class="recordings">
+	{#if active}
+		{#key owner}
+			{#key active.recordingId}
+				<MeetOfficeDeckPresenter {...active.deck} />
+				<MeetRecordingCueTimeline {...active.timeline} />
+			{/key}
+		{/key}
+	{:else}
+		<div role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+			<EmptyState icon="Video" title={$sessionResolved ? copy.unavailable : copy.checking}
+				description={allowed ? copy.detail : undefined} />
+		</div>
+	{/if}
+	{#if allowed}
+		<a href="/meet">{copy.back}</a>
+	{/if}
+</div>
+
+<style>
+	.recordings {
+		height: 100%;
+		min-width: 0;
+		overflow: auto;
+		padding: var(--space-4);
+		overflow-wrap: anywhere;
+		color: var(--text-primary);
+	}
+	a {
+		display: inline-flex;
+		align-items: center;
+		margin-block-start: var(--space-2);
+		min-height: var(--touch-target-min);
+		font-size: var(--text-sm);
+	}
+	a:focus-visible {
+		outline: 2px solid var(--accent);
+		outline-offset: 2px;
+	}
+
+	@media (forced-colors: active) {
+		a:focus-visible { outline-color: Highlight; }
+	}
+</style>
