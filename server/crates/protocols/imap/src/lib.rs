@@ -16,6 +16,7 @@ mod idle;
 pub mod idle_notify;
 mod messages;
 pub mod multiappend_batch_plan;
+pub mod metadata_annot_guard;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_plan;
