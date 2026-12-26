@@ -124,6 +124,7 @@
 #![forbid(unsafe_code)]
 
 mod error;
+pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
 pub mod mail_merge;

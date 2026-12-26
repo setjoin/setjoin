@@ -575,6 +575,61 @@ against those digests. `tests/mail_merge_b11.rs` uses synthetic batches.
 Native Word comparison, isolated approval service and B12 delivery remain
 unverified. This slice sends no mail.
 
+## Document exchange (B16 / #1027)
+
+`exchange::plan(&bytes)` inspects the supplied slice in memory. Show
+`Plan::preview()` and `Preview::policy(choice)` before calling
+`Plan::execute(choice)`. The plan borrows that exact source. There is no
+caller-supplied filename, replacement input or policy override. The preview
+reports font, field and content-control fidelity plus a set of independent
+protection, signature, active-content and unsupported-structure findings.
+Unknown means the payload is opaque. NotDetected is limited to the markers
+this reader recognizes.
+
+| Source | Import and convert-to-copy policy |
+| --- | --- |
+| Editable B01 DOCX with no findings | Import an editable model or return an independent byte-identical DOCX, including font definitions. |
+| Supported RTF 1 or ODT | Import or generate a plain-text DOCX. Formatting, font choices, styles and metadata are lost. |
+| Binary Word CFB | Preserve only. The reader recognizes ASCII and UTF-16LE stream markers including WordDocument, EncryptionInfo, EncryptedPackage and DRMEncryptedDataSpace. It does not traverse allocation tables or recover binary text. |
+| DOCM, protected, signed, encrypted, IRM, active or unsupported content | Refuse both operations. Fields and SDTs also require the original. |
+
+`PreserveOriginal` always returns the exact borrowed bytes of a planned
+input. Treat them as potentially active. A refusal returns a receipt and
+`Output::Refused` without an artifact. Unknown, malformed or over-budget
+inputs may fail planning with `ExchangeError`. No code opens a native
+application, extracts files, fetches templates, executes VBA, ActiveX, scripts
+or DDE, evaluates fields, decrypts data or validates signatures. Detection is
+conservative, including disabled editing restriction markers. It provides
+neither a malware verdict nor a determination of access rights.
+
+The RTF subset accepts ASCII syntax, basic formatting controls, font tables,
+escaped delimiters, paragraphs, tabs, line breaks and printable single-unit
+Unicode escapes with one question-mark fallback. ODT requires the text
+mimetype and standard office/text namespaces. The text body supports direct
+paragraphs and headings, spans, explicit spaces, tabs and line breaks.
+Generated packages use fresh XML and three stored ZIP entries dated
+2024-06-15. Import returns an independent editable `Document`.
+
+Receipts include the request, applied policy, full preview, original SHA-256
+and a content-addressed `sha256:<hex>` original ID. Store the receipt with
+the exported copy and retain its original separately. Only a successful
+conversion has a copy digest. `exchange::verify_copy` repeats the deterministic
+export and compares the complete receipt and payload. It checks consistency,
+without authenticating a publisher or storing a lookup record.
+
+The default 32 MiB input, 512 entries and 64 MiB total declared ZIP limits
+apply. Inspected entries must match their bounded declared sizes. XML parts
+are limited to 8 MiB, 100,000 nodes and depth 64 with DTDs disabled and
+conservative namespace and attribute budgets. RTF has a 256 KiB input limit
+and depth 64. Text conversion allows at most 256 KiB of decoded text,
+4,096 paragraphs and 8,192 tabs or breaks.
+
+`tests/b16_exchange.rs` covers synthetic classifications, independent reopen
+and edit, deterministic receipts, tampering, combined risks and limits.
+`src/proptest_test.rs` exercises arbitrary and mutated inputs. Native Word
+LTSC 2024 reopen, fidelity, signatures, protection and remote-licence
+comparisons remain pending. This library adds no rollout or runtime wiring.
+
 ## Verification
 
 ```text
