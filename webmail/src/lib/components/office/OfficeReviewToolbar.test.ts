@@ -197,10 +197,10 @@ describe('OfficeReviewToolbar', () => {
 		expect(onReview).toHaveBeenCalledExactlyOnceWith({ type: 'audit' });
 	});
 
-	it.each([{ disabled: true }, { onReview: undefined }, { readOnly: true }])(
-		'discards completed and pending decisions when access changes to %o', async (change) => {
+	it.each([{ disabled: true }, { onReview: undefined }, { readOnly: true }, { error: true }])(
+		'discards completed and pending decisions when review state changes to %o', async (change) => {
 			const { onReview, rerender } = setup();
-			const restore = { disabled: false, readOnly: false, onReview };
+			const restore = { disabled: false, readOnly: false, error: false, onReview };
 			await fireEvent.click(button('Accept change'));
 			expect(status()).toHaveTextContent('Change accepted.');
 			await rerender(change);

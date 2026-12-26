@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick, type ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { registerEscapeLayer } from '$lib/actions/focusTrap';
 import { setLocale } from '$lib/i18n';
 import MeetRecordingCueTimeline, { type RecordingCue } from './MeetRecordingCueTimeline.svelte';
 
@@ -91,11 +92,25 @@ describe('Meet recording cue timeline', () => {
 		expect(slider).toHaveFocus();
 	});
 
-	it('cancels a preview on Escape or blur and leaves other shortcuts alone', async () => {
+	it('consumes Escape only while cancelling a preview inside an overlay', async () => {
 		const { slider, onSeek } = setup();
-		await fireEvent.keyDown(slider, { key: 'End' });
-		await fireEvent.keyDown(slider, { key: 'Escape' });
-		expect(slider).toHaveValue('3000000');
+		const close = vi.fn();
+		const unregister = registerEscapeLayer(close);
+		try {
+			await fireEvent.keyDown(slider, { key: 'End' });
+			expect(await fireEvent.keyDown(slider, { key: 'Escape' })).toBe(false);
+			expect(slider).toHaveValue('3000000');
+			expect(onSeek).not.toHaveBeenCalled();
+			expect(close).not.toHaveBeenCalled();
+			await fireEvent.keyDown(slider, { key: 'Escape' });
+			expect(close).toHaveBeenCalledOnce();
+		} finally {
+			unregister();
+		}
+	});
+
+	it('cancels a preview on blur and leaves other shortcuts alone', async () => {
+		const { slider, onSeek } = setup();
 		await fireEvent.keyDown(slider, { key: 'Home' });
 		await fireEvent.blur(slider);
 		expect(await fireEvent.keyDown(slider, { key: 'Tab' })).toBe(true);
@@ -153,6 +168,14 @@ describe('Meet recording cue timeline', () => {
 		expect(button(/<em>First<\/em>/)).not.toHaveAttribute('aria-current');
 		expect(container.querySelector('em')).toBeNull();
 		expect(button(/Second/)).toHaveAttribute('aria-current', 'time');
+	});
+
+	it('isolates the label from the time and kind and removes bidi controls from every cue description', () => {
+		const { container, slider } = setup({ cues: [{ ...cues[2], label: '\u202eتقرير\u202c \u20662026\u2069' }] });
+		const marker = button(/00:02 Slide تقرير 2026/);
+		expect(marker.querySelector('bdi[dir="auto"]')?.textContent).toBe('تقرير 2026');
+		expect(slider).toHaveAttribute('aria-valuetext', '00:03 of 00:20, Slide تقرير 2026');
+		expect(container.querySelector('datalist option')?.textContent).toBe('Slide تقرير 2026');
 	});
 
 	it('keeps long recordings seekable without cues', async () => {

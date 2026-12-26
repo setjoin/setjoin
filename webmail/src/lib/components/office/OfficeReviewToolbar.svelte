@@ -101,9 +101,9 @@
 	const blocked = $derived(working || unavailable || error);
 	const failure = $derived(error ? labels.error : feedback === 'failed' ? labels.failed : '');
 
-	// Retire pending requests and their feedback when the editor or review access changes.
+	// Retire pending requests and their feedback when the review fails or access changes.
 	$effect.pre(() => {
-		if (operation && (unavailable || operation.family !== family || operation.readOnly !== readOnly)) {
+		if (operation && (error || unavailable || operation.family !== family || operation.readOnly !== readOnly)) {
 			operation = null;
 		}
 	});

@@ -106,7 +106,7 @@
 	}[$locale]);
 
 	function leafName(name: string): string {
-		return name.split(/[\\/]/).pop()?.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '') || '—';
+		return name.split(/[\\/]/).pop()?.replace(/[\p{Cc}\p{Bidi_Control}]/gu, '').trim() || '—';
 	}
 
 	// Replacing the conflict also refocuses the dialog if its focused action disappears.
@@ -232,5 +232,14 @@
 	.actions :global(button[aria-disabled='true']) {
 		cursor: progress;
 		opacity: 0.5;
+	}
+
+	@media (forced-colors: active) {
+		.actions :global(button.sj-btn--primary[aria-disabled='true']) {
+			opacity: 1;
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+		}
 	}
 </style>

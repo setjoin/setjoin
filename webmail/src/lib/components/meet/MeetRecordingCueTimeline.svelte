@@ -73,6 +73,7 @@
 	// Keep simultaneous markers in source order. A chapter never replaces the active Office cue.
 	const markers = $derived(cues
 		.filter(({ atUs }) => duration > 0 && Number.isSafeInteger(atUs) && atUs >= 0 && atUs <= duration)
+		.map(cue => ({ ...cue, label: cue.label.replace(/\p{Bidi_Control}/gu, '').trim() }))
 		.sort((a, b) => a.atUs - b.atUs));
 	const chapters = $derived(markers.filter((cue) => cue.kind === 'chapter'));
 	const office = $derived(markers.filter((cue) => cue.kind !== 'chapter'));
@@ -106,6 +107,7 @@
 			case 'Enter': seek(position); break;
 			case 'Escape':
 				if (preview === null) return;
+				event.stopPropagation();
 				preview = null;
 				break;
 			default: return;
@@ -124,7 +126,7 @@
 						<Button variant="ghost" aria-current={index === activeIndex ? 'time' : undefined}
 							onclick={() => seek(cue.atUs)}>
 							<span class="time">{timestamp(cue.atUs)}</span>
-							<span>{cueName(cue)}</span>
+							<span>{copy[cue.kind]} <bdi dir="auto">{cue.label}</bdi></span>
 						</Button>
 					</li>
 				{/each}
@@ -206,7 +208,7 @@
 		padding: 0;
 	}
 	li { max-width: 100%; }
-	li :global(button) {
+	.track :global(button) {
 		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;

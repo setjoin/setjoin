@@ -44,13 +44,18 @@ describe('DriveSyncConflictDialog', () => {
 
 	it('isolates each leaf name as text without parent paths or direction overrides', () => {
 		const { container } = setup({
-			fileName: 'private-folder\\\u202eتقرير<img>.txt',
-			copyName: 'hidden-folder/报告 (2).txt'
+			fileName: 'private-folder\\\u202e  تقرير<img>.txt  ',
+			copyName: 'hidden-folder/  报告 (2).txt  '
 		});
 		const names = container.querySelectorAll('bdi[dir="auto"]');
 		expect(Array.from(names, node => node.textContent)).toEqual(['تقرير<img>.txt', '报告 (2).txt']);
 		expect(container.querySelector('img')).toBeNull();
 		expect(container.innerHTML).not.toMatch(/private-folder|hidden-folder|\u202e/);
+	});
+
+	it('uses the fallback when only whitespace remains after cleaning a leaf name', () => {
+		const { container } = setup({ fileName: 'folder/ \u202e \t ' });
+		expect(container.querySelector('bdi')?.textContent).toBe('—');
 	});
 
 	it('traps Tab in both directions and restores the trigger after Escape', async () => {

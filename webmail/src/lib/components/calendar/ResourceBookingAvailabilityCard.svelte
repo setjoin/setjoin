@@ -70,6 +70,9 @@
 		declined: t('calendar.roster.declined')
 	});
 	const warning = $derived.by(() => {
+		if (resource.minimumLeadMinutes === 0) {
+			return label('This start time is in the past.', '开始时间已过。', 'Die Startzeit liegt in der Vergangenheit.');
+		}
 		const minutes = formatNumber(resource.minimumLeadMinutes);
 		return label(
 			`Short notice. Book at least ${minutes} min in advance.`,
