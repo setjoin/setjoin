@@ -4,7 +4,7 @@
 	import { getAbortSignal } from 'svelte';
 	import ExchangeMobileDeviceAbqPanel from '$lib/components/mail/ExchangeMobileDeviceAbqPanel.svelte';
 	import { Card, ListSkeleton } from '$lib/components/ui';
-	import { locale, t } from '$lib/i18n';
+	import { locale, t, type Locale } from '$lib/i18n';
 	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { authGeneration, user } from '$lib/stores/auth';
 	import { discoveryRevision, effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
@@ -22,7 +22,7 @@
 			title: 'Mobilgeräte',
 			denied: 'Sie können mit diesem Konto keine Mobilgeräte anzeigen.'
 		}
-	};
+	} satisfies Record<Locale, { title: string; denied: string }>;
 	const text = $derived(copy[$locale]);
 	const allowed = $derived($sessionResolved && $user?.accountType === 'member'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('mail'));

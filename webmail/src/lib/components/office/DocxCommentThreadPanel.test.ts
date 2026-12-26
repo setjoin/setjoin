@@ -103,7 +103,17 @@ describe('DocxCommentThreadPanel', () => {
 		expect(screen.queryByText(thread.body)).toBeNull();
 	});
 
+	it('preserves a valid leap day with fractional seconds', () => {
+		const leapDay = '2024-02-29T23:59:59.123456789Z';
+		setup([{ ...resolved, timestampUtc: leapDay }]);
+		expect(screen.getByText('2024-02-29 23:59 UTC')).toHaveAttribute('datetime', leapDay);
+	});
+
 	it.each([
+		['February 30', [{ ...resolved, timestampUtc: '2024-02-30T09:12:00Z' }]],
+		['non-leap day in a reply', [{ ...thread, replies: [{ ...reply, timestampUtc: '2026-02-29T09:12:00.1Z' }] }]],
+		['April 31', [{ ...resolved, timestampUtc: '2026-04-31T09:12:00Z' }]],
+		['midnight rollover', [{ ...resolved, timestampUtc: '2026-10-05T24:00:00Z' }]],
 		['duplicate root', [thread, thread]],
 		['duplicate reply', [{ ...thread, replies: [reply, reply] }]],
 		['root colliding with a reply', [thread, { ...resolved, id: 7 }]],
