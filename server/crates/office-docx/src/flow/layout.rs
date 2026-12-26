@@ -396,12 +396,14 @@ impl<'a> Composer<'a> {
                 if self.y >= below || self.y + height <= r.y_twips - dt {
                     continue;
                 }
-                let (x1, x2) = outline_band(
+                let Some((x1, x2)) = outline_band(
                     a,
                     *r,
                     self.y - db,
                     self.y.saturating_add(height).saturating_add(dt),
-                );
+                ) else {
+                    continue;
+                };
                 let l = x1.saturating_sub(dl);
                 let h = x2.saturating_add(dr);
                 if a.wrap == Wrap::TopAndBottom {
@@ -502,9 +504,9 @@ pub(super) struct Measured<'a> {
 }
 
 /// Intersect tight outline edges with the vertical strip occupied by the line.
-fn outline_band(a: &Anchor, r: Rect, top: i32, end: i32) -> (i32, i32) {
+fn outline_band(a: &Anchor, r: Rect, top: i32, end: i32) -> Option<(i32, i32)> {
     if a.wrap != Wrap::Tight || a.polygon.is_empty() {
-        return (r.x_twips, right(r));
+        return Some((r.x_twips, right(r)));
     }
     let rel = |y: i32| {
         ((i64::from(y) - i64::from(r.y_twips)) * 21600 / i64::from(r.height_twips)).clamp(0, 21600)
@@ -526,9 +528,12 @@ fn outline_band(a: &Anchor, r: Rect, top: i32, end: i32) -> (i32, i32) {
             max = max.max(at);
         }
     }
+    if left > max {
+        return None;
+    }
     let project =
         |x: i64| r.x_twips + (x.clamp(0, 21600) * i64::from(r.width_twips) / 21600) as i32;
-    (project(left), project(max))
+    Some((project(left), project(max)))
 }
 
 pub(super) fn line_range(

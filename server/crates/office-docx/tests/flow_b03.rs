@@ -383,6 +383,25 @@ fn grid_edits_reject_data_loss_and_promote_restart() {
 }
 
 #[test]
+fn tight_wrap_leaves_full_width_below_a_partial_height_polygon() {
+    let wrap = r#"<wp:wrapTight wrapText="bothSides"><wp:wrapPolygon edited="1">
+        <wp:start x="0" y="0"/><wp:lineTo x="21600" y="0"/>
+        <wp:lineTo x="21600" y="10000"/><wp:lineTo x="0" y="10000"/>
+        <wp:lineTo x="0" y="0"/></wp:wrapPolygon></wp:wrapTight>"#;
+    // At 10 pt each A is 100 twips wide and each line is 200 twips high.
+    let body = paragraph(wrap, &"A".repeat(36))
+        .replace("<w:r>", r#"<w:r><w:rPr><w:sz w:val="20"/></w:rPr>"#);
+    let mut d = fixture(&body);
+    d.set_anchor_offset(7, 600 * 635, 0).expect("inset image");
+    let l = layout(&d, 4);
+    let text = lines(&l.pages[0]);
+    assert_eq!(text[0].rect.x_twips, 1300);
+    assert_eq!(text[1].rect.x_twips, l.body.x_twips);
+    assert_eq!(text[1].rect.width_twips, l.body.width_twips);
+    assert_eq!(text.len(), 2);
+}
+
+#[test]
 fn wrap_modes_reserve_dynamic_width_and_keep_layer_and_outline() {
     let words = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijABCDEFGHIJKLMNO";
     let mut d = fixture(&paragraph(SQUARE, words));
