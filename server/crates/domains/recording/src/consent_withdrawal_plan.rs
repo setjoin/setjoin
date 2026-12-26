@@ -98,6 +98,9 @@ pub fn plan_consent_withdrawal(
     let hold = snapshot.hold;
     let rows = snapshot.segments;
 
+    let manifest =
+        build_segment_manifest(recording, authority, media, authorize).map_err(PlanError::Media)?;
+
     // Withdrawal never schedules retention expiry. Reuse the same roster,
     // hold and timeline validation, including for held and silent recordings.
     let retention = plan_transcript_retention(
@@ -109,8 +112,6 @@ pub fn plan_consent_withdrawal(
         now_secs,
     )
     .map_err(PlanError::Transcript)?;
-    let manifest =
-        build_segment_manifest(recording, authority, media, authorize).map_err(PlanError::Media)?;
     if manifest.legal_hold_pinned() != (hold == LegalHold::Active) {
         return Err(PlanError::HoldMismatch);
     }
@@ -441,6 +442,27 @@ mod tests {
         };
         assert!(!plan(snapshot(Clear, &roster, &rows), &[changed])?.verify_receipt(&receipt));
         Ok(())
+    }
+
+    #[test]
+    fn denies_unauthorized_caller_before_validating_transcript_hold() {
+        let current = fence(Clear);
+        let mut checked_recording = None;
+        let result = plan_consent_withdrawal(
+            snapshot(Unknown, &[participant(1, Withdrawn)], &[]),
+            60,
+            &[part(7, 0, 40)],
+            current.authority,
+            |recording| {
+                checked_recording = Some(recording);
+                None
+            },
+        );
+        assert_eq!(
+            result.err(),
+            Some(PlanError::Media(ManifestError::Unauthorized))
+        );
+        assert_eq!(checked_recording, Some(current.recording));
     }
 
     #[test]
