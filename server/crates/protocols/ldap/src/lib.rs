@@ -34,6 +34,7 @@ pub mod sort_key_allowlist;
 mod tls;
 pub mod vlv_cursor_cap;
 pub mod vlv_sort_plan;
+pub mod vlv_window_budget_guard;
 mod wire;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
