@@ -777,6 +777,74 @@ select row and column prefixes in any order. Page filters already constrain
 the grid. Unsupported selectors and missing intersections give `#REF!`.
 Imported previews and previous revisions are never lookup inputs.
 
+## Dynamic filter, sort and unique (X07, #1136)
+
+`src/eval/filter_sort.rs` accepts ranges, array expressions, spill references
+and scalars. The evaluator recognizes bare function names case-insensitively,
+`_xlfn.` forms and the `_xlfn._xlws.FILTER` and `_xlfn._xlws.SORT` spellings.
+Saving preserves the formula spelling. C04 handles placement, blockers,
+recovery and ghost dependencies. A one-cell selection behaves as a scalar
+in operators, error handlers, validation and conditional formatting. Aggregates
+apply single-cell reference rules, so `SUM` ignores selected text and `COUNT`
+ignores selected errors. An empty source array produces `#CALC!`. Omitted
+optional positions use their defaults.
+
+- `FILTER(array, include, [if_empty])` selects whole rows with an R×1 mask
+  or whole columns with a 1×C mask for an R×C source. TRUE and nonzero
+  numbers select a row or column. FALSE, zero and blanks skip it. Text and
+  mismatched shapes give `#VALUE!`. An error in the mask propagates. Only
+  selected data cells carry their errors into the output. With no matches,
+  `FILTER` evaluates `if_empty` (including array results) or returns
+  `#CALC!` when omitted. A match leaves the fallback unevaluated.
+- `UNIQUE(array, [by_col], [exactly_once])` defaults both flags to FALSE.
+  It compares complete rows or, with `by_col=TRUE`, complete columns. First
+  occurrences retain their order and original casing. Numbers, text, logicals,
+  error codes and blanks compare by type and value. Signed zeros compare
+  equal. Blanks form one group distinct from zero and empty text.
+  `exactly_once=TRUE` removes all occurrences of repeated
+  records and returns `#CALC!` if none remain.
+- `SORT(array, [sort_index], [sort_order], [by_col])` defaults to column 1
+  ascending, moving rows. With `by_col=TRUE` it moves columns using a row
+  index. The index must be an integer from 1 through the number of columns
+  or, when moving columns, the number of rows. Invalid indices give `#VALUE!`.
+- `SORTBY(array, by_array1, [sort_order1], ...)` takes one or more key
+  vectors in priority order. All must be R×1 to move rows or all 1×C to move
+  columns. Missing keys, mixed axes and mismatches give `#VALUE!`. Each
+  key can have its own ascending or descending order.
+
+Both sorts use stable ordering. Each order defaults to 1 (ascending) and
+accepts only 1 or −1 (descending) after numeric coercion, else `#VALUE!`.
+Ascending rank is numbers, text, logicals (FALSE before TRUE), then errors.
+Errors within a key vector tie regardless of code. Scalar argument errors
+propagate. Descending reverses the nonblank order. **Blanks sort last in
+both directions** at each key. Ties advance to the next key and complete ties
+preserve input order. Sorting and uniqueness use the evaluator's Unicode
+lowercase comparison without locale-specific collation.
+
+All four functions keep source blanks intact during comparisons. They turn
+blank result cells into numeric zeros before passing them to another formula
+or spilling them onto the sheet. This also applies to a range returned by
+`FILTER` as `if_empty`. For example, `SORT(UNIQUE(A1:A3))` sorts a returned
+zero numerically, just like `SORT(C1#)` when C1 spills that `UNIQUE` result.
+
+Dense reads use C04's 65,536-cell cap. Output cells and normalized keys
+charge the evaluator's element budget. `UNIQUE` hashes each record once
+and emits retained indices in source order. Sorting precharges every key
+element and its text/error bytes for `1 + ceil(log2(record count))` passes,
+then stably sorts indices. Work or element budget exhaustion aborts
+recalculation with `Error::LimitExceeded` before cache changes, even under
+`IFERROR`.
+
+`tests/x07_filter_sort.rs` checks both axes, empty matches, typed duplicates,
+ties, invalid arguments, budget failures, spill obstruction and recovery.
+It checks one-cell results in scalar functions, aggregates, validation and
+conditional formatting, and compares nested results with spill references.
+It exercises a chain of all four functions on clean XLSX and on a copy with
+poisoned formula caches and a forged follower. It checks incremental and
+full results after editing A1, then saves, reopens and shrinks the spills.
+**Native Windows Excel LTSC 2024 parity is pending**, including collation,
+blank and error behavior, spill metadata and recalculation on reopen.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
