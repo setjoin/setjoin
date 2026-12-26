@@ -72,29 +72,32 @@ impl ProvisionNonceLedger {
         })
     }
 
-    fn observe(&self, live: Binding, now: i64) -> Result<MutexGuard<'_, State>, Denial> {
-        let mut state = self.state.lock().map_err(|_| Denial::Unavailable)?;
-        // Even a bad echo or a refused issuance advances the trusted clock.
-        let regressed = now < state.last_seen;
-        state.last_seen = state.last_seen.max(now);
+    fn observe(&self, live: Binding, now: i64) -> Result<(MutexGuard<'_, State>, i64), Denial> {
         // Enrollment already enforces positive owner, device and generation.
         if live.tenant_id <= 0 {
             return Err(Denial::InvalidBinding);
         }
-        if regressed {
+        if now < 0 {
             return Err(Denial::InvalidClock);
         }
+        // Neither operation may advance the clock beyond the last usable issue time.
+        let expires_at = now
+            .checked_add(i64::from(self.ttl_secs))
+            .ok_or(Denial::InvalidClock)?;
+        let mut state = self.state.lock().map_err(|_| Denial::Unavailable)?;
+        if now < state.last_seen {
+            return Err(Denial::InvalidClock);
+        }
+        // A bad echo or a full table still fences clock rollback.
+        state.last_seen = now;
         state.pending.retain(|entry| now < entry.expires_at);
-        Ok(state)
+        Ok((state, expires_at))
     }
 
     /// Each offer has its own exclusive deadline. A retry cannot replace
     /// another pending challenge or extend its lifetime.
     pub fn issue(&self, live: Binding, now: i64) -> Result<Challenge, Denial> {
-        let mut state = self.observe(live, now)?;
-        let expires_at = now
-            .checked_add(i64::from(self.ttl_secs))
-            .ok_or(Denial::InvalidClock)?;
+        let (mut state, expires_at) = self.observe(live, now)?;
         if state.pending.len() >= self.capacity {
             return Err(Denial::AtCapacity);
         }
@@ -123,7 +126,7 @@ impl ProvisionNonceLedger {
     /// Match and remove under the same lock. There is no separate check
     /// operation and no way to import a caller-selected nonce.
     pub fn consume(&self, live: Binding, presented: &[u8], now: i64) -> Result<(), Denial> {
-        let mut state = self.observe(live, now)?;
+        let (mut state, _) = self.observe(live, now)?;
         let nonce: &[u8; 32] = presented.try_into().map_err(|_| Denial::InvalidChallenge)?;
         let digest = CtOutput::<Sha256>::new(Sha256::digest(nonce));
         let mut consumed = false;
@@ -265,10 +268,11 @@ mod tests {
     }
 
     #[test]
-    fn rejected_calls_also_fence_clock_rollback() {
+    fn full_table_and_bad_echo_still_fence_clock_rollback() {
         let ledger = ProvisionNonceLedger::new(1, 10).unwrap();
         let live = binding(1, 2, 3, 4);
         assert_eq!(ledger.issue(live, -1).err(), Some(Denial::InvalidClock));
+        assert_eq!(ledger.consume(live, &[], -1), Err(Denial::InvalidClock));
         let challenge = ledger.issue(live, 10).unwrap();
         assert_eq!(ledger.issue(live, 14).err(), Some(Denial::AtCapacity));
         assert_eq!(
@@ -278,11 +282,45 @@ mod tests {
         assert_eq!(ledger.consume(live, &[], 17), Err(Denial::InvalidChallenge));
         assert_eq!(ledger.issue(live, 16).err(), Some(Denial::InvalidClock));
         assert_eq!(ledger.consume(live, &challenge.nonce, 17), Ok(()));
+    }
+
+    #[test]
+    fn overflowing_deadline_preserves_clock_and_pending_challenge() {
+        let ledger = ProvisionNonceLedger::new(1, 10).unwrap();
+        let live = binding(1, 2, 3, 4);
+        let pending = ledger.issue(live, 10).unwrap();
         assert_eq!(
             ledger.issue(live, i64::MAX).err(),
             Some(Denial::InvalidClock)
         );
-        assert_eq!(ledger.issue(live, 20).err(), Some(Denial::InvalidClock));
+        assert_eq!(
+            ledger.consume(live, &pending.nonce, i64::MAX),
+            Err(Denial::InvalidClock)
+        );
+        assert_eq!(ledger.consume(live, &pending.nonce, 10), Ok(()));
+        let next = ledger.issue(live, 11).unwrap();
+        assert_eq!(ledger.consume(live, &next.nonce, 12), Ok(()));
+    }
+
+    #[test]
+    fn invalid_tenants_cannot_advance_the_clock_or_expire_challenges() {
+        let ledger = ProvisionNonceLedger::new(1, 10).unwrap();
+        let live = binding(1, 2, 3, 4);
+        for tenant in [0, -1] {
+            let pending = ledger.issue(live, 10).unwrap();
+            let invalid = binding(tenant, 2, 3, 4);
+            for now in [i64::MAX - 10, i64::MAX] {
+                assert_eq!(
+                    ledger.issue(invalid, now).err(),
+                    Some(Denial::InvalidBinding)
+                );
+                assert_eq!(
+                    ledger.consume(invalid, &pending.nonce, now),
+                    Err(Denial::InvalidBinding)
+                );
+            }
+            assert_eq!(ledger.consume(live, &pending.nonce, 10), Ok(()));
+        }
     }
 
     #[test]

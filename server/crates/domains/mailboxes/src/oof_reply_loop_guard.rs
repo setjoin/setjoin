@@ -3,7 +3,7 @@
 //! FROM and all unfolded headers, including duplicates. Only an admitted
 //! delivery may reserve a reply. The caller owns dispatch and durable state.
 //! Unfolded field values may contain horizontal tabs but no line breaks.
-//! Both reply bodies must be single-line text without tabs or other controls.
+//! Both reply bodies may span lines and contain horizontal tabs, CR and LF.
 #![forbid(unsafe_code)]
 
 use crate::oof_engine::{AutoReply, ExternalAudience, Incoming, OofSettings, OofState, SenderKind};
@@ -111,7 +111,10 @@ impl ReplyPolicy<'_> {
             || matches!(settings.state, OofState::Scheduled { start, end } if start >= end)
             || [settings.internal_body, settings.external_body]
                 .iter()
-                .any(|body| body.len() > MAX_BODY_BYTES || body.contains(unsafe_text))
+                .any(|body| {
+                    body.len() > MAX_BODY_BYTES
+                        || body.contains(|c| !matches!(c, '\t' | '\r' | '\n') && unsafe_text(c))
+                })
         {
             return Err(Suppression::InvalidPolicy);
         }
@@ -419,6 +422,41 @@ mod tests {
     }
 
     #[test]
+    fn multiline_reply_bodies_preserve_line_breaks_and_tabs() -> Result<(), LedgerError> {
+        let mut live = policy();
+        live.settings.internal_body = "Away\ntoday\r\n\tContact my team";
+        live.settings.external_body = "Away\r\n\tBack Monday\nThank you";
+        for (sender_kind, expected) in [
+            (SenderKind::Internal, live.settings.internal_body),
+            (SenderKind::UnknownExternal, live.settings.external_body),
+        ] {
+            let mut guard = OofReplyLoopGuard::new(live.scope, &KEY, 10, 1)?;
+            let message = Incoming {
+                sender_kind,
+                ..incoming(FIRST)
+            };
+            assert_eq!(
+                guard.evaluate(0, live, &message).map(|r| r.body),
+                Ok(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_characters_in_either_reply_body_reject_the_policy() {
+        for body in ["Away\x00today", "Away\u{202e}today", "Away\u{2028}today"] {
+            let mut internal = policy();
+            internal.settings.internal_body = body;
+            assert_eq!(internal.validate(), Err(Suppression::InvalidPolicy));
+
+            let mut external = policy();
+            external.settings.external_body = body;
+            assert_eq!(external.validate(), Err(Suppression::InvalidPolicy));
+        }
+    }
+
+    #[test]
     fn malformed_text_and_oversize_inputs_fail_closed() -> Result<(), LedgerError> {
         let live = policy();
         let mut guard = OofReplyLoopGuard::new(live.scope, &KEY, 10, 1)?;
@@ -460,7 +498,7 @@ mod tests {
             Err(Suppression::Ledger(LedgerError::InvalidHeaders))
         );
         let mut invalid = live;
-        invalid.settings.internal_body = "Away\ttoday";
+        invalid.settings.internal_body = "\t\r\n";
         assert_eq!(
             guard.evaluate(0, invalid, &incoming(FIRST)),
             Err(Suppression::InvalidPolicy)
