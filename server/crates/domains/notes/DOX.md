@@ -242,6 +242,27 @@ Fixtures are synthetic. A real OneNote format parser, native parity (E12,
 #1149), durable receipts and live server, blob storage and SQL wiring remain
 pending. The module has no runtime entry point and leaves `feature.notes` OFF.
 
+## Quick capture and task links (E13, #1038)
+
+`src/capture.rs` and `tests/e13_capture.rs` model synthetic captures in memory.
+Bind `Access` to the verified caller and supply fresh grants on every call.
+Preview the destination and copy scope before confirming. Quick text and
+selected web text are plain text only. The trusted clipper binds a selection
+ID to text and an HTTP(S) URL with an ASCII DNS host and simple path.
+Markup, credentials, ports, queries, fragments and percent escapes are rejected.
+Render as text. A changed or inaccessible selection hides the entire clip.
+
+File, mail and task references copy no content. A note can create a task
+with a link to a private original or shared copy. Check each source separately
+from the result, including mail access. Lost access hides the source and
+editors can detach it. Actor-scoped operation IDs distinguish duplicates
+from changed requests. `offline_failed` tracks retries until success within
+the ledger lifetime. Retries cannot reattach a detached link.
+
+Live authorization, browser clipping, durable offline storage, SQL and task
+writes, UI and native OneNote/Outlook Classic comparison remain pending.
+`feature.notes` stays OFF.
+
 ## Out of scope (W2+)
 
 Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release

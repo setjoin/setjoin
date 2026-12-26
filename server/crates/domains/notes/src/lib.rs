@@ -12,6 +12,7 @@
 pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
+pub mod capture;
 pub mod ink;
 pub mod onenote_import;
 #[cfg(test)]
