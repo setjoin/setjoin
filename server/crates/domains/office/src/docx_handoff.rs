@@ -3,6 +3,7 @@
 //! content-addressed storage operation. Only V013 decides which ref advances.
 
 use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
 
 use super::{deadline, invalid, sql, token_hash, token_hash_bytes, user_envelope, Launch};
 use serde_json::{json, Value};
@@ -13,6 +14,8 @@ use setjoin_pg::{CommandOutcome, ReadWrite, Rejection, StatementFailure, UserTx}
 
 const MIME: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 const CHUNK: usize = 4 * 1024 * 1024;
+const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+const MAX_PREFIX_BYTES: usize = 64;
 const LIMITS: Limits = Limits {
     max_package_bytes: 32 * 1024 * 1024,
     max_entries: 512,
@@ -41,6 +44,8 @@ pub struct DocxHandoff<'a> {
     source_sha: String,
     document: Document,
     remaining: usize,
+    run_cost: usize,
+    break_cost: usize,
 }
 
 fn editable(bytes: &[u8]) -> Result<Document, DocxError> {
@@ -49,6 +54,69 @@ fn editable(bytes: &[u8]) -> Result<Document, DocxError> {
         return Err(DocxError::ReadOnly(doc.read_only_reasons().to_vec()));
     }
     Ok(doc)
+}
+
+// B01 has already validated the ZIP, UTF-8, XML syntax and namespace bindings.
+// Measure the actual decompressed size, independent of the ZIP directory.
+fn xml_budget(bytes: &[u8]) -> Result<(usize, usize), DocxError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| DocxError::EditLimit)?;
+    let mut xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .map_err(|_| DocxError::EditLimit)?
+        .take((LIMITS.max_document_xml_bytes as u64) + 1)
+        .read_to_string(&mut xml)
+        .map_err(|_| DocxError::EditLimit)?;
+    let remaining = LIMITS
+        .max_document_xml_bytes
+        .checked_sub(xml.len())
+        .ok_or(DocxError::EditLimit)?;
+    let prefix = wml_prefix_bound(&xml).ok_or(DocxError::EditLimit)?;
+    Ok((remaining, prefix))
+}
+
+// B01 may use any named WML binding on a default-namespace root. Include
+// descendant aliases too, since expanding an empty paragraph or run emits
+// its original qualified closing tag. Skip quoted values and non-element
+// markup so a literal '>' cannot hide a later declaration.
+fn wml_prefix_bound(mut xml: &str) -> Option<usize> {
+    let mut longest = 0;
+    while let Some((_, tag)) = xml.split_once('<') {
+        let skip = match tag.as_bytes().first()? {
+            b'!' if tag.starts_with("!--") => Some("-->"),
+            b'!' if tag.starts_with("![CDATA[") => Some("]]>"),
+            b'!' => return None,
+            b'?' => Some("?>"),
+            b'/' => Some(">"),
+            _ => None,
+        };
+        if let Some(end) = skip {
+            xml = tag.split_once(end)?.1;
+            continue;
+        }
+
+        let name_end = tag.find([' ', '\t', '\r', '\n', '/', '>'])?;
+        let mut attributes = tag.get(name_end..)?.trim_ascii_start();
+        while !attributes.starts_with(['/', '>']) {
+            let (name, raw) = attributes.split_once('=')?;
+            let raw = raw.trim_ascii_start();
+            let quote = raw.chars().next()?;
+            let (value, rest) = raw.strip_prefix(quote)?.split_once(quote)?;
+            attributes = rest.trim_ascii_start();
+            // Character references can spell the WML URI. Treat those
+            // bindings conservatively without decoding XML a second time.
+            if value == WML_NS || value.contains('&') {
+                if let Some(prefix) = name.trim_ascii_end().strip_prefix("xmlns:") {
+                    longest = longest.max(prefix.len());
+                    if longest > MAX_PREFIX_BYTES {
+                        return None;
+                    }
+                }
+            }
+        }
+        xml = attributes.split_once('>')?.1;
+    }
+    (longest != 0).then_some(longest)
 }
 
 impl<'a> DocxHandoff<'a> {
@@ -84,13 +152,25 @@ impl<'a> DocxHandoff<'a> {
         if launch["contentSha256"] != source_sha {
             return Err(DocxError::SourceMismatch);
         }
+        let document = editable(bytes)?;
+        let (remaining, prefix) = xml_budget(bytes)?;
+        // A self-closing paragraph can gain </p>, <r>...</r> and <t>...</t>.
+        // Each break or tab may also close and reopen a preserved text span.
+        let markup_cost = |count, overhead| {
+            prefix
+                .checked_mul(count)
+                .and_then(|n| n.checked_add(overhead))
+                .ok_or(DocxError::EditLimit)
+        };
         Ok(Self {
             launch,
             actor,
             base,
             source_sha,
-            document: editable(bytes)?,
-            remaining: LIMITS.max_document_xml_bytes,
+            document,
+            remaining,
+            run_cost: markup_cost(5, 48)?,
+            break_cost: markup_cost(3, 40)?,
         })
     }
 
@@ -119,10 +199,12 @@ impl<'a> DocxHandoff<'a> {
         let remaining = text
             .bytes()
             .try_fold(
-                self.remaining.checked_sub(64).ok_or(DocxError::EditLimit)?,
+                self.remaining
+                    .checked_sub(self.run_cost)
+                    .ok_or(DocxError::EditLimit)?,
                 |budget, byte| {
                     budget.checked_sub(match byte {
-                        b'\r' | b'\n' | b'\t' => 64,
+                        b'\r' | b'\n' | b'\t' => self.break_cost,
                         _ => 6,
                     })
                 },

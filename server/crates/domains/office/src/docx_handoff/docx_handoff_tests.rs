@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 
 #[path = "../../tests/support/mod.rs"]
 mod support;
-use support::{package, BODY};
+use support::{package, package_xml, BODY, WML};
 
 fn launch(bytes: &[u8], actor: i64) -> Launch {
     Launch(json!({
@@ -14,6 +14,89 @@ fn launch(bytes: &[u8], actor: i64) -> Launch {
         "contentSha256": format!("{:x}", Sha256::digest(bytes)), "size": bytes.len(),
         "canWrite": true
     }))
+}
+
+#[test]
+fn oversized_wml_prefix_is_rejected_before_any_edit_or_render() {
+    // B01 uses the root prefix or a named alias on a default-namespace root.
+    // Keep the reproducer small and never attempt the amplified render.
+    let long = "p".repeat(4096);
+    let multibyte = format!("{}ab", "字".repeat(21));
+    assert_eq!(multibyte.len(), 65);
+    let encoded = WML.replace('/', "&#47;");
+    for xml in [
+        format!(
+            r#"<{long}:document xmlns:{long}="{WML}"><{long}:body><{long}:p/></{long}:body></{long}:document>"#
+        ),
+        format!(r#"<document xmlns="{WML}" xmlns:{long} = '{WML}'><body><p/></body></document>"#),
+        format!(
+            r#"<?xml version="1.0"?><!-- <fake/> --><?test >?><w:document xmlns:w="{WML}" title=">" xmlns:{long}='{encoded}'><w:body><w:p/></w:body></w:document>"#
+        ),
+        format!(
+            r#"<w:document xmlns:w="{WML}"><w:body><{multibyte}:p xmlns:{multibyte}="{WML}"/></w:body></w:document>"#
+        ),
+    ] {
+        let bytes = package_xml(&xml, None);
+        assert!(Document::open(&bytes).unwrap().is_editable());
+        assert!(matches!(
+            DocxHandoff::open(&launch(&bytes, 1), &bytes),
+            Err(DocxError::EditLimit)
+        ));
+    }
+}
+
+#[test]
+fn markup_in_cdata_and_comments_is_not_a_namespace_binding() {
+    let fake = format!(r#"<fake xmlns:{}="{WML}"/>"#, "z".repeat(65));
+    let body = format!(r#"<!-- {fake} --><w:p><w:r><w:t><![CDATA[{fake}]]></w:t></w:r></w:p>"#);
+    let bytes = package(&body, None);
+    let p = launch(&bytes, 1);
+    let doc = DocxHandoff::open(&p, &bytes).unwrap();
+    assert_eq!(doc.document().paragraphs().unwrap()[0].text(), fake);
+}
+
+#[test]
+fn normal_and_boundary_prefixes_round_trip_text_breaks_and_tabs() {
+    for prefix in ["w", "wml", "ns0", &"a".repeat(64)] {
+        let xml = format!(
+            r#"<{prefix}:document xmlns:{prefix}="{WML}"><{prefix}:body><{prefix}:p/></{prefix}:body></{prefix}:document>"#
+        );
+        let bytes = package_xml(&xml, None);
+        let p = launch(&bytes, 1);
+        let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+        session.set_text(0, None, "one\r\ntwo\t<&>").unwrap();
+        let saved = session.prepare("roundtrip").unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(saved.bytes())).unwrap();
+        let rendered = archive.by_name("word/document.xml").unwrap().size();
+        assert!(rendered <= (LIMITS.max_document_xml_bytes - session.remaining) as u64);
+        let reopened = Document::open(saved.bytes()).unwrap();
+        assert_eq!(reopened.paragraphs().unwrap()[0].text(), "one\ntwo\t<&>");
+    }
+}
+
+#[test]
+fn prefix_cost_and_original_xml_share_one_atomic_budget() {
+    let prefix = "x".repeat(64);
+    let xml =
+        format!(r#"<document xmlns="{WML}" xmlns:{prefix}="{WML}"><body><p/></body></document>"#);
+    let bytes = package_xml(&xml, None);
+    let p = launch(&bytes, 1);
+    let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    assert_eq!(session.remaining, LIMITS.max_document_xml_bytes - xml.len());
+    let before = session.remaining;
+    // The old fixed charge admitted this edit even though the XML would exceed 8 MiB.
+    assert_eq!(
+        session.set_text(0, None, &"x\n".repeat(40_000)),
+        Err(DocxError::EditLimit)
+    );
+    assert_eq!(session.remaining, before);
+    assert!(!session.document().is_modified());
+    session.set_text(0, None, "x\ty").unwrap();
+    let first_charge = before - session.remaining;
+    session.set_text(0, Some(0), "x\ny").unwrap();
+    assert_eq!(before - session.remaining, 2 * first_charge);
+    assert!(first_charge >= 3 * prefix.len() + 40);
+    session.prepare("small").unwrap();
 }
 
 #[test]

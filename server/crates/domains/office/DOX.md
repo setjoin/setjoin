@@ -81,8 +81,13 @@ from that projection. A newer projection must never replace the original base.
 
 [B01](../../office-docx/DOX.md#contract) limits apply to input and output
 (32 MiB package, 512 entries, 64 MiB expanded, 8 MiB document XML). Only
-paragraph and run text edits are exposed. A cumulative edit budget limits
-expansion before rendering. Review markup, anchors, comment parts and unknown
+paragraph and run text edits are exposed. On open, the handoff reserves the
+actual uncompressed document XML size and caps named WordprocessingML prefixes
+at 64 UTF-8 bytes. Namespace URIs containing character references count as
+possible WordprocessingML bindings. Each edit charges the remaining XML budget
+for escaping, run markup, tabs and breaks using the longest possible prefix.
+Over-budget edits leave the document and budget unchanged.
+Review markup, anchors, comment parts and unknown
 objects are read-only in B01. Return the reasons and keep the original bytes.
 Editable review-package round trips and native Word qualification remain open.
 
