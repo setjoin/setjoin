@@ -1084,6 +1084,17 @@ or reconnect. The route reloads current permissions, including on restoration
 from the browser back-forward cache. Check the Notes store and sync validation
 tests and exercise owner, reader and editor in separate browser contexts.
 
+### Webmail 11 collaboration acceptance (#901)
+
+The [pure Stage 0 contract](src/lib/acceptance/webmail11CollabSurface.ts)
+and [synthetic cases](src/lib/acceptance/webmail11CollabSurface.test.ts)
+model task controls, request-specific approval drafts and receipts, reviewed
+chat members and channel joins. Only a unique visible alias or UPN resolves
+to a local member and primary email. Organization, account, user and session
+IDs must match independently. This model stays **default OFF** and changes
+no authority, capability or route. Live server checks, desktop and narrow
+UI checks and [E2E verification](e2e/DOX.md#team-actions-901) remain pending.
+
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
 Task reads and updates remain tied to the login that sent them. A late
