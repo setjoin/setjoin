@@ -135,6 +135,7 @@ mod undo;
 mod validation;
 mod value;
 pub mod whatif;
+pub mod workbook_analytics_facade;
 mod xlsx;
 mod xml;
 
