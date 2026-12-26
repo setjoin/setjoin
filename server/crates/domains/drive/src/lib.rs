@@ -10,6 +10,7 @@ pub mod git_pack_negotiation;
 pub mod git_packfile_cap;
 pub mod git_reflog_audit;
 pub mod git_repo_engine;
+pub mod git_shallow_cap;
 pub mod git_smart_http;
 pub mod git_subrepo_mount;
 pub mod git_tag_policy;
