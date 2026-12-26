@@ -374,7 +374,7 @@ describe('jmap client', () => {
 			{
 				method: 'Email/get',
 				read: (options: MailReadOptions) => emailGetWithState(['7'], ['id', 'subject'], undefined, options),
-				args: { ids: ['7'], properties: ['id', 'subject'] },
+				args: { ids: ['7'], properties: ['id', 'subject', 'cryptoType'] },
 				result: messages,
 			},
 			{
