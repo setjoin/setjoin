@@ -77,20 +77,34 @@ describe('SharedMailboxAccessPanel', () => {
 		const { onChange } = mountPanel();
 		const input = screen.getByRole('textbox');
 		const permission = screen.getByRole('combobox');
+		const noticeId = input.getAttribute('aria-describedby');
+		expect(noticeId).toBeTruthy();
+		const notice = document.getElementById(noticeId ?? '');
+		expect(notice).toHaveAttribute('role', 'status');
+		expect(notice).toBeEmptyDOMElement();
 		await fireEvent.change(permission, { target: { value: 'SendAs' } });
 		await fireEvent.input(input, { target: { value: 'alex' } });
 		await fireEvent.click(grant());
 		expect(onChange).not.toHaveBeenCalled();
 		await fireEvent.input(input, { target: { value: 'Alex@example.test' } });
 		expect(grant()).toBeDisabled();
-		expect(screen.getByText('This person already has this permission.')).toBeVisible();
+		const message = 'This person already has this permission.';
+		expect(notice).toBeVisible();
+		expect(notice).toHaveTextContent(message);
+		for (const control of [input, permission, grant()]) {
+			expect(control).toHaveAccessibleDescription(message);
+		}
 		await fireEvent.change(permission, { target: { value: 'SendOnBehalf' } });
+		expect(notice).toBeInTheDocument();
+		expect(notice).toBeEmptyDOMElement();
+		expect(input).not.toHaveAccessibleDescription();
 		expect(grant()).toBeEnabled();
 	});
 
 	it('names the affected grant, restores focus on Escape and revokes only on confirmation', async () => {
 		const { onChange } = mountPanel();
 		const trigger = removeSendAs();
+		expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
 		trigger.focus();
 		await fireEvent.click(trigger);
 		const dialog = screen.getByRole('dialog', { name: 'Remove this permission?' });
@@ -145,6 +159,22 @@ describe('SharedMailboxAccessPanel', () => {
 			expect(save()).toBeDisabled();
 			onChange.mockClear();
 		}
+	});
+
+	it('treats delegate_only and sender_only as one confirmed destination', async () => {
+		const { props, rerender, onChange } = mountPanel({ ...mailbox, sentCopyMode: 'delegate_only' });
+		expect(screen.getAllByRole('radio')).toHaveLength(3);
+		const sender = screen.getByRole('radio', { name: 'Sender’s mailbox only' });
+		expect(sender).toBeChecked();
+		expect(save()).toBeDisabled();
+		await fireEvent.click(screen.getByRole('radio', { name: 'Shared mailbox only' }));
+		expect(save()).toBeEnabled();
+		await fireEvent.click(sender);
+		expect(save()).toBeDisabled();
+		await rerender({ ...props, mailbox: { ...mailbox, sentCopyMode: 'sender_only' } });
+		expect(sender).toBeChecked();
+		expect(save()).toBeDisabled();
+		expect(onChange).not.toHaveBeenCalled();
 	});
 
 	it('hides stale data during loading and failures, and only offers a supplied retry', async () => {
@@ -206,7 +236,7 @@ describe('SharedMailboxAccessPanel', () => {
 		await fireEvent.click(toggle);
 		expect(toggle).toBeDisabled();
 		expect(removeSendAs()).toBeDisabled();
-		expect(screen.getByRole('status')).toHaveTextContent('Saving');
+		expect(screen.getByText(/Saving/)).toHaveAttribute('role', 'status');
 		await fireEvent.click(toggle);
 		expect(onChange).toHaveBeenCalledOnce();
 		pending.reject(new Error('private detail'));
