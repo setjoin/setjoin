@@ -440,6 +440,71 @@ fn caption_caps_cover_input_output_cue_count_and_aggregate_text() {
 }
 
 #[test]
+fn webvtt_escapes_cue_text_decodes_named_refs_and_rejects_raw_markup() {
+    use CaptionError::*;
+    let cues = [
+        cue(0, 1000, "p < 0.05 & y > 0"),
+        cue(1000, 2000, "Vec<u8> and <v Fake>text</v>"),
+    ];
+    let formatted = WebVtt.format(&cues).unwrap();
+    assert!(formatted.contains("p &lt; 0.05 &amp; y &gt; 0"));
+    assert!(formatted.contains("Vec&lt;u8&gt; and &lt;v Fake&gt;text&lt;/v&gt;"));
+    assert_eq!(WebVtt.parse(&formatted).unwrap(), cues);
+
+    let with_refs = "WEBVTT\n\n00:00.000 --> 00:01.000\nA&nbsp;&amp;&lrm;B&rlm;&lt;C&gt;\n\n";
+    let parsed = WebVtt.parse(with_refs).unwrap();
+    assert_eq!(parsed[0].text, "A\u{00a0}&\u{200e}B\u{200f}<C>");
+
+    for bad in [
+        "<b>bold</b>",
+        "<c.yellow>hi</c>",
+        "a > b",
+        "a & b",
+        "&bogus;",
+        "--&gt;",
+        "&#60;",
+        "&amp",
+    ] {
+        let input = format!("WEBVTT\n\n00:00.000 --> 00:01.000\n{bad}\n\n");
+        assert_eq!(WebVtt.parse(&input), Err(Syntax(1)), "{bad}");
+    }
+}
+
+#[test]
+fn crlf_notes_count_once_per_line_and_bcp47_primary_subtag_is_checked() {
+    let notes = "crlf_note_line\r\n".repeat(4097);
+    let d = SlideshowDeck::new(vec![slide(A, "title", &notes), slide(B, "body", "")]);
+    let course = Courseware::new(ORIGINAL, &d);
+    let out = course.export(&timings(), budget(0));
+    assert!(
+        out.is_ok(),
+        "4097 CRLF lines must fit MAX_LINES=8192: {out:?}"
+    );
+
+    for bad_lang in ["123", "a", "x", "1a-US", "toolonglang"] {
+        let mut times = timings();
+        let mut t = track();
+        t.language = bad_lang.to_string();
+        times[0].tracks.push(t);
+        let checks = course.export(&times, budget(0)).unwrap_err();
+        assert_eq!(
+            checks.captions,
+            Check::Failed(Issue::Captions(A, CaptionError::InvalidLanguage)),
+            "{bad_lang}"
+        );
+    }
+
+    let mut times = timings();
+    let mut t = track();
+    t.language = "x-course".to_string();
+    times[0].tracks.push(t);
+    assert!(course.export(&times, budget(0)).is_ok());
+
+    let over_cap = course.export(&times, budget(MAX_MEDIA_BYTES + 1));
+    assert!(over_cap.is_ok());
+}
+
+#[test]
 fn accessibility_is_checked_against_recording_end_and_unicode_reading_rate() {
     use CaptionError::*;
     let deck = deck();

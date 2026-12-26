@@ -428,7 +428,10 @@ The PPTX admission rules for embedded media and notes parts are unchanged.
   `CaptionFormat` reads UTF-8 WebVTT and sequential SRT with optional BOM,
   LF or CRLF, and writes canonical LF. WebVTT accepts short timestamps and
   discards cue identifiers. The subset has plain text and no cue settings,
-  style, region or comment blocks. Empty, reversed, overlapping and unordered
+  style, region or comment blocks. WebVTT escapes `&`, `<` and `>` on format,
+  decodes W3C WebVTT named references (`&amp;`, `&lt;`, `&gt;`, `&lrm;`,
+  `&rlm;`, `&nbsp;`) on parse, and rejects unescaped `<`, `>` or invalid `&`
+  sequences. Empty, reversed, overlapping and unordered
   cues fail. Adjacent cues are valid. Export checks language tag syntax,
   cue end against audio or rehearsal duration, and a maximum of 20 Unicode
   scalar values per second excluding LF. Narration requires closed captions.
@@ -453,7 +456,7 @@ The PPTX admission rules for embedded media and notes parts are unchanged.
   1,024 cues per track, 8,192 cues total, 4 KiB per cue and 256 KiB per caption
   file. Slide text and notes share 1 MiB and 8,192 line entries. Cue text has
   a separate 1 MiB budget. Each artifact is limited to 2 MiB. The scan budget
-  is 512 MiB summed over excluded strings and output bytes.
+  is 512 MiB summed over `output.len() * excluded.len()` across outputs.
 
 `tests/d17_courseware.rs` exercises synthetic permissions, timings, captions,
 output contents, redaction and atomic failures. `src/proptest_test.rs` checks

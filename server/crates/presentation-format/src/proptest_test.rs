@@ -182,7 +182,13 @@ proptest! {
 
     #[test]
     fn caption_inputs_round_trip_when_admitted(
-        text in proptest::collection::vec(any::<char>(), 0..128),
+        text in proptest::collection::vec(
+            prop_oneof![
+                any::<char>(),
+                prop_oneof![Just('<'), Just('>'), Just('&'), Just(';'), Just('\n'), Just('a'), Just(' '), Just('字')],
+            ],
+            0..128,
+        ),
         start_ms in 0..3_600_000u32,
         duration_ms in 0..120_000u32,
     ) {

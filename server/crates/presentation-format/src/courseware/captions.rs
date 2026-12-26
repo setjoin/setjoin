@@ -58,10 +58,22 @@ pub struct CaptionTrack {
 impl CaptionTrack {
     /// Return the bounded text size for aggregate export budgeting.
     pub(super) fn check(&self, duration_ms: u32) -> Result<usize, CaptionError> {
+        let mut parts = self.language.split('-');
+        let Some(primary) = parts.next() else {
+            return Err(CaptionError::InvalidLanguage);
+        };
+        let is_private_use = primary.eq_ignore_ascii_case("x");
+        let valid_primary = is_private_use
+            || ((2..=3).contains(&primary.len())
+                && primary.bytes().all(|b| b.is_ascii_alphabetic()));
+        let mut subtags = 0usize;
         if self.language.len() > 35
-            || self.language.split('-').any(|part| {
+            || !valid_primary
+            || parts.any(|part| {
+                subtags += 1;
                 !(1..=8).contains(&part.len()) || !part.bytes().all(|b| b.is_ascii_alphanumeric())
             })
+            || (is_private_use && subtags == 0)
         {
             return Err(CaptionError::InvalidLanguage);
         }
@@ -74,6 +86,50 @@ impl CaptionTrack {
         }
         Ok(bytes)
     }
+}
+
+fn escape_webvtt(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_webvtt(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let mut chars = rest.char_indices();
+        let Some((idx, ch)) = chars.find(|&(_, c)| matches!(c, '<' | '>' | '&')) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..idx]);
+        if ch == '<' || ch == '>' {
+            return None;
+        }
+        let after_amp = &rest[idx + 1..];
+        let semi = after_amp.find(';')?;
+        let entity = &after_amp[..semi];
+        let decoded = match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "lrm" => '\u{200e}',
+            "rlm" => '\u{200f}',
+            "nbsp" => '\u{00a0}',
+            _ => return None,
+        };
+        out.push(decoded);
+        rest = &after_amp[semi + 1..];
+    }
+    Some(out)
 }
 
 fn validate(cues: &[Cue], duration_ms: u32) -> Result<usize, CaptionError> {
@@ -207,7 +263,12 @@ impl CaptionFormat {
                 if !text.is_empty() {
                     text.push('\n');
                 }
-                text.push_str(line);
+                if self == Self::WebVtt {
+                    let decoded = unescape_webvtt(line).ok_or(syntax)?;
+                    text.push_str(&decoded);
+                } else {
+                    text.push_str(line);
+                }
             }
             cues.push(Cue {
                 start_ms,
@@ -230,11 +291,16 @@ impl CaptionFormat {
             if self == Self::Srt {
                 output.push_str(&format!("{}\n", i + 1));
             }
+            let rendered = if self == Self::WebVtt {
+                escape_webvtt(&cue.text)
+            } else {
+                cue.text.clone()
+            };
             output.push_str(&format!(
                 "{} --> {}\n{}\n\n",
                 self.timestamp(cue.start_ms),
                 self.timestamp(cue.end_ms),
-                cue.text
+                rendered
             ));
             if output.len() > MAX_TRACK_BYTES {
                 return Err(CaptionError::TooLarge);

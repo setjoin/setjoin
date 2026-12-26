@@ -221,11 +221,7 @@ impl Courseware<'_> {
             }
             let notes = slide.notes.as_str();
             charge(&mut bytes, notes.len(), MAX_TEXT_BYTES)?;
-            charge(
-                &mut lines,
-                notes.split_terminator(['\r', '\n']).count(),
-                MAX_LINES,
-            )?;
+            charge(&mut lines, count_lines(notes), MAX_LINES)?;
             if slide.hidden {
                 continue;
             }
@@ -262,6 +258,29 @@ impl Courseware<'_> {
         }
         Ok(entries)
     }
+}
+
+fn count_lines(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut count = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'\r' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i > start || i < bytes.len() {
+            count += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    count
 }
 
 fn charge(used: &mut usize, amount: usize, limit: usize) -> Result<(), Issue> {
