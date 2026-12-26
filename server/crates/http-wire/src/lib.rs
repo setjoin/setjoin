@@ -5,6 +5,7 @@
 pub mod artifact;
 #[cfg(feature = "wire")]
 pub mod input;
+pub mod mapi_rop;
 #[cfg(feature = "wire")]
 pub mod problem;
 pub mod query;
