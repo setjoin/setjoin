@@ -120,6 +120,14 @@ describe('A09 Windows Outlook Classic fresh profile isolation', () => {
 		}
 	});
 
+	it('keeps blank profile evidence pending and compares nonblank strings exactly', () => {
+		const blank = { stepsRef: ' \t ' } as const;
+		expect(assess(blank, blank).first.candidate.profile).toBe('pending');
+		expect(assess(blank).first.candidate.profile).toBe('pending');
+		expect(assess({}, blank).first.candidate.profile).toBe('pending');
+		expect(assess({ stepsRef: ` ${sample.stepsRef}` }).first.candidate.profile).toBe('stop');
+	});
+
 	it('requires a provisioned Exchange account and direct evidence for each protocol', () => {
 		expect(assess({ account: 'mock' }).status).toBe('stop');
 		for (const accountType of ['imap', 'ews-only', 'other'] as const) {
