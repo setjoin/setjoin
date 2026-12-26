@@ -1601,6 +1601,21 @@ gateway.
 
 ---
 
+### Platform deployment comparisons (#1055)
+
+[`buildPlatformDeployMatrix`](src/lib/admin/platformDeployMatrix.ts) and its
+[tests](src/lib/admin/platformDeployMatrix.test.ts) use synthetic inputs only.
+Profiles describe planned OS, client, browser and screen reader combinations.
+Supply redacted observations from separate copies of the same fixture. Evidence
+must match the device, builds and configuration. The matrix separates installation,
+workload, entitlement and license blocks from missing prerequisites. Local checks
+cannot establish server, second-device, peripheral, license or revocation results.
+Intentional differences require an approved decision reference.
+
+The pure helper grants no access and performs no cache cleanup. Live status stays
+unverified. Rollout remains off pending approval, server and admin UI integration,
+and isolated comparisons with licensed originals on each device and assistive setup.
+
 ### Exchange replacement assessment
 
 A new discovery session retires open mailbox dialogs and assessment
