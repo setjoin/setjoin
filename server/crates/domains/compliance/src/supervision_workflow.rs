@@ -145,6 +145,7 @@ impl Entry {
             || !reviewer.active
             || reviewer.conflict_of_interest
             || (self.escalated && !actor.can_review_escalations)
+            || reviewer.user_id == self.owner_user_id
             || reviewer.user_id == self.sender_user_id
             || self.recipients.contains(&reviewer.user_id)
         {
@@ -232,14 +233,17 @@ impl ReviewQueue {
         if self.entries.iter().any(|entry| entry.key == key) {
             return Err(Error::DuplicateReview);
         }
+        let mut reviewers = roster.reviewers.to_vec();
+        for reviewer in &mut reviewers {
+            reviewer.conflict_of_interest |= reviewer.user_id == input.owner_user_id;
+        }
         let decision =
-            policy::evaluate(&input.policy, &message, roster.reviewers).map_err(Error::Policy)?;
+            policy::evaluate(&input.policy, &message, &reviewers).map_err(Error::Policy)?;
         let (state, reviewer_id) = match decision.assignment {
             Assignment::NotSelected => return Ok(None),
             Assignment::NoEligibleReviewer => (State::Escalated, None),
             Assignment::Assigned { reviewer_index } => {
-                let reviewer = roster
-                    .reviewers
+                let reviewer = reviewers
                     .get(reviewer_index)
                     .ok_or(Error::IneligibleReviewer)?;
                 (State::Assigned, Some(reviewer.user_id))
@@ -530,25 +534,53 @@ mod tests {
     }
 
     #[test]
+    fn assignment_skips_the_mailbox_owner_and_existing_conflicts() {
+        let input = Submission {
+            owner_user_id: PRIMARY.reviewer.user_id,
+            ..INPUT
+        };
+        let conflicted = Reviewer {
+            conflict_of_interest: true,
+            ..reviewer(1010)
+        };
+        let roster = Roster {
+            reviewers: &[PRIMARY.reviewer, conflicted, SENIOR.reviewer],
+            ..ROSTER
+        };
+        let mut queue = ReviewQueue::new(input.tenant_id).unwrap();
+        assert_eq!(
+            queue.enqueue(input, roster).unwrap().unwrap().to,
+            State::Assigned
+        );
+        assert!(
+            queue.pending(input.tenant_id).unwrap().next()
+                == Some((input.key(), State::Assigned, Some(SENIOR.reviewer.user_id)))
+        );
+    }
+
+    #[test]
     fn no_roster_match_escalates_without_relaxing_any_exclusion() {
         let fixture = Fixture::default();
         let controls = fixture.controls();
-        let mut queue = ReviewQueue::new(INPUT.tenant_id).unwrap();
+        let mut input = INPUT;
+        input.message.recipient_user_ids = &[7707];
+        let owner = reviewer(input.owner_user_id);
+        let mut queue = ReviewQueue::new(input.tenant_id).unwrap();
         let roster = Roster {
-            reviewers: &[reviewer(3303), reviewer(6606)],
+            reviewers: &[owner, reviewer(6606)],
             ..ROSTER
         };
         assert_eq!(
-            queue.enqueue(INPUT, roster).unwrap().unwrap().to,
+            queue.enqueue(input, roster).unwrap().unwrap().to,
             State::Escalated
         );
-        let key = INPUT.key();
+        let key = input.key();
         assert!(
-            queue.pending(INPUT.tenant_id).unwrap().next() == Some((key, State::Escalated, None))
+            queue.pending(input.tenant_id).unwrap().next() == Some((key, State::Escalated, None))
         );
         for candidate in [
             reviewer(6606),
-            reviewer(3303),
+            owner,
             reviewer(7707),
             Reviewer {
                 active: false,
