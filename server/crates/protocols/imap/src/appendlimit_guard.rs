@@ -75,7 +75,7 @@ impl Policy {
     }
 
     /// Numeric STATUS APPENDLIMIT value for the exact authenticated target.
-    /// Check RFC 4314 insert (`i`) before revealing even a policy error.
+    /// Require lookup, read and insert before revealing even a policy error.
     pub fn status_limit(self, target: Folder, snapshot: Snapshot<'_>) -> Result<u64, Error> {
         if target.tenant_id <= 0
             || target.tenant_id != self.tenant_id
@@ -84,6 +84,8 @@ impl Policy {
             || target.key.tag_id <= 0
             || target != snapshot.folder
             || snapshot.read_only
+            || !snapshot.rights.allows(Permission::Lookup)
+            || !snapshot.rights.allows(Permission::Read)
             || !snapshot.rights.allows(Permission::Insert)
         {
             return Err(Error::AccessDenied);
@@ -212,7 +214,7 @@ mod tests {
     }
 
     fn guard() -> Result<Guard, Error> {
-        let rights = evaluate(Grant::Active(&[Permission::Insert]), "");
+        let rights = evaluate(DelegateRole::Author.grant(), "");
         POLICY.start(TARGET, snapshot(&rights, Some(MAX_LITERAL_BYTES)))
     }
 
@@ -299,9 +301,12 @@ mod tests {
     }
 
     #[test]
-    fn insert_required_before_disclosing_a_value_or_policy_failure() {
+    fn lookup_read_and_insert_required_before_disclosing_a_value_or_policy_failure() {
         for rights in [
             evaluate(Grant::Revoked, ""),
+            evaluate(Grant::Active(&[Permission::Insert]), ""),
+            evaluate(DelegateRole::Author.grant(), "-l"),
+            evaluate(DelegateRole::Author.grant(), "-r"),
             evaluate(DelegateRole::Reviewer.grant(), ""),
             evaluate(DelegateRole::Owner.grant(), "-i"),
             evaluate(Grant::Active(&[Permission::Post]), ""),

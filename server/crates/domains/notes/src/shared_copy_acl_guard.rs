@@ -7,7 +7,9 @@
 use crate::canonical::{normalize_categories, NotesError};
 use crate::notes_workspace_facade::MAX_GRANTS;
 use crate::page_tag_acl_index::{Id, PageTags, TagIndex, MAX_TAGS};
-use crate::recovery::{LiveAccess, PageId, PageKey, Protection, Role as MemberRole};
+use crate::recovery::{LiveAccess, PageId, PageKey, Policy, Protection, Role as MemberRole};
+use std::collections::BTreeSet;
+use unicode_normalization::UnicodeNormalization;
 
 /// Maximum lifetime from issuance, in seconds (30 days).
 pub const MAX_SHARE_LINK_TTL_SECS: i64 = 30 * 86_400;
@@ -112,11 +114,30 @@ pub fn plan_shared_copy(
     // Lookup validates the same bounded paths as indexing. An empty index
     // needs no private data and preserves the original display spelling.
     let index = TagIndex::default();
+    let mut paths = BTreeSet::new();
     let mut tags = Vec::with_capacity(page.page_tags.len());
     for &tag in page.page_tags {
         index
             .pages_for_tag(tag)
             .map_err(|_| NotesError::InvalidCategory)?;
+        // TagIndex compares each level separately. Preserve display spelling,
+        // but reject aliases even when spaces around a slash differ.
+        let path: Vec<String> = tag
+            .split('/')
+            .map(|level| {
+                level
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .nfc()
+                    .flat_map(char::to_lowercase)
+                    .nfc()
+                    .collect()
+            })
+            .collect();
+        if !paths.insert(path) {
+            return Err(NotesError::InvalidCategory);
+        }
         tags.push(tag.to_owned());
     }
     if normalize_categories(&tags)? != tags {
@@ -212,6 +233,10 @@ pub fn authorize(
         }
         role = role.min(copy.max_role).min(link.role);
     }
+    // A read must never return a reusable write or owner grant under a hold.
+    if access.policy != Policy::Clear {
+        role = Role::Read;
+    }
     if role < required {
         return Err(NotesError::NotFound);
     }
@@ -223,7 +248,6 @@ mod tests {
     use super::*;
     use crate::canonical::CATEGORY_LEN_MAX;
     use crate::page_tag_acl_index::{MAX_TAG_BYTES, MAX_TAG_DEPTH};
-    use crate::recovery::Policy;
 
     const OWNER: i64 = 7;
     const MEMBER: i64 = 9;
@@ -417,19 +441,20 @@ mod tests {
         }
     }
 
+    fn project_tags(tags: &[&str]) -> Result<CopyPlan, NotesError> {
+        let mut source = SOURCE;
+        source.page.page_tags = tags;
+        plan_shared_copy(OWNER, &source, &TARGET, &REQUEST)
+    }
+
     #[test]
     fn public_categories_are_bounded_and_canonical_before_copy() {
         let exact = "a".repeat(CATEGORY_LEN_MAX);
         let long = "a".repeat(MAX_TAG_BYTES + 1);
-        let project = |tags: &[&str]| {
-            let mut source = SOURCE;
-            source.page.page_tags = tags;
-            plan_shared_copy(OWNER, &source, &TARGET, &REQUEST)
-        };
-        assert!(project(&[&exact]).is_ok());
+        assert!(project_tags(&[&exact]).is_ok());
         let invalid: [&[&str]; 4] = [&[&long], &["x"; MAX_TAGS + 1], &["Plan", "plan"], &[" "]];
         for tags in invalid {
-            assert_eq!(project(tags), Err(NotesError::InvalidCategory));
+            assert_eq!(project_tags(tags), Err(NotesError::InvalidCategory));
         }
         let deep = format!("{}b", "a/".repeat(MAX_TAG_DEPTH));
         for tag in [
@@ -446,7 +471,47 @@ mod tests {
             "a/../b",
             &deep,
         ] {
-            assert_eq!(project(&["Work", tag]), Err(NotesError::InvalidCategory));
+            assert_eq!(
+                project_tags(&["Work", tag]),
+                Err(NotesError::InvalidCategory)
+            );
+        }
+    }
+
+    #[test]
+    fn tag_aliases_are_rejected_without_rewriting_display_names() {
+        for alias in [
+            "Work /Plans",
+            "work/ Plans",
+            "WORK / plans",
+            "Work\u{a0}/Plans",
+        ] {
+            assert_eq!(
+                project_tags(&["Work/Plans", alias]),
+                Err(NotesError::InvalidCategory)
+            );
+        }
+        let tags = ["Work / Plans", "Work/Other"];
+        assert_eq!(project_tags(&tags).unwrap().tags, tags);
+    }
+
+    #[test]
+    fn holds_limit_direct_and_link_access_to_read_only() {
+        for policy in [Policy::Retention, Policy::LegalHold] {
+            for actor in [MEMBER, OWNER] {
+                let mut access = live(actor);
+                access.policy = policy;
+                for (required, expected) in [
+                    (Role::Read, Ok(Role::Read)),
+                    (Role::Write, Err(NotesError::NotFound)),
+                    (Role::Owner, Err(NotesError::NotFound)),
+                ] {
+                    let link = ShareLink { actor, ..LINK };
+                    for path in [AccessPath::Direct, via(link, 150)] {
+                        assert_eq!(authorize(COPY, &access, path, required), expected);
+                    }
+                }
+            }
         }
     }
 
