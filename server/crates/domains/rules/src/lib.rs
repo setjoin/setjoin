@@ -1,6 +1,7 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
 pub mod authority;
+pub mod exchange_rule_migrator;
 pub mod health;
 pub mod hygiene;
 pub mod input;

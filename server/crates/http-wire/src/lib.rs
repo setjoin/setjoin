@@ -3,6 +3,7 @@
 
 #[cfg(feature = "artifact")]
 pub mod artifact;
+pub mod autodiscover;
 #[cfg(feature = "wire")]
 pub mod input;
 #[cfg(feature = "wire")]
@@ -12,6 +13,7 @@ pub mod query;
 pub mod range;
 #[cfg(feature = "wire")]
 pub mod response;
+pub mod wbxml;
 
 #[cfg(feature = "wire")]
 pub use range::{parse_ranges, preconditions};
