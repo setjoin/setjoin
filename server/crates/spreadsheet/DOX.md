@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, C12)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -955,6 +955,67 @@ Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
 from `server/` for the synthetic departmental ledger, edit and reopen cases,
 forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
 same operations remains pending in an authorized isolated environment.
+
+## Data models, relationships and measures (C12, #1163)
+
+`data_model::Definition` holds typed tables, relationships and named measure
+expressions. Call `validate()` to borrow a read-only `Model`. Inspect the
+definition, `diagnostics()`, `related_path`, `related` and `visible_rows` to
+trace a result. Call `evaluate` for one measure or `report` for a sorted
+single-axis pivot with named measures, independent grand totals and model-wide
+diagnostics. After editing the source definition, validate and evaluate again.
+There is no persisted cache, workbook mutation, model export or external I/O.
+
+- `src/data_model.rs` uses C06 `Item` keys. Names and text are exact and
+  case-sensitive. Empty strings share the blank bucket and signed zeros match.
+  Columns admit finite numbers, text, booleans or Excel dates, plus blanks.
+  Use one consistent date system across tables. A declared primary key must
+  exist, contain no blanks and be unique, even on an inactive relationship.
+  A duplicate fails with the table, column and typed key. Row and relationship
+  indices are zero-based in declaration order.
+- `data_model/relationships.rs` normalizes either cardinality to matching
+  primary and foreign key types. Single filtering runs from one to many.
+  Both allows reverse filtering with no immediate return along the same edge.
+  Inactive links receive integrity checks only. A second active filter path
+  or cycle fails validation. RELATED follows active many-to-one hops only.
+  Empty tables, no active links, zero matches and every unmatched foreign key
+  (including blanks) have explicit diagnostics. Unfiltered totals retain
+  unmatched facts. A dimension selection includes only matching keys, so the
+  sum of displayed groups can differ from the total. No synthetic row is added.
+- `data_model/evaluate.rs` intersects equality filters before propagating
+  them. CALCULATE replaces filters on the specified fields and preserves
+  the others. A RELATED expression aggregates one lookup per visible source
+  row. Missing lookups yield blank. Numeric SUM, AVERAGE, MIN and MAX skip
+  blanks and return blank on empty input. COUNT counts nonblank numbers,
+  dates or text. COUNTA also supports booleans. DISTINCTCOUNT includes blank
+  once when present. Counts on no rows give zero. Named arithmetic supports
+  addition, subtraction, multiplication and DIVIDE. Blank operands and zero
+  denominators yield blank (`None`). Nonfinite results fail. Validation checks
+  every measure, including unused dependencies and cycles.
+- `data_model/admission.rs` accepts only a complete single aggregate such
+  as `SUM(Sale[amount])` with simple ASCII identifiers via `parse_dax`.
+  Build compound expressions with `Expr`. Unsupported text returns a
+  structured refusal. `open_xlsx` and ordinary workbook admission reject
+  `xl/model/` and all `customXml/` streams before decompression. Use
+  `open_xlsx` for a structured diagnosis. Both C12 entry points return
+  immutable original bytes and their lowercase SHA-256 on failure, using
+  the crate's existing hash implementation without print metadata framing.
+  No binary PowerPivot import, simulated refresh or conversion to cells occurs.
+
+Limits are 32 tables, 128 columns per table, 100,000 rows and 500,000 cells
+combined, 64 relationships and 500,000 indexed foreign rows combined,
+128 bytes per name, 4,096 bytes per text item and 16 MiB of table text.
+Measures have up to 256 named nodes, 32 levels and 32 filters per context.
+Text admission allows 512 bytes. Reports have at most 4,096 groups and
+256 measures. A shared 8,000,000-unit budget bounds measure expansion and
+row scans per evaluation or report. Errors publish no partial report.
+
+Run `cargo test --locked -p setjoin-spreadsheet --test c12_data_model`
+from `server/` for synthetic evidence. The three-table sales example gives
+West 10, East 8 and North blank, with a grand total of 20 including an
+unmatched sale of 2. Changing the first amount from 4 to 40 yields 56.
+Native Excel LTSC 2024 data-model parity, refresh, incremental calculation
+and save/reopen comparison remain pending in an authorized reference environment.
 
 ## Unverified and next owners
 

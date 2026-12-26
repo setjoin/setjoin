@@ -2889,6 +2889,13 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+/// Raw source receipt, without the print-specific framing below.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex_lower(&hasher.finalize())
+}
+
 const SOURCE_DIGEST_VERSION: &[u8] = b"setjoin-spreadsheet-print-pdf-source-v1";
 
 struct CanonicalHasher {

@@ -38,6 +38,17 @@ proptest! {
     #[test]
     fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = Workbook::from_bytes_with_limits(&raw, &tight_limits());
+        if let Err(refusal) = crate::data_model::open_xlsx(&raw) {
+            prop_assert_eq!(refusal.original(), raw.as_slice());
+        }
+    }
+
+    #[test]
+    fn arbitrary_measure_source_is_closed(text in "\\PC{0,256}") {
+        match crate::data_model::parse_dax(&text) {
+            Ok(expr) => prop_assert!(matches!(expr, crate::data_model::Expr::Aggregate(..))),
+            Err(refusal) => prop_assert_eq!(refusal.original(), text.as_bytes()),
+        }
     }
 
     /// Arbitrary formula text must scan without panicking.

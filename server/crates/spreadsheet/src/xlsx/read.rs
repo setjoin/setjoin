@@ -15,6 +15,7 @@ use super::{
 };
 use crate::address::CellAddr;
 use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
+use crate::data_model::Feature;
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
 use crate::formula::{normalize_formula, scan_sheet_references, sheet_names_equal};
@@ -1715,6 +1716,38 @@ fn app_has_sheet_indexed_metadata(xml: &str) -> Result<bool> {
 
 /// Read and validate an XLSX package.
 pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
+    read_checked(bytes, limits).map_err(|feature| match feature {
+        Feature::Package(error) => error,
+        other => Error::Unsupported(format!("read-only model source: {other:?}")),
+    })
+}
+
+pub(crate) fn read_checked(
+    bytes: &[u8],
+    limits: &Limits,
+) -> std::result::Result<Workbook, Feature> {
+    let archive = open_archive(bytes, limits).map_err(Feature::Package)?;
+    // Refuse model streams before decompressing them or considering any cached cells.
+    for name in archive.file_names() {
+        let part = name.map_err(|e| {
+            Feature::Package(Error::Invalid(format!("invalid ZIP entry name: {e}")))
+        })?;
+        let lower = part.trim_start_matches('/').to_ascii_lowercase();
+        if lower.starts_with("xl/model/") && !lower.ends_with('/') {
+            return Err(Feature::BinaryModel {
+                part: part.into_owned(),
+            });
+        }
+        if lower.starts_with("customxml/") && !lower.ends_with('/') {
+            return Err(Feature::CustomXml {
+                part: part.into_owned(),
+            });
+        }
+    }
+    read_archive(archive, limits).map_err(Feature::Package)
+}
+
+fn open_archive<'a>(bytes: &'a [u8], limits: &Limits) -> Result<ZipArchive<Cursor<&'a [u8]>>> {
     if bytes.len() > limits.max_package_bytes {
         return Err(Error::LimitExceeded(format!(
             "package is {} bytes; limit is {}",
@@ -1722,7 +1755,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits.max_package_bytes
         )));
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    let archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| Error::Invalid(format!("not a readable XLSX/ZIP package: {error}")))?;
     let entry_count = archive.len();
     if entry_count > limits.max_entries {
@@ -1731,6 +1764,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits.max_entries
         )));
     }
+    Ok(archive)
+}
+
+fn read_archive(mut archive: ZipArchive<Cursor<&[u8]>>, limits: &Limits) -> Result<Workbook> {
+    let entry_count = archive.len();
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_uncompressed: usize = 0;
     for index in 0..entry_count {

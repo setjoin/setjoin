@@ -47,6 +47,8 @@
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system and require explicit refresh.
 //! See [`pivot`] for the public model.
+//! [`data_model`] evaluates explicit in-memory relational reports and
+//! provides read-only refusal receipts for unsupported model sources.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -85,6 +87,7 @@
 
 mod address;
 mod conditional_format;
+pub mod data_model;
 mod date;
 mod error;
 mod eval;
