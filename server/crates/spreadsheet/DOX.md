@@ -393,14 +393,14 @@ Examples and expected results come from synthetic workbook tests.
 | BAHTTEXT | Thai baht and satang words, including zero and negative amounts. Absolute value must stay below one trillion baht before and after rounding. |
 | DOLLAR | Text with a dollar sign, grouped thousands and parentheses for negative numbers. |
 | FIXED | Text with optional grouping suppression. Both FIXED and DOLLAR default to two decimals and truncate the places argument to an integer in −308…308. |
-| NUMBERVALUE | Finite number. Defaults to decimal point and grouping comma. Uses the first scalar of each explicit separator, ignores whitespace and grouping before the decimal, and applies each trailing percent sign. Equal or empty separators fail. |
+| NUMBERVALUE | Finite number. Defaults to decimal point and grouping comma when both are omitted. An explicit decimal separator alone disables grouping. Uses the first scalar of each separator, including an explicit space. Ignores other whitespace and applies each trailing percent sign. Equal or empty separators and grouping after the decimal fail. |
 | T | Text unchanged, other non-error values become empty text. Maps over arrays. |
-| VALUE | Finite number from decimal or exponent text with optional US grouping, dollar sign, parentheses or one trailing percent. ISO calendar dates and 24-hour times with optional seconds yield 1900-system serials or day fractions. |
+| VALUE | Finite number from decimal or exponent text with optional US grouping, dollar sign, parentheses or one trailing percent. ISO calendar dates and 24-hour times with optional seconds require ASCII digits in each field and yield 1900-system serials or day fractions. |
 | VALUETOTEXT | Text per element. Both conversion functions render error values as text and in mode 1 surround strings with quotes and double embedded quotes. Other modes outside 0 and 1 fail. |
 | CONCAT | Text from up to 253 arguments, including sparse ranges and arrays in row-major order. |
 | CONCATENATE | Legacy text join for up to 255 scalar arguments. |
 | TEXTAFTER | Text after the requested non-overlapping delimiter, or the typed fallback (default `#N/A`). |
-| TEXTBEFORE | Text before the same match. Negative instances search from the end. Mode 1 compares uppercase Unicode scalars. Match-end adds the search boundary as a final match. An empty delimiter matches immediately. |
+| TEXTBEFORE | Text before the same match. Negative instances search from the end. Mode 1 compares uppercase Unicode scalars. Match-end adds the search boundary as a final match. An empty delimiter matches immediately. Both functions apply these rules and the fallback to empty input, where only instances 1 and −1 are valid. |
 | TEXTJOIN | Text from up to 252 inputs, cycling a delimiter list. Ignoring empty entries skips blanks and empty text. Keeping them preserves absent cells. |
 | TEXTSPLIT | Rectangular spill with optional row delimiters. Row matches precede column matches, with list order breaking ties. Empty delimiters fail. Empty fields are retained by default. Ignoring all fields yields `#CALC!`. Short rows use the supplied scalar pad or `#N/A`. |
 | REPLACE | Text with a one-based Unicode scalar span replaced. Positions beyond the end append. |
@@ -414,10 +414,15 @@ uses decimal digits with ties away from zero, including baht to satang.
 `TEXT` accepts up to 255 UTF-16 units and four semicolon-separated sections
 (positive, negative, zero and text), quoted literals, backslash escapes,
 `General`, `@`, one contiguous numeric mask with `0`, `#`, grouping comma,
-decimal point and percent scaling. Date/time tokens cover `y` through
+decimal point and percent scaling. Each trailing comma after the integer
+or fractional placeholders divides the displayed value by 1,000 before
+rounding. The fourth section preserves literal case. Square brackets must
+be quoted or escaped in every section. Date/time tokens cover `y` through
 `yyyy`, `m` through `mmmm`, `d` through `dddd`, `h`/`hh`, `s`/`ss` and
 `AM/PM`. Names are English. Minutes follow hours or precede seconds.
-Serial 60 retains Excel's fictitious leap day. Scientific, fraction,
+Rounding to the nearest second carries midnight into the next serial day
+and rejects overflow past serial 2,958,465. Serial 60 retains Excel's
+fictitious leap day. Scientific, fraction,
 conditional, color, elapsed-time and locale-specific masks are outside
 this profile. Invalid formats and arguments return `#VALUE!`.
 

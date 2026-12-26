@@ -140,9 +140,9 @@ fn dispatch(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) -> Eval<Value
         }
         "NUMBERVALUE" => {
             let source = text(first)?;
-            let decimal = separator(optional(&mut args, Value::Text(".".into())))?;
-            let group = separator(optional(&mut args, Value::Text(",".into())))?;
-            return parse_decimal(&source, decimal, group, true).map(Value::Number);
+            let decimal = separator(args.next())?;
+            let group = separator(args.next())?.or(decimal.is_none().then_some(','));
+            return parse_decimal(&source, decimal.unwrap_or('.'), group, true).map(Value::Number);
         }
         "VALUE" => return parse_value(first).map(Value::Number),
         "BAHTTEXT" => baht(number(first)?)?,
@@ -338,13 +338,7 @@ fn extract(source: String, mut args: Args, after: bool, ctx: &mut EvalContext<'_
     let match_end = flag(optional(&mut args, Value::Number(0.0)))?;
     let reverse = instance < 0.0;
     let mut remaining = instance.abs() as usize;
-    if remaining == 0 {
-        return Err(invalid());
-    }
-    if source.is_empty() {
-        return Ok(Value::Text(source));
-    }
-    if remaining > source.chars().count() {
+    if remaining == 0 || remaining > source.chars().count().max(1) {
         return Err(invalid());
     }
     let mut cursor = if reverse { source.len() } else { 0 };
@@ -558,19 +552,25 @@ fn substitute(source: String, mut args: Args) -> Eval<String> {
     Ok(out.data)
 }
 
-fn separator(value: Value) -> Eval<char> {
+fn separator(arg: Option<Value>) -> Eval<Option<char>> {
+    let value = match arg {
+        None | Some(Value::Empty) => return Ok(None),
+        Some(value) => value,
+    };
     text(value)?
         .chars()
         .next()
         .filter(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '%' | 'E' | 'e'))
+        .map(Some)
         .ok_or_else(invalid)
 }
 
-fn parse_decimal(source: &str, decimal: char, group: char, localized: bool) -> Eval<f64> {
-    if decimal == group {
+fn parse_decimal(source: &str, decimal: char, group: Option<char>, localized: bool) -> Eval<f64> {
+    if Some(decimal) == group {
         return Err(invalid());
     }
-    let source = source.trim();
+    let ignored_space = |c: char| c.is_whitespace() && c != decimal && Some(c) != group;
+    let source = source.trim_matches(ignored_space);
     if source.is_empty() && localized {
         return Ok(0.0);
     }
@@ -579,7 +579,7 @@ fn parse_decimal(source: &str, decimal: char, group: char, localized: bool) -> E
     let mut exponent = false;
     let mut percent = 0;
     for c in source.chars() {
-        if localized && c.is_whitespace() {
+        if localized && ignored_space(c) {
             continue;
         }
         if c == '%' && (localized || percent == 0) {
@@ -589,7 +589,7 @@ fn parse_decimal(source: &str, decimal: char, group: char, localized: bool) -> E
         } else if c == decimal && !point && !exponent {
             normalized.push('.');
             point = true;
-        } else if c == group && !point && !exponent {
+        } else if Some(c) == group && !point && !exponent {
             continue;
         } else if matches!(c, 'e' | 'E' | '+' | '-' | '0'..='9') {
             exponent |= matches!(c, 'e' | 'E');
@@ -616,22 +616,20 @@ fn parse_value(value: Value) -> Eval<f64> {
     }
 }
 
+fn date_component<T: std::str::FromStr>(field: &str) -> Option<T> {
+    if !field.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    field.parse().ok()
+}
+
 fn parse_value_text(source: &str) -> Eval<f64> {
     let s = source.trim();
     if s.as_bytes().get(4) == Some(&b'-') && s.as_bytes().get(7) == Some(&b'-') {
         let mut parts = s.split('-');
-        let year = parts
-            .next()
-            .and_then(|p| p.parse().ok())
-            .ok_or_else(invalid)?;
-        let month = parts
-            .next()
-            .and_then(|p| p.parse().ok())
-            .ok_or_else(invalid)?;
-        let day = parts
-            .next()
-            .and_then(|p| p.parse().ok())
-            .ok_or_else(invalid)?;
+        let year = parts.next().and_then(date_component).ok_or_else(invalid)?;
+        let month = parts.next().and_then(date_component).ok_or_else(invalid)?;
+        let day = parts.next().and_then(date_component).ok_or_else(invalid)?;
         if s.len() != 10 || parts.next().is_some() {
             return Err(invalid());
         }
@@ -645,7 +643,7 @@ fn parse_value_text(source: &str) -> Eval<f64> {
             parts
                 .next()
                 .or(default)
-                .and_then(|p| p.parse().ok())
+                .and_then(date_component)
                 .ok_or_else(invalid)
         };
         let h = field(None)?;
@@ -676,7 +674,7 @@ fn parse_value_text(source: &str) -> Eval<f64> {
             }
         }
     }
-    let n = parse_decimal(s, '.', ',', false)?;
+    let n = parse_decimal(s, '.', Some(','), false)?;
     Ok(if negative.is_some() || sign.is_some() {
         -n
     } else {
@@ -685,7 +683,7 @@ fn parse_value_text(source: &str) -> Eval<f64> {
 }
 
 // Round the shortest decimal magnitude, avoiding binary half-cent artifacts.
-// Scale moves the decimal point for percent formats without f64 overflow.
+// Shift decimal digits for percentages and scaling commas without f64 arithmetic.
 fn fixed(n: f64, places: f64, grouped: bool, minimum: usize, scale: i32) -> Eval<String> {
     if !(-308.0..=308.0).contains(&places) {
         return Err(invalid());
@@ -733,6 +731,7 @@ fn fixed(n: f64, places: f64, grouped: bool, minimum: usize, scale: i32) -> Eval
     }
     if decimals > 0 {
         result.push('.');
+        result.extend(std::iter::repeat_n('0', decimals - fraction.len()));
         result.extend(fraction.iter().copied().map(char::from));
     }
     Ok(result)
@@ -828,6 +827,8 @@ fn sections(pattern: &str) -> Eval<Vec<Vec<Token>>> {
             _ if quoted => current.push(Token::Literal(c)),
             '\\' => current.push(Token::Literal(chars.next().ok_or_else(invalid)?)),
             ';' => sections.push(std::mem::take(&mut current)),
+            '[' | ']' => return Err(invalid()),
+            _ if sections.len() == 3 => current.push(Token::Code(c)),
             _ => current.push(Token::Code(c.to_ascii_lowercase())),
         }
     }
@@ -898,14 +899,18 @@ fn format_text(value: Value, pattern: &str) -> Eval<String> {
                 result.push("%")?;
             }
             Token::Code('@') => result.push(&format_number(n))?,
-            Token::Code(c) if c.is_ascii_alphabetic() || "[]*?_".contains(c) => {
-                return Err(invalid())
-            }
+            Token::Code(c) if c.is_ascii_alphabetic() || "*?_".contains(c) => return Err(invalid()),
             Token::Code(c) | Token::Literal(c) => result.push(c.encode_utf8(&mut [0; 4]))?,
         }
     }
     if let Some(at) = position {
         let (whole, fraction) = mask.split_once('.').unwrap_or((&mask, ""));
+        // A comma after the last digit placeholder scales by 1,000. Commas
+        // between integer placeholders still request thousands grouping.
+        let whole = whole.trim_end_matches(',');
+        let fraction = fraction.trim_end_matches(',');
+        let commas = mask.matches(',').count() - whole.matches(',').count();
+        scale -= 3 * commas as i32;
         if fraction.contains(['.', ',']) || !mask.contains(['#', '0']) {
             return Err(invalid());
         }
@@ -963,16 +968,20 @@ fn date_text(n: f64, mut tokens: &[Token]) -> Eval<String> {
     if !(0.0..2_958_466.0).contains(&n) {
         return Err(invalid());
     }
-    let serial = n.floor() as usize;
+    let rounded = (n.fract() * 86_400.0).round() as u32;
+    let serial = n.floor() as usize + (rounded / 86_400) as usize;
+    if serial >= 2_958_466 {
+        return Err(invalid());
+    }
     let (year, month, day) = match serial {
         0 => (1900, 1, 0),
         60 => (1900, 2, 29),
-        _ => ExcelDate::from_serial(n)
+        _ => ExcelDate::from_serial(serial as f64)
             .ok()
             .and_then(|d| d.to_ymd())
             .ok_or_else(invalid)?,
     };
-    let seconds = (n.fract() * 86400.0).round() as u32 % 86400;
+    let seconds = rounded % 86_400;
     let hour = seconds / 3600;
     let twelve = tokens.windows(5).any(|w| w == MERIDIEM);
     let mut result = String::new();
@@ -1021,7 +1030,7 @@ fn date_text(n: f64, mut tokens: &[Token]) -> Eval<String> {
                 format!("{h:0width$}")
             }
             ('s', 1 | 2) => format!("{:0width$}", seconds % 60),
-            _ if !c.is_ascii_alphanumeric() && !"[]*?#_".contains(c) => {
+            _ if !c.is_ascii_alphanumeric() && !"*?#_".contains(c) => {
                 result.extend(std::iter::repeat_n(c, width));
                 continue;
             }
