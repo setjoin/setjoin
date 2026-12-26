@@ -17,6 +17,7 @@
 		exportOfficePdf, OfficeApiError, openOfficeDocument, type OfficeVersion
 	} from '$lib/office/nativeOfficeApi';
 	import type { PptxSlide } from '$lib/office/pptxEditorStore.svelte';
+	import { user } from '$lib/stores/auth';
 	import { effectiveCaps, isGuestSession, sessionResolved } from '$lib/stores/session';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 
@@ -157,7 +158,8 @@
 
 	const fileId = $derived(queryId('fileId'));
 	const versionId = $derived(queryId('versionId'));
-	const allowed = $derived(!$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
+	const allowed = $derived(!!$user && $user.accountType !== 'guest'
+		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('drive'));
 	let attempt = $state(0);
 	let deck = $state.raw<Deck>();
 	let errorKey = $state('');
@@ -173,7 +175,8 @@
 			signal.throwIfAborted();
 			const file = rows[0];
 			if (rows.length !== 1 || file.nodeId !== nodeId || file.kind !== 'file' || file.deletedAt !== null
-				|| file.traverseOnly || !/\.pptx$/i.test(file.name) || !file.capabilities.includes('download')) {
+				|| file.traverseOnly || !/\.pptx$/i.test(file.name)
+				|| !Array.isArray(file.capabilities) || !file.capabilities.includes('download')) {
 				throw new OfficeApiError('revoked');
 			}
 			const pin = requested ?? file.headVersionId;
@@ -240,7 +243,9 @@
 {:else if errorKey}
 	<div class="notice">
 		<p role="alert">{t(errorKey)}</p>
-		<Button variant="secondary" onclick={() => attempt++}>{t('common.retry')}</Button>
+		{#if errorKey !== 'drive.errors.BZ323'}
+			<Button variant="secondary" onclick={() => attempt++}>{t('common.retry')}</Button>
+		{/if}
 	</div>
 {:else if deck && allowed}
 	{@const source = deck}

@@ -288,7 +288,7 @@
 										type="button"
 										hidden={selected}
 										disabled={!!selection && phase === 'pending'}
-										aria-label={copy.revokeLabel(guest.displayName, domain)}
+										aria-label={copy.revokeLabel(guest.displayName, domain || copy.domainUnavailable)}
 										onclick={(event) => begin(guest, event.currentTarget)}
 									>{copy.revoke}</button>
 								{/if}

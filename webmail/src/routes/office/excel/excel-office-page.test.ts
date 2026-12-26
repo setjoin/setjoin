@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { tick } from 'svelte';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { page } from '$app/state';
 import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
 import { mailLoginSignal } from '$lib/offline/mailLogin';
+import { sessionResolved } from '$lib/stores/session';
 import {
 	OfficeApiError, exportOfficePdf, openOfficeDocument, recalculateWorkbook, saveOfficeVersion,
 	type OfficeDocument, type OfficePdf
@@ -26,8 +27,12 @@ vi.mock('$lib/stores/auth', async () => {
 	return { user: readable({ userId: 1 }), authIdentity: () => 'user:1' };
 });
 vi.mock('$lib/stores/session', async () => {
-	const { readable } = await import('svelte/store');
-	return { effectiveCaps: readable({ enabledApps: ['drive'] }), isGuestSession: readable(false) };
+	const { derived, readable, writable } = await import('svelte/store');
+	const sessionResolved = writable(true);
+	return {
+		effectiveCaps: derived(sessionResolved, ready => ({ enabledApps: ready ? ['drive'] : [] })),
+		isGuestSession: readable(false), sessionResolved
+	};
 });
 vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
 	...await importOriginal<typeof import('$lib/office/nativeOfficeApi')>(),
@@ -54,6 +59,7 @@ let login: AbortController;
 
 beforeEach(() => {
 	vi.resetAllMocks();
+	sessionResolved.set(true);
 	page.url.search = '?fileId=7';
 	login = new AbortController();
 	vi.mocked(mailLoginSignal).mockReturnValue(login.signal);
@@ -71,6 +77,18 @@ async function show() {
 }
 
 describe('/office/excel', () => {
+	it('shows the loading skeleton and waits for session resolution before opening Drive', async () => {
+		sessionResolved.set(false);
+		render(Excel);
+		expect(screen.getByRole('status', { name: 'Loading files…' })).toHaveAttribute('aria-busy', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('heading', { level: 1, name: 'Excel workbook (XLSX)' })).toHaveClass('sr-only');
+		expect(getNodesMeta).not.toHaveBeenCalled();
+		sessionResolved.set(true);
+		await screen.findByRole('grid', { name: 'Grid' });
+		expect(getNodesMeta).toHaveBeenCalledOnce();
+	});
+
 	it.each(['', '0', '-2', ' 7', '01', '1.5', '3e2', '0x10', '9007199254740992', '7&fileId=9', null])(
 		'refuses fileId %s before contacting Drive', value => {
 			page.url.search = value === null ? '' : '?fileId=' + value;
@@ -111,6 +129,25 @@ describe('/office/excel', () => {
 		expect(input).toHaveValue('A1');
 	});
 
+	it('follows cell and sheet clicks when the mouse focuses each target before click', async () => {
+		await show();
+		const input = screen.getByRole('textbox', { name: 'Name Box' });
+		const formula = screen.getByRole('textbox', { name: 'Formula' });
+		const cell = screen.getByRole('gridcell', { name: 'B2 10' });
+		cell.focus();
+		await tick();
+		await fireEvent.click(within(cell).getByText('10'));
+		expect(input).toHaveValue('B2');
+		expect(formula).toHaveValue('10');
+
+		const tab = screen.getByRole('tab', { name: 'Data' });
+		tab.focus();
+		await tick();
+		await fireEvent.click(tab);
+		expect(input).toHaveValue('A1');
+		expect(formula).toHaveValue("='Grid'!B2+Grid!B4");
+	});
+
 	it('exposes worksheet fields, chart preview and defined names through the real panels', async () => {
 		await show();
 		await fireEvent.click(button('Summary'));
@@ -135,7 +172,7 @@ describe('/office/excel', () => {
 		expect(await screen.findByRole('grid', { name: 'Summary' })).toBeVisible();
 		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
 		expect(recalculateWorkbook).toHaveBeenCalledWith(pin, signal);
-		expect(button('Export')).toBeDisabled();
+		expect(button('Print')).toBeDisabled();
 		await fireEvent.click(button('Save new version'));
 		expect(saveOfficeVersion).toHaveBeenCalledWith({
 			nodeId: 7, family: 'xlsx', baseVersionId: 23, versionToken: 'v23', contentBase64
@@ -166,7 +203,11 @@ describe('/office/excel', () => {
 
 	it('exports only a whole pinned workbook and downloads the PDF', async () => {
 		await show();
-		await fireEvent.click(button('Export'));
+		const trigger = button('Print');
+		expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+		await fireEvent.click(trigger);
+		expect(screen.getByRole('dialog', { name: 'Print area and PDF export' })).toBeVisible();
+		expect(screen.queryByText('Export started.')).toBeNull();
 		await fireEvent.click(button('Export PDF'));
 		expect(exportOfficePdf).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Entire workbook' }));
@@ -179,7 +220,7 @@ describe('/office/excel', () => {
 		const pending = Promise.withResolvers<OfficePdf>();
 		vi.mocked(exportOfficePdf).mockReturnValue(pending.promise);
 		await show();
-		await fireEvent.click(button('Export'));
+		await fireEvent.click(button('Print'));
 		await fireEvent.click(screen.getByRole('tab', { name: 'Entire workbook' }));
 		await fireEvent.click(button('Export PDF'));
 		login.abort();

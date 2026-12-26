@@ -6,13 +6,21 @@ import { page } from '$app/state';
 import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
 import { t } from '$lib/i18n';
 import { exportOfficePdf, OfficeApiError, openOfficeDocument } from '$lib/office/nativeOfficeApi';
+import type { AuthUser } from '$lib/stores/auth';
 import { downloadBlob } from '$lib/utils/downloadBlob';
 import PowerPoint from './+page.svelte';
 
-const session = vi.hoisted(() => ({ login: new AbortController(), guest: false, drive: true }));
+const session = vi.hoisted(() => ({
+	login: new AbortController(), guest: false, drive: true,
+	user: null as Pick<AuthUser, 'accountType'> | null
+}));
 vi.mock('$app/state', async () => {
 	const { SvelteURL } = await import('svelte/reactivity');
 	return { page: { url: new SvelteURL('https://example.test/office/powerpoint') } };
+});
+vi.mock('$lib/stores/auth', async () => {
+	const { readable } = await import('svelte/store');
+	return { user: readable(session.user, set => set(session.user)) };
 });
 vi.mock('$lib/stores/session', async () => {
 	const { readable } = await import('svelte/store');
@@ -102,6 +110,7 @@ const toolbarExport = () => within(screen.getByRole('toolbar', { name: 'Document
 beforeEach(() => {
 	vi.resetAllMocks();
 	session.login = new AbortController();
+	session.user = { accountType: 'member' };
 	session.guest = false;
 	session.drive = true;
 	page.url.search = '?fileId=17';
@@ -122,12 +131,26 @@ describe('/office/powerpoint', () => {
 		expect(openOfficeDocument).not.toHaveBeenCalled();
 	});
 
-	it.each(['guest', 'disabled'])('blocks a %s session before opening Drive', state => {
-		session.guest = state === 'guest';
-		session.drive = state !== 'disabled';
+	it.each([
+		{ guest: true },
+		{ user: { accountType: 'guest' } },
+		{ user: null },
+		{ drive: false }
+	] satisfies Partial<typeof session>[])('blocks access before opening Drive for %j', change => {
+		Object.assign(session, change);
 		render(PowerPoint);
 		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
 		expect(getNodesMeta).not.toHaveBeenCalled();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
+	});
+
+	it.each(['download', null])('denies malformed capabilities (%j) without offering retry', async capabilities => {
+		const malformed = { ...file, capabilities } as unknown as DriveNodeMeta;
+		vi.mocked(getNodesMeta).mockResolvedValue([malformed]);
+		render(PowerPoint);
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
+		expect(screen.queryByRole('button', { name: t('common.retry') })).toBeNull();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
 	});
 
 	it.each([{ nodeId: 18 }, { name: 'Review.docx' }, { headVersionId: null }, { capabilities: [] }])(
@@ -216,6 +239,7 @@ describe('/office/powerpoint', () => {
 		await screen.findByText(file.name);
 		await fireEvent.click(toolbarExport());
 		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
+		expect(screen.queryByRole('button', { name: t('common.retry') })).toBeNull();
 		expect(screen.queryByText(file.name)).toBeNull();
 		expect(downloadBlob).not.toHaveBeenCalled();
 	});
