@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod admin;
 pub mod agent_grant_scope_cap_guard;
+pub mod agent_rate_budget_guard;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;
