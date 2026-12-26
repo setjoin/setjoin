@@ -750,6 +750,22 @@ SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
 byte verification, UI and device wiring, and isolated Outlook Classic comparison
 remain pending. This helper performs no mail changes, downloads or PST moves.
 
+### Post-GA DLP override evaluation (#852)
+
+The [pure Stage-0 model](src/lib/mail/dlpOverridePolicy.ts) and
+[synthetic tests](src/lib/mail/dlpOverridePolicy.test.ts) explore a required
+filing blocked by DLP. Overrides stay OFF under
+[ARCH-042](../docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md).
+First Core GA rejects blocked mail before ordinary review and rechecks policy
+at dispatch. Neither external-send approval nor administrator preview qualifies.
+
+A hypothetical candidate requires justification, explicit policy permission
+and a separate authorized DLP reviewer. Expiry or a change to the request,
+submission or policy invalidates review. The frozen audit snapshot omits free
+text. The model persists nothing, adds no switch and never authorizes sending.
+The post-GA decision owner, validated need and architecture decision remain
+open. Live server, UI and E2E verification are pending.
+
 ### Mail governance review (#983)
 
 The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
@@ -1143,6 +1159,18 @@ A fresh list summary can withdraw one list and restore another together.
 - **Date formatting**: `formatDateShort`.
 - **Container-responsive**: extracts to `<TasksApp>` for split-view slot (M6).
 - **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: available within the existing Tasks route. The service enforces current membership and role for each operation. `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update; a failed status change rolls back and is announced once by its `role="alert"` banner, no toast). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List creation and rename use a focused `Dialog`. A separate list deletion dialog confirms revoking members' access and returning tasks to personal lists. `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). The Tasks SyncCoordinator refresh handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
+
+#### Single-submit board refresh (#945)
+
+`src/lib/tasks/singleSubmitRefreshStability.ts` and its synthetic tests model
+one task creation in pure TypeScript (Stage-0, default OFF). A local idempotency
+token suppresses repeat submits. The check requires an in-flight duplicate
+attempt, exactly one observed `Task/set` POST and one card for the receipt ID
+on the latest refresh. It retains that ID for cleanup even if rendering fails.
+
+Live server, UI and [E2E verification](e2e/DOX.md#single-task-submit-945)
+remain pending. Count the hosted isolated scenario separately from setup and
+teardown, then run the unchanged strict browser workflow. No W0 promotion.
 
 #### Native My Day planner (U07, #1020)
 
@@ -2323,6 +2351,70 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Rule advisor policy (SR0, #754)
+
+[`ruleAdvisorPolicy.ts`](src/lib/rules/ruleAdvisorPolicy.ts) is a pure,
+default-OFF Stage 0 model for synthetic, pre-grouped evidence and read-only
+replay counts. Triage and noise suggestions require matches with zero HURT
+collisions. Deliberate reviews retain collision warnings. Only the same user
+can confirm the current candidate. Confirmation never activates a rule or
+changes a grant. The frozen audit projection contains only actor, time, object,
+change kind and review outcome. It records no successful write.
+
+Cleanup, agent advice and rule health remain post-GA (#768, #770, #804).
+Live server enforcement, audit persistence, UI integration and end-to-end
+verification of this advisor are pending. Existing previews are unchanged.
+
+#### Triage and low-engagement cleanup (SR4, #768)
+
+The [pure Stage 0 model](src/lib/rules/triageNoiseCleanup.ts) and
+[synthetic tests](src/lib/rules/triageNoiseCleanup.test.ts) are **default OFF**.
+Three distinct messages sharing a list or sender and the same manual action
+and target in 14 days trigger checks in List-ID, address, then domain order.
+Triage and cleanup each require a complete, read-only 90-day replay for the
+exact subject and action (archive for cleanup) at the current snapshot.
+It must show at least one match and zero HURT. Conflicting reports veto
+the proposal. Confirmation rechecks the current evidence.
+Cleanup considers lists and unlisted bulk senders with at least five messages
+in 30 days. Any open, read, reply, Safe Sender, personal contact or VIP vetoes
+the group. A sender domain opt-out also vetoes any address or list group
+containing mail from that domain in the same mailbox.
+
+Confirmation returns an intent only. Cleanup offers reversible auto-archive
+first, bundling, eligible RFC 8058 unsubscribe, dismissal and opt-out. Nothing
+is created, deleted, sent or persisted. Live server enforcement, FORCE RLS
+event and opt-out storage, archive undo, UI wiring, disposable PostgreSQL
+integration tests and Playwright E2E verification remain pending.
+
+#### Agent rule proposals and grant review (#770)
+
+[`mcpRuleProposalBridge.ts`](src/lib/rules/mcpRuleProposalBridge.ts) is a pure,
+synthetic Stage-0 model. The bridge defaults OFF independently of the default-ON
+`agent_access` switch. Fixtures supply PolicyGate decisions and Inbox matches
+for flat personal rules. `rules_list` and `rules_preview` require `mail:read`.
+`rules_propose` requires `mail:act` and stages a frozen creation diff with
+90-day counts and overlapping HURT reasons for human review. Approval rechecks
+policy and rule caps. No rule runs and no agent memory is stored.
+
+The Connected Agents and Admin Agent Access model follows the
+[grant evidence contract](../server/crates/domains/agent/DOX.md#grant-review-evidence).
+Two distinct scope-specific BZ330 denials or human rejections trigger review.
+Only scopes unused for 14 days can be removed. A nonempty subset requires
+fresh human step-up. Live MCP, REST and CLI wiring, atomic single-use decisions,
+grant writes, both UIs, Rust replay, server integration and Playwright E2E
+verification remain pending.
+
+#### Rule Health (#804, post-GA)
+
+`src/lib/rules/ruleHealthDiagnostics.ts` is a pure, default-OFF Stage-0 model.
+Synthetic delivery classes, location changes and forwarding links support
+shadow, conflict and loop checks. High regret requires at least three rescues
+and a rate of at least 10%. Dead rules require complete zero-match history
+over at least 60 enabled days. Seven-day attribution alone is insufficient.
+Confirmation returns only a cleanup intent or a scoped dismissal for replay.
+Live EdgeContract and setjoind/Postgres integration, tenant isolation checks,
+durable dismissals, UI and Playwright E2E verification remain pending.
+
 ### Admin console (`src/routes/admin/`)
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
@@ -2969,6 +3061,17 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### First Core GA waves and Exchange qualification (#796)
+
+The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
+[synthetic tests](src/lib/governance/gaWaveQualificationMatrix.test.ts) are
+default OFF. Recorded [wave decisions](../docs/agents/PROGRAM_STATUS.md#first-core-ga)
+stay separate from the checklist. W0 still needs administrator review. W4's
+signed V340 evidence cannot qualify the [W6 baseline and first patch](../docs/verification/2026-12-20-first-core-ga-w6.md).
+Core GA remains on hold. Exchange #1 separately requires the customer estate,
+client builds, AD setup and migration and recovery evidence. Live server, UI,
+E2E and customer lab verification remain pending. No result authorizes rollout.
+
 #### Standard client mail exchange (A14, #981)
 
 The [pure TypeScript contract](src/lib/mail/standardClientMailExchange.ts) and
@@ -2996,6 +3099,27 @@ artifact digest or expected outcome require a rerun. Expiry starts on the named
 UTC day. Even a reviewed match leaves the product unverified and the pilot closed.
 Live server authorization, signature and artifact verification, persistence,
 UI integration and device checks remain pending.
+
+#### Pre-GA zero-legacy cutover (#756)
+
+The [pure TypeScript checklist](src/lib/governance/zeroLegacyCutoverChecklist.ts)
+and [synthetic tests](src/lib/governance/zeroLegacyCutoverChecklist.test.ts)
+cover four local Stage-0 waves. Each check requires one matching candidate
+SHA-256. Wave 4 also requires the raw V001 SHA-256. Missing or pending checks
+block readiness. The checklist compares supplied digests and performs no scans.
+Cutover stays default-OFF even when every synthetic check passes. Live server,
+UI and E2E verification remain pending.
+
+#### Single runtime and sync verification (#772)
+
+The [pure TypeScript contract](src/lib/governance/singleRuntimeSyncContract.ts)
+and [synthetic tests](src/lib/governance/singleRuntimeSyncContract.test.ts)
+check one socket-activated `setjoind` authority, named package metadata,
+separate OCI candidate and runtime digests, and always-on `SyncCoordinator`
+defaults with plain offline policy. Stage-0 rollout stays OFF by default.
+A fixture match grants no upgrade authority. Historical Community V340
+acceptance does not qualify V001 signed release media. That verification,
+Enterprise certification and LTS, and live server, UI and E2E checks remain pending.
 
 #### Personal sync issues and retries (#756)
 
