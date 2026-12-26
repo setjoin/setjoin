@@ -28,7 +28,7 @@
 //!   a text placeholder via `p:ph`) and an optional solid/gradient/theme
 //!   background; no non-text placeholder roles, pictures, groups, tables,
 //!   charts, media, SmartArt, comments, notes, OLE objects, animations,
-//!   transitions or unknown extensions;
+//!   or unknown extensions outside preserved slide transition blocks;
 //! * slide layouts, one or more slide masters, themes, presentation properties,
 //!   view properties, table styles, core properties and app properties that are
 //!   preserved byte-for-byte (a layout's content placeholders can seed a new
@@ -82,6 +82,10 @@
 #![forbid(unsafe_code)]
 
 mod archive;
+mod complex_transition;
+mod complex_transition_render;
+#[cfg(test)]
+mod complex_transition_tests;
 mod document;
 pub mod master_layout;
 mod master_package;
@@ -99,6 +103,13 @@ mod proptest_test;
 #[cfg(test)]
 mod tests;
 
+pub use complex_transition::{
+    complex_transition_variant_catalog, ComplexTransition, GlitterPattern, RippleOrigin,
+    ShredPattern, TransitionInventory, UnknownTransitionRecord,
+};
+pub use complex_transition_render::{
+    ComplexTransitionFrame, InvalidTransitionCanvas, MAX_TRANSITION_SIDE,
+};
 pub use document::{open, OpenOutcome, PresentationDocument, ReadOnlyPresentation};
 pub use model::{
     EditError, ObjectId, ParagraphSnapshot, PlaceholderKind, PlaceholderRef, PresentationSnapshot,

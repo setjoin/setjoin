@@ -13,10 +13,13 @@ use std::fmt;
 
 use roxmltree::Node;
 
+use crate::complex_transition::{
+    check_transition_bounds, ComplexTransition, MAX_ATTRIBUTE_BYTES, MAX_TRANSITION_BYTES,
+};
 use crate::model::{ro, ReadOnlyCode, ReadOnlyReason};
 use crate::ooxml::{
     element_children, element_label, has_non_whitespace_text, is_el, parse_xml, splice,
-    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, PM_NS, R_NS,
+    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, P15_NS, PM_NS, R_NS,
 };
 
 /// Upper bound on explicit transition duration (`p14:dur`, milliseconds).
@@ -370,6 +373,7 @@ pub enum TransitionEffect {
     Wheel {
         spokes: u8,
     },
+    Complex(ComplexTransition),
     Unknown {
         raw_xml: String,
         namespace_hints: Vec<String>,
@@ -399,6 +403,7 @@ impl TransitionEffect {
             Self::Diamond => "diamond",
             Self::Plus => "plus",
             Self::Wheel { .. } => "wheel",
+            Self::Complex(effect) => effect.label(),
             Self::Unknown { .. } => "unknown",
         }
     }
@@ -407,8 +412,12 @@ impl TransitionEffect {
         matches!(self, Self::Unknown { .. })
     }
 
-    pub(crate) const fn uses_p14(&self) -> bool {
-        matches!(self, Self::Reveal { .. })
+    fn extension(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Reveal { .. } => Some(("p14", P14_NS)),
+            Self::Complex(effect) => effect.extension(),
+            _ => None,
+        }
     }
 }
 
@@ -659,6 +668,16 @@ impl SoundAction {
         match self {
             Self::None | Self::StopPreviousSound => Ok(()),
             Self::StartSound { rel_id, name, .. } => {
+                if rel_id.len() > MAX_ATTRIBUTE_BYTES {
+                    return Err(TransitionError::InvalidSoundRelId(
+                        "attribute too long".into(),
+                    ));
+                }
+                if name.as_ref().is_some_and(|s| s.len() > MAX_ATTRIBUTE_BYTES) {
+                    return Err(TransitionError::InvalidSoundName(
+                        "attribute too long".into(),
+                    ));
+                }
                 if rel_id.trim().is_empty() {
                     return Err(TransitionError::EmptySoundRelId);
                 }
@@ -802,22 +821,22 @@ impl SlideTransition {
     /// ever lost or rewritten to `fade`.
     pub fn to_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        self.to_xml_with_namespaces(false, false)
+        self.to_xml_with_namespaces(false, false, false)
     }
 
-    /// Serialize `p14`-dependent transitions (such as [`TransitionEffect::Reveal`])
-    /// wrapped in `<mc:AlternateContent>` with a `<mc:Choice Requires="p14">`
+    /// Serialize Office 2010/2013 transitions in an AlternateContent wrapper
+    /// with the corresponding p14 or p15 Choice
     /// branch carrying the exact transition and a `<mc:Fallback>` branch using
     /// `<p:fade/>` (preserving `thruBlk`, speed, advance settings and sound).
     ///
-    /// Non-`p14` transitions and [`TransitionEffect::Unknown`] return the same
+    /// Base transitions and unknown transitions return the same
     /// output as [`Self::to_xml`].
     pub fn to_alternate_content_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        if !self.effect.uses_p14() {
-            return self.to_xml_with_namespaces(false, false);
-        }
-        let choice_xml = self.to_xml_with_namespaces(true, false)?;
+        let Some((prefix, uri)) = self.effect.extension() else {
+            return self.to_xml_with_namespaces(false, false, false);
+        };
+        let choice_xml = self.to_xml_with_namespaces(uri == P14_NS, uri == P15_NS, false)?;
         let fallback_thru_blk = match self.effect {
             TransitionEffect::Reveal { thru_blk, .. } => thru_blk,
             _ => false,
@@ -832,27 +851,28 @@ impl SlideTransition {
             advance_on_click: self.advance_on_click,
             advance_after_ms: self.advance_after_ms,
         };
-        let fallback_xml = fallback.to_xml_with_namespaces(false, false)?;
+        let fallback_xml = fallback.to_xml_with_namespaces(false, false, false)?;
         Ok(format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:{prefix}=\"{uri}\" Requires=\"{prefix}\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
         ))
     }
 
     pub(crate) fn to_xml_with_namespaces(
         &self,
         slide_declares_p14: bool,
+        slide_declares_p15: bool,
         slide_declares_r: bool,
     ) -> Result<String, TransitionError> {
-        if let TransitionEffect::Unknown { raw_xml, .. } = &self.effect {
-            return Ok(raw_xml.clone());
-        }
-
-        let needs_p14 = self.duration_ms.is_some() || self.effect.uses_p14();
+        let extension = self.effect.extension().map(|(_, uri)| uri);
+        let needs_p14 = self.duration_ms.is_some() || extension == Some(P14_NS);
         let needs_r = matches!(self.sound, SoundAction::StartSound { .. });
 
         let mut attrs = String::new();
         if needs_p14 && !slide_declares_p14 {
             attrs.push_str(&format!(" xmlns:p14=\"{P14_NS}\""));
+        }
+        if extension == Some(P15_NS) && !slide_declares_p15 {
+            attrs.push_str(&format!(" xmlns:p15=\"{P15_NS}\""));
         }
         if let Some(speed) = self.speed {
             attrs.push_str(&format!(" spd=\"{}\"", speed.as_str()));
@@ -933,7 +953,8 @@ impl SlideTransition {
             TransitionEffect::Wheel { spokes } => {
                 children.push_str(&format!("<p:wheel spokes=\"{spokes}\"/>"));
             }
-            TransitionEffect::Unknown { .. } => unreachable!("handled above"),
+            TransitionEffect::Complex(effect) => children.push_str(&effect.xml()),
+            TransitionEffect::Unknown { raw_xml, .. } => return Ok(raw_xml.clone()),
         }
 
         match &self.sound {
@@ -953,12 +974,12 @@ impl SlideTransition {
                     String::new()
                 };
                 let name_attr = match name {
-                    Some(name) => format!(" name=\"{}\"", xml_escape_attr(name)),
+                    Some(name) => format!(" name=\"{}\"", sound_attribute(name)),
                     None => String::new(),
                 };
                 children.push_str(&format!(
                     "<p:sndAc><p:stSnd{loop_attr}><p:snd{r_ns_attr} r:embed=\"{}\"{name_attr}/></p:stSnd></p:sndAc>",
-                    xml_escape_attr(rel_id)
+                    sound_attribute(rel_id)
                 ));
             }
         }
@@ -969,6 +990,14 @@ impl SlideTransition {
             Ok(format!("<p:transition{attrs}>{children}</p:transition>"))
         }
     }
+}
+
+// Literal XML attribute whitespace is normalized to spaces on reopen.
+fn sound_attribute(value: &str) -> String {
+    xml_escape_attr(value)
+        .replace('\t', "&#9;")
+        .replace('\n', "&#10;")
+        .replace('\r', "&#13;")
 }
 
 fn parse_bool(raw: &str) -> Option<bool> {
@@ -1000,7 +1029,7 @@ fn collect_namespace_hints(node: Node<'_, '_>) -> Vec<String> {
     hints.into_iter().collect()
 }
 
-fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> bool {
+pub(crate) fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> bool {
     for attr in node.attributes() {
         if attr.name() == "xmlns" || attr.namespace() == Some("http://www.w3.org/2000/xmlns/") {
             continue;
@@ -1181,7 +1210,7 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             };
             Some(TransitionEffect::Wheel { spokes })
         }
-        _ => None,
+        _ => ComplexTransition::parse(node).map(TransitionEffect::Complex),
     }
 }
 
@@ -1347,6 +1376,7 @@ pub(crate) fn parse_transition_element(
     xml: &str,
     part: &str,
 ) -> Result<SlideTransition, ReadOnlyReason> {
+    check_transition_bounds(node, part)?;
     let raw_xml = xml
         .get(node.range())
         .ok_or_else(|| {
@@ -1442,7 +1472,7 @@ fn validate_alternate_content_branches<'a, 'input>(
     Ok(primary_transition)
 }
 
-fn try_parse_canonical_reveal_alternate_content(
+fn try_parse_canonical_alternate_content(
     node: Node<'_, '_>,
     xml: &str,
     part: &str,
@@ -1455,11 +1485,7 @@ fn try_parse_canonical_reveal_alternate_content(
         return None;
     }
     let (choice, fallback) = (kids[0], kids[1]);
-    if !is_el(choice, MC_NS, "Choice")
-        || !is_only_known_attrs(choice, &[("Requires", None)])
-        || choice.attribute("Requires") != Some("p14")
-        || choice.lookup_namespace_uri(Some("p14")) != Some(P14_NS)
-    {
+    if !is_el(choice, MC_NS, "Choice") || !is_only_known_attrs(choice, &[("Requires", None)]) {
         return None;
     }
     if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
@@ -1469,9 +1495,14 @@ fn try_parse_canonical_reveal_alternate_content(
     let fallback_trans = element_children(fallback).first().copied()?;
 
     let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
-    let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {
+    let (_, uri) = parsed_choice.effect.extension()?;
+    if choice.lookup_namespace_uri(Some(choice.attribute("Requires")?)) != Some(uri) {
         return None;
-    };
+    }
+    let thru_blk = matches!(
+        parsed_choice.effect,
+        TransitionEffect::Reveal { thru_blk: true, .. }
+    );
 
     let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
     let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
@@ -1495,12 +1526,9 @@ fn try_parse_canonical_reveal_alternate_content(
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
 ///
-/// When the block is a canonical `<mc:Choice Requires="p14">` wrapper around
-/// `<p14:reveal>` paired with a matching `<p:fade/>` fallback (matching
-/// `thruBlk`, speed, advance settings and sound, as emitted by
-/// [`SlideTransition::to_alternate_content_xml`]), parses it into the
-/// structured [`TransitionEffect::Reveal`] so direction and black-frame
-/// parameters remain editable and playable. All other `<mc:AlternateContent>`
+/// A recognized extension choice stays editable when its fade fallback
+/// matches the black-frame, speed, advance and sound settings emitted by
+/// [`SlideTransition::to_alternate_content_xml`]. All other `<mc:AlternateContent>`
 /// blocks (including mismatched fallbacks or unknown effects) are preserved
 /// **verbatim** as [`TransitionEffect::Unknown`].
 pub(crate) fn parse_alternate_content_transition(
@@ -1508,10 +1536,11 @@ pub(crate) fn parse_alternate_content_transition(
     xml: &str,
     part: &str,
 ) -> Result<SlideTransition, ReadOnlyReason> {
+    check_transition_bounds(node, part)?;
     let primary_transition = validate_alternate_content_branches(node, part)?;
 
-    if let Some(reveal) = try_parse_canonical_reveal_alternate_content(node, xml, part) {
-        return Ok(reveal);
+    if let Some(transition) = try_parse_canonical_alternate_content(node, xml, part) {
+        return Ok(transition);
     }
 
     let raw_xml = xml
@@ -1557,6 +1586,8 @@ fn root_declares_ns(root: Node<'_, '_>, prefix: &str, uri: &str) -> bool {
 }
 
 fn validate_transition_element_node(node: Node<'_, '_>) -> Result<(), TransitionError> {
+    check_transition_bounds(node, "transition")
+        .map_err(|reason| TransitionError::InvalidUnknownXml(reason.detail))?;
     if is_el(node, PM_NS, "transition") {
         return Ok(());
     }
@@ -1593,6 +1624,11 @@ fn validate_unknown_raw_xml(
     raw_xml: &str,
     enclosing_ns_decls: Option<&str>,
 ) -> Result<(), TransitionError> {
+    if raw_xml.len() > MAX_TRANSITION_BYTES {
+        return Err(TransitionError::InvalidUnknownXml(
+            "transition too large".into(),
+        ));
+    }
     if raw_xml.trim().is_empty() {
         return Err(TransitionError::EmptyUnknownXml);
     }
@@ -1693,14 +1729,16 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = if is_el(node, MC_NS, "AlternateContent") && transition.effect.uses_p14() {
-            transition.to_alternate_content_xml()?
-        } else {
-            transition.to_xml_with_namespaces(
-                root_declares_ns(root, "p14", P14_NS),
-                root_declares_ns(root, "r", R_NS),
-            )?
-        };
+        let markup =
+            if is_el(node, MC_NS, "AlternateContent") && transition.effect.extension().is_some() {
+                transition.to_alternate_content_xml()?
+            } else {
+                transition.to_xml_with_namespaces(
+                    root_declares_ns(root, "p14", P14_NS),
+                    root_declares_ns(root, "p15", P15_NS),
+                    root_declares_ns(root, "r", R_NS),
+                )?
+            };
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }
@@ -1711,6 +1749,7 @@ pub(crate) fn splice_slide_transition(
 
     let markup = transition.to_xml_with_namespaces(
         root_declares_ns(root, "p14", P14_NS),
+        root_declares_ns(root, "p15", P15_NS),
         root_declares_ns(root, "r", R_NS),
     )?;
     let root_slice = xml
