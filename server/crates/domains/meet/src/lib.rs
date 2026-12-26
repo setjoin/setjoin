@@ -5,6 +5,7 @@
 pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
 pub mod dial_in_pstn_policy;
+pub mod hand_raise_queue;
 pub mod host_transfer_guard;
 pub mod http;
 pub mod live_caption_policy;
