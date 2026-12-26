@@ -23,6 +23,7 @@ pub mod permission_migrator;
 pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
+pub mod pst_header;
 pub mod sql;
 pub mod three_way_reconcile;
 pub mod write_fence;
