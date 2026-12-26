@@ -1176,7 +1176,7 @@ describe('ComposeScreen', () => {
 			const subject = editor.getByLabelText('Subject');
 			await waitFor(() => expect(subject).toHaveValue('For approval'));
 			await waitFor(() => expect(view.container.querySelector('.tiptap-editor')).toHaveTextContent(stagedBody));
-			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), undefined, shared ? '9200' : null);
+			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), expect.any(AbortSignal), shared ? '9200' : null);
 			const from = editor.getByLabelText('From') as HTMLSelectElement;
 			expect(from.selectedOptions[0]).toHaveTextContent(sender);
 
@@ -1405,6 +1405,12 @@ describe('ComposeScreen', () => {
 				const expected = alias ? t('compose.sendingAsShared', { name }) : t('compose.sendingOnBehalf', { name });
 				const incorrect = alias ? t('compose.sendingOnBehalf', { name: 'team@example.test' }) : t('compose.sendingAsShared', { name });
 				expect(screen.getByText(expected)).toBeVisible();
+				if (!alias) {
+					const display = screen.getByText('On behalf of · ID 9300 · support@example.test');
+					expect(display).toBeVisible();
+					expect(display.dataset.identity).not.toContain(member.email);
+					expect(composeStore.collectLiveSnapshots()[0].from).toBe(member.email);
+				}
 				expect(screen.queryByText(incorrect)).toBeNull();
 				await submitAs(alias ? '9200' : '9300', alias ? name : member.email);
 			});
@@ -1810,6 +1816,53 @@ describe('ComposeScreen', () => {
 			});
 		});
 
+		it('aborts the certificate read and ignores a late 403 on logout', async () => {
+			const { riskRemediation } = await import('$lib/stores/riskRemediation');
+			const certs = deferred<Response>();
+			let signal: AbortSignal | null | undefined;
+			stubFetchRoutes([
+				['/auth/me/smime/certs', (_url: string, options: RequestInit) => { signal = options.signal; return certs.promise; }],
+				['/auth/me', { email: 'alice@test.local' }],
+				['/api/settings/signatures-list', []],
+				['/jmap', { methodResponses: [] }]
+			]);
+			openCompose({});
+			render(ComposeScreen);
+			await waitFor(() => expect(signal?.aborted).toBe(false));
+			endMailLogin();
+			expect(signal?.aborted).toBe(true);
+			certs.resolve(Response.json({ remediation: 'risk' }, { status: 403 }));
+			await new Promise(resolve => setTimeout(resolve, 0));
+			expect(get(riskRemediation).pending).toBe(false);
+		});
+
+		it('retains personal sender discovery when From switches before /auth/me completes', async () => {
+			const me = deferred<Response>();
+			let signal: AbortSignal | null | undefined;
+			stubFetchRoutes([
+				[/\/auth\/me$/, (_url: string, options: RequestInit) => { signal = options.signal; return me.promise; }],
+				['/auth/me/', {}],
+				['/api/settings/signatures-list', []],
+				['/jmap', { methodResponses: [] }]
+			]);
+			getDelegatedAccountsMock.mockResolvedValue([{
+				id: '42', name: 'team@example.test', isReadOnly: false, grants: ['send_as'], sendAsAliases: []
+			}]);
+			openCompose({});
+			render(ComposeScreen);
+			const from = screen.getByLabelText('From');
+			await screen.findByRole('option', { name: 'team@example.test' });
+			await fireEvent.change(from, { target: { value: 's:42:as' } });
+			expect(signal?.aborted).toBe(false);
+			me.resolve(Response.json({
+				email: 'alice@test.local', aliases: [{ email: 'alias@example.test' }], delegates: [{ email: 'delegate@example.test' }]
+			}));
+			await screen.findByRole('option', { name: 'alias@example.test' });
+			expect(screen.getByRole('option', { name: 'delegate@example.test' })).toBeInTheDocument();
+			expect(from).toHaveValue('s:42:as');
+			expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ from: 'team@example.test', accountId: '42' });
+		});
+
 		it('offers owned aliases and submits the selected alias as From', async () => {
 			emailSetMock.mockClear();
 			stubFetchRoutes([
@@ -1839,6 +1892,29 @@ describe('ComposeScreen', () => {
 			await waitFor(() => {
 				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'alice.sales@test.local' }]);
 			});
+		});
+
+		it('announces the mailbox of a shared alias even when the same address belongs to another mailbox', async () => {
+			const email = 'sales@test.local';
+			getDelegatedAccountsMock.mockResolvedValue(['41', '42'].map(id => ({
+				id, name: 'team' + id + '@test.local', isReadOnly: true, grants: ['send_as'], sendAsAliases: [email]
+			})));
+			openCompose({});
+			const view = render(ComposeScreen);
+			const from = view.getByLabelText('From') as HTMLSelectElement;
+			await waitFor(() => expect(within(from).getAllByRole('option', { name: email })).toHaveLength(2));
+			const keys = new Set<string>();
+			for (const id of ['41', '42']) {
+				const token = 's:' + id + ':alias:' + encodeURIComponent(email);
+				await fireEvent.change(from, { target: { value: token } });
+				expect(from).toHaveValue(token);
+				const live = document.getElementById(from.getAttribute('aria-describedby')!);
+				expect(live).toHaveAttribute('aria-live', 'polite');
+				expect(live).toHaveTextContent('Send as alias · ID ' + id + ' · ' + email);
+				keys.add(live!.querySelector<HTMLElement>('[data-identity]')!.dataset.identity!);
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: id, from: email });
+			}
+			expect(keys.size).toBe(2);
 		});
 
 		it('offers a shared-mailbox alias to send-as delegates and pins submission to that account', async () => {
@@ -2045,6 +2121,20 @@ describe('ComposeScreen', () => {
 				const btn = screen.getByText(label).closest('button')!;
 				expect(btn.disabled).toBe(false);
 			}
+		});
+
+		it('suppresses the global Assist failure toast after sign-out', async () => {
+			const pending = deferred<string>();
+			vi.mocked(assistComplete).mockClear().mockReturnValueOnce(pending.promise);
+			clearToasts();
+			openCompose({ subject: 'Private request' });
+			render(ComposeScreen);
+			await fireEvent.click(await screen.findByText('Draft it'));
+			await waitFor(() => expect(assistComplete).toHaveBeenCalledOnce());
+			endMailLogin();
+			pending.reject(new Error('retired'));
+			await tick();
+			expect(toasts).toHaveLength(0);
 		});
 
 		it('runs Assist with the subject and restores controls after completion', async () => {

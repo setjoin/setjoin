@@ -6,7 +6,7 @@
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
-	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
@@ -46,6 +46,7 @@
 	import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
 	import { ComposeStore, MAX_ATTACH_BYTES, SubmissionMarkerError, type RecipientSource, type RecipientVisibility } from '$lib/stores/composeStore.svelte';
 	import { emailDomain } from '$lib/utils/contactRanking';
+	import { mailIdentity, type MailIdentityKind } from '$lib/mail/identity';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
 	import { directorySearch, setDirectoryAccountId, type DirectoryMember } from '$lib/stores/directory';
 
@@ -136,28 +137,38 @@
 	let editorRef = $state<RichTextEditor | null>(null);
 	let tipTapEditor = $state<Editor | null>(null);
 
+	let handoffQueryRevision = 0;
 	async function searchDraftHandoff() {
-		if (draftHandoffQuery.trim().length < 2) { draftHandoffResults = []; return; }
+		const ticket = ++handoffQueryRevision;
+		const signal = compose.mailboxSignal;
+		const current = () => !signal.aborted && mountedLogin() && ticket === handoffQueryRevision;
+		draftHandoffResults = [];
+		draftHandoffTarget = null;
+		if (draftHandoffQuery.trim().length < 2) { draftHandoffBusy = false; return; }
 		draftHandoffBusy = true; draftHandoffError = '';
 		try {
 			setDirectoryAccountId('-1');
-			draftHandoffResults = await directorySearch(draftHandoffQuery.trim(), 8);
-		} catch { draftHandoffResults = []; draftHandoffError = t('compose.sharedDraftHandoffSearchError'); }
-		finally { draftHandoffBusy = false; }
+			const matches = await directorySearch(draftHandoffQuery.trim(), 8);
+			if (current()) draftHandoffResults = matches;
+		} catch { if (current()) draftHandoffError = t('compose.sharedDraftHandoffSearchError'); }
+		finally { if (current()) draftHandoffBusy = false; }
 	}
 
 	async function handoffSharedDraft() {
 		if (!compose.sharedAccountId || !compose.sharedDraftSession || !draftHandoffTarget || draftHandoffBusy) return;
 		draftHandoffBusy = true; draftHandoffError = '';
+		const signal = compose.mailboxSignal;
 		try {
-			compose.sharedDraftSession = await mailDraftLease({ accountId: compose.sharedAccountId,
+			const lease = await mailDraftLease({ accountId: compose.sharedAccountId,
 				session: compose.sharedDraftSession, action: 'handoff', targetUserId: draftHandoffTarget.id,
 				reason: 'Explicit compose handoff' });
+			if (signal.aborted) return;
+			compose.sharedDraftSession = lease;
 			compose.sharedDraftReadOnly = true;
 			showDraftHandoff = false;
 			showToast(t('compose.sharedDraftHandoffDone', { name: draftHandoffTarget.displayName || draftHandoffTarget.email }), { variant: 'success' });
-		} catch { draftHandoffError = t('compose.sharedDraftHandoffError'); }
-		finally { draftHandoffBusy = false; }
+		} catch { if (!signal.aborted) draftHandoffError = t('compose.sharedDraftHandoffError'); }
+		finally { if (!signal.aborted) draftHandoffBusy = false; }
 	}
 
 	let userEmail = $derived($user?.email ?? '');
@@ -185,7 +196,10 @@
 	// Only a current sender option can supply the mailbox and From address.
 	// A personal sender and an on-behalf sender have distinct values even
 	// when both use the same address.
+	let primaryId = $state('');
 	type SenderOption = {
+		kind: MailIdentityKind;
+		displayAddress?: string;
 		value: string;
 		account: string | null;
 		email: string;
@@ -196,36 +210,41 @@
 	let fromSelectValue = $state('own');
 	let senderOptions = $derived.by(() => {
 		const options: SenderOption[] = [];
-		if (nonempty(userEmail)) options.push({ value: 'own', account: null, email: userEmail, label: userEmail });
+		if (nonempty(userEmail)) options.push({ kind: 'primary', value: 'own', account: null, email: userEmail, label: userEmail });
 		for (const { email, name } of delegates) {
 			if (nonempty(email)) options.push({
-				value: 'd:' + email, account: null, email, label: name ? `${name} <${email}>` : email,
+				kind: 'delegate', value: 'd:' + email, account: null, email, label: name ? `${name} <${email}>` : email,
 			});
 		}
 		for (const { email } of aliases) {
-			if (nonempty(email)) options.push({ value: 'a:' + email, account: null, email, label: email });
+			if (nonempty(email)) options.push({ kind: 'alias', value: 'a:' + email, account: null, email, label: email });
 		}
 		for (const { id, name, sendAsAliases } of sendAsShared) {
 			options.push({
-				value: `s:${id}:as`, account: id, email: name, label: name,
+				kind: 'shared', value: `s:${id}:as`, account: id, email: name, label: name,
 				caption: t('compose.sendingAsShared', { name }),
 			});
 			for (const email of sendAsAliases) {
 				if (nonempty(email)) options.push({
-					value: `s:${id}:alias:${encodeURIComponent(email)}`, account: id, email, label: email,
+					kind: 'alias', value: `s:${id}:alias:${encodeURIComponent(email)}`, account: id, email, label: email,
 					caption: t('compose.sendingAsShared', { name: email }),
 				});
 			}
 		}
 		for (const { id, name } of onBehalfShared) {
 			if (nonempty(userEmail)) options.push({
-				value: `s:${id}:onbehalf`, account: id, email: userEmail,
+				kind: 'behalf', value: `s:${id}:onbehalf`, account: id, email: userEmail, displayAddress: name,
 				label: t('compose.on_behalf_of', { name }), caption: t('compose.sendingOnBehalf', { name }),
 			});
 		}
-		return options;
+		// A repeated grant or alias must not create a duplicate option key.
+		return options.filter((option, index) => options.findIndex(other => other.value === option.value) === index)
+			.map(option => ({
+				...option,
+				identity: mailIdentity(option.kind, option.account ?? primaryId, option.displayAddress ?? option.email, option.value)
+			}));
 	});
-	let fromCaption = $derived(senderOptions.find(option => option.value === fromSelectValue)?.caption);
+	const activeSender = $derived(senderOptions.find(option => option.value === fromSelectValue));
 
 	function canSelectAccount(account: string | null) {
 		return account === compose.sharedAccountId ||
@@ -246,7 +265,10 @@
 		edited();
 		compose.invalidateHydration();
 		compose.fromEmail = sender.email;
-		compose.sharedAccountId = sender.account;
+		if (compose.sharedAccountId !== sender.account) {
+			compose.switchSenderMailbox(sender.account);
+			void loadMailboxes(true);
+		}
 		pickSignatureForAlias(compose.fromEmail);
 	}
 
@@ -399,13 +421,13 @@
 
 	async function loadMeetingRooms(signal?: AbortSignal) {
 		meetingRoomsLoading = true; meetingRoomsError = '';
-		void signal;
 		try {
 			// CalendarEvent/resourceList is the real bookable-rooms seam; the old
 			// fetch hit /api/calendar/rooms — a route that never existed — and
 			// discarded its body even on the success path (silently masked by the
 			// always-ok test stub until the stub failed loudly).
 			const res = await calendarEventResourceList();
+			if (closed || !mountedLogin() || signal?.aborted) return;
 			meetingRooms = ((res.list as { id: string; name: string; email: string; resourceType?: string }[]) ?? [])
 				.filter((r) => (r.resourceType ?? 'room') === 'room');
 			{
@@ -416,7 +438,7 @@
 				);
 			}
 		} catch (e) {
-			if ((e as Error).name === 'AbortError') return;
+			if (closed || !mountedLogin() || signal?.aborted || (e as Error).name === 'AbortError') return;
 			meetingRoomsError = 'Could not load rooms';
 		}
 		finally { if (!signal?.aborted) meetingRoomsLoading = false; }
@@ -455,9 +477,10 @@
 	// One-time initialization from this session's opts. Under the sessions model a
 	// ComposeScreen is mounted once per window (opts are fixed at open()), so this
 	// runs exactly once — not on every store change as the old open-gated effect did.
+	let personalSendersReady: Promise<void> | undefined;
 	let initialized = false;
 	$effect(() => {
-		if (initialized || !session) return;
+		if (initialized || !session || !mountedLogin()) return;
 		initialized = true;
 		const opts = session.opts;
 		// #13 shared-mailbox use-surface: opts.accountId (set when Compose is
@@ -518,7 +541,7 @@
 			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
 			compose.bodyHtml = safeBody;
 			if (safeBody) {
-				tick().then(() => { if (!closed) programmaticSetEditorContent(safeBody); });
+				tick().then(() => { if (!closed && mountedLogin()) programmaticSetEditorContent(safeBody); });
 			}
 		} else if (opts.body) {
 			const prefill = opts.body;
@@ -527,17 +550,21 @@
 			// bodyHtml alone leaves the editor empty (the forward body is sent but
 			// invisible, and lost the moment the user types). Push it in imperatively
 			// once the editor is ready, mirroring the reply-quote path.
-			tick().then(() => { if (!closed) programmaticSetEditorContent(prefill); });
+			tick().then(() => { if (!closed && mountedLogin()) programmaticSetEditorContent(prefill); });
 		}
 
 		loadUndoWindowPref();
+		personalSendersReady = loadPersonalSenders();
 		loadMailboxes();
 		loadSignatures();
 		loadTemplates();
 		// F2: load S/MIME cert state so we can warn at toggle-time (not just at Send).
 		// Non-critical — a failure simply leaves hasDefaultCert false (no hint shown).
-		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', { loginRedirect: null })
+		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', {
+			signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
+		})
 			.then((data) => {
+				if (closed || !mountedLogin()) return;
 				hasDefaultCert = (data.certs ?? []).some((c) => c.isDefault);
 			})
 			.catch(() => {});
@@ -605,13 +632,14 @@
 		return composeStore.registerCloseRequest(currentSession.id, () => requestClose('dock'));
 	});
 
-	// Resolve a shared preset after mailbox discovery. Prefer a matching alias,
-	// then the mailbox's default authorized sender, including on-behalf only.
+	// Hydration may supply an alias after discovery. Keep explicit choices
+	// stable even when another option has the same address.
 	$effect(() => {
 		const id = compose.sharedAccountId;
-		if (!id) return;
+		if (!mountedLogin() || closed) return;
 		const choices = senderOptions.filter(option => option.account === id);
-		const sender = choices.find(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase()) ?? choices[0];
+		if (choices.some(option => option.value === fromSelectValue && option.email === compose.fromEmail)) return;
+		const sender = choices.find(option => option.email.toLowerCase() === compose.fromEmail.toLowerCase()) ?? (id ? choices[0] : undefined);
 		if (!sender) return;
 		fromSelectValue = sender.value;
 		compose.fromEmail = sender.email;
@@ -901,33 +929,61 @@
 	//      removeCategory, addVoteOption, updateVoteOption, removeVoteOption) ---
 	// (GAL/mailtips autocomplete moved to ComposeStore — compose.onGalInput etc.)
 
-	async function loadMailboxes() {
+	// Personal sender discovery belongs to the login. A From change cancels
+	// folder reads but must leave this initial alias list available.
+	async function loadPersonalSenders() {
+		const edge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
 		try {
-			await loadSession();
-			compose.mailboxes = await mailboxGet(undefined, compose.sharedAccountId);
-			const composeAuthEdge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
-			const { data, error, response } = await composeAuthEdge.GET('/auth/me', { credentials: 'include' });
+			const { data, error, response } = await edge.GET('/auth/me', {
+				credentials: 'include', signal: mailLoginSignal()
+			});
+			if (closed || !mountedLogin()) return;
 			if (response.ok && error === undefined && data) {
 				delegates = (data.delegates ?? []) as typeof delegates;
 				aliases = (data.aliases ?? []) as typeof aliases;
-				if (!compose.fromEmail && data.email) compose.fromEmail = data.email;
+				if (!compose.fromEmail && !compose.sharedAccountId && data.email) compose.fromEmail = data.email;
 			}
+		} catch {
+			if (!closed && mountedLogin()) mailboxError = t('compose.mailboxLoadError');
+		}
+	}
+
+	async function loadMailboxes(foldersOnly = false) {
+		const account = compose.sharedAccountId;
+		const signal = compose.mailboxSignal;
+		const current = () => !closed && mountedLogin() && !signal.aborted && compose.sharedAccountId === account;
+		mailboxError = '';
+		try {
+			if (!foldersOnly) {
+				const discovery = await loadSession({ signal });
+				if (!current()) return;
+				primaryId = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+				// Use the same discovery as the primary ID. A folder error
+				// must not suppress the session's authorized From choices.
+				void loadSenders(discovery, current);
+			}
+			const folders = await mailboxGet(undefined, account, signal);
+			if (!current()) return;
+			compose.mailboxes = folders;
+			if (foldersOnly) return;
 			if (!compose.signature) {
 				compose.signature = '--\n' + (userEmail || '') + '\n';
 			}
 		} catch (e) {
+			if (!current()) return;
 			console.error('Failed to load mailboxes', e);
 			mailboxError = t('compose.mailboxLoadError');
 		}
-		// #13: the sendable-shared-account list (the From Select's shared rows) is
-		// independent of the personal mailboxGet load above — a failure here must
-		// not block the rest of compose (the select just omits the shared rows).
+	}
+
+	async function loadSenders(discovery: Awaited<ReturnType<typeof loadSession>>, current: Current) {
 		try {
-			const all = await getDelegatedAccounts();
+			const all = await getDelegatedAccounts(discovery);
+			if (!current()) return;
 			sharedAccounts = all.filter(a => nonempty(a.id) && nonempty(a.name) &&
 				(a.grants.includes('send_as') || a.grants.includes('send_on_behalf') || a.grants.includes('full_access')));
 		} catch {
-			sharedAccounts = [];
+			if (current()) sharedAccounts = [];
 		}
 	}
 
@@ -936,7 +992,7 @@
 		const current = captureEditor(true);
 		const sender = compose.fromEmail;
 		try {
-			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null, signal: compose.mailboxSignal });
 			if (closed || !mountedLogin() || !source || session?.id !== source) return;
 			compose.signatures = Array.isArray(data) ? data : [];
 		} catch { return; }
@@ -1015,7 +1071,8 @@
 	// empty (menu shows the empty state).
 	async function loadTemplates() {
 		try {
-			templates = await emailTemplateList();
+			const list = await emailTemplateList();
+			if (!closed && mountedLogin()) templates = list;
 		} catch { /* unavailable */ }
 	}
 
@@ -1044,9 +1101,12 @@
 	}
 
 	async function loadReplyContext(replyToId: string) {
+		const signal = compose.mailboxSignal;
 		try {
-			await loadSession();
-			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
+			await loadSession({ signal });
+			if (signal.aborted || !mountedLogin()) return;
+			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
+			if (signal.aborted || !mountedLogin()) return;
 			if (email) {
 				if (!compose.to) compose.to = email.from?.[0]?.email || '';
 				const replyBodyHTML = email.bodyHTML || '';
@@ -1067,16 +1127,20 @@
 				}
 			}
 		} catch (e) {
+			if (signal.aborted || !mountedLogin()) return;
 			console.error('Failed to load reply context', e);
 			replyContextFailed = true;
 		}
 	}
 
 	async function loadDraft(draftId: string) {
+		const signal = compose.mailboxSignal;
 		const hydration = compose.beginHydration();
 		try {
-			await loadSession();
-			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
+			await loadSession({ signal });
+			if (signal.aborted || !mountedLogin()) return;
+			const [email] = await emailGet([draftId], FULL_EMAIL_PROPS, signal, compose.sharedAccountId);
+			if (signal.aborted || !mountedLogin()) return;
 			if (!email) return;
 			const editorHydration = compose.applyHydration(hydration, () => {
 				compose.fromEmail = email.from?.[0]?.email || userEmail || '';
@@ -1104,6 +1168,7 @@
 				});
 			}
 		} catch (e) {
+			if (signal.aborted || !mountedLogin()) return;
 			console.error('Failed to load draft', e);
 			if (compose.canApplyHydration(hydration)) draftLoadError = t('compose.draftLoadError');
 		}
@@ -1203,6 +1268,13 @@
 
 		const current = captureEditor();
 		if (!current()) { error = t('compose.send_failed'); return; }
+		// Never stage a message with a placeholder sender while /auth/me is
+		// still resolving. Recheck the editor before acquiring the write.
+		if (!compose.fromEmail) {
+			await personalSendersReady;
+			if (!current() || writeBlocked) return;
+			if (!compose.fromEmail) { error = t('compose.send_failed'); return; }
+		}
 		const write = beginWrite('sending');
 		if (!write) return;
 		const account = compose.sharedAccountId;
@@ -1519,6 +1591,9 @@
 
 	// -- Assist (Task 9) --
 	async function runAssist(action: string) {
+		const signal = compose.mailboxSignal;
+		const current = () => !closed && mountedLogin() && !signal.aborted;
+		if (!current()) return;
 		assistBusy = true;
 		assistHint = t('compose.assistThinking');
 		try {
@@ -1536,17 +1611,19 @@
 				prompt = `Shorten this email body to its essentials. Body only, plain text, no markdown:\n\n${body}`;
 			}
 			const content = await assistComplete([{ role: 'user', content: prompt }], $locale);
-			if (content && editorRef) {
+			if (current() && content && editorRef) {
 				// Assist output is a semi-untrusted channel (LLM output influenced by
 				// quoted attacker email text); sanitize before writing into the editor,
 				// mirroring the reply-context path.
 				editorRef.setContent(sanitizeHTML(content));
 			}
 		} catch {
-			showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
+			if (current()) showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
 		} finally {
-			assistBusy = false;
-			assistHint = '';
+			if (!closed && mountedLogin()) {
+				assistBusy = false;
+				assistHint = '';
+			}
 		}
 	}
 </script>
@@ -1634,15 +1711,22 @@
 
 				<div class="cp-field">
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
-					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue}
+					<select id={`${uid}-from`} class="cp-input cp-input--select" value={fromSelectValue} aria-describedby={`${uid}-sender`}
 						onchange={(event) => handleFromSelectChange(event.currentTarget)}>
-						{#each senderOptions as sender, i (`${sender.value}-${i}`)}
-							<option value={sender.value} disabled={!canSelectAccount(sender.account)}>{sender.label}</option>
+						{#each senderOptions as sender (sender.identity.key)}
+							<optgroup label={sender.identity.label}>
+								<option value={sender.value} disabled={!canSelectAccount(sender.account)}>{sender.label}</option>
+							</optgroup>
 						{/each}
 					</select>
 					<svg class="cp-select-caret" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m6 9 6 6 6-6"></path></svg>
 				</div>
-				{#if fromCaption}<p class="cp-from-caption">{fromCaption}</p>{/if}
+				<p class="cp-from-caption" id={`${uid}-sender`} role="status" aria-live="polite" aria-atomic="true">
+					{#if activeSender}
+						<span data-identity={activeSender.identity.key}>{activeSender.identity.label}</span>
+						{#if activeSender.caption}<span>{activeSender.caption}</span>{/if}
+					{/if}
+				</p>
 
 				{#snippet galDropdown(target: 'to' | 'cc' | 'bcc')}
 					{#if compose.galShow && compose.galTarget === target}
@@ -2237,9 +2321,14 @@
 	.cp-input--subject { font-weight: 500; }
 	.cp-input--error { border-color: var(--danger-solid) !important; }
 	.cp-field-error { color: var(--danger-fg); font-size: var(--text-xs); display: block; margin-top: 2px; }
-	/* #13: informational caption under the From row when From ≠ own (sending as
-	   or on behalf of a shared mailbox). */
-	.cp-from-caption { color: var(--text-caption); font-size: var(--text-xs); margin: -6px 0 4px 74px; }
+	.cp-from-caption {
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		margin: 0 0 var(--space-1);
+		overflow-wrap: anywhere;
+	}
+
+	.cp-from-caption span { display: block; }
 	.cp-reveal-btns { display: flex; gap: var(--space-2); }
 	.cp-field:has(.cp-reveal-btns) .cp-input { min-width: 0; }
 	.cp-reveal-btn { min-width: var(--space-6); min-height: var(--space-6); border: none; background: none; color: var(--text-accent); font-size: var(--text-xs); cursor: pointer; border-radius: var(--radius-sm); }

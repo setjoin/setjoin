@@ -1080,6 +1080,7 @@ export async function logout(): Promise<void> {
 	authAttempt++;
 	checkAuthController?.abort();
 	const leaving = beginMailTeardown();
+	purgeDraftSnapshot();
 	logger.log('logout: start');
 	try {
 		if (!leaving.current()) return;

@@ -1,3 +1,5 @@
+import { mailLoginGeneration } from '$lib/offline/mailLogin';
+import { mailTeardownPending } from '$lib/offline/personalSession';
 import { writable, get } from 'svelte/store';
 
 export interface ComposeAttachment {
@@ -142,6 +144,7 @@ function createComposeStore() {
 		 * user to close one.
 		 */
 		open(opts: ComposeOpts = {}): number | null {
+			if (mailTeardownPending()) return null;
 			let newId: number | null = null;
 			update((s) => {
 				if (s.sessions.length >= MAX_COMPOSE_SESSIONS) return s; // capped — no-op
@@ -221,6 +224,8 @@ function createComposeStore() {
 }
 
 export const composeStore = createComposeStore();
+// Retire minimized editors and their live snapshot callbacks synchronously.
+mailLoginGeneration.subscribe(() => composeStore.reset());
 
 export function reset() {
 	composeStore.reset();

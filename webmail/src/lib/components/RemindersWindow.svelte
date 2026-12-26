@@ -30,6 +30,7 @@
 	});
 
 	onDestroy(() => {
+		store.dispose();
 		offRemindersSync?.();
 		offRemindersSync = null;
 	});

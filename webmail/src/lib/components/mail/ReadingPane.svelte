@@ -210,6 +210,9 @@
 
 	async function runAssist(mode: AssistMode) {
 		if (assistLoading) return;
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
 		assistMode = mode;
 		assistLoading = true;
 		assistError = '';
@@ -228,11 +231,12 @@
 			// SECURITY: the result is rendered as PLAIN TEXT ({assistResult} binding,
 			// never {@html}). LLM output is attacker-influenceable (the email body
 			// feeds the prompt), so treating it as HTML would be an XSS vector.
-			assistResult = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			const result = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (current()) assistResult = result;
 		} catch {
-			assistError = 'failed';
+			if (current()) assistError = 'failed';
 		} finally {
-			assistLoading = false;
+			if (current()) assistLoading = false;
 		}
 	}
 
@@ -283,7 +287,7 @@
 	let replyBusy = $derived(sendBlocked(replyKey));
 	let replyRevision = 0;
 	let closed = false;
-	onDestroy(() => { closed = true; });
+	onDestroy(() => { closed = true; suggestionCache.clear(); });
 
 	// Smart-reply quick-response chips (#14): 1-tap short replies suggested from
 	// the message content via the existing assist provider. Cached per message so
@@ -294,8 +298,10 @@
 
 	async function loadReplySuggestions() {
 		if (!featureAssist || isSent || replyText.trim()) return;
-		const id = email.id;
-		const cached = suggestionCache.get(id);
+		const login = captureMailLogin();
+		const key = replyKey;
+		const current = () => login() && !closed && key === replyKey;
+		const cached = suggestionCache.get(key);
 		if (cached) {
 			replySuggestions = cached;
 			return;
@@ -309,21 +315,24 @@
 			// SECURITY: chips render as PLAIN TEXT (button label binding, never
 			// {@html}); clicking only fills the reply box for review (never auto-sends).
 			const raw = await assistComplete([{ role: 'user', content: prompt }], $locale);
+			if (!current()) return;
 			const parsed = raw
 				.split('\n')
 				.map((l) => l.replace(/^[\s\-*\d.)"']+/, '').replace(/["']+$/, '').trim())
 				.filter(Boolean)
 				.slice(0, 3);
-			suggestionCache.set(id, parsed);
+			suggestionCache.set(key, parsed);
 			replySuggestions = parsed;
 		} catch {
-			replySuggestions = [];
+			if (current()) replySuggestions = [];
 		}
 	}
 
-	// Reset suggestions when the open message changes (cache still keyed by id).
+	// Message IDs can repeat in another mailbox.
 	$effect(() => {
 		void replyKey;
+		assistLoading = false;
+		dismissAssist();
 		replyText = '';
 		replySuggestions = [];
 	});

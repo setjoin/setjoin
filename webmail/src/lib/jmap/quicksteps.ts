@@ -5,6 +5,7 @@
 // re-checks message ownership in the reducer. This module only shapes the call and
 // surfaces the method-level error envelope as a thrown Error.
 
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { jmapCall, getAccountId } from './client';
 import type { JmapMethodResponse, QuickStep, QuickStepAction } from '$lib/types/jmap';
 
@@ -18,7 +19,9 @@ function assertOk(resp: JmapMethodResponse): JmapMethodResponse {
 
 /** List the account's quick steps, ordered by position. */
 export async function listQuickSteps(): Promise<QuickStep[]> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['QuickStep/get', { accountId }, '0']]);
 	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 	return ((resp.list as QuickStep[]) ?? []).map((qs) => ({

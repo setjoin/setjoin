@@ -3,7 +3,7 @@ import { httpRequest } from '$lib/http';
 import { hasCapability, isNative } from '$lib/native';
 import {
 	captureMailLogin, captureMailRequest, captureMetadataMember, hasMailMember,
-	discoverDesktopSession, mailLoginGeneration, metadataAdmission, metadataCredentialRevision
+	discoverDesktopSession, mailLoginGeneration, mailLoginSignal, metadataAdmission, metadataCredentialRevision
 } from '$lib/offline/personalSession';
 import { metadataOnlyHost } from '$lib/offline/metadataBridge';
 import type { E5PreviewProjection } from '$lib/offline/e5AdminPreview';
@@ -181,7 +181,7 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 				current, latest: eligible,
 				async load(stillCurrent, hosted) {
 					const res = await httpRequest(path, {
-						loginRedirect: null, cache: 'no-store', stillCurrent,
+						loginRedirect: null, cache: 'no-store', signal: mailLoginSignal(), stillCurrent,
 						...(hosted && { mode: 'same-origin', redirect: 'error' })
 					});
 					if (!stillCurrent() || !res.ok ||
@@ -205,7 +205,7 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 		if (member) {
 			if (!current()) return;
 			const res = await httpRequest('/.well-known/jmap', {
-				loginRedirect: null, cache: 'no-store', stillCurrent: current
+				loginRedirect: null, cache: 'no-store', signal: mailLoginSignal(), stillCurrent: current
 			});
 			if (!current() || !res.ok) return;
 			const session = await res.json() as JmapSession;
@@ -221,7 +221,7 @@ async function discoverSession(replaceRotatedRequest: boolean, live: () => boole
 			}
 			return;
 		}
-		const res = await httpRequest(path, { loginRedirect: null });
+		const res = await httpRequest(path, { loginRedirect: null, signal: mailLoginSignal(), stillCurrent: current, cache: 'no-store' });
 		const session = await res.json() as JmapSession;
 		if (current() && session) jmapSession.set(session);
 	} catch {
