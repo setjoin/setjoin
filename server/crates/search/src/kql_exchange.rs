@@ -66,6 +66,17 @@ pub enum Date {
     LastYear,
 }
 
+impl Date {
+    fn is_statically_after(self, other: Self) -> bool {
+        // Relative endpoints require the caller's mailbox clock.
+        let calendar = |date| match date {
+            Self::Calendar { year, month, day } => Some((year, month, day)),
+            _ => None,
+        };
+        matches!((calendar(self), calendar(other)), (Some(lo), Some(hi)) if lo > hi)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParseError {
     TooLong,
@@ -242,8 +253,16 @@ impl<'a> Parser<'a> {
             "hasattachment" => boolean(value).map(Term::HasAttachment),
             "isread" => boolean(value).map(Term::IsRead),
             "isflagged" => boolean(value).map(Term::IsFlagged),
-            "received" => comparison(value, date).map(Term::Received),
-            "size" => comparison(value, size).map(Term::Size),
+            "received" => match comparison(value, date)? {
+                Comparison::BetweenInclusive(lo, hi) if lo.is_statically_after(hi) => {
+                    Err(ParseError::InvalidDate)
+                }
+                filter => Ok(Term::Received(filter)),
+            },
+            "size" => match comparison(value, size)? {
+                Comparison::BetweenInclusive(lo, hi) if lo > hi => Err(ParseError::InvalidSize),
+                filter => Ok(Term::Size(filter)),
+            },
             _ => Err(ParseError::UnknownField),
         }
     }
@@ -474,6 +493,29 @@ mod tests {
             (r#"received:"last week""#, Comparison::Equal(Date::LastWeek)),
         ] {
             assert_eq!(parse(query), Ok(Expr::Term(Term::Received(value))));
+        }
+    }
+
+    #[test]
+    fn inclusive_ranges_compare_normalized_bytes_and_calendar_dates() {
+        for query in ["size:100..50", "size:1MB..1023KB"] {
+            assert_eq!(parse(query), Err(ParseError::InvalidSize), "{query}");
+        }
+        for query in [
+            "received:2025-12-31..2020-01-01",
+            "received:3/1/2024..2024-02-29",
+            "received:2024-02-29..2/28/2024",
+        ] {
+            assert_eq!(parse(query), Err(ParseError::InvalidDate), "{query}");
+        }
+        for query in [
+            "size:1024..1KB",
+            "received:2024-02-29..2/29/2024",
+            "received:12/31/2024..1/1/2025",
+            "received:2024-01-01..today",
+            "received:yesterday..2024-01-01",
+        ] {
+            assert!(parse(query).is_ok(), "{query}");
         }
     }
 

@@ -71,7 +71,8 @@ pub struct DsnRequest<'a> {
     /// One to 1000 recipients from the same original envelope.
     pub recipients: &'a [Recipient<'a>],
     /// Raw message, or an empty slice to omit the optional header part.
-    /// CRLF and LF delimit physical lines. Headers must be printable ASCII.
+    /// CRLF and LF delimit physical lines. Excerpted fields accept printable
+    /// ASCII and horizontal tabs, including space- or tab-prefixed folds.
     /// At most 4096 bytes of complete Date, From, To, Cc, Subject and
     /// Message-ID fields are returned, only with a confirmed blank line.
     pub original_message: &'a [u8],
@@ -154,36 +155,50 @@ fn header_excerpt(message: &[u8]) -> Result<String, DsnError> {
     let mut field_start = 0;
     let mut full = false;
     for (index, raw) in message.split_inclusive(|&b| b == b'\n').enumerate() {
-        let Some(line) = raw.strip_suffix(b"\n") else {
-            if !printable(raw) {
-                return Err(DsnError::InvalidHeaders);
-            }
+        let terminated = raw.strip_suffix(b"\n");
+        let line = terminated.map_or(raw, |line| line.strip_suffix(b"\r").unwrap_or(line));
+        if line.len() > MAX_LINE || line.iter().any(|&b| b.is_ascii_control() && b != b'\t') {
+            return Err(DsnError::InvalidHeaders);
+        }
+        if terminated.is_none() {
             break;
-        };
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        }
         if line.is_empty() {
             return Ok(excerpt);
         }
-        if line.len() > MAX_LINE || !printable(line) {
-            return Err(DsnError::InvalidHeaders);
-        }
-        let line = std::str::from_utf8(line).map_err(|_| DsnError::InvalidHeaders)?;
-        if line.starts_with(' ') {
-            if index == 0 || line.trim().is_empty() {
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            if index == 0 || line.trim_ascii().is_empty() {
                 return Err(DsnError::InvalidHeaders);
             }
         } else {
-            let (name, _) = line.split_once(':').ok_or(DsnError::InvalidHeaders)?;
-            if name.is_empty() || name.contains(' ') {
+            let name = line
+                .iter()
+                .position(|&b| b == b':')
+                .and_then(|end| line.get(..end))
+                .ok_or(DsnError::InvalidHeaders)?;
+            if name.is_empty() || !name.iter().all(u8::is_ascii_graphic) {
                 return Err(DsnError::InvalidHeaders);
             }
             field_start = excerpt.len();
             copying = ["Date", "From", "To", "Cc", "Subject", "Message-ID"]
                 .iter()
-                .any(|field| name.eq_ignore_ascii_case(field));
+                .any(|field| name.eq_ignore_ascii_case(field.as_bytes()));
         }
-        if copying && !full {
-            if excerpt.len() + line.len() + 2 > MAX_HEADER_BYTES {
+        // Folds inherit the field's disposition. Never decode excluded values.
+        if !copying {
+            continue;
+        }
+        if !line.is_ascii() {
+            return Err(DsnError::InvalidHeaders);
+        }
+        if !full {
+            let line = std::str::from_utf8(line).map_err(|_| DsnError::InvalidHeaders)?;
+            let next_len = excerpt
+                .len()
+                .checked_add(line.len())
+                .and_then(|len| len.checked_add(2))
+                .ok_or(DsnError::InvalidHeaders)?;
+            if next_len > MAX_HEADER_BYTES {
                 // Drop the entire folded field, including earlier lines.
                 excerpt.truncate(field_start);
                 full = true;
@@ -412,6 +427,47 @@ mod tests {
     }
 
     #[test]
+    fn tab_folds_follow_their_field_without_leaking_skipped_headers() {
+        let raw = b"Subject:\treport\r\n\tcontinued\r\n\
+                    Received: from relay.example.test\r\n\tby mx.example.test\r\n\
+                    \tSubject: hidden\r\nX-Private: \xff\r\n\tmore\r\n\
+                    To: user@example.test\r\n\r\nbody";
+        let expected = b"Subject:\treport\r\n\tcontinued\r\nTo: user@example.test\r\n\r\n";
+        let dsn = build_dsn(&request(&[FAILED], raw)).unwrap();
+        assert_eq!(
+            dsn.message(),
+            build_dsn(&request(&[FAILED], expected)).unwrap().message()
+        );
+        assert_eq!(
+            header_excerpt(raw).unwrap(),
+            "Subject:\treport\r\n\tcontinued\r\nTo: user@example.test\r\n"
+        );
+        assert_eq!(
+            header_excerpt(b"Subject: report\r\n\t\xff\r\n\r\n"),
+            Err(DsnError::InvalidHeaders)
+        );
+    }
+
+    #[test]
+    fn tabs_cannot_disguise_invalid_fields_or_inject_lines() {
+        for raw in [
+            "\torphan\r\n\r\n",
+            "Sub\tject: bad\r\n\r\n",
+            "Subject: ok\r\n\t \r\n\r\n",
+            "Subject: ok\r\n\tbad\0value\r\n\r\n",
+            "Subject: ok\r\n\tbad\rBcc: hidden\r\n\r\n",
+            "Subject: ok\r\n\tfolded\r\n--boundary\r\n\r\n",
+            "Received: relay\r\n\tby mx\r\nSubject: bad\0value\r\n\r\n",
+        ] {
+            assert_eq!(
+                build_dsn(&request(&[FAILED], raw.as_bytes())).err(),
+                Some(DsnError::InvalidHeaders),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
     fn caps_normalized_headers_at_complete_field_boundaries() {
         let line = format!("Subject: {}\n", "a".repeat(989));
         let prefix = line.repeat(4);
@@ -428,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_controls_in_every_text_input_including_later_recipients() {
+    fn only_original_header_values_accept_horizontal_tabs_among_controls() {
         for c in (0u8..=31)
             .map(char::from)
             .chain(['\x7f', '\u{85}', '\u{2028}', '\u{2029}'])
@@ -464,10 +520,17 @@ mod tests {
                 assert!(build_dsn(&request(&[FAILED, invalid], b"")).is_err());
             }
             let raw = format!("Subject: before{c}after\r\n\r\n");
-            assert_eq!(
-                header_excerpt(raw.as_bytes()),
-                Err(DsnError::InvalidHeaders)
-            );
+            if c == '\t' {
+                assert_eq!(
+                    header_excerpt(raw.as_bytes()).unwrap(),
+                    "Subject: before\tafter\r\n"
+                );
+            } else {
+                assert_eq!(
+                    header_excerpt(raw.as_bytes()),
+                    Err(DsnError::InvalidHeaders)
+                );
+            }
         }
     }
 
