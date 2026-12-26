@@ -61,6 +61,10 @@
 //! row/column formula indexes, and recalculation bounds each cell separately
 //! plus the overall run, failing closed with `Error::LimitExceeded` without
 //! committing partial caches when a budget is exhausted.
+//! [`Workbook::recalculate_with_limits`] applies a [`LimitProfile`] to full
+//! or incremental runs, with cooperative cancellation and [`RecalcTelemetry`]
+//! on every exit. It rejects syntax and cycles before publishing results.
+//! The original calculation methods retain the C02 recovery behavior.
 //! Editing a literal value or formula, or inserting/deleting rows or columns,
 //! discards every cached formula result on save and sets `fullCalcOnLoad`;
 //! sheet copies clear only rewritten formulas' caches and also request
@@ -114,10 +118,13 @@ pub use formula::{
     quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,
     SheetReference,
 };
-pub use limits::Limits;
+pub use limits::{
+    CancelReason, CancelToken, LimitKind, LimitProfile, Limits, RecalcError, RecalcOutcome,
+    RecalcTelemetry,
+};
 pub use model::{validate_sheet_name, Cell, Sheet, Workbook, DEFAULT_DATE_FORMAT};
 pub use names::{validate_defined_name, DefinedName, ScopedDefinedName};
-pub use recalc::{CellLocation, RecalcReport};
+pub use recalc::{CellLocation, RecalcMode, RecalcReport};
 pub use spill::{SpillBlockerKind, SpillDiagnostic, SpillRange};
 pub use table::{StructuredRef, StructuredRefSpecifier, TableColumn, TableDef, TotalsRowFunction};
 pub use validation::{
