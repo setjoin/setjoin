@@ -249,6 +249,55 @@ pub struct PivotTable {
 }
 
 impl PivotTable {
+    /// Charge owned strings and collections before a scratch copy. Items
+    /// and refreshed snapshots share Arc storage, but retained cache cells
+    /// still count toward the logical work limit.
+    pub(crate) fn charge_copy<E>(
+        &self,
+        mut charge: impl FnMut(usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let d = &self.definition;
+        charge(1 + d.name.len() + d.sheet.len() + self.preserved.bytes())?;
+        if let PivotSource::Range { sheet, .. } | PivotSource::Table(sheet) = &d.source {
+            charge(sheet.len())?;
+        }
+        for name in d
+            .dimensions()
+            .chain(&self.headers)
+            .chain(d.groups.keys())
+            .chain(d.values.iter().map(|(name, _)| name))
+            .chain(&self.last_error)
+        {
+            charge(1 + name.len())?;
+        }
+        for (name, selection) in d.filters.iter().chain(&d.slicers) {
+            let (Selection::Include(items) | Selection::Exclude(items)) = selection;
+            charge(1 + name.len() + items.len())?;
+        }
+        for (name, formula) in &d.calculated_fields {
+            charge(1 + name.len() + formula.len())?;
+        }
+        for item in &d.calculated_items {
+            charge(1 + item.field.len() + item.name.len() + item.formula.len())?;
+        }
+        for cell in self.imported_display.values() {
+            charge(
+                1 + match cell {
+                    CellValue::Text(s) | CellValue::Error(s) => s.len(),
+                    _ => 0,
+                },
+            )?;
+        }
+        if let Some(snapshot) = self.previous() {
+            charge(
+                snapshot.records.len() * snapshot.fields.len()
+                    + snapshot.display.len()
+                    + snapshot.grid.len(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn definition(&self) -> &PivotDefinition {
         &self.definition
     }

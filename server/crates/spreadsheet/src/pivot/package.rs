@@ -34,6 +34,20 @@ struct Parts {
     extension_start: String,
 }
 
+impl Preserved {
+    pub(super) fn bytes(&self) -> usize {
+        [&self.table, &self.cache, &self.records]
+            .iter()
+            .map(|part| {
+                part.start.len()
+                    + part.extra.len()
+                    + part.extensions.len()
+                    + part.extension_start.len()
+            })
+            .sum()
+    }
+}
+
 impl Parts {
     fn open(&self, tag: &str, attrs: &[(&str, String)]) -> String {
         let mut start = if self.start.is_empty() {

@@ -270,7 +270,8 @@ fn tables_reject_bad_axes_cycles_and_cumulative_exhaustion() {
         &Default::default(),
     );
     measured.result.unwrap();
-    let copy_work = 3 + "A1+B1".len();
+    let namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let copy_work = 3 + "A1+B1".len() + "xmlns".len() + namespace.len();
     let units = copy_work + measured.telemetry.work_units + 1;
     assert!(data_table(&book, axis("A1", &[Number(1.)]), None, &out, &work(units)).is_ok());
     for limits in [
@@ -498,8 +499,15 @@ fn infeasible_cancelled_or_truncated_search_never_offers_a_partial_best() {
         manager.solve(&lp, &cancelled()),
         SolveOutcome::Cancelled
     ));
-    // Seven planes give 21 candidate intersections plus final verification.
-    for limit in [iterations(1), iterations(21), work(1), work(85)] {
+    // Three samples, three pivots and one final verification.
+    assert_eq!(solved(manager.solve(&lp, &iterations(7))).value(), 20.);
+    for limit in [
+        iterations(1),
+        iterations(4),
+        iterations(6),
+        work(1),
+        work(85),
+    ] {
         assert!(matches!(
             manager.solve(&lp, &limit),
             SolveOutcome::LimitExceeded
@@ -733,4 +741,360 @@ fn typed_axes_and_unicode_names_use_the_same_input_checks() {
         manager.goal_seek(goal(1.), &limits),
         SolveOutcome::InvalidModel(_)
     ));
+}
+
+fn linear_book(
+    n: usize,
+    formula: &str,
+    constraints: Vec<Constraint>,
+) -> (Workbook, Solver, Vec<CellLocation>) {
+    let mut book = Workbook::new();
+    let variables: Vec<_> = ["A1", "B1", "C1", "D1", "E1", "F1"][..n]
+        .iter()
+        .map(|name| variable(name))
+        .collect();
+    let inputs: Vec<_> = variables.iter().map(|v| v.input).collect();
+    for cell in &inputs {
+        book.set_cell_value(0, cell.address, Number(1.)).unwrap();
+    }
+    book.set_formula(0, a1("G1"), formula).unwrap();
+    let model = Solver {
+        variables,
+        constraints,
+        output: at("G1"),
+        objective: Objective::Maximize,
+        tolerance: 1e-9,
+    };
+    (book, model, inputs)
+}
+
+#[test]
+fn dependent_planes_do_not_invalidate_the_three_variable_optimum() {
+    let (mut book, mut lp, inputs) = linear_book(
+        3,
+        "A1+B1+C1",
+        vec![
+            constraint(&[1., 1., 1.], Relation::LessEqual, 10.),
+            constraint(&[1., 2., 3.], Relation::LessEqual, 20.),
+            constraint(&[2., 3., 4.], Relation::GreaterEqual, 5.),
+        ],
+    );
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let solution = solved(manager.solve(&lp, &iterations(32)));
+    assert_eq!(solution.value(), 10.);
+    let x = solution.changes()[0].1;
+    let y = solution.changes()[1].1;
+    let z = solution.changes()[2].1;
+    assert_eq!(x + y + z, 10.);
+    assert!(x + 2. * y + 3. * z <= 20. && 2. * x + 3. * y + 4. * z >= 5.);
+    // The last plane is now exactly the sum of the other two.
+    lp.constraints[2].rhs = 30.;
+    for row in &mut lp.constraints {
+        row.relation = Relation::Equal;
+    }
+    for _ in 0..3 {
+        lp.constraints.rotate_left(1);
+        let result = solved(manager.solve(&lp, &iterations(32)));
+        assert!((result.value() - 10.).abs() <= lp.tolerance);
+    }
+}
+
+#[test]
+fn parallel_decimal_slab_has_both_extrema() {
+    let (mut book, mut lp, inputs) = linear_book(
+        2,
+        "A1+B1",
+        vec![
+            constraint(&[0.1, 0.7], Relation::LessEqual, 1.),
+            constraint(&[1., 7.], Relation::GreaterEqual, 2.),
+        ],
+    );
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let limits = RunLimits::default();
+    let max = solved(manager.solve(&lp, &limits));
+    assert!((max.value() - 10.).abs() <= lp.tolerance);
+    lp.objective = Objective::Minimize;
+    let min = solved(manager.solve(&lp, &limits));
+    assert!((min.value() - 2. / 7.).abs() <= lp.tolerance);
+}
+
+#[test]
+fn six_variables_scale_through_the_constraint_cap() {
+    let mut rows = Vec::new();
+    for i in 0..6 {
+        let mut a = [0.; 6];
+        a[i] = 1.;
+        rows.push(constraint(&a, Relation::GreaterEqual, 1.));
+        rows.push(constraint(&a, Relation::LessEqual, 2. + i as f64));
+    }
+    let (mut book, mut lp, inputs) = linear_book(6, "SUM(A1:F1)", rows);
+    assert_eq!(lp.constraints.len(), 12);
+    assert_eq!(lp.variables.len(), MAX_VARIABLES);
+    let original = book.to_bytes().unwrap();
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let limits = RunLimits {
+        max_iterations: 32,
+        ..work(150_000)
+    };
+    for count in [12, MAX_CONSTRAINTS] {
+        lp.constraints
+            .resize(count, constraint(&[1.; 6], Relation::LessEqual, 27.));
+        let result = solved(manager.solve(&lp, &limits));
+        assert_eq!(result.value(), 27.);
+        for (i, &(_, x)) in result.changes().iter().enumerate() {
+            assert_eq!(x, 2. + i as f64);
+        }
+    }
+    assert_eq!(manager.workbook().to_bytes().unwrap(), original);
+}
+
+#[test]
+fn blands_rule_terminates_on_beales_cycling_example() {
+    let (mut book, lp, inputs) = linear_book(
+        4,
+        "10*A1-57*B1-9*C1-24*D1",
+        vec![
+            constraint(&[0.5, -5.5, -2.5, 9.], Relation::LessEqual, 0.),
+            constraint(&[0.5, -1.5, -0.5, 1.], Relation::LessEqual, 0.),
+            constraint(&[1., 0., 0., 0.], Relation::LessEqual, 1.),
+        ],
+    );
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let result = solved(manager.solve(&lp, &iterations(20)));
+    assert!((result.value() - 1.).abs() <= lp.tolerance);
+    assert_eq!(
+        solved(manager.solve(&lp, &iterations(20))).changes(),
+        result.changes()
+    );
+}
+
+#[test]
+fn shifted_bounds_fixed_inputs_and_redundant_equalities() {
+    let (mut book, mut lp, inputs) = linear_book(
+        3,
+        "2*A1-B1+C1+10",
+        vec![
+            constraint(&[1., 1., 0.], Relation::Equal, -1.),
+            constraint(&[2., 2., 0.], Relation::Equal, -2.),
+            constraint(&[1., 0., 0.], Relation::LessEqual, -2.),
+            constraint(&[0., 1., 0.], Relation::GreaterEqual, -3.),
+            constraint(&[0., 0., 0.], Relation::Equal, 0.),
+        ],
+    );
+    lp.variables[0].lower = -5.;
+    lp.variables[1].lower = -1.;
+    lp.variables[2].lower = 3.;
+    lp.variables[2].upper = 3.;
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let limits = RunLimits::default();
+    let max = solved(manager.solve(&lp, &limits));
+    assert_eq!(max.value(), 8.);
+    assert_eq!(
+        max.changes(),
+        &[(at("A1"), -2.), (at("B1"), 1.), (at("C1"), 3.)]
+    );
+    lp.objective = Objective::Target(8. + 0.5e-9);
+    assert_eq!(solved(manager.solve(&lp, &limits)).value(), 8.);
+    lp.objective = Objective::Target(8. + 2e-9);
+    assert!(matches!(
+        manager.solve(&lp, &limits),
+        SolveOutcome::Infeasible
+    ));
+    lp.constraints
+        .push(constraint(&[0., 0., 1.], Relation::Equal, 4.));
+    assert!(matches!(
+        manager.solve(&lp, &limits),
+        SolveOutcome::Infeasible
+    ));
+}
+
+#[test]
+fn phase_one_evicts_artificial_variables_and_rejects_nonfinite_shifts() {
+    let (mut book, mut lp, inputs) = linear_book(
+        2,
+        "A1+B1",
+        vec![
+            constraint(&[-1., 1.], Relation::Equal, 0.),
+            constraint(&[1., 0.], Relation::LessEqual, 5.),
+        ],
+    );
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let limits = RunLimits::default();
+    assert_eq!(solved(manager.solve(&lp, &limits)).value(), 10.);
+    lp.variables[0].lower = -f64::MAX;
+    lp.variables[0].upper = f64::MAX;
+    assert!(matches!(
+        manager.solve(&lp, &limits),
+        SolveOutcome::InvalidModel(_)
+    ));
+    lp.variables[0].upper = 0.;
+    lp.constraints[0].coefficients[0] = 2.;
+    assert!(matches!(
+        manager.solve(&lp, &limits),
+        SolveOutcome::InvalidModel(_)
+    ));
+}
+
+#[test]
+fn error_in_spill_follower_blocks_application_and_solution() {
+    let mut book = book("A1*2");
+    book.set_array_formula(0, a1("D1"), "1/(A1-{0,5})").unwrap();
+    book.recalculate().unwrap();
+    let original = book.to_bytes().unwrap();
+    let mut probe = book.clone();
+    probe.set_cell_value(0, a1("A1"), Number(5.)).unwrap();
+    probe.recalculate().unwrap();
+    assert_eq!(probe.effective_value(0, a1("D1")), Some(&Number(0.2)));
+    assert_eq!(
+        probe.spilled_value(0, a1("E1")),
+        Some(&Error("#DIV/0!".into()))
+    );
+    let mut manager = ScenarioManager::new(&mut book, &inputs()).unwrap();
+    let limits = RunLimits::default();
+    manager
+        .create("bad spill", &[Number(5.), Number(3.)])
+        .unwrap();
+    assert!(matches!(
+        manager.apply("bad spill", &limits),
+        Err(Failure::InvalidModel(_))
+    ));
+    assert!(matches!(
+        manager.goal_seek(goal(10.), &limits),
+        SolveOutcome::InvalidModel(_)
+    ));
+    assert_eq!(manager.workbook().to_bytes().unwrap(), original);
+    assert_eq!(
+        manager.workbook().spilled_value(0, a1("E1")),
+        Some(&Number(-1. / 3.))
+    );
+}
+
+fn table_with_work(book: &Workbook, units: usize) -> Result<DataTable, Failure> {
+    data_table(
+        book,
+        axis("A1", &[Number(2.)]),
+        None,
+        &[at("C1")],
+        &work(units),
+    )
+}
+
+#[test]
+fn scratch_charges_names_layout_and_spill_text_before_cloning() {
+    let mut named = book("A1+B1");
+    assert!(table_with_work(&named, 512).is_ok());
+    let text = "x".repeat(2048);
+    named
+        .set_defined_name("Comment", &format!("\"{text}\""))
+        .unwrap();
+    assert_eq!(table_with_work(&named, 512), Err(Failure::LimitExceeded));
+    assert!(table_with_work(&named, 20_000).is_ok());
+
+    let mut spill = book("A1+B1");
+    let xml = replace_part_text(
+        &spill.to_bytes().unwrap(),
+        "xl/worksheets/sheet1.xml",
+        |xml| {
+            xml.replace(
+                "</worksheet>",
+                &format!("<headerFooter><oddHeader>{text}</oddHeader></headerFooter></worksheet>"),
+            )
+        },
+    );
+    let layout = Workbook::from_bytes(&xml).unwrap();
+    assert_eq!(table_with_work(&layout, 512), Err(Failure::LimitExceeded));
+    assert!(table_with_work(&layout, 20_000).is_ok());
+
+    // The formula text and full-recalc work are identical. Only the hot
+    // workbook also retains a text ghost, with a numeric anchor cache.
+    spill
+        .set_formula(0, a1("D1"), &format!("{{1,\"{text}\"}}"))
+        .unwrap();
+    let cold = spill.clone();
+    spill.recalculate().unwrap();
+    assert_eq!(spill.spilled_value(0, a1("E1")), Some(&Text(text.clone())));
+    let mut probe = cold.clone();
+    let run = probe.recalculate_with_limits(
+        setjoin_spreadsheet::RecalcMode::Full,
+        &Default::default(),
+        &Default::default(),
+    );
+    run.result.unwrap();
+    let units = run.telemetry.work_units + text.len() + 512;
+    assert!(table_with_work(&cold, units).is_ok());
+    assert_eq!(table_with_work(&spill, units), Err(Failure::LimitExceeded));
+    assert!(table_with_work(&spill, units + text.len() + 1).is_ok());
+}
+
+#[test]
+fn scratch_charges_pivot_definition_imported_display_and_retained_records() {
+    use setjoin_spreadsheet::pivot::{CalculatedItem, PivotDefinition, PivotSource, Selection};
+    let mut book = book("A1+B1");
+    book.set_cell_value(0, a1("A2"), Text("Units".into()))
+        .unwrap();
+    for row in 3..=502 {
+        book.set_cell_value(0, a1(&format!("A{row}")), Number(2.))
+            .unwrap();
+    }
+    let mut def = PivotDefinition::new(
+        "Inventory",
+        PivotSource::Range {
+            sheet: "Sheet1".into(),
+            start: a1("A2"),
+            end: a1("A502"),
+        },
+        "Sheet1",
+        a1("H1"),
+    );
+    def.values
+        .push(("Units".into(), setjoin_spreadsheet::TotalsRowFunction::Sum));
+    book.add_pivot(def.clone()).unwrap();
+    assert!(table_with_work(&book, 1400).is_ok());
+    book.refresh_pivot("Inventory").unwrap();
+    assert_eq!(table_with_work(&book, 1400), Err(Failure::LimitExceeded));
+    assert!(table_with_work(&book, 2000).is_ok());
+    let reopened = Workbook::from_bytes(&book.to_bytes().unwrap()).unwrap();
+    assert!(!reopened
+        .pivot("Inventory")
+        .unwrap()
+        .imported_display()
+        .is_empty());
+    assert!(table_with_work(&reopened, 3000).is_ok());
+    def.slicers
+        .insert("Units".into(), Selection::Exclude(Default::default()));
+    def.calculated_fields
+        .insert("Tax".into(), "Units*0.1".into());
+    def.calculated_items.push(CalculatedItem {
+        field: "Units".into(),
+        name: "Extra".into(),
+        formula: "1+".repeat(2000),
+    });
+    book.update_pivot(def).unwrap();
+    assert_eq!(table_with_work(&book, 3000), Err(Failure::LimitExceeded));
+    assert!(table_with_work(&book, 10_000).is_ok());
+}
+
+#[test]
+fn rescaled_constraints_keep_the_same_optimum_across_signs_and_order() {
+    // Adding the two tight inequalities gives 3(x+y) <= 21. Both
+    // equalities intersect at (2,5), independently of row scaling.
+    let (mut book, mut lp, inputs) = linear_book(2, "A1+B1", vec![]);
+    lp.variables[0].lower = -3.;
+    lp.variables[1].lower = -4.;
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    for scale in [1e-6, 0.1, 1., 3., 1e5] {
+        lp.constraints = vec![
+            constraint(&[2. * scale, scale], Relation::LessEqual, 9. * scale),
+            constraint(&[-1., -2.], Relation::GreaterEqual, -12.),
+            constraint(&[-1., 0.], Relation::LessEqual, -1.),
+            constraint(&[1., 1.], Relation::LessEqual, 7.),
+        ];
+        for _ in 0..lp.constraints.len() {
+            lp.constraints.rotate_left(1);
+            let result = solved(manager.solve(&lp, &iterations(32)));
+            assert!((result.value() - 7.).abs() <= lp.tolerance);
+            assert!((result.changes()[0].1 - 2.).abs() <= lp.tolerance);
+            assert!((result.changes()[1].1 - 5.).abs() <= lp.tolerance);
+        }
+    }
 }

@@ -991,28 +991,39 @@ unsupported. There is no runtime wiring or add-in execution.
   constant denominator. Nonlinear objectives, names, other functions and
   integer optimization are outside this profile.
 
-  The solver enumerates intersections of active constraint and bound planes
-  with scaled partial pivoting. It recalculates the objective at feasible
-  vertices, then selects an extremum or interpolates a target along the
-  segment joining the extrema. It verifies bounds, constraint residuals
-  and the recalculated objective before returning. Tolerance is positive,
-  finite and absolute. Near-singular pivots and non-finite arithmetic fail
-  closed. Enumeration may exhaust its budget before visiting every vertex.
+  After the affine check the solver uses `n + 1` full recalculations to
+  sample the lower corner and each single-axis upper endpoint. It shifts
+  variables by their lower bounds, adds upper-bound rows, and scales the
+  constraint rows. Phase I of primal simplex minimizes the sum of artificial
+  variables to find a feasible basis. Phase II optimizes the sampled linear
+  objective. Both use Bland's rule for entering variables and minimum-ratio
+  ties. A target can be interpolated between feasible extrema.
+
+  The solver checks the proposed point against the original bounds and
+  unscaled constraints, then fully recalculates its objective. Tolerance is
+  positive, finite and absolute. Non-finite arithmetic, an unstable equality
+  basis or an unbounded direction in a supposedly finite box produces
+  `InvalidModel`. An infeasible model or unreachable target produces
+  `Infeasible`. Exhausting the budget never returns a partial solution.
 - Both searches return `Solved`, `Infeasible`, `LimitExceeded`, `Cancelled`
   or `InvalidModel`. Only `Solved` carries a single-use proposal. Inspect
   `changes()` and `value()` before calling `confirm`. The manager rejects a
   foreign, superseded or cancelled proposal. Scenario `apply` and solution
   `confirm` swap in a fully staged workbook while preserving undo history.
-  Formula errors block publication. `restore` reinstates the exact initial
+  Formula errors, including errors in spill followers even when the anchor
+  is clean, block publication. `restore` reinstates the exact initial
   state, including styles, dirty flags and any untrusted file caches, even
   when another calculation would fail. Dropping the manager ends restoration
   and keeps the last applied state.
 - Every trial uses strict full recalculation on a scratch workbook. No
   imported `<v>` supplies an answer. `RunLimits` shares a `CancelToken` and
-  at most 16,000,000 work units across the operation, including copy charges
-  for cell and text data, solver work and engine telemetry. The hard iteration
-  ceiling is 65,536 scenario rows, table trials, goal samples or active sets,
-  including final search verification. Copies admit at most 256 sheets and
+  at most 16,000,000 work units across the operation. Before cloning, the
+  engine charges for cells, text, extra parts, defined-name XML, sheet layout,
+  spill values and pivot definitions, preserved XML, imported display values
+  and retained cache cells. Tableau work and full recalculations draw from
+  the same budget. The hard iteration ceiling is 65,536 scenario rows,
+  table trials, objective samples or simplex pivots, including final search
+  verification. Copies admit at most 256 sheets and
   100,000 explicit cells. Engine memory and calculation limits also apply.
 - `describe` accepts 1–100,000 finite numeric observations and up to 255
   increasing finite bin boundaries. It returns count, mean, population
@@ -1022,8 +1033,10 @@ unsupported. There is no runtime wiring or add-in execution.
 
 `tests/c13_whatif.rs` exercises synthetic poisoned intermediate and objective
 caches, typed tables and errors, scenario restoration, increasing and
-decreasing goals, fractional equality targets, extrema, invalid models,
-infeasibility, budgets, cancellation, stale confirmation, statistics and
+decreasing goals, fractional equality targets, extrema, parallel and
+dependent constraints, cycling, six-variable models through the 32-row
+constraint cap, spill errors, invalid models, infeasibility, snapshot and
+search budgets, cancellation, stale confirmation, statistics and
 save/reopen with source edits. **Native Excel LTSC 2024 parity is pending.**
 No isolated reference build or native Solver comparison was used.
 

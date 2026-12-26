@@ -37,7 +37,7 @@ type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug, Clone)]
 pub struct RunLimits {
-    /// Counts scenario rows, table trials, goal samples or active sets,
+    /// Counts scenario rows, table trials, formula samples and simplex pivots,
     /// including a final verification trial for a successful search.
     pub max_iterations: usize,
     /// Shared across the entire operation, including every full recalc.
@@ -96,6 +96,26 @@ impl<'a> Budget<'a> {
         bounded(book.sheet_count(), 256)?;
         for part in &book.extras {
             self.charge(part.data.len())?;
+        }
+        if let Some(xml) = &book.meta.defined_names {
+            self.charge(xml.len())?;
+        }
+        for pivot in &book.meta.pivots {
+            pivot.charge_copy(|units| self.charge(units))?;
+        }
+        for sheet in book.sheets() {
+            let layout = &sheet.layout;
+            for (name, xml) in layout
+                .root_attrs
+                .iter()
+                .chain(&layout.before_data)
+                .chain(&layout.after_data)
+            {
+                self.charge(name.len() + xml.len())?;
+            }
+        }
+        for value in book.calc.spill.ghost_values.values() {
+            self.charge(1 + text_bytes(value))?;
         }
         // Bound the copy before allocating it, even for an in-memory book
         // constructed without the package reader's admission limits.
@@ -175,7 +195,7 @@ fn check_value(value: &CellValue) -> Result<()> {
 }
 
 fn text_bytes(value: &CellValue) -> usize {
-    if let CellValue::Text(text) = value {
+    if let CellValue::Text(text) | CellValue::Error(text) = value {
         return text.len();
     }
     0
@@ -195,6 +215,15 @@ fn write(book: &mut Workbook, at: CellLocation, value: &CellValue) -> Result<()>
 // Only invoked on a successfully recalculated candidate. Previews can
 // display worksheet errors, but an errored trial cannot be committed.
 fn verify_candidate(trial: &Workbook) -> Result<()> {
+    if trial
+        .calc
+        .spill
+        .ghost_values
+        .values()
+        .any(|v| matches!(v, CellValue::Error(_)))
+    {
+        return Err(InvalidModel("calculated spill contains errors"));
+    }
     for (_, cell) in trial.sheets().iter().flat_map(|sheet| sheet.cells()) {
         if cell.is_formula() && matches!(cell.cached, None | Some(CellValue::Error(_))) {
             return Err(InvalidModel("calculated workbook contains errors"));

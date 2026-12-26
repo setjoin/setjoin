@@ -2,6 +2,7 @@ use super::*;
 use crate::sum::CompensatedSum;
 
 mod affine;
+mod simplex;
 
 pub const MAX_VARIABLES: usize = 6;
 pub const MAX_CONSTRAINTS: usize = 32;
@@ -245,67 +246,24 @@ impl ScenarioManager<'_> {
         }
         let mut trial = budget.scratch(self.live)?;
         affine::check(self.live, model, &mut budget)?;
-        let mut planes = model.constraints.clone();
+        // Sample the lower corner and its n axis endpoints. Keep all probes
+        // inside the box, including fixed variables and nonzero lower bounds.
+        let mut point: Vec<_> = vars.iter().map(|v| v.lower).collect();
+        let base = model.sample(&mut trial, &point, &mut budget)?;
+        let mut costs = Vec::with_capacity(n);
         for (i, var) in vars.iter().enumerate() {
-            for rhs in [var.lower, var.upper] {
-                let mut coefficients = vec![0.; n];
-                coefficients[i] = 1.;
-                planes.push(Constraint {
-                    coefficients,
-                    relation: Relation::Equal,
-                    rhs,
-                });
-            }
+            let width = finite(var.upper - var.lower)?;
+            point[i] = var.upper;
+            let end = model.sample(&mut trial, &point, &mut budget)?;
+            point[i] = var.lower;
+            costs.push(if width == 0. {
+                0.
+            } else {
+                finite((end - base) / width)?
+            });
         }
-
-        // Every nonempty bounded polytope has vertices. Try each choice
-        // of n active planes, including bounds. Never return a partial best.
-        let mut active: Vec<_> = (0..n).collect();
-        let mut lowest: Option<(f64, Vec<f64>)> = None;
-        let mut highest: Option<(f64, Vec<f64>)> = None;
-        loop {
-            budget.step(n.pow(3) + n * planes.len())?;
-            if let Some(mut point) = intersection(&planes, &active)? {
-                if model.feasible(&mut point)? {
-                    let value = model.sample(&mut trial, &point, &mut budget)?;
-                    if lowest.as_ref().is_none_or(|(low, _)| value < *low) {
-                        lowest = Some((value, point.clone()));
-                    }
-                    if highest.as_ref().is_none_or(|(high, _)| value > *high) {
-                        highest = Some((value, point));
-                    }
-                }
-            }
-            let Some(i) = (0..n).rev().find(|&i| active[i] < planes.len() - n + i) else {
-                break;
-            };
-            active[i] += 1;
-            for j in i + 1..n {
-                active[j] = active[j - 1] + 1;
-            }
-        }
-
-        let (low, a) = lowest.ok_or(Infeasible)?;
-        let (high, b) = highest.ok_or(Infeasible)?;
-        let (expected, mut point) = match model.objective {
-            Objective::Minimize => (low, a),
-            Objective::Maximize => (high, b),
-            Objective::Target(t) if (t - low).abs() <= model.tolerance => (t, a),
-            Objective::Target(t) if (t - high).abs() <= model.tolerance => (t, b),
-            Objective::Target(t) if between(t, low, high) => {
-                // Convex combinations preserve all linear constraints.
-                let weight = (t - low) / finite(high - low)?;
-                (
-                    t,
-                    a.iter()
-                        .zip(b)
-                        .map(|(x, y)| (1. - weight) * x + weight * y)
-                        .collect(),
-                )
-            }
-            Objective::Target(_) => return Err(Infeasible),
-        };
-        budget.step(n * planes.len())?;
+        let (expected, mut point) = simplex::solve(model, base, &costs, &mut budget)?;
+        budget.charge(n * (model.constraints.len() + 1))?;
         if !model.feasible(&mut point)? {
             return Err(InvalidModel("constraint verification failed"));
         }
@@ -332,6 +290,7 @@ fn evaluate(book: &mut Workbook, output: CellLocation, budget: &mut Budget<'_>) 
 
 impl Solver {
     fn sample(&self, trial: &mut Workbook, point: &[f64], budget: &mut Budget<'_>) -> Result<f64> {
+        budget.step(self.variables.len())?;
         for (var, &x) in self.variables.iter().zip(point) {
             write(trial, var.input, &CellValue::Number(x))?;
         }
@@ -363,53 +322,4 @@ impl Solver {
         }
         Ok(true)
     }
-}
-
-// Scaled Gauss-Jordan elimination with partial pivoting. Parallel or
-// redundant planes do not define a vertex. Reject unstable near-pivots.
-fn intersection(planes: &[Constraint], active: &[usize]) -> Result<Option<Vec<f64>>> {
-    let n = active.len();
-    let mut matrix = Vec::new();
-    for &index in active {
-        let plane = &planes[index];
-        let mut row = plane.coefficients.clone();
-        let scale = row.iter().map(|v| v.abs()).fold(0., f64::max);
-        if scale == 0. {
-            return Ok(None);
-        }
-        row.push(plane.rhs);
-        for x in &mut row {
-            *x = finite(*x / scale)?;
-        }
-        matrix.push(row);
-    }
-    for i in 0..n {
-        let mut pivot = i;
-        for j in i + 1..n {
-            if matrix[j][i].abs() > matrix[pivot][i].abs() {
-                pivot = j;
-            }
-        }
-        matrix.swap(i, pivot);
-        let divisor = matrix[i][i];
-        if divisor == 0. {
-            return Ok(None);
-        }
-        if divisor.abs() < 64. * f64::EPSILON {
-            return Err(InvalidModel("ill-conditioned linear constraints"));
-        }
-        for x in &mut matrix[i][i..] {
-            *x = finite(*x / divisor)?;
-        }
-        let normalized = matrix[i].clone();
-        for (j, row) in matrix.iter_mut().enumerate() {
-            if i != j {
-                let factor = row[i];
-                for k in i..=n {
-                    row[k] = finite(row[k] - factor * normalized[k])?;
-                }
-            }
-        }
-    }
-    Ok(Some(matrix.iter().map(|row| row[n]).collect()))
 }
