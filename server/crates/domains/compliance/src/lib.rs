@@ -9,6 +9,7 @@ pub mod dlp_exchange_policy;
 pub mod export;
 pub mod kql;
 pub mod mailbox_audit_query;
+pub mod mrm_retention_tags;
 pub mod retention;
 pub mod retention_mrm;
 pub mod search;
