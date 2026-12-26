@@ -6,6 +6,7 @@ mod accepted_drain_adapter_tests;
 pub mod breakout_room_plan;
 pub mod caption_sync_guard;
 pub mod chapter_export_guard;
+pub mod chapter_marker_guard;
 pub mod chapter_marker_index;
 pub mod consent_withdrawal_plan;
 pub mod dvr_seek_window;
