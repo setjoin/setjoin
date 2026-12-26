@@ -49,12 +49,12 @@ fn policy_domain(input: &str) -> Option<String> {
     Some(domain)
 }
 
-/// Strict local profile of RFC 8461 §3.2. Only the destination itself and
-/// its subdomains may be named, even for an exact MX. This excludes outsourced
-/// MX domains. Reject ambiguous singleton fields before the shared parser
-/// applies its first-value rule. Well-formed extension fields remain legal.
+/// Strict local profile of RFC 8461 §3.2. Exact MX hosts and wildcard suffixes
+/// may belong to third-party providers. Each must be a valid hostname with a
+/// registrable domain. Reject duplicate singleton fields before the shared
+/// parser applies its first-value rule. Well-formed extensions remain legal.
 pub fn parse_policy(domain: &str, body: &[u8]) -> Result<sts::Policy, ParseError> {
-    let domain = policy_domain(domain).ok_or(ParseError::Mx)?;
+    policy_domain(domain).ok_or(ParseError::Mx)?;
     if body.len() > MAX_POLICY_BYTES {
         return Err(ParseError::TooLarge);
     }
@@ -80,13 +80,7 @@ pub fn parse_policy(domain: &str, body: &[u8]) -> Result<sts::Policy, ParseError
                 if suffix.ends_with('.') || hostname(suffix).is_none() {
                     return Err(ParseError::Mx);
                 }
-                let suffix = suffix.to_ascii_lowercase();
-                if !suffix
-                    .strip_suffix(&domain)
-                    .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
-                {
-                    return Err(ParseError::Mx);
-                }
+                psl::domain_str(&suffix.to_ascii_lowercase()).ok_or(ParseError::Mx)?;
                 continue;
             }
             _ => continue,
@@ -338,6 +332,35 @@ mod tests {
     }
 
     #[test]
+    fn outsourced_mx_patterns_authorize_only_matching_hosts() {
+        for (pattern, host, mismatch) in [
+            (
+                "*.mail.protection.outlook.com",
+                "tenant.mail.protection.outlook.com",
+                "a.b.mail.protection.outlook.com",
+            ),
+            (
+                "aspmx.l.google.com",
+                "aspmx.l.google.com",
+                "alt.aspmx.l.google.com",
+            ),
+            ("*.outlook.com", "mx.outlook.com", "evil.example"),
+        ] {
+            let body = format!("version: STSv1\nmode: enforce\nmx: {pattern}\nmax_age: 60");
+            let mut cache = PolicyCache::new(DOMAIN).unwrap();
+            let guard = cache.resolve(DOMAIN, 0, published("1", &body)).unwrap();
+            assert_eq!(
+                guard.check_mx(host, Ok(None)).unwrap().evaluate(TLS),
+                Decision::Compliant
+            );
+            assert_eq!(
+                guard.check_mx(mismatch, Ok(None)).err(),
+                Some(Failure::ValidationFailure)
+            );
+        }
+    }
+
+    #[test]
     fn any_unsafe_pattern_invalidates_the_entire_response() {
         for pattern in [
             "",
@@ -345,9 +368,15 @@ mod tests {
             "*",
             "*.",
             "*.org",
-            "*.badexample.org",
-            "outside.test",
-            "example.org.example.net",
+            "com",
+            "*.com",
+            "co.uk",
+            "*.co.uk",
+            "*.CO.UK",
+            "localhost",
+            "*.internal",
+            "*.local",
+            "*.arpa",
             "*.*.example.org",
             "a*.example.org",
             "a..example.org",
@@ -356,6 +385,8 @@ mod tests {
             "mx.example.org.",
             "192.0.2.1",
             "*.192.0.2.1",
+            "mx.0x1",
+            "*.mx.0xAB",
             "[2001:db8::1]",
             "a_b.example.org",
             "mx.example.org\0",
@@ -363,8 +394,9 @@ mod tests {
             &format!("{}.example.org", "a".repeat(64)),
         ] {
             let body = format!("{ENFORCE}\nmx: {pattern}");
-            assert!(
-                parse_policy(DOMAIN, body.as_bytes()).is_err(),
+            assert_eq!(
+                parse_policy(DOMAIN, body.as_bytes()),
+                Err(ParseError::Mx),
                 "{pattern:?}"
             );
         }
@@ -385,6 +417,10 @@ mod tests {
             &"a".repeat(254),
         ] {
             assert!(PolicyCache::new(domain).is_err(), "{domain:?}");
+            assert_eq!(
+                parse_policy(domain, ENFORCE.as_bytes()),
+                Err(ParseError::Mx)
+            );
         }
     }
 
@@ -645,7 +681,10 @@ mod tests {
             if let Ok(policy) = parse_policy(DOMAIN, &body) {
                 prop_assert_eq!(policy.mode(), Mode::Enforce);
                 prop_assert_eq!(policy.max_age_seconds(), 60);
-                prop_assert!(!policy.matches_mx("mx.other.org"));
+                prop_assert_eq!(
+                    policy.evaluate(MX, Err(Failure::StartTlsNotSupported)),
+                    Decision::Defer(Failure::StartTlsNotSupported)
+                );
             }
         }
     }
