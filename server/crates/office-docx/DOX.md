@@ -335,6 +335,48 @@ modes, inline reading order, malformed input and resource ceilings.
 `src/proptest_test.rs` checks generated grid admission and layout after
 reopen. Native Word LTSC 2024 comparison remains pending isolated review.
 
+## Captions and cross-references (B06 / #1130)
+
+Use `captions::CaptionDocument::open` and `save` for an independent DOCX
+copy, or `from_xml` and `xml` for a standalone part. B06 uses the B03
+package reader, image bindings and layout with field results projected
+as ordinary runs. B01 and B03 retain their separate input rules.
+
+- `insert_caption` adds a paragraph after a table or a body paragraph
+  with one picture. `insert_object` inserts one B03 XML block and its
+  caption together. Pictures must reuse existing media relationships.
+  Block indices include caption paragraphs. `move_object` moves the table
+  or whole picture paragraph with its caption before a pre-edit block.
+  `delete_object` removes both, retaining other text and bookmarks in a
+  shared picture paragraph. Keep the returned document-local `Target`
+  across edits. Re-read block indices after each successful edit.
+- `SEQ` counts each label separately in body order. Supply one consistent
+  heading level per label to add `STYLEREF` and restart at each matching
+  `Heading1` through `Heading9` paragraph. The prefix counts occurrences
+  of that style, independent of any custom list numbering. Missing headings
+  reject the edit. `index(label)` returns an owned snapshot in reading order.
+- `insert_reference` appends a simple field to a body paragraph. Paired
+  `_Ref` bookmarks span the label and number or the caption text. `REF`
+  resolves each independently. `PAGEREF` uses the first line of the number
+  bookmark. `paginate` uses B03 with B02 metrics and section numbering,
+  allowing up to eight layout passes for page field widths to stabilize.
+  `resolve` reports `MissingLayout` until pagination and after edits.
+  Reopen retains numeric caches for copying only. Deleted targets render a
+  visible error and return `BrokenReference` for every kind. Their references
+  still reserve the IDs after reopen.
+- The writable field subset is the generated `w:fldSimple` and caption
+  markup. Other fields, ambiguous pairs and bookmarks spanning blocks
+  fail closed. Unrelated same-paragraph bookmarks survive edits. Limits
+  are 2,048 captions, 4,096 bookmarks, 4,096 references, 40 Unicode
+  characters per label and 4,096 UTF-8 bytes of single-line caption text,
+  plus B03 resource limits. Labels start with a letter and exclude double
+  quotes, backslashes, control characters and trailing whitespace.
+
+`tests/captions_b06.rs` covers synthetic package handoff, repeated moves
+with identical captions, chapter numbering, field updates, broken targets,
+pagination, malformed input and resource limits. Native Microsoft Word
+LTSC 2024 comparison remains pending.
+
 ## Dual-author review slice (B04 / #1025)
 
 `setjoin_office_docx::review` is a separate pure, deterministic model for

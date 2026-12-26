@@ -123,6 +123,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod captions;
 mod error;
 pub mod export_pdf;
 pub mod flow;
