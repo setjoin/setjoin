@@ -1,8 +1,10 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick, type ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { registerEscapeLayer } from '$lib/actions/focusTrap';
 import { setLocale } from '$lib/i18n';
 import MeetRecordingCueTimeline, { type RecordingCue } from './MeetRecordingCueTimeline.svelte';
+import timelineSource from './MeetRecordingCueTimeline.svelte?raw';
 
 type Props = ComponentProps<typeof MeetRecordingCueTimeline>;
 const cues = [
@@ -29,6 +31,21 @@ afterEach(() => {
 });
 
 describe('Meet recording cue timeline', () => {
+	it('overrides the desktop cue button height at equal specificity on touch and narrow screens', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(timelineSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const desktop = rules.findIndex(rule => rule instanceof CSSStyleRule && rule.selectorText === '.track :global(button)');
+		const touch = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(pointer: coarse), (max-width: 767px)');
+		expect(desktop).toBeGreaterThanOrEqual(0);
+		expect(touch && rules.indexOf(touch)).toBeGreaterThan(desktop);
+		const targets = touch && Array.from(touch.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === 'input, .track :global(button)');
+		expect(targets?.style.minHeight).toBe('var(--touch-target-min)');
+		expect(targets?.style.minWidth).toBe('var(--touch-target-min)');
+	});
+
 	it('tracks both lanes at exact cue boundaries, including backward playback', async () => {
 		const { slider, rerender, onSeek } = setup();
 		expect(screen.getByRole('region', { name: 'Recording timeline' })).toBeVisible();
@@ -91,11 +108,44 @@ describe('Meet recording cue timeline', () => {
 		expect(slider).toHaveFocus();
 	});
 
-	it('cancels a preview on Escape or blur and leaves other shortcuts alone', async () => {
-		const { slider, onSeek } = setup();
-		await fireEvent.keyDown(slider, { key: 'End' });
-		await fireEvent.keyDown(slider, { key: 'Escape' });
+	it('previews bounded page steps without a native seek until Enter', async () => {
+		const { slider, onSeek } = setup({ durationUs: 50_000_000 });
+		const press = (key: string) => fireEvent.keyDown(slider, { key });
+		expect(await press('PageDown')).toBe(false);
+		expect(slider).toHaveValue('0');
+		await press('Escape');
 		expect(slider).toHaveValue('3000000');
+		expect(await press('PageUp')).toBe(false);
+		expect(slider).toHaveValue('33000000');
+		await press('PageUp');
+		expect(slider).toHaveValue('50000000');
+		await press('PageDown');
+		expect(slider).toHaveValue('20000000');
+		expect(onSeek).not.toHaveBeenCalled();
+		await press('Enter');
+		expect(onSeek).toHaveBeenCalledExactlyOnceWith(20_000_000);
+		expect(slider).toHaveValue('3000000');
+	});
+
+	it('consumes Escape only while cancelling a preview inside an overlay', async () => {
+		const { slider, onSeek } = setup();
+		const close = vi.fn();
+		const unregister = registerEscapeLayer(close);
+		try {
+			await fireEvent.keyDown(slider, { key: 'End' });
+			expect(await fireEvent.keyDown(slider, { key: 'Escape' })).toBe(false);
+			expect(slider).toHaveValue('3000000');
+			expect(onSeek).not.toHaveBeenCalled();
+			expect(close).not.toHaveBeenCalled();
+			await fireEvent.keyDown(slider, { key: 'Escape' });
+			expect(close).toHaveBeenCalledOnce();
+		} finally {
+			unregister();
+		}
+	});
+
+	it('cancels a preview on blur and leaves other shortcuts alone', async () => {
+		const { slider, onSeek } = setup();
 		await fireEvent.keyDown(slider, { key: 'Home' });
 		await fireEvent.blur(slider);
 		expect(await fireEvent.keyDown(slider, { key: 'Tab' })).toBe(true);
@@ -153,6 +203,14 @@ describe('Meet recording cue timeline', () => {
 		expect(button(/<em>First<\/em>/)).not.toHaveAttribute('aria-current');
 		expect(container.querySelector('em')).toBeNull();
 		expect(button(/Second/)).toHaveAttribute('aria-current', 'time');
+	});
+
+	it('isolates the label from the time and kind and removes bidi controls from every cue description', () => {
+		const { container, slider } = setup({ cues: [{ ...cues[2], label: '\u202eتقرير\u202c \u20662026\u2069' }] });
+		const marker = button(/00:02 Slide تقرير 2026/);
+		expect(marker.querySelector('bdi[dir="auto"]')?.textContent).toBe('تقرير 2026');
+		expect(slider).toHaveAttribute('aria-valuetext', '00:03 of 00:20, Slide تقرير 2026');
+		expect(container.querySelector('datalist option')?.textContent).toBe('Slide تقرير 2026');
 	});
 
 	it('keeps long recordings seekable without cues', async () => {

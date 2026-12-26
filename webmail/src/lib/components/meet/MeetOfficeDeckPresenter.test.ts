@@ -5,6 +5,7 @@ import { setLocale } from '$lib/i18n';
 import { MAX_PAGE_INDEX } from '$lib/meet/presentation';
 import type { PresentationCheckpoint } from '$lib/meet/presentationCheckpoint';
 import MeetOfficeDeckPresenter from './MeetOfficeDeckPresenter.svelte';
+import presenterSource from './MeetOfficeDeckPresenter.svelte?raw';
 
 type Props = ComponentProps<typeof MeetOfficeDeckPresenter>;
 const epoch = { presentationId: 42, presenterGeneration: 3 };
@@ -44,6 +45,21 @@ afterEach(() => {
 });
 
 describe('Meet Office deck controls', () => {
+	it('overrides the shared icon button hover styles for disabled pages, including in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(presenterSource.split('<style>')[1].split('</style>')[0]);
+		const disabled = (rules: CSSRuleList) => Array.from(rules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === ".pages :global(button.sj-iconbtn[aria-disabled='true'])");
+		const normal = disabled(sheet.cssRules);
+		expect(normal?.style.background).toBe('transparent');
+		expect(normal?.style.color).toBe('var(--text-disabled)');
+		const forced = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const contrast = forced && disabled(forced.cssRules);
+		expect(contrast?.style.color).toMatch(/^GrayText$/i);
+		expect(contrast?.style.borderColor).toMatch(/^GrayText$/i);
+	});
+
 	it('keeps the page and cue live regions tied to confirmed state', async () => {
 		const { rerender, presentation } = setup();
 		expect(screen.getByRole('region', { name: 'Presentation controls' })).toBeVisible();

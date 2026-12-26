@@ -83,6 +83,25 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(onSelect).toHaveBeenCalledWith(first);
 	});
 
+	it('warns about a past start instead of zero minutes of notice, only after the start', async () => {
+		const { rerender, onSelect } = setup([first, second], { minimumLeadMinutes: 0 });
+		const start = Date.parse(first.start);
+		await rerender({ nowMs: start });
+		expect(screen.queryByText(/in the past|Short notice/)).toBeNull();
+		await rerender({ nowMs: start + 1 });
+		const past = screen.getByRole('radio', { name: /09:00.*in the past/ });
+		expect(screen.getByRole('radio', { name: /10:00/ })).not.toHaveAccessibleName(/in the past/);
+		expect(screen.queryByText(/Short notice/)).toBeNull();
+		await fireEvent.click(past);
+		expect(onSelect).toHaveBeenCalledWith(first);
+		setLocale('zh');
+		await tick();
+		expect(past).toHaveAccessibleName(/开始时间已过/);
+		setLocale('de');
+		await tick();
+		expect(past).toHaveAccessibleName(/in der Vergangenheit/);
+	});
+
 	it('groups native radios per card and clears a selection that becomes conflicted', async () => {
 		const { rerender, onSelect } = setup([first, second]);
 		setup([first], { name: 'Projector', id: 'projector', resourceType: 'equipment', capacity: null });
