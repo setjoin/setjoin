@@ -282,6 +282,38 @@ fn embedded_parts_and_metadata_survive_inspection_and_read_only_open() {
 }
 
 #[test]
+fn narration_stays_separate_from_read_only_embedded_audio() {
+    use setjoin_presentation_format::{
+        courseware::{Courseware, RecordingPermission::Granted},
+        SlideshowDeck, SlideshowSlide,
+    };
+
+    let bytes = fixture().bytes();
+    let media = inspect(&bytes);
+    let deck = SlideshowDeck::new(
+        media
+            .slides()
+            .iter()
+            .map(|&id| SlideshowSlide::new(id, false, vec![], ""))
+            .collect(),
+    );
+    let mut course = Courseware::new(media.original_bytes(), &deck);
+    assert!(course.recordings().track(AUDIO.slide).is_none());
+    let take = b"separate narration";
+    course.start_recording(AUDIO.slide, Granted).unwrap();
+    course
+        .attach_recording(AUDIO.slide, Granted, take, 500)
+        .unwrap();
+    let track = course.recordings().track(AUDIO.slide).unwrap();
+    assert_eq!((track.bytes, track.duration_ms), (take.len(), 500));
+    assert_eq!(media.payload(AUDIO), Some(wav().as_slice()));
+    let original = open(media.original_bytes().to_vec())
+        .into_read_only()
+        .unwrap();
+    assert_eq!(original.original_bytes(), bytes);
+}
+
+#[test]
 fn click_synchronizes_tracks_pause_resume_and_exact_end() {
     let mut f = fixture();
     f.timing = timing(2, CLICK, "", false);
