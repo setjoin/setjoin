@@ -144,6 +144,7 @@ pub mod print_pdf;
 mod recalc;
 mod receipt;
 pub mod sheet_move_guard;
+pub mod sheet_protection_lock_guard;
 pub mod sheet_protection_policy;
 pub mod sparkline_budget_guard;
 pub mod sparkline_data_plan;
