@@ -6,6 +6,7 @@ pub mod disclaimer_idempotence;
 pub mod dlp_pattern_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;
+pub mod header_mod_allowlist;
 pub mod header_stamp_guard;
 pub mod health;
 pub mod hygiene;
