@@ -140,6 +140,7 @@ mod names;
 pub mod pivot;
 pub mod pivot_aggregator;
 pub mod pivot_cache_cap;
+pub mod pivot_field_budget_cap;
 pub mod pivot_refresh_budget;
 pub mod power_query;
 pub mod print_area_cap;

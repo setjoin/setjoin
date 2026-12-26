@@ -42,6 +42,7 @@ pub mod reminder_snooze_cap_guard;
 pub mod resource_auto_accept;
 pub mod resource_book_window;
 pub mod resource_booking_itip;
+pub mod resource_conflict_window_guard;
 pub mod room_conflict_resolver;
 pub mod room_equipment_buffer;
 pub mod room_policy;
