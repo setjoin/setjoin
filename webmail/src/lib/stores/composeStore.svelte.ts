@@ -50,6 +50,7 @@ import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
+import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
 import {
 	suggestRecipients,
 	removeRecipient,
@@ -186,6 +187,8 @@ export class ComposeStore {
 		this.#mailbox.abort();
 		this.#mailbox = new AbortController();
 		this.sharedAccountId = account;
+		// A restriction follows the retained text until explicit reselection.
+		if (!this.sensitivityRefusal) this.sensitivity = 'normal';
 		this.mailboxes = [];
 		this.sendTags = [];
 		this.invalidateHydration();
@@ -237,6 +240,7 @@ export class ComposeStore {
 	 *  composing FROM a shared-mailbox workspace (compose.ts opts.accountId).
 	 *  Null = personal (the module-singleton accountId in jmap/client.ts). */
 	sharedAccountId = $state<string | null>(null);
+	sentCopy = $derived(new SentCopy(this.sharedAccountId, this.mailboxSignal));
 	sharedDraftsEnabled = $state(false);
 
 	// ── GAL / recipient autocomplete + mailtips (slice 4) ──
@@ -539,10 +543,16 @@ export class ComposeStore {
 		undoWindowSeconds: number,
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
-	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
+	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
 		this.#checkSensitivity();
-		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
-		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
+		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
+		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
+			throw new SentCopyUnavailable();
+		}
+		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
+		const account = copy?.accountId ?? sender;
+		const options = copy ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
 		try {
 			await loadSession();
@@ -555,7 +565,7 @@ export class ComposeStore {
 				setDraft(next.messageId, next);
 				emailId = next.messageId;
 			} else {
-				const created = await emailSet({ 'email-1': msg }, null, null, account, { current });
+				const created = await emailSet({ 'email-1': msg }, null, null, account, options);
 				// A late ambiguous receipt must still block a retry. Verify the
 				// receipt first, then recheck the editor before any side effects.
 				if (created.kind === 'queued' && created.operation === 'create') {
@@ -575,8 +585,9 @@ export class ComposeStore {
 			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
 			let held = false;
 			try {
+				if (copy) await copy.verify(current);
 				requireCurrent(current);
-				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, { current });
+				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, options);
 				if (sent.kind === 'queued' && sent.operation === 'submission') {
 					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
@@ -591,8 +602,13 @@ export class ComposeStore {
 				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
 				held = receipt.heldForApproval === true;
+				if (!held && copy?.custom) {
+					// Setjoin returns the new Sent message as id, and the staged draft as emailId.
+					if (receipt.id === emailId || sent.response.accountId !== account) throw new MailWriteIssue('unknown');
+					copy.accept(receipt.id);
+				}
 			} catch (error) {
-				if (staged && current() && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
+				if (staged && current() && (error instanceof SentCopyUnavailable || error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
 					await this.#cleanup(staged, account, current, 2);
 				}
 				throw error;
@@ -612,7 +628,7 @@ export class ComposeStore {
 			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
 			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);
 			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordAddr(addr);
-			return { emailId, held };
+			return copy?.sent ? { emailId, held, copy } : { emailId, held };
 		} catch (error) {
 			if (current() && error instanceof MailWriteIssue && (error.reason === 'unknown' || error.reason === 'draft')) {
 				this.pendingDelivery = error.reason;
@@ -1268,6 +1284,7 @@ export class ComposeStore {
 		this.sharedDraftReadOnly = false;
 		this.sharedDraftConflict = false;
 		this.sharedAccountId = null;
+		this.sentCopy = new SentCopy(null, this.mailboxSignal);
 		this.draftSaveError = false;
 		this.#clearSuggestions();
 		this.batchDone = 0;

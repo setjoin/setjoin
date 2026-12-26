@@ -443,7 +443,12 @@ Exclude them before resolving folder roles. The server enforces access.
 Compare the destination with every live draft's mailbox, including when
 returning from another app. Save and close or discard conflicting drafts.
 In a new message, an explicit From change keeps the text and reloads folder
-IDs when the mailbox changes. Personal aliases finish loading for the same
+IDs when the mailbox changes. It cancels the previous Sent folder lookup,
+clears the per-message destination and resets advisory labels. A refused
+[restriction](#mail-sensitivity) stays with the retained text until the
+user explicitly selects an advisory label. Changing the destination cannot
+authorize a draft write or submission. Login teardown clears both choices.
+Personal aliases finish loading for the same
 login across a From change. For on-behalf grants the indicator identifies
 the delegated mailbox while submission uses the user's address.
 The From token, mailbox ID and sender kind
@@ -664,6 +669,24 @@ checks provide no authorization to purge real mail or change release settings.
 ---
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
+
+**Sent copy (#987)** — [SentCopyPicker](src/lib/components/mail/SentCopyPicker.svelte)
+uses [per-compose state](src/lib/mail/sentCopy.svelte.ts). Untouched messages
+keep server-managed Sent. Switching sender mailboxes clears the selection.
+Explicit destinations require online verification after staging. Mailbox/get
+can include delegated rows, so check the account, ownership and add rights
+separately. Shared filing requires full access. Destinations are Sent, Inbox,
+Archive and subscribed user tags. Scheduling, including a custom time still
+being chosen, requires the default because the scheduled creation receipt
+identifies a draft. Held and queued messages have no confirmed Sent copy to move.
+
+After immediate acceptance, only the creation receipt's `id` identifies the
+Sent message. Recheck access and patch its two folder memberships with
+online Email/set, preserving other labels. If filing fails, the window
+keeps a copy-only retry past the undo timeout. Closing it or reloading ends
+that in-memory recovery. Undo retires recovery and reopens a draft only on
+`cancelled: true`. No recovery path submits a message. Only a refused Send or
+a new filing failure can focus the picker, and active overlays retain focus.
 
 Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `position: relative` root. Opened by `composeStore` (`src/lib/stores/compose.ts`) on `c` shortcut or compose button. Minimize keeps the editor mounted.
 

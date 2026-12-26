@@ -50,6 +50,8 @@
 	import { emailDomain } from '$lib/utils/contactRanking';
 	import { mailIdentity, type MailIdentityKind } from '$lib/mail/identity';
 	import { mailDraftLease } from '$lib/mail/mailDraft';
+	import { SentCopyUnavailable, type SentCopy } from '$lib/mail/sentCopy.svelte';
+	import SentCopyPicker from './mail/SentCopyPicker.svelte';
 	import { directorySearch, setDirectoryAccountId, type DirectoryMember } from '$lib/stores/directory';
 
 	// Multi-compose (QoL #18): each open compose window is a ComposeSession in the
@@ -86,7 +88,7 @@
 	// cross this exact own insertion and never a real user edit.
 	let replyQuoteRevision: { before: number; after: number } | null = null;
 	let closeTimer: ReturnType<typeof setTimeout> | null = null;
-	let cancelTicket: { id: string; account: string | null; from: string; current: Current } | null = null;
+	let cancelTicket = $state.raw<{ id: string; account: string | null; from: string; current: Current } | null>(null);
 	// Keep the window identity stable through edits. Server IDs are scoped to
 	// their mailbox and can be opened independently in another compose window.
 	const draftKey = (account: string | null, id: string) => JSON.stringify(['compose-draft', account, id]);
@@ -106,7 +108,9 @@
 		}
 		return compose.pendingDelivery;
 	});
-	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState);
+	let filing = $state<SentCopy | null>(null);
+	let sentCopyPicker = $state<SentCopyPicker>();
+	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing);
 	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
@@ -491,7 +495,7 @@
 		// shared message) presets the From Select to that mailbox's identity —
 		// send_as/full_access preset "send as {shared}", else (send_on_behalf
 		// only) preset "on behalf of" (From stays own). Resolved once
-		// sharedAccounts loads (loadMailboxes, called below); until then this
+		// sharedAccounts loads (loadSenders, called from loadMailboxes); until then this
 		// falls back to opts.from/userEmail like the personal path.
 		const sharedId = opts.accountId ?? null;
 		compose.sharedAccountId = sharedId;
@@ -744,6 +748,7 @@
 	function requestClose(source: 'escape' | 'close' | 'dock') {
 		const currentSession = session;
 		if (!currentSession || closed || !mountedLogin()) return;
+		if (sending && compose.sentCopy.choice !== null) return;
 		if (exitPromptOpen) {
 			if (source !== 'dock' || !currentSession.minimized) return;
 			composeStore.restore(currentSession.id);
@@ -1321,6 +1326,7 @@
 			const bookedRoom = includeMeeting ? meetingStore.selectedRoom?.name : undefined;
 
 			resetForm();
+			filing = result.copy ?? null;
 
 			// Toast composition (Task 10)
 			const parts: string[] = [];
@@ -1332,7 +1338,7 @@
 			}
 			const base = wasScheduled
 				? t('compose.messageScheduled')
-				: t('compose.sendingIn', { n: String(onSendUndoWindowSeconds) });
+				: filing ? t('compose.sent') : t('compose.sendingIn', { n: String(onSendUndoWindowSeconds) });
 			const toastMsg = parts.length ? `${base} · ${parts.join(' · ')}` : base;
 			const actionLabel = wasScheduled ? t('compose.undo') : t('compose.cancel');
 
@@ -1354,6 +1360,7 @@
 				if (undoCountdown <= 0) {
 					clearUndoInterval();
 					undoSendEmailId = null;
+					if (filing && !filing.filed) return;
 					sent = true;
 					closeTimer = setTimeout(() => {
 						if (!valid() || cancelTicket !== ticket) return;
@@ -1364,7 +1371,12 @@
 			}, 1000);
 
 			showToast(toastMsg, { actionLabel, onAction: () => undoSend(ticket), durationMs: onSendUndoWindowSeconds * 1000 });
+			if (filing) void fileSentCopy();
 		} catch (e) {
+			if (e instanceof SentCopyUnavailable) {
+				if (current()) void sentCopyPicker?.focusDestination();
+				return;
+			}
 			if (e instanceof MailWriteIssue && (e.reason === 'unknown' || e.reason === 'draft')) {
 				outcome = e.reason;
 				return;
@@ -1378,6 +1390,18 @@
 		} finally {
 			write.finish(outcome);
 			if (!closed) sending = false;
+		}
+	}
+
+	async function fileSentCopy() {
+		const copy = filing;
+		const ticket = cancelTicket;
+		if (!copy || !ticket) return;
+		const current = () => filing === copy && cancelTicket === ticket && ticket.current();
+		await copy.file(current);
+		if (current() && copy.filed && !undoSendEmailId && session) {
+			showToast(t('compose.sentCopyFiled'));
+			composeStore.close(session.id);
 		}
 	}
 
@@ -1419,15 +1443,20 @@
 		cancelTicket = null;
 		undoSendEmailId = null;
 		try {
-			await emailSubmissionCancel(ticket.id, ticket.account);
+			const result = await emailSubmissionCancel(ticket.id, ticket.account);
 			if (!ticket.current()) return;
+			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
+			filing = null;
 			composeStore.open(
 				ticket.account
 					? { draftId: ticket.id, restored: true, accountId: ticket.account, from: ticket.from }
 					: { draftId: ticket.id, restored: true },
 			);
 		} catch {
-			if (ticket.current()) error = t('mail.cancel_failed');
+			if (ticket.current()) {
+				if (filing) cancelTicket = ticket;
+				error = t('mail.cancel_failed');
+			}
 		}
 	}
 
@@ -1475,6 +1504,7 @@
 	}
 
 	function handleFieldInput(event: Event) {
+		if (filing) return;
 		if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLTextAreaElement) {
 			edited();
 			return;
@@ -1559,6 +1589,7 @@
 	// Paste-to-attach (Gmail parity): when the clipboard carries files (e.g. a
 	// screenshot), route them through onFiles instead of the default text paste.
 	function handlePaste(e: ClipboardEvent) {
+		if (filing || (sending && compose.sentCopy.choice !== null)) return;
 		const files = e.clipboardData?.files;
 		if (files && files.length > 0) {
 			e.preventDefault();
@@ -1669,7 +1700,22 @@
 			</IconButton>
 		</div>
 
-		<div class="sj-compose-body">
+		{#snippet undoBar()}
+			{#if undoSendEmailId}
+				<div class="undo-toast">
+					<span>{t(filing ? 'compose.sentCopyUndo' : 'compose.willSendIn', { n: String(undoCountdown) })}</span>
+					<button class="undo-btn" onclick={() => undoSend()}>{t('compose.undo')}</button>
+				</div>
+			{/if}
+		{/snippet}
+		{#if filing}
+			<div class="sj-compose-main">
+				<SentCopyPicker copy={filing} retry={() => void fileSentCopy()} disabled={!cancelTicket} />
+				{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+				{@render undoBar()}
+			</div>
+		{/if}
+		<div class="sj-compose-body" hidden={!!filing} inert={!!filing || (sending && compose.sentCopy.choice !== null)}>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<!-- Drag over the whole column is a supplementary visual affordance; the
 			     accessible attach path is the role="button" drop-zone + file input below. -->
@@ -2022,7 +2068,7 @@
 				</div>
 
 				{#if replyContextFailed}<span class="reply-context-indicator">{t('compose.replyContextUnavailable')}</span>{/if}
-				{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+				{#if error && !filing}<p class="compose-error-text" role="alert">{error}</p>{/if}
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
@@ -2102,12 +2148,7 @@
 					</IconButton>
 				</div>
 
-				{#if undoSendEmailId}
-					<div class="undo-toast">
-						<span>{t('compose.willSendIn', { n: String(undoCountdown) })}</span>
-						<button class="undo-btn" onclick={() => undoSend()}>{t('compose.undo')}</button>
-					</div>
-				{/if}
+				{#if !filing}{@render undoBar()}{/if}
 			</div>
 
 			<!-- ─── Options Sidebar ─── -->
@@ -2115,10 +2156,30 @@
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
+				{#if !filing}
+					{#key compose.sentCopy}
+						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
+					{/key}
+				{/if}
 				<label class="cp-opt-row">
 					<span class="cp-opt-cap">{t('compose.when')}</span>
 					<Select options={scheduleOptions} value={scheduleMode} onchange={(e) => {
-						const v = (e.target as HTMLSelectElement).value; scheduleMode = v as 'now' | 'mon8' | 'fri17' | 'custom'; if (v === 'mon8') { const d = new Date(); d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7)); d.setHours(8, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); } else if (v === 'fri17') { const d = new Date(); d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7)); d.setHours(17, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); }
+						const v = e.currentTarget.value;
+						if (v !== 'now' && v !== 'mon8' && v !== 'fri17' && v !== 'custom') return;
+						scheduleMode = v;
+						if (v === 'now') {
+							compose.scheduledAt = '';
+						} else if (v === 'mon8') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7));
+							d.setHours(8, 0, 0, 0);
+							setScheduledAt(d);
+						} else if (v === 'fri17') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7));
+							d.setHours(17, 0, 0, 0);
+							setScheduledAt(d);
+						}
 					}} />
 				</label>
 				{#if scheduleMode === 'custom'}
@@ -2313,6 +2374,7 @@
 	.sj-compose-title { font-size: var(--text-md); font-weight: 600; color: var(--text-primary); }
 	.sj-compose-spacer { flex: 1; }
 	.sj-compose-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow-y: auto; }
+	.sj-compose-body[hidden] { display: none; }
 	.sj-compose-main { position: relative; display: flex; flex-direction: column; padding: 8px clamp(12px, 3vw, 24px) 16px; }
 	.sj-compose-options { width: 100%; border-top: 1px solid var(--border-default); background: var(--surface-sidebar); padding: 16px 16px 24px; display: flex; flex-direction: column; gap: 20px; }
 
