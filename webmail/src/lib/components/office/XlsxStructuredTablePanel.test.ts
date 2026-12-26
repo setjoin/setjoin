@@ -113,6 +113,27 @@ describe('Workbook structure', () => {
 		expect(initial).toEqual([rate]);
 	});
 
+	it('announces saves and restores delete focus when the parent publishes entries before resolving', async () => {
+		const { onSave, rerender } = mount([rate]);
+		onSave.mockImplementation(async (next) => {
+			await rerender({ entries: next });
+		});
+		const status = screen.getByRole('status');
+		await fireEvent.click(tab('Defined names'));
+		await activate(button('Edit Rate · Workbook'), 'Enter');
+		await input('Name', 'TaxRate');
+		await save();
+		expect(await screen.findByText('Changes saved.')).toBe(status);
+		expect(screen.queryByRole('dialog')).toBeNull();
+
+		await activate(button('Delete TaxRate · Workbook'), 'Enter');
+		await activate(button('Delete'), 'Enter');
+		expect(await screen.findByText('Deleted TaxRate.')).toBe(status);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.queryByText('TaxRate')).toBeNull();
+		expect(button('Add name')).toHaveFocus();
+	});
+
 	it('rejects collisions, out-of-grid and reversed ranges, overlap and missing data rows', async () => {
 		const { onSave } = mount([sales]);
 		await fireEvent.click(button('Create table'));
@@ -175,6 +196,22 @@ describe('Workbook structure', () => {
 		expect(onSave).toHaveBeenLastCalledWith([sales, rate]);
 		expect(button('Add name')).toHaveFocus();
 		expect(screen.queryByText('Local_Rate')).toBeNull();
+	});
+
+	it('checks quoted worksheet names even without a sheet list', async () => {
+		const onSave = vi.fn<(next: XlsxEntry[]) => void>();
+		render(Panel, { entries: [rate], onSave });
+		await fireEvent.click(tab('Defined names'));
+		await fireEvent.click(button('Edit Rate · Workbook'));
+		for (const ref of ["'''Data'!A1", "'Data'''!A1", "'Da\tta'!A1", "'Data\u007f'!A1"]) {
+			await input('Refers to', ref);
+			await invalid('Refers to', /worksheet in this workbook/);
+		}
+		expect(onSave).not.toHaveBeenCalled();
+		const range = "'O''Brien'!A1";
+		await input('Refers to', range);
+		await save();
+		expect(onSave).toHaveBeenCalledWith([{ ...rate, range }]);
 	});
 
 	it('requires complete list items and a bounded stop message, then edits and removes a rule', async () => {

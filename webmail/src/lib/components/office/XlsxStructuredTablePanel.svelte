@@ -45,7 +45,7 @@
 		if (!match || !rectangle(match[3])) return false;
 		const sheet = match[1]?.replaceAll("''", "'") ?? match[2];
 		if (!sheet) return true;
-		if (sheet.length > 31 || /[\\/?*:[\]]/.test(sheet) || !sheet.trim()) return false;
+		if (sheet.length > 31 || /^'|'$|[\\/?*:[\]]|\p{Cc}/u.test(sheet) || !sheet.trim()) return false;
 		return !sheets || sheets.some((s) => s.toLowerCase() === sheet.toLowerCase());
 	}
 
@@ -188,7 +188,8 @@
 	const dialogTitle = $derived(deleting ? 'Delete ' + tab.noun : creating ? tab.add : 'Edit ' + tab.noun);
 
 	$effect(() => {
-		if (locked || (editor && editor.source !== rows)) {
+		// A controlled parent may publish the submitted rows before onSave resolves.
+		if (locked || (editor && !pending && editor.source !== rows)) {
 			editor = null;
 			pending = false;
 			draft = draftFor();
@@ -282,7 +283,7 @@
 		return { kind: 'rule', range, criteria, errorMessage, allowBlank };
 	}
 
-	const result = $derived(editor && !deleting ? validate() : null);
+	const result = $derived(editor && !deleting && !pending ? validate() : null);
 	function error(field: keyof Draft) {
 		return attempted && result && 'field' in result && result.field === field ? result.message : undefined;
 	}
@@ -315,11 +316,11 @@
 		} finally {
 			if (session === editor) pending = false;
 		}
-		if (editor !== session || locked || session.source !== rows) return;
-		notice = deleting ? 'Deleted ' + title(rows[session.index]) + '.' : 'Changes saved.';
+		if (editor !== session || locked) return;
+		notice = deleting ? 'Deleted ' + title(session.source[session.index]) + '.' : 'Changes saved.';
 		editor = null;
 		draft = draftFor();
-		rows = next;
+		if (rows === session.source) rows = next;
 		if (deleting) {
 			await tick();
 			document.getElementById(uid + '-add')?.focus();
