@@ -1,6 +1,7 @@
 //! Token-authenticated Office reducer boundary. No family dependencies.
 #![forbid(unsafe_code)]
 
+pub mod docx_handoff;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 
@@ -70,8 +71,9 @@ fn user_envelope(
 }
 
 fn decode(rows: &[Row]) -> Result<Value, StatementFailure> {
-    let raw: String = rows.first().ok_or_else(invalid)?.get(0);
-    serde_json::from_str(&raw).map_err(|_| invalid())
+    let [row] = rows else { return Err(invalid()) };
+    let raw: &str = row.try_get(0).map_err(|_| invalid())?;
+    serde_json::from_str(raw).map_err(|_| invalid())
 }
 
 pub async fn wopi_enabled(factory: &TxFactory) -> Result<bool, StatementFailure> {
@@ -92,14 +94,7 @@ pub async fn projection(
     let rows = factory
         .run_public_read_contract(&sql::WOPI_FILE_QUERY, &[&file, &hash])
         .await?;
-    let raw: String = rows[0].get(0);
-    serde_json::from_str(&raw)
-        .map(Launch)
-        .map_err(|_| StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "invalid Office projection".into(),
-        })
+    decode(&rows).map(Launch)
 }
 
 pub async fn callback_allowed(

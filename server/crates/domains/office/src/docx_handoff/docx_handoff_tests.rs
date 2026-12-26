@@ -1,0 +1,263 @@
+//! P09-W01 and V013 wire shapes from sql/tests/office_version_handoff.pg.
+use super::*;
+use sha2::{Digest, Sha256};
+
+#[path = "../../tests/support/mod.rs"]
+mod support;
+use support::{package, BODY};
+
+fn launch(bytes: &[u8], actor: i64) -> Launch {
+    Launch(json!({
+        "actorUserId": actor, "spaceId": 17, "fileNodeId": 34, "versionId": 65,
+        "launchId": "c5ad031d-ee76-47f7-b2cd-2499f6309bc5", "aclMode": "legacy",
+        "aclEpoch": 0, "name": "Proposal.DOCX", "contentType": support::MIME,
+        "contentSha256": format!("{:x}", Sha256::digest(bytes)), "size": bytes.len(),
+        "canWrite": true
+    }))
+}
+
+#[test]
+fn save_freezes_the_original_version_author_and_independent_editable_copy() {
+    let source = package(BODY, None);
+    let p = launch(&source, 19);
+    let mut session = DocxHandoff::open(&p, &source).unwrap();
+    assert_eq!(session.actor_user_id().get(), 19);
+    assert_eq!(session.expected_base_version_id().get(), 65);
+    assert!(matches!(session.prepare("key"), Err(DocxError::Unmodified)));
+    session.set_text(0, None, " 中文 <&> \tend\n").unwrap();
+    let first = session.prepare("key").unwrap();
+    session.set_text(0, Some(0), "later edit").unwrap();
+    let later = session.prepare("key").unwrap();
+    assert_eq!(first.key, later.key);
+    assert_ne!(first.content_sha256(), later.content_sha256());
+    assert_eq!(
+        first.content_sha256(),
+        format!("{:x}", Sha256::digest(first.bytes()))
+    );
+    assert_eq!(
+        session.source_content_sha256(),
+        format!("{:x}", Sha256::digest(&source))
+    );
+    assert_eq!(
+        session.document().paragraphs().unwrap()[0].text(),
+        "later edit"
+    );
+    let mut reopened = Document::open(first.bytes()).unwrap();
+    let paragraphs = reopened.paragraphs().unwrap();
+    assert_eq!(paragraphs[0].text(), " 中文 <&> \tend\n");
+    assert_eq!(paragraphs[1].text(), "untouched");
+    assert!(paragraphs[0].runs()[0].style().bold);
+    reopened.set_paragraph_text(0, "continued").unwrap();
+    assert_eq!(
+        Document::open(&source).unwrap().paragraphs().unwrap()[0].text(),
+        "original"
+    );
+}
+
+#[test]
+fn reject_invalid_projection_and_substitution_even_with_matching_size() {
+    let bytes = package(BODY, None);
+    for (field, bad) in [
+        ("actorUserId", json!(0)),
+        ("versionId", json!(-1)),
+        ("spaceId", json!(0)),
+        ("launchId", json!("invalid")),
+        ("fileNodeId", Value::Null),
+        ("aclMode", json!("other")),
+        ("aclEpoch", json!(-1)),
+        ("canWrite", json!(false)),
+        ("contentType", json!("application/zip")),
+        ("name", json!("macros.docm")),
+        ("contentSha256", json!("0".repeat(64))),
+        ("size", json!(bytes.len() + 1)),
+    ] {
+        let mut p = launch(&bytes, 7);
+        p.0[field] = bad;
+        assert!(DocxHandoff::open(&p, &bytes).is_err(), "{field}");
+    }
+    let p = launch(&bytes, 7);
+    let mut corrupted = bytes;
+    corrupted[0] ^= 1;
+    assert!(matches!(
+        DocxHandoff::open(&p, &corrupted),
+        Err(DocxError::SourceMismatch)
+    ));
+}
+
+#[test]
+fn b01_never_flattens_review_markup_anchors_or_unknown_parts() {
+    let revision = r#"<w:p><w:ins w:id="1" w:author="A" w:date="2024-06-15T12:00:00Z"><w:r><w:t>draft</w:t></w:r></w:ins></w:p>"#;
+    let anchors = r#"<w:p><w:commentRangeStart w:id="2"/><w:r><w:t>draft</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p>"#;
+    for source in [
+        package(revision, None),
+        package(anchors, None),
+        package(
+            &format!("{revision}{anchors}"),
+            Some((
+                "word/comments.xml",
+                r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="2" w:author="B"><w:p><w:r><w:t>review</w:t></w:r></w:p></w:comment></w:comments>"#,
+            )),
+        ),
+        package(BODY, Some(("customXml/item1.xml", "<unknown/>"))),
+    ] {
+        let original = source.clone();
+        let p = launch(&source, 9);
+        assert!(
+            matches!(DocxHandoff::open(&p, &source), Err(DocxError::ReadOnly(reasons)) if !reasons.is_empty())
+        );
+        assert_eq!(source, original);
+    }
+}
+
+#[test]
+fn corrupt_truncated_and_oversized_packages_are_never_editable() {
+    let large_xml = package(&" ".repeat(LIMITS.max_document_xml_bytes), None);
+    for bytes in [vec![1, 2, 3], package("<w:p>", None), large_xml] {
+        assert!(matches!(
+            DocxHandoff::open(&launch(&bytes, 1), &bytes),
+            Err(DocxError::Open(_))
+        ));
+    }
+    let bytes = vec![0; LIMITS.max_package_bytes + 1];
+    assert!(matches!(
+        DocxHandoff::open(&launch(&[], 1), &bytes),
+        Err(DocxError::SourceMismatch)
+    ));
+}
+
+#[test]
+fn mixed_run_rejection_is_atomic_and_an_explicit_run_edit_preserves_both_styles() {
+    let bytes = package(
+        "<w:p><w:r><w:t>a</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>b</w:t></w:r></w:p>",
+        None,
+    );
+    let p = launch(&bytes, 1);
+    let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+    assert!(matches!(
+        session.set_text(0, None, "lose formatting"),
+        Err(DocxError::Edit(EditError::MixedRunStyles { .. }))
+    ));
+    assert!(session.set_text(0, Some(1), "\0").is_err());
+    assert!(session.set_text(0, Some(2), "invalid").is_err());
+    assert_eq!(
+        session.set_text(0, Some(0), &"a".repeat(2 * 1024 * 1024)),
+        Err(DocxError::EditLimit)
+    );
+    assert!(!session.document().is_modified());
+    session.set_text(0, Some(1), "B").unwrap();
+    let save = session.prepare("mixed").unwrap();
+    let doc = Document::open(save.bytes()).unwrap();
+    let p = &doc.paragraphs().unwrap()[0];
+    assert_eq!(p.text(), "aB");
+    assert!(!p.runs()[0].style().bold);
+    assert!(p.runs()[1].style().bold);
+}
+
+#[test]
+fn shared_cohort_keys_are_isolated_from_peers_and_wopi_headers() {
+    let bytes = package(BODY, None);
+    let mut keys = Vec::new();
+    for actor in [1, 2] {
+        let p = launch(&bytes, actor);
+        let mut session = DocxHandoff::open(&p, &bytes).unwrap();
+        session.set_text(0, None, "same content").unwrap();
+        for key in ["", "nul\0", &"a".repeat(201)] {
+            assert!(matches!(session.prepare(key), Err(DocxError::InvalidKey)));
+        }
+        let save = session.prepare(&"a".repeat(200)).unwrap();
+        assert!(save.key.contains('\u{1f}'));
+        assert!(save.key.len() <= 200);
+        keys.push(save.key);
+    }
+    assert_ne!(keys[0], keys[1]);
+}
+
+#[test]
+fn chunk_order_and_multiplicity_survive_sorted_registration() {
+    let bytes = [vec![1; CHUNK], vec![2; CHUNK], vec![1; CHUNK], vec![3; 7]].concat();
+    let (json, unique) = manifest(&bytes);
+    let parts: Vec<Value> = serde_json::from_str(&json).unwrap();
+    assert_eq!(unique.len(), 3);
+    assert_eq!(parts.len(), 4);
+    for (part, raw) in parts.iter().zip(bytes.chunks(4194304)) {
+        let digest = format!("{:x}", Sha256::digest(raw));
+        assert_eq!(*part, json!({"size":raw.len(),"sha256":digest}));
+        assert_eq!(unique[&digest], raw);
+    }
+}
+
+#[test]
+fn lost_rollback_acknowledgement_cannot_turn_into_a_success() {
+    use setjoin_contracts::ids::OperationId;
+    let replay = DocxReceipt::decode(
+        &json!({"versionId":12,"branchId":41,"replayed":true,"conflict":true}),
+        ActorId::new(17).unwrap(),
+    )
+    .unwrap();
+    let operation = OperationId([9; 16]);
+    assert!(matches!(
+        finish_save(CommandOutcome::Unknown { operation }, Some(replay.clone())),
+        CommandOutcome::Unknown { operation: id } if id == operation
+    ));
+    assert!(matches!(
+        finish_save(
+            CommandOutcome::RolledBack(Rejection::Statement(invalid())),
+            Some(replay.clone())
+        ),
+        CommandOutcome::RolledBack(Rejection::Statement(_))
+    ));
+    let abort = || CommandOutcome::RolledBack(Rejection::Body(invalid()));
+    assert!(matches!(
+        finish_save(abort(), None),
+        CommandOutcome::RolledBack(_)
+    ));
+    assert!(matches!(
+        finish_save(abort(), Some(replay.clone())),
+        CommandOutcome::Committed(receipt) if receipt == replay
+    ));
+}
+
+#[test]
+fn actual_v013_receipt_shapes_and_malformed_results() {
+    let actor = ActorId::new(17).unwrap();
+    for (class, conflict, branch) in [("accepted", false, None), ("branched", true, Some(41))] {
+        let mut result = json!({"versionId":12,"branchId":branch,"replayed":false,"conflict":conflict,"responseClass":class});
+        let receipt = DocxReceipt::decode(&result, actor).unwrap();
+        assert_eq!(receipt.author_user_id, actor);
+        assert_eq!(receipt.version_id.get(), 12);
+        assert_eq!(receipt.response_class, class);
+        assert_eq!(receipt.branch_id, branch);
+        assert!(!receipt.replayed);
+        result.as_object_mut().unwrap().remove("responseClass");
+        assert!(DocxReceipt::decode(&result, actor).is_err());
+        result["replayed"] = json!(true);
+        assert_eq!(
+            DocxReceipt::decode(&result, actor).unwrap(),
+            DocxReceipt {
+                replayed: true,
+                ..receipt
+            }
+        );
+        for (field, value) in [
+            ("versionId", json!(0)),
+            ("branchId", json!(-9)),
+            ("replayed", Value::Null),
+            ("conflict", json!("true")),
+            ("responseClass", json!("rejected")),
+        ] {
+            let mut bad = result.clone();
+            bad[field] = value;
+            assert!(DocxReceipt::decode(&bad, actor).is_err());
+        }
+    }
+    assert!(DocxReceipt::decode(
+        &json!({"versionId":1,"branchId":null,"replayed":true,"conflict":true}),
+        actor
+    )
+    .is_err());
+    assert!(DocxReceipt::decode(
+        &json!({"versionId":1,"replayed":true,"conflict":false}),
+        actor
+    )
+    .is_err());
+}

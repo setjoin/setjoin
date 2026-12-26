@@ -107,6 +107,38 @@ pub const CHUNK_REGISTER: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+// Serialize native saves before chunk registration takes a SHARE lock on
+// drive_spaces. Drive quota charging upgrades that same row to a writer.
+pub const DOCX_SPACE_LOCK: SqlContract = SqlContract {
+    id: "office.docx_space_lock",
+    domain: "office",
+    sql: "SELECT pg_advisory_xact_lock(hashtextextended('office-docx:'||l.space_id::text,0))
+          FROM office_editor_launches l
+          WHERE l.actor_user_id=$1 AND l.id=$2::text::uuid AND l.token_hash=$3
+            AND office_wopi_callback_allowed(l.id,$3,'modify_content')
+            AND (SELECT enabled FROM feature_toggles WHERE key='feature.drive')
+            AND (SELECT enabled FROM feature_toggles WHERE key='feature.office_editing')",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::VOID)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DOCX_CHANGE_SEQ: SqlContract = SqlContract {
+    id: "office.docx_change_seq",
+    domain: "office",
+    sql: "SELECT s.change_seq FROM drive_spaces s
+          JOIN office_editor_launches l ON l.space_id=s.id
+          WHERE l.actor_user_id=$1 AND l.id=$2::text::uuid
+            AND drive_runtime_has_node_capability($1,l.file_node_id,'modify_content')",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::INT8)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const WOPI_SAVE_ACCEPT: SqlContract = SqlContract {
     id: "office.wopi_save_accept",
     domain: "office",
@@ -265,6 +297,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHUNK_ADVISORY_LOCK,
     CHUNK_REGISTER_BOUND,
     CHUNK_REGISTER,
+    DOCX_SPACE_LOCK,
+    DOCX_CHANGE_SEQ,
     WOPI_SAVE_ACCEPT,
     ADMIN_REASON_REQUIRED,
     ADMIN_LIST,
