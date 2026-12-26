@@ -11,6 +11,7 @@ pub mod dirsync_cookie_plan;
 pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
+pub mod memberof_backlink_eval;
 pub mod paged_cookie_guard;
 pub mod proxy_address_resolver;
 mod tls;

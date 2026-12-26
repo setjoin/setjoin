@@ -131,6 +131,7 @@ pub mod print_pdf;
 mod recalc;
 mod receipt;
 pub mod sheet_protection_policy;
+pub mod sparkline_data_plan;
 mod spill;
 pub mod spill_dependency_guard;
 mod styles;

@@ -20,6 +20,7 @@ pub mod received_header_privacy;
 mod reducer_reply;
 pub mod smime;
 pub mod smime_policy;
+pub mod srs_envelope_rewrite;
 pub mod submission;
 mod tls;
 pub mod tnef_summary;
