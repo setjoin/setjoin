@@ -899,6 +899,17 @@ Webmail withholds Assist, Quick Steps, reply, forward and resend on encrypted
 messages to avoid copying cleartext into other workflows. These controls
 cannot recall copies already downloaded or printed.
 
+#### OME and Purview interoperability (U15, #1060)
+
+The [pure TypeScript contract](src/lib/acceptance/omePurviewInterop.ts) is
+OFF by default. It compares redacted synthetic observations for one identity
+and build pair. Missing approval, reviewer, isolated service, test entitlements
+or matching independent samples block comparison. Native S/MIME stays separate.
+All Microsoft cases remain unverified and refer back to the original system.
+Nothing executes, decrypts or sends mail. Server and UI integration, second-device
+checks and live comparison with Outlook Classic and licensed Microsoft protection
+services in an approved isolated environment remain pending.
+
 #### Organization templates
 
 The U02 candidate is off by default. Only builds with `VITE_ORG_MAIL_TEMPLATES=true`
@@ -1096,6 +1107,21 @@ The model needs no cloud connection. Live server writes, UI and device
 persistence remain unwired. Outlook Classic and Microsoft To Do comparisons
 are pending. No Microsoft To Do sync is implemented or claimed.
 
+#### Microsoft To Do connector applicability (#1059)
+
+`src/lib/acceptance/todoConnectorApplicability.ts` is a pure synthetic check.
+It requires an approved isolated environment, matching eligible build, reviewer,
+approved test account, current consent, `Tasks.ReadWrite`, synthetic data,
+privacy and egress approval, and connectivity. Missing evidence stays pending.
+Revocation stops the check. Offline or blocked results keep local tasks and
+source mappings intact. Repeated pulls compare account, list and task IDs
+and flag duplicates or conflicting normalized statuses.
+
+The connector stays OFF and no result permits writeback. Live server, UI,
+second-device and cloud permission checks remain pending, including the
+isolated Microsoft To Do and Outlook Classic comparison using independent
+copies of the same sample for create, offline, update, revoke and repeat pulls.
+
 ---
 
 ### Directory (`src/routes/directory/+page.svelte`)
@@ -1217,6 +1243,20 @@ Rollout stays off. Live server enforcement, key custody, durable replay checks,
 UI and device wiring, and isolated OneDrive comparison remain pending.
 Downloaded plaintext copies cannot be recalled.
 
+#### Two Windows file inventories (F07, #1150)
+
+`src/lib/acceptance/twoDeviceFileManifest.ts` and its test use pure TypeScript
+and synthetic observations only. Drive stays default OFF. For one run, account,
+space and client build, the comparator aligns two devices and an optional
+gateway by file ID. It compares Windows relative paths, sizes, SHA-256,
+tombstones, conflict parents and ordered restore history. Missing rows are
+distinct from deletions. Scope mismatches, unexpected deletions, divergent
+deletion states and reported unconfirmed queue loss stop comparison.
+
+Lab status stays pending even when all observations match. Live server capture,
+review UI, two real Windows devices and an approved isolated OneDrive comparison
+with pinned builds, event order and reviewer findings remain pending.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
@@ -1322,6 +1362,23 @@ these rules and English, Chinese and German summaries. Keep the original tool.
 Nothing runs, uploads a workbook or requests system access. Live UI, approval
 and service wiring and authorized comparisons with originals remain pending.
 
+### Cross-host action sign-off (I14, #1157)
+
+[`crossHostActionSignoff.ts`](src/lib/acceptance/crossHostActionSignoff.ts) is a
+pure, default-OFF evidence model with [synthetic tests](src/lib/acceptance/crossHostActionSignoff.test.ts).
+Use one plan per directed Word, Excel or Outlook operation. Bind both independent
+copies to the approved COM/VSTO original, sample and package digests, builds,
+role, locale, region, configuration and isolated receiver. Supply redacted
+records only. The model loads no add-in and delivers nothing.
+
+Each scope compares output, permissions and state through interruption,
+revocation, uninstall and return to the original host. Missing proof or an
+unexplained difference stays pending. Approved differences are partial and
+failed checks are unavailable. Native alternatives are listed separately.
+Local results cannot certify server, second-device, peripheral or license
+coverage. Live server and UI integration, device checks and authorized
+isolated Windows Office comparisons remain pending. No rollout is enabled.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
@@ -1410,6 +1467,22 @@ policy and trace differences. No code loads a plugin or verifies a signature.
 Native compatibility remains unverified. Live server policy, UI and device
 wiring and comparison with the approved original in isolated Windows Office
 remain pending.
+
+### Office.js original add-in sign-off (#1170)
+
+[`officeJsSignoffMatrix.ts`](src/lib/acceptance/officeJsSignoffMatrix.ts)
+is a pure review model with [synthetic tests](src/lib/acceptance/officeJsSignoffMatrix.test.ts).
+Supply one plan per host, package version, build pair, sample and scope.
+Record redacted steps and results for independent copies of the same synthetic
+input. Keep load, commands, events, data, task results, rollback, offline use,
+revocation and uninstall rollback separate. Record missing calls explicitly
+and cite an approved decision for each intentional difference.
+
+Word, Excel, PowerPoint and Outlook share no evidence. Rewrites and retained
+environments give no original-package credit. All sign-offs remain pending
+and rollout stays OFF by default. Live server and UI integration, second-device,
+peripheral and license checks, and independently reviewed comparisons with
+approved isolated originals on fixed reference hosts remain pending.
 
 ### Self-hosted extension approval (#1050)
 
@@ -1907,6 +1980,21 @@ and observed outcomes, differences and review decisions. Missing evidence stays
 pending. Unexplained differences block acceptance and intentional differences
 need an approved decision reference.
 
+#### Media quality and capacity (G14, #1193)
+
+[The Stage 0 contract](src/lib/acceptance/mediaQualityCapacity.ts) checks one
+synthetic SP-B case per reference product, build pair, negotiated codec pair,
+device, network, load and sampling window. Register limits before sampling.
+Available bandwidth is a minimum. Other limits are maxima. Weak networks,
+device hotplug, audio/video switching and excess load need separate records.
+Keep the candidate result separate from paired differences and review.
+Even a consistent refusal or degradation leaves support **unverified**.
+
+Meet stays default OFF. This pure check collects no media and grants no approval.
+Live server enforcement, admin UI, second endpoints, cameras and peripherals,
+and licensed, authorized isolated Teams and Skype for Business comparisons
+with independent review are pending. No capacity is claimed.
+
 ---
 
 ### Apps launcher (`src/routes/apps/+page.svelte`)
@@ -2316,6 +2404,21 @@ The server owns signing, fresh authority, evidence and publication checks.
 Replacement readiness remains off. A confirmed deletion request names the
 project, run or artifact and means the request was accepted.
 
+### Legacy Outlook profile and cache scope (A12, #1058)
+
+[`assessLegacyProfileCacheScope`](src/lib/acceptance/legacyProfileCacheScope.ts)
+is pure, read-only and default OFF. It uses separate existing Windows and Mac
+ticket references and redacted synthetic trial receipts. It collects no customer
+data. Each platform lists fresh Classic Outlook direct access, zero reconfiguration,
+admin adjustment, rebuild, cache reuse and full redownload separately. IMAP,
+EWS alone and proxy fallback cannot establish direct access.
+
+The [synthetic tests](src/lib/acceptance/legacyProfileCacheScope.test.ts) cover
+record consistency only. Keep the source system, including when environment
+evidence or reconciliation of unsynced items is incomplete. Live server and UI
+checks, Windows and Mac devices, second-device, peripheral and licence checks,
+and approved isolated original-client comparisons remain pending.
+
 ### Mailbox transfers and folders
 
 [Mailbox administration](src/routes/admin/(mail)/mailboxes/+page.svelte)
@@ -2337,6 +2440,22 @@ Recheck the full path, mailbox and folder before deletion. Descendant folders
 are also removed. The [reducer](../sql/reducers/rust_admin_folder_delete.sql)
 tries to remove the matching tag. Message memberships can change and the
 messages remain. A missing folder can also return 204, so refresh the listing.
+
+### Native notes round trip (E12, #1149)
+
+[`nativeNotesRoundtrip.ts`](src/lib/acceptance/nativeNotesRoundtrip.ts) is a pure,
+default-OFF [synthetic contract](src/lib/acceptance/nativeNotesRoundtrip.test.ts).
+It checks supplied SHA-256 digests for independent
+copies, identical steps and the saved artifact. It compares ink, media, attachments,
+page versions and section protection by object. Private originals, shared copies
+and mail references require separate access. Missing preservation evidence for
+unknown objects or permissions blocks overwrite. Even a complete synthetic report
+remains unverified and grants no write access.
+
+Live server enforcement, UI recovery, device checks and the approved isolated
+OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
+cloud sync needs separate approval. Retain redacted steps, values, differences,
+approved decisions and reviewer conclusions with the external evidence.
 
 ### Shared / library (`src/lib/`)
 
@@ -2769,6 +2888,17 @@ existing controls. Never run an older unscoped reader on a marked queue.
 **Types (`src/lib/types/jmap.ts`):**
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
+
+#### Controlled acceptance requests by scenario (J06, #1056)
+
+[`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
+is a pure TypeScript model with synthetic fixtures. Each named combination
+needs distinct synthetic, controlled-device and representative-environment
+runs valid through the review day, owner sign-off and independent review.
+Missing evidence, unexplained differences and stale receipts keep it pending.
+Even `ready-to-request` leaves approval, switching and publishing OFF.
+Live server authorization and receipt verification, UI integration, device
+runs and representative comparisons remain unverified.
 
 ---
 
