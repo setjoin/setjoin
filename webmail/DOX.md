@@ -1307,6 +1307,35 @@ Lab status stays pending even when all observations match. Live server capture,
 review UI, two real Windows devices and an approved isolated OneDrive comparison
 with pinned builds, event order and reviewer findings remain pending.
 
+### Single file batch freeze and cutover (H08, #1154)
+
+The [Stage 0 model](src/lib/migration/fileBatchFreezeCutover.ts) and
+[tests](src/lib/migration/fileBatchFreezeCutover.test.ts) use pure TypeScript
+and synthetic evidence only. File migration stays default OFF and requires
+separate approval from mail migration. Both sides stay read-only during review.
+Old client, offline or browser writes pause the batch. An unreliable delta
+requires a complete full scan. Only matching approved files, version histories
+and grants can switch together. Retained files need approved read-only locations.
+
+Cancellation keeps source authority. After handoff the model rejects stale
+writes and permits rollback only at unchanged, fenced snapshot revisions.
+Live server enforcement and snapshot retention, admin UI, device replay and
+an approved isolated OneDrive comparison remain unverified.
+
+### Post-cutover file recovery (H10, #1169)
+
+`src/lib/migration/filePostCutoverDelta.ts` and its tests are a default-OFF,
+pure TypeScript Stage-0 model using synthetic observations. Each file has
+independent contiguous source and target cursors and before/after receipts.
+Stop on gaps or conflicting replay. Deletions retain tombstones. Effective
+readers require both grants and exclude everyone revoked during the run.
+Only a simulated pause and approval of the current snapshot can yield a
+reverse proposal against an unchanged source version. Unsafe cases retain
+both branches for forward repair. The model performs no writes.
+
+Live server pause, authorization and replay, review UI, device checks and
+approved isolated OneDrive comparison remain pending.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
@@ -1725,6 +1754,32 @@ Quotes, thread links, search, summary sources, attachments and offline recovery
 use the same visible message metadata. Live server enforcement, UI integration,
 second-device recovery and an authorized isolated Teams comparison remain pending.
 
+#### Silent channel history import (H06, #1184)
+
+[`channelHistoryImportSilent.ts`](src/lib/migration/channelHistoryImportSilent.ts)
+and its [synthetic cases](src/lib/migration/channelHistoryImportSilent.test.ts)
+model one source team and channel in pure TypeScript. Stage 0 stays default OFF.
+Preview returns counts only. Restore requires an isolated target and returns a
+frozen in-memory archive. Both require separate channel approval and explicit
+notification suppression. No push, email or mention delivery is wired.
+Retries check source message IDs against the prior archive. Member reads use
+the current join window and require existing attachment access on both sides.
+Live server enforcement, UI, second-device checks and an authorized isolated
+Teams comparison remain unverified.
+
+#### Team recovery after cutover (H11, #1196)
+
+[`teamPostCutoverDelta.ts`](src/lib/migration/teamPostCutoverDelta.ts) and its
+[synthetic cases](src/lib/migration/teamPostCutoverDelta.test.ts) model one
+paused channel in pure TypeScript. Stage 0 remains default OFF. Replay accepts
+contiguous log positions, ignores exact retries and blocks gaps or conflicts.
+Removal revokes all reads immediately. Silent backfill keeps the original
+author and limits readers to the source audience within their current membership
+interval. Deletion survives late arrivals. A writer recommendation requires an
+explicit choice and matching readback from a return or approved read-only copy.
+No writes resume here. Live server enforcement, UI, second-device recovery and
+an authorized isolated Teams comparison remain unverified.
+
 #### Cross-organization chat boundary (G18, #1189)
 
 [`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
@@ -1767,6 +1822,19 @@ the link target and summary and halts the modeled subscription.
 Live server authorization, durable idempotency, UI and second-device reconnect and
 revocation checks remain pending. Teams and Skype for Business each require separate
 approved isolated comparisons. Neither has been measured.
+
+#### Private and federated chat migration (H12, #1192)
+
+The [pure Stage 0 preview](src/lib/migration/privateFederatedChatMigration.ts)
+and [synthetic cases](src/lib/migration/privateFederatedChatMigration.test.ts)
+keep private chat and external federation OFF by default. Channel and mailbox
+approvals grant no access. Each participant needs confirmation, authorization
+and a unique existing target identity. An unmapped external identity keeps the
+whole chat at source. Exclusions require approved read-only retention or the
+preview stops. Each history respects the current join, exit and separate
+message and attachment grants. The model writes nothing, creates no members
+and sends no messages. Live server enforcement, UI and second-device checks
+and an authorized isolated Teams comparison remain pending.
 
 ---
 
@@ -1995,6 +2063,19 @@ transfer stays disabled. Live server enforcement and admin readback, participant
 UI, media and second-device checks, and an approved isolated Teams comparison
 remain pending. No rollout or live authorization is implied.
 
+### Recording and compliance migration (H13, #1197)
+
+The [pure Stage 0 preview](src/lib/migration/recordingComplianceMigration.ts)
+and [synthetic cases](src/lib/migration/recordingComplianceMigration.test.ts)
+default OFF. Recordings, transcripts, captions and investigation records each
+need custodian approval for archive or conversion, consent, matching retention
+and holds, verified SHA-256 digests and custody evidence. Playback, search and
+export audiences can only narrow. Expiry requires review. Failed items require
+approved read-only source review or stay blocked. The preview writes nothing
+and never certifies migration completion.
+
+Live server enforcement, custodian UI, second-device checks and an approved
+isolated Teams comparison of media, captions, access, expiry and holds remain pending.
 
 ### Webinars and large events (G19, #1198)
 
@@ -2076,6 +2157,19 @@ with independent review are pending. No capacity is claimed.
 
 ---
 
+### Cross-system references and link reissue (H07, #1190)
+
+The [pure Stage 0 model](src/lib/migration/crossSystemRefReissue.ts) and
+[synthetic cases](src/lib/migration/crossSystemRefReissue.test.ts) are default OFF.
+Each review maps imported messages to one pinned file version and previews at
+most one named link. Broken references, unknown or active old links, incomplete
+identity checks, wider rights or expiry, and client/readback differences block
+reissue. The model writes nothing and sends no links.
+
+Live server enforcement, UI and second-device checks, approved read-only
+destinations for unresolved records and an authorized isolated Teams/OneDrive
+comparison remain pending.
+
 ### Personal migration
 
 [Migration settings](src/routes/settings/migration/+page.svelte) first reads the
@@ -2102,6 +2196,49 @@ Display imported and skipped counts per category. Connector failures do not
 establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
+
+### OneDrive library preflight (H02, #1045)
+
+The [pure Stage 0 model](src/lib/migration/onedrivePreflightRisk.ts) and
+[synthetic tests](src/lib/migration/onedrivePreflightRisk.test.ts) stay **default OFF**.
+One approved library snapshot must match its exact object list across retries.
+Gaps, conflicting pages and scope violations yield no totals. Current and historical
+bytes include cloud files missing locally or barred from download. Deleted items
+remain visible and excluded from target capacity. The model preserves supplied
+effective grants and flags unknown protection, external links and retention
+conflicts separately. It grants no access and writes nothing.
+
+Live server inventory and permission resolution, review UI, device sync and an
+isolated OneDrive comparison remain pending separate approval. Mail migration
+approval does not cover this work.
+
+### Teams channel preflight (H03, #1046)
+
+[`teamsChannelPreflight`](src/lib/migration/teamsChannelPreflight.ts) and its
+[synthetic cases](src/lib/migration/teamsChannelPreflight.test.ts) are pure
+Stage 0 metadata review, default OFF and separate from mailbox migration.
+Standard, private and shared channels list membership intervals, threads,
+edits, deletions and source file readers. Only a complete capture matching
+the controlled inventory can confirm empty history. Unreadable and uncollected
+history stay distinct. Collection gaps, unresolved or external references,
+missing files, reader expansion and capacity or rate risks require source
+retention and an approved read-only destination. Authors are attribution only.
+There are no target writes or sends. Live server scans and enforcement, UI,
+second-device checks and an authorized isolated Teams comparison with the
+controlled inventory as a member and non-member remain pending.
+
+### Isolated file batch resume (H05, #1123)
+
+The [pure Stage 0 model](src/lib/migration/isolatedFileBatchResume.ts) and
+[synthetic cases](src/lib/migration/isolatedFileBatchResume.test.ts) are **default OFF**.
+Preview produces a diff with no writes. Approval binds that report and records
+a read-only fallback. Resume checks receipts by file and version before retrying.
+Only verified source bytes can produce a hidden staging intent. Source or permission
+changes require rechecking the item. Conflicting receipts and corrupt bytes block
+the page until reviewed. The cursor advances only after every receipt matches.
+
+Live server authorization, durable checkpoints and idempotent staging, admin UI,
+device verification and an authorized isolated OneDrive comparison remain pending.
 
 #### Mail migration failure recovery (T09, #20)
 
@@ -2478,6 +2615,22 @@ The pure helper grants no access and performs no cache cleanup. Live status stay
 unverified. Rollout remains off pending approval, server and admin UI integration,
 and isolated comparisons with licensed originals on each device and assistive setup.
 
+### Identity mapping and unmigratable items (H04, #1047)
+
+The [pure Stage 0 model](src/lib/migration/identityMappingDisposition.ts) and
+[synthetic tests](src/lib/migration/identityMappingDisposition.test.ts) cover one
+inventory revision. Admins review stable IDs and access ceilings. Names never
+resolve identities. Conflicts block all claimants. Each item records the owner's
+requested outcome and the preview result. Missing approval or evidence keeps
+cutover on hold. Unknown protection blocks even with a custody plan.
+
+Deleted, orphaned and expired identities can only retain material at source.
+Retention requires approved read-only custody, an active custodian, an item-specific
+lookup receipt and a future review date. The model trusts synthetic receipts and
+performs no lookup, target write or delivery. H04 stays **default OFF**, separate
+from mailbox migration. Live server enforcement, admin UI, device checks and
+authorized isolated comparison with independent review remain pending.
+
 ### Exchange replacement assessment
 
 A new discovery session retires open mailbox dialogs and assessment
@@ -2579,7 +2732,37 @@ OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
 cloud sync needs separate approval. Retain redacted steps, values, differences,
 approved decisions and reviewer conclusions with the external evidence.
 
+### Migration project authorization (H01, #1006)
+
+The [Stage 0 model](src/lib/migration/migrationProjectAuth.ts) and
+[tests](src/lib/migration/migrationProjectAuth.test.ts) are pure and synthetic.
+H01 stays **default OFF**. The creating organization admin owns the project.
+File and team inventories require separate, unexpired grants with explicit
+object IDs. Mailbox access and desktop sign-in confer no inventory rights.
+Each review checks the current in-memory project snapshot, scope and grant ID.
+Replace the snapshot on cancellation or source change and use a fresh grant ID
+on renewal. Denial, revocation, expiry, incomplete scans and confirmed empty
+results are distinct.
+
+There are no OAuth or Graph calls or target writes. Live server enforcement,
+UI and device checks, and an approved isolated source comparison covering
+read, write denial, expiry and cancellation remain unverified.
+
 ### Shared / library (`src/lib/`)
+
+#### Team batch freeze and cutover (H09, #1191)
+
+The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
+default OFF. [Synthetic scenarios](src/lib/migration/teamBatchFreezeCutover.test.ts)
+replay one team's locked membership and channel revisions, writer freezes,
+session handoffs and per-change checks. Unreliable deltas require a full scan.
+Each file reference needs a verified result. Unmigrated records need an
+approved read-only destination without wider access. Cutover and rollback
+require separate approval and a single writer. No branch performs writes.
+
+Inventory completeness and evidence are fixture inputs. Server enforcement,
+admin UI, second-device handoff and an authorized isolated Teams comparison
+across desktop, web and bot entry points remain unverified.
 
 #### Twelve-round family review (J02, #1011)
 
@@ -3067,6 +3250,23 @@ Missing evidence, unexplained differences and stale receipts keep it pending.
 Even `ready-to-request` leaves approval, switching and publishing OFF.
 Live server authorization and receipt verification, UI integration, device
 runs and representative comparisons remain unverified.
+
+#### Migration exit drill and source retention (H14, #1199)
+
+[`exitDrillRetentionManifest.ts`](src/lib/migration/exitDrillRetentionManifest.ts)
+is a pure, default-OFF Stage 0 model with [synthetic tests](src/lib/migration/exitDrillRetentionManifest.test.ts).
+Every source ID needs a verified export and exactly one disposition. Each
+unmigrated object needs an approved read-only evidence path, unchanged access,
+an owner and a renewal date valid through the review day. An exit request
+also requires stop and recovery receipts within the rollback limit, rejection
+of a late write from an old device and a historical permissions check.
+Admin and member reviews can still record observation or rollback after a
+failed drill. No outcome recommends retirement, authorizes writes or retires the source.
+
+Live server enforcement, review UI, device replay and isolated OneDrive and
+Teams comparisons remain pending. Obtain separate migration authorization
+from mail tooling and retain redacted steps, reference and observed results,
+differences, approved decisions and both reviewers' conclusions.
 
 ---
 
