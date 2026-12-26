@@ -6,6 +6,7 @@
 //! the domain scope are resolved live from the governed grants via
 //! `AdminPrincipal` / `AdminPermissionProof`.
 #![forbid(unsafe_code)]
+pub mod client_version_policy;
 pub mod input;
 pub mod lockdown;
 pub mod mam;

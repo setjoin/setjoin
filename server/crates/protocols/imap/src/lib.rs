@@ -6,7 +6,9 @@ mod auth;
 mod conn;
 mod folders;
 mod hooks;
+mod idle;
 mod messages;
+mod oauth;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
@@ -18,7 +20,8 @@ mod tracker {
 mod transfer;
 
 pub use hooks::{
-    AuthWebhooks, ConnectionMeta, ThreatAction, ThreatGate, ThreatPolicy, WebhookPolicy,
+    AuthHooks, AuthWebhooks, BearerIdentity, ConnectionMeta, MailboxChange, MailboxChanges,
+    ThreatAction, ThreatGate, ThreatPolicy, WebhookPolicy,
 };
 pub use registry::{ProtocolSessionRegistry, RevocationRow};
 pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
@@ -41,6 +44,8 @@ pub struct Server {
     pub(crate) mode: TlsMode,
     pub(crate) threat: ThreatPolicy,
     pub(crate) webhooks: WebhookPolicy,
+    auth_hooks: Option<Arc<dyn AuthHooks>>,
+    mailbox_changes: Option<Arc<dyn MailboxChanges>>,
     pub(crate) registry: Option<Arc<ProtocolSessionRegistry>>,
     pub(crate) users: tracker::ConnTracker,
     /// Bounded 60 s verification cache per listener (#355-0).
@@ -63,12 +68,26 @@ impl Server {
             mode: TlsMode::None,
             threat,
             webhooks,
+            auth_hooks: None,
+            mailbox_changes: None,
             registry: None,
             users: tracker::ConnTracker::default(),
             passwords: setjoin_authz::basic::PasswordCache::new(),
             org_enabled: None,
             max_connections: 0,
         }
+    }
+
+    /// Enable bearer SASL over TLS. All normal IMAP admission checks still apply.
+    pub fn with_auth_hooks(mut self, hooks: Arc<dyn AuthHooks>) -> Self {
+        self.auth_hooks = Some(hooks);
+        self
+    }
+
+    /// Advertise IDLE and subscribe to changes for the selected folder.
+    pub fn with_mailbox_changes(mut self, changes: Arc<dyn MailboxChanges>) -> Self {
+        self.mailbox_changes = Some(changes);
+        self
     }
 
     /// Replace the shared capability-gated [`setjoin_authz::principals::TxFactory`]

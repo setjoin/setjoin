@@ -1,10 +1,16 @@
 //! Bounded SMTP command lines and dot-transparent binary DATA.
-use tokio::io::{self, AsyncBufRead, AsyncBufReadExt};
+use crate::envelope::Envelope;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{self, AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::Semaphore,
+};
 
 const COMMAND_LIMIT: usize = 4096;
 pub enum Line {
     Command(String),
     Invalid,
+    InvalidBdat,
     TooLong,
     Eof,
 }
@@ -26,27 +32,217 @@ pub async fn command<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Line
         overflow |= keep < n;
         reader.consume(n);
         if end.is_some() {
+            // A rejected BDAT can already be followed by binary octets.
+            // Even a malformed command line must not resume at that payload.
+            let bdat = line
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"BDAT "));
+            let invalid = if bdat {
+                Line::InvalidBdat
+            } else {
+                Line::Invalid
+            };
             if overflow {
-                return Ok(Line::TooLong);
+                return Ok(if bdat { invalid } else { Line::TooLong });
             }
             if !line.ends_with(b"\r\n") {
-                return Ok(Line::Invalid);
+                return Ok(invalid);
             }
             line.truncate(line.len() - 2);
             if line.contains(&b'\r') || line.contains(&0) {
-                return Ok(Line::Invalid);
+                return Ok(invalid);
             }
-            return Ok(String::from_utf8(line).map_or(Line::Invalid, Line::Command));
+            return Ok(String::from_utf8(line).map_or(invalid, Line::Command));
         }
     }
 }
 
 pub const MAX_MESSAGE: usize = 157286400;
 const SPILL: usize = 1 << 20;
+#[derive(Default)]
 pub struct Body {
     pub bytes: Vec<u8>,
-    _large: Option<tokio::sync::OwnedSemaphorePermit>,
+    large_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
+
+pub enum AuthCapabilities {
+    None,
+    Password,
+    PasswordAndOAuth,
+}
+
+impl AuthCapabilities {
+    pub fn submission(tls: bool, oauth: bool) -> Self {
+        match (tls, oauth) {
+            (false, _) => Self::None,
+            (true, false) => Self::Password,
+            (true, true) => Self::PasswordAndOAuth,
+        }
+    }
+}
+
+pub fn ehlo(starttls: bool, auth: AuthCapabilities) -> String {
+    let mut text = String::from(
+        "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n\
+         250-SMTPUTF8\r\n250-DSN\r\n250-CHUNKING\r\n250-BINARYMIME\r\n",
+    );
+    if starttls {
+        text.push_str("250-STARTTLS\r\n");
+    }
+    match auth {
+        AuthCapabilities::None => {}
+        AuthCapabilities::Password => text.push_str("250-AUTH LOGIN PLAIN\r\n"),
+        AuthCapabilities::PasswordAndOAuth => {
+            text.push_str("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER\r\n")
+        }
+    }
+    text.push_str(&format!("250 SIZE {MAX_MESSAGE}\r\n"));
+    text
+}
+
+pub const TOO_LARGE: &str = "552 Message size exceeds fixed maximum message size\r\n";
+pub const SEQUENCE: &str = "503 Bad sequence of commands\r\n";
+const SYNTAX: &str = "501 Syntax error\r\n";
+
+#[derive(Debug, PartialEq)]
+pub enum Transfer {
+    Data,
+    Bdat { size: usize, last: bool },
+}
+
+pub enum Received {
+    Complete(Body),
+    More,
+    Close,
+}
+
+impl Transfer {
+    pub fn parse(
+        command: &str,
+        arg: &str,
+        envelope: &Envelope,
+        partial: Option<&Body>,
+    ) -> Result<Self, &'static str> {
+        if command == "DATA" {
+            return if partial.is_some() || envelope.binary() {
+                Err(SEQUENCE)
+            } else if !arg.is_empty() {
+                Err(SYNTAX)
+            } else {
+                Ok(Self::Data)
+            };
+        }
+        if command != "BDAT" {
+            return Err(SYNTAX);
+        }
+        let (digits, last) = match arg.split_once(' ') {
+            Some((size, word)) if word.eq_ignore_ascii_case("LAST") => (size, true),
+            Some(_) => return Err(SYNTAX),
+            None => (arg, false),
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(SYNTAX);
+        }
+        let size = digits.parse::<usize>().map_err(|_| TOO_LARGE)?;
+        if size == 0 && !last {
+            return Err(SYNTAX);
+        }
+        let used = partial.map_or(0, |b| b.bytes.len());
+        if size > envelope.size.unwrap_or(MAX_MESSAGE).saturating_sub(used) {
+            return Err(TOO_LARGE);
+        }
+        Ok(Self::Bdat { size, last })
+    }
+
+    /// Only a complete DATA or BDAT LAST can enter delivery. On read failure
+    /// close the stream so unread payload can never be interpreted as commands.
+    pub async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        io: &mut BufReader<S>,
+        large: Arc<Semaphore>,
+        partial: &mut Option<Body>,
+    ) -> io::Result<Received> {
+        let timeout = Duration::from_secs(300);
+        let read = match self {
+            Self::Data => {
+                io.get_mut()
+                    .write_all(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+                    .await?;
+                tokio::time::timeout(timeout, data(io, large)).await
+            }
+            Self::Bdat { size, last } => {
+                let body = partial.take().unwrap_or_default();
+                let result = tokio::time::timeout(timeout, body.append(io, size, large)).await;
+                match result {
+                    Ok(Ok(body)) if !last => {
+                        *partial = Some(body);
+                        io.get_mut().write_all(b"250 OK\r\n").await?;
+                        return Ok(Received::More);
+                    }
+                    other => other,
+                }
+            }
+        };
+        let reply = match read {
+            Ok(Ok(body)) if body.bytes.len() <= MAX_MESSAGE => return Ok(Received::Complete(body)),
+            Ok(Ok(_)) => TOO_LARGE,
+            Ok(Err(DataError::BareLf)) => "500 5.5.2 Bare LF not allowed\r\n",
+            Ok(Err(DataError::Saturated)) => "451 4.3.1 Mail system full, try again later\r\n",
+            Ok(Err(DataError::Io)) | Err(_) => "451 Error reading message\r\n",
+        };
+        io.get_mut().write_all(reply.as_bytes()).await?;
+        Ok(Received::Close)
+    }
+}
+
+async fn large_permit(
+    large: Arc<Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, DataError> {
+    tokio::time::timeout(Duration::from_secs(30), large.acquire_owned())
+        .await
+        .map_err(|_| DataError::Saturated)?
+        .map_err(|_| DataError::Saturated)
+}
+
+impl Body {
+    async fn append<R: AsyncBufRead + Unpin>(
+        mut self,
+        reader: &mut R,
+        mut remaining: usize,
+        large: Arc<Semaphore>,
+    ) -> Result<Self, DataError> {
+        if self.bytes.len().saturating_add(remaining) >= SPILL && self.large_permit.is_none() {
+            self.large_permit = Some(large_permit(large).await?);
+        }
+        while remaining > 0 {
+            let buf = reader.fill_buf().await.map_err(|_| DataError::Io)?;
+            let count = remaining.min(buf.len());
+            if count == 0 {
+                return Err(DataError::Io);
+            }
+            self.bytes.extend_from_slice(&buf[..count]);
+            reader.consume(count);
+            remaining -= count;
+        }
+        Ok(self)
+    }
+
+    pub fn line_error(&self, binary: bool) -> Option<String> {
+        if !binary {
+            return long_line(&self.bytes);
+        }
+        // BINARYMIME removes line limits only after the header separator.
+        let mut end = 0;
+        for line in self.bytes.split_inclusive(|b| *b == b'\n') {
+            end += line.len();
+            if line == b"\r\n" || line == b"\n" {
+                break;
+            }
+        }
+        long_line(&self.bytes[..end])
+    }
+}
+
 pub enum DataError {
     BareLf,
     Io,
@@ -197,20 +393,12 @@ pub async fn data<R: AsyncBufRead + Unpin>(
             return Err(DataError::BareLf);
         }
         if bytes.len() >= SPILL && permit.is_none() {
-            permit = Some(
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(30),
-                    large.clone().acquire_owned(),
-                )
-                .await
-                .map_err(|_| DataError::Saturated)?
-                .map_err(|_| DataError::Saturated)?,
-            );
+            permit = Some(large_permit(large.clone()).await?);
         }
         if end || bytes.len() > MAX_MESSAGE {
             return Ok(Body {
                 bytes,
-                _large: permit,
+                large_permit: permit,
             });
         }
     }
@@ -227,4 +415,172 @@ pub fn long_line(bytes: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    #[test]
+    fn capabilities_only_offer_auth_on_secure_submission() {
+        use AuthCapabilities as Auth;
+        for (text, expected) in [
+            (ehlo(true, Auth::None), None),
+            (ehlo(false, Auth::None), None),
+            (ehlo(true, Auth::submission(false, false)), None),
+            (ehlo(true, Auth::submission(false, true)), None),
+            (
+                ehlo(false, Auth::submission(true, false)),
+                Some("250-AUTH LOGIN PLAIN"),
+            ),
+            (
+                ehlo(false, Auth::submission(true, true)),
+                Some("250-AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER"),
+            ),
+        ] {
+            for name in ["SMTPUTF8", "DSN", "CHUNKING", "BINARYMIME"] {
+                assert!(text.contains(&format!("250-{name}\r\n")));
+            }
+            let mut auth = text.lines().filter(|line| line.contains("AUTH"));
+            assert_eq!(auth.next(), expected);
+            assert_eq!(auth.next(), None);
+        }
+    }
+
+    #[test]
+    fn bdat_checks_syntax_sequence_and_cumulative_size_before_reading() {
+        let mail = Envelope::mail("FROM:<> SIZE=8").unwrap();
+        let part = Body {
+            bytes: vec![1; 6],
+            ..Body::default()
+        };
+        for arg in [
+            "",
+            "0",
+            "-1",
+            "+1",
+            "1a",
+            "x",
+            "1 last extra",
+            "1 none",
+            " 1",
+            "1  LAST",
+        ] {
+            assert_eq!(Transfer::parse("BDAT", arg, &mail, None), Err(SYNTAX));
+        }
+        assert_eq!(
+            Transfer::parse("BDAT", "2 LAST", &mail, Some(&part)),
+            Ok(Transfer::Bdat {
+                size: 2,
+                last: true
+            })
+        );
+        assert_eq!(
+            Transfer::parse("BDAT", "3", &mail, Some(&part)),
+            Err(TOO_LARGE)
+        );
+        for arg in ["157286395", "999999999999999999999999999"] {
+            assert_eq!(
+                Transfer::parse("BDAT", arg, &Envelope::default(), Some(&part)),
+                Err(TOO_LARGE)
+            );
+        }
+        assert_eq!(
+            Transfer::parse("DATA", "", &mail, Some(&part)),
+            Err(SEQUENCE)
+        );
+        let binary = Envelope::mail("FROM:<> BODY=BINARYMIME").unwrap();
+        assert_eq!(Transfer::parse("DATA", "", &binary, None), Err(SEQUENCE));
+    }
+
+    #[tokio::test]
+    async fn chunks_preserve_split_utf8_and_binary_octets_and_leave_next_command() {
+        let mail = Envelope::mail("FROM:<> SMTPUTF8 BODY=BINARYMIME").unwrap();
+        let (mut peer, stream) = duplex(4096);
+        let mut reader = BufReader::with_capacity(7, stream);
+        let mut partial = None;
+        let large = Arc::new(Semaphore::new(1));
+        let mut raw = "Subject: 世界\r\n\r\n".as_bytes().to_vec();
+        raw.extend_from_slice(b"\0\xff\r\n.\r\n");
+        raw.extend([0; 1000]);
+        peer.write_all(&raw).await.unwrap();
+        peer.write_all(b"QUIT\r\n").await.unwrap();
+        for len in [10, raw.len() - 10] {
+            let chunk = Transfer::parse("BDAT", &len.to_string(), &mail, partial.as_ref()).unwrap();
+            assert!(matches!(
+                chunk
+                    .receive(&mut reader, large.clone(), &mut partial)
+                    .await
+                    .unwrap(),
+                Received::More
+            ));
+            let mut reply = [0; 8];
+            peer.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"250 OK\r\n");
+        }
+        let last = Transfer::parse("BDAT", "0 last", &mail, partial.as_ref()).unwrap();
+        let Received::Complete(body) = last
+            .receive(&mut reader, large, &mut partial)
+            .await
+            .unwrap()
+        else {
+            panic!("LAST must return the assembled body")
+        };
+        assert!(partial.is_none());
+        assert_eq!(body.bytes, raw);
+        assert!(body.line_error(mail.binary()).is_none());
+        assert!(body.line_error(false).is_some());
+        assert!(matches!(command(&mut reader).await.unwrap(), Line::Command(s) if s == "QUIT"));
+    }
+
+    #[tokio::test]
+    async fn invalid_bdat_line_requires_closing_even_when_payload_looks_like_commands() {
+        let mut input = b"bdat 5 \xff\r\nQUIT\r\n".as_slice();
+        assert!(matches!(
+            command(&mut input).await.unwrap(),
+            Line::InvalidBdat
+        ));
+    }
+
+    #[tokio::test]
+    async fn crossing_large_message_threshold_holds_one_permit_until_body_drop() {
+        let permits = Arc::new(Semaphore::new(1));
+        let first = Body {
+            bytes: vec![0; SPILL - 1],
+            ..Body::default()
+        };
+        let mut input = b"ab".as_slice();
+        let Ok(partial) = first.append(&mut input, 1, permits.clone()).await else {
+            panic!("first chunk failed")
+        };
+        assert_eq!(permits.available_permits(), 0);
+        let Ok(complete) = partial.append(&mut input, 1, permits.clone()).await else {
+            panic!("second chunk failed")
+        };
+        assert_eq!(complete.bytes.len(), SPILL + 1);
+        assert_eq!(permits.available_permits(), 0);
+        drop(complete);
+        assert_eq!(permits.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn truncated_last_chunk_never_delivers_a_prefix() {
+        let (mut peer, stream) = duplex(64);
+        peer.write_all(b"cut").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let chunk = Transfer::parse("BDAT", "4 LAST", &Envelope::default(), None).unwrap();
+        let result = chunk
+            .receive(
+                &mut BufReader::new(stream),
+                Arc::new(Semaphore::new(1)),
+                &mut None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, Received::Close));
+        let mut reply = String::new();
+        peer.read_to_string(&mut reply).await.unwrap();
+        assert_eq!(reply, "451 Error reading message\r\n");
+    }
 }

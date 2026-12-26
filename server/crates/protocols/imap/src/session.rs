@@ -70,8 +70,12 @@ pub(crate) async fn handle(server: Arc<Server>, socket: tokio::net::TcpStream) {
     } else {
         Io::Plain(socket)
     };
+    new_session(server, io, peer).run().await;
+}
+
+fn new_session(server: Arc<Server>, io: Io, peer: Option<SocketAddr>) -> Session {
     let (close_tx, close_rx) = watch::channel(false);
-    let mut session = Session {
+    Session {
         secure: server.mode == TlsMode::Implicit,
         server,
         conn: Conn::new(io),
@@ -95,8 +99,7 @@ pub(crate) async fn handle(server: Arc<Server>, socket: tokio::net::TcpStream) {
         qresync_enabled: false,
         selected_highest_modseq: None,
         out: Vec::new(),
-    };
-    session.run().await;
+    }
 }
 
 /// Split arguments without collapsing spaces inside a quoted password.
@@ -191,6 +194,11 @@ impl Session {
         let mut caps = String::from("IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE");
         if self.authed {
             caps.push_str(" CONDSTORE QRESYNC");
+        } else if self.secure && self.server.auth_hooks.is_some() {
+            caps.push_str(" AUTH=XOAUTH2 AUTH=OAUTHBEARER");
+        }
+        if self.server.mailbox_changes.is_some() {
+            caps.push_str(" IDLE");
         }
         if !self.secure && self.server.tls.is_some() {
             caps.push_str(" STARTTLS");
@@ -304,13 +312,20 @@ impl Session {
     /// or `Err(LineError::Closed)` so the caller can reject oversized lines and close the
     /// connection rather than parsing trailing bytes as new commands (#224).
     pub(crate) async fn continuation(&mut self) -> Result<Vec<u8>, LineError> {
+        self.continuation_limited(crate::conn::MAX_LINE).await
+    }
+
+    pub(crate) async fn continuation_limited(
+        &mut self,
+        limit: usize,
+    ) -> Result<Vec<u8>, LineError> {
         if !self.flush().await {
             return Err(LineError::Closed);
         }
         let mut closed = self.close_rx.clone();
         let line = tokio::select! {
             _ = async { let _ = closed.wait_for(|v| *v).await; } => return Err(LineError::Closed),
-            line = timeout(READ_TIMEOUT, self.conn.read_line()) => line,
+            line = timeout(READ_TIMEOUT, self.conn.read_line_limited(limit)) => line,
         };
         match line {
             Ok(Ok(line)) => Ok(line),
@@ -1208,6 +1223,179 @@ pub(crate) fn parse_select_args(args: &str) -> Result<SelectRequest, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        AuthHooks, BearerIdentity, ConnectionMeta, ThreatAction, ThreatGate, ThreatPolicy,
+        WebhookPolicy,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use futures_util::future::BoxFuture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[derive(Default)]
+    struct LockedGate {
+        account_checks: AtomicUsize,
+        ip_failures: AtomicUsize,
+    }
+
+    impl ThreatGate for LockedGate {
+        fn intercept<'a>(
+            &'a self,
+            meta: &'a ConnectionMeta,
+        ) -> BoxFuture<'a, (ThreatAction, Duration)> {
+            assert!(meta.username.is_empty());
+            let action = if self.ip_failures.load(Ordering::Relaxed) >= 2 {
+                ThreatAction::Reject
+            } else {
+                ThreatAction::Allow
+            };
+            Box::pin(async move { (action, Duration::ZERO) })
+        }
+
+        fn check_account_lockout<'a>(
+            &'a self,
+            meta: &'a ConnectionMeta,
+        ) -> BoxFuture<'a, (ThreatAction, Duration)> {
+            Box::pin(async move {
+                assert_eq!(meta.username, "locked@example.test");
+                assert_eq!(meta.source_ip, "127.0.0.1");
+                self.account_checks.fetch_add(1, Ordering::Relaxed);
+                (ThreatAction::Reject, Duration::ZERO)
+            })
+        }
+
+        fn record_ip_failure<'a>(&'a self, meta: &'a ConnectionMeta) -> BoxFuture<'a, ()> {
+            Box::pin(async move {
+                assert!(meta.username.is_empty());
+                assert_eq!(meta.source_ip, "127.0.0.1");
+                self.ip_failures.fetch_add(1, Ordering::Relaxed);
+            })
+        }
+
+        fn record_result<'a>(
+            &'a self,
+            _: &'a ConnectionMeta,
+            _: bool,
+            _: i64,
+        ) -> BoxFuture<'a, ()> {
+            panic!("a denied or unattributed attempt must not change account lockouts")
+        }
+
+        fn evaluate_post_auth<'a>(
+            &'a self,
+            _: &'a mut ConnectionMeta,
+        ) -> BoxFuture<'a, (ThreatAction, String)> {
+            panic!("denied credentials must not reach post-auth policy")
+        }
+    }
+
+    struct Verifier;
+    impl AuthHooks for Verifier {
+        fn verify_bearer<'a>(&'a self, token: &'a str) -> BoxFuture<'a, Option<BearerIdentity>> {
+            Box::pin(async move {
+                (token == "valid").then(|| BearerIdentity {
+                    user_id: 1,
+                    email: "locked@example.test".into(),
+                })
+            })
+        }
+    }
+
+    async fn denied_oauthbearer_attempts(tokens: &[&str]) -> Arc<LockedGate> {
+        let gate = Arc::new(LockedGate::default());
+        // No host configured, so best-effort audit writes cannot reach a database.
+        let pool = setjoin_pg::AppPool::from_dsn("", 1).unwrap();
+        let server = Server::new(
+            TxFactory::new(pool),
+            ThreatPolicy::Enforced(gate.clone()),
+            WebhookPolicy::Unwired,
+        )
+        .with_auth_hooks(Arc::new(Verifier));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, peer) = listener.accept().await.unwrap();
+        let mut session = new_session(Arc::new(server), Io::Plain(socket), Some(peer));
+        session.secure = true; // Exercise the SASL exchange after the TLS boundary.
+        for token in tokens {
+            let frame = STANDARD.encode(format!("n,,\x01auth=Bearer {token}\x01\x01"));
+            let args = format!("OAUTHBEARER {frame}");
+            client.write_all(b"AQ==\r\n").await.unwrap();
+            assert!(timeout(
+                Duration::from_secs(5),
+                auth::authenticate(&mut session, "a", &args)
+            )
+            .await
+            .unwrap());
+            assert!(!session.authed);
+            assert_eq!(
+                session.out,
+                b"a NO [AUTHENTICATIONFAILED] Authentication failed\r\n"
+            );
+            session.out.clear();
+        }
+        gate
+    }
+
+    #[tokio::test]
+    async fn omitted_authzid_cannot_bypass_or_clear_account_lockout() {
+        let gate = denied_oauthbearer_attempts(&["valid", "valid"]).await;
+        assert_eq!(gate.account_checks.load(Ordering::Relaxed), 2);
+        assert_eq!(gate.ip_failures.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_tokens_without_authzid_escalate_ip_lockout() {
+        let gate = denied_oauthbearer_attempts(&["invalid", "invalid", "valid"]).await;
+        assert_eq!(gate.ip_failures.load(Ordering::Relaxed), 2);
+        assert_eq!(gate.account_checks.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn plaintext_never_advertises_or_accepts_bearer_even_without_a_certificate() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        struct Deny;
+        impl AuthHooks for Deny {}
+        // Lazy pool. A transport refusal must happen before any database use.
+        let pool = setjoin_pg::AppPool::from_dsn("", 1).unwrap();
+        let server = Server::new(
+            TxFactory::new(pool),
+            ThreatPolicy::Unwired,
+            WebhookPolicy::Unwired,
+        )
+        .with_auth_hooks(Arc::new(Deny));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        let task = tokio::spawn(handle(Arc::new(server), socket));
+        let mut client = BufReader::new(stream);
+        timeout(Duration::from_secs(5), async {
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("* OK [CAPABILITY "));
+            assert!(!line.contains("AUTH="));
+            for name in ["XOAUTH2", "OAUTHBEARER"] {
+                let command = format!("x AUTHENTICATE {name}\r\n");
+                client
+                    .get_mut()
+                    .write_all(command.as_bytes())
+                    .await
+                    .unwrap();
+                line.clear();
+                client.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "x NO [PRIVACYREQUIRED] Must issue STARTTLS first\r\n");
+            }
+            drop(client);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn split_args_retains_quoted_arguments() {

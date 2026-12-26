@@ -166,7 +166,7 @@ async fn multi_recipient_data_rolls_back_atomically_on_failure() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<bob@smtp1-other.test>\r\n".to_vec(), 1),
@@ -199,6 +199,92 @@ async fn multi_recipient_data_rolls_back_atomically_on_failure() {
     cleanup(&owner).await;
 }
 
+#[tokio::test]
+async fn inbound_bdat_requires_admission_and_preserves_the_complete_message() {
+    use crate::smtp_peer::Peer;
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("wave6a-bdat").expect("requires test database");
+    let owner = fresh(&db).await;
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let blobs = Arc::new(auth_blobs::Blobs::default());
+    let server = setjoin_smtp::Server::new()
+        .with_database(setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 8).unwrap())
+        .with_blob_store(blobs.clone());
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let mut peer = Peer::connect(addr).await;
+    peer.reply(220, "mailserver ESMTP").await;
+    peer.send(b"EHLO peer.test\r\n").await;
+    peer.ehlo(None).await;
+    for command in ["DATA", "BDAT 1001 LAST"] {
+        peer.send(b"MAIL FROM:<>\r\nRCPT TO:<alice@smtp1.test>\r\n")
+            .await;
+        peer.reply(250, "OK").await;
+        peer.reply(250, "OK").await;
+        peer.send(format!("{command}\r\n").as_bytes()).await;
+        if command == "DATA" {
+            peer.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
+                .await;
+        }
+        peer.send(format!("{}\r\n", "x".repeat(999)).as_bytes())
+            .await;
+        if command == "DATA" {
+            peer.send(b".\r\n").await;
+        }
+        peer.reply(550, "Line too long: line 1 exceeds 998 characters (999)")
+            .await;
+        // The following MAIL must work without RSET or another EHLO.
+    }
+    peer.send(
+        "MAIL FROM:<发件人@remote.test> SMTPUTF8 BODY=BINARYMIME RET=FULL ENVID=abc+2B\r\n"
+            .as_bytes(),
+    )
+    .await;
+    peer.reply(250, "OK").await;
+    peer.send(b"RCPT TO:<alice@smtp1.test> NOTIFY=NEVER,SUCCESS\r\n")
+        .await;
+    peer.reply(501, "Syntax error").await;
+    peer.send(b"RCPT TO:<alice@smtp1.test> NOTIFY=NEVER\r\n")
+        .await;
+    peer.reply(250, "OK").await;
+    peer.send(b"BDAT 3\r\noldRSET\r\n").await;
+    peer.reply(250, "OK").await;
+    peer.reply(250, "OK").await;
+    peer.send(b"MAIL FROM:<> BODY=BINARYMIME SMTPUTF8\r\nRCPT TO:<alice@smtp1.test>\r\n")
+        .await;
+    peer.reply(250, "OK").await;
+    peer.reply(250, "OK").await;
+    let mut raw = "From: 测试@remote.test\r\nTo: alice@smtp1.test\r\nSubject: 消息\r\nMessage-ID: <bdat@remote.test>\r\nContent-Type: application/octet-stream\r\n\r\n".as_bytes().to_vec();
+    raw.extend_from_slice(b"\0\xff\r\n.\r\n");
+    peer.send(format!("BDAT {}\r\n", raw.len()).as_bytes())
+        .await;
+    peer.send(&raw).await;
+    peer.reply(250, "OK").await;
+    assert!(blobs.0.lock().unwrap().is_empty());
+    peer.send(b"BDAT 0 LAST\r\n").await;
+    peer.reply(250, "OK").await;
+    let stored = base64::engine::general_purpose::STANDARD.encode(raw);
+    assert_eq!(
+        blobs.0.lock().unwrap().values().collect::<Vec<_>>(),
+        vec![&stored]
+    );
+    peer.send(b"MAIL FROM:<> SIZE=4\r\nRCPT TO:<alice@smtp1.test>\r\nBDAT 3\r\nabcBDAT 2 LAST\r\n")
+        .await;
+    for _ in 0..3 {
+        peer.reply(250, "OK").await;
+    }
+    peer.reply(552, "Message size exceeds fixed maximum message size")
+        .await;
+    peer.closed().await;
+    assert_eq!(blobs.0.lock().unwrap().len(), 1);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    cleanup(&owner).await;
+}
+
 /// #271 item 1: empty reverse path `MAIL FROM:<>` proceeds to RCPT and delivers.
 #[tokio::test]
 async fn null_reverse_path_proceeds_to_rcpt_and_delivers() {
@@ -219,7 +305,7 @@ async fn null_reverse_path_proceeds_to_rcpt_and_delivers() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -278,7 +364,7 @@ async fn bare_lf_blank_line_does_not_hide_dot_terminator() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -488,7 +574,7 @@ async fn inbound_audit_flag_writes_baseline_delivery_rows() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -637,7 +723,7 @@ async fn direct_mailbox_recipient_applies_sender_lists_and_security_pipeline() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<blocked@external.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -704,7 +790,7 @@ async fn all_caps_subject_fires_spam_rule() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -775,7 +861,7 @@ async fn contact_graph_and_lf_anti_phish_warning_work() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<attacker@evil.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -847,7 +933,7 @@ async fn clamav_retries_once_after_remotely_closed_cached_ping() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -923,7 +1009,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -972,7 +1058,7 @@ async fn sandbox_reject_returns_550_and_non_2xx_view_fails_closed() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1028,7 +1114,7 @@ async fn cte_encoded_bodies_are_decoded_on_storage() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1108,7 +1194,7 @@ async fn imip_request_preserves_organizer_attendees_exdate_and_charset() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<org@external.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1207,7 +1293,12 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
             if !send.is_empty() {
                 sock.get_mut().write_all(send.as_bytes()).await.unwrap();
             }
-            for _ in 0..step["lines"].as_u64().unwrap_or(0) {
+            let lines = if send.starts_with("EHLO ") {
+                9
+            } else {
+                step["lines"].as_u64().unwrap_or(0)
+            };
+            for _ in 0..lines {
                 let mut l = String::new();
                 sock.read_line(&mut l).await.unwrap();
             }
@@ -1345,7 +1436,7 @@ async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<attacker@evil.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1467,7 +1558,7 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<org@external.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1482,7 +1573,7 @@ async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<org@external.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -1546,7 +1637,7 @@ async fn bare_lf_dot_crlf_smtp_smuggling_is_rejected() {
     let replies = talk(
         addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
