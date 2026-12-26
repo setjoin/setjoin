@@ -175,7 +175,7 @@ fn snapshot_edits_revalidate_previously_visible_tiles_and_section_order() {
                 part: format!("ppt/slides/slide{}.xml", index + 1),
                 shapes: vec![],
                 transition: None,
-                animations: vec![],
+                animations: Default::default(),
             })
             .collect(),
         sections: vec![section("intro", &[HUB]), section("body", &[A, B, C])],
