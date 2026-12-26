@@ -2036,6 +2036,21 @@ The server owns signing, fresh authority, evidence and publication checks.
 Replacement readiness remains off. A confirmed deletion request names the
 project, run or artifact and means the request was accepted.
 
+### Legacy Outlook profile and cache scope (A12, #1058)
+
+[`assessLegacyProfileCacheScope`](src/lib/acceptance/legacyProfileCacheScope.ts)
+is pure, read-only and default OFF. It uses separate existing Windows and Mac
+ticket references and redacted synthetic trial receipts. It collects no customer
+data. Each platform lists fresh Classic Outlook direct access, zero reconfiguration,
+admin adjustment, rebuild, cache reuse and full redownload separately. IMAP,
+EWS alone and proxy fallback cannot establish direct access.
+
+The [synthetic tests](src/lib/acceptance/legacyProfileCacheScope.test.ts) cover
+record consistency only. Keep the source system, including when environment
+evidence or reconciliation of unsynced items is incomplete. Live server and UI
+checks, Windows and Mac devices, second-device, peripheral and licence checks,
+and approved isolated original-client comparisons remain pending.
+
 ### Mailbox transfers and folders
 
 [Mailbox administration](src/routes/admin/(mail)/mailboxes/+page.svelte)
