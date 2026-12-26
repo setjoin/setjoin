@@ -2223,6 +2223,75 @@ for synthetic clean and forged XLSX caches, edits to A1, incremental and full
 recalculation and save/reopen. **Native Windows Excel LTSC 2024 parity is
 pending**, including rounding at zero, distribution boundaries and test errors.
 
+### Web, network and external add-in formulas (X28, #1102)
+
+`src/eval/external.rs` handles these case-insensitive names, including the
+OOXML `_xlfn.` prefix. The evaluator has no transport, DNS, host command,
+native loader, COM, RTD server or market-data provider. Only the first two
+rows calculate local data. The six blocked functions are unsupported for
+external execution and do not count as calculated parity passes.
+
+| Function | Classification | Result for supported argument shapes |
+| --- | --- | --- |
+| `ENCODEURL(text)` | Local | RFC 3986 percent-encoded text |
+| `FILTERXML(xml, xpath)` | Local subset | Text or one column of text |
+| `CALL` | Native add-in disabled | `#VALUE!` |
+| `REGISTER.ID` | Native registration disabled | `#VALUE!` |
+| `RTD` | Real-time server unavailable | `#N/A` |
+| `WEBSERVICE` | Fetch disabled | `#VALUE!` |
+| `IMAGE` | External image blocked | `#BLOCKED!` |
+| `STOCKHISTORY` | Microsoft 365 linked data, tracked separately from LTSC | `#BLOCKED!` |
+
+Arguments use scalar semantics. Errors propagate in argument order and
+ranges or arrays in scalar positions give `#VALUE!`. Invalid shapes give
+`#VALUE!`. `RTD` takes 3–255 arguments. `IMAGE` takes 1–5 arguments with an
+HTTPS prefix and nonempty suffix without whitespace, optional text
+alternative and integer sizing 0–3. Only sizing 3 accepts dimensions and
+requires at least one positive integer dimension. `STOCKHISTORY` takes
+2–11 arguments with a nonempty symbol, start and optional end as numbers
+or nonempty text, optional interval and header codes 0–2 and up to six
+property codes 0–5. Optional slots may be empty. These checks do not
+establish URL, date or symbol validity.
+
+`ENCODEURL` uses concatenation's text coercion. It preserves ASCII letters,
+digits and `-_.~`, emits uppercase `%XX` for every other UTF-8 byte and
+preserves empty text. Input over 32,767 bytes or encoded output over
+32,767 ASCII characters gives `#VALUE!` before output allocation.
+
+`src/eval/external/xpath.rs` uses the existing `roxmltree` parser with
+DTDs disabled, no entity resolver and a 4,096-node limit including the
+document node. Literal `<!DOCTYPE` and `<!ENTITY` anywhere are rejected
+before parsing. Only predefined XML escapes and character references are
+decoded. An iterative scan limits element nesting to 64 before the
+recursive parser runs. XML and combined result text each have a 32,767
+UTF-8 byte limit. XPath has a 1,024-byte and 32-step limit. Extracting
+element string values allows 65,536 total node visits, including repeated
+visits to nested matches. Normal work and array budgets also apply.
+
+- All paths start at the XPath 1.0 document node (`/`). The document
+  element is its child, so `root/g`, `./root/g` and `/root/g` are equivalent.
+  `/` selects children and `//` selects children of each descendant-or-self
+  context. Both `//r` and `.//r` can match the document element itself.
+  Matches are unique in document order.
+- Use `*` or case-sensitive ASCII names matching `[A-Za-z_][A-Za-z0-9_.-]*`.
+  An element step may have one exact attribute test `[@id='abc']` (either
+  quote style, whitespace allowed around `=` and before the closing bracket)
+  followed by an optional positive one-based position `[n]`. Positions
+  apply per parent, so `//v[1]` selects the first matching child of each
+  parent.
+- A final `@name` returns attribute values. A final `text()` with optional
+  position selects individual direct text nodes. An element returns its
+  concatenated descendant text, including whitespace, as a string. Multiple
+  results spill vertically under C04. Empty elements yield empty text.
+- Malformed XML, namespace-qualified elements or attributes, no matches,
+  local limit violations and unsupported syntax (including prefixes, axes,
+  parent steps, unions and other functions or predicates) give `#VALUE!`.
+
+`tests/x28_external.rs` covers forged caches, A1 edits, spills and XLSX
+save/reopen. Native Windows Excel LTSC 2024 comparison remains pending.
+The error choices above are local offline policy. Microsoft 365 stock
+data parity is also unverified.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

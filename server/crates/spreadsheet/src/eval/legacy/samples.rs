@@ -12,7 +12,7 @@ fn na() -> Value {
 
 fn numbers(value: Value) -> Result<Vec<f64>, Value> {
     let mut data = Vec::new();
-    collect_plain_numbers(value, &mut data)?;
+    collect_plain_numbers(value, &mut data, false)?;
     Ok(data)
 }
 
@@ -31,7 +31,7 @@ pub(super) fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>)
     if matches!(name, "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP") {
         let mut data = numbers(first)?;
         for v in args {
-            collect_plain_numbers(v, &mut data)?;
+            collect_plain_numbers(v, &mut data, false)?;
         }
         if name == "MODE" {
             return mode(data);
