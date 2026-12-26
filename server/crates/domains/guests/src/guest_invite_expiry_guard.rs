@@ -240,11 +240,14 @@ impl GuestInviteExpiryGuard {
 
     fn retire(&mut self, binding: Binding) {
         self.pending.retain(|entry| entry.binding != binding);
+        // Latch revoked IDs irreversibly so pre-issue, out-of-order, or
+        // post-restart revocations cannot be re-issued with the same binding.
+        self.last_issued = self.last_issued.max(binding.invite_id);
     }
 
     /// Idempotent even after expiry. No clock or policy can veto this fence.
     pub fn revoke(&mut self, inviter: Inviter) -> Result<(), Denied> {
-        if inviter.0.tenant_id != self.tenant_id {
+        if inviter.0.tenant_id != self.tenant_id || !inviter.0.valid() {
             return Err(Denied);
         }
         self.retire(inviter.0);
@@ -289,8 +292,11 @@ impl GuestInviteExpiryGuard {
         token: &str,
         now: i64,
     ) -> Result<i64, Denied> {
+        if inviter.0 != live.binding || inviter.0.tenant_id != self.tenant_id {
+            return Err(Denied);
+        }
         self.check_live(live, policy, now)?;
-        if inviter.0 != live.binding || !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
+        if !(1..=policy.max_ttl_secs).contains(&ttl_secs) {
             return Err(Denied);
         }
         let expires_at = now.checked_add(ttl_secs).ok_or(Denied)?;
@@ -299,10 +305,10 @@ impl GuestInviteExpiryGuard {
         }
         let mailbox = policy.mailbox(live.email)?;
         let token = token_hash(token)?;
-        self.advance(now);
         if live.binding.invite_id <= self.last_issued || self.pending.len() >= self.capacity {
             return Err(Denied);
         }
+        self.advance(now);
         let mut duplicate = false;
         for entry in &self.pending {
             duplicate |= (entry.token == token)
@@ -334,9 +340,9 @@ impl GuestInviteExpiryGuard {
         now: i64,
     ) -> Result<(), Denied> {
         self.check_live(live, policy, now)?;
-        self.advance(now);
         let mailbox = policy.mailbox(live.email)?;
         let token = token_hash(token)?;
+        self.advance(now);
         let mut redeemed = false;
         // Compare both hashes for every slot, even for an unknown binding.
         // A shorter live ceiling retires only the affected invitation.
@@ -825,5 +831,53 @@ mod tests {
             guard.issue(Inviter(next), third, &POLICY, 1, &"Y".repeat(43), 11),
             Ok(12)
         );
+    }
+
+    #[test]
+    fn pre_issue_revoke_latches_id_and_invalid_redeem_does_not_advance_clock() {
+        let mut guard = GuestInviteExpiryGuard::new(1, 2).unwrap();
+        let future = Binding {
+            invite_id: 7,
+            ..BINDING
+        };
+        let future_live = LiveInvite {
+            binding: future,
+            ..LIVE
+        };
+        assert_eq!(guard.revoke(Inviter(future)), Ok(()));
+        assert_eq!(
+            guard.issue(Inviter(future), future_live, &POLICY, 1, &token(), 10),
+            Err(Denied)
+        );
+        let after = Binding {
+            invite_id: 8,
+            ..BINDING
+        };
+        let after_live = LiveInvite {
+            binding: after,
+            ..LIVE
+        };
+        let wrong_inviter = Inviter(future);
+        let revoked_live = LiveInvite {
+            revoked: true,
+            ..after_live
+        };
+        assert_eq!(
+            guard.issue(wrong_inviter, revoked_live, &POLICY, 1, &token(), 10),
+            Err(Denied)
+        );
+        assert_eq!(
+            guard.issue(Inviter(after), after_live, &POLICY, 10, &token(), 10),
+            Ok(20)
+        );
+        let bad_policy = TenantPolicy {
+            max_ttl_secs: -1,
+            ..POLICY
+        };
+        assert_eq!(
+            guard.redeem(after_live, &bad_policy, &token(), i64::MAX),
+            Err(Denied)
+        );
+        assert_eq!(guard.redeem(after_live, &POLICY, &token(), 11), Ok(()));
     }
 }

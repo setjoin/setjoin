@@ -116,11 +116,13 @@ impl CipherSuiteFloor {
         if count > 1 {
             return Err(FloorError::TooManyTickets);
         }
-        if count != 0 {
+        if count != 0 && !config.ticketer.enabled() {
             // Stateful storage exposes no enforceable expiry through rustls.
-            if !config.ticketer.enabled() {
-                return Err(FloorError::UnverifiedTicketLifetime);
-            }
+            return Err(FloorError::UnverifiedTicketLifetime);
+        }
+        if config.ticketer.enabled() {
+            // TLS 1.2 RFC 5077 issues tickets whenever ticketer is enabled,
+            // even if both TLS 1.3 ticket counts are zero.
             let lifetime = config.ticketer.lifetime();
             if lifetime == 0 || lifetime > self.max_ticket_lifetime_secs {
                 return Err(FloorError::InvalidTicketLifetime);
@@ -367,5 +369,22 @@ mod tests {
             };
             assert_eq!(floor.check_connection(&mut resumed), expected);
         }
+    }
+
+    #[test]
+    fn tls12_ticket_lifetime_is_checked_when_tls13_ticket_counts_are_zero() {
+        let mut provider = crate::server_provider_with_pqc(false, false);
+        Arc::make_mut(&mut provider)
+            .cipher_suites
+            .retain(|s| s.version().version == TLSv1_2);
+        let (mut server, _client) = configs(provider);
+        server.ticketer = Ticketer::new().unwrap();
+        server.send_tls13_tickets = 0;
+        let zero_floor =
+            CipherSuiteFloorGuard::new(TLSv1_2, Mode::Standard, 0, &[]).unwrap();
+        assert_eq!(
+            zero_floor.check_server_config(&server),
+            Err(FloorError::InvalidTicketLifetime)
+        );
     }
 }
