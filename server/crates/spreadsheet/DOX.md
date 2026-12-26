@@ -1305,6 +1305,130 @@ deliberately poisoned XLSX formula caches including the input formula, an A1
 edit with incremental and full recalculation, and save/reopen for all 23.
 Native Windows Excel LTSC 2024 parity remains **pending**.
 
+## Regression and forecasting (X16, #1090)
+
+`src/eval/regression.rs` dispatches all 18 names case-insensitively, including
+the OOXML `_xlfn.` prefix. The evaluator reads the current calculation overlay.
+It materializes rectangular arguments in row-major order so blanks and spill
+followers retain their coordinates. Date inputs use serial numbers. Errors
+propagate, invalid arity gives `#VALUE!`, unequal paired lengths or incompatible
+predictor dimensions give `#N/A`, and non-finite arithmetic gives `#NUM!`.
+
+### Paired samples and least squares
+
+- `CORREL`, `PEARSON`, `RSQ`, `COVARIANCE.P`, `COVARIANCE.S`, `SLOPE`,
+  `INTERCEPT`, `STEYX`, `FORECAST` and `FORECAST.LINEAR` keep a position
+  only when both entries are numeric. Each series is shifted by its first
+  observation and then the mean difference. Compensated sums accumulate
+  centered products. Covariance divides by n or n−1. Correlation is clamped
+  to [−1, 1] before squaring for `RSQ`. Both forecast names use the same line.
+  `STEYX` sums squared residuals directly and divides by n−2 before taking the
+  square root.
+- Empty or all-text samples and insufficient observations give `#DIV/0!`.
+  Population covariance needs one pair, `STEYX` needs three, and the other
+  paired functions need two. Zero predictor variance fails division in a
+  fitted line. Correlation and `RSQ` also require nonzero response variance.
+  Covariance with a constant series is zero.
+- `regression/least_squares.rs` implements `LINEST`, `LOGEST`, `TREND` and
+  `GROWTH`. Omitted known x defaults to 1 through n. A response column takes
+  predictor columns, a response row takes predictor rows, and equal-size
+  inputs form a single predictor. Mixed nonnumeric matrices give `#VALUE!`.
+  Log fits require positive y (`#NUM!` otherwise) and regress ln(y).
+  `const` defaults to TRUE. FALSE skips centering and fixes the intercept
+  at zero (a factor of one after exponentiation).
+- Single-predictor fits use the centered product ratio when fitting an
+  intercept. Multiple predictors use Householder QR with unit-norm columns
+  and triangular back substitution. A zero column or normalized trailing
+  column norm at most 32 × f64 epsilon × n fails with `#DIV/0!`. The fit needs
+  at least two observations and at least as many observations as estimated
+  coefficients. Redundant columns fail closed.
+- `LINEST` and `LOGEST` spill slopes in reverse predictor order followed by
+  the intercept. `stats` defaults to FALSE. TRUE adds four rows containing
+  coefficient standard errors, R² and response standard error, F and residual
+  degrees of freedom, then regression and residual sums of squares. Standard
+  errors use row norms of the inverse triangular factor. `LOGEST` exponentiates
+  only row one. Unused positions and the fixed intercept's standard error
+  are `#N/A`. Undefined divisions are `#DIV/0!`. Residual sums of squares
+  within (32 × f64 epsilon)² times the total are treated as zero.
+- `TREND` and `GROWTH` predict at known x by default. Single-predictor
+  predictions preserve the supplied new x shape. Multiple predictors produce
+  one result per observation along the original response axis. A single
+  prediction returns a scalar. C04 handles multi-cell spill placement,
+  obstruction, recovery, follower invalidation and XLSX save.
+
+### Additive exponential smoothing
+
+`regression/ets.rs` shares timeline preparation and a deterministic additive
+error, additive trend, additive seasonality model across `FORECAST.ETS`,
+`FORECAST.ETS.CONFINT`, `FORECAST.ETS.SEASONALITY` and `FORECAST.ETS.STAT`.
+
+1. Sort numeric timestamps and combine duplicates using aggregation 1–7
+   (average by default, count, count nonempty, maximum, median, minimum,
+   sum). Use the smallest positive spacing as the step. Each timestamp must
+   lie within 1e−7 step of its grid position. This is a fixed serial-number
+   grid with no calendar-month inference. At least two observed slots are
+   required. Over 30% missing slots gives `#NUM!`. Completion 1 (default)
+   linearly interpolates internal gaps and extends endpoint values.
+   Completion 0 fills gaps with zeros.
+2. Seasonality 0 disables the seasonal term. An integer period 2–4,380
+   requires two complete cycles. Mode 1 (default) and `SEASONALITY` scan
+   lags 2 through min(4,380, floor(n/2)). Compare first differences at
+   each lag using mean squared differences over up to 256 evenly spaced
+   positions. Start with half the first-difference variance as the cutoff.
+   Keep improvements greater than 1e−12 times that variance, favoring the
+   shorter lag on ties. Variance at most (1e−12 × mean difference)² or
+   no qualifying lag disables seasonality. `SEASONALITY` then reports 1.
+3. Initialize nonseasonal level and trend from the first value and first
+   difference. For period p, use the change in mean between the first two
+   cycles divided by p as trend. Detrend the first cycle and use deviations
+   about its mean as seasonal offsets. Start scoring after the first cycle
+   (one point without seasonality). For error e = actual − (level + trend +
+   seasonal offset), update level by trend + αe, trend by βe and that
+   seasonal offset by γe.
+4. Minimize one-step RMSE starting with the better of (0.2, 0.05, 0.1)
+   and (0.8, 0.2, 0), with γ fixed at zero without seasonality. Try each
+   coordinate in turn at ±0.25, halving the step after each round without
+   improvement. Constrain 0 ≤ α ≤ 1, 0 ≤ β ≤ α and 0 ≤ γ ≤ 1−α. Keep only
+   strict improvements. Stop at zero RMSE or 12 rounds (at most 74 fits).
+5. Forecast h positive steps ahead as final level + h × trend + the
+   corresponding seasonal offset. Fractional steps interpolate offsets.
+   Horizons within 1e−7 of a positive integer snap to it. `CONFINT` returns
+   a two-sided radius for confidence c in (0, 1), default 0.95. Multiply
+   RMSE by Φ⁻¹((1+c)/2) and by the square root of
+   1 + Σ(α + jβ + γ × I[p divides j])² for j from 1 to ceil(h)−1.
+   The sum uses closed-form arithmetic. `ets/normal.rs` implements the
+   inverse standard normal with Wichura AS 241, preserving tail precision.
+6. `STAT` types 1–8 return α, β, γ, MASE, SMAPE, MAE, RMSE and timeline step.
+   MASE divides MAE by mean absolute change at lag p (one without seasonality).
+   Zero scale with zero error returns zero. SMAPE averages
+   2 × |error| / (|actual| + |prediction|) as a fraction, counting zero/zero
+   as zero. Invalid numeric options, irregular spacing and out-of-range
+   horizons return `#NUM!`.
+
+### Bounds and evidence
+
+Each dense input and spill is capped at 65,536 cells (`#VALUE!` for oversized
+input ranges). Fits allow at most 64 predictors. ETS allows 16,384 raw and
+completed slots and a horizon up to 1,000,000 steps. Exceeding these model
+caps gives `#NUM!`. QR work is charged before factorization as n × p × (p+8)
+plus p³ for statistics, where p is the predictor count. ETS charges for
+sorting, grid expansion, lag comparisons and worst-case optimizer passes.
+The existing C02 formula and run budgets still apply. Exhaustion aborts
+recalculation atomically with `Error::LimitExceeded`.
+
+Run `cargo test -p setjoin-spreadsheet --test x16_regression_forecast` from
+`server/`. Synthetic numeric checks allow absolute error up to
+1e−10 × max(1, |expected|). The inverse-normal unit test uses absolute error
+below 1e−13. Error types, spill shapes and recalculated workbook comparisons
+are exact. The integration suite corrupts every formula cache and inserts a
+spurious array follower, compares clean and poisoned imports, edits A1,
+compares incremental and full results and repeats after save/reopen.
+
+**Native Windows Excel LTSC 2024 parity remains pending.** In particular,
+initialization, season detection, optimizer convergence, error metrics and
+confidence radii need comparison against a recorded native build. These
+tolerances describe synthetic tests only.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

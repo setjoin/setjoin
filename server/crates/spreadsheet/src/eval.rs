@@ -50,6 +50,7 @@ mod functions_x12;
 #[path = "functions_x13.rs"]
 pub(crate) mod functions_x13;
 mod stats_var;
+mod regression;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2655,6 +2656,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CORREL" | "COVARIANCE.P" | "COVARIANCE.S" | "PEARSON" | "RSQ" | "INTERCEPT" | "SLOPE" | "STEYX" | "FORECAST" | "FORECAST.LINEAR" | "LINEST" | "LOGEST" | "TREND" | "GROWTH" | "FORECAST.ETS" | "FORECAST.ETS.STAT" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY") => regression::evaluate(name, args, ctx).unwrap_or_else(|error| error),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name),"TODAY"|"NOW"|"DAY"|"MONTH"|"YEAR"|"DATEVALUE"|"HOUR"|"MINUTE"|"SECOND"|"TIMEVALUE"|"ISOWEEKNUM"|"WEEKDAY"|"WEEKNUM"|"DAYS"|"EDATE"|"EOMONTH"|"DAYS360"|"YEARFRAC"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|"DATE"|"TIME"|"DATEDIF") => functions_x13::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "T" | "BAHTTEXT" | "VALUE" | "ARRAYTOTEXT" | "VALUETOTEXT" | "DOLLAR" | "FIXED" | "NUMBERVALUE" | "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "TEXTAFTER" | "TEXTBEFORE" | "TEXTSPLIT" | "REPLACE" | "REPLACEB" | "SUBSTITUTE" | "REPT" | "TEXT") => functions_x12::evaluate(name, args, ctx),
         "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE" | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error),
