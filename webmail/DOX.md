@@ -1207,6 +1207,22 @@ remains pending separately for Word, Excel and PowerPoint. Record each
 package digest and version, host builds, role, locale, selection, event order,
 saved and reopened values, failures and permission changes independently.
 
+### VSTO runtime and events (#1126)
+
+[`vstoAddinBoundary.ts`](src/lib/extensions/vstoAddinBoundary.ts) is a pure
+TypeScript model for one synthetic document run. The trusted shell supplies
+the approved package ID, version and digest, both manifest checks, signature
+and publisher trust, and the isolated managed Windows Office profile. Exact
+Office, CLR and VSTO runtime versions, event support and capability grants
+gate startup. Dispatch the reviewed sequence by position and name. Bind work
+to its abort signal and revoke on policy changes. Teardown retires the session
+before abort listeners run. Record uninstall recovery separately.
+
+[Synthetic tests](src/lib/extensions/vstoAddinBoundary.test.ts) load no plugin.
+Live server, UI and device integration and comparison with an approved original
+on isolated Windows Office remain pending. COM, Office.js and rewrites cannot
+establish VSTO parity. Rollout stays off.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
