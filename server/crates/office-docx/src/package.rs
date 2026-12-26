@@ -76,6 +76,7 @@ const ALLOWED_PARTS: &[&str] = &[
 pub(crate) struct PackageInspection {
     pub(crate) reasons: Vec<ReadOnlyReason>,
     pub(crate) document_xml: Option<Vec<u8>>,
+    pub(crate) styles_xml: Option<Vec<u8>>,
 }
 
 /// Parse an XML part with DTDs disabled and a node limit.
@@ -219,9 +220,11 @@ impl DecompressionBudget {
     }
 }
 
-/// Inspect a DOCX package and decide whether it is inside the supported slice.
-pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection, OpenError> {
-    inspect_parts(bytes, limits, None)
+/// Keep image admission and style reads exclusive to the editors that need them.
+pub(crate) enum InspectionMode<'a> {
+    Body,
+    Toc,
+    Flow(&'a mut BTreeSet<String>),
 }
 
 fn image_part(name: &str) -> bool {
@@ -238,11 +241,16 @@ fn image_part(name: &str) -> bool {
 }
 
 /// Only the mixed-body editor opts in to internal raster image relationships.
-pub(crate) fn inspect_parts(
+pub(crate) fn inspect(
     bytes: &[u8],
     limits: &Limits,
-    images: Option<&mut BTreeSet<String>>,
+    mode: InspectionMode<'_>,
 ) -> Result<PackageInspection, OpenError> {
+    let read_styles = matches!(mode, InspectionMode::Toc);
+    let images = match mode {
+        InspectionMode::Flow(images) => Some(images),
+        _ => None,
+    };
     if bytes.len() > limits.max_package_bytes {
         return Err(OpenError::PackageTooLarge {
             bytes: bytes.len(),
@@ -360,9 +368,19 @@ pub(crate) fn inspect_parts(
     } else {
         None
     };
+    let styles_xml = if read_styles && reasons.is_empty() {
+        budget.read_part(
+            &mut archive,
+            "word/styles.xml",
+            limits.max_document_xml_bytes,
+        )?
+    } else {
+        None
+    };
     Ok(PackageInspection {
         reasons,
         document_xml,
+        styles_xml,
     })
 }
 

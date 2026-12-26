@@ -1,6 +1,6 @@
 //! First narrow, independently verifiable Setjoin DOCX slice (B01 / #993).
 //!
-//! The crate edits **only** the explicitly supported body subset described
+//! The B01 editor supports the explicitly described body subset
 //! below. It is a pure library: no authentication, database, migrations,
 //! Drive authority, feature toggle, deployment or runtime wiring. The accepted
 //! direction is ADR-043: Setjoin owns document semantics, generic libraries
@@ -97,6 +97,13 @@
 //! edit/read-only contract (header/footer parts, section-break paragraphs and
 //! manual page breaks in DOCX remain read-only for edits).
 //!
+//! # Heading navigation and TOCs (B05 / #1070)
+//!
+//! [`toc::Engine`] inspects, inserts and refreshes complex table-of-contents
+//! fields on independent DOCX copies, using B02 for displayed page numbers.
+//! Locked results are preserved and reported. This API leaves the B01
+//! [`Document`] read-only rules in force.
+//!
 //! # Mail merge (B09 / #1026, B10 / #1131)
 //!
 //! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
@@ -132,6 +139,7 @@ mod package;
 pub mod pagination;
 pub mod review;
 mod save;
+pub mod toc;
 mod wordml;
 
 #[cfg(test)]
@@ -210,7 +218,7 @@ impl Document {
 
     /// Open bytes as a DOCX with explicit resource bounds.
     pub fn open_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self, OpenError> {
-        let inspection = package::inspect(bytes, limits)?;
+        let inspection = package::inspect(bytes, limits, package::InspectionMode::Body)?;
         if !inspection.reasons.is_empty() {
             return Ok(Self {
                 original: bytes.to_vec(),

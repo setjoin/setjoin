@@ -140,8 +140,12 @@ impl FlowDocument {
     /// Validate an entire DOCX, including every embedded picture reference.
     pub fn open(bytes: &[u8]) -> Result<Self> {
         let mut images = BTreeSet::new();
-        let inspection = package::inspect_parts(bytes, &Limits::default(), Some(&mut images))
-            .map_err(FlowError::Open)?;
+        let inspection = package::inspect(
+            bytes,
+            &Limits::default(),
+            package::InspectionMode::Flow(&mut images),
+        )
+        .map_err(FlowError::Open)?;
         if !inspection.reasons.is_empty() {
             return Err(FlowError::ReadOnly(inspection.reasons));
         }
