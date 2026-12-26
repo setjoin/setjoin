@@ -13,7 +13,7 @@ const slides = [
 	{ id: 'finish', lines: ['Closing'] },
 ];
 
-function setup(props: Partial<ComponentProps<typeof PptxPresenterConsole>> = {}) {
+function setup(overrides: Partial<ComponentProps<typeof PptxPresenterConsole>> = {}) {
 	const callbacks = {
 		onSlideChange: vi.fn(),
 		onBlackScreenChange: vi.fn(),
@@ -21,7 +21,7 @@ function setup(props: Partial<ComponentProps<typeof PptxPresenterConsole>> = {})
 		onEnd: vi.fn(),
 	};
 	const view = render(PptxPresenterConsole, {
-		slides, displayMode: 'dual-screen', elapsedSeconds: 3723, ...callbacks, ...props,
+		slides, displayMode: 'dual-screen', elapsedSeconds: 3723, ...callbacks, ...overrides,
 	});
 	return { ...view, ...callbacks };
 }
@@ -80,6 +80,44 @@ describe('PPTX presenter console', () => {
 		await key('ArrowLeft');
 		await fireEvent.click(button('Previous'));
 		expect(onSlideChange.mock.calls).toEqual([[2], [3], [4], [3], [2]]);
+	});
+
+	it('keeps host-controlled values until the host accepts a change', async () => {
+		const { rerender, onSlideChange, onBlackScreenChange, onPauseChange } = setup({
+			currentIndex: 0, blackScreen: false, paused: false,
+		});
+		await key('ArrowRight');
+		await key('b');
+		await fireEvent.click(button('Pause timer'));
+		await rerender({ elapsedSeconds: 3724 });
+		expect(onSlideChange.mock.calls).toEqual([[2]]);
+		expect(onBlackScreenChange.mock.calls).toEqual([[true]]);
+		expect(onPauseChange.mock.calls).toEqual([[true]]);
+		expect(current()).toHaveTextContent('Opening');
+		expect(button('Black screen')).toHaveAttribute('aria-pressed', 'false');
+		expect(button('Pause timer')).toBeVisible();
+
+		await rerender({ currentIndex: 2, blackScreen: true, paused: true });
+		expect(current()).toHaveTextContent('Results');
+		expect(button('Black screen')).toHaveAttribute('aria-pressed', 'true');
+		expect(button('Resume timer')).toBeVisible();
+	});
+
+	it.each([4, undefined])('falls back to the first visible slide after shrinking (currentIndex %s)', async (currentIndex) => {
+		const { rerender, onSlideChange } = setup({ currentIndex });
+		if (currentIndex === undefined) {
+			await fireEvent.click(button('Jump to slide'));
+			await fireEvent.click(button('Slide 5 Closing'));
+			onSlideChange.mockClear();
+		}
+		expect(current()).toHaveTextContent('Closing');
+		await rerender({ slides: slides.slice(1, 4) });
+		expect(current()).toHaveTextContent('Results');
+		expect(next()).toHaveTextContent('Roadmap');
+		expect(button('Previous')).toBeDisabled();
+		expect(onSlideChange).not.toHaveBeenCalled();
+		await key('ArrowRight');
+		expect(onSlideChange).toHaveBeenCalledWith(2);
 	});
 
 	it('bounds notes size, preserves it across slides and treats markup as text', async () => {
@@ -167,6 +205,13 @@ describe('PPTX presenter console', () => {
 		expect(screen.queryByText(/Welcome the team/)).toBeNull();
 	});
 
+	it('handles shortcuts targeted at the document element', async () => {
+		const { onSlideChange } = setup();
+		await fireEvent.keyDown(document.documentElement, { key: 'ArrowRight' });
+		expect(onSlideChange.mock.calls).toEqual([[2]]);
+		expect(current()).toHaveTextContent('Results');
+	});
+
 	it('ignores modified, repeated and unrelated keyboard events', async () => {
 		const { onSlideChange, onBlackScreenChange } = setup();
 		await fireEvent.keyDown(document.body, { key: 'ArrowRight', ctrlKey: true });
@@ -182,9 +227,13 @@ describe('PPTX presenter console', () => {
 		expect(onBlackScreenChange).not.toHaveBeenCalled();
 	});
 
-	it('rejects hidden and invalid selections, empty decks and invalid elapsed time', async () => {
+	it('defaults out-of-bounds indices and rejects hidden or fractional selections, empty decks and invalid time', async () => {
 		const { rerender, onSlideChange } = setup({ currentIndex: 1 });
-		for (const currentIndex of [1, -1, 5, 0.5]) {
+		for (const currentIndex of [-1, slides.length]) {
+			await rerender({ currentIndex });
+			expect(current()).toHaveTextContent('Opening');
+		}
+		for (const currentIndex of [1, 0.5]) {
 			await rerender({ currentIndex });
 			expect(screen.getByRole('alert')).toHaveTextContent('hidden or out of range');
 			expect(screen.queryByRole('figure')).toBeNull();
