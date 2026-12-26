@@ -14,7 +14,8 @@
 		address: string;
 		shared: boolean;
 		grants: readonly Grant[];
-		sentCopyMode?: CopyMode;
+		/** Accept ARCH-044/V017's delegate_only. Adapters must map the UI's sender_only to it on write. */
+		sentCopyMode?: CopyMode | 'delegate_only';
 	}
 
 	export type MailboxAccessChange = { mailboxId: string } & (
@@ -28,7 +29,8 @@
 		if (typeof value?.id !== 'string' || !value.id.trim()
 			|| typeof value.address !== 'string' || !value.address.trim() || typeof value.shared !== 'boolean'
 			|| !Array.isArray(value.grants)
-			|| (value.sentCopyMode !== undefined && !modes.includes(value.sentCopyMode))) return false;
+			|| (value.sentCopyMode !== undefined && value.sentCopyMode !== 'delegate_only'
+				&& !modes.includes(value.sentCopyMode))) return false;
 		if (!value.grants.every(grant => typeof grant?.email === 'string' && grant.email.trim()
 			&& Number.isSafeInteger(grant.userId) && grant.userId > 0
 			&& permissions.includes(grant.permission))) return false;
@@ -129,7 +131,9 @@
 	const current = $derived(!loading && !error && validMailbox(mailbox) ? mailbox : null);
 	const mailboxId = $derived(current?.id);
 	const editable = $derived(!!current && readOnly === false && !!onChange);
-	const confirmedMode = $derived(current?.sentCopyMode ?? 'both');
+	const confirmedMode = $derived(
+		current?.sentCopyMode === 'delegate_only' ? 'sender_only' : current?.sentCopyMode ?? 'both'
+	);
 
 	// Keep drafts and late responses scoped to one uninterrupted access context.
 	function createEditor(target: string | undefined, writable: boolean) {
@@ -240,7 +244,7 @@
 										<td>{labels[grant.permission]}</td>
 										{#if editable}
 											<td>
-												<Button variant="ghost" {disabled} aria-label={revokeLabel(grant)}
+												<Button variant="ghost" {disabled} aria-label={revokeLabel(grant)} aria-haspopup="dialog"
 													onclick={() => draft.revoke = { ...grant }}>{t('sharing.revoke')}</Button>
 											</td>
 										{/if}
@@ -255,18 +259,19 @@
 				{#if editable}
 					<form onsubmit={grantAccess} aria-label={t('sharing.add_delegate')}>
 						<Input type="email" required autocomplete="off" label={t('sharing.grantee_email')}
-							bind:value={draft.email} {disabled} />
-						<Select label={t('sharing.permission')} bind:value={draft.permission} required {disabled}>
+							aria-describedby="{id}-duplicate" bind:value={draft.email} {disabled} />
+						<Select label={t('sharing.permission')} aria-describedby="{id}-duplicate"
+							bind:value={draft.permission} required {disabled}>
 							<option value="" disabled>{text.choose}</option>
 							{#each permissions as value (value)}
 								<option value={value}>{labels[value]}</option>
 							{/each}
 						</Select>
-						<Button type="submit" disabled={disabled || !email || !permission || duplicate}>
+						<Button type="submit" aria-describedby="{id}-duplicate" disabled={disabled || !email || !permission || duplicate}>
 							{t('sharing.add_delegate')}
 						</Button>
 					</form>
-					{#if duplicate}<p role="status">{text.duplicate}</p>{/if}
+					<p id="{id}-duplicate" role="status">{#if duplicate}{text.duplicate}{/if}</p>
 				{/if}
 			</div>
 
@@ -334,6 +339,7 @@
 	fieldset { border: 0; justify-items: start; gap: var(--space-2); }
 	legend { margin-bottom: var(--space-2); }
 	.delegates { border-block: 1px solid var(--border-default); padding-block: var(--space-4); }
+	.delegates [role="status"]:empty { position: absolute; }
 	form { display: flex; align-items: end; flex-wrap: wrap; gap: var(--space-2); }
 	form :global(.sj-field), form :global(.sj-select-wrap) { flex: 1 1 24ch; min-width: 0; }
 	.settings :global(.radio--disabled), .settings :global(.sj-switch--disabled) { opacity: 1; }
@@ -349,7 +355,10 @@
 
 	@media (pointer: coarse), (max-width: 767px) {
 		section :global(.radio), section :global(.sj-switch), section :global(.sj-btn),
-		section :global(.sj-select), section :global(.sj-input) { min-height: var(--touch-target-min); }
+		section :global(.sj-select), section :global(.sj-input) {
+			min-height: var(--touch-target-min);
+			min-width: var(--touch-target-min);
+		}
 	}
 
 	@media (forced-colors: active) {

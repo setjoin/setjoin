@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte/svelt
 import { tick, type ComponentProps } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import DriveGitRemotePanel from './DriveGitRemotePanel.svelte';
+import panelSource from './DriveGitRemotePanel.svelte?raw';
 
 const remoteUrl = 'https://git.example.org/team/design.git';
 const props = {
@@ -119,6 +120,17 @@ describe('DriveGitRemotePanel', () => {
 		expect(writeText).toHaveBeenCalledExactlyOnceWith(`git clone ${remoteUrl}`);
 	});
 
+	it('allows scope and protection badges to wrap and grow when text is enlarged', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const badge = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === 'section :global(.badge)');
+		expect(badge?.style.height).toBe('auto');
+		expect(badge?.style.whiteSpace).toBe('normal');
+		expect(badge?.style.overflowWrap).toBe('anywhere');
+		expect(badge?.style.paddingBlock).toBe('var(--space-0-5)');
+	});
+
 	it('describes branch protection and token permissions in text', async () => {
 		const { rerender } = render(DriveGitRemotePanel, props);
 		const list = screen.getByRole('list', { name: 'Branch protection' });
@@ -133,6 +145,21 @@ describe('DriveGitRemotePanel', () => {
 		expect(screen.getByText('No branches yet.')).toBeVisible();
 		await rerender({ tokenScope: 'none' });
 		expect(screen.getByText('No access')).toBeVisible();
+	});
+
+	it.each([
+		{ reason: 'non-array', value: { length: 0 } },
+		{ reason: 'missing row', value: [props.branches[0], null] },
+		{ reason: 'blank name', value: [{ name: ' ', protected: true }] },
+		{ reason: 'duplicate name', value: [...props.branches, { name: 'main', protected: false }] },
+		{ reason: 'non-boolean protection', value: [{ name: 'main', protected: 'false' }] }
+	])('withdraws branch protection for $reason without disabling the remote', async ({ value }) => {
+		const { rerender } = render(DriveGitRemotePanel, props);
+		await rerender({ branches: value as unknown as typeof props.branches });
+		expect(screen.queryByRole('list', { name: 'Branch protection' })).toBeNull();
+		expect(screen.getByText('Unavailable')).toBeVisible();
+		expect(screen.queryByText('No branches yet.')).toBeNull();
+		expect(button('Copy HTTPS URL')).toBeEnabled();
 	});
 
 	it('calculates savings from distinct SHA-256 bytes and handles an empty store', async () => {
