@@ -2361,6 +2361,19 @@ gateway.
 
 ---
 
+### Rolling audit adjudication (J03, #1012)
+
+The [pure TypeScript model](src/lib/governance/rollingAuditAdjudication.ts) and
+[synthetic tests](src/lib/governance/rollingAuditAdjudication.test.ts) cover
+Stage 0 only, default OFF. Each of 68 slots stays pending until product scope,
+dated sources, version differences, expected and actual findings, duplicate checks
+and an owner decision are recorded. Only public GA evidence before the last two
+rounds can support a proposal. Preview, tenant notices and independent reports
+stay separate. Retired items cannot enter scope. No decision creates a requirement.
+
+The original 68 records and owner sign-off remain unverified. Live server validation,
+review UI, device checks and product comparisons remain pending.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
