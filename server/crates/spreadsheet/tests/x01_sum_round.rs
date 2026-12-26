@@ -7,15 +7,15 @@
 //! |---|---|
 //! | SUM | signed amounts, typed literals vs references, overflow |
 //! | SUMIF | operators, blanks, wildcards, A1 sum-range resizing |
-//! | SUMIFS | aligned equal shapes, multiple predicates, selected errors |
-//! | SUMPRODUCT | positional products, arrays, non-numbers as zero |
+//! | SUMIFS | equal shapes, blank vs zero, whole sheets, selected errors |
+//! | SUMPRODUCT | positional products, empty whole sheets, non-numbers as zero |
 //! | SUMSQ | scalar coercion, sparse references, overflow |
 //! | ROUND | decimal half away from zero, digits -15..15 |
 //! | ROUNDDOWN | toward zero, digits -15..15 |
 //! | ROUNDUP | away from zero, digits -15..15 |
 //! | MROUND | nearest same-sign multiple, zero and sign checks |
 //! | SUBTOTAL | 1..11 and 101..111, hidden vs table-filtered |
-//! | AGGREGATE | selectors 1..19, options 0..7, nested results |
+//! | AGGREGATE | selectors 1..19, options 0..7, nested results, 255 arguments |
 //!
 //! Filter samples are saved table custom/value filters with hidden rows.
 //! Worksheet-level AutoFilter and interactive refiltering are outside C05.
@@ -86,6 +86,57 @@ fn sum_and_sumsq_distinguish_direct_values_from_references() {
         error(&mut w, &format!(r#"{name}("bad")"#), "#VALUE!");
         error(&mut w, &format!("{name}()"), "#VALUE!");
         error(&mut w, &format!("{name}(1E308,1E308)"), "#NUM!");
+    }
+}
+
+#[test]
+fn whole_sheet_lookups_at_the_last_row_handle_an_empty_range() {
+    let mut w = Workbook::new();
+    let criteria = w.add_sheet("Sheet2").unwrap();
+    let results = w.add_sheet("Results").unwrap();
+    put(&mut w, "A1048576", CellValue::Number(5.));
+    for (addr, formula) in [
+        ("A1", "=SUMIFS(Sheet1!A:XFD,Sheet2!A:XFD,1)"),
+        ("A2", "=SUMPRODUCT(Sheet1!A:XFD,Sheet2!A:XFD)"),
+    ] {
+        w.set_formula(results, a1(addr), formula).unwrap();
+        assert_eq!(
+            w.evaluate_cell(results, a1(addr)).unwrap(),
+            CellValue::Number(0.),
+            "{formula}"
+        );
+    }
+    w.recalculate().unwrap();
+    w.set_cell_value(criteria, a1("A1048576"), CellValue::Number(1.))
+        .unwrap();
+    assert_eq!(w.recalculate_incremental().unwrap().recalculated, 2);
+    for addr in ["A1", "A2"] {
+        assert_eq!(
+            w.evaluate_cell(results, a1(addr)).unwrap(),
+            CellValue::Number(5.)
+        );
+    }
+}
+
+#[test]
+fn conditional_sums_distinguish_missing_cells_from_numeric_zero() {
+    let mut w = Workbook::new();
+    put(&mut w, "A2", CellValue::Number(0.));
+    put(&mut w, "B1", CellValue::Number(10.));
+    put(&mut w, "B2", CellValue::Number(20.));
+    for (criterion, expected) in [
+        ("0", 20.),
+        ("\"=0\"", 20.),
+        ("\"<>0\"", 10.),
+        ("\"\"", 10.),
+        ("\"<>\"", 20.),
+    ] {
+        exact(&mut w, &format!("SUMIF(A1:A2,{criterion},B1:B2)"), expected);
+        exact(
+            &mut w,
+            &format!("SUMIFS(B1:B2,A1:A2,{criterion})"),
+            expected,
+        );
     }
 }
 
@@ -285,31 +336,92 @@ const POSITIVE: &str =
     r#"<customFilters><customFilter operator="greaterThan" val="0"/></customFilters>"#;
 
 #[test]
+fn table_zero_filters_reject_blank_hidden_rows() {
+    for filter in [
+        r#"<filters><filter val="0"/></filters>"#,
+        r#"<customFilters><customFilter operator="equal" val="0"/></customFilters>"#,
+    ] {
+        let mut w = filtered_book(filter);
+        w.clear_cell(0, a1("A3")).unwrap();
+        put(&mut w, "A4", CellValue::Number(0.));
+        put(&mut w, "B3", CellValue::Number(10.));
+        put(&mut w, "B4", CellValue::Number(20.));
+        let mut reopened = Workbook::from_bytes(&w.to_bytes().unwrap()).unwrap();
+        exact(&mut reopened, "SUBTOTAL(9,B3:B4)", 20.);
+        exact(&mut reopened, "SUBTOTAL(109,B3:B4)", 0.);
+    }
+}
+
+#[test]
+fn prefixed_table_filter_columns_affect_subtotal() {
+    let bytes = filtered_book(POSITIVE).to_bytes().unwrap();
+    let prefixed = replace_part_text(&bytes, TABLE, |xml| {
+        xml.replace(
+            "<filterColumn ",
+            r#"<x:filterColumn xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main" "#,
+        )
+        .replace("</filterColumn>", "</x:filterColumn>")
+        .replace("customFilters", "x:customFilters")
+    });
+    let mut w = Workbook::from_bytes(&prefixed).unwrap();
+    exact(&mut w, "SUBTOTAL(9,A2:A5)", 12.);
+    exact(&mut w, "SUBTOTAL(109,A2:A5)", 8.);
+}
+
+#[test]
+fn aggregate_even_options_include_both_hidden_rows() {
+    let mut w = filtered_book(POSITIVE);
+    for (addr, n) in [("B2", 2.), ("B3", 10.), ("B4", 4.), ("B5", 16.)] {
+        put(&mut w, addr, CellValue::Number(n));
+    }
+    // Row 3 fails the filter. Row 4 passes it but is manually hidden.
+    exact(&mut w, "AGGREGATE(9,4,B2:B5)", 32.);
+    exact(&mut w, "AGGREGATE(9,5,B2:B5)", 18.);
+    exact(&mut w, "SUBTOTAL(9,B2:B5)", 22.);
+    exact(&mut w, "SUBTOTAL(109,B2:B5)", 18.);
+    for option in 0..=7 {
+        let expected = if option % 2 == 0 { 32. } else { 18. };
+        exact(&mut w, &format!("AGGREGATE(9,{option},B2:B5)"), expected);
+    }
+}
+
+#[test]
+fn aggregate_counts_selector_and_option_toward_the_argument_limit() {
+    let mut w = Workbook::new();
+    put(&mut w, "A1", CellValue::Number(1.));
+    let refs = ["A1"; 253].join(",");
+    exact(&mut w, &format!("AGGREGATE(9,4,{refs})"), 253.);
+    error(&mut w, &format!("AGGREGATE(9,4,{refs},A1)"), "#VALUE!");
+    exact(&mut w, &format!("SUBTOTAL(9,{refs},A1)"), 254.);
+}
+
+#[test]
 fn subtotal_all_codes_distinguish_manual_and_filtered_rows() {
     let mut w = filtered_book(POSITIVE);
-    for (i, (with, without)) in [
-        (4., 4.),
-        (3., 2.),
-        (3., 2.),
-        (6., 6.),
-        (2., 2.),
-        (48., 12.),
-        (2., 8f64.sqrt()),
-        ((8f64 / 3.).sqrt(), 2.),
-        (12., 8.),
-        (4., 8.),
-        (8. / 3., 4.),
+    for (i, (with_manual, visible, all)) in [
+        (4., 4., 0.5),
+        (3., 2., 4.),
+        (3., 2., 4.),
+        (6., 6., 6.),
+        (2., 2., -10.),
+        (48., 12., -480.),
+        (2., 8f64.sqrt(), (155f64 / 3.).sqrt()),
+        ((8f64 / 3.).sqrt(), 2., (155f64 / 4.).sqrt()),
+        (12., 8., 2.),
+        (4., 8., 155. / 3.),
+        (8. / 3., 4., 155. / 4.),
     ]
     .into_iter()
     .enumerate()
     {
-        close(&mut w, &format!("SUBTOTAL({},A2:A5)", i + 1), with);
+        close(&mut w, &format!("SUBTOTAL({},A2:A5)", i + 1), with_manual);
         close(
             &mut w,
             &format!("SUBTOTAL({},Sales[Amount])", i + 101),
-            without,
+            visible,
         );
-        close(&mut w, &format!("AGGREGATE({},0,A2:A5)", i + 1), with);
+        close(&mut w, &format!("AGGREGATE({},0,A2:A5)", i + 1), all);
+        close(&mut w, &format!("AGGREGATE({},1,A2:A5)", i + 1), visible);
     }
     exact(&mut w, "SUBTOTAL(9,A3)", 0.);
     exact(&mut w, "SUBTOTAL(9,A4)", 4.);
@@ -332,10 +444,9 @@ fn aggregate_all_options_separate_errors_nested_results_and_row_visibility() {
         .unwrap();
     w.set_formula(0, a1("A8"), "1/0").unwrap();
     exact(&mut w, "SUBTOTAL(9,A2:A7)", 12.);
-    for (option, expected) in [12., 8., 12., 8., 32., 28., 32., 28.]
-        .into_iter()
-        .enumerate()
-    {
+    // The base sum is 2 across all rows and 8 across visible rows.
+    // Options 4..7 also include A6 (12) and A7 (8).
+    for (option, expected) in [2., 8., 2., 8., 22., 28., 22., 28.].into_iter().enumerate() {
         exact(&mut w, &format!("AGGREGATE(9,{option},A2:A7)"), expected);
         let formula = format!("AGGREGATE(9,{option},A2:A8)");
         if matches!(option, 2 | 3 | 6 | 7) {
@@ -344,9 +455,10 @@ fn aggregate_all_options_separate_errors_nested_results_and_row_visibility() {
             error(&mut w, &formula, "#DIV/0!")
         }
     }
-    exact(&mut w, "AGGREGATE(2,0,A2:A8)", 3.);
-    exact(&mut w, "AGGREGATE(3,0,A2:A8)", 4.);
-    exact(&mut w, "AGGREGATE(3,2,A2:A8)", 3.);
+    exact(&mut w, "AGGREGATE(2,0,A2:A8)", 4.);
+    exact(&mut w, "AGGREGATE(3,0,A2:A8)", 5.);
+    exact(&mut w, "AGGREGATE(3,2,A2:A8)", 4.);
+    exact(&mut w, "AGGREGATE(15,2,A2:A8,1)", -10.);
     exact(&mut w, "AGGREGATE(14,3,A2:A8,2)", 2.);
 }
 
@@ -422,7 +534,7 @@ const CASES: [(&str, &str, f64, f64); 13] = [
     ("C8", "ROUNDUP(B2,2)", -2.13, -7.13),
     ("C9", "MROUND(B2,-0.25)", -2.25, -7.25),
     ("C10", "SUBTOTAL(109,A2:A5)", 8., 13.),
-    ("C11", "AGGREGATE(9,0,A2:A5)", 12., 17.),
+    ("C11", "AGGREGATE(9,0,A2:A5)", 2., 7.),
     ("D1", "40+2", 42., 42.),
 ];
 
@@ -544,24 +656,23 @@ fn filter_inputs_in_another_column_participate_in_incremental_recalculation() {
     w.set_formula(0, a1("C3"), "SUBTOTAL(109,B2:B5)").unwrap();
     w.recalculate().unwrap();
     assert_eq!(cached(&w, a1("C1")), CellValue::Number(13.));
-    assert_eq!(cached(&w, a1("C2")), CellValue::Number(13.));
+    assert_eq!(cached(&w, a1("C2")), CellValue::Number(15.));
     assert_eq!(cached(&w, a1("C3")), CellValue::Number(9.));
     // Both hidden rows now match the filter. They remain manually hidden.
     put(&mut w, "A3", CellValue::Number(10.));
-    assert_eq!(w.recalculate_incremental().unwrap().recalculated, 2);
+    // Only SUBTOTAL(9) needs to read the filter column.
+    assert_eq!(w.recalculate_incremental().unwrap().recalculated, 1);
     for addr in ["C1", "C2"] {
         assert_eq!(cached(&w, a1(addr)), CellValue::Number(15.));
     }
     w.set_formula(0, a1("A4"), "-A3").unwrap();
-    assert_eq!(w.recalculate_incremental().unwrap().recalculated, 3);
-    for addr in ["C1", "C2"] {
-        assert_eq!(cached(&w, a1(addr)), CellValue::Number(11.));
-    }
+    assert_eq!(w.recalculate_incremental().unwrap().recalculated, 2);
+    assert_eq!(cached(&w, a1("C1")), CellValue::Number(11.));
+    assert_eq!(cached(&w, a1("C2")), CellValue::Number(15.));
     let mut reopened = Workbook::from_bytes(&w.to_bytes().unwrap()).unwrap();
     reopened.recalculate().unwrap();
-    for addr in ["C1", "C2"] {
-        assert_eq!(cached(&reopened, a1(addr)), CellValue::Number(11.));
-    }
+    assert_eq!(cached(&reopened, a1("C1")), CellValue::Number(11.));
+    assert_eq!(cached(&reopened, a1("C2")), CellValue::Number(15.));
     assert_eq!(cached(&reopened, a1("C3")), CellValue::Number(9.));
 }
 

@@ -392,9 +392,12 @@ Windows Excel LTSC 2024 comparison remains unverified.
 
 - `SUM` and `SUMSQ` follow the reference and literal coercions above.
   `SUMPRODUCT` requires equal dimensions and treats nonnumeric array entries
-  as zero. Sparse ranges retain positions, including spill followers.
+  as zero. Sparse ranges retain positions, including spill followers. Empty
+  ranges return a blank at every position, even across an entire worksheet.
 - `SUMIF` and `SUMIFS` support numeric and text comparisons, case-insensitive
   `*`, `?` and `~` escapes. Only selected amounts contribute errors.
+  A truly blank cell matches `""` and `"<>0"`. It fails `0`, `"=0"` and
+  `"<>"`. Numeric zero has the opposite results for these criteria.
   Direct A1 `SUMIF` sum ranges use the criteria shape from their top-left
   cell in both evaluation and dependency collection. Other range sources
   and all `SUMIFS` pairs require matching dimensions.
@@ -405,15 +408,18 @@ Windows Excel LTSC 2024 comparison remains unverified.
   multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
   Remainders use the shortest decimal representation of the f64 inputs.
 - `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
-  them. Both skip filtered rows and nested totals. `AGGREGATE` (also
-  `_xlfn.AGGREGATE`) implements selectors 1–19. Options 0–3 skip nested
-  totals and 4–7 retain them. Odd options omit manually hidden rows and
-  2, 3, 6 and 7 omit errors. Direct calculated arrays lose row visibility.
-  For saved table filters, a hidden row rejected by a value list or custom
-  comparison counts as filtered. Hidden rows passing the predicate count as
-  manual. Filter-column inputs participate in recalculation. The engine
-  does not reapply filters to visible rows or implement worksheet-level
-  AutoFilter, color, icon or dynamic filters.
+  them. Both skip filtered rows and nested totals. Only codes 1–11 need
+  filter-column values to distinguish the two kinds of hidden rows.
+  Saved table value lists and custom comparisons treat blanks as distinct
+  from zero. A hidden row passing the filter counts as manually hidden.
+  The engine does not reapply filters to visible rows or implement
+  worksheet-level AutoFilter, color, icon or dynamic filters.
+- `AGGREGATE` (also `_xlfn.AGGREGATE`) implements selectors 1–19. Options
+  0, 2, 4 and 6 include filtered and manually hidden rows. Options 1, 3,
+  5 and 7 omit both. Options 0–3 skip nested totals and 4–7 retain them.
+  Options 2, 3, 6 and 7 omit errors. Option 4 ignores nothing. Direct
+  calculated arrays lose row visibility. The 255-argument limit allows
+  253 references for `AGGREGATE` and 254 for `SUBTOTAL`.
 
 ### Defined-name API
 

@@ -223,6 +223,10 @@ impl<'a> Grid<'a> {
     }
 
     fn at(&self, (row, col): (u32, u32)) -> &Value {
+        // An empty sparse reference has no addresses, even for A:XFD.
+        if self.items.is_empty() {
+            return &Value::Empty;
+        }
         let index = if let Some(origin) = self.origin.filter(|_| !self.addresses.is_empty()) {
             self.addresses
                 .binary_search_by_key(&(row + origin.row_start, col + origin.column_start), |a| {
@@ -230,7 +234,9 @@ impl<'a> Grid<'a> {
                 })
                 .ok()
         } else {
-            Some((row * self.shape.1 + col) as usize)
+            (row as usize)
+                .checked_mul(self.shape.1 as usize)
+                .and_then(|start| start.checked_add(col as usize))
         };
         index
             .and_then(|i| self.items.get(i))
@@ -407,9 +413,6 @@ impl Criterion {
     fn matches(&self, item: &Value, ctx: &mut EvalContext<'_>) -> bool {
         let order = match (&self.target, item) {
             (Value::Number(n), Value::Number(x)) => x.partial_cmp(n),
-            (Value::Number(n), Value::Empty) if matches!(self.op, Op::Eq | Op::Ne) => {
-                0.0f64.partial_cmp(n)
-            }
             (Value::Number(n), Value::Text(text)) if matches!(self.op, Op::Eq | Op::Ne) => {
                 parse_number_text(text).and_then(|x| x.partial_cmp(n))
             }
@@ -489,19 +492,14 @@ pub(crate) fn calculated_array(expr: &Expr) -> bool {
 }
 
 pub(crate) fn filter_arguments(name: &str, args: &[Expr]) -> std::ops::Range<usize> {
-    // Selector, options and rank are scalar inputs, never filtered ranges.
-    match name.to_ascii_uppercase().as_str() {
-        "SUBTOTAL" if !matches!(args.first(), Some(Expr::Number(n)) if *n >= 101.0) => {
-            1..args.len()
-        }
-        "AGGREGATE" | "_XLFN.AGGREGATE" if !matches!(args.get(1), Some(Expr::Number(n)) if n % 2.0 == 1.0) => {
-            if matches!(args.first(), Some(Expr::Number(n)) if *n >= 14.0) {
-                2..3
-            } else {
-                2..args.len()
-            }
-        }
-        _ => 0..0,
+    // Only SUBTOTAL 1..11 needs filter-column values. A dynamic selector
+    // can choose those codes, so keep its dependencies conservatively.
+    if name.eq_ignore_ascii_case("SUBTOTAL")
+        && !matches!(args.first(), Some(Expr::Number(n)) if *n >= 101.0)
+    {
+        1..args.len()
+    } else {
+        0..0
     }
 }
 
@@ -538,7 +536,9 @@ fn filter_columns<'a, 'input>(
 ) -> Result<Vec<(u32, roxmltree::Node<'a, 'input>)>, Value> {
     doc.root_element()
         .children()
-        .filter(|node| node.has_tag_name("filterColumn") && node.children().any(|c| c.is_element()))
+        .filter(|node| {
+            node.tag_name().name() == "filterColumn" && node.children().any(|c| c.is_element())
+        })
         .map(|col| {
             let offset = col
                 .attribute("colId")
@@ -631,10 +631,11 @@ fn filtered(sheet: usize, row: u32, ctx: &mut EvalContext<'_>) -> Result<bool, V
                 return Err(Value::error(ERR_VALUE));
             }
             for group in col.children().filter(|n| n.is_element()) {
-                let custom = group.has_tag_name("customFilters");
-                if !custom && !group.has_tag_name("filters") {
-                    return Err(Value::error(ERR_VALUE));
-                }
+                let custom = match group.tag_name().name() {
+                    "customFilters" => true,
+                    "filters" => false,
+                    _ => return Err(Value::error(ERR_VALUE)),
+                };
                 let all = custom && matches!(group.attribute("and"), Some("1" | "true"));
                 let mut ok = all
                     || (matches!(group.attribute("blank"), Some("1" | "true"))
@@ -688,8 +689,14 @@ fn nested(expr: &Expr) -> bool {
     }
 }
 
+enum RowPolicy {
+    All,
+    SkipFiltered,
+    SkipHidden,
+}
+
 struct Options {
-    hidden: bool,
+    rows: RowPolicy,
     errors: bool,
     nested: bool,
 }
@@ -708,11 +715,15 @@ impl Options {
         else {
             return Ok(true);
         };
-        if !ctx.charge_text(&row.open) {
-            return Err(Value::error(ERR_VALUE));
-        }
-        if hidden(&row.open) && (self.hidden || filtered(sheet, addr.row(), ctx)?) {
-            return Ok(false);
+        if !matches!(self.rows, RowPolicy::All) {
+            if !ctx.charge_text(&row.open) {
+                return Err(Value::error(ERR_VALUE));
+            }
+            if hidden(&row.open)
+                && (matches!(self.rows, RowPolicy::SkipHidden) || filtered(sheet, addr.row(), ctx)?)
+            {
+                return Ok(false);
+            }
         }
         if self.nested {
             if let Some(text) = row
@@ -749,8 +760,11 @@ fn aggregate_result(
     args: Vec<Value>,
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, Value> {
-    let mut args = args.into_iter();
     let invalid = || Value::error(ERR_VALUE);
+    if args.len() > 255 {
+        return Err(invalid());
+    }
+    let mut args = args.into_iter();
     let code = selector(args.next().ok_or_else(invalid)?)?;
     let subtotal = name == "SUBTOTAL";
     let (code, option) = if subtotal {
@@ -767,7 +781,13 @@ fn aggregate_result(
         (code, option)
     };
     let options = Options {
-        hidden: option & 1 != 0,
+        rows: if option & 1 != 0 {
+            RowPolicy::SkipHidden
+        } else if subtotal {
+            RowPolicy::SkipFiltered
+        } else {
+            RowPolicy::All
+        },
         errors: option & 2 != 0,
         nested: option < 4,
     };
@@ -782,7 +802,7 @@ fn aggregate_result(
     } else {
         0.0
     };
-    if !(1..=254).contains(&args.len()) {
+    if args.as_slice().is_empty() {
         return Err(invalid());
     }
     let mut kept = Vec::new();
