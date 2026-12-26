@@ -18,8 +18,8 @@ sound metadata, timing, unknown preservation and unified preview/playback
 timeline, the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
-compositing model (`src/transition_render.rs`), and the D07 (#1142) pattern
-catalog and mask compositor are implemented and tested
+compositing model (`src/transition_render.rs`), the D07 (#1142) pattern
+catalog and mask compositor and the D16 (#1146) synthetic review model are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -406,6 +406,47 @@ scaling, opacity, timing edits and preview/playback after reopening. The texture
 masks are procedural approximations. Frame-by-frame visual and timing comparison
 against PowerPoint LTSC 2024 in an isolated environment remains pending.
 
+## Local review and version comparison (#1146)
+
+`review::DeckVersion` holds a synthetic revision of ordered slides, text shapes
+and comment threads. `export` and `reopen` use the crate's versioned SJR1
+in-memory snapshot format. Native PPTX comment parts still trigger the
+read-only package gate. Saving a PPTX has no collaboration dependency.
+
+- The host supplies a trusted `Member` on each call and manages revision
+  numbering across branches. Owner and Editor can create decks, edit shape
+  text, start, edit, reply to and resolve threads, and select copies. ReadOnly
+  can read, reopen, export and compare. Removed cannot write and can only
+  access revisions strictly below `revoked_at_revision`. Comparison checks
+  both inputs before inspecting slide or thread content. Reopen requires a
+  separate trusted revision and rejects a mismatched header. Snapshots carry
+  no access grants. The host must authenticate membership and protect stored
+  bytes and revision metadata against substitution.
+- Successful edits increment the revision once. Invalid edits and revision
+  overflow leave it unchanged. Slides and threads have unique nonzero IDs.
+  Anchors use stable `SlideId`, optional slide-scoped `ObjectId` (at least 2)
+  and optional x/y coordinates from 0 to 10,000 in slide-relative basis points.
+  Each reply references an earlier message by index, with the root at zero.
+  Author, last editor and resolver use actor IDs and YYYY-MM-DD dates.
+- Limits are 1–128 slides, 32 shapes per slide, 128 threads per deck, 32
+  replies per thread, depth 8 below the root, 2,048 UTF-8 bytes per shape
+  or message, 128 bytes per actor and 32 MiB per input snapshot. Reopen
+  enforces these bounds, parent order, valid anchors and exact consumption.
+- `compare_versions` reports slide and thread changes by ID, display index
+  shifts and shape text before and after. `select_copy` takes either whole
+  source or an ordered list of slide/source pairs. Each picked slide carries
+  its source threads. Missing slides, duplicate slide IDs and thread ID
+  collisions fail the selection. The independent copy has revision
+  `max(A, B) + 1`. Its receipt records the selection, reviewer, date, revision
+  and SHA-256 digests of both source snapshots and the result. Hashes cover
+  the exported revision numbers as well as content.
+
+`tests/d16_review.rs` checks synthetic sequential edits, refusal boundaries,
+copy provenance and unchanged inputs. `src/proptest_test.rs` checks canonical
+re-export after byte mutations. Native PowerPoint LTSC 2024 and isolated live
+collaboration service parity, concurrent editing and real revocation across
+clients remain **pending / 未验**.
+
 ## Verification
 
 ```powershell
@@ -585,11 +626,11 @@ structural validity; it does not qualify native PowerPoint.
   integration or PowerPoint LTSC 2024 hardware evidence exists. **未验 /
   UNVERIFIED** (no authorization in this slice).
 - Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
-  documents, notes/comments, embedded objects, charts, pictures, tables,
+  documents, native PPTX notes/comments, embedded objects, charts, pictures, tables,
   groups, SmartArt, non-text placeholders, full layout/master/theme authoring,
   selecting a layout other than the first slide's for a new slide, date/footer/
-  slide-number field insertion, slide deletion, slide size changes, conflict
-  copies or Drive versioning.
+  slide-number field insertion, slide deletion, slide size changes, PPTX
+  conflict copies or Drive versioning.
 - Text edits still refuse paragraphs with line breaks or fields; mixed runs are
   edited one text per existing plain run, not by adding/removing runs or
   changing run formatting. `add_slide` materialization is derived only from the

@@ -89,6 +89,7 @@ pub mod master_theme;
 mod model;
 pub mod objects;
 mod ooxml;
+pub mod review;
 mod slide;
 mod slideshow;
 mod transition;
