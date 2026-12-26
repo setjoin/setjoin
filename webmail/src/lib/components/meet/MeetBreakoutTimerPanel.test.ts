@@ -101,6 +101,9 @@ describe('Breakout room snapshots', () => {
 		const media = Array.from(sheet.cssRules).filter((rule): rule is CSSMediaRule => rule instanceof CSSMediaRule);
 		const rules = (query: string) => Array.from(media.find(rule => rule.conditionText.includes(query))?.cssRules ?? [])
 			.filter((rule): rule is CSSStyleRule => rule instanceof CSSStyleRule);
+		const action = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSStyleRule)
+			.find(rule => rule.selectorText === '.controls :global(.sj-btn)');
+		expect(action?.style.paddingBlock).toBe('var(--space-1)');
 		for (const query of ['pointer: coarse', 'max-width: 767px']) {
 			const controls = rules(query).find(rule => rule.selectorText.includes('button, input'));
 			expect(controls?.style.minHeight).toBe('var(--touch-target-min)');
@@ -110,7 +113,19 @@ describe('Breakout room snapshots', () => {
 		expect(focus('forced-colors: none')?.style.boxShadow).toBe('var(--focus-ring)');
 		expect(focus('forced-colors: active')?.style.outline).toMatch(/2px solid Highlight/i);
 		expect(focus('forced-colors: active')?.style.boxShadow).toBe('none');
+		const normal = rules('forced-colors: none');
+		const hover = (variant: string) => normal.find(rule =>
+			rule.selectorText === `.controls :global(.sj-btn--${variant}[aria-disabled='true']:hover)`)?.style;
+		expect(hover('primary')?.background).toBe('var(--accent)');
+		expect(hover('secondary')).toMatchObject({
+			background: 'var(--surface-card)', borderColor: 'var(--text-caption)'
+		});
 		const forced = rules('forced-colors: active');
+		const disabled = forced.find(rule =>
+			rule.selectorText.includes(".controls :global(button[aria-disabled='true']:hover)"))?.style;
+		expect(disabled?.background).toMatch(/^ButtonFace$/i);
+		expect(disabled?.color).toMatch(/^GrayText$/i);
+		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
 		const divider = forced.find(rule => rule.selectorText === 'li')?.style;
 		expect(divider?.getPropertyValue('border-block-start-color')).toMatch(/^ButtonBorder$/i);
 		expect(divider?.getPropertyValue('border')).toBe('');
@@ -359,15 +374,19 @@ describe('Close all rooms', () => {
 
 	it('updates formal Chinese and German copy without remounting the focused field or dialog', async () => {
 		setup();
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		message().focus();
 		setLocale('zh');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'zh');
 		expect(message()).toHaveFocus();
 		expect(message()).toHaveAccessibleName('发送给所有分组的消息');
 		await fireEvent.click(button('关闭所有分组讨论室'));
 		const dialog = screen.getByRole('dialog', { name: /您确定/ });
 		setLocale('de');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'de');
 		expect(dialog).toHaveFocus();
 		expect(dialog).toHaveAccessibleName('Möchten Sie alle Gruppenräume schließen?');
 		expect(screen.getByRole('timer', { name: 'Verbleibende Zeit' })).toHaveTextContent('02:05');

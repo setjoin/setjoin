@@ -3,6 +3,7 @@ import { fireEvent, render, screen, within } from '@testing-library/svelte/svelt
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import DriveGitSubmodulePanel, { type DriveGitSubmoduleReport } from './DriveGitSubmodulePanel.svelte';
+import source from './DriveGitSubmodulePanel.svelte?raw';
 
 const report = {
 	findings: [
@@ -141,5 +142,36 @@ describe('DriveGitSubmodulePanel', () => {
 		expect(screen.getByText('Einschleusen von Git-Optionen')).toBeVisible();
 		expect(button).toHaveAccessibleName('.gitmodules prüfen');
 		expect(button).toHaveFocus();
+	});
+
+	it('wraps review text and preserves touch targets, blocked dots and keyboard focus', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
+		function style(selector: string, condition?: string) {
+			const rules = condition ? media.find(rule => rule.conditionText === condition)?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+		}
+		const button = 'header :global(.sj-btn)';
+		const forced = '(forced-colors: active)';
+		expect(style(button)).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere', paddingBlock: 'var(--space-1)'
+		});
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		expect(style('.submodule-blocked::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
+		expect(style(button, forced)?.borderColor).toMatch(/^ButtonBorder$/i);
+		expect(style('header :global(.sj-btn:disabled)', forced)?.color).toMatch(/^GrayText$/i);
+		for (const selector of ['h2:focus-visible', 'header :global(.sj-btn:focus-visible)']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, '(forced-colors: none)')).toMatchObject({
+				outline: 'none', boxShadow: 'var(--focus-ring)'
+			});
+			expect(style(selector, forced)).toMatchObject({
+				outline: 'var(--space-0-5) solid Highlight', outlineOffset: 'var(--space-0-5)', boxShadow: 'none'
+			});
+		}
 	});
 });

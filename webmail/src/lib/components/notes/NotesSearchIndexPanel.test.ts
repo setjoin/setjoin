@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
+import panelSource from './NotesSearchIndexPanel.svelte?raw';
 import NotesSearchIndexPanel, { type NotesSearchIndexStatus } from './NotesSearchIndexPanel.svelte';
 
 const status = {
@@ -21,6 +25,41 @@ afterEach(() => {
 });
 
 describe('Notes search index aggregates', () => {
+	it('keeps 44px touch targets, wrapping labels and visible focus in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		const spacing = join(dirname(fileURLToPath(import.meta.url)), '../../theme/spacing.css');
+		sheet.replaceSync(readFileSync(spacing, 'utf8'));
+		const root = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === ':root');
+		expect(root?.style.getPropertyValue('--touch-target-min').trim()).toBe('44px');
+
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
+		function style(selector: string, query?: string) {
+			const rules = query ? media.find(rule => rule.conditionText === query)?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+		}
+		const button = 'header :global(button.sj-btn)';
+		expect(style(button)).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		const forced = '(forced-colors: active)';
+		for (const selector of ['h2:focus-visible', 'header :global(button.sj-btn:focus-visible)']) {
+			expect(style(selector, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
+			expect(style(selector, forced)).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		expect(style(button, forced)?.borderColor).toMatch(/^ButtonBorder$/i);
+		const disabled = style("header :global(button.sj-btn[aria-disabled='true']:hover)", forced);
+		expect(disabled?.color).toMatch(/^GrayText$/i);
+		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
+	});
+
 	it('reads only counts and keeps locked sections and EmailReference data out of the DOM', () => {
 		const snapshot = {
 			...status,
@@ -31,7 +70,8 @@ describe('Notes search index aggregates', () => {
 		const { container } = render(NotesSearchIndexPanel, { status: snapshot });
 		const panel = within(screen.getByRole('region', { name: 'Notes search index' }));
 		expect(panel.queryByRole('button')).toBeNull();
-		const rows = panel.getByRole('status').querySelectorAll('dl > div');
+		expect(panel.getByRole('status').querySelector('dl')).toBeNull();
+		const rows = container.querySelectorAll('dl > div');
 		expect(rows).toHaveLength(3);
 		expect(Array.from(rows, row => [
 			row.querySelector('dt')?.textContent, row.querySelector('dd bdi[dir="auto"]')?.textContent
@@ -46,9 +86,12 @@ describe('Notes search index aggregates', () => {
 
 	it('distinguishes an unavailable snapshot from three verified zero counts', async () => {
 		const { rerender } = render(NotesSearchIndexPanel, { status: null, onRefresh: vi.fn() });
-		expect(screen.getByRole('status')).toHaveTextContent('Search index status is unavailable.');
+		const live = screen.getByRole('status');
+		expect(live).toHaveTextContent('Search index status is unavailable.');
 		expect(screen.queryByRole('button')).toBeNull();
 		await rerender({ status: { indexedPages: 0, skippedLockedSections: 0, redactedEmailSnippets: 0 } });
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live).toHaveTextContent(/^$/);
 		expect(screen.getAllByText('0')).toHaveLength(3);
 		expect(screen.getByRole('button')).toBeEnabled();
 	});
@@ -71,16 +114,20 @@ describe('Notes search index aggregates', () => {
 
 	it('updates number formatting and labels without remounting the focused action', async () => {
 		setup();
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		const button = screen.getByRole('button', { name: 'Refresh status' });
 		button.focus();
 		setLocale('de');
 		await tick();
-		expect(screen.getByRole('status')).toHaveTextContent('1.234');
+		expect(panel).toHaveAttribute('lang', 'de');
+		expect(screen.getByText('Indexierte Seiten').nextElementSibling).toHaveTextContent(/^1\.234$/);
 		expect(screen.getByText('Geschwärzte E-Mail-Auszüge')).toBeInTheDocument();
 		expect(button).toHaveAccessibleName('Status aktualisieren');
 		setLocale('zh');
 		await tick();
-		expect(screen.getByRole('status')).toHaveTextContent('1,234');
+		expect(panel).toHaveAttribute('lang', 'zh');
+		expect(screen.getByText('已编入索引的页面').nextElementSibling).toHaveTextContent(/^1,234$/);
 		expect(screen.getByText('已跳过的锁定分区')).toBeInTheDocument();
 		expect(button).toHaveAccessibleName('刷新状态');
 		expect(button).toHaveFocus();
@@ -118,6 +165,7 @@ describe('Notes search index refresh', () => {
 		await fireEvent.click(button);
 		expect(screen.getByRole('heading')).toHaveFocus();
 		expect(button).toBeDisabled();
+		expect(button).toHaveAttribute('aria-disabled', 'true');
 		expect(screen.getByRole('status')).toHaveTextContent('Refreshing status');
 		await rerender({ status: { ...status, indexedPages: 42 } });
 		await fireEvent.click(button);
@@ -126,8 +174,40 @@ describe('Notes search index refresh', () => {
 		await pending.promise;
 		await tick();
 		expect(button).toBeEnabled();
-		expect(screen.getByRole('status')).toHaveTextContent('42');
+		expect(screen.getByText('Indexed pages').nextElementSibling).toHaveTextContent(/^42$/);
 		expect(screen.getByRole('status')).not.toHaveTextContent('Refreshing status');
+	});
+
+	it('lets a replacement callback refresh immediately and ignores the old rejection', async () => {
+		const { onRefresh, rerender } = setup();
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		onRefresh.mockReturnValueOnce(first.promise);
+		const replacement = vi.fn(() => second.promise);
+		const button = screen.getByRole('button');
+		await fireEvent.click(button);
+		expect(button).toBeDisabled();
+		await rerender({ onRefresh: replacement });
+		expect(button).toBeEnabled();
+		await fireEvent.click(button);
+		expect(replacement).toHaveBeenCalledTimes(1);
+		first.reject(new Error('late'));
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(button).toBeDisabled();
+		second.resolve();
+		await second.promise;
+		await tick();
+		expect(button).toBeEnabled();
+	});
+
+	it('clears an existing failure when the callback changes', async () => {
+		const { onRefresh, rerender } = setup();
+		onRefresh.mockRejectedValueOnce(new Error('failed'));
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.getByRole('alert')).toBeVisible();
+		await rerender({ onRefresh: vi.fn() });
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('ignores stale failures after revocation while a new request is pending', async () => {

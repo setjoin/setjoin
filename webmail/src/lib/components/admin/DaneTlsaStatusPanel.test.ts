@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, { type DaneTlsaEntry } from './DaneTlsaStatusPanel.svelte';
+import source from './DaneTlsaStatusPanel.svelte?raw';
 
 const record = { usage: 3, selector: 1, matching: 1 };
 const verified: DaneTlsaEntry = {
@@ -177,20 +178,56 @@ describe('DANE/TLSA status', () => {
 	it('updates formal operator guidance in place without moving focus on locale changes', async () => {
 		const entries = [{ ...verified, downgradeRefused: true }];
 		const view = render(Panel, { props: { entries, onRefresh: vi.fn() } });
+		const region = screen.getByRole('region');
+		expect(region).toHaveAttribute('lang', 'en');
 		const button = screen.getByRole('button');
 		button.focus();
 		setLocale('zh');
 		await tick();
+		expect(region).toHaveAttribute('lang', 'zh');
 		expect(button).toHaveAccessibleName('刷新状态');
 		expect(screen.getByRole('alert')).toHaveTextContent('请您检查 TLSA 记录');
 		expect(screen.getByText('DNSSEC AD 位已设置')).toBeVisible();
 		setLocale('de');
 		await tick();
+		expect(region).toHaveAttribute('lang', 'de');
 		expect(button).toHaveAccessibleName('Status aktualisieren');
 		expect(screen.getByRole('alert')).toHaveTextContent('Prüfen Sie die TLSA-Einträge');
 		expect(screen.getByText('DNSSEC-AD-Bit gesetzt')).toBeVisible();
 		expect(button).toHaveFocus();
 		await view.rerender({ onRefresh: undefined });
 		expect(screen.getByRole('heading', { level: 2 })).toHaveFocus();
+	});
+
+	it('wraps the refresh label and preserves touch targets, AD dots and keyboard focus', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
+		function style(selector: string, condition?: string) {
+			const rules = condition ? media.find(rule => rule.conditionText === condition)?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+		}
+		const button = '.dane-actions :global(button)';
+		const forced = '(forced-colors: active)';
+		expect(style(button)).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', overflowWrap: 'anywhere', paddingBlock: 'var(--space-1)'
+		});
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		expect(style('.dane-ad::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
+		expect(style(button, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
+		expect(style(button, forced)?.color).toMatch(/^ButtonText$/i);
+		expect(style('.dane-actions :global(button:disabled)', forced)?.color).toMatch(/^GrayText$/i);
+		for (const selector of ['h2:focus-visible', '.dane-actions :global(button:focus-visible)']) {
+			expect(style(selector)).toBeUndefined();
+			expect(style(selector, '(forced-colors: none)')).toMatchObject({
+				outline: 'none', boxShadow: 'var(--focus-ring)'
+			});
+			expect(style(selector, forced)).toMatchObject({
+				outline: 'var(--space-0-5) solid Highlight', outlineOffset: 'var(--space-0-5)', boxShadow: 'none'
+			});
+		}
 	});
 });

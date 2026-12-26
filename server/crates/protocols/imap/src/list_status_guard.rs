@@ -274,7 +274,7 @@ impl<'a> Guard<'a> {
             if let Some(status) = status_for(row.key) {
                 if status.key != row.key
                     || status.unseen > status.messages
-                    || status.uid_next == 0
+                    || status.uid_next <= status.messages
                     || status.uid_validity == 0
                     || status.highest_modseq == 0
                 {
@@ -622,6 +622,30 @@ mod tests {
         };
         assert_eq!(render(9)?.len(), MAX_RESPONSE_BYTES);
         assert_eq!(render(10), Err(Error::ResponseLimit));
+        Ok(())
+    }
+
+    #[test]
+    fn uid_next_must_exceed_message_count_even_when_unrequested() -> Result<(), Error> {
+        let read = reviewer("");
+        for (messages, uid_next, expected) in [
+            (0, 1, Ok(())),
+            (9, 8, Err(Error::InvalidSnapshot)),
+            (9, 9, Err(Error::InvalidSnapshot)),
+            (9, 10, Ok(())),
+            (u32::MAX, u32::MAX, Err(Error::InvalidSnapshot)),
+        ] {
+            let guard = Guard::new(7, 11, request(&["*"]))?.consider(folder(1, "Inbox", &read))?;
+            let result = guard.finish(|key| {
+                Some(Status {
+                    messages,
+                    unseen: 0,
+                    uid_next,
+                    ..status(key)
+                })
+            });
+            assert_eq!(result.map(|_| ()), expected);
+        }
         Ok(())
     }
 

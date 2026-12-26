@@ -15,6 +15,7 @@ pub mod eas_cert_enroll_guard;
 pub mod eas_ping_backoff_guard;
 pub mod eas_policykey_guard;
 pub mod eas_sync_folder_cap;
+pub mod eas_sync_window_guard;
 pub mod eas_wipe_proof_guard;
 pub mod exchange_mobile_policy;
 pub mod input;

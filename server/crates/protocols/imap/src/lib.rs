@@ -1,6 +1,7 @@
 //! IMAP listener for the in-process server. Session commands (#343),
 //! message operations (#344) and folder changes (#345) share one connection,
 //! scoped principal and selected mailbox.
+pub mod acl_admin_guard;
 pub mod acl_rights_matrix;
 mod append;
 pub mod appendlimit_guard;
@@ -27,6 +28,7 @@ mod oauth;
 pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
+pub mod quota_root_guard;
 pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;

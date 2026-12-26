@@ -118,13 +118,16 @@ impl VlvCursorCap {
         now: u64,
         mint: impl FnOnce() -> Option<ContextId>,
     ) -> Result<ContextId, CursorError> {
-        // Record time even on stale policy reads, and apply revocations even
-        // on a clock regression. Neither signal may cross a tenant boundary.
-        if current.viewer.tenant_id == self.tenant_id && now > self.last_now {
+        // Only representable deadlines advance the clock, even on stale
+        // policy reads. Revocations still apply on overflow or regression.
+        let tenant_id = current.viewer.tenant_id;
+        let idle_until = now.checked_add(self.limits.idle_seconds);
+        if tenant_id == self.tenant_id && idle_until.is_some() && now > self.last_now {
             self.last_now = now;
             self.cursors.retain(|_, cursor| now < cursor.idle_until);
         }
-        self.observe_epochs(current.viewer.tenant_id, current.epochs)?;
+        self.observe_epochs(tenant_id, current.epochs)?;
+        let idle_until = idle_until.ok_or(CursorError::TimeOverflow)?;
         if now < self.last_now {
             return Err(CursorError::ClockRegression);
         }
@@ -145,9 +148,6 @@ impl VlvCursorCap {
             .viewer
             .abp_segment
             .ok_or(CursorError::InvalidContext)?;
-        let idle_until = now
-            .checked_add(self.limits.idle_seconds)
-            .ok_or(CursorError::TimeOverflow)?;
 
         if let Some(bytes) = context_id {
             let id = ContextId::try_from(bytes).map_err(|_| CursorError::InvalidContext)?;
@@ -368,6 +368,35 @@ mod tests {
         assert_eq!(
             cap.admit(None, original, u64::MAX, || Some(ID)),
             Err(TimeOverflow)
+        );
+    }
+
+    #[test]
+    fn deadline_overflow_preserves_clock_and_cursors_but_not_revoked_epochs() {
+        let mut cap = guard();
+        let keys = [key("cn", false)];
+        let mut current = request(&keys);
+        assert_eq!(cap.admit(None, current, 1, || Some(ID)), Ok(ID));
+        for context in [None, Some(ID.as_slice())] {
+            assert_eq!(
+                cap.admit(context, current, u64::MAX, || Some(OTHER)),
+                Err(TimeOverflow)
+            );
+        }
+        assert_eq!(cap.admit(Some(&ID), current, 2, || None), Ok(ID));
+
+        current.epochs.acl += 1;
+        assert_eq!(
+            cap.admit(Some(&ID), current, u64::MAX, || None),
+            Err(TimeOverflow)
+        );
+        assert_eq!(
+            cap.admit(Some(&ID), request(&keys), 3, || None),
+            Err(InvalidContext)
+        );
+        assert_eq!(
+            cap.admit(Some(&ID), current, 3, || None),
+            Err(InvalidContext)
         );
     }
 

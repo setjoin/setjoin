@@ -130,7 +130,7 @@
 	}
 </script>
 
-<section class="panel" aria-labelledby="{uid}-title">
+<section class="panel" lang={$locale} aria-labelledby="{uid}-title">
 	<h2 bind:this={heading} id="{uid}-title" tabindex="-1">{copy.title}</h2>
 	<p role="status" aria-atomic="true">
 		{#if rows?.length === 0}{copy.empty}
@@ -210,7 +210,7 @@
 	}
 	dl { column-gap: var(--space-5); }
 	dd { font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
-	header > :global(span), .review :global(button) {
+	.details header > :global(span), .review :global(button) {
 		height: auto;
 		white-space: normal;
 		max-width: 100%;
@@ -232,6 +232,10 @@
 	}
 
 	@media (forced-colors: none) {
+		.review :global(button[aria-disabled="true"]:hover) {
+			background: var(--surface-card);
+			border-color: var(--border-default);
+		}
 		h2:focus-visible, .review :global(button:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
@@ -244,7 +248,11 @@
 			box-shadow: none;
 		}
 		li { border-color: ButtonBorder; }
-		.review :global(button[aria-disabled="true"]) { color: GrayText; border-color: GrayText; }
+		.review :global(button[aria-disabled="true"]), .review :global(button[aria-disabled="true"]:hover) {
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+		}
 		h2:focus-visible, .review :global(button:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;

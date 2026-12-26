@@ -39,6 +39,9 @@ pub struct Limits {
 pub enum Action {
     /// Include forwards and blind copies in the same redirect budget.
     Redirect(usize),
+    /// Notifications to third parties only. Callers must never map a
+    /// sender-directed notification to `Notify`. Use [Action::AutoReply]
+    /// for each such response so suppression applies after expansion.
     Notify(usize),
     ModeratorApproval(usize),
     Bounce,
@@ -156,6 +159,7 @@ impl Attempt<'_> {
                     redirects = redirects.checked_add(n).ok_or(Denial::InvalidActions)?;
                     n
                 }
+                // Notify excludes the original sender and bypasses response suppression.
                 Action::Notify(n) => n,
                 Action::Bounce | Action::AutoReply | Action::ModeratorApproval(_)
                     if self.bulk_message || self.suppress_responses =>
@@ -347,6 +351,18 @@ mod tests {
         assert_eq!(check(&request, &[]).err(), Some(SenderLimit));
         request.bulk_redirect_approval = None;
         assert_eq!(check(&request, &[]).err(), Some(BulkRedirectNotApproved));
+    }
+
+    #[test]
+    fn sender_notifications_require_response_suppression_after_expansion() {
+        let mut request = attempt(&[Notify(1)]);
+        request.suppress_responses = true;
+        assert_eq!(check(&request, &[]).unwrap().charge.deliveries, 1);
+        request.actions = &[Notify(1), AutoReply];
+        assert_eq!(check(&request, &[]).err(), Some(ResponseSuppressed));
+        request.suppress_responses = false;
+        request.bulk_message = true;
+        assert_eq!(check(&request, &[]).err(), Some(ResponseSuppressed));
     }
 
     #[test]

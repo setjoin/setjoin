@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 pub mod arc_sealing_policy;
+pub mod auth_rate_guard;
 pub mod bdat_chunking_guard;
 pub mod bounce_suppression_ledger;
 pub mod chunking_pipeline_guard;
@@ -9,6 +10,7 @@ mod delivery;
 pub mod dmarc_alignment_eval;
 pub mod dsn_delivery_status;
 pub mod dsn_generator;
+pub mod dsn_policy_gate;
 pub mod dsn_rate_guard;
 mod envelope;
 pub mod exchange_transport_policy;
