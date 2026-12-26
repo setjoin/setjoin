@@ -3,8 +3,8 @@
 //! Only manifest XML is inflated. Success says nothing about body markup,
 //! binary payloads or the safety of opening the original in a native editor.
 //! No target is fetched and no package data is returned in diagnostics.
-//! Attached templates must resolve to an existing package member. Ordinary
-//! external hyperlinks are outside this policy.
+//! Only ordinary OOXML hyperlinks may be external. All other relationships
+//! must resolve locally, and alternative format imports are always refused.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +21,10 @@ use crate::{Limits, OpenError};
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_MANIFEST_BYTES: usize = 4 * MAX_MANIFEST_BYTES;
 const RELS_TYPE: &str = "application/vnd.openxmlformats-package.relationships+xml";
+const HYPERLINK_REL_TYPES: &[&str] = &[
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships/hyperlink",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -146,6 +150,7 @@ fn check_active(lower: &str) -> Result<()> {
     if lower.contains("oleobject")
         || lower.split('/').any(|s| s == "embeddings")
         || lower.ends_with("/package")
+        || lower.ends_with("/afchunk")
     {
         return Err(Error::EmbeddedObject);
     }
@@ -289,7 +294,7 @@ fn relationships(part: &str, root: Node<'_, '_>, names: &BTreeSet<String>) -> Re
     let mut main = false;
     for rel in root.children().filter(Node::is_element) {
         let id = required(rel, "Id")?;
-        let ty = required(rel, "Type")?.to_ascii_lowercase();
+        let ty = required(rel, "Type")?;
         let target = required(rel, "Target")?;
         let mode = rel.attribute("TargetMode");
         let expected_attributes = if mode.is_some() { 4 } else { 3 };
@@ -301,7 +306,8 @@ fn relationships(part: &str, root: Node<'_, '_>, names: &BTreeSet<String>) -> Re
         {
             return Err(Error::InvalidManifest);
         }
-        check_active(&ty)?;
+        let lower = ty.to_ascii_lowercase();
+        check_active(&lower)?;
         let external = mode.is_some_and(|m| m.eq_ignore_ascii_case("External"));
         if !external && mode.is_some_and(|m| !m.eq_ignore_ascii_case("Internal")) {
             return Err(Error::InvalidManifest);
@@ -315,11 +321,13 @@ fn relationships(part: &str, root: Node<'_, '_>, names: &BTreeSet<String>) -> Re
                 .map(|s| s.to_ascii_lowercase())
                 .filter(|key| names.contains(key))
         };
-        if ty.contains("attachedtemplate") && local.is_none() {
-            return Err(Error::ExternalTemplate);
-        }
-        if !external && local.is_none() {
-            return Err(Error::InvalidManifest);
+        if local.is_none() {
+            if lower.contains("attachedtemplate") {
+                return Err(Error::ExternalTemplate);
+            }
+            if !external || !HYPERLINK_REL_TYPES.contains(&ty) {
+                return Err(Error::InvalidManifest);
+            }
         }
         if ty.eq_ignore_ascii_case(OFFICE_DOCUMENT_REL) {
             if part != PACKAGE_RELS_PART || main || local.as_deref() != Some(DOCUMENT_PART) {
@@ -355,6 +363,9 @@ mod tests {
     use zip::ZipWriter;
 
     const SETTINGS_RELS: &str = "word/_rels/settings.xml.rels";
+    const TRANSITIONAL: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const STRICT: &str = "http://purl.oclc.org/ooxml/officeDocument/relationships";
 
     fn types(extra: &str) -> String {
         format!(
@@ -403,18 +414,69 @@ mod tests {
     }
 
     #[test]
-    fn inert_text_hyperlinks_and_local_templates_are_allowed() {
+    fn inert_text_and_local_templates_are_allowed() {
         assert_eq!(scan(&[]), Ok(()));
-        let links = rels(
-            r#"
-            <Relationship Id="a" Type="urn:test/hyperlink" TargetMode="External" Target="https://example.invalid/"/>
-            <Relationship Id="b" Type="urn:test/attachedTemplate" Target="local.xml"/>
-        "#,
-        );
+        let links =
+            rels(r#"<Relationship Id="b" Type="urn:test/attachedTemplate" Target="local.xml"/>"#);
         assert_eq!(
             scan(&[(SETTINGS_RELS, &links), ("word/local.xml", "")]),
             Ok(())
         );
+    }
+
+    #[test]
+    fn only_ooxml_hyperlinks_can_be_external() {
+        let external = |ty: &str| {
+            let links = rels(&format!(
+                r#"<Relationship Id="a" Type="{ty}" TargetMode="External" Target="https://example.invalid/"/>"#
+            ));
+            scan(&[(package::DOCUMENT_RELS_PART, &links)])
+        };
+        for ns in [TRANSITIONAL, STRICT] {
+            assert_eq!(external(&format!("{ns}/hyperlink")), Ok(()));
+            for kind in [
+                "frame",
+                "subDocument",
+                "mailMergeSource",
+                "image",
+                "Hyperlink",
+            ] {
+                let ty = format!("{ns}/{kind}");
+                assert_eq!(external(&ty), Err(Error::InvalidManifest), "{ty}");
+            }
+            assert_eq!(
+                external(&format!("{ns}/aFChunk")),
+                Err(Error::EmbeddedObject)
+            );
+        }
+        assert_eq!(external("urn:test/hyperlink"), Err(Error::InvalidManifest));
+    }
+
+    #[test]
+    fn internal_afchunk_is_refused_outside_embeddings() {
+        for (ext, mime) in [
+            ("doc", "application/msword"),
+            ("rtf", "application/rtf"),
+            ("mht", "message/rfc822"),
+            ("html", "text/html"),
+            ("bin", "application/octet-stream"),
+        ] {
+            let manifest = types(&format!(
+                r#"<Default Extension="{ext}" ContentType="{mime}"/>"#
+            ));
+            let part = format!("word/chunk.{ext}");
+            for (ns, mode) in [(TRANSITIONAL, ""), (STRICT, r#"TargetMode="Internal""#)] {
+                let links = rels(&format!(
+                    r#"<Relationship Id="a" Type="{ns}/aFChunk" Target="chunk.{ext}" {mode}/>"#
+                ));
+                let parts = [(package::DOCUMENT_RELS_PART, links.as_str()), (&part, "")];
+                assert_eq!(
+                    inspect(&package(&manifest, &root_rels(), &parts)),
+                    Err(Error::EmbeddedObject),
+                    "{ns} {part}"
+                );
+            }
+        }
     }
 
     #[test]
