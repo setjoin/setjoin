@@ -147,6 +147,19 @@ describe('post-reconnect mailbox comparison', () => {
 		expect(compare({ sampleId: 'other' }).results).toContain('wrong-sample');
 	});
 
+	it('rejects padded client and folder IDs even when the unpadded ID is unique', () => {
+		for (const clientId of [' one', 'one ', ' two', 'two '] as const) {
+			expect(reconcileStandardClients(access, reference, [first, { ...second, clientId }]))
+				.toEqual({ consistent: false, results: ['consistent', 'invalid-client'] });
+		}
+		for (const id of [' inbox', 'inbox ', ' saved', 'saved '] as const) {
+			const folders = [inbox, { ...saved, id }] as const;
+			expect(compare({ folders }).results).toEqual(['consistent', 'invalid-snapshot']);
+			expect(reconcileStandardClients(access, { ...reference, folders }, [first, second]).results)
+				.toEqual(['invalid-reference', 'invalid-reference']);
+		}
+	});
+
 	it('requires subscription readback and catches stale flags, moves, counts and Sent duplicates', () => {
 		expect(compare({ folders: [inbox, { ...saved, subscribed: null }] }).results).toContain('pending');
 		expect(compare({ folders: [inbox, { ...saved, subscribed: false }] }).results).toContain('subscription');
