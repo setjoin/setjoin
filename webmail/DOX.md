@@ -1750,6 +1750,22 @@ are also removed. The [reducer](../sql/reducers/rust_admin_folder_delete.sql)
 tries to remove the matching tag. Message memberships can change and the
 messages remain. A missing folder can also return 204, so refresh the listing.
 
+### Native notes round trip (E12, #1149)
+
+[`nativeNotesRoundtrip.ts`](src/lib/acceptance/nativeNotesRoundtrip.ts) is a pure,
+default-OFF [synthetic contract](src/lib/acceptance/nativeNotesRoundtrip.test.ts).
+It checks supplied SHA-256 digests for independent
+copies, identical steps and the saved artifact. It compares ink, media, attachments,
+page versions and section protection by object. Private originals, shared copies
+and mail references require separate access. Missing preservation evidence for
+unknown objects or permissions blocks overwrite. Even a complete synthetic report
+remains unverified and grants no write access.
+
+Live server enforcement, UI recovery, device checks and the approved isolated
+OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
+cloud sync needs separate approval. Retain redacted steps, values, differences,
+approved decisions and reviewer conclusions with the external evidence.
+
 ### Shared / library (`src/lib/`)
 
 **JMAP client (`src/lib/jmap/`):**
