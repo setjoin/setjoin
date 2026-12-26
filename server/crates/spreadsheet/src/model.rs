@@ -1789,8 +1789,20 @@ impl Workbook {
     /// so a deliberately stale XLSX cache is never returned as a computed
     /// result.
     pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
+        self.evaluate_cell_with_language_stub(sheet_index, addr, BTreeMap::new())
+    }
+
+    /// Evaluate with caller-approved, exact in-memory language responses.
+    /// Missing responses are blocked. No provider runs and neither the
+    /// responses nor calculated caches are installed on this workbook.
+    pub fn evaluate_cell_with_language_stub(
+        &self,
+        sheet_index: usize,
+        addr: CellAddr,
+        responses: BTreeMap<crate::LanguageRequest, String>,
+    ) -> Result<CellValue> {
         self.ensure_sheet_index(sheet_index)?;
-        let clean = self.calc.is_clean();
+        let clean = responses.is_empty() && self.calc.is_clean();
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
                 if !cell.value.is_empty() {
@@ -1817,6 +1829,7 @@ impl Workbook {
             return Ok(CellValue::Empty);
         }
         let mut clone = self.clone_without_undo();
+        clone.calc.language_stub = responses;
         recalc::recalculate(&mut clone, RecalcMode::Full)?;
         if let Some(ghost) = clone.calc.spill.ghost_values.get(&(sheet_index, addr)) {
             return Ok(ghost.clone());

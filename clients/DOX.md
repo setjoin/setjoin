@@ -189,6 +189,10 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 
 [`offline-core::restore`](rust/offline-core/src/restore.rs) checks explicit approval against the scoped object, target path, source version and SHA-256, head, restore epoch and live rights. Trash recovery keeps the head. History recovery appends a version. Both advance the epoch. The caller must persist it with the object and retain each delete’s original epoch and head across reconnects. [Local tests](rust/offline-core/tests/f06_restore.rs) cover the pure transitions and typed refusals. Server wiring and real two-device sync parity remain pending.
 
+##### F03 Drive conflict preservation (#1116)
+
+[`offline-core::conflict`](rust/offline-core/src/conflict.rs) compares base, local and remote snapshots by account, space and object ID. Pin both versions and persist `Pending` before exclusive copy creation. On recovery, check the copy ID and destination. Verify the copy and both heads at confirmation, then persist `Committed` before dispatching a conditional version append keyed by conflict ID. [Recovery tests](rust/offline-core/tests/f03_conflict.rs) exercise the pure model. Storage integration, server wiring and real two-Windows-device sync parity (F07 #1150) remain pending.
+
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
 The local browser callback shows an English completion document on
@@ -258,5 +262,5 @@ Folded the eng-review **electron-native security-hardening** dimension into the 
 ## Child DOX Index
 
 - `rust/capability-session/` — one pure Rust guard/offline session authority: lock generation, secure KV, profile normalization, store lifecycle, wipe, and verified attachment caching. No MAM lifecycle, shell UI, OS capability, or bridge IDL ownership.
-- `rust/offline-core/` — app-agnostic SQLCipher store engine + generic sync primitives. Schema-agnostic: each app brings its own TS schema + sync engine; offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. No mail/protocol logic. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
+- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives, [F03 conflict preservation](#f03-drive-conflict-preservation-1116), and [F06 restore recovery](#drive-restore-recovery-f06-1117). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 - `rust/setjoin-agent/` — cross-platform Agent Access Door CLI (`login`, `<domain> <cmd> --json`, `action-status`, `mcp-stdio`, `skill`) and bundled `< 500`-line `SKILL.md` + 1-level `references/`. See [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md).
