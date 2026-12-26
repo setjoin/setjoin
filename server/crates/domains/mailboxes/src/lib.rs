@@ -26,6 +26,7 @@ pub mod mailboxes;
 pub mod migration;
 pub mod migration_batch_scheduler;
 pub mod migration_shadow;
+pub mod move_throttle_budget;
 pub mod oab_v4;
 pub mod oof_engine;
 pub mod permission_migrator;
