@@ -22,7 +22,7 @@ pub struct ByteQuota {
 }
 
 impl ByteQuota {
-    fn headroom(self) -> Result<u64, BlobError> {
+    fn headroom(self, exceeded: BlobError) -> Result<u64, BlobError> {
         if self.limit_bytes == 0 {
             return Err(BlobError::InvalidPolicy);
         }
@@ -30,9 +30,7 @@ impl ByteQuota {
             .used_bytes
             .checked_add(self.reserved_bytes)
             .ok_or(BlobError::Overflow)?;
-        self.limit_bytes
-            .checked_sub(committed)
-            .ok_or(BlobError::InvalidPolicy)
+        self.limit_bytes.checked_sub(committed).ok_or(exceeded)
     }
 }
 
@@ -102,8 +100,8 @@ pub fn check_blob_upload(
     if !(1..=MAX_OBJECT_BYTES).contains(&policy.max_blob_bytes) {
         return Err(BlobError::InvalidPolicy);
     }
-    let tenant = policy.tenant.headroom()?;
-    let repo = policy.repo.headroom()?;
+    let tenant = policy.tenant.headroom(BlobError::TenantQuotaExceeded)?;
+    let repo = policy.repo.headroom(BlobError::RepoQuotaExceeded)?;
     let width = match policy.format {
         ObjectFormat::Sha1 => 40,
         ObjectFormat::Sha256 => 64,
@@ -293,10 +291,34 @@ mod tests {
         limits.repo.limit_bytes = 149;
         assert_eq!(
             check_blob_upload(limits, file),
-            Err(BlobError::InvalidPolicy)
+            Err(BlobError::RepoQuotaExceeded)
         );
         limits.repo.used_bytes = u64::MAX;
         assert_eq!(check_blob_upload(limits, file), Err(BlobError::Overflow));
+    }
+
+    #[test]
+    fn even_empty_uploads_require_both_snapshots_within_quota() {
+        let mut limits = policy();
+        let empty = upload(b"");
+        limits.tenant.limit_bytes = 0;
+        assert_eq!(
+            check_blob_upload(limits, empty),
+            Err(BlobError::InvalidPolicy)
+        );
+        limits.tenant.limit_bytes = 149;
+        assert_eq!(
+            check_blob_upload(limits, empty),
+            Err(BlobError::TenantQuotaExceeded)
+        );
+        limits.tenant.limit_bytes = 150;
+        limits.repo.limit_bytes = 149;
+        assert_eq!(
+            check_blob_upload(limits, empty),
+            Err(BlobError::RepoQuotaExceeded)
+        );
+        limits.repo.limit_bytes = 150;
+        assert!(check_blob_upload(limits, empty).is_ok());
     }
 
     #[test]

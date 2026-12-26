@@ -155,12 +155,16 @@ impl WaitingRoomCapGuard {
 
     // Require a clock usable for both deadlines, even on reads. Otherwise a
     // bad timestamp could drain every queue and pin the tenant clock forever.
-    fn advance(&mut self, now_ms: i64) -> Result<(i64, i64), Denial> {
+    fn deadlines(&self, now_ms: i64) -> Result<(i64, i64), Denial> {
         if now_ms < 0 || now_ms < self.last_ms {
             return Err(Denial::InvalidTime);
         }
         let expires_at_ms = deadline(now_ms, KNOCK_TTL)?;
         let charge_until = deadline(now_ms, RATE_WINDOW)?;
+        Ok((expires_at_ms, charge_until))
+    }
+
+    fn advance(&mut self, now_ms: i64) {
         if now_ms > self.last_ms {
             self.last_ms = now_ms;
             self.recent.retain(|c| now_ms < c.expires_at_ms);
@@ -168,7 +172,6 @@ impl WaitingRoomCapGuard {
                 room.pending.retain(|p| now_ms < p.expires_at_ms);
             }
         }
-        Ok((expires_at_ms, charge_until))
     }
 
     /// Charge only successful enqueues. Decisions and revocations never refund
@@ -180,7 +183,8 @@ impl WaitingRoomCapGuard {
         now_ms: i64,
     ) -> Result<KnockId, Denial> {
         self.room(scope)?.check(identity)?;
-        let (expires_at_ms, charge_until) = self.advance(now_ms)?;
+        let (expires_at_ms, charge_until) = self.deadlines(now_ms)?;
+        self.advance(now_ms);
         let total = self.rooms.values().flat_map(|r| &r.pending).count();
         let room = self
             .rooms
@@ -221,10 +225,9 @@ impl WaitingRoomCapGuard {
         actor: Moderator,
         now_ms: i64,
     ) -> Result<&mut Room, Denial> {
-        if actor.scope != scope {
+        if scope.tenant != self.tenant || actor.scope != scope {
             return Err(Denial::InvalidScope);
         }
-        let room = self.room(scope)?;
         if !actor.active
             || !matches!(actor.identity, Identity::User(_))
             || actor.membership != Membership::TenantMember
@@ -232,8 +235,9 @@ impl WaitingRoomCapGuard {
         {
             return Err(Denial::Forbidden);
         }
-        room.check(actor.identity)?;
-        self.advance(now_ms)?;
+        self.deadlines(now_ms)?;
+        self.room(scope)?.check(actor.identity)?;
+        self.advance(now_ms);
         self.room(scope)
     }
 
@@ -421,17 +425,24 @@ mod tests {
                     ..actor
                 },
             ] {
-                assert_eq!(
-                    guard.pending(room, invalid, 1).err(),
-                    Some(Denial::Forbidden)
-                );
+                for (target, denial) in [
+                    (room, Denial::Forbidden),
+                    (scope(1, 2), Denial::Forbidden),
+                    (scope(2, 1), Denial::InvalidScope),
+                ] {
+                    let actor = Moderator {
+                        scope: target,
+                        ..invalid
+                    };
+                    assert_eq!(guard.pending(target, actor, 1).err(), Some(denial));
+                    assert_eq!(guard.admit_all(target, actor, 1), Err(denial));
+                }
                 for decision in [Decision::Admit, Decision::Deny] {
                     assert_eq!(
                         guard.decide(invalid, &id, decision, 1).err(),
                         Some(Denial::Forbidden)
                     );
                 }
-                assert_eq!(guard.admit_all(room, invalid, 1), Err(Denial::Forbidden));
             }
             assert!(matches!(
                 guard.decide(actor, &id, Decision::Deny, 0)?,
@@ -552,7 +563,12 @@ mod tests {
         guard.open(room, 2)?;
         let actor = host(room);
         let id = guard.knock(room, guest(1), 10)?;
+        let missing = scope(1, 2);
         for invalid in [i64::MIN, -1, 9, i64::MAX - 60_000, i64::MAX] {
+            assert_eq!(
+                guard.pending(missing, host(missing), invalid).err(),
+                Some(Denial::InvalidTime)
+            );
             assert_eq!(
                 guard.knock(room, guest(2), invalid).err(),
                 Some(Denial::InvalidTime)

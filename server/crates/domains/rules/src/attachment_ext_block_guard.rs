@@ -127,6 +127,12 @@ enum Extension {
     Archive,
 }
 
+fn is_tar_compression(ext: &str) -> bool {
+    ["gz", "bz2", "xz", "zst"]
+        .iter()
+        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+}
+
 // Only explicitly supported suffixes pass. These lists distinguish common
 // active types from other unsupported extensions for content-free diagnostics.
 fn classify(ext: &str) -> Result<Extension, Error> {
@@ -156,16 +162,14 @@ fn classify(ext: &str) -> Result<Extension, Error> {
         "sldm", "vsdm", "vssm", "vstm", "doc", "dot", "xls", "xlt", "xla", "ppt", "pot", "pps",
         "ppa", "mdb", "mde", "accdb", "accde", "accdr", "accdt", "xlw",
     ];
-    const ARCHIVES: &[&str] = &[
-        "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab",
-    ];
+    const ARCHIVES: &[&str] = &["zip", "7z", "rar", "tar", "tgz", "cab"];
     const FILES: &[&str] = &[
         "pdf", "txt", "csv", "png", "jpg", "jpeg", "gif", "webp", "docx", "xlsx", "pptx",
     ];
     let matches = |suffix: &&str| ext.eq_ignore_ascii_case(suffix);
     if FILES.iter().any(matches) {
         Ok(Extension::File)
-    } else if ARCHIVES.iter().any(matches) {
+    } else if ARCHIVES.iter().any(matches) || is_tar_compression(ext) {
         Ok(Extension::Archive)
     } else if [EXECUTABLE, SCRIPTS, SHELL, HANDLERS]
         .into_iter()
@@ -188,6 +192,11 @@ fn check_filename(name: &str) -> Result<Extension, Error> {
     if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return Err(Error::InvalidFilename);
     }
+    // Treat only a terminal .tar.<compression> as one archive suffix.
+    let stem = match stem.rsplit_once('.') {
+        Some((base, tar)) if tar.eq_ignore_ascii_case("tar") && is_tar_compression(ext) => base,
+        _ => stem,
+    };
     // Permit numeric versions (report.v2.1), but never assume an unknown
     // intermediate suffix is harmless just because the last one is allowed.
     for (index, part) in stem.split('.').enumerate() {
@@ -317,9 +326,40 @@ mod tests {
     }
 
     #[test]
+    fn compressed_tar_requires_a_terminal_pair_and_inspected_members() {
+        let members = [file("notes.txt")];
+        for filename in [
+            "a.tar.gz",
+            "a.tar.bz2",
+            "a.tar.xz",
+            "a.tar.zst",
+            "a.v2.TaR.GZ",
+        ] {
+            let tar = Attachment {
+                filename,
+                ..archive(&members, false)
+            };
+            assert_eq!(check(&[tar]), Ok(()));
+            assert_eq!(check(&[file(filename)]), Err(Error::ArchiveMismatch));
+        }
+        let blocked = [file("payload.exe")];
+        let tar = Attachment {
+            filename: "a.tar.gz",
+            ..archive(&blocked, false)
+        };
+        assert_eq!(check(&[tar]), Err(Error::Executable));
+    }
+
+    #[test]
     fn checks_every_suffix_in_both_directions() {
         for name in [
             "invoice.pdf.exe",
+            "a.tar.gz.exe",
+            "a.pdf.tar.gz",
+            "a.tar.tar.gz",
+            "a.tar.v2.gz",
+            "a.tar.zip",
+            "a.zip.gz",
             "invoice.unknown.pdf",
             "letter.eXe.pdf",
             "x.docx.v2.scr",
