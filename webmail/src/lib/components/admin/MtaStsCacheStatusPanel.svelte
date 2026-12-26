@@ -12,16 +12,17 @@
 		blockedDowngrades: number;
 	}
 
+	const en = {
+		title: 'MTA-STS policy cache', domain: 'Domain', mode: 'Policy mode', ttl: 'Time left (TTL)',
+		blocked: 'Blocked downgrades', expired: 'Expired', days: 'd', count: 'Cached domains',
+		region: 'Cached domains',
+		warning: 'TLS downgrade attempts were blocked. Review the affected domains below.',
+		unavailable: 'Policy cache unavailable.', empty: 'No cached policies.',
+		refresh: 'Refresh status', pending: 'Refreshing cache status…',
+		failed: 'Could not refresh the status. Please try again.'
+	};
 	const messages = {
-		en: {
-			title: 'MTA-STS policy cache', domain: 'Domain', mode: 'Policy mode', ttl: 'Time left (TTL)',
-			blocked: 'Blocked downgrades', expired: 'Expired', days: 'd', count: 'Cached domains',
-			region: 'Cached domains',
-			warning: 'TLS downgrade attempts were blocked. Review the affected domains below.',
-			unavailable: 'Policy cache unavailable.', empty: 'No cached policies.',
-			refresh: 'Refresh status', pending: 'Refreshing cache status…',
-			failed: 'Could not refresh the status. Please try again.'
-		},
+		en,
 		zh: {
 			title: 'MTA-STS 策略缓存', domain: '域名', mode: '策略模式', ttl: '剩余时间（TTL）',
 			blocked: '已阻止的降级次数', expired: '已过期', days: '天', count: '已缓存的域名数',
@@ -39,7 +40,7 @@
 			refresh: 'Status aktualisieren', pending: 'Der Cache-Status wird aktualisiert…',
 			failed: 'Der Status konnte nicht aktualisiert werden. Versuchen Sie es erneut.'
 		}
-	} satisfies Record<Locale, Record<string, string>>;
+	} satisfies Record<Locale, typeof en>;
 
 	function inspect(entries: readonly MtaStsCacheEntry[] | null) {
 		if (!Array.isArray(entries) || entries.length > 1000) return null;
