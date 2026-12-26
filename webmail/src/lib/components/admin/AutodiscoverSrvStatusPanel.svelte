@@ -32,12 +32,12 @@
 		},
 		zh: {
 			title: 'Autodiscover SRV 记录', unavailable: '暂时无法获取 DNS 状态。',
-			invalid: 'SRV 数据无效。请您检查 DNS 记录和已固定的终结点。',
-			empty: '未找到 Autodiscover SRV 记录。', list: '按连接顺序排列的终结点',
+			invalid: 'SRV 数据无效。请您检查 DNS 记录和已固定的端点。',
+			empty: '未找到 Autodiscover SRV 记录。', list: '按连接顺序排列的端点',
 			priority: '优先级', weight: '权重', validated: 'DNS 验证通过',
 			pending: '等待 DNS 验证', failed: 'DNS 验证失败',
-			blocked: '所有终结点均通过 DNS 验证后，您才能更改固定设置。',
-			pin: '固定终结点', unpin: '取消固定', pinned: '已固定',
+			blocked: '所有端点均通过 DNS 验证后，您才能更改固定设置。',
+			pin: '固定端点', unpin: '取消固定', pinned: '已固定',
 			saving: '正在更新固定设置…', sent: '已提交更改请求。请您刷新状态以确认。',
 			error: '无法确认更改。请您刷新状态后再试。'
 		},
@@ -125,16 +125,21 @@
 	let panel: HTMLElement;
 	let heading: HTMLHeadingElement;
 	let operation = $state.raw<{ source: NonNullable<typeof view>; result: 'saving' | 'sent' | 'error' }>();
-	// A poll for the same domain cannot release an in-flight write.
-	const result = $derived(operation && (operation.source === view
-		|| (operation.result === 'saving' && operation.source.domain === view?.domain))
-		? operation.result : undefined);
+	const result = $derived(operation?.result);
 	const disabled = $derived(busy !== false || blocked || !!result);
 	const rows = $derived(view?.rows.map(row => {
 		const pinned = view?.pinned === row.target;
 		const change = pinned ? onUnpin : onPin;
 		return { ...row, pinned, change, key: (pinned ? 'unpin:' : 'pin:') + row.target };
 	}) ?? []);
+
+	// Only a snapshot received after settlement can confirm a same-domain write.
+	$effect.pre(() => {
+		if (operation && operation.source !== view
+			&& (operation.result !== 'saving' || operation.source.domain !== view?.domain)) {
+			operation = undefined;
+		}
+	});
 
 	$effect.pre(() => {
 		const enabled = disabled ? [] : rows.filter(row => typeof row.change === 'function');
@@ -149,25 +154,29 @@
 		if (!view || disabled || !rows.includes(row) || typeof row.change !== 'function') return;
 		const current = { source: view, result: 'saving' } as const;
 		operation = current;
+		let outcome: 'sent' | 'error';
 		try {
 			await row.change(row.target);
-			if (operation === current) operation = { ...current, result: 'sent' };
+			outcome = 'sent';
 		} catch {
-			if (operation === current) operation = { ...current, result: 'error' };
+			outcome = 'error';
+		}
+		if (operation === current && view?.domain === current.source.domain) {
+			operation = { source: view, result: outcome };
 		}
 	}
 </script>
 
-<section class="srv-panel" bind:this={panel} aria-labelledby="{uid}-title">
+<section class="srv-panel" lang={$locale} bind:this={panel} aria-labelledby="{uid}-title">
 	<h2 id="{uid}-title" bind:this={heading} tabindex="-1">{copy.title}</h2>
 	{#if !view}
 		<p role="alert">{status == null ? copy.unavailable : copy.invalid}</p>
 	{:else}
 		<code><bdi dir="auto">{prefix}{view.domain}</bdi></code>
-		{#if !rows.length}
-			<p role="status">{copy.empty}</p>
-		{:else}
-			<p id="{uid}-status" role="status">{result ? copy[result] : blocked ? copy.blocked : ''}</p>
+		<p id="{uid}-status" role="status">
+			{#if result}{copy[result]}{:else if !rows.length}{copy.empty}{:else if blocked}{copy.blocked}{/if}
+		</p>
+		{#if rows.length}
 			<ol aria-label={copy.list}>
 				{#each rows as row, index (row.target)}
 					<li>
@@ -248,6 +257,7 @@
 	.srv-panel :global(button) {
 		min-height: var(--control-height);
 		height: auto;
+		padding-block: var(--space-1);
 		white-space: normal;
 		max-width: 100%;
 	}
@@ -269,9 +279,10 @@
 	@media (forced-colors: active) {
 		.srv-panel, li, .srv-panel :global(button) { border-color: ButtonBorder; box-shadow: none; }
 		.srv-state { border: 1px solid CanvasText; color: CanvasText; }
+		.srv-state::before { border: 1px solid CanvasText; }
 		.srv-panel :global(button:disabled) { border-color: GrayText; color: GrayText; opacity: 1; }
 		h2:focus, .srv-panel :global(button:focus-visible) {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

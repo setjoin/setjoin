@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
+import panelSource from './MdmDeviceCompliancePanel.svelte?raw';
 import Panel, { type MdmDeviceCompliance } from './MdmDeviceCompliancePanel.svelte';
 
 const device: MdmDeviceCompliance = {
@@ -25,6 +26,26 @@ afterEach(() => {
 });
 
 describe('Mobile device compliance', () => {
+	it('keeps wrapped actions padded and preserves focus and status dots in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const button = rules.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.mdm-actions :global(button.sj-btn)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		const forced = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const styles = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		expect(styles.find(rule => rule.selectorText === '.mdm-posture::before')?.style.border)
+			.toBe('1px solid canvastext');
+		for (const selector of ['h2:focus', '.mdm-actions :global(button.sj-btn:focus-visible)']) {
+			const focus = styles.find(rule => rule.selectorText.split(', ').includes(selector));
+			expect(focus?.style).toMatchObject({ outline: 'var(--space-0-5) solid Highlight', boxShadow: 'none' });
+		}
+	});
+
 	it('shows the reported posture and each security check without requiring an action', async () => {
 		const { rerender } = render(Panel, { props: { device } });
 		expect(screen.getByRole('region', { name: 'Mobile device compliance' })).toBeVisible();
@@ -133,6 +154,21 @@ describe('Mobile device compliance', () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
+	it('rearms the last millisecond when the clock has not advanced', async () => {
+		vi.useFakeTimers();
+		const start = Date.now();
+		const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+		render(Panel, { props: { device: grace(1) } });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(screen.getByRole('timer')).toHaveTextContent('1 sec');
+		expect(vi.getTimerCount()).toBe(1);
+		clock.mockReturnValue(start + 1);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(screen.queryByRole('timer')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Grace period expired');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('counts down to the exact deadline without live announcements on every tick', async () => {
 		vi.useFakeTimers();
 		const onRefresh = vi.fn();
@@ -197,6 +233,19 @@ describe('Mobile device compliance', () => {
 		expect(onRefresh).toHaveBeenCalledTimes(1);
 	});
 
+	it('restores focus before removing a refresh callback replaced by a truthy non-function', async () => {
+		const { rerender } = render(Panel, { props: { device, onRefresh: vi.fn() } });
+		const button = screen.getByRole('button');
+		const heading = screen.getByRole('heading');
+		let connectedAtFocus = false;
+		heading.addEventListener('focus', () => { connectedAtFocus = button.isConnected; }, { once: true });
+		button.focus();
+		await rerender({ onRefresh: true as unknown as (id: number) => void });
+		expect(connectedAtFocus).toBe(true);
+		expect(heading).toHaveFocus();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
 	it('returns focus when the action disappears without taking focus from another panel', async () => {
 		const { rerender } = render(Panel, { props: { device, onRefresh: vi.fn() } });
 		const heading = screen.getByRole('heading');
@@ -216,10 +265,13 @@ describe('Mobile device compliance', () => {
 	it('switches the labels, timer units and formal expiry message in place', async () => {
 		vi.useFakeTimers();
 		const { rerender } = render(Panel, { props: { device: grace(2000), onRefresh: vi.fn() } });
+		const region = screen.getByRole('region');
+		expect(region).toHaveAttribute('lang', 'en');
 		const button = screen.getByRole('button');
 		button.focus();
 		setLocale('de');
 		await tick();
+		expect(region).toHaveAttribute('lang', 'de');
 		expect(button).toHaveFocus();
 		expect(button).toHaveAccessibleName('Status aktualisieren');
 		expect(screen.getByRole('timer')).toHaveTextContent('2 Sek.');
@@ -228,6 +280,7 @@ describe('Mobile device compliance', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Prüfen Sie');
 		setLocale('zh');
 		await tick();
+		expect(region).toHaveAttribute('lang', 'zh');
 		expect(screen.getByRole('status')).toHaveTextContent('请您');
 		expect(button).toHaveAccessibleName('刷新状态');
 		expect(valueOf('设备加密')).toHaveTextContent('已启用');

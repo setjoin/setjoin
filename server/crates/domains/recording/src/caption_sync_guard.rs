@@ -114,7 +114,12 @@ pub fn build_webvtt(
         remaining = remaining
             .checked_sub(cue.text.len())
             .ok_or(CaptionError::TrackTooLarge)?;
-        if !cue.text.chars().any(|c| !strip(c) && !c.is_whitespace()) {
+        // Joiners can shape visible text but cannot supply speech on their own.
+        if !cue
+            .text
+            .chars()
+            .any(|c| !strip(c) && !c.is_whitespace() && !matches!(c, '\u{200c}' | '\u{200d}'))
+        {
             return Err(CaptionError::InvalidText { index });
         }
 
@@ -129,7 +134,7 @@ pub fn build_webvtt(
 
 fn strip(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+        || matches!(c, '\u{00ad}' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
             | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
 
@@ -358,6 +363,25 @@ mod tests {
             "WEBVTT\n\n00:00:00.000 --> 00:00:00.001\n\
              字幕 &lt;v A&gt; &amp;lrm; STYLE NOTE 00:00.000 --&gt; 00:01.000\n\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn strips_soft_hyphens_but_preserves_joiners_in_visible_text() -> Result<(), CaptionError> {
+        for text in [
+            "\u{00ad}",
+            "\u{200c}",
+            "\u{200d}",
+            " \u{200d}\u{00ad}\u{200c} ",
+        ] {
+            assert_eq!(
+                build_webvtt(0..1000, &[cue(0, 1000, text)], &[], 0),
+                Err(CaptionError::InvalidText { index: 0 })
+            );
+        }
+        let text = "co\u{00ad}operate می\u{200c}روم 👩\u{200d}💻";
+        let track = build_webvtt(0..1000, &[cue(0, 1000, text)], &[], 0)?;
+        assert!(track.ends_with("cooperate می\u{200c}روم 👩\u{200d}💻\n\n"));
         Ok(())
     }
 
