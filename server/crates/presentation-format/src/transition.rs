@@ -16,8 +16,9 @@ use roxmltree::Node;
 use crate::model::{ro, ReadOnlyCode, ReadOnlyReason};
 use crate::ooxml::{
     element_children, element_label, has_non_whitespace_text, is_el, parse_xml, splice,
-    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, PM_NS, R_NS,
+    xml_escape_attr, xml_valid_text, MC_NS, P14_NS, P15_NS, PM_NS, R_NS,
 };
+use crate::spatial::{SpatialTransition, TransitionCapability};
 
 /// Upper bound on explicit transition duration (`p14:dur`, milliseconds).
 pub const MAX_TRANSITION_DURATION_MS: u32 = 600_000;
@@ -25,6 +26,7 @@ pub const MAX_TRANSITION_DURATION_MS: u32 = 600_000;
 pub const MAX_ADVANCE_AFTER_MS: u32 = 86_400_000;
 /// Default PowerPoint wheel spoke count when `spokes` is omitted.
 pub const DEFAULT_WHEEL_SPOKES: u8 = 4;
+const MAX_SOUND_ATTR_BYTES: usize = 4096;
 
 /// Validation or XML error when authoring or splicing a slide transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -370,6 +372,7 @@ pub enum TransitionEffect {
     Wheel {
         spokes: u8,
     },
+    Spatial(SpatialTransition),
     Unknown {
         raw_xml: String,
         namespace_hints: Vec<String>,
@@ -399,6 +402,7 @@ impl TransitionEffect {
             Self::Diamond => "diamond",
             Self::Plus => "plus",
             Self::Wheel { .. } => "wheel",
+            Self::Spatial(effect) => effect.label(),
             Self::Unknown { .. } => "unknown",
         }
     }
@@ -407,8 +411,27 @@ impl TransitionEffect {
         matches!(self, Self::Unknown { .. })
     }
 
-    pub(crate) const fn uses_p14(&self) -> bool {
-        matches!(self, Self::Reveal { .. })
+    pub const fn required_capability(&self) -> TransitionCapability {
+        match self {
+            Self::Spatial(effect) if effect.fixed_background() => {
+                TransitionCapability::DynamicContent
+            }
+            Self::Spatial(_) => TransitionCapability::Perspective3d,
+            Self::Unknown { .. } => TransitionCapability::Unsupported,
+            _ => TransitionCapability::Basic,
+        }
+    }
+
+    fn extension(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Spatial(SpatialTransition::Preset { .. }) => Some(("p15", P15_NS)),
+            Self::Reveal { .. } | Self::Spatial(_) => Some(("p14", P14_NS)),
+            _ => None,
+        }
+    }
+
+    fn fallback_through_black(&self) -> bool {
+        matches!(self, Self::Reveal { thru_blk: true, .. })
     }
 }
 
@@ -659,6 +682,11 @@ impl SoundAction {
         match self {
             Self::None | Self::StopPreviousSound => Ok(()),
             Self::StartSound { rel_id, name, .. } => {
+                if rel_id.len() > MAX_SOUND_ATTR_BYTES {
+                    return Err(TransitionError::InvalidSoundRelId(
+                        "exceeds 4096 bytes".to_owned(),
+                    ));
+                }
                 if rel_id.trim().is_empty() {
                     return Err(TransitionError::EmptySoundRelId);
                 }
@@ -668,6 +696,11 @@ impl SoundAction {
                     ));
                 }
                 if let Some(name) = name {
+                    if name.len() > MAX_SOUND_ATTR_BYTES {
+                        return Err(TransitionError::InvalidSoundName(
+                            "exceeds 4096 bytes".to_owned(),
+                        ));
+                    }
                     if !xml_valid_text(name) {
                         return Err(TransitionError::InvalidSoundName(
                             "contains characters XML 1.0 cannot represent".to_owned(),
@@ -802,29 +835,25 @@ impl SlideTransition {
     /// ever lost or rewritten to `fade`.
     pub fn to_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        self.to_xml_with_namespaces(false, false)
+        self.to_xml_with_namespaces(false, false, false)
     }
 
-    /// Serialize `p14`-dependent transitions (such as [`TransitionEffect::Reveal`])
-    /// wrapped in `<mc:AlternateContent>` with a `<mc:Choice Requires="p14">`
-    /// branch carrying the exact transition and a `<mc:Fallback>` branch using
+    /// Serialize extension transitions wrapped in `mc:AlternateContent`
+    /// with a `mc:Choice` requiring the owning p14 or p15 namespace.
+    /// The choice carries the exact transition and the compatibility fallback uses
     /// `<p:fade/>` (preserving `thruBlk`, speed, advance settings and sound).
     ///
-    /// Non-`p14` transitions and [`TransitionEffect::Unknown`] return the same
+    /// Standard transitions and [`TransitionEffect::Unknown`] return the same
     /// output as [`Self::to_xml`].
     pub fn to_alternate_content_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        if !self.effect.uses_p14() {
-            return self.to_xml_with_namespaces(false, false);
-        }
-        let choice_xml = self.to_xml_with_namespaces(true, false)?;
-        let fallback_thru_blk = match self.effect {
-            TransitionEffect::Reveal { thru_blk, .. } => thru_blk,
-            _ => false,
+        let Some((prefix, uri)) = self.effect.extension() else {
+            return self.to_xml_with_namespaces(false, false, false);
         };
+        let choice_xml = self.to_xml_with_namespaces(prefix == "p14", prefix == "p15", false)?;
         let fallback = SlideTransition {
             effect: TransitionEffect::Fade {
-                thru_blk: fallback_thru_blk,
+                thru_blk: self.effect.fallback_through_black(),
             },
             speed: self.speed,
             duration_ms: None,
@@ -832,25 +861,37 @@ impl SlideTransition {
             advance_on_click: self.advance_on_click,
             advance_after_ms: self.advance_after_ms,
         };
-        let fallback_xml = fallback.to_xml_with_namespaces(false, false)?;
+        let fallback_xml = fallback.to_xml_with_namespaces(false, false, false)?;
+        // A slide can use a default or alternate PresentationML prefix.
+        // Make newly authored spatial wrappers independent of that binding.
+        let pm = if matches!(self.effect, TransitionEffect::Spatial(_)) {
+            format!(" xmlns:p=\"{PM_NS}\"")
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"><mc:Choice xmlns:p14=\"{P14_NS}\" Requires=\"p14\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
+            "<mc:AlternateContent xmlns:mc=\"{MC_NS}\"{pm}><mc:Choice xmlns:{prefix}=\"{uri}\" Requires=\"{prefix}\">{choice_xml}</mc:Choice><mc:Fallback>{fallback_xml}</mc:Fallback></mc:AlternateContent>"
         ))
     }
 
-    pub(crate) fn to_xml_with_namespaces(
+    fn to_xml_with_namespaces(
         &self,
         slide_declares_p14: bool,
+        slide_declares_p15: bool,
         slide_declares_r: bool,
     ) -> Result<String, TransitionError> {
         if let TransitionEffect::Unknown { raw_xml, .. } = &self.effect {
             return Ok(raw_xml.clone());
         }
 
-        let needs_p14 = self.duration_ms.is_some() || self.effect.uses_p14();
+        let extension = self.effect.extension();
+        let needs_p14 = self.duration_ms.is_some() || matches!(extension, Some(("p14", _)));
         let needs_r = matches!(self.sound, SoundAction::StartSound { .. });
 
         let mut attrs = String::new();
+        if matches!(extension, Some(("p15", _))) && !slide_declares_p15 {
+            attrs.push_str(&format!(" xmlns:p15=\"{P15_NS}\""));
+        }
         if needs_p14 && !slide_declares_p14 {
             attrs.push_str(&format!(" xmlns:p14=\"{P14_NS}\""));
         }
@@ -871,6 +912,7 @@ impl SlideTransition {
         let mut children = String::new();
         match &self.effect {
             TransitionEffect::None => {}
+            TransitionEffect::Spatial(effect) => children.push_str(&effect.xml()),
             TransitionEffect::Fade { thru_blk } => {
                 if *thru_blk {
                     children.push_str("<p:fade thruBlk=\"1\"/>");
@@ -971,7 +1013,7 @@ impl SlideTransition {
     }
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool(raw: &str) -> Option<bool> {
     match raw {
         "1" | "true" | "on" => Some(true),
         "0" | "false" | "off" => Some(false),
@@ -985,25 +1027,33 @@ fn collect_namespace_hints(node: Node<'_, '_>) -> Vec<String> {
         if desc.is_element() {
             if let Some(ns) = desc.tag_name().namespace() {
                 if ns != PM_NS {
-                    hints.insert(ns.to_owned());
+                    hints.insert(ns);
                 }
             }
             for attr in desc.attributes() {
                 if let Some(ns) = attr.namespace() {
                     if ns != "http://www.w3.org/2000/xmlns/" {
-                        hints.insert(ns.to_owned());
+                        hints.insert(ns);
                     }
                 }
             }
         }
     }
-    hints.into_iter().collect()
+    hints.into_iter().map(str::to_owned).collect()
 }
 
-fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> bool {
+pub(crate) fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> bool {
+    if node.attributes().len() > allowed.len() {
+        return false;
+    }
     for attr in node.attributes() {
-        if attr.name() == "xmlns" || attr.namespace() == Some("http://www.w3.org/2000/xmlns/") {
-            continue;
+        let limit = if matches!(attr.name(), "embed" | "name") {
+            MAX_SOUND_ATTR_BYTES
+        } else {
+            32
+        };
+        if attr.value().len() > limit {
+            return false;
         }
         let found = allowed
             .iter()
@@ -1181,6 +1231,7 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             };
             Some(TransitionEffect::Wheel { spokes })
         }
+        (P14_NS | P15_NS, _) => SpatialTransition::parse(node).map(TransitionEffect::Spatial),
         _ => None,
     }
 }
@@ -1442,7 +1493,7 @@ fn validate_alternate_content_branches<'a, 'input>(
     Ok(primary_transition)
 }
 
-fn try_parse_canonical_reveal_alternate_content(
+fn try_parse_canonical_alternate_content(
     node: Node<'_, '_>,
     xml: &str,
     part: &str,
@@ -1455,11 +1506,7 @@ fn try_parse_canonical_reveal_alternate_content(
         return None;
     }
     let (choice, fallback) = (kids[0], kids[1]);
-    if !is_el(choice, MC_NS, "Choice")
-        || !is_only_known_attrs(choice, &[("Requires", None)])
-        || choice.attribute("Requires") != Some("p14")
-        || choice.lookup_namespace_uri(Some("p14")) != Some(P14_NS)
-    {
+    if !is_el(choice, MC_NS, "Choice") || !is_only_known_attrs(choice, &[("Requires", None)]) {
         return None;
     }
     if !is_el(fallback, MC_NS, "Fallback") || !is_only_known_attrs(fallback, &[]) {
@@ -1469,15 +1516,18 @@ fn try_parse_canonical_reveal_alternate_content(
     let fallback_trans = element_children(fallback).first().copied()?;
 
     let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
-    let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {
+    let (prefix, uri) = parsed_choice.effect.extension()?;
+    if choice.attribute("Requires") != Some(prefix)
+        || choice.lookup_namespace_uri(Some(prefix)) != Some(uri)
+    {
         return None;
-    };
+    }
 
     let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
     let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
         return None;
     };
-    if fb_thru != thru_blk
+    if fb_thru != parsed_choice.effect.fallback_through_black()
         || parsed_fallback.speed != parsed_choice.speed
         || parsed_fallback.duration_ms.is_some()
         || parsed_fallback.advance_on_click != parsed_choice.advance_on_click
@@ -1495,12 +1545,9 @@ fn try_parse_canonical_reveal_alternate_content(
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
 ///
-/// When the block is a canonical `<mc:Choice Requires="p14">` wrapper around
-/// `<p14:reveal>` paired with a matching `<p:fade/>` fallback (matching
-/// `thruBlk`, speed, advance settings and sound, as emitted by
-/// [`SlideTransition::to_alternate_content_xml`]), parses it into the
-/// structured [`TransitionEffect::Reveal`] so direction and black-frame
-/// parameters remain editable and playable. All other `<mc:AlternateContent>`
+/// Recognize the canonical extension choice and matching compatibility fade
+/// emitted by [`SlideTransition::to_alternate_content_xml`].
+/// All other `<mc:AlternateContent>`
 /// blocks (including mismatched fallbacks or unknown effects) are preserved
 /// **verbatim** as [`TransitionEffect::Unknown`].
 pub(crate) fn parse_alternate_content_transition(
@@ -1510,8 +1557,8 @@ pub(crate) fn parse_alternate_content_transition(
 ) -> Result<SlideTransition, ReadOnlyReason> {
     let primary_transition = validate_alternate_content_branches(node, part)?;
 
-    if let Some(reveal) = try_parse_canonical_reveal_alternate_content(node, xml, part) {
-        return Ok(reveal);
+    if let Some(transition) = try_parse_canonical_alternate_content(node, xml, part) {
+        return Ok(transition);
     }
 
     let raw_xml = xml
@@ -1654,6 +1701,20 @@ pub(crate) fn splice_slide_transition(
     }
 
     let existing = find_transition_node(root);
+    let serialize = || {
+        if matches!(transition.effect, TransitionEffect::Spatial(_))
+            || (transition.effect.extension().is_some()
+                && existing.is_some_and(|node| is_el(node, MC_NS, "AlternateContent")))
+        {
+            transition.to_alternate_content_xml()
+        } else {
+            transition.to_xml_with_namespaces(
+                root_declares_ns(root, "p14", P14_NS),
+                root_declares_ns(root, "p15", P15_NS),
+                root_declares_ns(root, "r", R_NS),
+            )
+        }
+    };
     if let Some(node) = existing {
         let existing_raw = xml.get(node.range()).ok_or_else(|| {
             TransitionError::InvalidUnknownXml("existing transition range vanished".to_owned())
@@ -1693,14 +1754,7 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = if is_el(node, MC_NS, "AlternateContent") && transition.effect.uses_p14() {
-            transition.to_alternate_content_xml()?
-        } else {
-            transition.to_xml_with_namespaces(
-                root_declares_ns(root, "p14", P14_NS),
-                root_declares_ns(root, "r", R_NS),
-            )?
-        };
+        let markup = serialize()?;
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }
@@ -1709,10 +1763,7 @@ pub(crate) fn splice_slide_transition(
         });
     }
 
-    let markup = transition.to_xml_with_namespaces(
-        root_declares_ns(root, "p14", P14_NS),
-        root_declares_ns(root, "r", R_NS),
-    )?;
+    let markup = serialize()?;
     let root_slice = xml
         .get(root.range())
         .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld range vanished".to_owned()))?;

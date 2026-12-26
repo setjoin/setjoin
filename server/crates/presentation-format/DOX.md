@@ -15,10 +15,11 @@ layout diagnostics and `reapply_layout` package round-trip, the D03 (#1033)
 object model slice, the D04 (#1034) pure slideshow controller and
 dual-screen privacy state machine, the D05 (#1104) slide transition,
 sound metadata, timing, unknown preservation and unified preview/playback
-timeline, and the D06 (#1141) basic/directional variant catalog
+timeline, the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
-compositing model (`src/transition_render.rs`) are implemented and tested
+compositing model (`src/transition_render.rs`), and the D08 (#1143) spatial
+transition catalog, preflight and CPU compositor are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -365,12 +366,72 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   Patterned/radial effects mark `uses_pattern_mask = true` and populate
   `pattern_param` (`TransitionPatternParam::Orientation`, `Corner`, or
   `WheelSpokes`) so distinct variants remain distinguishable without claiming
-  single-rect geometry; `Unknown` falls back safely to a neutral cross-fade
-  without touching stored OOXML.
+  single-rect geometry. The low-level D06 evaluator retains a neutral
+  cross-fade for `Unknown` diagnostics. The controller refuses unknown
+  transitions before preview or presentation.
 - **Unverified / out of scope (D06).** Visual parity against PowerPoint LTSC
   2024 rendered frames, exact motion easing/drift curves, multi-region mask
   geometry (blinds/checker/comb/strips/randomBar/dissolve), ±100 ms start-time
   accuracy and host UI wiring remain **未验 / UNVERIFIED**.
+
+### Dynamic content and 3D slide transitions (#1143)
+
+`spatial_transition_variant_catalog()` adds 78 entries alongside the D06
+catalog. Pass the selected `effect` to `SlideTransition::new` and the existing
+document edit APIs. The library uses these candidate mappings.
+
+| OOXML | Options | Capability | Count |
+| --- | --- | --- | ---: |
+| `p14:flip`, `p14:switch` | l, r | Perspective3d | 4 |
+| `p14:doors` | horz, vert | Perspective3d | 2 |
+| `p14:prism`, isContent=0 | Cube or Box (isInverted=1), l/r/u/d | Perspective3d | 8 |
+| `p14:prism`, isContent=1 | Rotate or Orbit (isInverted=1), l/r/u/d | DynamicContent | 8 |
+| `p14:pan` | l/r/u/d | DynamicContent | 4 |
+| `p14:ferris`, `p14:gallery`, `p14:conveyor` | l, r | DynamicContent | 6 |
+| `p14:window` | horz, vert | DynamicContent | 2 |
+| `p14:flythrough` | in/out × hasBounce | DynamicContent | 4 |
+| `p15:prstTrans` | fold, paper, pageCurlSingle, pageCurlDouble, origami, airplane, peelOff, drape, wind, prestige × invX × invY | Perspective3d | 40 |
+
+Direct elements and canonical `mc:AlternateContent` are readable. Spatial
+edits emit a locally bound choice requiring p14 or p15, with `p14:dur` on
+the choice transition when set. The compatibility fade follows D06 and
+preserves speed, advance settings and sound. The controller never plays
+that fallback. Unrecognized presets, extra attributes, mismatched branches
+and `p159:morph` remain verbatim `Unknown`. Structured transition option
+values are limited to 32 bytes and sound names and IDs to 4096 bytes each.
+
+`SlideshowController::new` defaults to basic effects. Use
+`with_transition_capabilities` to declare an available perspective/depth
+renderer, including any hardware it needs. DynamicContent additionally
+requires separate background and object surfaces. `preflight_transitions`
+checks every visible slide before fullscreen changes focus, audio or display
+state. `preview_transition` checks its target, including hidden slides.
+Missing support returns `SlideshowError::UnsupportedCapability` with the
+index, effect and requirement. Low-level timelines are pure clocks and
+perform no device detection.
+
+For a spatial `current_transition_frame()` or preview descriptor call
+`project_spatial(width, height)` and `SpatialFrame::render`. Supply clean
+audience surfaces for `outgoing_slide_id()` and `current_slide_id()` with
+opaque RGB backgrounds and straight-alpha RGBA objects already in paint
+order. The host supplies the starting surface for the first slide. Dynamic
+motion composites only objects over the stationary outgoing background until
+the exact incoming endpoint. Other effects move whole slides. At most two
+layers use 193 total quads, a 16 × 12 paper grid, bounded reciprocal depth
+from 2/3 to 2, and a canvas of at most 8192 per side and 4096 × 2160 total
+pixels. Each render resolves self-occlusion before source-over composition.
+No mesh, pixels, depth buffer or speaker notes enter the transition timeline.
+Active `seek_transition` stops sound and repositions the effect independently
+of the presenter clock. A jump starts with clean slide surfaces. Jumping to
+the same active slide cancels the effect. Completion, cancel and exit release
+the outgoing slide ID.
+
+`src/spatial_tests.rs` uses synthetic slides and surfaces. The preset names
+are an allowlist for the open string attribute `prst`. The native gallery
+inventory, preset and direction mappings, frame-by-frame visual and timing
+parity, and hardware acceleration still require isolated PowerPoint LTSC
+2024 comparison. UI integration and rasterizing slide objects into host
+surfaces remain outside this library.
 
 ## Verification
 
