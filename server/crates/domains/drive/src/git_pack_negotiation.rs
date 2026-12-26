@@ -173,7 +173,7 @@ fn parse_fetch(mut input: &[u8], shallow_advertised: bool) -> Result<FetchPlan, 
     let mut remaining = MAX_ARGUMENTS;
     loop {
         let data = match packet(&mut input)? {
-            PktLine::Flush if input.is_empty() && !plan.wants.is_empty() => return Ok(plan),
+            PktLine::Flush if input.is_empty() && !plan.wants.is_empty() => break,
             PktLine::Data(data) if !plan.done => data,
             _ => return Err(FetchError::InvalidRequest),
         };
@@ -200,6 +200,12 @@ fn parse_fetch(mut input: &[u8], shallow_advertised: bool) -> Result<FetchPlan, 
             }
         }
     }
+    // All packets have been charged. Keep the first occurrence per claim type.
+    for ids in [&mut plan.wants, &mut plan.haves, &mut plan.shallow] {
+        let mut seen = BTreeSet::new();
+        ids.retain(|&oid| seen.insert(oid));
+    }
+    Ok(plan)
 }
 
 fn parse_depth(value: &str) -> Result<usize, FetchError> {
@@ -484,6 +490,23 @@ mod tests {
         }
         f.heads.clear();
         assert_eq!(f.fetch(&[&want]), Err(FetchError::Denied));
+    }
+
+    #[test]
+    fn repeated_claims_keep_first_seen_order_per_kind() {
+        let first = Oid([2; 32]);
+        let second = Oid([1; 32]);
+        let mut request = HEADER.to_vec();
+        for verb in ["want", "have", "shallow"] {
+            for id in [first, second, first] {
+                packet_data(&mut request, &format!("{verb} {id}"));
+            }
+        }
+        request.extend_from_slice(b"0000");
+        let plan = parse_fetch(&request, true).unwrap();
+        assert_eq!(plan.wants, [first, second]);
+        assert_eq!(plan.haves, [first, second]);
+        assert_eq!(plan.shallow, [first, second]);
     }
 
     #[test]
