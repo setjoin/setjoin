@@ -27,8 +27,9 @@ describe('DriveGitTagGpgPanel', () => {
 		expect(container.querySelector('dl')).toBeNull();
 
 		await rerender({ report });
-		expect(status).toHaveTextContent('Release tags must be annotated and signed with GPG.');
-		expect(status).toHaveTextContent('Once published, release tags cannot be changed or deleted.');
+		expect(status.textContent?.trim()).toBe(
+			'Release tags must be annotated and signed with GPG. Once published, release tags cannot be changed or deleted.',
+		);
 		expect(status.querySelector('dl')).toBeNull();
 		expect(screen.getAllByRole('term').map(node => node.textContent)).toEqual([
 			'Locked release tags', 'Refusals due to expired signing keys', 'Refusals due to revoked signing keys',
@@ -102,21 +103,25 @@ describe('DriveGitTagGpgPanel', () => {
 		const { container } = render(DriveGitTagGpgPanel, { report, onRefresh });
 		const button = screen.getByRole('button');
 		const status = screen.getByRole('status');
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		button.focus();
 		await fireEvent.click(button);
 		expect(button).toHaveFocus();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
 		expect(status).toHaveTextContent('Refreshing policy');
 		expect(status).toHaveTextContent('must be annotated');
 		await fireEvent.click(button);
 		expect(onRefresh.mock.calls).toEqual([[]]);
 		pending.reject(new Error('private-diagnostic'));
 		await waitFor(() => expect(status).toHaveTextContent('Please try again.'));
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(container.innerHTML).not.toContain('private-');
 		await fireEvent.click(button);
 		await waitFor(() => expect(status).not.toHaveTextContent(/try again|Refreshing/));
 		expect(onRefresh).toHaveBeenCalledTimes(2);
 		expect(button).not.toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(button).toHaveFocus();
 	});
 
@@ -134,6 +139,7 @@ describe('DriveGitTagGpgPanel', () => {
 		await tick();
 		expect(status).toHaveTextContent('Refreshing policy');
 		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
 		await rerender({ report: { ...report, immutableReleaseTags: false } });
 		second.reject(new Error('stale'));
 		await expect(second.promise).rejects.toThrow('stale');
@@ -141,6 +147,7 @@ describe('DriveGitTagGpgPanel', () => {
 		expect(status).toHaveTextContent('not automatically locked');
 		expect(status).not.toHaveTextContent(/try again|Refreshing/);
 		expect(button).not.toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'false');
 	});
 
 	it('moves focus only when removing this panel’s focused button, including during refresh', async () => {
@@ -151,19 +158,27 @@ describe('DriveGitTagGpgPanel', () => {
 		const button = panel.getByRole('button');
 		const heading = panel.getByRole('heading');
 		expect(panel.getByRole('status').id).not.toBe(within(first.container).getByRole('status').id);
+		const connectedAtBlur: boolean[] = [];
+		button.addEventListener('blur', () => connectedAtBlur.push(button.isConnected));
 		button.focus();
 		await first.rerender({ onRefresh: undefined });
 		expect(button).toHaveFocus();
 		await fireEvent.click(button);
+		expect(connectedAtBlur).toEqual([]);
 		await second.rerender({ report: null });
+		expect(connectedAtBlur).toEqual([true]);
+		expect(button).not.toBeInTheDocument();
 		expect(heading).toHaveFocus();
 		await second.rerender({ report });
 		pending.reject(new Error('withdrawn'));
 		await expect(pending.promise).rejects.toThrow('withdrawn');
 		await tick();
 		expect(panel.getByRole('status')).not.toHaveTextContent(/try again|Refreshing/);
-		panel.getByRole('button').focus();
+		const replacement = panel.getByRole('button');
+		replacement.addEventListener('blur', () => connectedAtBlur.push(replacement.isConnected));
+		replacement.focus();
 		await second.rerender({ onRefresh: undefined });
+		expect(connectedAtBlur).toEqual([true, true]);
 		expect(heading).toHaveFocus();
 		expect(panel.queryByRole('button')).toBeNull();
 	});
@@ -177,6 +192,8 @@ describe('DriveGitTagGpgPanel', () => {
 		setLocale('zh');
 		await tick();
 		expect(screen.getByRole('region', { name: 'Git 发布标签策略' })).toHaveAttribute('lang', 'zh');
+		expect(screen.getByRole('status').textContent).toContain('附注标签。发布标签一经发布');
+		expect(screen.getByRole('status').textContent).not.toContain('。 ');
 		expect(screen.getByRole('status')).toHaveTextContent('请您重试');
 		expect(screen.getByText(/密钥过期/)).toBeVisible();
 		expect(screen.getByText(/密钥被吊销/)).toBeVisible();
@@ -184,6 +201,7 @@ describe('DriveGitTagGpgPanel', () => {
 		setLocale('de');
 		await tick();
 		expect(screen.getByRole('region', { name: 'Richtlinie für Git-Release-Tags' })).toHaveAttribute('lang', 'de');
+		expect(screen.getByRole('status').textContent).toContain('signiert sein. Nach der Veröffentlichung');
 		expect(screen.getByRole('status')).toHaveTextContent('Versuchen Sie es erneut.');
 		expect(screen.getByText(/abgelaufener Signaturschlüssel/)).toBeVisible();
 		expect(screen.getByText(/widerrufener Signaturschlüssel/)).toBeVisible();
@@ -232,7 +250,7 @@ describe('DriveGitTagGpgPanel styles', () => {
 
 	it.each(['', ':hover', ':active'])('keeps disabled%s styling distinct in both color modes', state => {
 		const selector = `.tag-gpg :global(button.sj-btn[aria-disabled='true']${state})`;
-		const disabled = style(sheet.cssRules, selector);
+		const disabled = style(media('(forced-colors: none)'), selector);
 		expect(disabled.background).toBe('var(--surface-disabled)');
 		expect(disabled.borderColor).toBe('var(--border-disabled)');
 		const forced = style(media('(forced-colors: active)'), selector);

@@ -29,6 +29,7 @@ mod ical_wire;
 pub mod ics_organizer_guard;
 pub mod imip;
 pub mod invite_flood_guard;
+pub mod meeting_forward_guard;
 pub mod meeting_series_exceptions;
 pub mod org_freebusy;
 pub mod recurrence_depth_cap;

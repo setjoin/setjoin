@@ -252,7 +252,7 @@
 	.comment-anchor :global(button.sj-btn[aria-disabled='true']:active) {
 		cursor: progress;
 		background: var(--surface-disabled);
-		border-color: var(--border-disabled);
+		border-color: var(--border-active);
 		color: var(--text-secondary);
 	}
 

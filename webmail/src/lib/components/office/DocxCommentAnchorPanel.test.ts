@@ -250,7 +250,6 @@ describe('DocxCommentAnchorPanel', () => {
 				.find(rule => rule.selectorText.replaceAll('"', "'").split(/,\s*/).includes(selector))?.style;
 		}
 		const button = '.comment-anchor :global(button.sj-btn)';
-		const hover = ".comment-anchor :global(button.sj-btn[aria-disabled='true']:hover)";
 		const enabled = ".comment-anchor :global(button.sj-btn:not([aria-disabled='true']):hover)";
 		const forced = '(forced-colors: active)';
 		expect(style(button)).toMatchObject({
@@ -259,9 +258,17 @@ describe('DocxCommentAnchorPanel', () => {
 		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
 		});
-		expect(style(hover)?.background).toBe('var(--surface-disabled)');
+		for (const selector of [
+			".comment-anchor :global(button.sj-btn[aria-disabled='true'])",
+			".comment-anchor :global(button.sj-btn[aria-disabled='true']:hover)",
+			".comment-anchor :global(button.sj-btn[aria-disabled='true']:active)"
+		]) {
+			expect(style(selector)).toMatchObject({
+				background: 'var(--surface-disabled)', borderColor: 'var(--border-active)'
+			});
+			expect(style(selector, forced)?.borderColor).toMatch(/^GrayText$/i);
+		}
 		expect(style(button, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
-		expect(style(hover, forced)?.borderColor).toMatch(/^GrayText$/i);
 		expect(style(enabled, forced)?.borderColor).toMatch(/^Highlight$/i);
 		expect(style('p:not(:empty)::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		for (const selector of ['h2:focus-visible', '.comment-anchor :global(button.sj-btn:focus-visible)']) {

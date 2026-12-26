@@ -27,6 +27,7 @@ pub mod notebook_export_cap;
 pub mod notebook_share_cap;
 pub mod notes_workspace_facade;
 pub mod ocr_meta_guard;
+pub mod ocr_text_budget_guard;
 pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_history_gc_guard;

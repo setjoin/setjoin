@@ -8,6 +8,7 @@ pub mod channel_retention_guard;
 pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod edit_history_guard;
+pub mod file_preview_mime_guard;
 pub mod guest_expiry_sweep;
 pub mod guest_invite_fence;
 pub mod members;
