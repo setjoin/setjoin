@@ -23,6 +23,7 @@ pub mod queue_fairness_plan;
 pub mod receive_connector;
 pub mod received_header_privacy;
 mod reducer_reply;
+pub mod relay_hop_guard;
 pub mod requiretls_policy;
 pub mod smime;
 pub mod smime_policy;
