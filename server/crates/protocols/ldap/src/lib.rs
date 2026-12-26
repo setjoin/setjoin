@@ -11,6 +11,7 @@ mod cancel;
 pub mod control_allowlist;
 mod directory;
 pub mod dirsync_cookie_plan;
+pub mod dirsync_delta_cap;
 pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
