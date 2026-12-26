@@ -250,10 +250,13 @@ describe('DriveGitTagGpgPanel styles', () => {
 
 	it.each(['', ':hover', ':active'])('keeps disabled%s styling distinct in both color modes', state => {
 		const selector = `.tag-gpg :global(button.sj-btn[aria-disabled='true']${state})`;
+		if (!state) expect(style(sheet.cssRules, selector)).toMatchObject({ cursor: 'wait', opacity: '' });
 		const disabled = style(media('(forced-colors: none)'), selector);
-		expect(disabled.background).toBe('var(--surface-disabled)');
-		expect(disabled.borderColor).toBe('var(--border-disabled)');
+		expect(disabled.opacity).toBe('0.5');
+		expect(disabled.background).toBe('var(--surface-card)');
+		expect(disabled.borderColor).toBe('var(--border-default)');
 		const forced = style(media('(forced-colors: active)'), selector);
+		expect(forced.opacity).toBe('');
 		expect(forced.color).toMatch(/^GrayText$/i);
 		expect(forced.borderColor).toMatch(/^GrayText$/i);
 	});

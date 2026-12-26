@@ -222,7 +222,7 @@ describe('Automatic forwarding', () => {
 		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
 		for (const selector of ['h2:focus', '.auto-forward :global(button.sj-btn:focus-visible)']) {
 			expect(style(selector)).toBeUndefined();
-			expect(style(selector, normal)?.boxShadow).toBe('var(--focus-ring)');
+			expect(style(selector, normal)).toMatchObject({ outline: 'none', boxShadow: 'var(--focus-ring)' });
 			expect(style(selector, forced)?.outline).toMatch(/^2px solid Highlight$/i);
 			expect(style(selector, forced)?.boxShadow).toBe('none');
 		}
@@ -235,10 +235,12 @@ describe('Automatic forwarding', () => {
 		expect(style(dot, forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		for (const state of ['', ':hover', ':active']) {
 			const disabled = '.auto-forward :global(button.sj-btn[aria-disabled="true"]' + state + ')';
-			expect(style(disabled)).toBeUndefined();
+			if (state) expect(style(disabled)).toBeUndefined();
+			else expect(style(disabled)).toMatchObject({ cursor: 'wait', opacity: '' });
 			expect(style(disabled, normal)).toMatchObject({
-				background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)', cursor: 'wait'
+				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
 			});
+			expect(style(disabled, forced)?.opacity).toBe('');
 			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}

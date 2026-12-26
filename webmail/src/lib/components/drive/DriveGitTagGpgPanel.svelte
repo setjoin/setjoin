@@ -233,7 +233,7 @@
 		border-color: var(--text-primary);
 	}
 	.tag-gpg :global(button.sj-btn[aria-disabled='true']) {
-		cursor: not-allowed;
+		cursor: wait;
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
@@ -247,9 +247,9 @@
 		.tag-gpg :global(button.sj-btn[aria-disabled='true']),
 		.tag-gpg :global(button.sj-btn[aria-disabled='true']:hover),
 		.tag-gpg :global(button.sj-btn[aria-disabled='true']:active) {
-			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
-			color: var(--text-secondary);
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
 		}
 		h2:focus, .tag-gpg :global(button.sj-btn:focus-visible) {
 			outline: none;

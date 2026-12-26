@@ -221,6 +221,9 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+	.auto-forward :global(button.sj-btn[aria-disabled='true']) {
+		cursor: wait;
+	}
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.auto-forward :global(button.sj-btn) {
@@ -237,14 +240,12 @@
 		.auto-forward :global(button.sj-btn[aria-disabled='true']),
 		.auto-forward :global(button.sj-btn[aria-disabled='true']:hover),
 		.auto-forward :global(button.sj-btn[aria-disabled='true']:active) {
-			cursor: wait;
-			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
-			color: var(--text-secondary);
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
 		}
 		h2:focus, .auto-forward :global(button.sj-btn:focus-visible) {
-			outline: var(--space-0-5) solid var(--accent);
-			outline-offset: var(--space-0-5);
+			outline: none;
 			box-shadow: var(--focus-ring);
 		}
 	}
