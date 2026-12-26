@@ -148,6 +148,7 @@ mod error;
 pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
+pub mod footnote_integrity_guard;
 pub mod footnote_ref_integrity;
 pub mod header_footer_sections;
 pub mod hyperlink_scheme_guard;
@@ -167,11 +168,13 @@ mod save;
 pub mod style_cascade;
 pub mod style_cascade_guard;
 pub mod table_cell_merge;
+pub mod table_nesting_guard;
 pub mod templates;
 pub mod three_way_merge;
 pub mod toc;
 pub mod toc_footnote_plan;
 pub mod tracked_changes;
+pub mod tracked_changes_guard;
 mod wordml;
 
 #[cfg(test)]

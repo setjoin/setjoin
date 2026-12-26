@@ -17,6 +17,7 @@ pub mod capture;
 pub mod conflict_merge_plan;
 pub mod export_md_sanitizer;
 pub mod hierarchy_cycle_guard;
+pub mod index_redaction_gate;
 pub mod ink;
 pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
@@ -34,10 +35,12 @@ pub mod recovery;
 pub mod search_tokenizer;
 pub mod section_export_plan;
 pub mod section_password_lock;
+pub mod shared_copy_acl_guard;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]
 mod tests;
+pub mod version_diff_guard;
 pub mod web_clip_sanitizer;
 
 pub use sql::SQL_CONTRACTS;

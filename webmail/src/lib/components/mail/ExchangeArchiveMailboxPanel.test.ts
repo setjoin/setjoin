@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import Panel, { type ExchangeArchiveMailbox } from './ExchangeArchiveMailboxPanel.svelte';
+import source from './ExchangeArchiveMailboxPanel.svelte?raw';
 
 const GiB = 1024 ** 3;
 const archive: ExchangeArchiveMailbox = {
@@ -79,13 +80,33 @@ describe('ExchangeArchiveMailboxPanel', () => {
 		expect(within(second).getByRole('meter', { name: 'Archive mailbox' })).toHaveAccessibleDescription('Sales');
 	});
 
-	it('distinguishes unavailable from empty and moves focus to the heading when status disappears', async () => {
+	it('shows an unprovisioned archive only with zero usage', async () => {
+		const row: ExchangeArchiveMailbox = {
+			...archive, state: 'Unprovisioned', archiveUsedBytes: 0, autoExpandThresholdBytes: null
+		};
+		const onRefresh = vi.fn();
+		const { rerender } = render(Panel, { archives: [row], onRefresh });
+		expect(screen.getByText('Not provisioned')).toBeVisible();
+		expect(screen.getByRole('meter', { name: 'Archive mailbox' })).toHaveAttribute('value', '0');
+		expect(screen.getByText('Off')).toBeVisible();
+		await rerender({ archives: [{ ...row, archiveUsedBytes: 1 }] });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('keeps the status mounted and moves focus to the heading when refresh disappears', async () => {
 		const onRefresh = vi.fn();
 		const { rerender } = render(Panel, { archives: [], onRefresh });
-		expect(screen.getByRole('status')).toHaveTextContent('No archive mailboxes');
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('No archive mailboxes');
 		await rerender({ archives: [archive], onRefresh });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(/^$/);
 		screen.getByRole('button').focus();
 		await rerender({ archives: null, onRefresh });
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(/^$/);
 		expect(screen.getByRole('heading', { level: 2 })).toHaveFocus();
 		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
 		expect(screen.queryByText('Finance')).toBeNull();
@@ -122,15 +143,20 @@ describe('ExchangeArchiveMailboxPanel', () => {
 		const onRefresh = vi.fn<() => Promise<void>>().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
 		render(Panel, { archives: [archive], onRefresh });
 		const button = screen.getByRole('button', { name: 'Refresh status' });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent(/^$/);
 		button.focus();
 		await fireEvent.click(button);
 		expect(button).toHaveFocus();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
-		expect(screen.getByRole('status')).toHaveTextContent('Refreshing');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent('Refreshing');
 		await fireEvent.click(button);
 		expect(onRefresh).toHaveBeenCalledOnce();
 		pending.reject(new Error('private detail'));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Could not refresh');
+		expect(screen.getByRole('status')).toBe(status);
+		expect(status).toHaveTextContent(/^$/);
 		expect(document.body).not.toHaveTextContent('private detail');
 		expect(button).toHaveFocus();
 		await fireEvent.click(button);
@@ -154,6 +180,32 @@ describe('ExchangeArchiveMailboxPanel', () => {
 		await tick();
 		expect(screen.getByText('eDiscovery hold')).toBeVisible();
 		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it('wraps refresh text, expands touch targets and preserves focus and borders in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, query?: string) {
+			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === query);
+			return Array.from(query ? media?.cssRules ?? [] : sheet.cssRules)
+				.filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		const button = 'section :global(.sj-btn)';
+		expect(style(button)).toMatchObject({ height: 'auto', whiteSpace: 'normal' });
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		const forced = '(forced-colors: active)';
+		expect(style(button, forced)).toMatchObject({ borderColor: 'buttonborder', boxShadow: 'none' });
+		expect(style('meter', forced)?.border).toBe('1px solid canvastext');
+		expect(style('section :global(.sj-btn[aria-disabled="true"])', forced)?.color).toBe('graytext');
+		for (const focus of ['h2:focus-visible', 'section :global(.sj-btn:focus-visible)']) {
+			expect(style(focus, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
+			expect(style(focus, forced)?.outline).toMatch(/solid Highlight/i);
+			expect(style(focus, forced)?.boxShadow).toBe('none');
+		}
 	});
 
 	it('switches language in place with localized numbers and formal guidance', async () => {

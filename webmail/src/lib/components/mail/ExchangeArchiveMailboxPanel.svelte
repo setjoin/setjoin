@@ -157,23 +157,22 @@
 {/snippet}
 
 <section aria-labelledby="{id}-title" lang={$locale}>
-	<header bind:this={header} class="line">
-		<h2 bind:this={heading} id="{id}-title" tabindex="-1">{text.title}</h2>
-		{#if refresh}
-			<Button variant="secondary" aria-disabled={refresh.status === 'busy'} onclick={() => void refresh?.run()}>{text.refresh}</Button>
-		{/if}
+	<header bind:this={header}>
+		<div class="line">
+			<h2 bind:this={heading} id="{id}-title" tabindex="-1">{text.title}</h2>
+			{#if refresh}
+				<Button variant="secondary" aria-disabled={refresh.status === 'busy'} onclick={() => void refresh?.run()}>{text.refresh}</Button>
+			{/if}
+		</div>
+		<p role="status">{refresh?.status === 'busy' ? text.busy : rows?.length === 0 ? text.empty : ''}</p>
 	</header>
 	{#if !rows}
 		<p role="alert">{text.unavailable}</p>
 	{:else}
-		{#if refresh?.status === 'busy'}
-			<p role="status">{text.busy}</p>
-		{:else if refresh?.status === 'failed'}
+		{#if refresh?.status === 'failed'}
 			<p role="alert">{text.failed}</p>
 		{/if}
-		{#if !rows.length}
-			<p role="status">{text.empty}</p>
-		{:else}
+		{#if rows.length}
 			<ul>
 				{#each rows as row, index (row.mailboxId)}
 					{@const owner = id + '-mailbox-' + index}
@@ -233,6 +232,7 @@
 		font-size: var(--text-sm);
 	}
 	h2, h3, ul, dl, dd, p { margin: 0; }
+	header p:not(:empty) { margin-top: var(--space-3); }
 	h2 { font-size: var(--text-lg); }
 	h3 { font-size: var(--text-md); }
 	ul { padding: 0; list-style: none; }

@@ -106,7 +106,7 @@
 		let total = 0;
 		for (const batch of batches) {
 			if (typeof batch?.id !== 'string' || !batch.id || batch.id.length > 256 || batch.id.trim() !== batch.id
-				|| /[\p{Cc}\p{Cf}]/u.test(batch.id) || typeof batch.name !== 'string' || batch.name.length > 256
+				|| /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(batch.id) || typeof batch.name !== 'string' || batch.name.length > 256
 				|| batch.wave !== rows.length + 1 || !phases.includes(batch.phase)
 				|| !Number.isSafeInteger(batch.mailboxCount) || batch.mailboxCount < 1) return 'invalid';
 			const name = batch.name.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '').trim();
@@ -371,6 +371,7 @@
 
 	@media (forced-colors: active) {
 		.hybrid, dl, .indicator, .hybrid :global(button), .hybrid :global(input) { border: 1px solid ButtonBorder; }
+		.indicator::before { border: 1px solid CanvasText; }
 		li { border-color: ButtonBorder; }
 		.hybrid :global(button:disabled) { color: GrayText; border-color: GrayText; }
 		.hybrid :global(.sj-dialog), .hybrid :global(button), .hybrid :global(input) { box-shadow: none; }

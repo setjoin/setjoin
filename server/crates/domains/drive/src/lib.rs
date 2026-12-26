@@ -3,8 +3,10 @@
 pub mod core;
 pub mod git_blob_gc_plan;
 pub mod git_commit_sig_guard;
+pub mod git_hook_payload_guard;
 pub mod git_lfs_lock_table;
 pub mod git_merge_trees;
+pub mod git_pack_delta_guard;
 pub mod git_pack_index;
 pub mod git_pack_negotiation;
 pub mod git_packfile_cap;
@@ -13,6 +15,7 @@ pub mod git_reflog_audit;
 pub mod git_repo_engine;
 pub mod git_shallow_cap;
 pub mod git_smart_http;
+pub mod git_submodule_guard;
 pub mod git_subrepo_mount;
 pub mod git_tag_policy;
 pub mod git_version_graph;

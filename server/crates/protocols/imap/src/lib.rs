@@ -15,13 +15,16 @@ mod folders;
 mod hooks;
 mod idle;
 pub mod idle_notify;
+pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;
 pub mod multiappend_batch_plan;
 pub mod notify_event_guard;
 mod oauth;
+pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
+pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;
 }

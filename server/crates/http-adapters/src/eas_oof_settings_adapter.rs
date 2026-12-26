@@ -7,6 +7,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{
     HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::{
@@ -58,6 +59,7 @@ impl EasOofSettingsAdapter {
         *response.status_mut() = status;
         let headers = response.headers_mut();
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
         match status {
             StatusCode::OK => {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static(MEDIA_TYPE));
@@ -280,6 +282,7 @@ mod tests {
         assert_eq!(response.status(), status);
         let (parts, body) = response.into_parts();
         assert_eq!(parts.headers[CACHE_CONTROL], "no-store");
+        assert_eq!(parts.headers[X_CONTENT_TYPE_OPTIONS], "nosniff");
         let bytes = body.collect().await.unwrap().to_bytes();
         if status == 200 {
             assert_eq!(parts.headers[CONTENT_TYPE], MEDIA_TYPE);

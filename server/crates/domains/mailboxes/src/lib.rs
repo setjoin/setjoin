@@ -8,6 +8,7 @@
 //! `Encoder`.
 #![forbid(unsafe_code)]
 pub mod archive_mailbox_policy;
+pub mod auto_forward_gate;
 pub mod cutover_preflight;
 pub mod cutover_receipt;
 pub mod delegate_send_audit;
@@ -22,6 +23,7 @@ pub mod import_export;
 pub mod inbox_rule_quota;
 pub mod journal_envelope_integ;
 pub mod lifecycle;
+pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_quota;
 pub mod mailboxes;
@@ -40,6 +42,7 @@ pub mod pst_header;
 pub mod recoverable_items;
 pub mod recovery_deleted_items;
 pub mod retention_tag_assign;
+pub mod send_grant_revoke_fence;
 pub mod send_recipient_quota;
 pub mod sent_copy_policy;
 pub mod shared_mailbox_automap;

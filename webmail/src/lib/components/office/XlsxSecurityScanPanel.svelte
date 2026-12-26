@@ -240,7 +240,7 @@
 		margin-block-end: var(--space-1);
 	}
 	strong { font-weight: var(--weight-semibold); }
-	.source :global(.badge), summary {
+	.source > :global(span), summary {
 		height: auto;
 		white-space: normal;
 		font-size: var(--text-sm);
@@ -267,7 +267,7 @@
 	}
 
 	@media (forced-colors: active) {
-		section, li, details, summary {
+		section, li, details {
 			border-color: ButtonBorder;
 			color: CanvasText;
 			box-shadow: none;

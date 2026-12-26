@@ -7,6 +7,7 @@ pub mod channel_federation_policy;
 pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod edit_history_guard;
+pub mod guest_expiry_sweep;
 pub mod guest_invite_fence;
 pub mod members;
 pub mod message_edit_ledger;
@@ -18,8 +19,10 @@ pub mod reaction_pin_policy;
 pub mod retention_purge_fence;
 pub mod retention_purge_plan;
 pub mod sql;
+pub mod thread_depth_budget;
 pub mod thread_summary;
 pub mod thread_unread_cursor;
+pub mod webhook_replay_guard;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

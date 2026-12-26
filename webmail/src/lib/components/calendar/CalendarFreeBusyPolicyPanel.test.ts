@@ -3,6 +3,7 @@ import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import CalendarFreeBusyPolicyPanel, { type CalendarFreeBusyPolicy } from './CalendarFreeBusyPolicyPanel.svelte';
+import panelSource from './CalendarFreeBusyPolicyPanel.svelte?raw';
 
 const policy: CalendarFreeBusyPolicy = {
 	calendarName: 'Work',
@@ -127,6 +128,7 @@ describe('CalendarFreeBusyPolicyPanel', () => {
 		await fireEvent.click(retry);
 		expect(retry).toHaveFocus();
 		expect(retry).toHaveAttribute('aria-disabled', 'true');
+		expect(retry).toHaveAttribute('aria-busy', 'true');
 		await fireEvent.click(retry);
 		expect(onRetry).toHaveBeenCalledTimes(1);
 		await rerender({ policy });
@@ -134,6 +136,25 @@ describe('CalendarFreeBusyPolicyPanel', () => {
 		await tick();
 		expect(screen.queryByRole('alert')).toBeNull();
 		expect(screen.getByRole('button')).toHaveAttribute('aria-disabled', 'false');
+		expect(screen.getByRole('button')).toHaveAttribute('aria-busy', 'false');
+	});
+
+	it('distinguishes failures and pending actions in both themes and forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, forced?: 'none' | 'active') {
+			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+				rule instanceof CSSMediaRule && rule.conditionText === `(forced-colors: ${forced})`);
+			const rules = forced ? media?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		}
+		expect(style('[role="alert"]')?.color).toBe('var(--danger-fg)');
+		expect(style('[role="alert"]', 'active')?.color).toMatch(/^canvastext$/i);
+		expect(style(".body :global(button[aria-disabled='true'][aria-busy='true'])", 'none')).toMatchObject({
+			color: 'var(--text-secondary)', background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)'
+		});
+		expect(style(".body :global(button[aria-disabled='true'])", 'active')?.color).toMatch(/^graytext$/i);
 	});
 
 	it('reports a generic error and clears it on retry', async () => {
@@ -166,8 +187,12 @@ describe('CalendarFreeBusyPolicyPanel', () => {
 		expect(edit).toHaveFocus();
 		expect(edit).toHaveAccessibleName('Freigaberichtlinie bearbeiten');
 		expect(screen.getByRole('region')).toHaveAttribute('lang', 'de');
-		expect(screen.getByText(/Sie können/)).toBeVisible();
-		expect(screen.getByRole('list', { name: 'Gesperrte Domänen' })).toHaveTextContent('blocked.example');
+		expect(screen.getByText(/Sie können.*zugelassenen Domains.*Subdomains/)).toBeVisible();
+		expect(screen.getByRole('list', { name: 'Zugelassene Domains' })).toHaveTextContent('partner.example');
+		expect(screen.getByRole('list', { name: 'Gesperrte Domains' })).toHaveTextContent('blocked.example');
+		await rerender({ policy: { ...policy, allowedDomains: [], blockedDomains: [] } });
+		expect(screen.getByText(/Keine Domains zugelassen/)).toBeVisible();
+		expect(screen.getByText('Keine Domains ausdrücklich gesperrt.')).toBeVisible();
 		await rerender({ onEdit: undefined });
 		expect(screen.getByRole('region')).toHaveFocus();
 		expect(screen.queryByRole('button')).toBeNull();
