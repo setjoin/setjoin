@@ -108,7 +108,7 @@ pub struct OverrideRule<'a> {
     pub id: i64,
     pub action: Action,
     pub client_family: &'a str,
-    /// Literal, case-sensitive prefix after HTTP space trimming.
+    /// Literal, case-sensitive prefix without leading or trailing ASCII spaces.
     pub user_agent_prefix: Option<&'a str>,
     pub min_version: Bound<&'a str>,
     pub max_version: Bound<&'a str>,
@@ -142,7 +142,10 @@ impl OverrideRule<'_> {
             return Ok(false);
         }
         if let Some(prefix) = self.user_agent_prefix {
-            if prefix.trim().is_empty() || prefix.chars().any(char::is_control) {
+            if prefix.trim_matches(' ') != prefix
+                || prefix.trim().is_empty()
+                || prefix.chars().any(char::is_control)
+            {
                 return Err(Reason::InvalidPolicy);
             }
             if !agent.starts_with(prefix) {
@@ -469,6 +472,23 @@ mod tests {
             },
         ] {
             assert_eq!(evaluate(client, &[rule]).reason, Reason::BelowMinAppVersion);
+        }
+    }
+
+    #[test]
+    fn block_prefix_with_leading_or_trailing_spaces_fails_closed() {
+        for prefix in [" Sync/", "Sync/ "] {
+            let block = OverrideRule {
+                id: 2,
+                action: Action::Block,
+                user_agent_prefix: Some(prefix),
+                ..ALLOW
+            };
+            assert_eq!(
+                evaluate(CLIENT, &[ALLOW, block]),
+                Decision::block(Reason::InvalidPolicy),
+                "{prefix:?}"
+            );
         }
     }
 
