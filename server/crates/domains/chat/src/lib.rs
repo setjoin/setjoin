@@ -9,6 +9,7 @@ pub mod message_edit_ledger;
 pub mod offline_sync;
 pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
+pub mod retention_purge_fence;
 pub mod retention_purge_plan;
 pub mod sql;
 pub mod thread_summary;
