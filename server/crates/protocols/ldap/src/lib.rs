@@ -14,6 +14,7 @@ mod directory;
 pub mod dirsync_cookie_plan;
 pub mod dirsync_delta_cap;
 pub mod dynamic_dl_eval;
+pub mod extended_dn_guard;
 mod filter;
 pub mod gal_filter;
 pub mod memberof_backlink_eval;
