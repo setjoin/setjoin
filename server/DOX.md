@@ -1469,7 +1469,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Rust operation receipts: [foundation contract](crates/pg/DOX.md#mail-effect-receipts-257265779).
 - Protected audit GUCs: [named foundation allowlist](crates/pg/DOX.md#protected-audit-gucs).
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
-- `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format and native Drive version handoffs for [DOCX](crates/domains/office/DOX.md#native-docx-version-handoff-1066), [XLSX](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [PPTX](crates/domains/office/DOX.md#pptx-version-handoff-1068).
+- `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format, [desktop handoff checks](crates/domains/office/DOX.md#desktop-handoff-1062) and native Drive version handoffs for [DOCX](crates/domains/office/DOX.md#native-docx-version-handoff-1066), [XLSX](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [PPTX](crates/domains/office/DOX.md#pptx-version-handoff-1068).
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
 - [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V006 retirements, including rollback and unchanged migration, device, timer and quarantine data. Fixture restoration releases partition locks between DDL statements.
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).

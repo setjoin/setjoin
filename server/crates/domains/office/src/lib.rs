@@ -1,6 +1,7 @@
 //! Token-authenticated Office reducer boundary and DOCX, XLSX and PPTX version handoffs.
 #![forbid(unsafe_code)]
 
+pub mod desktop_handoff;
 pub mod docx_handoff;
 pub mod pptx_handoff;
 pub mod sql;

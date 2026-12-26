@@ -6314,6 +6314,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-mime",
  "setjoin-office-docx",
  "setjoin-pg",
  "setjoin-presentation-format",
