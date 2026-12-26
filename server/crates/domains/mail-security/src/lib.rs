@@ -7,8 +7,8 @@
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
-pub mod bimi_vmc_policy;
 pub mod arc_chain_validator;
+pub mod bimi_vmc_policy;
 pub mod certificate;
 pub mod dkim_key_rotation_plan;
 pub mod dlp;
