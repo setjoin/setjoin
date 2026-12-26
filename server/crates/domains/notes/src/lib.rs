@@ -20,6 +20,7 @@ pub mod page_merge;
 #[cfg(test)]
 mod proptest_test;
 pub mod recovery;
+pub mod search_tokenizer;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]
