@@ -17,6 +17,7 @@ pub mod migration_shadow;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod sql;
+pub mod three_way_reconcile;
 pub mod write_fence;
 pub mod ziparchive;
 pub use sql::SQL_CONTRACTS;
