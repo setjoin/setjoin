@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import Panel, { type MdmDeviceCompliance } from './MdmDeviceCompliancePanel.svelte';
@@ -19,6 +19,7 @@ function valueOf(label: string) {
 
 afterEach(() => {
 	cleanup();
+	vi.restoreAllMocks();
 	vi.useRealTimers();
 	setLocale('en');
 });
@@ -88,6 +89,50 @@ describe('Mobile device compliance', () => {
 		expect(container.querySelector('img')).toBeNull();
 	});
 
+	it('renders the countdown before mount effects run', async () => {
+		vi.useFakeTimers();
+		const target = document.createElement('div');
+		const panel = mount(Panel, { target, props: { device: grace(1500) } });
+		try {
+			expect(target.querySelector('[role="timer"]')).toHaveTextContent('2 sec');
+		} finally {
+			await unmount(panel);
+		}
+	});
+
+	it('updates immediately when switching from expired to active to unknown grace deadlines', async () => {
+		vi.useFakeTimers();
+		const { rerender } = render(Panel, { props: { device: grace(0) } });
+		expect(screen.getByRole('status')).toHaveTextContent('Grace period expired');
+
+		// rerender flushes effects too. Sample the first render as the timer effect runs,
+		// before any state writes in that effect could trigger a second render.
+		const { setTimeout, clearTimeout } = globalThis;
+		const firstRenders: (string | undefined)[] = [];
+		function recordRemaining() {
+			const label = screen.queryByText('Grace period remaining', { selector: 'dt' });
+			firstRenders.push(label?.nextElementSibling?.textContent?.trim());
+		}
+		vi.spyOn(globalThis, 'setTimeout').mockImplementationOnce((...args) => {
+			recordRemaining();
+			return setTimeout(...args);
+		});
+		vi.advanceTimersByTime(60000);
+		await rerender({ device: { ...grace(3000), id: 7, name: 'New phone' } });
+		expect(screen.getByRole('status')).toHaveTextContent(/^Grace period$/);
+		expect(screen.getByRole('timer')).toHaveTextContent(/^3 sec$/);
+
+		vi.spyOn(globalThis, 'clearTimeout').mockImplementationOnce((id) => {
+			recordRemaining();
+			clearTimeout(id);
+		});
+		await rerender({ device: { ...device, posture: 'grace', graceExpiresAtMs: null } });
+		expect(firstRenders).toEqual(['3 sec', 'Unknown']);
+		expect(screen.queryByRole('timer')).toBeNull();
+		expect(valueOf('Grace period remaining')).toHaveTextContent('Unknown');
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
 	it('counts down to the exact deadline without live announcements on every tick', async () => {
 		vi.useFakeTimers();
 		const onRefresh = vi.fn();
@@ -97,14 +142,12 @@ describe('Mobile device compliance', () => {
 		expect(timer).toHaveAttribute('aria-live', 'off');
 		expect(timer).toHaveTextContent('1 min 2 sec');
 		expect(screen.getByRole('status')).toHaveTextContent('Grace period');
-		vi.advanceTimersByTime(60000);
+		await vi.advanceTimersByTimeAsync(60000);
 		await rerender({ device: { ...snapshot } });
 		expect(timer).toHaveTextContent('2 sec');
-		vi.advanceTimersByTime(1049);
-		await tick();
+		await vi.advanceTimersByTimeAsync(1049);
 		expect(timer).toHaveTextContent('1 sec');
-		vi.advanceTimersByTime(1);
-		await tick();
+		await vi.advanceTimersByTimeAsync(1);
 		expect(screen.queryByRole('timer')).toBeNull();
 		expect(screen.getByRole('status')).toHaveTextContent('Grace period expired');
 		expect(screen.queryByText('Quarantined')).toBeNull();
@@ -115,10 +158,11 @@ describe('Mobile device compliance', () => {
 	it('replaces the timer on a new deadline and clears it on withdrawal or unmount', async () => {
 		vi.useFakeTimers();
 		const { rerender, unmount } = render(Panel, { props: { device: grace(1000) } });
-		await rerender({ device: grace(91000000) });
+		// The full interval exceeds the signed 32-bit timeout limit.
+		await rerender({ device: grace(30 * 86400000 + 91000000) });
 		vi.advanceTimersByTime(1000);
 		await tick();
-		expect(screen.getByRole('timer')).toHaveTextContent('1 day 1 hr 16 min 39 sec');
+		expect(screen.getByRole('timer')).toHaveTextContent('31 days 1 hr 16 min 39 sec');
 		expect(vi.getTimerCount()).toBe(1);
 		await rerender({ device: null });
 		expect(vi.getTimerCount()).toBe(0);
@@ -180,8 +224,7 @@ describe('Mobile device compliance', () => {
 		expect(button).toHaveAccessibleName('Status aktualisieren');
 		expect(screen.getByRole('timer')).toHaveTextContent('2 Sek.');
 		expect(valueOf('Fernlöschung')).toHaveTextContent('Nicht angefordert');
-		vi.advanceTimersByTime(2000);
-		await tick();
+		await vi.advanceTimersByTimeAsync(2000);
 		expect(screen.getByRole('status')).toHaveTextContent('Prüfen Sie');
 		setLocale('zh');
 		await tick();

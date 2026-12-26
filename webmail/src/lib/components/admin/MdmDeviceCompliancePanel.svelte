@@ -95,25 +95,25 @@
 	const name = $derived(displayName(device?.name));
 	const current = $derived(device && name && Number.isSafeInteger(device.id) && device.id > 0
 		&& postures.includes(device.posture) ? device : null);
-	const deadline = $derived(current?.posture === 'grace' ? current.graceExpiresAtMs : null);
-	let seconds = $state<number | null>(null);
+	const deadline = $derived.by(() => {
+		const end = current?.posture === 'grace' ? current.graceExpiresAtMs : null;
+		return typeof end === 'number' && Number.isSafeInteger(end) && end > 0 && end <= 8.64e15 ? end : null;
+	});
+	let now = $state(Date.now());
+	const seconds = $derived(deadline === null ? null : Math.max(0, Math.ceil((deadline - now) / 1000)));
 	let heading: HTMLHeadingElement;
 	let actions = $state<HTMLDivElement>();
 
-	// Recompute from the clock after a suspended tab wakes up. Stop at expiry.
+	// The clock may have stopped at the previous device's expiry.
+	$effect.pre(() => {
+		if (deadline !== null) now = Date.now();
+	});
+
 	$effect(() => {
-		const end = deadline;
-		if (typeof end !== 'number' || !Number.isSafeInteger(end) || end <= 0 || end > 8.64e15) {
-			seconds = null;
-			return;
-		}
-		let timeout: ReturnType<typeof setTimeout>;
-		const update = () => {
-			const left = Math.max(0, end - Date.now());
-			seconds = Math.ceil(left / 1000);
-			if (left > 0) timeout = setTimeout(update, (left - 1) % 1000 + 1);
-		};
-		update();
+		if (deadline === null || deadline <= now) return;
+		const left = deadline - now;
+		// Wake at the next displayed second change, always 1–1000 ms away.
+		const timeout = setTimeout(() => { now = Date.now(); }, (left - 1) % 1000 + 1);
 		return () => clearTimeout(timeout);
 	});
 
