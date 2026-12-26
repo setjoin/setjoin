@@ -210,7 +210,7 @@ fn address(value: &str) -> Option<String> {
             !atom.is_empty()
                 && atom
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^`{|}~".contains(&b))
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
         })
     {
         return None;
@@ -423,6 +423,21 @@ mod tests {
             ),
             Err(QuotaError::UsageOverflow)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_underscores_in_mailbox_alias_and_forwarding_addresses() -> Result<(), QuotaError> {
+        let policy = ForwardingPolicy::new(
+            "first_last@example.test",
+            &["example.test"],
+            &[("svc_alerts@example.test", "on_call@example.test")],
+            ExternalForwarding::Block,
+        )
+        .expect("underscores are valid in local parts");
+        let actions = [Action::ForwardTo("svc_alerts@example.test")];
+        let report = evaluate(RulesQuota::from_kib(64)?, &policy, &[rule(&actions)])?;
+        assert!(report.is_allowed());
         Ok(())
     }
 

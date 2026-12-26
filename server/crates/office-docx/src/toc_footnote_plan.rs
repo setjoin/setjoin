@@ -116,7 +116,10 @@ fn heading_text(p: Node<'_, '_>) -> String {
     for n in p.descendants().filter(|n| {
         n.tag_name().namespace() == Some(W)
             && n.parent().is_some_and(|r| r.has_tag_name((W, "r")))
-            && !n.ancestors().take_while(|a| *a != p).any(excluded)
+            && !n
+                .ancestors()
+                .take_while(|a| *a != p)
+                .any(|a| excluded(a) || a.has_tag_name((W, "p")))
     }) {
         match n.tag_name().name() {
             "t" => {
@@ -428,6 +431,22 @@ mod tests {
                 (9, "2.0.1")
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_headings_keep_their_own_text() -> Result<(), Error> {
+        let xml = document(&format!(
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr>
+                <w:r><w:t>Before</w:t></w:r>
+                {}
+                <w:r><w:t> After</w:t></w:r>
+            </w:p>"#,
+            heading("Heading2", "Inner")
+        ));
+        let entries = build_outline(&xml, TocOptions::default())?;
+        let texts: Vec<_> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, ["Before After", "Inner"]);
         Ok(())
     }
 
