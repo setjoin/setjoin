@@ -364,9 +364,15 @@ pub enum TransitionEffect {
     RandomBar {
         orient: TransitionOrientation,
     },
+    Wedge,
+    Newsflash,
+    Texture(crate::TextureEffect),
     Circle,
     Diamond,
     Plus,
+    WheelReverse {
+        spokes: u8,
+    },
     Wheel {
         spokes: u8,
     },
@@ -395,9 +401,13 @@ impl TransitionEffect {
             Self::Comb { .. } => "comb",
             Self::Strips { .. } => "strips",
             Self::RandomBar { .. } => "randomBar",
+            Self::Wedge => "wedge",
+            Self::Newsflash => "newsflash",
+            Self::Texture(texture) => texture.label(),
             Self::Circle => "circle",
             Self::Diamond => "diamond",
             Self::Plus => "plus",
+            Self::WheelReverse { .. } => "wheelReverse",
             Self::Wheel { .. } => "wheel",
             Self::Unknown { .. } => "unknown",
         }
@@ -408,7 +418,10 @@ impl TransitionEffect {
     }
 
     pub(crate) const fn uses_p14(&self) -> bool {
-        matches!(self, Self::Reveal { .. })
+        matches!(
+            self,
+            Self::Reveal { .. } | Self::Texture(_) | Self::WheelReverse { .. }
+        )
     }
 }
 
@@ -784,7 +797,9 @@ impl SlideTransition {
                 return Err(TransitionError::InvalidAdvanceAfterMs(delay));
             }
         }
-        if let TransitionEffect::Wheel { spokes } = self.effect {
+        if let TransitionEffect::Wheel { spokes } | TransitionEffect::WheelReverse { spokes } =
+            self.effect
+        {
             if !(1..=8).contains(&spokes) {
                 return Err(TransitionError::InvalidWheelSpokes(spokes));
             }
@@ -927,9 +942,15 @@ impl SlideTransition {
             TransitionEffect::RandomBar { orient } => {
                 children.push_str(&format!("<p:randomBar dir=\"{}\"/>", orient.as_str()));
             }
+            TransitionEffect::Wedge => children.push_str("<p:wedge/>"),
+            TransitionEffect::Newsflash => children.push_str("<p:newsflash/>"),
+            TransitionEffect::Texture(texture) => texture.append_xml(&mut children),
             TransitionEffect::Circle => children.push_str("<p:circle/>"),
             TransitionEffect::Diamond => children.push_str("<p:diamond/>"),
             TransitionEffect::Plus => children.push_str("<p:plus/>"),
+            TransitionEffect::WheelReverse { spokes } => {
+                children.push_str(&format!("<p14:wheelReverse spokes=\"{spokes}\"/>"));
+            }
             TransitionEffect::Wheel { spokes } => {
                 children.push_str(&format!("<p:wheel spokes=\"{spokes}\"/>"));
             }
@@ -1017,6 +1038,10 @@ fn is_only_known_attrs(node: Node<'_, '_>, allowed: &[(&str, Option<&str>)]) -> 
 
 fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
     if !element_children(node).is_empty() || has_non_whitespace_text(node) {
+        return None;
+    }
+    // Effect parameters are short tokens. Preserve oversized input as unknown.
+    if node.attributes().len() > 2 || node.attributes().any(|a| a.value().len() > 32) {
         return None;
     }
     let ns = node.tag_name().namespace()?;
@@ -1111,35 +1136,21 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             Some(TransitionEffect::Reveal { dir, thru_blk })
         }
         (PM_NS, "dissolve") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Dissolve),
-        (PM_NS, "blinds") => {
+        (PM_NS, "blinds" | "checker" | "comb" | "randomBar") => {
             if !is_only_known_attrs(node, &[("dir", None)]) {
                 return None;
             }
+            // Accept the author-facing spelling while emitting canonical horz.
             let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
+                None | Some("horiz") => TransitionOrientation::Horizontal,
                 Some(raw) => TransitionOrientation::parse(raw)?,
             };
-            Some(TransitionEffect::Blinds { orient })
-        }
-        (PM_NS, "checker") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::Checker { orient })
-        }
-        (PM_NS, "comb") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::Comb { orient })
+            Some(match local {
+                "blinds" => TransitionEffect::Blinds { orient },
+                "checker" => TransitionEffect::Checker { orient },
+                "comb" => TransitionEffect::Comb { orient },
+                _ => TransitionEffect::RandomBar { orient },
+            })
         }
         (PM_NS, "strips") => {
             if !is_only_known_attrs(node, &[("dir", None)]) {
@@ -1152,20 +1163,14 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             };
             Some(TransitionEffect::Strips { dir })
         }
-        (PM_NS, "randomBar") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::RandomBar { orient })
+        (PM_NS, "wedge") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Wedge),
+        (PM_NS, "newsflash") => {
+            is_only_known_attrs(node, &[]).then_some(TransitionEffect::Newsflash)
         }
         (PM_NS, "circle") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Circle),
         (PM_NS, "diamond") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Diamond),
         (PM_NS, "plus") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Plus),
-        (PM_NS, "wheel") => {
+        (PM_NS, "wheel") | (P14_NS, "wheelReverse") => {
             if !is_only_known_attrs(node, &[("spokes", None)]) {
                 return None;
             }
@@ -1179,8 +1184,13 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
                     parsed
                 }
             };
-            Some(TransitionEffect::Wheel { spokes })
+            Some(if ns == P14_NS {
+                TransitionEffect::WheelReverse { spokes }
+            } else {
+                TransitionEffect::Wheel { spokes }
+            })
         }
+        (P14_NS, _) => crate::TextureEffect::parse(node).map(TransitionEffect::Texture),
         _ => None,
     }
 }
@@ -1442,7 +1452,7 @@ fn validate_alternate_content_branches<'a, 'input>(
     Ok(primary_transition)
 }
 
-fn try_parse_canonical_reveal_alternate_content(
+fn try_parse_canonical_p14_alternate_content(
     node: Node<'_, '_>,
     xml: &str,
     part: &str,
@@ -1469,9 +1479,13 @@ fn try_parse_canonical_reveal_alternate_content(
     let fallback_trans = element_children(fallback).first().copied()?;
 
     let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
-    let TransitionEffect::Reveal { thru_blk, .. } = parsed_choice.effect else {
+    if !parsed_choice.effect.uses_p14() {
         return None;
-    };
+    }
+    let thru_blk = matches!(
+        parsed_choice.effect,
+        TransitionEffect::Reveal { thru_blk: true, .. }
+    );
 
     let parsed_fallback = parse_transition_element(fallback_trans, xml, part).ok()?;
     let TransitionEffect::Fade { thru_blk: fb_thru } = parsed_fallback.effect else {
@@ -1496,10 +1510,10 @@ fn try_parse_canonical_reveal_alternate_content(
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
 ///
 /// When the block is a canonical `<mc:Choice Requires="p14">` wrapper around
-/// `<p14:reveal>` paired with a matching `<p:fade/>` fallback (matching
+/// a supported extension paired with a matching `<p:fade/>` fallback (matching
 /// `thruBlk`, speed, advance settings and sound, as emitted by
 /// [`SlideTransition::to_alternate_content_xml`]), parses it into the
-/// structured [`TransitionEffect::Reveal`] so direction and black-frame
+/// structured [`TransitionEffect`] so direction and effect
 /// parameters remain editable and playable. All other `<mc:AlternateContent>`
 /// blocks (including mismatched fallbacks or unknown effects) are preserved
 /// **verbatim** as [`TransitionEffect::Unknown`].
@@ -1510,8 +1524,8 @@ pub(crate) fn parse_alternate_content_transition(
 ) -> Result<SlideTransition, ReadOnlyReason> {
     let primary_transition = validate_alternate_content_branches(node, part)?;
 
-    if let Some(reveal) = try_parse_canonical_reveal_alternate_content(node, xml, part) {
-        return Ok(reveal);
+    if let Some(transition) = try_parse_canonical_p14_alternate_content(node, xml, part) {
+        return Ok(transition);
     }
 
     let raw_xml = xml
@@ -1654,6 +1668,18 @@ pub(crate) fn splice_slide_transition(
     }
 
     let existing = find_transition_node(root);
+    let slide_markup = |wrapped| {
+        if transition.effect.uses_p14()
+            && (wrapped || !matches!(transition.effect, TransitionEffect::Reveal { .. }))
+        {
+            transition.to_alternate_content_xml()
+        } else {
+            transition.to_xml_with_namespaces(
+                root_declares_ns(root, "p14", P14_NS),
+                root_declares_ns(root, "r", R_NS),
+            )
+        }
+    };
     if let Some(node) = existing {
         let existing_raw = xml.get(node.range()).ok_or_else(|| {
             TransitionError::InvalidUnknownXml("existing transition range vanished".to_owned())
@@ -1693,14 +1719,7 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = if is_el(node, MC_NS, "AlternateContent") && transition.effect.uses_p14() {
-            transition.to_alternate_content_xml()?
-        } else {
-            transition.to_xml_with_namespaces(
-                root_declares_ns(root, "p14", P14_NS),
-                root_declares_ns(root, "r", R_NS),
-            )?
-        };
+        let markup = slide_markup(is_el(node, MC_NS, "AlternateContent"))?;
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }
@@ -1709,10 +1728,7 @@ pub(crate) fn splice_slide_transition(
         });
     }
 
-    let markup = transition.to_xml_with_namespaces(
-        root_declares_ns(root, "p14", P14_NS),
-        root_declares_ns(root, "r", R_NS),
-    )?;
+    let markup = slide_markup(false)?;
     let root_slice = xml
         .get(root.range())
         .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld range vanished".to_owned()))?;

@@ -92,6 +92,8 @@ mod ooxml;
 mod slide;
 mod slideshow;
 mod transition;
+mod transition_mask;
+mod transition_patterns;
 mod transition_render;
 
 #[cfg(test)]
@@ -129,6 +131,10 @@ pub use transition::{
     RevealDirection, SlideTransition, SoundAction, SplitDirection, TransitionEffect,
     TransitionError, TransitionOrientation, TransitionSpeed, TransitionVariantDescriptor,
     DEFAULT_WHEEL_SPOKES, MAX_ADVANCE_AFTER_MS, MAX_TRANSITION_DURATION_MS,
+};
+pub use transition_mask::SlideSurface;
+pub use transition_patterns::{
+    pattern_transition_variant_catalog, GlitterPattern, ShredPattern, TextureEffect,
 };
 pub use transition_render::{
     clamp_progress, evaluate_transition_frame, evaluate_transition_keyframes, NormalizedRect,
