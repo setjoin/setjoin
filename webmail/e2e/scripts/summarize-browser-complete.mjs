@@ -4,13 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PHASES, flattenPlaywrightReport } from './playwright-report.mjs';
+import { inspectBrowserMatrix } from './browser-matrix.mjs';
 import { phaseReportIssue } from './check-complete-browser-evidence.mjs';
 
 export { PHASES };
 export const TARGET_RUNTIME_MS = 35 * 60 * 1000;
 
-function readOptionalJson(filePath) {
-	if (!fs.statSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+function readOptionalJson(filePath, gate) {
+	const stat = gate ? fs.lstatSync : fs.statSync;
+	if (!stat(filePath, { throwIfNoEntry: false })?.isFile()) {
 		return { state: 'missing', data: null };
 	}
 	try {
@@ -30,8 +32,7 @@ export function formatDuration(ms) {
 	return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
-function summarizePhase(phase, reportPath, verdict, timingData) {
-	const parsed = readOptionalJson(reportPath);
+function summarizePhase(phase, parsed, verdict, timingData) {
 	const verdictPhase = verdict.data?.phases?.[phase];
 	const timingMs =
 		typeof timingData?.phasesMs?.[phase] === 'number' && Number.isFinite(timingData.phasesMs[phase])
@@ -39,6 +40,15 @@ function summarizePhase(phase, reportPath, verdict, timingData) {
 			: typeof timingData?.phasesSeconds?.[phase] === 'number' && Number.isFinite(timingData.phasesSeconds[phase])
 				? timingData.phasesSeconds[phase] * 1000
 				: null;
+	let tests;
+	if (parsed.state === 'ok') {
+		try {
+			tests = flattenPlaywrightReport(parsed.data, { allowEmpty: true, requireInitialAttempt: true });
+		} catch {
+			// Malformed runner data must not leak into the hosted summary.
+			parsed = { state: 'invalid' };
+		}
+	}
 	if (parsed.state !== 'ok') {
 		return {
 			phase,
@@ -53,7 +63,6 @@ function summarizePhase(phase, reportPath, verdict, timingData) {
 		};
 	}
 
-	const tests = flattenPlaywrightReport(parsed.data, { allowEmpty: true, requireInitialAttempt: true });
 	const expected = tests.length;
 	let passed = 0;
 	let skipped = 0;
@@ -131,14 +140,15 @@ function estimateMatrixMs(phaseDurationMs, wallClockSeconds) {
  * Summarize the 6 browser-complete Playwright phase reports and optional
  * verdict/timing metadata into structured counts and GitHub Step Summary Markdown.
  */
-export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, requireVerdict = false } = {}) {
+export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, requireVerdict = false, gate = false } = {}) {
 	const resolvedDir = resultsDir ?? process.env.BROWSER_COMPLETE_RESULTS_DIR ?? path.resolve('webmail/test-results/browser-complete');
-	const verdict = readOptionalJson(path.join(resolvedDir, 'verdict.json'));
-	const timing = readOptionalJson(path.join(resolvedDir, 'timing.json'));
+	const reports = new Map([...PHASES, 'verdict', 'timing'].map((name) =>
+		[name, readOptionalJson(path.join(resolvedDir, name + '.json'), gate)],
+	));
+	const verdict = reports.get('verdict');
+	const timing = reports.get('timing');
 	const timingData = timing.state === 'ok' ? timing.data : null;
-	const phases = PHASES.map((phase) =>
-		summarizePhase(phase, path.join(resolvedDir, `${phase}.json`), verdict, timingData),
-	);
+	const phases = PHASES.map((phase) => summarizePhase(phase, reports.get(phase), verdict, timingData));
 
 	const totals = phases.reduce(
 		(acc, item) => ({
@@ -163,8 +173,16 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 			: verdict.state === 'missing'
 				? !requireVerdict
 				: false;
+	let gateIssue;
+	if (gate) {
+		try {
+			gateIssue = inspectBrowserMatrix((name) => reports.get(name).data).reason;
+		} catch {
+			gateIssue = 'invalid-artifact';
+		}
+	}
 	const status =
-		allPhasesOk && verdictOk && !unexpectedDedicatedSkips && totals.failed === 0 && totals.retryFlakes === 0
+		!gateIssue && allPhasesOk && verdictOk && !unexpectedDedicatedSkips && totals.failed === 0 && totals.retryFlakes === 0
 			? 'PASS'
 			: 'FAIL';
 
@@ -194,12 +212,13 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 		'',
 		`Browser matrix ${matrixMs === null ? 'estimate' : 'duration'} was ${formatDuration(wallClockMs)}.`,
 		...invalidAttempts,
+		...(gateIssue ? [`- Hosted evidence failed (${gateIssue}).`] : []),
 		...phases.filter((item) => item.issue).map((item) => `- Check \`${item.phase}\` because ${item.issue}.`),
 		'',
-		'### Merge-Queue Graduation Criteria (`#707`)',
+		'### Browser evidence (`#707`)',
 		`- [ ] Workflow runtime within ${formatDuration(TARGET_RUNTIME_MS)} budget (${budgetStatus})`,
 		`- [${zeroRetryFlakes ? 'x' : ' '}] Zero retry-flakes across all 6 phases (${totals.retryFlakes})`,
-		'- [ ] 3 consecutive green dispatches on one revision or 7 qualifying nights on `main`, then administrator review (#707)',
+		'- Administrator approved merge-queue promotion on 2026-12-26 (#707)',
 		'',
 	];
 
@@ -218,16 +237,18 @@ export function summarizeBrowserComplete({ resultsDir, wallClockSeconds, require
 
 function cli() {
 	const args = process.argv.slice(2);
-	const requireVerdict = args.includes('--require-verdict');
+	const gate = args.includes('--gate');
+	const requireVerdict = gate || args.includes('--require-verdict');
 	const positional = args.filter((arg) => !arg.startsWith('--'));
 	const resultsDir = positional[0] ?? process.env.BROWSER_COMPLETE_RESULTS_DIR ?? path.resolve('webmail/test-results/browser-complete');
-	const summary = summarizeBrowserComplete({ resultsDir, requireVerdict });
+	const summary = summarizeBrowserComplete({ resultsDir, requireVerdict, gate });
 	const summaryFile = process.env.GITHUB_STEP_SUMMARY;
 	if (summaryFile) {
 		fs.mkdirSync(path.dirname(summaryFile), { recursive: true });
 		fs.appendFileSync(summaryFile, `${summary.markdown}\n`);
 	}
 	process.stdout.write(summary.markdown);
+	if (gate && summary.status !== 'PASS') process.exitCode = 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
