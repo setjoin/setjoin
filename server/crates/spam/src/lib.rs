@@ -1,5 +1,6 @@
 //! Shared keyed FTRL models and the inbound connection's bounded scoring batch.
 #![forbid(unsafe_code)]
+pub mod header_score_cap_guard;
 pub mod model;
 use model::{Model, SIZE};
 use std::{
