@@ -16,6 +16,7 @@ pub mod idv2_upgrade;
 pub mod idv2_writes;
 pub mod lifecycle;
 pub mod org_policies;
+pub mod password_policy_floor_guard;
 pub mod privilege_escalation_guard;
 pub mod roles;
 pub mod scope_sets;
