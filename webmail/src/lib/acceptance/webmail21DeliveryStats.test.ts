@@ -102,6 +102,17 @@ describe('W21 T50 · DNS and delivery policy', () => {
 		expect(confirmedDomain(edit, 8, verified({ ...row, id: 7 }))).toBe(false);
 		expect(confirmedDomain(edit, 8, { state: 'failed' })).toBe(false);
 	});
+
+	it('requires a positive safe domain ID even when the saved and read IDs match', () => {
+		const create = domainForm(domain, '1', [], null);
+		for (const id of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			const row = { id, name: domain, maxMessageBytes: 1 };
+			expect(confirmedDomain(create, id, verified(row))).toBe(false);
+			expect(confirmedDomain(domainForm(domain, '1', [row], id), id, verified(row))).toBe(false);
+		}
+		const id = Number.MAX_SAFE_INTEGER;
+		expect(confirmedDomain(create, id, verified({ id, name: domain, maxMessageBytes: 1 }))).toBe(true);
+	});
 });
 
 const day = { date: '2024-06-15', received: 10, sent: 0, bounced: 0 };
@@ -162,6 +173,20 @@ describe('W21 T51 · verified delivery statistics', () => {
 		expect(result.data?.totalReceived).toEqual({ state: 'unverified', value: null, text: '—' });
 		expect(result.data?.daily.rows[0]?.cells[0]?.value).toBe(10);
 		expect(result.data?.totalSent.value).toBe(0);
+	});
+
+	it('withholds a daily sum above the safe integer limit but accepts the exact limit', () => {
+		const ticket = startReport(7);
+		const max = Number.MAX_SAFE_INTEGER;
+		const daily = [
+			{ ...day, received: max, sent: max - 1 },
+			{ date: '2024-06-16', received: 1, sent: 1, bounced: 0 }
+		];
+		const { data } = finishReport(ticket, ticket, verified({
+			...report, daily, totalReceived: max, totalSent: max
+		}));
+		expect(data?.totalReceived).toEqual({ state: 'unverified', value: null, text: '—' });
+		expect(data?.totalSent).toEqual({ state: 'verified', value: max, text: String(max) });
 	});
 
 	it('fences rankings, totals and daily rows together across switches, failure and retry', () => {
