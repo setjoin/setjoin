@@ -1,6 +1,7 @@
 //! Token-authenticated Office reducer boundary, version handoffs and offline recovery.
 #![forbid(unsafe_code)]
 
+pub mod coauthor;
 pub mod desktop_handoff;
 pub mod docx_handoff;
 pub mod offline;
