@@ -2973,6 +2973,28 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Physical order fulfillment (ERP T41)
+
+[`erpCardT41`](src/lib/erp/erpCardT41.ts) is a Stage-0 pure synthetic TypeScript
+ERP boundary model. It stays default OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). There is no live server, UI, database, Odoo
+or migration execution. T38 and T40 integration and acceptance remain pending.
+
+[Synthetic cases](src/lib/erp/erpCardT41.test.ts) replay one atomic batch
+from a confirmed T38 order and a versioned T40 allocation. The fixture
+supplies the full line count, company grant, enabled stock bridge, partial
+or full reservation policy and one reservation per physical line. Lines
+share opening availability only when company, product, warehouse, location,
+lot, owner and unit match. Quantities use whole units.
+
+Picking keeps units reserved. Shipment consumes the pick and hold together.
+Cancellation removes unreserved demand first, then releases remaining holds
+as needed. A return restores stock against a specific shipment and leaves
+gross shipments, cancellations and pending demand unchanged. Each action
+needs a matching receipt for both quantity changes at the batch revisions.
+Even a final-line refusal discards the entire order, stock and queued-intent
+projection. No intent is dispatched.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
