@@ -157,7 +157,7 @@ impl Series<'_> {
         }
 
         let mut events = Vec::new();
-        rule.visit(self, horizon, |id| {
+        let mut emit = |id: Timestamp| {
             let (start, end, overridden) = match overrides.get(&id) {
                 Some(Some(span)) => (span.start, span.end, true),
                 Some(None) => return Ok(()),
@@ -180,7 +180,12 @@ impl Series<'_> {
                 });
             }
             Ok(())
-        })?;
+        };
+        if let Some(rule) = rule {
+            rule.visit(self, horizon, emit)?;
+        } else if let Some(id) = resolve_local(self.zone, self.dtstart, self.policy)? {
+            emit(id)?;
+        }
         events.sort_unstable_by_key(|event| (event.start, event.recurrence_id));
         Ok(events)
     }
@@ -273,17 +278,17 @@ fn numbers(list: Option<&str>, min: i16, max: i16) -> Result<Vec<i16>, Expansion
 }
 
 impl Rule {
-    fn parse(raw: &str) -> Result<Self, ExpansionError> {
+    fn parse(raw: &str) -> Result<Option<Self>, ExpansionError> {
         use ExpansionError::{InvalidRule, UnsupportedRule};
         if raw.len() > MAX_RULE_BYTES || !raw.is_ascii() || raw.contains(['\r', '\n']) {
             return Err(InvalidRule);
         }
         let raw = raw.trim().to_ascii_uppercase();
-        let body = if raw.is_empty() {
-            "FREQ=DAILY;COUNT=1"
-        } else {
-            raw.strip_prefix("RRULE:").unwrap_or(&raw)
-        };
+        if raw.is_empty() {
+            // A skipped DTSTART has no later slot to fill, unlike COUNT=1.
+            return Ok(None);
+        }
+        let body = raw.strip_prefix("RRULE:").unwrap_or(&raw);
         let mut parts = BTreeMap::new();
         for part in body.split(';') {
             let (key, value) = part.trim().split_once('=').ok_or(InvalidRule)?;
@@ -341,7 +346,7 @@ impl Rule {
         {
             return Err(InvalidRule);
         }
-        Ok(Self {
+        Ok(Some(Self {
             freq,
             interval,
             count,
@@ -351,7 +356,7 @@ impl Rule {
             months,
             month_days,
             positions,
-        })
+        }))
     }
 
     fn matches_date(&self, date: Date, anchor: Date) -> bool {
@@ -519,6 +524,55 @@ mod tests {
             .into_iter()
             .map(|event| event.start)
             .collect()
+    }
+
+    #[test]
+    fn skipped_single_gap_has_no_next_day_occurrence_or_override() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let mut s = series(&ny, "2026-03-08T02:30", "");
+        s.policy.gap = GapPolicy::Skip;
+        let from = "2026-03-08T00:00Z";
+        let to = "2026-03-11T00:00Z";
+        assert!(starts(&s, from, to).is_empty());
+
+        let overrides = [Override {
+            recurrence_id: ts("2026-03-09T06:30Z"),
+            replacement: Some(ts("2026-03-08T12:00Z")..ts("2026-03-08T13:00Z")),
+        }];
+        s.overrides = &overrides;
+        assert!(starts(&s, from, to).is_empty());
+    }
+
+    #[test]
+    fn shifted_single_gap_uses_the_shifted_id_for_exdate_and_override() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let mut s = series(&ny, "2026-03-08T02:30", "");
+        s.policy.gap = GapPolicy::ShiftForward;
+        let from = "2026-03-08T00:00Z";
+        let to = "2026-03-11T00:00Z";
+        let shifted = ts("2026-03-08T07:30Z");
+        assert_eq!(starts(&s, from, to), [shifted]);
+        s.exdates = std::slice::from_ref(&shifted);
+        assert!(starts(&s, from, to).is_empty());
+
+        let moved = ts("2026-03-08T12:00Z");
+        let overrides = [Override {
+            recurrence_id: shifted,
+            replacement: Some(moved..ts("2026-03-08T13:00Z")),
+        }];
+        s.overrides = &overrides;
+        assert_eq!(starts(&s, from, to), [moved]);
+    }
+
+    #[test]
+    fn explicit_daily_count_one_skips_gap_without_spending_count() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let mut s = series(&ny, "2026-03-08T02:30", "FREQ=DAILY;COUNT=1");
+        s.policy.gap = GapPolicy::Skip;
+        assert_eq!(
+            starts(&s, "2026-03-08T00:00Z", "2026-03-11T00:00Z"),
+            [ts("2026-03-09T06:30Z")]
+        );
     }
 
     #[test]

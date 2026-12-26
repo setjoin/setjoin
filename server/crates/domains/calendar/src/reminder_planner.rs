@@ -78,25 +78,29 @@ impl Schedule {
             }
             Recurrence::Yearly => years,
         };
-        // Jiff civil years are bounded to -9999..=9999. Only this period and
-        // the following one can contain the next occurrence.
-        for n in [period, period + 1] {
-            let offset = match self.recurrence {
-                Recurrence::Once => return Ok(None),
-                Recurrence::Daily => Span::new().try_days(n),
-                Recurrence::Weekly => Span::new().try_weeks(n),
-                Recurrence::Monthly => Span::new().try_months(n),
-                Recurrence::Yearly => Span::new().try_years(n),
-            };
-            let due_at = offset
-                .and_then(|span| self.start.checked_add(span))
-                .and_then(|dt| self.zone.to_timestamp(dt))
-                .map_err(|_| PlanError::TimeOutOfRange)?;
-            if due_at > after {
-                return Ok(Some(due_at));
-            }
-        }
-        Err(PlanError::TimeOutOfRange)
+        // A gap can carry the previous period's firing past midnight.
+        // A fold can roll the date back after the next period's slot fired.
+        (-1..=2)
+            .filter_map(|delta| period.checked_add(delta))
+            .filter(|&n| n >= 0)
+            .filter_map(|n| {
+                let offset = match self.recurrence {
+                    Recurrence::Once => return None,
+                    Recurrence::Daily => Span::new().try_days(n),
+                    Recurrence::Weekly => Span::new().try_weeks(n),
+                    Recurrence::Monthly => Span::new().try_months(n),
+                    Recurrence::Yearly => Span::new().try_years(n),
+                };
+                // An out-of-range lookahead must not discard a valid candidate.
+                offset
+                    .and_then(|span| self.start.checked_add(span))
+                    .and_then(|dt| self.zone.to_timestamp(dt))
+                    .ok()
+            })
+            .filter(|&due_at| due_at > after)
+            .min()
+            .map(Some)
+            .ok_or(PlanError::TimeOutOfRange)
     }
 }
 
@@ -382,6 +386,72 @@ mod tests {
             s.next_after(fold),
             Ok(Some(utc(date(2024, 11, 4).at(6, 30, 0, 0))))
         );
+    }
+
+    #[test]
+    fn daily_gap_shifted_past_midnight_is_still_pending() {
+        let s = Schedule {
+            start: date(2026, 3, 27).at(23, 30, 0, 0),
+            zone: TimeZone::get("America/Nuuk").unwrap(),
+            recurrence: Daily,
+        };
+        let after = utc(date(2026, 3, 29).at(1, 10, 0, 0));
+        let shifted = utc(date(2026, 3, 29).at(1, 30, 0, 0));
+        assert_eq!(s.next_after(after), Ok(Some(shifted)));
+        assert_eq!(
+            s.next_after(shifted),
+            Ok(Some(utc(date(2026, 3, 30).at(0, 30, 0, 0))))
+        );
+    }
+
+    #[test]
+    fn daily_fold_back_before_start_date_finds_tomorrow() {
+        let s = Schedule {
+            start: date(2010, 11, 7).at(0, 0, 30, 0),
+            zone: TimeZone::get("America/Goose_Bay").unwrap(),
+            recurrence: Daily,
+        };
+        let after = utc(date(2010, 11, 7).at(3, 1, 30, 0));
+        let next = utc(date(2010, 11, 8).at(4, 0, 30, 0));
+        assert_eq!(s.next_after(after), Ok(Some(next)));
+    }
+
+    #[test]
+    fn weekly_fold_back_across_midnight_finds_next_week() {
+        let s = Schedule {
+            start: date(2010, 10, 31).at(0, 0, 30, 0),
+            zone: TimeZone::get("America/Goose_Bay").unwrap(),
+            recurrence: Weekly,
+        };
+        let after = utc(date(2010, 11, 7).at(3, 1, 30, 0));
+        let next = utc(date(2010, 11, 14).at(4, 0, 30, 0));
+        assert_eq!(s.next_after(after), Ok(Some(next)));
+    }
+
+    #[test]
+    fn skipped_december_31_can_shift_monthly_and_yearly_firings_into_january() {
+        let after = utc(date(1994, 12, 31).at(10, 10, 0, 0));
+        let shifted = utc(date(1994, 12, 31).at(10, 30, 0, 0));
+        for (recurrence, start) in [(Monthly, date(1994, 10, 31)), (Yearly, date(1993, 12, 31))] {
+            let s = Schedule {
+                start: start.at(0, 30, 0, 0),
+                zone: TimeZone::get("Pacific/Kiritimati").unwrap(),
+                recurrence,
+            };
+            assert_eq!(s.next_after(after), Ok(Some(shifted)), "{recurrence:?}");
+        }
+    }
+
+    #[test]
+    fn out_of_range_lookahead_keeps_the_last_valid_year() {
+        let s = Schedule {
+            start: date(9998, 1, 1).at(0, 0, 0, 0),
+            zone: TimeZone::UTC,
+            recurrence: Yearly,
+        };
+        let last = utc(date(9999, 1, 1).at(0, 0, 0, 0));
+        assert_eq!(s.next_after(utc(s.start)), Ok(Some(last)));
+        assert_eq!(s.next_after(last), Err(PlanError::TimeOutOfRange));
     }
 
     #[test]
