@@ -111,6 +111,165 @@ fn repeated_columns_intersect_rows_union_without_double_counting() {
 }
 
 #[test]
+fn whole_column_database_stays_sparse_with_multiple_criteria_rows_and_columns() {
+    let mut book = database();
+    for (cell, text) in [
+        ("D2", "=Apple"),
+        ("D3", "=Pear"),
+        ("D4", "missing"),
+        ("D5", "other"),
+        ("E1", "Name"),
+        ("E2", "<>excluded"),
+        ("F1", "Score"),
+        ("F2", "<>0"),
+        ("G1", "Name"),
+        ("G2", "<>unused"),
+        ("J1", "Name"),
+        ("J2", "<>"),
+    ] {
+        label(&mut book, cell, text);
+    }
+    for (cell, formula) in [
+        ("H1", "DSUM(A:C,2,D1:D5)"),
+        ("H2", "DSUM(A:C,2,E1:G2)"),
+        ("H3", "DGET(A:C,2,D1:D2)"),
+        ("H4", "DGET(A:C,2,E1:G2)"),
+        ("H5", "DCOUNTA(A:C,1,J1:J2)"),
+    ] {
+        book.set_formula(0, a1(cell), formula).unwrap();
+    }
+    book.recalculate().unwrap();
+    assert_eq!(cached(&book, "H1"), Number(8.));
+    assert_eq!(cached(&book, "H2"), Number(12.));
+    assert_eq!(cached(&book, "H3"), Number(2.));
+    assert_eq!(cached(&book, "H4"), Error("#NUM!".into()));
+    assert_eq!(cached(&book, "H5"), Number(4.));
+
+    label(&mut book, "A1048576", "Apple");
+    put(&mut book, "B1048576", Number(7.));
+    book.recalculate_incremental().unwrap();
+    assert_eq!(cached(&book, "H1"), Number(15.));
+    assert_eq!(cached(&book, "H2"), Number(19.));
+    assert_eq!(cached(&book, "H3"), Error("#NUM!".into()));
+}
+
+#[test]
+fn dget_counts_absent_records_and_deduplicates_spill_rows() {
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    for (cell, text) in [
+        ("A1", "Key"),
+        ("B1", "Score"),
+        ("C1", "Value"),
+        ("D1", "Key"),
+        ("D2", "="),
+        ("E1", "Key"),
+        ("E2", "<>2"),
+        ("F3", "outside"),
+        ("F7", "after the spills"),
+    ] {
+        label(&mut book, cell, text);
+    }
+    // Two spill ranges share rows 2..4. Rows 2 and 3 also have authored cells.
+    book.set_formula(0, a1("A2"), "{1,10;2,20;3,30}").unwrap();
+    book.set_formula(0, a1("C2"), "{4;5;6}").unwrap();
+    for (cell, formula) in [
+        ("H1", "DSUM(A:C,2,E1:E2)"),
+        ("I1", "DGET(A1:C5,2,D1:D2)"),
+        ("J1", "DGET(A1:C6,2,D1:D2)"),
+        ("K1", "DGET(A:C,2,D1:D2)"),
+        ("L1", "DGET(A1:C4,2,D1:D2)"),
+    ] {
+        book.set_formula(0, a1(cell), formula).unwrap();
+    }
+    book.recalculate().unwrap();
+    assert_eq!(cached(&book, "H1"), Number(40.));
+    assert_eq!(cached(&book, "I1"), Number(0.));
+    assert_eq!(cached(&book, "J1"), Error("#NUM!".into()));
+    assert_eq!(cached(&book, "K1"), Error("#NUM!".into()));
+    assert_eq!(cached(&book, "L1"), Error("#VALUE!".into()));
+
+    // The two alternatives match key 3 and the absent row 5.
+    label(&mut book, "D2", "=3");
+    label(&mut book, "D3", "=");
+    book.set_formula(0, a1("I1"), "DGET(A1:C5,2,D1:D3)")
+        .unwrap();
+    book.recalculate_incremental().unwrap();
+    assert_eq!(cached(&book, "I1"), Error("#NUM!".into()));
+    assert_eq!(cached(&book, "L1"), Number(30.));
+}
+
+#[test]
+fn iferror_cannot_hide_a_cycle_in_a_whole_column_database() {
+    let mut book = database();
+    book.set_formula(0, a1("B2"), "H1").unwrap();
+    book.set_formula(0, a1("H1"), "IFERROR(DSUM(A:C,2,D1:D2),0)")
+        .unwrap();
+    assert_eq!(book.recalculate().unwrap().cycle_cells.len(), 2);
+    assert_eq!(cached(&book, "H1"), Error("#VALUE!".into()));
+    put(&mut book, "B2", Number(2.));
+    assert!(book
+        .recalculate_incremental()
+        .unwrap()
+        .cycle_cells
+        .is_empty());
+    assert_eq!(cached(&book, "H1"), Number(12.));
+}
+
+#[test]
+fn boolean_operators_preserve_type_and_exclude_errors() {
+    let mut book = Workbook::with_sheet_name("Data").unwrap();
+    label(&mut book, "A1", "Flag");
+    label(&mut book, "B1", "Weight");
+    label(&mut book, "D1", "Flag");
+    // Powers of two distinguish every record in the sum. A7 is blank.
+    for (row, value) in [
+        (2, Boolean(true)),
+        (3, Boolean(false)),
+        (4, Text("TRUE".into())),
+        (5, Text("false".into())),
+        (6, Number(1.)),
+        (8, Error("#N/A".into())),
+    ] {
+        put(&mut book, &format!("A{row}"), value);
+    }
+    for row in 2..=8 {
+        put(&mut book, &format!("B{row}"), Number(2_f64.powi(row - 2)));
+    }
+    let sum = "DSUM(A1:B8,2,D1:D2)";
+    for (flag, expected) in [(true, 1.), (false, 2.)] {
+        put(&mut book, "D2", Boolean(flag));
+        check(&mut book, sum, Number(expected));
+    }
+    for (criterion, expected) in [
+        ("=TRUE", 1.),
+        ("<>TRUE", 62.),
+        ("=FALSE", 2.),
+        ("<>FALSE", 61.),
+        (">FALSE", 1.),
+        ("<TRUE", 2.),
+        (">=TRUE", 1.),
+        ("<=FALSE", 2.),
+        (">=false", 3.),
+        ("<= TrUe ", 3.),
+        ("= fAlSe ", 2.),
+        ("TRUE", 4.),
+        ("false", 8.),
+    ] {
+        label(&mut book, "D2", criterion);
+        check(&mut book, sum, Number(expected));
+    }
+    for (formula, expected) in [
+        (r#"="="&A2"#, 1.),
+        (r#"="<>"&A2"#, 62.),
+        (r#"="="&A3"#, 2.),
+        (r#"="<>"&A3"#, 61.),
+    ] {
+        book.set_formula(0, a1("D2"), formula).unwrap();
+        check(&mut book, sum, Number(expected));
+    }
+}
+
+#[test]
 fn text_prefix_exact_wildcards_and_blank_operators() {
     let mut book = database();
     label(&mut book, "A6", "A?");

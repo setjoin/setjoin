@@ -1,7 +1,7 @@
 //! Database functions. Sparse RangeRef items omit absent cells, so use
 //! coordinates for record reads and preserve the rectangular criteria grid.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::{
     materialize_origin_dense, parse_number_text, read_cell_value, value_work_units, CellAddr,
@@ -27,6 +27,53 @@ fn read(ctx: &mut EvalContext<'_>, sheet: usize, row: u32, col: u32) -> Result<V
         return Err(invalid());
     }
     Ok(value)
+}
+
+// Stream authored rows in order. Only spills need a separate index, since
+// several anchors can contribute cells to the same otherwise absent row.
+fn record_rows<'a>(
+    db: RangeOrigin,
+    ctx: &mut EvalContext<'a>,
+) -> Result<impl Iterator<Item = u32> + 'a, Value> {
+    let first = db.row_start + 1;
+    let sheet = ctx.workbook.sheet(db.sheet).ok_or_else(invalid)?;
+    let mut authored = sheet
+        .rows
+        .range(first..=db.row_end)
+        .map(|(&r, _)| r)
+        .peekable();
+    let mut spilled = BTreeSet::new();
+    let start = CellAddr::new(1, 1).map_err(|_| invalid())?;
+    let end = CellAddr::new(db.row_end, CellAddr::MAX_COLUMN).map_err(|_| invalid())?;
+    for (_, spill) in ctx.spill_ranges.range((db.sheet, start)..=(db.sheet, end)) {
+        if !ctx.charge(1) {
+            return Err(invalid());
+        }
+        if spill.end.row() < first
+            || spill.end.column() < db.column_start
+            || spill.anchor.column() > db.column_end
+        {
+            continue;
+        }
+        let lo = first.max(spill.anchor.row());
+        let hi = db.row_end.min(spill.end.row());
+        if !ctx.charge((hi - lo + 1) as usize) {
+            return Err(invalid());
+        }
+        spilled.extend(lo..=hi);
+    }
+    let mut spilled = spilled.into_iter().peekable();
+    Ok(std::iter::from_fn(move || {
+        match (authored.peek(), spilled.peek()) {
+            (Some(a), Some(s)) if a == s => {
+                spilled.next();
+                authored.next()
+            }
+            (Some(a), Some(s)) if s < a => spilled.next(),
+            (Some(_), _) => authored.next(),
+            (None, _) => spilled.next(),
+        }
+    }))
 }
 
 pub(super) fn evaluate(
@@ -62,8 +109,10 @@ pub(super) fn evaluate(
     let mut found = None;
     let mut count = 0;
     let mut numbers = Vec::new();
-    for row in db.row_start + 1..=db.row_end {
-        if !matches_record(&filter, db.sheet, row, ctx)? {
+    let mut absent_rows = db.row_end - db.row_start;
+    for row in record_rows(db, ctx)? {
+        absent_rows -= 1;
+        if !matches_record(&filter, db.sheet, Some(row), ctx)? {
             continue;
         }
         let value = read(ctx, db.sheet, row, target)?;
@@ -82,6 +131,14 @@ pub(super) fn evaluate(
                 _ => {}
             },
         }
+    }
+    // Only DGET counts matches with empty targets. All absent records have
+    // the same filter result, regardless of the gaps between stored rows.
+    if name == "DGET" && absent_rows > 0 && matches_record(&filter, db.sheet, None, ctx)? {
+        if absent_rows > 1 || found.is_some() {
+            return Err(Value::error(ERR_NUM));
+        }
+        found = Some(Value::Empty);
     }
     match name {
         "DGET" => found.ok_or_else(invalid),
@@ -176,12 +233,19 @@ fn compile(
 fn matches_record(
     filter: &[Clause],
     sheet: usize,
-    row: u32,
+    row: Option<u32>,
     ctx: &mut EvalContext<'_>,
 ) -> Result<bool, Value> {
+    if !ctx.charge(1) {
+        return Err(invalid());
+    }
     'alternatives: for clause in filter {
         for (col, test) in clause {
-            let cell = read(ctx, sheet, row, *col)?;
+            let cell = match row {
+                Some(row) => read(ctx, sheet, row, *col)?,
+                None if ctx.charge(1) => Value::Empty,
+                None => return Err(invalid()),
+            };
             if !test.matches(&cell, ctx)? {
                 continue 'alternatives;
             }
@@ -195,7 +259,7 @@ fn matches_record(
 enum Criterion {
     Blank(bool),
     Number(&'static str, f64),
-    Boolean(bool),
+    Boolean(&'static str, bool),
     Text(&'static str, String),
     Pattern(bool, Vec<Token>),
 }
@@ -205,7 +269,7 @@ impl Criterion {
         let text = match cell {
             Value::Empty => return Ok(None),
             Value::Number(n) => return Ok(Some(Self::Number("=", *n))),
-            Value::Bool(b) => return Ok(Some(Self::Boolean(*b))),
+            Value::Bool(b) => return Ok(Some(Self::Boolean("=", *b))),
             Value::Text(s) if s.is_empty() => return Ok(None),
             Value::Text(s) => s,
             Value::Error(_) => return Err(cell.clone()),
@@ -217,6 +281,10 @@ impl Criterion {
             .unwrap_or(("", text.as_str()));
         let test = if rhs.is_empty() && matches!(op, "=" | "<>") {
             Self::Blank(op == "=")
+        } else if !op.is_empty() && rhs.trim().eq_ignore_ascii_case("true") {
+            Self::Boolean(op, true)
+        } else if !op.is_empty() && rhs.trim().eq_ignore_ascii_case("false") {
+            Self::Boolean(op, false)
         } else if let Some(number) = parse_number_text(rhs) {
             Self::Number(op, number)
         } else if matches!(op, "" | "=" | "<>") && rhs.contains(['*', '?', '~']) {
@@ -236,14 +304,20 @@ impl Criterion {
             }
             (_, Value::Error(_)) => false,
             (Self::Number(op, n), Value::Number(x)) => compare(op, x, n),
-            (Self::Boolean(b), Value::Bool(x)) => b == x,
+            (Self::Boolean(op, b), Value::Bool(x)) => compare(op, x, b),
             (Self::Text("", prefix), Value::Text(s)) => s.to_lowercase().starts_with(prefix),
             (Self::Text(op, rhs), Value::Text(s)) => compare(op, &s.to_lowercase(), rhs),
             (Self::Pattern(negate, tokens), Value::Text(s)) => {
                 wildcard(tokens, &s.to_lowercase(), ctx)? != *negate
             }
             // Never coerce an absent cell to zero for a numeric comparison.
-            (Self::Number("<>", _) | Self::Text("<>", _) | Self::Pattern(true, _), _) => true,
+            (
+                Self::Number("<>", _)
+                | Self::Boolean("<>", _)
+                | Self::Text("<>", _)
+                | Self::Pattern(true, _),
+                _,
+            ) => true,
             _ => false,
         })
     }

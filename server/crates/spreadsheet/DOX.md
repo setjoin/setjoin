@@ -396,6 +396,15 @@ An index can select a later duplicate. The evaluator reads actual coordinates
 through the calculation overlay, including absent cells, and tracks the
 entire input ranges.
 
+For whole columns and bounded databases, evaluation visits the sorted union
+of stored worksheet rows and rows covered by intersecting live spills below
+the header. Each row contributes at most once. The work budget covers spill
+inspection, row visits and cell comparisons. Only `DGET` needs the count of
+remaining absent records. It tests one all-empty record against the criteria
+and applies the result to all gaps. A single matching absent record alone
+returns a blank. Two such matches, or one alongside a stored or spilled match,
+give `#NUM!`.
+
 Criteria are compiled once per call, with a limit of 65,536 grid cells
 (`#VALUE!` beyond it). Each row after the labels is an alternative. All
 nonblank tests in that row must pass, including repeated columns for bounds
@@ -412,6 +421,12 @@ an empty label return `#VALUE!`.
   `>` and `>=`. Ordering requires matching types, so an empty cell never passes
   `>=0` or `<=0`. A different type compares unequal. Bare `=` and `<>` test
   blank and nonblank respectively, treating zero-length text as blank.
+- A boolean cell tests boolean equality. After a comparison operator, the
+  evaluator trims the operand and recognizes `TRUE` and `FALSE` regardless of
+  ASCII case. This also applies to formula results such as `="="&A2` when A2
+  is boolean. `FALSE` sorts before `TRUE`. For example, `<>TRUE` matches false,
+  numbers, text and blanks, and excludes true and errors. Without an operator,
+  the text strings `TRUE` and `FALSE` remain text prefixes.
 - Plain text matches a case-insensitive prefix. Use `=Apple` for equality
   or `<>Apple` to exclude that exact value. Wildcard patterns match the
   entire text with `*` for zero or more characters, `?` for one and
