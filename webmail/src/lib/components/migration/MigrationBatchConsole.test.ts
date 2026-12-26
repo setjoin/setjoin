@@ -201,18 +201,39 @@ describe('MigrationBatchConsole', () => {
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
 
-	it('discards a late response after access has been revoked and restored', async () => {
-		let finish!: () => void;
-		const pending = new Promise<void>(resolve => { finish = resolve; });
-		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: () => pending });
+	it('announces a revision change and unlocks actions while the old request is pending', async () => {
+		const pending = Promise.withResolvers<void>();
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction: () => pending.promise });
+		const notice = screen.getAllByRole('status').find(node => !node.textContent);
+		expect(notice).toHaveAttribute('aria-live', 'polite');
 		await fireEvent.click(button('Freeze Finance'));
 		await fireEvent.click(button('Confirm freeze'));
-		await rerender({ revoked: true });
+		await rerender({ batches: [{ ...copying, revision: 'r5' }] });
 		expect(screen.queryByRole('dialog')).toBeNull();
-		await rerender({ revoked: false, batches: [paused] });
-		await act(finish);
+		expect(button('Freeze Finance')).toBeEnabled();
+		expect(notice).toHaveTextContent('Batch changed.');
+		await act(pending.resolve);
+		expect(screen.getByText(/Batch changed/)).toBe(notice);
+	});
+
+	it.each(['revoked', 'readOnly'] as const)('recovers after %s clears and ignores the old response during a new request', async access => {
+		const abandoned = Promise.withResolvers<void>();
+		const next = Promise.withResolvers<void>();
+		const onAction = vi.fn().mockReturnValueOnce(abandoned.promise).mockReturnValueOnce(next.promise);
+		const { rerender } = render(MigrationBatchConsole, { batches: [copying], onAction });
+		await fireEvent.click(button('Freeze Finance'));
+		await fireEvent.click(button('Confirm freeze'));
+		await rerender({ [access]: true });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender({ [access]: false, batches: [paused] });
 		expect(button('Resume Research')).toBeEnabled();
+		await fireEvent.click(button('Resume Research'));
+		await fireEvent.click(button('Confirm resume'));
+		await act(abandoned.resolve);
+		expect(button('Submitting…')).toBeDisabled();
 		expect(screen.queryByText(/Finance/)).toBeNull();
+		await act(next.resolve);
+		expect(screen.getByText('Resume requested for Research.')).toBeVisible();
 	});
 
 	it('replaces stale data during loading, load failure and empty results', async () => {
@@ -225,6 +246,6 @@ describe('MigrationBatchConsole', () => {
 		await fireEvent.click(button('Reload batches'));
 		expect(onReload).toHaveBeenCalledOnce();
 		await rerender({ error: null, batches: [] });
-		expect(screen.getByRole('status')).toHaveTextContent('No migration batches yet.');
+		expect(screen.getByText('No migration batches yet.')).toHaveAttribute('role', 'status');
 	});
 });

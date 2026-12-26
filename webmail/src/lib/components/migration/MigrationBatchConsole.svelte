@@ -66,7 +66,8 @@
 	let acknowledged = $state(false);
 	let invalid = $state(false);
 	let acknowledgement = $state<HTMLInputElement>();
-	let busy = $state(false);
+	let activeRequest = $state.raw<BatchCommand | null>(null);
+	const busy = $derived(activeRequest !== null);
 	let failed = $state(false);
 	let notice = $state('');
 
@@ -129,8 +130,9 @@
 	$effect(() => {
 		if (!canManage) notice = '';
 		if (review && !valid) {
+			activeRequest = null;
 			review = null;
-			if (canManage && !busy) notice = 'Batch changed. Review the latest details before trying again.';
+			if (canManage) notice = 'Batch changed. Review the latest details before trying again.';
 		}
 	});
 
@@ -143,17 +145,17 @@
 		}
 		const request = review;
 		const { batchId, revision, action } = request;
-		busy = true;
+		activeRequest = request;
 		failed = false;
 		try {
 			await onAction({ batchId, revision, action });
-			if (review !== request || !valid) return;
+			if (activeRequest !== request || !valid) return;
 			notice = `${actions[action].label} requested for ${request.name}.`;
 			review = null;
 		} catch {
-			if (review === request) failed = true;
+			if (activeRequest === request) failed = true;
 		} finally {
-			busy = false;
+			if (activeRequest === request) activeRequest = null;
 		}
 	}
 </script>
@@ -239,8 +241,8 @@
 				</Table>
 			{/if}
 		</div>
-		{#if notice}<p role="status" aria-live="polite">{notice}</p>{/if}
 	{/if}
+	<p role="status" aria-live="polite">{notice}</p>
 </section>
 
 {#if review && valid}
