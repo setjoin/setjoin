@@ -8695,6 +8695,15 @@ const zh: Record<string, string> = {
 
   // ── CommandBar & SplitButton 基础组件 (#739) ──
   "commandBar.moreActions": "更多操作",
+  "quickCommands.title": "常用命令",
+  "quickCommands.edit": "自定义常用命令",
+  "quickCommands.pin": "固定“{name}”",
+  "quickCommands.unpin": "取消固定“{name}”",
+  "quickCommands.up": "上移“{name}”",
+  "quickCommands.down": "下移“{name}”",
+  "quickCommands.empty": "尚未固定任何命令",
+  "quickCommands.reset": "恢复默认命令",
+  "quickCommands.unsaved": "无法在此设备上保存更改，离开后更改可能会丢失。",
   "splitButton.moreOptions": "更多选项",
   "mail.trash_review.action": "移至垃圾箱",
   "mail.trash_review.already_in_trash": "此邮件已在垃圾箱中",
