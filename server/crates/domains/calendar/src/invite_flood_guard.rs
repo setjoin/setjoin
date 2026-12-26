@@ -120,7 +120,8 @@ impl fmt::Debug for Admission<'_> {
 }
 
 fn valid_domain(name: &str) -> bool {
-    setjoin_http_wire::input::domain(name).is_ok() && name.parse::<std::net::IpAddr>().is_err()
+    setjoin_http_wire::input::domain(name).is_ok()
+        && matches!(url::Host::parse(name), Ok(url::Host::Domain(_)))
 }
 
 // Use the iMIP ASCII dot-atom subset. Bound before trimming and never strip controls.
@@ -509,6 +510,9 @@ mod tests {
             "a@team.test\u{202e}",
             "a@team.test,b@team.test",
             "a@192.0.2.1",
+            "a@127.1",
+            "a@0177.0.0.1",
+            "a@0x7f.0x1",
             &long,
         ] {
             let refusal =

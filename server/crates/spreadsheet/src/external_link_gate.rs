@@ -9,6 +9,7 @@
 pub const MAX_LINKS: usize = 128;
 pub const MAX_CONNECTIONS: usize = 32;
 pub const MAX_TARGET_BYTES: usize = 2048;
+const MAX_CATALOG_KEY_BYTES: usize = 64;
 pub const MAX_APPROVALS: usize = MAX_LINKS + MAX_CONNECTIONS;
 
 /// Exact keys, never prefixes or patterns. Keep target text out of diagnostics.
@@ -112,19 +113,21 @@ impl Policy<'_> {
 
         for (index, entry) in inventory.entries.iter().enumerate() {
             let source = entry.source;
-            if entry.refresh != RefreshFlags::default() {
-                return Err(AutomaticRefresh { index });
-            }
             let valid = match source {
                 Source::Dde => return Err(Dde { index }),
-                Source::Workbook(s) | Source::PowerQuery(s) | Source::Odbc(s)
-                    if s.len() > MAX_TARGET_BYTES =>
-                {
+                _ if entry.refresh != RefreshFlags::default() => {
+                    return Err(AutomaticRefresh { index });
+                }
+                Source::Odbc(key) if key.len() > MAX_CATALOG_KEY_BYTES => {
                     return Err(TargetTooLong { index });
                 }
-                Source::Workbook(url) => {
-                    https_path(url).is_some_and(|path| path.ends_with(".xlsx"))
+                Source::Workbook(url) | Source::PowerQuery(url) if url.len() > MAX_TARGET_BYTES => {
+                    return Err(TargetTooLong { index });
                 }
+                Source::Workbook(url) => https_path(url)
+                    .and_then(|path| path.rsplit('/').next())
+                    .and_then(|file| file.strip_suffix(".xlsx"))
+                    .is_some_and(|stem| !stem.is_empty()),
                 Source::PowerQuery(url) => https_path(url).is_some(),
                 Source::Odbc(key) => catalog_key(key),
             };
@@ -146,8 +149,7 @@ impl Policy<'_> {
 }
 
 fn catalog_key(key: &str) -> bool {
-    key.len() <= 64
-        && key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+    key.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
@@ -157,10 +159,13 @@ fn catalog_key(key: &str) -> bool {
 // ports, IP literals, escapes, query/fragment, traversal or ambiguous slashes.
 fn https_path(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
+    if rest.ends_with('/') {
+        return None;
+    }
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
     let valid_host = host.len() <= 253
         && host.rsplit_once('.').is_some_and(|(_, suffix)| {
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_lowercase())
+            suffix.len() >= 2 && suffix.bytes().all(|b| b.is_ascii_lowercase())
         })
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
@@ -286,6 +291,14 @@ mod tests {
                 ..manual_flags
             },
         ] {
+            let dde = Entry {
+                source: Source::Dde,
+                refresh,
+            };
+            assert_eq!(
+                Policy::default().check(complete(&[dde]), &[]),
+                Err(Dde { index: 0 })
+            );
             for source in [BOOK, QUERY, ODBC] {
                 let entries = [manual(BOOK), Entry { source, refresh }];
                 let grants = [BOOK, source];
@@ -310,6 +323,9 @@ mod tests {
             "https://files.example@other.example/a.xlsx",
             "https://files.example:443/a.xlsx",
             "https://files..example/a.xlsx",
+            "https://files.e/a.xlsx",
+            "https://files.example/",
+            "https://files.example/rows/",
             "https://-files.example/a.xlsx",
             "https://files.example//a.xlsx",
             "https://files.example/../a.xlsx",
@@ -332,7 +348,13 @@ mod tests {
                 assert_eq!(approved(source), Err(InvalidTarget { index: 0 }));
             }
         }
-        for target in ["https://files.xlsx", "https://files.example/a.xlsm"] {
+        assert_eq!(approved(Source::PowerQuery("https://data.example")), Ok(()));
+        for target in [
+            "https://files.xlsx",
+            "https://files.example/a.xlsm",
+            "https://files.example/.xlsx",
+            "https://files.example/reports/.xlsx",
+        ] {
             assert_eq!(
                 approved(Source::Workbook(target)),
                 Err(InvalidTarget { index: 0 })
@@ -371,6 +393,13 @@ mod tests {
         assert_eq!(
             Policy::RequireConsent { trusted: &[BOOK] }.check(complete(&entries), &excess),
             Err(TooManyApprovals)
+        );
+        let mut key = "a".repeat(MAX_CATALOG_KEY_BYTES);
+        assert_eq!(approved(Source::Odbc(&key)), Ok(()));
+        key.push('a');
+        assert_eq!(
+            approved(Source::Odbc(&key)),
+            Err(TargetTooLong { index: 0 })
         );
         let mut url = "https://data.example/".to_owned();
         url.push_str(&"a".repeat(MAX_TARGET_BYTES - url.len()));
