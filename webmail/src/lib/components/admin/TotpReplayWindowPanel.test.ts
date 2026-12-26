@@ -67,7 +67,8 @@ describe('TOTP replay protection', () => {
 			null, {}, Object.assign([], report), Object.assign(() => {}, report),
 			{ ...report, replayDenials: 'hidden@example.invalid' }, { ...report, activeLockouts: '0' },
 			{ ...report, revokedCredentials: NaN }, { ...report, driftWindowViolations: Infinity },
-			{ ...report, activeLockouts: 1.5 }, { ...report, replayDenials: Number.MAX_SAFE_INTEGER + 1 }
+			{ ...report, activeLockouts: 1.5 }, { ...report, replayDenials: Number.MAX_SAFE_INTEGER + 1 },
+			{ ...report, get activeLockouts() { throw new Error('hidden@private-seed'); } }
 		];
 		for (const key of Object.keys(report)) {
 			const incomplete = { ...report };

@@ -121,6 +121,15 @@ describe('Refresh', () => {
 		const extra = {
 			assertionId: 'private-assertion', idpUrl: 'https://private.invalid', subject: 'private-subject'
 		};
+		const extraTrap = { ...report, get assertionMeta() { throw new Error('private-meta'); } };
+		const allowedTrap = { ...report, get replayHits() { throw new Error('private-assertion'); } };
+		const { container: trapContainer } = render(Panel, { props: { report: allowedTrap as unknown as SamlAssertionWindowReport } });
+		expect(trapContainer.textContent).not.toContain('private-assertion');
+		expect(within(trapContainer).getByRole('status')).toHaveTextContent(/^The assertion report is unavailable\. Please try again later\.$/);
+		trapContainer.remove();
+		const { container: metaContainer } = render(Panel, { props: { report: extraTrap as unknown as SamlAssertionWindowReport } });
+		expect(metaContainer.textContent).not.toContain('private-meta');
+		metaContainer.remove();
 		const onRefresh = vi.fn().mockRejectedValueOnce(new Error(extra.subject)).mockResolvedValueOnce(extra);
 		const { container } = render(Panel, { props: { report: { ...report, ...extra }, onRefresh } });
 		const button = screen.getByRole('button', { name: 'Refresh report' });

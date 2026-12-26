@@ -17,14 +17,18 @@
 	] as const;
 
 	function snapshot(report: TotpReplayWindowReport | null) {
-		if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
-		// Only project complete, own numeric fields. Never forward the source object.
-		for (const { fields } of groups) {
-			if (!fields.every(key => Object.hasOwn(report, key))) return null;
+		try {
+			if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+			// Only project complete, own numeric fields. Never forward the source object.
+			for (const { fields } of groups) {
+				if (!fields.every(key => Object.hasOwn(report, key))) return null;
+			}
+			const { replayDenials, driftWindowViolations, activeLockouts, revokedCredentials } = report;
+			const counts = { replayDenials, driftWindowViolations, activeLockouts, revokedCredentials };
+			return Object.values(counts).every(n => Number.isSafeInteger(n) && n >= 0) ? counts : null;
+		} catch {
+			return null;
 		}
-		const { replayDenials, driftWindowViolations, activeLockouts, revokedCredentials } = report;
-		const counts = { replayDenials, driftWindowViolations, activeLockouts, revokedCredentials };
-		return Object.values(counts).every(n => Number.isSafeInteger(n) && n >= 0) ? counts : null;
 	}
 
 	const en = {

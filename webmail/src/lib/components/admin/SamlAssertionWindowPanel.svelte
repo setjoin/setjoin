@@ -12,18 +12,22 @@
 	export type SamlAssertionWindowReport = Readonly<Record<Field, number>>;
 
 	function snapshot(report: SamlAssertionWindowReport | null) {
-		if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+		try {
+			if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
 
-		// Read each allowed count once. Never enumerate or forward assertion metadata.
-		const counts = {} as Record<Field, number>;
-		for (const field of fields) {
-			if (!Object.hasOwn(report, field)) return null;
-			const n = report[field];
-			if (!Number.isSafeInteger(n) || n < 0) return null;
-			counts[field] = n || 0;
+			// Read each allowed count once. Never enumerate or forward assertion metadata.
+			const counts = {} as Record<Field, number>;
+			for (const field of fields) {
+				if (!Object.hasOwn(report, field)) return null;
+				const n = report[field];
+				if (!Number.isSafeInteger(n) || n < 0) return null;
+				counts[field] = n || 0;
+			}
+			if (!counts.cacheCapacity || counts.cacheEntries > counts.cacheCapacity) return null;
+			return counts;
+		} catch {
+			return null;
 		}
-		if (!counts.cacheCapacity || counts.cacheEntries > counts.cacheCapacity) return null;
-		return counts;
 	}
 
 	const en = {
