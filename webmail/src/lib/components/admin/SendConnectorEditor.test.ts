@@ -68,6 +68,14 @@ describe('SendConnectorEditor', () => {
 		expect(field(sizeLabel)).toHaveValue(150);
 	});
 
+	it('keeps the form clean when the pending address space is only whitespace', async () => {
+		render(Editor, { connector: connector(), onsave: vi.fn() });
+		await input(spaceLabel, '   ');
+		expect(screen.getByRole('status')).not.toHaveTextContent('Unsaved changes');
+		expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+	});
+
 	it('rejects malformed and duplicate address spaces and keeps unadded text visible', async () => {
 		const onsave = vi.fn();
 		render(Editor, { connector: connector(), onsave });
@@ -204,6 +212,23 @@ describe('SendConnectorEditor', () => {
 		await save();
 		expect(onsave).toHaveBeenCalledTimes(2);
 		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
+	it.each(['during', 'after'])('keeps confirmation and focus when the parent updates %s onsave', async (timing) => {
+		let submitted!: SendConnector;
+		const onsave = async (value: SendConnector) => {
+			submitted = { ...value, addressSpaces: [...value.addressSpaces] };
+			if (timing === 'during') await rerender({ connector: submitted });
+		};
+		const { rerender } = render(Editor, { connector: connector(), onsave });
+		await input('Connector name', '  Updated  ');
+		field(sizeLabel).focus();
+		await save();
+		if (timing === 'after') await rerender({ connector: submitted });
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Connector saved.'));
+		expect(field('Connector name')).toHaveValue('Updated');
+		expect(field('Connector name')).toHaveFocus();
+		expect(screen.queryByRole('button', { name: 'Save changes' })).toBeNull();
 	});
 
 	it('ignores a late completion after the parent opens another connector', async () => {
