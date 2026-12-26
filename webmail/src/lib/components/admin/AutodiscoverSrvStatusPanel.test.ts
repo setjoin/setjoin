@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import panelSource from './AutodiscoverSrvStatusPanel.svelte?raw';
 import Panel, {
 	type AutodiscoverSrvEndpoint, type AutodiscoverSrvStatus
 } from './AutodiscoverSrvStatusPanel.svelte';
@@ -24,6 +25,26 @@ afterEach(() => {
 });
 
 describe('Autodiscover SRV discovery', () => {
+	it('keeps wrapped actions padded and preserves focus and status dots in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const button = rules.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.srv-panel :global(button)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		const forced = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const styles = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		expect(styles.find(rule => rule.selectorText === '.srv-state::before')?.style.border)
+			.toBe('1px solid canvastext');
+		for (const selector of ['h2:focus', '.srv-panel :global(button:focus-visible)']) {
+			const focus = styles.find(rule => rule.selectorText.split(', ').includes(selector));
+			expect(focus?.style).toMatchObject({ outline: 'var(--space-0-5) solid Highlight', boxShadow: 'none' });
+		}
+	});
+
 	it('ranks by priority, descending weight and canonical name, keeping the best duplicate', () => {
 		const first = { ...endpoint, target: 'FIRST.example.org.', priority: 0, weight: 0 };
 		const high = { ...endpoint, target: 'high.example.org', weight: 65535 };
@@ -119,6 +140,47 @@ describe('Autodiscover SRV discovery', () => {
 });
 
 describe('Endpoint pinning', () => {
+	it.each([
+		['pin', 'Change requested'],
+		['unpin', 'Change unconfirmed']
+	] as const)('keeps the %s result until the first poll after settlement', async (action, message) => {
+		const pending = Promise.withResolvers<void>();
+		const change = vi.fn(() => pending.promise);
+		const initial = { ...status, pinnedTarget: action === 'pin' ? null : endpoint.target };
+		const { rerender } = render(Panel, { props: { status: initial, onPin: change, onUnpin: change } });
+		const live = screen.getByRole('status');
+		await fireEvent.click(action === 'pin' ? pin() : screen.getByRole('button', { name: /^Unpin endpoint/ }));
+		await rerender({ status: { domain: 'EXAMPLE.ORG.', endpoints: [], pinnedTarget: null } });
+		expect(screen.getByRole('status')).toBe(live);
+		expect(live).toHaveTextContent('Updating');
+		await rerender({ status: { ...initial, endpoints: [endpoint] } });
+		expect(live).toHaveTextContent('Updating');
+		expect(screen.getByRole('button')).toBeDisabled();
+		if (action === 'pin') pending.resolve();
+		else pending.reject(new Error('private diagnostics'));
+		expect(await screen.findByText(message, { exact: false })).toBe(live);
+		expect(live).not.toHaveTextContent('private diagnostics');
+		expect(screen.getByRole('button')).toBeDisabled();
+		expect(change).toHaveBeenCalledExactlyOnceWith(endpoint.target);
+		await rerender({ status: { ...initial, endpoints: [endpoint] } });
+		expect(live).toBeEmptyDOMElement();
+		expect(screen.getByRole('button')).toBeEnabled();
+	});
+
+	it('discards an outstanding result when leaving and returning to a domain', async () => {
+		const pending = Promise.withResolvers<void>();
+		const { rerender } = render(Panel, { props: { status, onPin: () => pending.promise } });
+		await fireEvent.click(pin());
+		await rerender({ status: { ...status, domain: 'example.net' } });
+		expect(pin()).toBeEnabled();
+		await rerender({ status });
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('status')).toBeEmptyDOMElement();
+		expect(pin()).toBeEnabled();
+	});
+
 	it('sends only the canonical host, prevents duplicate writes and waits for a confirmed pin', async () => {
 		let finish!: () => void;
 		const onPin = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
@@ -209,19 +271,27 @@ describe('Endpoint pinning', () => {
 
 	it('updates formal Chinese and German copy in place', async () => {
 		const view = render(Panel, { props: { status, onPin: vi.fn() } });
+		const region = screen.getByRole('region');
+		expect(region).toHaveAttribute('lang', 'en');
 		const button = pin();
 		button.focus();
 		setLocale('zh');
 		await tick();
-		expect(button).toHaveAccessibleName(/^固定终结点/);
+		expect(region).toHaveAttribute('lang', 'zh');
+		expect(button).toHaveAccessibleName(/^固定端点/);
+		expect(screen.getByRole('list')).toHaveAccessibleName('按连接顺序排列的端点');
 		expect(button).toHaveFocus();
 		await view.rerender({ status: { ...status, endpoints: [{ ...endpoint, dnsStatus: 'failed' }] } });
-		expect(screen.getByRole('status')).toHaveTextContent('您');
+		expect(screen.getByRole('status')).toHaveTextContent('所有端点均通过 DNS 验证后，您才能更改固定设置。');
 		expect(screen.getByText('DNS 验证失败')).toBeVisible();
 		setLocale('de');
 		await tick();
+		expect(region).toHaveAttribute('lang', 'de');
 		expect(screen.getByRole('status')).toHaveTextContent('Sie können');
 		expect(screen.getByText('DNS-Prüfung fehlgeschlagen')).toBeVisible();
 		expect(screen.getByRole('button', { name: /^Endpunkt festlegen/ })).toBeDisabled();
+		setLocale('zh');
+		await view.rerender({ status: { ...status, endpoints: [], pinnedTarget: endpoint.target } });
+		expect(screen.getByRole('alert')).toHaveTextContent('请您检查 DNS 记录和已固定的端点。');
 	});
 });

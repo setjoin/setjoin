@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import DocxTableSafetyPanel, { type DocxTableSafetyReport } from './DocxTableSafetyPanel.svelte';
@@ -125,6 +125,36 @@ describe('DocxTableSafetyPanel', () => {
 		expect(screen.getByRole('status')).toBe(status);
 	});
 
+	it('keeps a replacement check pending when the previous callback fails on the same report', async () => {
+		const { rerender, onRecheck } = setup();
+		const previous = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		onRecheck.mockReturnValueOnce(previous.promise);
+		const replacement = vi.fn(() => current.promise);
+		const action = screen.getByRole('button');
+		const status = screen.getByRole('status');
+		action.focus();
+		await fireEvent.click(action);
+		expect(action).toHaveAttribute('aria-busy', 'true');
+		await rerender({ onRecheck: replacement });
+		expect(action).toHaveFocus();
+		expect(action).toHaveAttribute('aria-disabled', 'false');
+		await fireEvent.click(action);
+		previous.reject(new Error('superseded'));
+		await expect(previous.promise).rejects.toThrow('superseded');
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(status).toHaveTextContent('Checking tables…');
+		expect(action).toHaveAttribute('aria-busy', 'true');
+		await fireEvent.click(action);
+		expect(onRecheck).toHaveBeenCalledExactlyOnceWith();
+		expect(replacement).toHaveBeenCalledExactlyOnceWith();
+		current.resolve();
+		await waitFor(() => expect(status).toHaveTextContent('The check found no table issues.'));
+		expect(action).toHaveAttribute('aria-disabled', 'false');
+		expect(action).toHaveFocus();
+	});
+
 	it('moves focus before removing an action and ignores late failures from an unavailable report', async () => {
 		const { rerender, onRecheck } = setup();
 		let fail!: () => void;
@@ -177,23 +207,30 @@ describe('DocxTableSafetyPanel', () => {
 	it('keeps the button wrapping, touch sized and visibly focused in both color modes', () => {
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
-		function buttonStyle(condition?: string, focus = false) {
+		function style(selector: string, condition?: string) {
 			const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
 				rule instanceof CSSMediaRule && rule.conditionText === condition);
-			const selector = '.docx-table-safety :global(button.sj-btn' + (focus ? ':focus-visible)' : ')');
 			return Array.from(condition ? media?.cssRules ?? [] : sheet.cssRules)
 				.filter(rule => rule instanceof CSSStyleRule)
-				.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
 		}
-		expect(buttonStyle()).toMatchObject({ height: 'auto', whiteSpace: 'normal' });
-		expect(buttonStyle('(pointer: coarse), (max-width: 767px)')).toMatchObject({
+		const button = '.docx-table-safety :global(button.sj-btn)';
+		const focus = '.docx-table-safety :global(button.sj-btn:focus-visible)';
+		const hover = '.docx-table-safety :global(button.sj-btn[aria-disabled="true"]:hover)';
+		expect(style('[role="alert"]')?.color).toBe('var(--danger-fg)');
+		expect(style(button)).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
 		});
-		expect(buttonStyle(undefined, true)).toBeUndefined();
-		expect(buttonStyle('(forced-colors: none)', true)).toMatchObject({
+		expect(style(hover, '(forced-colors: none)')?.background).toBe('var(--surface-card)');
+		expect(style(hover, '(forced-colors: active)')?.borderColor).toMatch(/^GrayText$/i);
+		expect(style(focus)).toBeUndefined();
+		expect(style(focus, '(forced-colors: none)')).toMatchObject({
 			outline: 'none', boxShadow: 'var(--focus-ring)'
 		});
-		expect(buttonStyle('(forced-colors: active)', true)).toMatchObject({
+		expect(style(focus, '(forced-colors: active)')).toMatchObject({
 			outline: '2px solid Highlight', boxShadow: 'none'
 		});
 	});

@@ -6,6 +6,7 @@
 //! the domain scope are resolved live from the governed grants via
 //! `AdminPrincipal` / `AdminPermissionProof`.
 #![forbid(unsafe_code)]
+pub mod abq_quarantine_plan;
 pub mod activesync_cert_pinning;
 pub mod client_version_policy;
 pub mod eas_app_allowlist_guard;

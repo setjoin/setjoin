@@ -152,11 +152,16 @@ impl ExportThrottlePlan {
         })
     }
 
-    // Valid polls advance the clock even when empty or rate limited.
-    fn observe(&mut self, now_ms: u64) -> Result<(), PlanError> {
+    fn check_time(&self, now_ms: u64) -> Result<(), PlanError> {
         if now_ms < self.clock_ms {
             return Err(PlanError::ClockRegression);
         }
+        Ok(())
+    }
+
+    // Valid polls advance the clock even when empty or rate limited.
+    fn observe(&mut self, now_ms: u64) -> Result<(), PlanError> {
+        self.check_time(now_ms)?;
         self.clock_ms = now_ms;
         Ok(())
     }
@@ -178,11 +183,11 @@ impl ExportThrottlePlan {
         }) {
             return Err(PlanError::DuplicateJob);
         }
-        self.observe(now_ms)?;
+        self.check_time(now_ms)?;
         self.jobs.try_reserve(1).map_err(|_| PlanError::Capacity)?;
         if !self.buckets.contains_key(&job.tenant_id) {
             if self.buckets.len() >= MAX_TENANTS {
-                self.reclaim_bucket()?;
+                self.reclaim_bucket(now_ms)?;
             }
             self.buckets.insert(
                 job.tenant_id,
@@ -192,6 +197,7 @@ impl ExportThrottlePlan {
                 },
             );
         }
+        self.clock_ms = now_ms;
         let ticket = Ticket(Arc::new(job));
         self.jobs.push_back(Job {
             ticket: ticket.clone(),
@@ -202,14 +208,13 @@ impl ExportThrottlePlan {
     }
 
     // Never restore a burst by evicting a partially depleted idle tenant.
-    fn reclaim_bucket(&mut self) -> Result<(), PlanError> {
+    fn reclaim_bucket(&mut self, now_ms: u64) -> Result<(), PlanError> {
         let live: BTreeSet<_> = self.jobs.iter().map(|j| j.ticket.job().tenant_id).collect();
         for (&id, bucket) in &self.buckets {
             if live.contains(&id) {
                 continue;
             }
-            let refilled =
-                bucket.refill(self.clock_ms, self.policy.bytes_per_second, self.capacity)?;
+            let refilled = bucket.refill(now_ms, self.policy.bytes_per_second, self.capacity)?;
             if refilled.units == self.capacity {
                 self.buckets.remove(&id);
                 return Ok(());
@@ -740,7 +745,7 @@ mod tests {
         }
         let before = plan.snapshot().unwrap();
         assert_eq!(
-            plan.enqueue(job(i64::MAX, 1, 1, LegalHold), 1).err(),
+            plan.enqueue(job(i64::MAX, 1, 1, LegalHold), u64::MAX).err(),
             Some(Capacity)
         );
         assert_eq!(plan.snapshot().unwrap(), before);

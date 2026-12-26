@@ -35,7 +35,7 @@
 			passed: 'Bestandene Prüfungen',
 			warning: 'Beenden Sie die Freigabe. Das Publikum könnte private Inhalte sehen.',
 			hiddenSlidesExcluded: ['Ausgeblendete Folien', 'Ausgeschlossen', 'Nicht ausgeschlossen'],
-			speakerNotesStripped: ['Vortragsnotizen', 'Entfernt', 'Nicht entfernt'],
+			speakerNotesStripped: ['Sprechernotizen', 'Entfernt', 'Nicht entfernt'],
 			privateReviewCommentsWithheld: ['Private Überprüfungskommentare', 'Zurückgehalten', 'Nicht zurückgehalten'],
 			show: 'Tipps zur Freigabe anzeigen', hide: 'Tipps zur Freigabe ausblenden',
 			tips: 'Geben Sie nur das Fenster der Bildschirmpräsentation frei. Behalten Sie die Referentenansicht auf Ihrem Bildschirm und prüfen Sie vor der Freigabe die Publikumsansicht.'
@@ -164,6 +164,7 @@
 		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;
+		padding-block: var(--space-1);
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}

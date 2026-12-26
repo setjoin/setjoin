@@ -24,6 +24,7 @@ pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
 pub mod ink_undo_oplog;
 pub mod notes_workspace_facade;
+pub mod ocr_meta_guard;
 pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_merge;

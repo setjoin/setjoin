@@ -15,6 +15,7 @@ pub mod exchange_idle_bridge;
 pub mod expunge_vanished_plan;
 mod folders;
 mod hooks;
+pub mod id_command_guard;
 mod idle;
 pub mod idle_notify;
 pub mod list_status_guard;
@@ -26,6 +27,7 @@ mod oauth;
 pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
+pub mod quota_root_guard;
 pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;

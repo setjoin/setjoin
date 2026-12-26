@@ -138,7 +138,7 @@
 	}
 </script>
 
-<section class="dane-panel" aria-labelledby="{uid}-title">
+<section class="dane-panel" lang={$locale} aria-labelledby="{uid}-title">
 	<header>
 		<h2 id="{uid}-title" bind:this={heading} tabindex="-1">{copy.title}</h2>
 		<div class="dane-actions" bind:this={actions}>
@@ -246,8 +246,9 @@
 		border-inline-start: var(--space-1) solid var(--danger-solid);
 		background: var(--danger-bg);
 	}
-	.dane-actions, .dane-actions :global(button) { max-width: 100%; }
+	.dane-actions { max-width: 100%; }
 	.dane-actions :global(button) {
+		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;
 		white-space: normal;
@@ -270,15 +271,21 @@
 	}
 
 	@media (forced-colors: active) {
-		.dane-panel, .dane-ad, [role="alert"], .dane-actions :global(button) {
+		.dane-panel, .dane-ad, [role="alert"] {
 			border: 1px solid ButtonBorder;
 			color: CanvasText;
 			box-shadow: none;
 		}
+		.dane-ad::before { border: 1px solid CanvasText; }
 		li { border-color: ButtonBorder; }
+		.dane-actions :global(button) {
+			border: 1px solid ButtonBorder;
+			color: ButtonText;
+			box-shadow: none;
+		}
 		.dane-actions :global(button:disabled) { color: GrayText; border-color: GrayText; }
 		h2:focus-visible, .dane-actions :global(button:focus-visible) {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

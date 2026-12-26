@@ -62,6 +62,16 @@ describe("offline checkpoint admission", () => {
 		expect(guard.openAccount("9007199254740991", signal)).not.toBeNull();
 	});
 
+	it("rejects embedded line and paragraph separators without advancing the cursor", () => {
+		const { session, initial } = fixture();
+		const prior = session.advance("mail", initial, 1, "first")!;
+		for (const cursor of ["a\u2028b", "a\u2029b"]) {
+			expect(session.advance("mail", prior, 2, cursor)).toBeNull();
+			expect(session.head("mail")).toBe(prior);
+			expect(session.read("mail", prior)).toBe("first");
+		}
+	});
+
 	it("rejects malformed streams, unsafe sequences and ambiguous input without coercion", () => {
 		const { session, initial } = fixture();
 		const getter = vi.fn(() => {

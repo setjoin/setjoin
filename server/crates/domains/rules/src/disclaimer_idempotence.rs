@@ -75,33 +75,34 @@ pub fn apply(
     scope: &MarkerScope<'_>,
     max_bytes: usize,
 ) -> Result<Outcome, Error> {
-    let Envelope::Clear { plain, html } = envelope else {
-        return Ok(Outcome::Preserved);
-    };
     if scope.key == &[0; 32] || scope.message_id == [0; 16] {
         return Err(Error::InvalidScope);
     }
     if rule.rule_id <= 0 {
         return Err(Error::InvalidRule);
     }
-    if plain.is_none() && html.is_none() {
-        return Err(Error::InvalidBody);
-    }
     if !(1..=MAX_BODY_BYTES).contains(&max_bytes) {
         return Err(Error::Limit);
     }
-    let mut remaining = max_bytes;
-    for body in [plain.as_deref(), html.as_deref()].into_iter().flatten() {
-        remaining = remaining.checked_sub(body.len()).ok_or(Error::Limit)?;
-        if body.contains('\0') {
-            return Err(Error::InvalidBody);
-        }
-    }
-
     let text = rule.plain.map(validate).transpose()?;
     let fragment = rule.html.map(validate).transpose()?;
     let fallback = fragment.as_deref().map(html_text).transpose()?;
     let text = text.or(fallback).ok_or(Error::InvalidDisclaimer)?;
+
+    let Envelope::Clear { plain, html } = envelope else {
+        return Ok(Outcome::Preserved);
+    };
+    if plain.is_none() && html.is_none() {
+        return Err(Error::InvalidBody);
+    }
+    let mut remaining = max_bytes;
+    for body in [plain.as_deref(), html.as_deref()].into_iter().flatten() {
+        remaining = remaining.checked_sub(body.len()).ok_or(Error::Limit)?;
+        if body.chars().any(invalid_text_char) {
+            return Err(Error::InvalidBody);
+        }
+    }
+
     let mut pending = Vec::new();
     for (part, format) in [(plain, BodyFormat::PlainText), (html, BodyFormat::Html)] {
         let Some(body) = part else { continue };
@@ -141,18 +142,30 @@ pub fn apply(
     Ok(Outcome::Inserted)
 }
 
+fn invalid_text_char(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
+}
+
+fn normalize_lines(mut rest: &str, invalid: Error) -> Result<String, Error> {
+    // Each CRLF shrinks by one byte, so no push can grow this allocation.
+    let mut lf = String::new();
+    lf.try_reserve_exact(rest.len()).map_err(|_| Error::Limit)?;
+    while let Some((line, after)) = rest.split_once('\r') {
+        rest = after.strip_prefix('\n').ok_or(invalid)?;
+        lf.push_str(line);
+        lf.push('\n');
+    }
+    lf.push_str(rest);
+    Ok(lf)
+}
+
 fn validate(value: &str) -> Result<String, Error> {
     if value.len() > MAX_DISCLAIMER_BYTES {
         return Err(Error::Limit);
     }
-    let value = value.replace("\r\n", "\n");
-    if value.trim().is_empty()
-        || value.contains(PREFIX)
-        || value.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\t'))
-                || matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-    {
+    let value = normalize_lines(value, Error::InvalidDisclaimer)?;
+    if value.trim().is_empty() || value.contains(PREFIX) || value.chars().any(invalid_text_char) {
         return Err(Error::InvalidDisclaimer);
     }
     Ok(value)
@@ -325,11 +338,7 @@ impl MarkerScope<'_> {
         // Normalize only the comparison view. The byte count frames multiline
         // content unambiguously even if another rule follows immediately.
         let normalized = if body.contains('\r') {
-            let lf = body.replace("\r\n", "\n");
-            if lf.contains('\r') {
-                return Err(Error::InvalidBody);
-            }
-            Cow::Owned(lf)
+            Cow::Owned(normalize_lines(body, Error::InvalidBody)?)
         } else {
             Cow::Borrowed(body)
         };
@@ -461,6 +470,32 @@ mod tests {
                 );
                 assert_eq!(parts(&retry), (plain.as_str(), html.as_str()));
             }
+        }
+    }
+
+    #[test]
+    fn comparison_normalizes_only_crlf_and_never_rewrites_the_source() {
+        let original = "一\r\n\r\n二\n三\r\n";
+        assert_eq!(
+            normalize_lines(original, Error::InvalidBody).unwrap(),
+            "一\n\n二\n三\n"
+        );
+        let mut message = clear(Some(original), None);
+        assert_eq!(insert(&mut message, NOTICE), Ok(Outcome::Inserted));
+        assert!(parts(&message).0.starts_with(original));
+        let inserted = parts(&message).0.to_owned();
+        assert_eq!(insert(&mut message, NOTICE), Ok(Outcome::AlreadyPresent));
+        assert_eq!(parts(&message).0, inserted);
+        for bad in [
+            "a\r\nb\r",
+            "a\r\r\nb",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{2066}b",
+        ] {
+            let mut message = clear(Some(bad), None);
+            assert_eq!(insert(&mut message, NOTICE), Err(Error::InvalidBody));
+            assert_eq!(parts(&message).0, bad);
         }
     }
 
@@ -678,19 +713,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalid_inputs_fail_closed() {
-        let mut message = clear(Some("Body"), None);
+    fn assert_invalid_policy_rejected(message: &mut Envelope) {
         for plain in [
             None,
             Some(" "),
             Some("X\0"),
             Some("x\rY"),
             Some("\u{202e}x"),
+            Some("x\u{2028}y"),
+            Some("x\u{2029}y"),
             Some("[setjoin-disclaimer:1]"),
         ] {
             assert_eq!(
-                insert(&mut message, Disclaimer { plain, ..NOTICE }),
+                insert(message, Disclaimer { plain, ..NOTICE }),
                 Err(Error::InvalidDisclaimer)
             );
         }
@@ -705,19 +740,16 @@ mod tests {
             },
         ] {
             assert_eq!(
-                apply(&mut message, NOTICE, &scope, MAX_BODY_BYTES),
+                apply(message, NOTICE, &scope, MAX_BODY_BYTES),
                 Err(Error::InvalidScope)
             );
         }
         for budget in [0, usize::MAX] {
-            assert_eq!(
-                apply(&mut message, NOTICE, &SCOPE, budget),
-                Err(Error::Limit)
-            );
+            assert_eq!(apply(message, NOTICE, &SCOPE, budget), Err(Error::Limit));
         }
         assert_eq!(
             insert(
-                &mut message,
+                message,
                 Disclaimer {
                     rule_id: 0,
                     ..NOTICE
@@ -725,6 +757,17 @@ mod tests {
             ),
             Err(Error::InvalidRule)
         );
+        let invalid_html = Disclaimer {
+            html: Some("<b>"),
+            ..NOTICE
+        };
+        assert_eq!(insert(message, invalid_html), Err(Error::InvalidHtml));
+    }
+
+    #[test]
+    fn invalid_inputs_fail_closed() {
+        let mut message = clear(Some("Body"), None);
+        assert_invalid_policy_rejected(&mut message);
         assert_eq!(parts(&message).0, "Body");
         for mut bad in [
             clear(None, None),
@@ -742,6 +785,7 @@ mod tests {
             Envelope::Signed(wire.to_vec()),
             Envelope::Encrypted(wire.to_vec()),
         ] {
+            assert_invalid_policy_rejected(&mut message);
             assert_eq!(
                 apply(&mut message, NOTICE, &SCOPE, 1),
                 Ok(Outcome::Preserved)

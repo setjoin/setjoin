@@ -13,7 +13,6 @@ pub const MAX_COMMANDS: usize = 64;
 /// Excludes the slash.
 pub const MAX_NAME_BYTES: usize = 32;
 pub const MAX_ARGUMENT_BYTES: usize = 1_024;
-const MAX_LINE_BYTES: usize = 1 + MAX_NAME_BYTES + 1 + MAX_ARGUMENT_BYTES;
 
 pub const WINDOW_MS: u64 = 60_000;
 pub const USER_LIMIT: usize = 10;
@@ -126,11 +125,11 @@ fn parse(line: &str) -> Result<(&str, &str), Denial> {
         return Err(Denial::InvalidCommand);
     }
     let (name, args) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !valid_name(name) {
+        return Err(Denial::InvalidCommand);
+    }
     if args.len() > MAX_ARGUMENT_BYTES {
         return Err(Denial::InvalidArguments);
-    }
-    if line.len() > MAX_LINE_BYTES || !valid_name(name) {
-        return Err(Denial::InvalidCommand);
     }
     // Reject the entire input before any trimming or normalization. Include
     // Unicode line separators, directional marks, overrides and isolates.
@@ -524,6 +523,10 @@ mod tests {
         let line = format!("/{name} {args}");
         assert_eq!(parse(&line), Ok((name.as_str(), args.as_str())));
         assert_eq!(parse(&format!("{line}x")), Err(Denial::InvalidArguments));
+        assert_eq!(
+            parse(&format!("/Help {args}x")),
+            Err(Denial::InvalidCommand)
+        );
         assert_eq!(
             parse(&format!("/help {args}x")),
             Err(Denial::InvalidArguments)

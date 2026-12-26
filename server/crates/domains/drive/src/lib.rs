@@ -3,6 +3,7 @@
 pub mod core;
 pub mod git_archive_cap;
 pub mod git_blob_gc_plan;
+pub mod git_bundle_guard;
 pub mod git_commit_sig_guard;
 pub mod git_hook_payload_guard;
 pub mod git_lfs_lock_table;

@@ -96,13 +96,49 @@ pub enum Decision {
     },
 }
 
+// Exact directory keys must not differ only by hidden characters. Unicode
+// 17.0 Cf, Default_Ignorable_Code_Point, line/paragraph separators and
+// braille blank, in addition to the Cc controls covered by is_control.
+fn invalid_tag_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061c}'
+                | '\u{06dd}'
+                | '\u{070f}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08e2}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{110bd}'
+                | '\u{110cd}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
 fn validate_tags(tags: &BTreeSet<String>) -> Result<(), Error> {
     if tags.len() > MAX_EQUIPMENT_TAGS
         || tags.iter().any(|tag| {
             tag.is_empty()
                 || tag.len() > MAX_TAG_BYTES
                 || tag.trim() != tag
-                || tag.chars().any(char::is_control)
+                || tag.chars().any(invalid_tag_char)
         })
     {
         return Err(Error::InvalidEquipment);
@@ -364,13 +400,32 @@ mod tests {
 
     #[test]
     fn malformed_and_oversized_equipment_on_either_side_fails_closed() {
+        let hidden = [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{061c}',
+            '\u{180e}',
+            '\u{2800}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{13430}',
+            '\u{e007f}',
+            '\u{e0100}',
+        ]
+        .into_iter()
+        .chain('\u{200b}'..='\u{200f}')
+        .chain('\u{2028}'..='\u{202e}')
+        .chain('\u{2060}'..='\u{206f}');
         for tags in [
             BTreeSet::from([String::new()]),
             BTreeSet::from([" screen".into()]),
             BTreeSet::from(["a\0b".into()]),
             BTreeSet::from(["x".repeat(MAX_TAG_BYTES + 1)]),
             (0..=MAX_EQUIPMENT_TAGS).map(|i| i.to_string()).collect(),
-        ] {
+        ]
+        .into_iter()
+        .chain(hidden.map(|ch| BTreeSet::from([format!("scr{ch}een")])))
+        {
             let mut c = case();
             c.request.required_equipment = &tags;
             assert_eq!(c.check(), Err(Error::InvalidEquipment));
@@ -378,6 +433,7 @@ mod tests {
             c.policy.equipment = &tags;
             assert_eq!(c.check(), Err(Error::InvalidEquipment));
         }
+        assert_eq!(validate_tags(&BTreeSet::from(["投影仪 4K".into()])), Ok(()));
     }
 
     #[test]
