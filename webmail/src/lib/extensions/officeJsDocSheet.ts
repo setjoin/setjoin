@@ -58,15 +58,24 @@ function refuse(code: Refusal): never {
 	throw new OfficeJsDocumentError(code);
 }
 
-// Accept only plain data. An extra operation or fallback must never be silently discarded.
-function exact(value: unknown, keys: readonly string[]): value is Record<string, unknown> {
-	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+// Capture own data values once. A proxy's property reads can differ from its descriptors.
+function ownData(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
 	const proto = Object.getPrototypeOf(value);
-	return (proto === Object.prototype || proto === null) && Reflect.ownKeys(value).length === keys.length &&
-		keys.every(key => {
-			const field = Object.getOwnPropertyDescriptor(value, key);
-			return field?.enumerable && 'value' in field;
-		});
+	if (proto !== Object.prototype && proto !== null) return null;
+	const names = Reflect.ownKeys(value);
+	if (names.length !== keys.length || !keys.every(key => names.includes(key))) return null;
+	const fields: Record<string, unknown> = {};
+	for (const key of keys) {
+		const field = Object.getOwnPropertyDescriptor(value, key);
+		if (!field?.enumerable || !('value' in field)) return null;
+		fields[key] = field.value;
+	}
+	return fields;
+}
+
+function exact(value: unknown, keys: readonly string[]): boolean {
+	return ownData(value, keys) !== null;
 }
 
 function identifier(value: unknown): value is string {
@@ -102,7 +111,8 @@ function selection(target: OfficeJsSelection): OfficeJsSelection {
 }
 
 function matches(target: OfficeJsSelection, input: unknown): boolean {
-	return exact(input, Object.keys(target)) && Object.entries(target).every(([key, value]) => input[key] === value);
+	const fields = ownData(input, Object.keys(target));
+	return fields !== null && Object.entries(target).every(([key, value]) => fields[key] === value);
 }
 
 function plainText(value: unknown): value is string {
@@ -131,7 +141,7 @@ function content(target: OfficeJsSelection, value: unknown): Content {
 		Object.freeze(vector(row, target.columnCount).map(cell => {
 			if (typeof cell === 'boolean' || (typeof cell === 'number' && Number.isFinite(cell))) return cell;
 			// Excel Range.values may interpret a string with these prefixes as a formula.
-			if (plainText(cell) && !/^[=+-]/.test(cell)) return cell;
+			if (plainText(cell) && !/^\s*[=+@-]/.test(cell)) return cell;
 			return refuse('unsupported');
 		}))
 	));
@@ -227,18 +237,22 @@ function documentEntry(
 		const event = Object.freeze({ type, target, revision: active().revision });
 		let listenerFailures = 0;
 		notifying = true;
-		for (const listener of [...listeners]) {
-			active();
-			if (!listeners.has(listener)) continue;
-			try {
-				listener(event);
-			} catch {
-				// A broken observer must not turn an acknowledged write into a retry.
-				listenerFailures++;
+		try {
+			for (const listener of [...listeners]) {
+				if (signal.aborted || !current()) break;
+				if (!listeners.has(listener)) continue;
+				try {
+					listener(event);
+				} catch {
+					// A broken observer must not turn an acknowledged write into a retry.
+					listenerFailures++;
+				}
 			}
+		} finally {
+			notifying = false;
 		}
-		notifying = false;
-		active();
+		// Teardown stops delivery, but an acknowledged change is already committed.
+		if (type === 'selected') active();
 		return Object.freeze({ ...event, listenerFailures });
 	}
 
@@ -264,11 +278,12 @@ function documentEntry(
 		const before = active();
 		if (permission === 'ReadDocument') refuse('permission-denied');
 		if (!selected) refuse('not-selected');
-		if (!exact(input, ['target', 'requestId', 'baseRevision', 'value']) ||
-			!identifier(input.requestId) || !index(input.baseRevision)) refuse('unsupported');
-		if (!matches(target, input.target)) refuse('permission-denied');
-		const { requestId, baseRevision } = input;
-		const value = content(target, input.value);
+		const fields = ownData(input, ['target', 'requestId', 'baseRevision', 'value']);
+		if (!fields) refuse('unsupported');
+		const { requestId, baseRevision } = fields;
+		if (!identifier(requestId) || !index(baseRevision)) refuse('unsupported');
+		if (!matches(target, fields.target)) refuse('permission-denied');
+		const value = content(target, fields.value);
 		const request = Object.freeze({ target, requestId, baseRevision, value });
 		if (writes.attempted.has(requestId)) refuse('duplicate');
 		if (writes.pending || notifying) refuse('busy');
@@ -284,13 +299,15 @@ function documentEntry(
 				};
 				save(request, signal).then(resolve, reject);
 			});
+			cancel = undefined;
 			active();
 			const revision = receiptRevision(result, request);
-			if (revision < writes.revision) refuse('conflict');
+			if (revision <= writes.revision) refuse('conflict');
 			writes.revision = revision;
 			snapshot = Object.freeze({ target, revision, value });
 			return notify('changed');
 		} catch (error) {
+			cancel = undefined;
 			active();
 			// Reopen on fresh authoritative state before acting on a conflict or unknown outcome.
 			entry.close();
@@ -299,7 +316,6 @@ function documentEntry(
 		} finally {
 			// An abort listener may already have started a different entry's write.
 			if (writes.pending === requestId) writes.pending = null;
-			cancel = undefined;
 		}
 	}
 

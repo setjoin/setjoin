@@ -156,7 +156,10 @@ describe('Office.js document selections', () => {
 		for (const patch of [
 			{ value: 'text' }, { value: [[1, 2]] }, { value: [[1], [2, 3]] },
 			{ value: [new Array<number>(2), [1, 2]] }, { value: [[NaN, 2], [3, 4]] },
-			{ value: [['=A1', 2], [3, 4]] }, { format: 'hidden' }, { fallback: 'Word' }
+			{ value: [['=A1', 2], [3, 4]] }, { value: [['@A1', 2], [3, 4]] },
+			{ value: [[' \t=A1', 2], [3, 4]] }, { value: [['\t@A1', 2], [3, 4]] },
+			{ value: [[' +A1', 2], [3, 4]] }, { value: [['\t-A1', 2], [3, 4]] },
+			{ format: 'hidden' }, { fallback: 'Word' }
 		]) {
 			await expect(pane.write({ ...request, ...patch })).rejects.toMatchObject({ code: 'unsupported' });
 		}
@@ -189,6 +192,33 @@ describe('Office.js document selections', () => {
 });
 
 describe('Office.js conditional write receipts and teardown', () => {
+	it('validates and dispatches the same own data values without consulting proxy reads', async () => {
+		const save = vi.fn(accept);
+		const { pane } = running(save);
+		const foreign = new Proxy({ ...word, rangeId: 'other' }, {
+			get: (_, key) => Reflect.get(word, key)
+		});
+		await expect(pane.write({ ...change, target: foreign })).rejects.toMatchObject({ code: 'permission-denied' });
+		const get = vi.fn(() => { throw new Error('unexpected property read'); });
+		const request = new Proxy(change, { get });
+		await expect(pane.write(request)).resolves.toMatchObject({ revision: 5 });
+		expect(get).not.toHaveBeenCalled();
+		expect(save).toHaveBeenCalledOnce();
+		expect(save.mock.calls[0][0]).toEqual(change);
+	});
+
+	it('rejects a receipt matching a newer snapshot already opened by a sibling', async () => {
+		const { pane, adapter } = running();
+		const listener = vi.fn();
+		pane.subscribe(listener);
+		const pending = pane.write(change);
+		const sibling = adapter.open('commands', 'edit', { ...initial, revision: 5, value: 'Concurrent edit' });
+		await expect(pending).rejects.toMatchObject({ code: 'conflict' });
+		expect(listener).not.toHaveBeenCalled();
+		sibling.select(word);
+		expect(sibling.read().value).toBe('Concurrent edit');
+	});
+
 	it('serializes sibling writes, fences stale snapshots and consumes each dispatched ID once', async () => {
 		const save = vi.fn(accept);
 		const { pane, adapter } = running(save);
@@ -253,6 +283,28 @@ describe('Office.js conditional write receipts and teardown', () => {
 		expect(observer).toHaveBeenCalledOnce();
 		expect(pane.read().revision).toBe(5);
 	});
+
+	for (const cause of ['close', 'revoke'] as const) {
+		it(`preserves the committed result and stops delivery on ${cause} inside a changed listener`, async () => {
+			const save = vi.fn(accept);
+			const { pane, controller } = running(save);
+			const first = vi.fn((event: OfficeJsDocumentEvent) => {
+				if (event.type !== 'changed') return;
+				if (cause === 'close') pane.close();
+				else controller.revokePermission('ReadWriteDocument');
+			});
+			const late = vi.fn();
+			pane.subscribe(first);
+			pane.subscribe(late);
+			await expect(pane.write(change)).resolves.toEqual({
+				type: 'changed', target: word, revision: 5, listenerFailures: 0
+			});
+			expect(first).toHaveBeenCalledOnce();
+			expect(late).not.toHaveBeenCalled();
+			expect(save).toHaveBeenCalledOnce();
+			expect(() => pane.read()).toThrow('revoked');
+		});
+	}
 
 	it('stops delivery inside an event and retires all sibling entries on revocation', () => {
 		const { pane, controller, adapter } = running();
