@@ -11,7 +11,7 @@
 use super::pst_export_plan::MAX_VOLUME_BYTES;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 
 pub const MAX_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 65_536;
@@ -336,7 +336,7 @@ impl PstChunkLedger {
                 let len = remaining.min(buffer.len());
                 let part = buffer.get_mut(..len).ok_or(Overflow)?;
                 file.read_exact(part).map_err(|err| match err.kind() {
-                    std::io::ErrorKind::UnexpectedEof => FileSizeMismatch,
+                    ErrorKind::UnexpectedEof => FileSizeMismatch,
                     _ => ReadFailed,
                 })?;
                 chunk.update(&*part);
@@ -347,8 +347,13 @@ impl PstChunkLedger {
                 return Err(ChunkDigestMismatch);
             }
         }
-        if file.read(&mut [0]).map_err(|_| ReadFailed)? != 0 {
-            return Err(FileSizeMismatch);
+        loop {
+            match file.read(&mut [0]) {
+                Ok(0) => break,
+                Ok(_) => return Err(FileSizeMismatch),
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(ReadFailed),
+            }
         }
         if <[u8; 32]>::from(whole.finalize()) != self.transfer.file_sha256 {
             return Err(FileDigestMismatch);
@@ -709,6 +714,26 @@ mod tests {
         );
         assert_eq!(ledger.commit(first, b"x")?, Replay);
         assert_eq!(ledger.checkpoint(), full);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_eof_probe_still_checks_for_trailing_bytes() -> Result<(), LedgerError> {
+        struct InterruptOnce(bool);
+        impl Read for InterruptOnce {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::take(&mut self.0) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                Ok(0)
+            }
+        }
+        let file = b"abc".as_slice();
+        let mut ledger = PstChunkLedger::new(transfer(file))?;
+        ledger.commit(chunk(0, file), file)?;
+        assert_eq!(ledger.complete(file.chain(InterruptOnce(true)))?.bytes, 3);
+        let extra = file.chain(InterruptOnce(true)).chain(b"x".as_slice());
+        assert_eq!(ledger.complete(extra), Err(FileSizeMismatch));
         Ok(())
     }
 

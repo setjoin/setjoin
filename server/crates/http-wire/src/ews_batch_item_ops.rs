@@ -10,6 +10,7 @@
 pub use crate::ews_create_item::{FolderId, ItemId, MAX_DEPTH};
 pub use crate::ews_soap::MAX_BODY_BYTES;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const MESSAGES: &str = "http://schemas.microsoft.com/exchange/services/2006/messages";
@@ -68,23 +69,41 @@ impl Operation {
 }
 
 /// Only explicit SetItemField changes are supported. An empty subject clears it.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub struct Updates {
     pub subject: Option<String>,
     pub is_read: Option<bool>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+impl fmt::Debug for Updates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Updates")
+            .field("has_subject", &self.subject.is_some())
+            .field("is_read", &self.is_read)
+            .finish()
+    }
+}
+
+#[derive(Eq, PartialEq)]
 struct Entry {
     item: ItemId,
     updates: Option<Updates>,
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub struct Request {
     mailbox_id: i64,
     operation: Operation,
     entries: Vec<Result<Entry, ItemError>>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("operation", &self.operation.name())
+            .field("item_count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Supply only authorized rows for the requested IDs. Absence and foreign
@@ -109,13 +128,22 @@ pub struct FolderState<'a> {
 }
 
 /// A single eligible action. Use the mailbox and version together in the write.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Mutation<'a> {
     pub mailbox_id: i64,
     pub operation: &'a Operation,
     pub id: &'a str,
     pub expected_change_key: &'a str,
     pub updates: Option<&'a Updates>,
+}
+
+impl fmt::Debug for Mutation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mutation")
+            .field("operation", &self.operation.name())
+            .field("updates", &self.updates)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1082,6 +1110,23 @@ mod tests {
                 let stale = decode_request(xml.replace("f1", "old").as_bytes(), 42).unwrap();
                 assert_eq!(stale.plan(&state).unwrap().mutations().count(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn subject_text_is_absent_from_request_and_plan_diagnostics() {
+        let subject = "<t:SetItemField><t:FieldURI FieldURI='item:Subject'/><t:Message><t:Subject>PrivateSubject</t:Subject></t:Message></t:SetItemField>";
+        let xml = update(&change("one", subject));
+        let request = decode_request(xml.as_bytes(), 42).unwrap();
+        let plan = request.plan(&mailbox(&[row("one")])).unwrap();
+        let [Receipt::Success(action)] = plan.receipts() else {
+            panic!("expected a single update");
+        };
+        let updates = action.updates.unwrap();
+        assert_eq!(updates.subject.as_deref(), Some("PrivateSubject"));
+        for value in [&request as &dyn fmt::Debug, updates, action, &plan] {
+            assert!(!format!("{value:?}").contains("PrivateSubject"));
+            assert!(!format!("{value:#?}").contains("PrivateSubject"));
         }
     }
 
