@@ -1,4 +1,5 @@
 mod denylist;
+pub mod quarantine_release_sod_guard;
 pub mod registry;
 pub mod tracker;
 pub use denylist::AuthDenylist;

@@ -46,6 +46,7 @@ pub mod push_delivery;
 pub mod recovery;
 
 pub mod webauthn;
+pub mod webauthn_sign_count_guard;
 
 pub mod oidc;
 pub mod possession;

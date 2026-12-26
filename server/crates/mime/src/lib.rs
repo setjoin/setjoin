@@ -5,6 +5,7 @@
 mod addr;
 mod bytes;
 mod date;
+pub mod header_folding_abuse_guard;
 pub mod journal_envelope;
 mod media;
 pub mod office;
