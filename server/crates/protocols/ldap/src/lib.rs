@@ -26,6 +26,7 @@ pub mod modify_dn_scope_guard;
 pub mod paged_cookie_guard;
 pub mod paged_results_cookie_guard;
 pub mod paged_session_cap;
+pub mod password_modify_policy_guard;
 pub mod password_policy_eval;
 pub mod proxy_address_resolver;
 pub mod range_retrieval_guard;
