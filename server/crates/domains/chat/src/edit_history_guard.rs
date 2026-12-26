@@ -70,6 +70,8 @@ pub struct LiveMessage<'a> {
 pub struct EditHistoryGuard {
     message: Message,
     creation_cap: u32,
+    // MemberView exposes the revision but omits its timestamp.
+    last_at_secs: i64,
     ledger: MessageEditLedger,
 }
 
@@ -136,11 +138,12 @@ impl EditHistoryGuard {
         Ok(Self {
             message,
             creation_cap: policy.max_revisions,
+            last_at_secs: message.created_at_secs,
             ledger,
         })
     }
 
-    fn check_write(
+    fn authorize_write(
         &self,
         actor: Actor,
         write: Write,
@@ -153,19 +156,37 @@ impl EditHistoryGuard {
         {
             return Err(LedgerError::AccessDenied);
         }
-        let holds = write.holds.ok_or(LedgerError::AccessDenied)?;
+        if write.policy.tenant_id != self.message.tenant_id {
+            return Err(LedgerError::AccessDenied);
+        }
+        write.holds.ok_or(LedgerError::AccessDenied)
+    }
+
+    fn check_write(
+        &self,
+        head: MemberView<'_>,
+        write: Write,
+        action: Action,
+    ) -> Result<(), LedgerError> {
+        let MemberView::Live { revision, .. } = head else {
+            return Err(LedgerError::AccessDenied);
+        };
+        if write.expected_revision != revision {
+            return Err(LedgerError::RevisionConflict);
+        }
+        if write.now_secs < self.last_at_secs {
+            return Err(LedgerError::InvalidTime);
+        }
         let deadline = write.policy.deadline(self.message)?;
         if action == Action::Edited {
             if write.now_secs >= deadline {
                 return Err(LedgerError::WindowClosed);
             }
-            // The ledger checks this same expected revision against the live
-            // head before appending. A stale lower number cannot bypass a cap.
-            if write.expected_revision >= self.creation_cap.min(write.policy.max_revisions) {
+            if revision >= self.creation_cap.min(write.policy.max_revisions) {
                 return Err(LedgerError::RevisionLimit);
             }
         }
-        Ok(holds)
+        Ok(())
     }
 
     /// The ledger preserves exact prior bodies across hold changes and appends
@@ -177,19 +198,23 @@ impl EditHistoryGuard {
         };
         let grant = write.grant;
         let outcome = actor(user)
-            .and_then(|actor| self.check_write(actor, write, action))
+            .and_then(|actor| self.authorize_write(actor, write, action))
             .and_then(|holds| {
-                self.ledger.apply(
-                    MemberAccess::for_user(user, grant.target, grant.access),
+                let member = MemberAccess::for_user(user, grant.target, grant.access);
+                self.check_write(self.ledger.member_view(member)?, write, action)?;
+                let revision = self.ledger.apply(
+                    member,
                     write.expected_revision,
                     write.now_secs,
                     holds,
                     change,
-                )
+                )?;
+                self.last_at_secs = write.now_secs;
+                Ok(revision)
             });
         Audit {
-            tenant_id: user.domain_id(),
-            target: grant.target,
+            tenant_id: Some(self.message.tenant_id),
+            target: self.message.target,
             actor_id: user.user().get(),
             action,
             at_secs: write.now_secs,
@@ -230,6 +255,99 @@ fn live_message(view: MemberView<'_>) -> Option<LiveMessage<'_>> {
         MemberView::Tombstone { .. } => None,
     }
 }
+
+// Principals can only be minted by authz. Compile both modules together in
+// the isolated doctest crate so only the principal inputs need stand-ins.
+#[cfg(doctest)]
+/// ```rust
+/// extern crate self as setjoin_authz;
+/// use setjoin_chat::{reaction_pin_policy, retention_purge_plan, MANAGE, VIEW};
+/// mod message_edit_ledger {
+#[doc = include_str!("message_edit_ledger.rs")]
+/// }
+/// mod edit_history_guard {
+#[doc = include_str!("edit_history_guard.rs")]
+/// }
+///
+/// mod principals {
+///     pub struct UserPrincipal { pub tenant_id: i64, pub user_id: std::num::NonZeroI64 }
+///     impl UserPrincipal {
+///         pub fn domain_id(&self) -> Option<i64> { Some(self.tenant_id) }
+///         pub fn user(&self) -> std::num::NonZeroI64 { self.user_id }
+///         pub fn is_guest(&self) -> bool { false }
+///     }
+///     pub struct AdminPrincipal(pub &'static str);
+///     impl AdminPrincipal {
+///         pub fn require_global_permission(&self, required: &[&str]) -> Result<(), ()> {
+///             required.contains(&self.0).then_some(()).ok_or(())
+///         }
+///     }
+/// }
+///
+/// use edit_history_guard::*;
+/// use message_edit_ledger::*;
+/// use principals::{AdminPrincipal, UserPrincipal};
+/// use retention_purge_plan::Holds;
+///
+/// fn main() -> Result<(), LedgerError> {
+///     let user_id = std::num::NonZeroI64::new(2).ok_or(LedgerError::InvalidMessage)?;
+///     let author = UserPrincipal { tenant_id: 1, user_id };
+///     let target = MessageKey { channel_id: 3, message_id: 4 };
+///     let message = Message { tenant_id: 1, target, author_id: 2, created_at_secs: 100 };
+///     let policy = TenantPolicy { tenant_id: 1, edit_window_secs: 60, max_revisions: 3 };
+///     let clear = Holds { legal: false, litigation: false };
+///     let holds = HoldSnapshot { conversation: clear, message: clear };
+///     let grant = Grant { tenant_id: 1, actor_id: 2, target, access: Access::Member };
+///     let write = Write { grant, policy, holds: Some(holds), expected_revision: 1, now_secs: 150 };
+///     let mut guard = EditHistoryGuard::new(message, policy, holds, "original")?;
+///
+///     let other = Grant { target: MessageKey { message_id: 9, ..target }, ..grant };
+///     let foreign = UserPrincipal { tenant_id: 8, ..author };
+///     for (user, grant) in [(&author, other), (&foreign, grant)] {
+///         let attempt = Write { grant, expected_revision: 99, now_secs: 200, ..write };
+///         assert_eq!(guard.apply(user, attempt, Change::Edit("denied")), Audit {
+///             tenant_id: Some(1), target, actor_id: 2, action: Action::Edited,
+///             at_secs: 200, outcome: Err(LedgerError::AccessDenied),
+///         });
+///     }
+///     assert_eq!(guard.apply(&author, write, Change::Edit(" exact ")), Audit {
+///         tenant_id: Some(1), target, actor_id: 2, action: Action::Edited,
+///         at_secs: 150, outcome: Ok(2),
+///     });
+///     let relaxed = TenantPolicy { edit_window_secs: 120, ..policy };
+///     let late = Write { expected_revision: 2, policy: relaxed, now_secs: 160, ..write };
+///     let earlier = Write {
+///         policy: TenantPolicy { edit_window_secs: 10, max_revisions: 2, ..policy },
+///         now_secs: 149, ..late
+///     };
+///     for (attempt, error) in [
+///         (late, LedgerError::WindowClosed),
+///         (earlier, LedgerError::InvalidTime),
+///         (Write { expected_revision: u32::MAX, ..write }, LedgerError::RevisionConflict),
+///         (Write { now_secs: 160, ..write }, LedgerError::RevisionConflict),
+///     ] {
+///         assert_eq!(guard.apply(&author, attempt, Change::Edit("oops")).outcome, Err(error));
+///     }
+///     assert!(matches!(guard.member_view(&author, grant)?,
+///         Some(LiveMessage { revision: 2, body: " exact " })));
+///     assert_eq!(guard.apply(&author, late, Change::Delete).outcome, Ok(3));
+///     for change in [Change::Edit("restore"), Change::Delete] {
+///         let attempt = Write { expected_revision: 3, now_secs: 200, ..write };
+///         assert_eq!(guard.apply(&author, attempt, change).outcome, Err(LedgerError::AccessDenied));
+///     }
+///     assert!(guard.member_view(&author, grant)?.is_none());
+///     let admin = AdminPrincipal(VIEW);
+///     let case = AdminPrincipal("chat.ediscovery");
+///     assert!(matches!(guard.ediscovery(&admin), Err(LedgerError::AccessDenied)));
+///     assert!(matches!(guard.admin_history(&case), Err(LedgerError::AccessDenied)));
+///     let history: Vec<_> = guard.admin_history(&admin)?.map(|r| (r.number, r.action)).collect();
+///     assert_eq!(history, [(1, Action::Created), (2, Action::Edited), (3, Action::Deleted)]);
+///     let evidence: Vec<_> = guard.ediscovery(&case)?.map(|e| (e.revision.number, e.body)).collect();
+///     assert_eq!(evidence, [(1, "original"), (2, " exact "), (3, " exact ")]);
+///     Ok(())
+/// }
+/// ```
+mod guarded_history {}
 
 #[cfg(test)]
 mod tests {
@@ -348,7 +466,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                guard.check_write(actor, expired, Action::Edited),
+                guard.authorize_write(actor, expired, Action::Edited),
                 Err(LedgerError::AccessDenied)
             );
         }
@@ -386,7 +504,7 @@ mod tests {
         ] {
             for action in [Action::Edited, Action::Deleted] {
                 assert_eq!(
-                    guard.check_write(AUTHOR, Write { grant, ..expired }, action),
+                    guard.authorize_write(AUTHOR, Write { grant, ..expired }, action),
                     Err(LedgerError::AccessDenied)
                 );
             }
@@ -403,12 +521,52 @@ mod tests {
             };
             let write = Write { grant, ..expired };
             assert_eq!(
-                guard.check_write(other, write, Action::Edited),
+                guard.authorize_write(other, write, Action::Edited),
                 Err(LedgerError::AccessDenied)
             );
             assert_eq!(
-                guard.check_write(other, write, Action::Deleted).is_ok(),
+                guard.authorize_write(other, write, Action::Deleted).is_ok(),
                 access == Access::Moderator
+            );
+        }
+        Ok(())
+    }
+
+    fn live(revision: u32) -> MemberView<'static> {
+        MemberView::Live {
+            revision,
+            body: "original",
+        }
+    }
+
+    #[test]
+    fn ledger_errors_precede_window_and_cap_errors() -> Result<(), LedgerError> {
+        let guard = EditHistoryGuard::new(MESSAGE, POLICY, FREE, "original")?;
+        let expired = Write {
+            now_secs: 160,
+            expected_revision: u32::MAX,
+            ..WRITE
+        };
+        let capped = Write {
+            policy: TenantPolicy {
+                max_revisions: 1,
+                ..POLICY
+            },
+            now_secs: 99,
+            ..WRITE
+        };
+        for action in [Action::Edited, Action::Deleted] {
+            assert_eq!(
+                guard.check_write(MemberView::Tombstone { revision: 2 }, expired, action),
+                Err(LedgerError::AccessDenied)
+            );
+            assert_eq!(
+                guard.check_write(live(1), expired, action),
+                Err(LedgerError::RevisionConflict)
+            );
+            assert_eq!(
+                guard.check_write(live(1), capped, action),
+                Err(LedgerError::InvalidTime)
             );
         }
         Ok(())
@@ -434,13 +592,13 @@ mod tests {
                 now_secs,
                 ..WRITE
             };
-            let result = guard.check_write(AUTHOR, write, Action::Edited);
+            let result = guard.check_write(live(2), write, Action::Edited);
             if allowed {
-                assert_eq!(result?, FREE);
+                result?;
             } else {
                 assert_eq!(result, Err(LedgerError::WindowClosed));
             }
-            assert_eq!(guard.check_write(AUTHOR, write, Action::Deleted)?, FREE);
+            guard.check_write(live(2), write, Action::Deleted)?;
         }
         Ok(())
     }
@@ -475,13 +633,15 @@ mod tests {
                 expected_revision,
                 ..WRITE
             };
-            let result = guard.check_write(AUTHOR, write, Action::Edited);
+            assert_eq!(guard.authorize_write(AUTHOR, write, Action::Edited)?, held);
+            let result = guard.check_write(live(expected_revision), write, Action::Edited);
             if allowed {
-                assert_eq!(result?, held);
+                result?;
             } else {
                 assert_eq!(result, Err(LedgerError::RevisionLimit));
             }
-            assert_eq!(guard.check_write(AUTHOR, write, Action::Deleted)?, held);
+            assert_eq!(guard.authorize_write(AUTHOR, write, Action::Deleted)?, held);
+            guard.check_write(live(expected_revision), write, Action::Deleted)?;
         }
         for write in [
             Write {
@@ -498,7 +658,7 @@ mod tests {
         ] {
             for action in [Action::Edited, Action::Deleted] {
                 assert_eq!(
-                    guard.check_write(AUTHOR, write, action),
+                    guard.authorize_write(AUTHOR, write, action),
                     Err(LedgerError::AccessDenied)
                 );
             }

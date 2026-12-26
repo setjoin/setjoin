@@ -126,6 +126,14 @@ pub fn admit_shallow(
     if request.boundaries.contains(&Oid([0; 32])) {
         return Err(ShallowError::InvalidBoundary);
     }
+    // Every input counts, but full history needs one reply per distinct OID.
+    // Leave the allowance intact for charging the actual response lines.
+    if request.unshallow && request.boundaries.len() > boundaries {
+        let distinct = request.boundaries.iter().collect::<BTreeSet<_>>();
+        if distinct.len() > boundaries {
+            return Err(ShallowError::BoundaryLimit);
+        }
+    }
     check_refs(request.deepen_not, policy.advertised_refs)?;
 
     let mut remaining = Cost {
@@ -438,6 +446,43 @@ mod tests {
             budget.charge(Work::Boundary(Oid([0; 32]))).unwrap_err(),
             ShallowError::InvalidBoundary
         );
+    }
+
+    #[test]
+    fn unshallow_must_fit_all_distinct_replies_before_the_walk() {
+        let refs = BTreeMap::new();
+        let mut policy = policy(&refs);
+        policy.unshallow_cost = Some(COST);
+        let mut ids: Vec<_> = (1..=64).map(|n| Oid([n; 32])).collect();
+        let admit = |boundaries: &[Oid]| {
+            admit_shallow(
+                TENANT,
+                &ShallowRequest {
+                    boundaries,
+                    ..full()
+                },
+                &policy,
+            )
+        };
+        let mut budget = admit(&ids).unwrap();
+        for &oid in &ids {
+            budget = budget.charge(Work::Boundary(oid)).unwrap();
+        }
+        assert_eq!(
+            budget.charge(Work::Boundary(TIP)).unwrap_err(),
+            ShallowError::BoundaryLimit
+        );
+
+        ids.push(Oid([65; 32]));
+        assert_eq!(admit(&ids).unwrap_err(), ShallowError::BoundaryLimit);
+        assert_eq!(
+            admit(&[TIP; MAX_SHALLOWS]).unwrap_err(),
+            ShallowError::BoundaryLimit
+        );
+        assert!(admit(&[TIP; MAX_SHALLOWS - 1])
+            .unwrap()
+            .charge(Work::Boundary(TIP))
+            .is_ok());
     }
 
     #[test]
