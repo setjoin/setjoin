@@ -2973,6 +2973,27 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP asynchronous effects (T08.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpAsyncEffectBoundary.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpAsyncEffectBoundary.test.ts) supply one
+job, commit evidence and its complete ordered history across worker changes.
+Replay stops at the first failed check. A commit receipt establishes business
+save status independently of receiver acceptance.
+
+Each step rechecks the bound company, subject, action, request, contract,
+row revision and grant generation. A disabled subject pauses delegated work.
+An independent duty needs its own committed basis, current organization permit
+and fresh lease. Only the current holder and generation can act before expiry.
+If the receiver reply is lost, the original effect key stays pending through
+lease changes. Only a matching lookup receipt can resolve it automatically.
+Manual handoff leaves acceptance unknown. Replay never reissues a key,
+resends an attempted effect, writes business results or promises exactly-once delivery.
+
+There is no live server, UI, database, Odoo or migration execution. Host
+verification of rollback, restart, lease races and receiver counts remains pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
