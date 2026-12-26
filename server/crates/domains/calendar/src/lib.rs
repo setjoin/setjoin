@@ -16,6 +16,7 @@ pub mod dav;
 pub mod delegate_acl;
 pub mod delegate_booking_audit;
 pub mod freebusy_cache_guard;
+pub mod freebusy_horizon_guard;
 pub mod freebusy_sharing_policy;
 pub mod http;
 pub mod ical_uid_dedup;
