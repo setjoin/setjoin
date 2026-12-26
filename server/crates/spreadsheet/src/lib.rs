@@ -162,6 +162,7 @@ mod validation;
 mod value;
 pub mod whatif;
 pub mod workbook_analytics_facade;
+pub mod workbook_links_part_guard;
 mod xlsx;
 mod xml;
 
