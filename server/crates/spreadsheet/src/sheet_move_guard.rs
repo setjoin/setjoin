@@ -103,8 +103,9 @@ fn name_key(name: &str) -> Result<String, Refusal> {
         || name.chars().any(|c| {
             matches!(
                 c,
-                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2066}'..='\u{206f}'
+                '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'
+                    | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'
             )
         })
         || validate_sheet_name(name).is_err()
@@ -386,16 +387,29 @@ mod tests {
             "private-A1:\u{0}",
             "x\n",
             "x\u{85}",
+            "x\u{00ad}",
+            "x\u{034f}",
             "x\u{061c}",
+            "x\u{180e}",
+            "x\u{200b}",
             "x\u{200e}",
             "x\u{200f}",
             "x\u{2028}",
             "x\u{2029}",
             "x\u{202a}",
             "x\u{202e}",
+            "x\u{2060}",
+            "x\u{2061}",
+            "x\u{2062}",
+            "x\u{2063}",
+            "x\u{2064}",
+            "x\u{2065}",
             "x\u{2066}",
             "x\u{2069}",
+            "x\u{feff}",
             "x\u{ffff}",
+            "x\u{e0000}",
+            "x\u{e007f}",
         ] {
             assert_eq!(
                 plan(&[sheet("A"), sheet(name)], NO_OP).err(),
