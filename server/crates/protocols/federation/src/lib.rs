@@ -16,3 +16,4 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
+pub mod scim_webhook_hmac_guard;
