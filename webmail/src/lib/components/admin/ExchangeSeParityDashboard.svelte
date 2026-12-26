@@ -61,8 +61,11 @@
 		(assessment?.waivers ?? [])
 			.map((waiver) => ({ ...waiver, remaining: instant(waiver.expiresAt) - snapshot }))
 			.filter(({ remaining }) => !Number.isFinite(remaining) || remaining <= warningWindow)
-			.sort((a, b) => (Number.isNaN(a.remaining) ? -Infinity : a.remaining)
-				- (Number.isNaN(b.remaining) ? -Infinity : b.remaining))
+			.sort((a, b) => {
+				if (!Number.isFinite(a.remaining)) return Number.isFinite(b.remaining) ? -1 : 0;
+				if (!Number.isFinite(b.remaining)) return 1;
+				return a.remaining - b.remaining;
+			})
 	);
 
 	// Overrides are an independent draft. A fresh rules prop replaces the local ordering.
@@ -118,7 +121,8 @@
 			versionInput?.focus();
 			return;
 		}
-		if (draft.some((item) => item.client === rule.client && item.version === rule.version)) {
+		const clientKey = rule.client.toLowerCase();
+		if (draft.some((item) => item.client.toLowerCase() === clientKey && item.version === rule.version)) {
 			error = { field: 'version', message: 'A rule already exists for this client and version.' };
 			versionInput?.focus();
 			return;
@@ -164,9 +168,9 @@
 		<div class="line">
 			<h3>{selectedCell === 'EXSE-CU1-ONPREM' ? 'Exchange SE CU1' : 'Exchange 2019'}</h3>
 			{#if assessment}
-				<span class="badge">experimental · {assessment.evidenceTier ?? 'No evidence tier'}</span>
+				<span class="parity-badge">experimental · {assessment.evidenceTier ?? 'No evidence tier'}</span>
 			{:else}
-				<span class="badge">Unassessed</span>
+				<span class="parity-badge">Unassessed</span>
 			{/if}
 		</div>
 		{#if assessment}
@@ -197,11 +201,11 @@
 							<span>{waiver.owner}</span>
 							{#if Number.isFinite(waiver.remaining)}
 								<time datetime={waiver.expiresAt}>{utcTime(waiver.expiresAt)}</time>
-								<span class="badge" class:danger={waiver.remaining <= 0}>
+								<span class="parity-badge" class:danger={waiver.remaining <= 0}>
 									{waiver.remaining <= 0 ? 'Expired' : 'Warning'}
 								</span>
 							{:else}
-								<span class="badge danger">Invalid expiry</span>
+								<span class="parity-badge danger">Invalid expiry</span>
 							{/if}
 						</li>
 					{/each}
@@ -275,7 +279,7 @@
 						<td>{rule.client}</td>
 						<td><code>{rule.version}</code></td>
 						<td>
-							<span class="badge" class:danger={rule.action === 'block'} class:success={rule.action === 'allow'}>
+							<span class="parity-badge" class:danger={rule.action === 'block'} class:success={rule.action === 'allow'}>
 								{rule.action}
 							</span>
 						</td>
@@ -309,26 +313,26 @@
 	.dashboard, .summary { display: grid; gap: var(--space-3); grid-template-columns: minmax(0, 1fr); }
 	.dashboard { color: var(--text-primary); overflow-wrap: anywhere; }
 	.summary { border-block: 1px solid var(--border-default); padding-block: var(--space-4); }
-	.line, .fields, .controls, .badge { display: flex; align-items: center; gap: var(--space-2); }
+	.line, .fields, .controls, .parity-badge { display: flex; align-items: center; gap: var(--space-2); }
 	.line { justify-content: space-between; flex-wrap: wrap; }
 	h2, h3, p, dl, dd, ul { margin: 0; }
 	h2 { font-size: var(--text-xl); }
 	h3 { font-size: var(--text-lg); }
-	p, dt, li, .badge { font-size: var(--text-sm); color: var(--text-secondary); }
+	p, dt, li, .parity-badge { font-size: var(--text-sm); color: var(--text-secondary); }
 	dl, form { background: var(--surface-sunken); border-radius: var(--radius-md); padding: var(--space-3); }
 	dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(8rem, 100%), 1fr)); gap: var(--space-3); }
 	dt { text-transform: capitalize; }
 	dd { font-size: var(--text-2xl); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
 	ul { padding: 0; }
 	li { padding-block: var(--space-2); border-top: 1px solid var(--border-subtle); }
-	.badge {
+	.parity-badge {
 		width: fit-content;
 		padding: var(--space-1) var(--space-2);
 		border-radius: var(--radius-sm);
 		background: var(--warning-bg);
 		color: var(--warning-fg);
 	}
-	.badge::before { content: ''; width: var(--space-2); height: var(--space-2); background: currentcolor; border-radius: var(--radius-full); }
+	.parity-badge::before { content: ''; width: var(--space-2); height: var(--space-2); background: currentcolor; border-radius: var(--radius-full); }
 	.danger { background: var(--danger-bg); color: var(--danger-fg); }
 	.success { background: var(--success-bg); color: var(--success-fg); }
 	.error { color: var(--danger-fg); }
@@ -344,7 +348,7 @@
 	}
 
 	@media (forced-colors: active) {
-		.dashboard, .badge, button, input, select { border: 1px solid ButtonBorder; }
+		.dashboard, .parity-badge, button, input, select { border: 1px solid ButtonBorder; }
 		button:disabled { color: GrayText; border-color: GrayText; }
 		.dashboard :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}

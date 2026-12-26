@@ -50,6 +50,13 @@ function versions() {
 afterEach(cleanup);
 
 describe('Exchange SE parity dashboard', () => {
+	it('keeps evidence, waiver and action labels free of global badge styles', () => {
+		render(Dashboard, { props: { cells, asOf, rules } });
+		for (const label of ['experimental · T0', 'Expired', 'Warning', 'allow', 'block']) {
+			expect(screen.getByText(label)).not.toHaveClass('badge');
+		}
+	});
+
 	it('scopes counts, evidence and waivers to the selected support cell', async () => {
 		render(Dashboard, { props: { cells, asOf } });
 		const selector = screen.getByRole('combobox', { name: 'Support cell' });
@@ -92,10 +99,17 @@ describe('Exchange SE parity dashboard', () => {
 		expect(screen.getByText('archive')).toBeInTheDocument();
 	});
 
-	it('flags unverifiable timestamps instead of declaring a clear waiver list', async () => {
-		const waivers = [{ capabilityId: 'routing', owner: 'Operations', expiresAt: '2026-02-30T12:00:00Z' }];
+	it('lists invalid expiries first in input order and flags an invalid snapshot', async () => {
+		const waivers = [
+			{ capabilityId: 'routing', owner: 'Operations', expiresAt: '2026-02-30T12:00:00Z' },
+			{ capabilityId: 'folders', owner: 'Mail team', expiresAt: asOf },
+			{ capabilityId: 'archive', owner: 'Records', expiresAt: 'unknown' }
+		];
 		const view = render(Dashboard, { props: { asOf, cells: { [se]: { ...assessment, waivers } } } });
-		expect(screen.getByText('Invalid expiry')).toBeInTheDocument();
+		const [first, second, expired] = screen.getAllByRole('listitem');
+		expect(first).toHaveTextContent(/routing.*Invalid expiry/);
+		expect(second).toHaveTextContent(/archive.*Invalid expiry/);
+		expect(expired).toHaveTextContent(/folders.*Expired/);
 		await view.rerender({ asOf: '2026-06-01T12:00:00' });
 		expect(screen.getByText(/Check the assessment time/)).toBeInTheDocument();
 		expect(screen.queryByText('No waivers need attention.')).toBeNull();
@@ -141,13 +155,17 @@ describe('MDM override drafts', () => {
 		await fireEvent.click(submit);
 		expect(screen.getByRole('alert')).toHaveTextContent('already exists');
 		expect(onRulesChange).not.toHaveBeenCalled();
+		await fireEvent.input(screen.getByLabelText('Client'), { target: { value: ' mAiL ' } });
+		await fireEvent.click(submit);
+		expect(screen.getByRole('alert')).toHaveTextContent('already exists');
+		expect(onRulesChange).not.toHaveBeenCalled();
 		await fireEvent.input(version, { target: { value: '17.*' } });
 		await fireEvent.click(submit);
 		expect(onRulesChange).toHaveBeenCalledExactlyOnceWith([
-			...rules, { client: 'Mail', version: '17.*', action: 'quarantine' }
+			...rules, { client: 'mAiL', version: '17.*', action: 'quarantine' }
 		]);
 		expect(button('Add rule')).toHaveFocus();
-		expect(screen.getByRole('status')).toHaveTextContent('Added Mail 17.* at position 3');
+		expect(screen.getByRole('status')).toHaveTextContent('Added mAiL 17.* at position 3');
 		expect(versions()).toEqual(['16.2', '16.*', '17.*']);
 	});
 
