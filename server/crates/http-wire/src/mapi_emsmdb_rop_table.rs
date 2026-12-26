@@ -200,6 +200,13 @@ struct Filter<'a> {
 }
 
 impl Filter<'_> {
+    fn literal_error(error: Error) -> Error {
+        match error {
+            Error::InvalidRow => Error::InvalidRestriction,
+            other => other,
+        }
+    }
+
     fn evaluate(&mut self, node: &Restriction<'_>, depth_left: usize) -> Result<Vec<bool>, Error> {
         use Restriction::*;
         let depth = depth_left.checked_sub(1).ok_or(Error::LimitExceeded)?;
@@ -235,8 +242,7 @@ impl Filter<'_> {
                 if !present(literal) {
                     return Err(Error::InvalidRestriction);
                 }
-                let bytes = value_bytes(tag.property_type, literal)
-                    .map_err(|_| Error::InvalidRestriction)?;
+                let bytes = value_bytes(tag.property_type, literal).map_err(Self::literal_error)?;
                 charge(&mut self.bytes_left, bytes)?;
                 self.test(*tag, |cell| {
                     present(cell) && relation.accepts(compare(cell, literal))
@@ -248,7 +254,7 @@ impl Filter<'_> {
                 }
                 charge(
                     &mut self.bytes_left,
-                    string_bytes(text).map_err(|_| Error::InvalidRestriction)?,
+                    string_bytes(text).map_err(Self::literal_error)?,
                 )?;
                 self.test(*tag, |cell| match cell {
                     PropertyValue::PtypString(s) if matches!(node, Prefix(..)) => {
@@ -1014,6 +1020,25 @@ mod tests {
         view.create_bookmark(s).unwrap();
         assert_eq!(view.seek_row_bookmark(s, &first, 0), stale);
         assert_eq!(view.free_bookmark(s, &first), Err(Error::InvalidBookmark));
+    }
+
+    #[test]
+    fn oversized_literals_preserve_the_codec_limit_error() {
+        let s = owner();
+        let mut view = TableView::new(s, &[SUBJECT, BINARY], &[]).unwrap();
+        let text = "a".repeat(MAX_STRING_BYTES / 2 + 1);
+        let binary = vec![0; MAX_BINARY_BYTES + 1];
+        for restriction in [
+            Contains(SUBJECT, &text),
+            Prefix(SUBJECT, &text),
+            Compare(SUBJECT, Relation::Equal, &Text(text.clone())),
+            Compare(BINARY, Relation::Equal, &PtypBinary(&binary)),
+        ] {
+            assert_eq!(
+                view.restrict(s, Some(&restriction)),
+                Err(Error::LimitExceeded)
+            );
+        }
     }
 
     #[test]

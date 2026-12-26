@@ -98,6 +98,7 @@
 
 mod address;
 mod calc_mode;
+pub mod chart_axis_bounds;
 pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;
@@ -132,6 +133,7 @@ pub mod print_pdf;
 mod recalc;
 mod receipt;
 pub mod sheet_protection_policy;
+pub mod sparkline_data_plan;
 mod spill;
 pub mod spill_dependency_guard;
 mod styles;

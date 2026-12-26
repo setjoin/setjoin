@@ -7,12 +7,14 @@ pub mod chat_lifecycle_facade;
 pub mod members;
 pub mod message_edit_ledger;
 pub mod offline_sync;
+pub mod outbound_webhook_guard;
 pub mod presence_typing_policy;
 pub mod reaction_pin_policy;
 pub mod retention_purge_fence;
 pub mod retention_purge_plan;
 pub mod sql;
 pub mod thread_summary;
+pub mod thread_unread_cursor;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

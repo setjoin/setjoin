@@ -1,5 +1,6 @@
 //! Compliance (F04), foundation dependencies only. See DOX.md.
 #![forbid(unsafe_code)]
+pub mod archive_stub_resolver;
 pub mod audit;
 pub mod audit_hash_chain;
 pub mod auto_expand_archive;
@@ -13,6 +14,7 @@ pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod exchange_governance_engine;
 pub mod export;
+pub mod hold_scope_resolver;
 pub mod journal_rule;
 pub mod journal_wrap_envelope;
 pub mod kql;

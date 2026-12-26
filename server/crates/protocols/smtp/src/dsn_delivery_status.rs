@@ -334,6 +334,7 @@ impl<'a> DsnPlanner<'a> {
         }
         let mut remaining = MAX_HEADER_BYTES;
         let mut seen_auto = false;
+        let mut duplicate_auto = false;
         for &(name, value) in headers {
             remaining = remaining
                 .checked_sub(name.len())
@@ -341,9 +342,7 @@ impl<'a> DsnPlanner<'a> {
                 .and_then(|n| n.checked_sub(3))
                 .ok_or(Error::InvalidHeaders)?;
             if name.eq_ignore_ascii_case("Auto-Submitted") {
-                if seen_auto {
-                    return Ok(None);
-                }
+                duplicate_auto |= seen_auto;
                 seen_auto = true;
             }
         }
@@ -355,6 +354,9 @@ impl<'a> DsnPlanner<'a> {
                 _ => Error::InvalidHeaders,
             })?
             .suppress;
+        if duplicate_auto {
+            return Ok(None);
+        }
         let requested = |action| {
             recipients
                 .iter()
@@ -590,6 +592,37 @@ mod tests {
         assert_eq!(plan.reverse_path(), "<>");
         assert_eq!(plan.mail_from(), "");
         assert!(attempt(VERIFIED, plan.mail_from(), &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn duplicate_auto_submitted_suppresses_only_after_envelope_validation() {
+        let mail = MailOptions::parse("").unwrap();
+        let recipients = [rcpt(ALL)];
+        let attempt = |sender, last| {
+            DsnPlanner::new(
+                VERIFIED,
+                sender,
+                mail,
+                &recipients,
+                &[("Auto-Submitted", "no"), ("auto-submitted", "no"), last],
+                &[],
+            )
+        };
+        let valid = ("Subject", "hello");
+        assert!(matches!(attempt(SENDER, valid), Ok(None)));
+        assert!(matches!(
+            attempt("bad..local@example.test", valid),
+            Err(Error::InvalidMailbox)
+        ));
+        let oversized = "x".repeat(MAX_HEADER_BYTES);
+        for last in [
+            ("Bad Name", "value"),
+            ("Subject", "bad\r\nFrom: x"),
+            ("Subject", oversized.as_str()),
+            ("X-Loop", SENDER),
+        ] {
+            assert!(matches!(attempt(SENDER, last), Err(Error::InvalidHeaders)));
+        }
     }
 
     #[test]

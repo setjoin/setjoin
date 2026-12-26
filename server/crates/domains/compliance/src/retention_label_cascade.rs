@@ -47,6 +47,13 @@ pub struct Resolution {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "check both decisions before acting"]
+pub struct RetentionTracks {
+    pub policy: Resolution,
+    pub archive: Option<Resolution>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidTagId(Source),
     InvalidArchiveAction,
@@ -55,7 +62,34 @@ pub enum Error {
     FutureStart,
 }
 
+/// Evaluate the explicit archive schedule independently of item, folder and
+/// default tags. Both tracks use the same age and holds. A disabled archive
+/// tag still produces a report. Invalid input on either track rejects both.
+pub fn resolve_tracks(
+    tags: PolicyTags,
+    archive: Option<RetentionPolicyTag>,
+    holds: Holds,
+    start_unix_seconds: i64,
+    now_unix_seconds: i64,
+) -> Result<RetentionTracks, Error> {
+    let policy = resolve(tags, None, holds, start_unix_seconds, now_unix_seconds)?;
+    let archive = archive
+        .map(|tag| {
+            resolve(
+                PolicyTags::default(),
+                Some(tag),
+                holds,
+                start_unix_seconds,
+                now_unix_seconds,
+            )
+        })
+        .transpose()?;
+    Ok(RetentionTracks { policy, archive })
+}
+
 /// Resolve personal (item), folder, default, then archive, in that order.
+/// This single decision treats archive as a fallback. Use [`resolve_tracks`]
+/// when the explicit archive schedule applies alongside the policy.
 /// All periods start at the same instant and count complete 24-hour days.
 /// Only an absent tag inherits. Invalid inputs fail the whole resolution,
 /// including a malformed lower-priority preservation period.
@@ -200,6 +234,49 @@ mod tests {
         assert_eq!(due.age_days, 3);
         assert_eq!(due.decision, Decision::RetainExpired);
         assert_eq!(resolve(TAGS, Some(ARCHIVE), CLEAR, -10, 259_190)?, due);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_schedule_is_independent_of_policy_inheritance() -> Result<(), Error> {
+        let archive = RetentionPolicyTag {
+            retention_days: Some(1),
+            ..ARCHIVE
+        };
+        let due = resolve_tracks(TAGS, Some(archive), CLEAR, 0, SECONDS_PER_DAY)?;
+        assert_eq!(due.policy.decision, Decision::RetainNotDue);
+        assert_eq!(due.policy.preservation, Some((Source::Default, DEFAULT)));
+        let movement = due.archive.unwrap();
+        assert_eq!(movement.inherited, Some((Source::Archive, archive)));
+        assert_eq!(movement.decision, Decision::MoveToArchive);
+        assert_eq!(movement.preservation, None);
+
+        let disabled = PolicyTags {
+            personal: Some(RetentionPolicyTag {
+                retention_days: None,
+                ..ITEM
+            }),
+            ..TAGS
+        };
+        let report = resolve_tracks(disabled, Some(archive), CLEAR, 0, SECONDS_PER_DAY)?;
+        assert_eq!(report.policy.decision, Decision::RetainDisabled);
+        assert_eq!(report.archive, Some(movement));
+        Ok(())
+    }
+
+    #[test]
+    fn both_tracks_share_holds_and_fail_closed_together() -> Result<(), Error> {
+        let holds = Holds {
+            retention_lock: true,
+            ..CLEAR
+        };
+        let report = resolve_tracks(TAGS, Some(ARCHIVE), holds, 0, i64::MAX)?;
+        assert_eq!(report.policy.decision, Decision::RetainUnderHold);
+        assert_eq!(report.archive.unwrap().decision, Decision::RetainUnderHold);
+        assert_eq!(
+            resolve_tracks(TAGS, Some(DEFAULT), CLEAR, 0, i64::MAX),
+            Err(Error::InvalidArchiveAction)
+        );
         Ok(())
     }
 

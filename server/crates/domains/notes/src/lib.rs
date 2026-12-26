@@ -17,6 +17,7 @@ pub mod hierarchy_cycle_guard;
 pub mod ink;
 pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
+pub mod ink_undo_oplog;
 pub mod notes_workspace_facade;
 pub mod onenote_import;
 pub mod outlook_import;
@@ -28,6 +29,7 @@ pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
 pub mod section_export_plan;
+pub mod section_password_lock;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]

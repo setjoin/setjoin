@@ -1,8 +1,8 @@
 //! RFC 2696 continuation cookies for a single authorized GAL search.
 //! Keep one guard per live search in bounded, bind-local state. Drop it on
 //! completion, authenticated abandon or rebind. An empty cookie starts a
-//! separate search. For size-zero abandon, validate the last cookie using
-//! the original page size and discard the guard without fetching a page.
+//! separate search. For size-zero abandon, call PagedCookieGuard::abandon
+//! and discard the guard on success without fetching a page.
 //! Recheck directory authorization on every page, even after validation.
 #![forbid(unsafe_code)]
 
@@ -36,6 +36,7 @@ impl CookieBinding<'_> {
         let segment = self.abp_segment;
         self.tenant_id > 0
             && self.viewer_id > 0
+            && self.filter_digest != [0; 32]
             && (1..=MAX_PAGE_SIZE).contains(&self.page_size)
             && (1..=MAX_SEGMENT_BYTES).contains(&segment.len())
             && segment.trim() == segment
@@ -92,6 +93,11 @@ impl<'a> PagedCookieGuard<'a> {
             cursor_seq: 0,
             outstanding: false,
         })
+    }
+
+    /// Original page size, validated at construction to be in 1..=1,000.
+    pub fn page_size(&self) -> u32 {
+        self.binding.page_size as u32
     }
 
     fn check_time(&mut self, now: u64) -> Result<(), CookieError> {
@@ -168,6 +174,25 @@ impl<'a> PagedCookieGuard<'a> {
         self.outstanding = false;
         Ok(self.cursor_seq)
     }
+
+    /// Authenticate a size-zero request against the original signed page
+    /// size. Only a valid, outstanding continuation can retire this search.
+    pub fn abandon(
+        &mut self,
+        signer: &dyn CookieSigner,
+        mut current: CookieBinding<'_>,
+        cookie: &[u8],
+        now: u64,
+    ) -> Result<(), CookieError> {
+        if current.page_size != 0 {
+            return Err(CookieError::InvalidCookie);
+        }
+        current.page_size = self.binding.page_size;
+        self.validate_and_consume(signer, current, cookie, now)?;
+        // The exclusive deadline also prevents reissue before the caller drops us.
+        self.expires_at = now;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -210,6 +235,56 @@ mod tests {
 
     fn guard() -> PagedCookieGuard<'static> {
         PagedCookieGuard::new(SEARCH, BINDING, 100, 30).unwrap()
+    }
+
+    #[test]
+    fn zero_digest_cannot_bind_or_consume_a_search() {
+        let empty = CookieBinding {
+            filter_digest: [0; 32],
+            ..BINDING
+        };
+        assert!(matches!(
+            PagedCookieGuard::new(SEARCH, empty, 100, 30),
+            Err(InvalidSearch)
+        ));
+        let signer = RecordedSigner::default();
+        let mut guard = guard();
+        let cookie = guard.issue(&signer, 100).unwrap();
+        assert_eq!(
+            guard.validate_and_consume(&signer, empty, &cookie, 101),
+            Err(InvalidCookie)
+        );
+        assert_eq!(
+            guard.validate_and_consume(&signer, BINDING, &cookie, 101),
+            Ok(1)
+        );
+    }
+
+    #[test]
+    fn only_authenticated_size_zero_abandon_retires_the_search() {
+        let signer = RecordedSigner::default();
+        let mut guard = guard();
+        assert_eq!(guard.page_size(), 50);
+        let cookie = guard.issue(&signer, 100).unwrap();
+        let cancel = CookieBinding {
+            page_size: 0,
+            ..BINDING
+        };
+        let other = CookieBinding {
+            viewer_id: 8,
+            ..cancel
+        };
+        let mut forged = cookie;
+        forged[16] ^= 1;
+        for (current, token) in [(BINDING, &cookie), (other, &cookie), (cancel, &forged)] {
+            assert_eq!(
+                guard.abandon(&signer, current, token, 101),
+                Err(InvalidCookie)
+            );
+        }
+        assert_eq!(guard.abandon(&signer, cancel, &cookie, 101), Ok(()));
+        assert_eq!(guard.abandon(&signer, cancel, &cookie, 101), Err(Expired));
+        assert_eq!(guard.issue(&signer, 102), Err(Expired));
     }
 
     #[test]
