@@ -37,6 +37,7 @@ pub mod retention_mrm;
 pub mod search;
 pub mod sql;
 pub mod supervision_policy;
+pub mod supervision_queue_cap;
 pub mod supervision_workflow;
 
 pub use sql::SQL_CONTRACTS;
