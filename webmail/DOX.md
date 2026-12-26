@@ -1073,6 +1073,21 @@ change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
 
+### Self-hosted extension approval (#1050)
+
+[`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
+in-memory model for the trusted shell. Each frozen review binds organization,
+account, extension ID, HTTPS source, host, version and requested permissions.
+Admins select scopes for reading or editing documents and sending content.
+Users can consent only within that selection. Manifest replacement invalidates
+both decisions. Organization denial persists until a new admin decision.
+
+Bind work to its scope's abort signal. Revocation removes access before abort
+listeners run. Call `changeIdentity` on organization or account changes and
+pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/extensionApproval.test.ts)
+use synthetic inputs only. Rollout remains off. Live policy and identity
+checks, gateway enforcement, host integration and product acceptance are pending.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
