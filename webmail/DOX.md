@@ -1114,6 +1114,26 @@ change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
 
+### Office.js document operations (#1155)
+
+[`officeJsDocSheet.ts`](src/lib/extensions/officeJsDocSheet.ts) binds one
+approved review and one document object to exactly one of `ReadDocument`,
+`WriteDocument` or `ReadWriteDocument`. The trusted shell opens entries with
+an authoritative snapshot. Word supports range text, Excel a zero-based
+rectangle of literal scalar values, and PowerPoint slide shape text. Only
+readers can read content or subscribe to `selected` and `changed` events.
+Only a matching save receipt with a newer revision publishes a change.
+Failed, conflicting or uncertain saves require reopening on fresh state.
+Closing or revoking an entry aborts pending work and clears listeners
+synchronously. The host must enforce authorization, atomic revision checks
+and durable request deduplication across approvals and terminals.
+
+[Synthetic tests](src/lib/extensions/officeJsDocSheet.test.ts) cover the
+adapter. No live bridge or rollout is enabled. Original add-in verification
+remains pending separately for Word, Excel and PowerPoint. Record each
+package digest and version, host builds, role, locale, selection, event order,
+saved and reopened values, failures and permission changes independently.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
@@ -1144,6 +1164,40 @@ request, approval and result trace.
 module. It performs no transport, storage or edits. Existing Assist callers
 do not use this flow yet. Server enforcement, human review UI and live egress
 verification remain pending. This work does not enable rollout.
+
+### Native macro outcomes (#1048, synthetic only)
+
+[`nativeMacroActions.ts`](src/lib/extensions/nativeMacroActions.ts) models two
+sample workflows. `PostExpenseTotal` sums 1–1000 nonnegative integer cent
+amounts and replaces one report total. `PostAndNotifyExpenseTotal` also
+stages a notification for one recipient. Show the input, calculation, previous
+total and each effect’s scope and approver before explicit confirmation.
+The trusted caller must retain the latest returned state per tenant and actor,
+pass current grants at preview and execution, and confirm the exact pending
+review. Failure discards staged changes and requires a fresh preview. Only
+success reserves a key. Repeating the same input returns the existing receipt
+in state and changed input conflicts. Audit entries omit individual amounts.
+
+[Synthetic tests](src/lib/extensions/nativeMacroActions.test.ts) cover this
+in-memory model. It has no UI binding, durable authorization, persistence or
+delivery. It runs no legacy code and makes no compatibility claim. Comparison
+with approved samples in isolated original Office remains pending.
+
+### Named VBA and XLM4 migration assessment (#1049)
+
+[`assessVbaModules`](src/lib/extensions/vbaAssessment.ts) inventories uniquely
+named VBA exports and XLM4 sheet text. It keeps exact source and one-based
+line evidence for syntax, Office objects, functions, events and external
+dependencies. API, COM, process, network, filesystem and XLM4 findings take
+precedence (`Blocked`). Dynamic or unrecognized code needs `ManualReview`.
+Only direct numeric wrappers for Abs, Sqr, Sgn or Int can be
+`NativeReplacement` candidates. Other recognized code needs `RewriteRequired`.
+
+These heuristics neither resolve the full call graph nor run macros.
+English, Chinese and German summaries keep the original environment pending
+approved isolated comparisons of parameters, return values and trigger order.
+[Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
+only. Windows Excel and Word comparisons and external dependencies remain unverified.
 
 ### Guest G4 Drive view-only behavior
 
