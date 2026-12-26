@@ -96,6 +96,7 @@ mod format;
 mod formula;
 mod functions_x02;
 mod functions_x03;
+mod functions_x04;
 mod grid;
 mod limits;
 mod model;

@@ -605,6 +605,47 @@ wrong XLSX caches, exercises an upstream formula and a dependent through
 incremental and full recalculation, and checks saved and reopened values.
 Native Windows Excel LTSC 2024 comparison remains unverified.
 
+## X04 worksheet functions
+
+`src/functions_x04.rs` (#1083) receives evaluated C02 arguments. C04 places
+the resulting arrays. Errors propagate from inputs and non-finite numeric
+results yield `#NUM!`. Work and output cells count against the evaluator
+budgets, including intermediate results consumed by other functions.
+
+- `MDETERM` returns a number. `MINVERSE`, `MMULT` and `MUNIT` return rectangular
+  arrays in row-major order. A 1×1 result displays as a scalar. For singular
+  inputs including `{0}`, `{0,0;0,0}`, `{1,2;2,4}` and `{1,2,3;4,5,6;7,8,9}`,
+  `MDETERM` returns numeric zero and `MINVERSE` returns `#NUM!`. Elimination
+  uses scaled partial pivoting with a relative threshold of matrix order
+  times binary64 epsilon. Nonsquare determinant or inverse arguments and
+  incompatible products yield `#VALUE!` before the 100-per-axis limit is
+  checked. Oversize compatible inputs yield `#NUM!` before dense expansion.
+  Blank, text or logical matrix entries yield `#VALUE!`. `MUNIT` truncates
+  its dimension toward zero and returns `#VALUE!` below 1 or `#NUM!` above 100.
+- `COMBIN`, `COMBINA`, `FACT`, `FACTDOUBLE`, `GCD`, `LCM` and `MULTINOMIAL`
+  truncate numeric inputs toward zero. Negative arguments yield `#NUM!`
+  except that `FACTDOUBLE` accepts values down to −1. Factorial limits are
+  170 and 300 respectively. Integer operands, binomial totals and LCM
+  results must be below 2^53. Combinations use the smaller symmetric index
+  and reject 1,024 or more iterations. Multinomials multiply binomials.
+  `GCD`, `LCM` and `MULTINOMIAL` charge work for stored range entries and
+  keep whole columns sparse. `LCM` treats blank references, explicit blanks
+  and missing range cells as zero while still validating populated entries
+  for errors, invalid text and negative or out-of-range numbers.
+  The evaluator accepts the OOXML aliases `_xlfn.COMBINA` and `_xlfn.MUNIT`.
+- `SERIESSUM` uses numeric coefficients in row-major order starting at
+  exponent `n` with step `m`. `SUMX2MY2`, `SUMX2PY2` and `SUMXMY2` require
+  identical shapes (`#N/A` on mismatch). They skip a whole pair if either
+  entry is blank, text or logical. Input errors still propagate. These four
+  functions cap each dense input at 65,536 cells (`#VALUE!` beyond the cap).
+
+`tests/x04_matrix_comb.rs` records synthetic inputs and expected numbers for
+each function before and after editing A1. It checks clean and deliberately
+poisoned XLSX caches, incremental and full recalculation, inverse products,
+save/reopen and error transitions. Types, errors and spill dimensions are
+exact. Each numeric comparison allows absolute and relative tolerances of
+1e-12. Native Windows Excel LTSC 2024 verification remains pending for all 15.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
