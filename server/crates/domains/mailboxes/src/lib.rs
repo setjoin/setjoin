@@ -41,6 +41,7 @@ pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
 pub mod recoverable_items;
+pub mod recoverable_quota_guard;
 pub mod recovery_deleted_items;
 pub mod retention_tag_assign;
 pub mod send_grant_revoke_fence;
