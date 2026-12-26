@@ -1874,6 +1874,22 @@ stays in `awaiting_receipt`. Never retry it automatically or clear personal
 dirty fields on a delegated acknowledgement. The hosted HTTPS transport
 is still required. The packaged mail bridge remains read-only.
 
+##### Shared mailbox offline policy (#1015)
+
+The [pure evaluator](src/lib/mail/sharedMailboxOfflinePolicy.ts) and
+[synthetic cases](src/lib/mail/sharedMailboxOfflinePolicy.test.ts) model
+read eligibility per tenant, device, member, primary and shared mailbox,
+and content class. Both opt-ins, separate offline approval and delegated
+read access are required. The earlier of grant expiry and the last verified
+time plus TTL bounds offline reads. Reconnect hides copies during revalidation.
+Revocation, expiry and remote wipe request scoped eviction. The reported
+count describes observed copies before cleanup. Pending actions always
+need fresh authorization.
+
+This enables no offline access. Live server grants, UI status, device cache
+and wipe enforcement, replay integration and the isolated Outlook Classic
+comparison remain pending.
+
 ##### Device cleanup and sign-in
 
 [Device cleanup](src/lib/offline/wipe.ts) checks the app and canonical
