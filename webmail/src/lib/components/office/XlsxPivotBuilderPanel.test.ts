@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
-import type { ComponentProps } from 'svelte';
+import { tick, type ComponentProps } from 'svelte';
 import XlsxPivotBuilderPanel, { type PivotLayout, type PivotSource } from './XlsxPivotBuilderPanel.svelte';
 
 const source = { name: 'Orders', fields: ['Region', 'Month', 'Sales', 'Units', 'Channel'], rowCount: 24 };
@@ -9,12 +9,12 @@ const initialLayout: PivotLayout = {
 };
 
 function setup(overrides: Partial<ComponentProps<typeof XlsxPivotBuilderPanel>> = {}) {
-	const props = {
+	const panelProps = {
 		source, mode: 'inline' as const,
 		onSave: vi.fn(), onRefresh: vi.fn(), onCancel: vi.fn(),
 		...overrides
 	};
-	return { ...render(XlsxPivotBuilderPanel, props), ...props };
+	return { ...render(XlsxPivotBuilderPanel, panelProps), ...panelProps };
 }
 
 const button = (name: string) => screen.getByRole('button', { name });
@@ -89,6 +89,46 @@ describe('XlsxPivotBuilderPanel', () => {
 		});
 		expect(initialLayout.values).toEqual([['Sales', 'AVERAGE']]);
 		expect(status()).toHaveTextContent('Pivot table saved.');
+	});
+
+	it('keeps the search and selection when the parent publishes the saved layout before resolving', async () => {
+		let finish!: () => void;
+		const save = new Promise<void>((resolve) => { finish = resolve; });
+		const { rerender } = setup({
+			initialLayout,
+			onSave: async (layout) => {
+				await rerender({ initialLayout: layout });
+				await save;
+			}
+		});
+		await fireEvent.input(search(), { target: { value: 's' } });
+		await fireEvent.click(button('Units'));
+		await fireEvent.click(button('Move Units to Rows'));
+		await fireEvent.click(button('Save'));
+		expect(status()).toHaveTextContent('Saving pivot table');
+		expect(button('Save')).toBeDisabled();
+		finish();
+		await screen.findByText('Pivot table saved.');
+		expect(search()).toHaveValue('s');
+		expect(button('Units Rows')).toHaveAttribute('aria-pressed', 'true');
+		expect(button('Save')).toBeEnabled();
+	});
+
+	it('resets for a different layout and ignores completion of the superseded save', async () => {
+		let finish!: () => void;
+		const save = new Promise<void>((resolve) => { finish = resolve; });
+		const { rerender } = setup({ initialLayout, onSave: () => save });
+		await fireEvent.input(search(), { target: { value: 's' } });
+		await fireEvent.change(picker('Sales'), { target: { value: 'MAX' } });
+		await fireEvent.click(button('Save'));
+		await rerender({ initialLayout: { ...initialLayout, values: [['Sales', 'MIN']] } });
+		expect(search()).toHaveValue('');
+		expect(picker('Sales')).toHaveValue('MIN');
+		expect(button('Save')).toBeEnabled();
+		finish();
+		await save;
+		await tick();
+		expect(status()).not.toHaveTextContent('Pivot table saved.');
 	});
 
 	it('supports arrow navigation, native activation, search Escape and modal Escape', async () => {

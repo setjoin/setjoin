@@ -20,6 +20,7 @@
 </script>
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { Button, Drawer, IconButton, Input, Select, type DrawerMode } from '$lib/components/ui';
 
@@ -48,6 +49,7 @@
 	] as const;
 	type Zone = (typeof zones)[number];
 	type Placement = { field: string; zone: keyof PivotLayout; aggregation: PivotAggregation };
+	type PendingRequest = { action: 'save' | 'refresh'; savedSession?: string };
 	const aggregations: PivotAggregation[] = ['SUM', 'COUNT', 'AVERAGE', 'MIN', 'MAX'];
 	const uid = $props.id();
 
@@ -57,7 +59,7 @@
 	let draft = $state<Placement[] | null>(null);
 	let message = $state('');
 	let error = $state('');
-	let pending = $state.raw<{ action: 'save' | 'refresh' } | null>(null);
+	let pending = $state.raw<PendingRequest | null>(null);
 	let list = $state<HTMLDivElement>();
 
 	const fields = $derived(source?.fields.map((name) => name.trim()) ?? []);
@@ -96,9 +98,17 @@
 	});
 
 	// Keep edits across data refreshes, but never carry them into a different schema or access session.
-	const session = $derived(JSON.stringify([open, revoked, readOnly, source?.name, fields, sourceError, original]));
+	function sessionKey(layout?: PivotLayout) {
+		return JSON.stringify([
+			open, revoked, readOnly, source?.name, fields, sourceError,
+			layout?.pages ?? [], layout?.columns ?? [], layout?.rows ?? [], layout?.values ?? []
+		]);
+	}
+
+	const session = $derived(sessionKey(initialLayout));
 	$effect(() => {
-		void session;
+		// A controlled parent can publish this save before onSave resolves.
+		if (session === untrack(() => pending?.savedSession)) return;
 		query = selection = dragging = message = error = '';
 		draft = pending = null;
 	});
@@ -167,9 +177,9 @@
 		message = `${field} summarized by ${aggregation}.`;
 	}
 
-	async function submit(action: 'save' | 'refresh') {
+	async function submit(action: PendingRequest['action']) {
 		if (blocked || (action === 'save' && layoutError)) return;
-		const request = { action };
+		const request: PendingRequest = { action };
 		pending = request;
 		error = message = dragging = '';
 		try {
@@ -181,6 +191,7 @@
 					if (zone === 'values') layout.values.push([field, aggregation]);
 					else layout[zone].push(field);
 				}
+				request.savedSession = sessionKey(layout);
 				await onSave(layout);
 			}
 			if (pending === request) message = action === 'save' ? 'Pivot table saved.' : 'Refresh completed.';
@@ -372,6 +383,10 @@
 		min-height: var(--row-height);
 		padding: var(--space-1) var(--space-2);
 		text-align: left;
+		background: transparent;
+		border: 0;
+		color: var(--text-primary);
+		font: inherit;
 		border-left: 2px solid transparent;
 		border-radius: var(--radius-sm);
 		cursor: grab;
