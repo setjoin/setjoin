@@ -15,6 +15,7 @@ mod hooks;
 mod idle;
 pub mod idle_notify;
 mod messages;
+pub mod multiappend_batch_plan;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_plan;
@@ -25,6 +26,7 @@ mod registry {
 pub mod search_ast_planner;
 mod session;
 pub mod shared_namespace;
+pub mod sort_collation_plan;
 pub mod sort_thread;
 pub mod special_use_mapper;
 pub mod thread_references_plan;
