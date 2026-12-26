@@ -1709,12 +1709,14 @@ impl SlideshowController {
     /// current slide.
     pub fn cancel_transition(&mut self) -> Result<SlideshowTransition, SlideshowError> {
         self.require_presenting()?;
+        Ok(self.cancel_current_transition(TransitionCancelReason::ExplicitCancel))
+    }
+
+    fn cancel_current_transition(&mut self, reason: TransitionCancelReason) -> SlideshowTransition {
         self.pending_sub_ms_nanos = 0;
         self.outgoing_slide = None;
-        let events = self
-            .transition_timeline
-            .cancel(TransitionCancelReason::ExplicitCancel);
-        Ok(self.make_transition_with_events(Vec::new(), Vec::new(), None, None, events))
+        let events = self.transition_timeline.cancel(reason);
+        self.make_transition_with_events(Vec::new(), Vec::new(), None, None, events)
     }
 
     /// Handle a manual click during playback.
@@ -1725,6 +1727,12 @@ impl SlideshowController {
     ///   enabled on the current slide transition.
     pub fn manual_click(&mut self) -> Result<SlideshowTransition, SlideshowError> {
         self.require_presenting()?;
+        if matches!(
+            self.transition_timeline.status,
+            TransitionPlaybackStatus::Active { .. }
+        ) {
+            self.pending_sub_ms_nanos = 0;
+        }
         let (events, should_advance) = self.transition_timeline.manual_click();
         self.clear_finished_source();
         if !should_advance {
@@ -1901,7 +1909,7 @@ impl SlideshowController {
                 self.transition_timeline.status,
                 TransitionPlaybackStatus::Active { .. }
             ) {
-                return self.cancel_transition();
+                return Ok(self.cancel_current_transition(TransitionCancelReason::JumpToSlide));
             }
             return Ok(self.empty_transition());
         }

@@ -132,19 +132,20 @@ impl TransitionFrameDescriptor {
             let mut facets = Vec::with_capacity(cols * rows);
             for row in 0..rows {
                 for col in 0..cols {
-                    let (index, count) = if cols == 1 { (row, rows) } else { (col, cols) };
-                    let panel = if 2 * index < count { -1.0 } else { 1.0 };
+                    let pose = Pose {
+                        t,
+                        incoming,
+                        center: (
+                            (col as f64 + 0.5) / cols as f64 - 0.5,
+                            (row as f64 + 0.5) / rows as f64 - 0.5,
+                        ),
+                        width: width as f64 / longest,
+                        height: height as f64 / longest,
+                    };
                     let facet = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(i, j)| {
                         let u = (col + i) as f64 / cols as f64;
                         let v = (row + j) as f64 / rows as f64;
                         let (x, y, z) = if active {
-                            let pose = Pose {
-                                t,
-                                incoming,
-                                panel,
-                                width: width as f64 / longest,
-                                height: height as f64 / longest,
-                            };
                             pose.transform(effect, u - 0.5, v - 0.5)
                         } else {
                             (u - 0.5, v - 0.5, 0.0)
@@ -181,7 +182,7 @@ impl TransitionFrameDescriptor {
 struct Pose {
     t: f64,
     incoming: bool,
-    panel: f64,
+    center: (f64, f64),
     width: f64,
     height: f64,
 }
@@ -238,12 +239,18 @@ impl Pose {
                     (y, self.height)
                 };
                 let (s, c) = (FRAC_PI_2 * t).sin_cos();
-                let hinge = self.panel * 0.5;
+                let panel = if horizontal {
+                    self.center.0
+                } else {
+                    self.center.1
+                }
+                .signum();
+                let hinge = panel * 0.5;
                 let (moved, depth) = if matches!(effect, Doors(_)) {
                     (hinge + (a - hinge) * c, (a - hinge).abs() * s * span)
                 } else {
                     (
-                        hinge + (a - hinge) * c + self.panel * 0.25 * t,
+                        hinge + (a - hinge) * c + panel * 0.25 * t,
                         -(a - hinge).abs() * s * span,
                     )
                 };
@@ -304,29 +311,66 @@ impl Pose {
             } => {
                 let sx = if inv_x { -1.0 } else { 1.0 };
                 let sy = if inv_y { -1.0 } else { 1.0 };
-                let (px, py, z) = paper(preset, t, 0.5 + sx * x, 0.5 + sy * y, sx * self.panel);
-                (sx * (px - 0.5), sy * (py - 0.5), z * self.width)
+                let center = (sx * self.center.0, sy * self.center.1);
+                let (px, py, z) = paper(preset, t, 0.5 + sx * x, 0.5 + sy * y, center);
+                let span = if preset == PaperPreset::FallOver {
+                    self.height
+                } else {
+                    self.width
+                };
+                (sx * (px - 0.5), sy * (py - 0.5), z * span)
             }
         }
     }
 }
 
 // Paper in unit texture space. Reflect the deformation, never the source UVs.
-fn paper(preset: PaperPreset, t: f64, u: f64, v: f64, panel: f64) -> (f64, f64, f64) {
+fn paper(preset: PaperPreset, t: f64, u: f64, v: f64, center: (f64, f64)) -> (f64, f64, f64) {
     use PaperPreset::*;
     let wave = (PI * t).sin();
-    let edge = 1.0 - 2.0 * t;
+    let panel = center.0.signum();
     match preset {
-        Fold => {
-            let crease = (4.0 * u).fract();
-            let ridge = 1.0 - (2.0 * crease - 1.0).abs();
-            (u * (1.0 - t), v + 0.08 * ridge * wave, 0.25 * ridge * t)
+        FallOver => {
+            // Accelerate around the bottom edge, with a slight sideways lean.
+            let (s, c) = (FRAC_PI_2 * t * t).sin_cos();
+            let height = 1.0 - v;
+            (u + 0.12 * height * s, 1.0 - height * c, height * s)
         }
-        Paper => {
-            let (s, c) = (PI * t).sin_cos();
-            (u * c, v + 0.12 * wave * u, u * s)
+        Curtains => {
+            // The two leaves share a center UV but gather at opposite edges.
+            let gather = t + 0.12 * wave * (v + 0.25 * panel);
+            let pleat = (TAU * 4.0 * u).cos() * wave;
+            (
+                u + (0.5 + 0.5 * panel - u) * gather,
+                v + 0.04 * pleat * v,
+                0.14 * pleat,
+            )
+        }
+        Fracture => {
+            // Keep each shard rigid. Its grid center determines its spin,
+            // lateral impulse and depth without a random seed or extra mesh.
+            let (cx, cy) = center;
+            let impulse = (37.0 * cx + 19.0 * cy).sin();
+            let (s, c) = (TAU * impulse * t).sin_cos();
+            let dx = u - 0.5 - cx;
+            let dy = v - 0.5 - cy;
+            (
+                0.5 + cx + dx * c - dy * s + t * (cx + 0.25 * impulse),
+                0.5 + cy + dx * s + dy * c + 1.6 * t * t + 0.25 * impulse * t,
+                0.6 * impulse * t,
+            )
+        }
+        Crush => {
+            // Crumple toward an off-center pinch, then drop below the slide.
+            let crease = (TAU * (4.0 * u + v)).cos() * (TAU * 3.0 * v).sin() * wave;
+            (
+                u + (0.42 - u) * t + 0.07 * crease,
+                v + (0.55 - v) * t + 0.75 * t * t * t - 0.09 * crease,
+                0.32 * crease,
+            )
         }
         PageCurlSingle | PageCurlDouble => {
+            let edge = 1.0 - 2.0 * t;
             let double = preset == PageCurlDouble;
             // Split the two leaves at the gutter. Each owns a distinct
             // position for the shared center UV as it lifts off the page.

@@ -67,7 +67,12 @@ fn catalog_round_trips_direct_and_compatible_markup_and_full_packages() {
         if entry.is_default {
             assert!(defaults.insert(entry.family));
         }
-        if item.fixed_background() {
+        let content_only = matches!(
+            entry.family,
+            "pan" | "ferris" | "conveyor" | "rotate" | "orbit" | "window" | "flythrough"
+        );
+        assert_eq!(item.fixed_background(), content_only, "{}", entry.family);
+        if content_only {
             dynamic += 1;
         }
         let config = transition(item);
@@ -134,8 +139,9 @@ fn catalog_round_trips_direct_and_compatible_markup_and_full_packages() {
             Some(edited)
         );
     }
-    assert_eq!(keys.len(), 78);
-    assert_eq!(dynamic, 24);
+    assert_eq!(keys.len(), 86);
+    assert_eq!(dynamic, 22);
+    assert_eq!(keys.len() - dynamic, 64);
     assert_eq!(defaults.len(), counts.len());
     for name in [
         "flip", "switch", "ferris", "conveyor", "gallery", "doors", "window",
@@ -149,8 +155,10 @@ fn catalog_round_trips_direct_and_compatible_markup_and_full_packages() {
         "rotate",
         "orbit",
         "flythrough",
-        "fold",
-        "paper",
+        "fallOver",
+        "curtains",
+        "fracture",
+        "crush",
         "pageCurlSingle",
         "pageCurlDouble",
         "origami",
@@ -198,7 +206,7 @@ fn external_defaults_flag_mapping_and_unknown_preservation() {
         r#"<p15:prstTrans prst="new"/>"#,
         r#"<p15:prstTrans prst="wind" invY="2"/>"#,
         r#"<p15:prstTrans/>"#,
-        r#"<p14:prstTrans prst="fold"/>"#,
+        r#"<p14:prstTrans prst="fallOver"/>"#,
         r#"<p15:flip/>"#,
         r#"<p14:rotate/>"#,
         r#"<p14:cube/>"#,
@@ -282,6 +290,113 @@ fn controller(slides: Vec<SlideshowSlide>, caps: TransitionCapabilities) -> Slid
         FocusTarget::new("slides"),
         caps,
     )
+}
+
+#[test]
+fn preset_tokens_round_trip_and_fabricated_names_never_select_a_fallback() {
+    for (name, preset) in [
+        ("fallOver", PaperPreset::FallOver),
+        ("curtains", PaperPreset::Curtains),
+        ("fracture", PaperPreset::Fracture),
+        ("crush", PaperPreset::Crush),
+    ] {
+        let direct =
+            format!(r#"<p:transition><p15:prstTrans prst="{name}" invX="1"/></p:transition>"#);
+        let parsed = parse(&direct);
+        assert_eq!(
+            parsed.effect,
+            TransitionEffect::Spatial(SpatialTransition::Preset {
+                preset,
+                inv_x: true,
+                inv_y: false,
+            })
+        );
+        let wrapped = parsed.to_alternate_content_xml().expect("serialize");
+        assert!(wrapped.contains(&format!(r#"prst="{name}""#)));
+        assert_eq!(parse(&wrapped), parsed);
+    }
+    for name in ["fold", "paper"] {
+        let direct = format!(r#"<p:transition><p15:prstTrans prst="{name}"/></p:transition>"#);
+        let wrapped = format!(
+            r#"<mc:AlternateContent><mc:Choice Requires="p15">{direct}</mc:Choice><mc:Fallback><p:transition><p:fade/></p:transition></mc:Fallback></mc:AlternateContent>"#
+        );
+        for xml in [direct, wrapped] {
+            let parsed = parse(&xml);
+            assert!(parsed.is_unknown());
+            assert_eq!(parsed.to_xml().expect("verbatim"), xml);
+            let mut ctrl = controller(vec![slide(1).with_transition(parsed)], FULL);
+            let error = SlideshowError::UnsupportedCapability {
+                index: 0,
+                effect: "unknown",
+                required: TransitionCapability::Unsupported,
+            };
+            assert_eq!(ctrl.preview_transition(0), Err(error.clone()));
+            assert_eq!(ctrl.enter_fullscreen(), Err(error));
+            assert!(ctrl.current_transition_frame().is_none());
+        }
+    }
+}
+
+#[test]
+fn gallery_projects_both_whole_slides_onto_black_with_only_perspective_support() {
+    let caps = TransitionCapabilities {
+        perspective_3d: true,
+        separate_background: false,
+    };
+    let red = [255, 0, 0];
+    let blue = [0, 0, 255];
+    let yellow = [255, 255, 0];
+    let cyan = [0, 255, 255];
+    // Upper half exposes each background. Lower half has opaque objects.
+    // Different left/right colors make source-coordinate sampling observable.
+    let background: Vec<_> = (0..64 * 32)
+        .map(|i| if i % 64 < 32 { red } else { blue })
+        .collect();
+    let foreground: Vec<_> = (0..64 * 32)
+        .map(|i| {
+            let [r, g, b] = if i % 64 < 32 { yellow } else { cyan };
+            [r, g, b, if i < 64 * 16 { 0 } else { 255 }]
+        })
+        .collect();
+    let outgoing = SlideSurface {
+        background: &background,
+        foreground: &foreground,
+    };
+    let green = [0, 255, 0];
+    let magenta = [255, 0, 255];
+    let incoming_background = vec![green; 64 * 32];
+    let incoming_foreground: Vec<_> = foreground.iter().map(|p| [255, 0, 255, p[3]]).collect();
+    let incoming = SlideSurface {
+        background: &incoming_background,
+        foreground: &incoming_foreground,
+    };
+    for dir in RevealDirection::ALL {
+        let gallery = SpatialTransition::Gallery(dir);
+        let config = transition(gallery);
+        assert_eq!(
+            config.effect.required_capability(),
+            TransitionCapability::Perspective3d
+        );
+        let mut ctrl = controller(vec![slide(1), slide(2).with_transition(config)], caps);
+        ctrl.preview_transition(1).expect("gallery preview");
+        ctrl.enter_fullscreen().expect("gallery preflight");
+        ctrl.next_slide().expect("gallery playback");
+        ctrl.tick(Duration::from_millis(500));
+        let descriptor = ctrl.current_transition_frame().expect("midpoint");
+        assert_eq!(descriptor.black_backdrop_opacity, 1.0);
+        let frame = descriptor.project_spatial(64, 32).expect("gallery");
+        assert!(!frame.fixed_background());
+        let pixels = frame.render(outgoing, incoming).expect("whole slides");
+        let (old_x, new_x, old_bg, old_fg) = match dir {
+            RevealDirection::Left => (6, 57, blue, cyan),
+            RevealDirection::Right => (57, 6, red, yellow),
+        };
+        for (row, old, new) in [(8, old_bg, green), (24, old_fg, magenta)] {
+            assert_eq!(pixels[row * 64 + old_x], old);
+            assert_eq!(pixels[row * 64 + 32], [0; 3]);
+            assert_eq!(pixels[row * 64 + new_x], new);
+        }
+    }
 }
 
 #[test]
@@ -395,7 +510,19 @@ fn jump_cancel_seek_and_replay_drop_transforms_audio_and_notes() {
         ctrl.jump_to(1).expect("return");
         assert_eq!(ctrl.outgoing_slide_id(), Some(SlideId(4)));
         ctrl.tick(Duration::from_millis(400));
-        ctrl.jump_to(1).expect("same slide");
+        let same = ctrl.jump_to(1).expect("same slide");
+        assert!(same
+            .transition_events
+            .contains(&TransitionEvent::TransitionCancelled {
+                slide_id: SlideId(2),
+                reason: TransitionCancelReason::JumpToSlide,
+            }));
+        assert!(same
+            .transition_events
+            .contains(&TransitionEvent::SoundStopped {
+                slide_id: Some(SlideId(2)),
+                reason: TransitionCancelReason::JumpToSlide,
+            }));
         assert!(ctrl.transition_state().is_clean());
         assert!(ctrl.current_transition_frame().is_none());
         assert!(ctrl.outgoing_slide_id().is_none());
@@ -426,6 +553,24 @@ fn jump_cancel_seek_and_replay_drop_transforms_audio_and_notes() {
             .spatial
             .is_none());
     }
+}
+
+#[test]
+fn manual_completion_starts_auto_advance_with_no_fractional_carry() {
+    let mut ctrl = controller(
+        vec![
+            slide(1).with_transition(transition(PAN).with_advance_after_ms(1)),
+            slide(2),
+        ],
+        FULL,
+    );
+    ctrl.enter_fullscreen().expect("start");
+    ctrl.tick(Duration::from_micros(900));
+    ctrl.manual_click().expect("complete");
+    ctrl.tick(Duration::from_micros(200));
+    assert_eq!(ctrl.current_index(), Some(0));
+    ctrl.tick(Duration::from_micros(800));
+    assert_eq!(ctrl.current_index(), Some(1));
 }
 
 fn projected(item: SpatialTransition, t: f64, w: usize, h: usize) -> SpatialFrame {
@@ -704,7 +849,7 @@ fn extension_bindings_survive_conflicting_slide_prefixes_and_family_changes() {
     for item in [
         PAN,
         SpatialTransition::Preset {
-            preset: PaperPreset::Fold,
+            preset: PaperPreset::Curtains,
             inv_x: true,
             inv_y: true,
         },

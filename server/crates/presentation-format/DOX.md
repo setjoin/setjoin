@@ -376,28 +376,31 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
 
 ### Dynamic content and 3D slide transitions (#1143)
 
-`spatial_transition_variant_catalog()` adds 78 entries alongside the D06
-catalog. Pass the selected `effect` to `SlideTransition::new` and the existing
-document edit APIs. The library uses these candidate mappings.
+`spatial_transition_variant_catalog()` adds 86 entries alongside the D06
+catalog. The seven Dynamic Content families have 22 variants with fixed
+backgrounds. The other 64 variants move whole slides. Pass the selected
+`effect` to `SlideTransition::new` and the existing document edit APIs.
 
 | OOXML | Options | Capability | Count |
 | --- | --- | --- | ---: |
 | `p14:flip`, `p14:switch` | l, r | Perspective3d | 4 |
+| `p14:gallery` (Exciting) | l, r | Perspective3d | 2 |
 | `p14:doors` | horz, vert | Perspective3d | 2 |
 | `p14:prism`, isContent=0 | Cube or Box (isInverted=1), l/r/u/d | Perspective3d | 8 |
 | `p14:prism`, isContent=1 | Rotate or Orbit (isInverted=1), l/r/u/d | DynamicContent | 8 |
 | `p14:pan` | l/r/u/d | DynamicContent | 4 |
-| `p14:ferris`, `p14:gallery`, `p14:conveyor` | l, r | DynamicContent | 6 |
+| `p14:ferris`, `p14:conveyor` | l, r | DynamicContent | 4 |
 | `p14:window` | horz, vert | DynamicContent | 2 |
 | `p14:flythrough` | in/out × hasBounce | DynamicContent | 4 |
-| `p15:prstTrans` | fold, paper, pageCurlSingle, pageCurlDouble, origami, airplane, peelOff, drape, wind, prestige × invX × invY | Perspective3d | 40 |
+| `p15:prstTrans` | fallOver, drape, curtains, wind, prestige, fracture, crush, peelOff, pageCurlDouble, pageCurlSingle, airplane, origami × invX × invY | Perspective3d | 48 |
 
 Direct elements and canonical `mc:AlternateContent` are readable. Spatial
 edits emit a locally bound choice requiring p14 or p15, with `p14:dur` on
 the choice transition when set. The compatibility fade follows D06 and
 preserves speed, advance settings and sound. The controller never plays
-that fallback. Unrecognized presets, extra attributes, mismatched branches
-and `p159:morph` remain verbatim `Unknown`. Structured transition option
+that fallback. Unrecognized presets (including `fold` and `paper`), extra
+attributes, mismatched branches and `p159:morph` remain verbatim `Unknown`.
+Structured transition option
 values are limited to 32 bytes and sound names and IDs to 4096 bytes each.
 
 `SlideshowController::new` defaults to basic effects. Use
@@ -416,18 +419,21 @@ audience surfaces for `outgoing_slide_id()` and `current_slide_id()` with
 opaque RGB backgrounds and straight-alpha RGBA objects already in paint
 order. The host supplies the starting surface for the first slide. Dynamic
 motion composites only objects over the stationary outgoing background until
-the exact incoming endpoint. Other effects move whole slides. At most two
-layers use 193 total quads, a 16 × 12 paper grid, bounded reciprocal depth
+the exact incoming endpoint. Gallery projects each slide's background and
+foreground together over an opaque black backdrop. At most two
+layers use up to 193 total quads, a 16 × 12 paper grid, bounded reciprocal depth
 from 2/3 to 2, and a canvas of at most 8192 per side and 4096 × 2160 total
 pixels. Each render resolves self-occlusion before source-over composition.
 No mesh, pixels, depth buffer or speaker notes enter the transition timeline.
 Active `seek_transition` stops sound and repositions the effect independently
 of the presenter clock. A jump starts with clean slide surfaces. Jumping to
-the same active slide cancels the effect. Completion, cancel and exit release
-the outgoing slide ID.
+the same active slide cancels the effect and sound with `JumpToSlide`.
+A manual click that finishes an active transition discards fractional
+milliseconds before the auto-advance countdown starts. Completion, cancel
+and exit release the outgoing slide ID.
 
-`src/spatial_tests.rs` uses synthetic slides and surfaces. The preset names
-are an allowlist for the open string attribute `prst`. The native gallery
+`src/spatial_tests.rs` uses synthetic slides and surfaces. The library accepts
+the 12 [MS-PPTX] preset names above for `p15:prstTrans/@prst`. The native gallery
 inventory, preset and direction mappings, frame-by-frame visual and timing
 parity, and hardware acceleration still require isolated PowerPoint LTSC
 2024 comparison. UI integration and rasterizing slide objects into host

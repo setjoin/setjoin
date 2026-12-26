@@ -57,8 +57,10 @@ impl PrismKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaperPreset {
-    Fold,
-    Paper,
+    FallOver,
+    Curtains,
+    Fracture,
+    Crush,
     PageCurlSingle,
     PageCurlDouble,
     Origami,
@@ -70,9 +72,11 @@ pub enum PaperPreset {
 }
 
 impl PaperPreset {
-    const ALL: [Self; 10] = [
-        Self::Fold,
-        Self::Paper,
+    const ALL: [Self; 12] = [
+        Self::FallOver,
+        Self::Curtains,
+        Self::Fracture,
+        Self::Crush,
         Self::PageCurlSingle,
         Self::PageCurlDouble,
         Self::Origami,
@@ -85,8 +89,10 @@ impl PaperPreset {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Fold => "fold",
-            Self::Paper => "paper",
+            Self::FallOver => "fallOver",
+            Self::Curtains => "curtains",
+            Self::Fracture => "fracture",
+            Self::Crush => "crush",
             Self::PageCurlSingle => "pageCurlSingle",
             Self::PageCurlDouble => "pageCurlDouble",
             Self::Origami => "origami",
@@ -151,11 +157,14 @@ impl SpatialTransition {
             Self::Prism { kind, .. } => kind.flags().0,
             Self::Pan(_)
             | Self::Ferris(_)
-            | Self::Gallery(_)
             | Self::Conveyor(_)
             | Self::Window(_)
             | Self::Flythrough { .. } => true,
-            Self::Flip(_) | Self::Switch(_) | Self::Doors(_) | Self::Preset { .. } => false,
+            Self::Flip(_)
+            | Self::Switch(_)
+            | Self::Gallery(_)
+            | Self::Doors(_)
+            | Self::Preset { .. } => false,
         }
     }
 
