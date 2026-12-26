@@ -1,5 +1,6 @@
 pub mod attachment_hash_fence_guard;
 mod denylist;
+pub mod phish_lookalike_domain_guard;
 pub mod quarantine_release_sod_guard;
 pub mod registry;
 pub mod tracker;
