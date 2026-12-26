@@ -185,6 +185,10 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 - **Encryption** — SQLCipher whole-DB page-level: AES-256 default; **国密 SM4 (SM4-GCM/SM4-XTS, never raw CBC)** via a **C/Rust** custom-cipher provider wired with `SQLCIPHER_CRYPTO_CUSTOM` — RustCrypto `sm4` or GmSSL/Tongsuo C, **NOT** Go `emmansun/gmsm` (server-side only; cannot link into the Rust+C crate) — validated against GM/T 0002/0003/0004 KATs in CI (offline #3); PQ deferred. Pure-software caps at GM/T 0028 安全二级; SKF/SDF build variant for 等保三级. See [ARCH-015](../docs/adr/ARCH-015-platform-crypto-sm4-key-custody.md).
 - **Explicitly NOT the deleted mail-core** — mail-core carried a Rust sync engine + a JMAP client. offline-core has none of that; the sync engines are TS. See `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 
+##### Drive restore recovery (F06, #1117)
+
+[`offline-core::restore`](rust/offline-core/src/restore.rs) checks explicit approval against the scoped object, target path, source version and SHA-256, head, restore epoch and live rights. Trash recovery keeps the head. History recovery appends a version. Both advance the epoch. The caller must persist it with the object and retain each delete’s original epoch and head across reconnects. [Local tests](rust/offline-core/tests/f06_restore.rs) cover the pure transitions and typed refusals. Server wiring and real two-device sync parity remain pending.
+
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
 The local browser callback shows an English completion document on

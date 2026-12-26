@@ -4,6 +4,7 @@ pub mod blob;
 pub mod cipher;
 pub mod drive;
 pub mod migrations;
+pub mod restore;
 pub mod schema;
 pub mod store;
 
