@@ -15,6 +15,7 @@ pub mod http;
 mod ical_wire;
 pub mod imip;
 pub mod org_freebusy;
+pub mod reminder_planner;
 pub mod room_policy;
 pub mod sql;
 pub mod worker;
