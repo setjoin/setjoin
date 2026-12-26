@@ -25,6 +25,8 @@ mod functions_x14;
 
 mod continuous;
 
+mod financial;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2555,6 +2557,8 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
         Ok(value) | Err(value) => value,
     };
     match name {
+        "SLN" | "SYD" | "DB" | "DDB" | "VDB" | "AMORLINC" | "AMORDEGRC" | "DOLLARDE"
+        | "DOLLARFR" | "EUROCONVERT" => financial::evaluate(name, args, ctx),
         "UNIQUE" | "_XLFN.UNIQUE" => array_result(filter_sort::unique(args, ctx)),
         "SORT" | "_XLFN._XLWS.SORT" | "_XLFN.SORT" => array_result(filter_sort::sort(args, ctx)),
         "SORTBY" | "_XLFN.SORTBY" => array_result(filter_sort::sort_by(args, ctx)),

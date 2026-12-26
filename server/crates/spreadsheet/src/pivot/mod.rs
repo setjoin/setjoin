@@ -296,6 +296,7 @@ impl Workbook {
             self.meta.date_1904 = enabled;
             // Date functions can depend on the epoch even without cell references.
             // Coupon schedules depend on the calendar behind the raw serials.
+            // Calendar-based depreciation depends on the epoch even when no serial changes.
             self.calc.dirty_all = true;
             self.drop_caches_on_save = true;
             self.full_calc_on_load = true;

@@ -1782,6 +1782,85 @@ and full recalculation, and save/reopen for all 26 functions. **Native
 Windows Excel LTSC 2024 parity remains pending**, including month ends,
 odd coupons, day-count boundaries, errors and the cache handoff.
 
+### Depreciation and currency conversion (X22, #1096)
+
+`src/eval/financial.rs` and `src/eval/financial/french.rs` use the existing
+scalar conversions, error propagation and dependency graph. Calls with invalid
+arity, multi-cell arguments or failed coercion return `#VALUE!`. Non-finite
+results return `#NUM!`. Omitted optional parameters take their defaults.
+Each iterative VDB or AMORDEGRC step consumes evaluation work. Exceeding the
+budget aborts recalculation before any cache is committed.
+
+- `SLN(cost,salvage,life)` divides the depreciable amount by life, with
+  `#DIV/0!` for zero life. `SYD(cost,salvage,life,per)` weights that amount
+  by `2*(life-per+1)/(life*(life+1))`. Nonpositive life or period and
+  periods past life return `#NUM!` for SYD.
+- DB, DDB and VDB coerce arguments left to right before checking numeric
+  domains, so a later argument error takes precedence over an invalid cost,
+  salvage or life. Negative cost or salvage, nonpositive life or factor
+  and invalid schedules return `#NUM!`.
+  `DB(cost,salvage,life,period,[month])` rounds
+  `1-(salvage/cost)^(1/life)` to three decimals before applying it to book
+  value. Zero cost returns zero. Period and month truncate to integers.
+  Month defaults to 12 and must be 1 through 12. Period 1 uses month/12.
+  Only a partial first year permits the extra period through life + 1,
+  which uses (12-month)/12.
+- `DDB(cost,salvage,life,period,[factor])` uses the opening book value for
+  period 1 through life times the lesser of factor/life and 1, limited to
+  the nonnegative balance above salvage. Factor defaults to 2 here and in
+  `VDB(cost,salvage,life,start,end,[factor],[no_switch])`. VDB uses
+  `0 <= start <= end <= life`, prorates each period by its overlap with
+  the interval and carries the full charge into the next period. Unless
+  no_switch is true, the first higher straight-line charge fixes the
+  remaining schedule at the balance above salvage divided by remaining life.
+- `AMORLINC(cost,purchase,first_close,salvage,period,rate,[basis])` and
+  `AMORDEGRC` with the same arguments take whole workbook serial days.
+  Invalid dates, reversed dates, salvage outside zero through cost, negative
+  periods, nonpositive rates and unsupported bases or coefficient tiers
+  return `#NUM!`. Period and basis truncate to integers. Period 0 uses
+  the fraction from purchase to first close. Bases are US 30/360 (0,
+  default), actual/actual (1), actual/365 (3) and European 30/360 (4).
+  Both functions reject actual/360 (2) with `#NUM!`.
+  Actual/actual uses calendar year length, leap-day inclusion
+  across a year boundary or mean year length for spans over a year.
+  Changing `date1904` dirties all formulas and drops caches on save until
+  recalculation.
+- AMORLINC uses cost times rate, retaining fractional amounts and limiting
+  the last charge to the residual above salvage. AMORDEGRC multiplies rate
+  by 1.5 for lives of 3 through 4, 2 for 5 through 6 and 2.5 above 6,
+  using life = 1/rate. After period 0, each rounded declining charge
+  reduces the balance above salvage. If the charge would make that balance
+  negative, that period returns half its opening book value rounded to
+  whole units, even if this exceeds the balance. Later periods return zero.
+  With zero salvage, declining charges continue until they round to zero.
+- `DOLLARDE(amount,fraction)` and `DOLLARFR(amount,fraction)` keep the
+  integer part and rescale the signed remainder between the truncated
+  denominator and the smallest power of ten at least that large. Negative
+  fractions give `#NUM!` and a truncated zero gives `#DIV/0!`.
+- `EUROCONVERT(amount,source,target,[full_precision],[triangulation_precision])`
+  uses case-insensitive codes and fixed units per EUR under EC 2866/98
+  and subsequent accessions. The table in `currency` covers EUR, DEM, FRF,
+  ITL, ESP, NLG, BEF, ATS, PTE, FIM, IEP, LUF, GRD, SIT, CYP, MTL, SKK, EEK,
+  LVL, LTL and HRK. Unknown codes or a supplied precision other than an
+  integer of at least 3 give `#VALUE!`. Equal codes preserve the amount.
+  Divide by the source rate, then multiply by the target rate. Only between
+  two non-EUR currencies does a supplied precision round the intermediate
+  EUR amount to that many decimal places. By default the intermediate stays
+  unrounded. Full precision skips final rounding only. Otherwise round to
+  whole units for BEF, LUF, ITL, ESP, PTE and GRD and two decimals for all others.
+  Rounding uses nearest with ties away from zero.
+
+`tests/x22_deprec_currency.rs` compares numbers within
+`max(1e-10, abs(expected)*1e-12)` and checks formula text, value types and
+error literals exactly. It covers monetary identities, all fixed rates,
+clean and forged XLSX caches, A1 edits, incremental and full recalculation,
+save/reopen and work limits. **Native Windows Excel LTSC 2024 parity remains
+pending** on the isolated reference host, including French terminal periods,
+day-count edge cases, fractional schedules and triangulation. Excel may
+require the Euro Currency Tools add-in for EUROCONVERT. Its activation and
+supported code list can vary by installation. Setjoin evaluates the plain
+function locally without loading an add-in or fetching rates.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
