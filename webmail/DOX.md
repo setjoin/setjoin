@@ -2129,6 +2129,17 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### Controlled acceptance requests by scenario (J06, #1056)
+
+[`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
+is a pure TypeScript model with synthetic fixtures. Each named combination
+needs distinct synthetic, controlled-device and representative-environment
+runs valid through the review day, owner sign-off and independent review.
+Missing evidence, unexplained differences and stale receipts keep it pending.
+Even `ready-to-request` leaves approval, switching and publishing OFF.
+Live server authorization and receipt verification, UI integration, device
+runs and representative comparisons remain unverified.
+
 ---
 
 ## 5. Work Guidance
