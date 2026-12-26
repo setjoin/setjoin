@@ -21,6 +21,7 @@ pub mod exchange;
 pub mod exchange_artifact;
 pub mod exchange_claim;
 pub mod exchange_mailbox_facade;
+pub mod folder_acl_inherit_guard;
 pub mod import_export;
 pub mod inbox_quota_warn_guard;
 pub mod inbox_rule_quota;

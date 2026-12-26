@@ -9,7 +9,9 @@
 
 use crate::archive_mailbox_policy::{ArchiveMailbox, Mailbox};
 use crate::recoverable_items::Hold;
-use crate::retention_tag_assign::{self as assign, Action, Assignment, Policy, Tag, Target};
+use crate::retention_tag_assign::{
+    self as assign, Action, Assignment, Policy, Tag, TagKind, Target,
+};
 
 const SECONDS_PER_DAY: i64 = 86_400;
 // Last second of year 9999, matching the compliance lock planner.
@@ -124,6 +126,19 @@ impl Snapshot<'_> {
         {
             return Err(Denial::InvalidScope);
         }
+        // Every supplied binding must belong to this snapshot. Only a move
+        // requires the archive to be active and have room for a write.
+        if let Some(archive) = self.archive {
+            let binding = archive.binding;
+            if binding.primary != primary
+                || binding.archive.tenant_id != primary.tenant_id
+                || binding.archive.mailbox_id <= 0
+                || binding.archive == primary
+                || binding.generation == 0
+            {
+                return Err(Denial::InvalidScope);
+            }
+        }
         if !(0..=MAX_TIME).contains(&now) || !(0..=now).contains(&self.retention_start) {
             return Err(Denial::InvalidTime);
         }
@@ -167,6 +182,13 @@ impl Snapshot<'_> {
             .iter()
             .find(|entry| entry.tag.id == request.tag_id)
             .ok_or(Denial::Assignment(assign::Error::TagNotInPolicy))?;
+        // Default and folder policy slots are administered separately.
+        if !matches!(
+            (request.source, selected.tag.kind),
+            (Source::User | Source::Rule, TagKind::Personal)
+        ) {
+            return Err(Denial::InvalidScope);
+        }
         if !selected.enabled || assignment == Assignment::Disabled {
             return Err(Denial::Disabled);
         }
@@ -198,7 +220,7 @@ mod tests {
     use super::*;
     use crate::archive_mailbox_policy::{Binding, FolderKind, State};
     use crate::mailbox_quota::{MailboxQuotas, QuotaError, Thresholds};
-    use assign::{Error, TagKind};
+    use assign::{DefaultFolder, Error};
 
     const PRIMARY: Mailbox = Mailbox {
         tenant_id: 23,
@@ -299,9 +321,35 @@ mod tests {
     }
 
     #[test]
-    fn an_archive_schedule_cannot_replace_preservation() -> Result<(), QuotaError> {
+    fn users_and_rules_cannot_select_admin_slots_even_on_matching_targets() {
+        for (kind, target) in [
+            (TagKind::Default, Target::Mailbox),
+            (
+                TagKind::Rpt(DefaultFolder::Inbox),
+                Target::Folder {
+                    kind: FolderKind::System,
+                    role: Some(DefaultFolder::Inbox),
+                },
+            ),
+        ] {
+            let mut admin = TAG;
+            admin.tag.kind = kind;
+            let tags = [admin];
+            let mut live = snapshot(&tags);
+            live.target = target;
+            check_both(&live, Err(Denial::InvalidScope));
+
+            admin.tag.id = 74;
+            check_both(
+                &snapshot(&[admin, TAG]),
+                Ok(Assignment::Active(TAG.tag.action)),
+            );
+        }
+    }
+
+    fn archive() -> Result<ArchiveMailbox, QuotaError> {
         let limits = Thresholds::new(10, 20, 30)?;
-        let archive = ArchiveMailbox {
+        Ok(ArchiveMailbox {
             binding: Binding {
                 primary: PRIMARY,
                 archive: Mailbox {
@@ -320,7 +368,56 @@ mod tests {
             archive_used_bytes: 1,
             capacity_bytes: 20,
             auto_expand: None,
-        };
+        })
+    }
+
+    #[test]
+    fn every_action_checks_the_supplied_archive_binding() -> Result<(), QuotaError> {
+        let archive = archive()?;
+        let valid = archive.binding;
+        let mut wrong_primary = valid;
+        wrong_primary.primary.mailbox_id = 43;
+        let mut foreign = valid;
+        foreign.archive.tenant_id = 24;
+        let mut invalid_id = valid;
+        invalid_id.archive.mailbox_id = 0;
+        for action in [
+            Action::DeleteAndAllowRecovery,
+            Action::PermanentlyDelete,
+            Action::MarkAsPastRetentionLimit,
+            Action::MoveToArchive,
+        ] {
+            let mut tag = TAG;
+            tag.tag.action = action;
+            let tags = [tag];
+            let mut live = snapshot(&tags);
+            live.archive = Some(&archive);
+            check_both(&live, Ok(Assignment::Active(action)));
+            for binding in [
+                wrong_primary,
+                foreign,
+                invalid_id,
+                Binding {
+                    archive: PRIMARY,
+                    ..valid
+                },
+                Binding {
+                    generation: 0,
+                    ..valid
+                },
+            ] {
+                let invalid = ArchiveMailbox { binding, ..archive };
+                let mut live = snapshot(&tags);
+                live.archive = Some(&invalid);
+                check_both(&live, Err(Denial::InvalidScope));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_archive_schedule_cannot_replace_preservation() -> Result<(), QuotaError> {
+        let archive = archive()?;
         let mut tag = TAG;
         tag.tag.action = Action::MoveToArchive;
         let tags = [tag];

@@ -133,9 +133,8 @@ fn select_key<'a>(
     let domain = policy.domain;
     if domain.len() > 253
         || !domain.split('.').all(valid_label)
-        || !domain
-            .rsplit_once('.')
-            .is_some_and(|(_, last)| last.bytes().any(|b| b.is_ascii_alphabetic()))
+        || !domain.contains('.')
+        || !matches!(url::Host::parse(domain), Ok(url::Host::Domain(_)))
     {
         return Err(Denial::InvalidDomain);
     }
@@ -502,10 +501,18 @@ mod tests {
                 Err(InvalidSelector)
             );
         }
-        for domain in ["relay", "relay..test", "relay.test.", "192.0.2.1"] {
+        for domain in [
+            "relay",
+            "relay..test",
+            "relay.test.",
+            "192.0.2.1",
+            "0x7f.0x1",
+            "xn--a.test",
+        ] {
             let policy = SignerPolicy { domain, ..POLICY };
+            let key = SigningKey { domain, ..NEW };
             assert_eq!(
-                admit(policy, &[NEW], 10, evidence(0, None)),
+                admit(policy, &[key], 10, evidence(0, None)),
                 Err(InvalidDomain)
             );
         }

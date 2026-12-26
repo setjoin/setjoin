@@ -7,6 +7,7 @@
 use crate::discovery_scope_cap::{Location, MAX_MAILBOXES};
 use crate::hold_scope_resolver::MAX_HOLDS;
 use setjoin_authz::principals::{AdminPrincipal, UserPrincipal};
+use setjoin_contracts::ids::ActorId;
 use std::collections::{HashMap, HashSet};
 
 const MAX_UNIX_SECONDS: i64 = 253_402_300_799;
@@ -88,7 +89,18 @@ pub enum Error {
     CountOverflow,
 }
 
-/// Use principals minted for the same authenticated request. Resolve exactly
+fn require_direct_user(
+    guest: bool,
+    impersonator: Option<ActorId>,
+    agent_grant_id: Option<&str>,
+) -> Result<(), Error> {
+    if guest || impersonator.is_some() || agent_grant_id.is_some() {
+        return Err(Error::Forbidden);
+    }
+    Ok(())
+}
+
+/// Use principals minted for the same direct user request. Resolve exactly
 /// the requested mailbox IDs from server state, in any order.
 pub fn admit(
     user: &UserPrincipal,
@@ -98,7 +110,8 @@ pub fn admit(
     resolved: &[Location],
     request: Request<'_>,
 ) -> Result<Usage, Error> {
-    if user.is_guest() || admin.actor() != user.user() || admin.generation() != user.generation() {
+    require_direct_user(user.is_guest(), user.impersonator(), user.agent_grant_id())?;
+    if admin.actor() != user.user() || admin.generation() != user.generation() {
         return Err(Error::Forbidden);
     }
     admit_for(
@@ -313,6 +326,23 @@ mod tests {
             &[A, B],
             REQUEST,
         )
+    }
+
+    #[test]
+    fn only_direct_users_can_place_holds() {
+        let actor = ActorId::new(7).unwrap();
+        assert_eq!(require_direct_user(false, None, None), Ok(()));
+        for (guest, impersonator, grant) in [
+            (true, None, None),
+            (false, Some(actor), None),
+            (false, None, Some("grant")),
+            (false, None, Some("")),
+        ] {
+            assert_eq!(
+                require_direct_user(guest, impersonator, grant),
+                Err(Error::Forbidden)
+            );
+        }
     }
 
     #[test]

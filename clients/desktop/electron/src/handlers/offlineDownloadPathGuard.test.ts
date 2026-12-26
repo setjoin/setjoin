@@ -180,6 +180,12 @@ describe("offline download policy", () => {
 			"jar",
 			"lnk",
 			"url",
+			"chm",
+			"diagcab",
+			"library-ms",
+			"search-ms",
+			"searchconnector-ms",
+			"xll",
 			"sh",
 			"desktop",
 			"AppImage",
@@ -200,6 +206,14 @@ describe("offline download policy", () => {
 });
 
 describe("offline download containment", () => {
+	it("rejects filesystem roots before filesystem access", async () => {
+		for (const directory of ["/", "D:\\"]) {
+			expect(await createOfflineDownloadPathGuard(directory, enabled).resolve("x")).toBeNull();
+		}
+		expect(fs.realpath).not.toHaveBeenCalled();
+		expect(fs.lstat).not.toHaveBeenCalled();
+	});
+
 	it("requires an absolute canonical local directory and bounds the full path", async () => {
 		for (const directory of [
 			"",

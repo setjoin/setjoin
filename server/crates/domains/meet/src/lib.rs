@@ -23,6 +23,7 @@ pub mod record_quorum_gate;
 pub mod recording_consent_gate;
 pub mod rtc;
 pub mod rtc_session_policy;
+pub mod screen_annot_rate_guard;
 pub mod screen_share_guard;
 pub mod screen_share_office_policy;
 pub mod sql;
