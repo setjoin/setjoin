@@ -136,6 +136,17 @@ describe('J02 synthetic twelve-round review', () => {
 		expect(result.commitments).toEqual([]);
 	});
 
+	it('keeps an unrecognized runtime kind pending even with a prior feature approval', () => {
+		const candidate = original(1, { kind: 'future-kind' as FamilyCandidate['kind'] });
+		const result = adjudicate({
+			...dossier, originals: [candidate, ...originals.slice(1)], reviews: [approve(review())]
+		});
+		expect(findRow(result)).toMatchObject({
+			status: 'pending', blockers: ['classification-required'], ownerTarget: null
+		});
+		expect(result.commitments).toEqual([]);
+	});
+
 	it('retains open disputes and separates device and verification holds from weak evidence', () => {
 		const disputed = review({ dispute: 'Mobile scope contested' });
 		const result = adjudicate({

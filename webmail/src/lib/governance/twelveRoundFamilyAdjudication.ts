@@ -1,9 +1,11 @@
 // J02 Stage 0. Original numbers are opaque keys, including any leading zeroes.
+const classifiedKinds = Object.freeze(['feature', 'version-note', 'license-note', 'duplicate'] as const);
+
 export type FamilyCandidate = Readonly<{
 	originalId: string;
 	title: string;
 	sourceRef: string;
-	kind: 'feature' | 'version-note' | 'license-note' | 'duplicate' | 'unclassified';
+	kind: (typeof classifiedKinds)[number] | 'unclassified';
 	duplicateOf?: string;
 	requiresDevice: boolean;
 }>;
@@ -94,7 +96,7 @@ function checkCandidate(
 	const blockers: string[] = [];
 	const { kind, duplicateOf } = candidate;
 	if (!present(candidate.sourceRef) || !present(candidate.title)) blockers.push('missing-original');
-	if (kind === 'unclassified') blockers.push('classification-required');
+	if (!classifiedKinds.some(allowed => allowed === kind)) blockers.push('classification-required');
 	if (kind === 'duplicate') {
 		const canonical = duplicateOf ? originals.get(duplicateOf) : undefined;
 		if (!duplicateOf || !(canonical ? canonical.kind === 'feature' : firstRound?.has(duplicateOf))) {
