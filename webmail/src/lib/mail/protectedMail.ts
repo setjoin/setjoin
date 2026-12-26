@@ -58,6 +58,8 @@ function envelope(mail: Email): Sealed {
 export function protectRead(mail: Email, account: string | null, workspace?: AbortSignal): Email {
 	if (!isCiphertext(mail)) return mail;
 	const sealed = envelope(mail);
+	// Partial reads can report a decryption error solely because they omit blobId.
+	if (account === null && mail.cryptoType != null) sealed.decryptState = undefined;
 	if (!account?.trim() || !workspace || workspace.aborted || mail.cryptoType !== 'smime-encrypted' ||
 		mail.decryptState !== 'decrypted' || typeof mail.bodyText !== 'string') return sealed;
 	const login = mailLoginSignal();
@@ -65,13 +67,10 @@ export function protectRead(mail: Email, account: string | null, workspace?: Abo
 	// Hosted decrypt injects text only. Never prefer residual HTML or inline images.
 	const { id, subject, bodyText, attachments, smimeStatus, smimeSignerCn, smimeSignerEmail } = mail;
 	let content: Partial<Email> | null = { subject, bodyText, attachments, smimeStatus, smimeSignerCn, smimeSignerEmail };
+	lifetime.addEventListener('abort', () => { content = null; }, { once: true });
 	const observe = createSubscriber(update => {
-		const revoke = () => {
-			content = null;
-			update();
-		};
-		lifetime.addEventListener('abort', revoke);
-		return () => lifetime.removeEventListener('abort', revoke);
+		lifetime.addEventListener('abort', update);
+		return () => lifetime.removeEventListener('abort', update);
 	});
 	sealed[unlock] = (messageId, active) => {
 		if (lifetime.aborted || login !== mailLoginSignal()) content = null;
@@ -88,6 +87,7 @@ export function readMail(mail: Sealed, account: string, operation: Exclude<Opera
 	const denied = (code: Failure) => ({ email, error: new ProtectionError(operation, code) });
 	if (mail.cryptoType !== 'smime-encrypted') return denied('unsupported');
 	switch (mail.decryptState) {
+		case undefined: return denied('unauthorized');
 		case 'no_key': return denied('missing');
 		case 'wrong_key': return denied('invalid');
 		case 'decrypted': {

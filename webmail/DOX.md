@@ -803,6 +803,9 @@ Earlier saved drafts and local recovery text have no encryption guarantee.
 
 On encrypted mail, only a full, account-confirmed `Email/get` with successful
 hosted decryption can supply text, subject, signer and attachment details.
+Full reads request `bodyText`, `blobId` and signer metadata. The sealed
+message omits the ciphertext blob ID. Partial reads retain the encryption
+type but discard decryption outcomes so they cannot override a full read.
 The reader checks the message ID, live login and mailbox on access. Switching
 workspaces or ending the login revokes access even on return to the same ID.
 Recipient headers confer no rights. Lists, highlights, offline metadata and
