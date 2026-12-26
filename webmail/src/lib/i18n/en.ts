@@ -352,7 +352,7 @@ const en: Record<string, string> = {
   "mail_scope.label": "{kind} · ID {id} · {email}",
   "mail_scope.notice": "This session keeps mailboxes separate. Outlook Classic profiles are not reused.",
   "mail_scope.signed_out": "Signed out. Mail cleared from this view.",
-  "mail_scope.drafts": "Save or close open drafts before switching mailboxes.",
+  "mail_scope.drafts": "Save and close, or discard, open drafts before switching mailboxes.",
   "inbox.shared.section": "Shared mailboxes",
   "inbox.shared.badge": "Shared",
   "inbox.shared.back": "Back to my mail",

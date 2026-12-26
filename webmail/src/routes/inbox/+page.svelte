@@ -25,7 +25,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { vipSenders } from '$lib/stores/vipSenders.svelte';
-	import { captureMailLogin, mailLoginGeneration, onlineMailPrimary } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginGeneration, mailLoginSignal, onlineMailPrimary } from '$lib/offline/personalSession';
 	import { MailWriteIssue, type Current, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import { EmailActionStore, sharedWriteDenied, TrashReviewError, type TrashReviewReason, type Snapshot, type EmailAction, type DispatchResult } from '$lib/stores/emailActionStore.svelte';
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
@@ -415,7 +415,9 @@
 
 	async function loadQuarantineCount() {
 		try {
-			const data = await typedFetch<{ count?: number }>('/api/quarantine/count', { loginRedirect: null });
+			const data = await typedFetch<{ count?: number }>('/api/quarantine/count', {
+				signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
+			});
 			if (mountedLogin()) store.quarantineCount = data.count || 0;
 		} catch { /* quarantine endpoint may not be available */ }
 	}
@@ -425,7 +427,9 @@
 		try {
 			const data = await typedFetch<{
 				preferences?: Array<{ device_fingerprint?: string; read_receipt_policy?: string }>;
-			}>('/api/user/notification-preferences', { loginRedirect: null });
+			}>('/api/user/notification-preferences', {
+				signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
+			});
 			if (!mountedLogin()) return;
 			const global = (data.preferences ?? []).find(
 				(p) => !p.device_fingerprint,
@@ -522,16 +526,20 @@
 	}
 
 	async function handleBundleSelect(messageId: string) {
+		const signal = store.workspaceSignal;
+		const current = routeCurrent();
+		if (!current() || signal.aborted || inSharedContext) return;
 		// Try the in-memory emails first (fast path).
 		let email = store.emails.find((e) => e.id === messageId);
 		if (!email) {
 			// The bundle's latestEmailId may not be in the current page;
 			// fetch it explicitly so the click does not silently fail.
 			try {
-				const fetched = await emailGet([messageId]);
+				const fetched = await emailGet([messageId], undefined, signal);
+				if (!current() || signal.aborted) return;
 				email = fetched[0] ?? null;
 			} catch {
-				// If the fetch fails, show a toast instead of silent no-op.
+				if (!current() || signal.aborted) return;
 				showToast('Could not open this newsletter email.');
 				return;
 			}

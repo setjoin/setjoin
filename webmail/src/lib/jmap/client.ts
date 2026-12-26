@@ -229,7 +229,10 @@ const scopedReads = new Set<string>([
   "Mailbox/get", "Email/query", "Email/get", "Email/changes", "Email/bundles",
   "Email/nudges", "EmailSubmission/query", "EmailSubmission/get", "Thread/get",
   "SearchSnippet/get", "ContactCard/get", "ContactCard/query", "ContactCard/galSearch",
-  "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list", "MailWork/get",
+  "ContactCard/directorySearch", "ContactGroup/get", "ContactGroup/query", "ContactGroup/expand", "SavedSearch/list",
+  "QuickStep/get", "EmailTemplate/list", "Reminder/get", "CalendarEvent/resourceList",
+  "MailWork/get", "MailComment/get", "MailWorkCollaborators/get", "MailWorkPolicy/get",
+  "MailWorkNotificationPreferences/get", "MailWorkMetrics/get",
 ]);
 
 export async function jmapCall(
@@ -2113,9 +2116,11 @@ export interface Reminder {
 }
 
 /** Reminder/get — the account's active (fired, not dismissed, not snoozed) reminders. */
-export async function reminderGet(): Promise<Reminder[]> {
+export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[]> {
+  const login = mailLoginSignal();
   const id = await getAccountId();
-  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]]);
+  login.throwIfAborted();
+  const data = await jmapCall([["Reminder/get", { accountId: id }, "0"]], undefined, signal);
   const res = data.methodResponses[0][1] as { list?: Reminder[] };
   return res.list ?? [];
 }
@@ -2160,6 +2165,7 @@ export async function assistComplete(
   if (locale) body.locale = locale;
   const data = await typedFetch<{ content?: string }>("/api/assist/complete", {
     signal,
+    stillCurrent: () => !signal.aborted,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

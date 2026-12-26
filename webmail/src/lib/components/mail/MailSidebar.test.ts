@@ -66,9 +66,11 @@ describe('MailSidebar', () => {
 		const view = render(MailSidebar, props);
 		const group = view.getByRole('group', { name: 'Switch mailbox' });
 		const [primary, shared] = group.querySelectorAll('button');
-		expect(primary).toHaveAccessibleName('Primary mailbox · ID 31 · ' + address);
+		expect(primary).toHaveAccessibleName(address);
+		expect(primary).toHaveAccessibleDescription('Primary mailbox · 31');
 		expect(primary).toHaveAttribute('aria-current', 'true');
-		expect(shared).toHaveAccessibleName('Shared mailbox · ID 42 · ' + address);
+		expect(shared).toHaveAccessibleName(address);
+		expect(shared).toHaveAccessibleDescription('Shared mailbox · 42');
 		expect(primary.dataset.identity).not.toEqual(shared.dataset.identity);
 		primary.focus();
 		await fireEvent.keyDown(primary, { key: 'ArrowDown' });
@@ -78,12 +80,36 @@ describe('MailSidebar', () => {
 		await view.rerender({ ...props, activeSharedId: '42', sharedName: address, sharedContext: true });
 		expect(shared).toHaveAttribute('aria-current', 'true');
 		expect(primary).not.toHaveAttribute('aria-current');
-		expect(view.container.querySelector('.sj-mail-sidebar__shared-header')).toHaveTextContent('Shared mailbox · 42');
+		expect(view.container.querySelector('.sj-mail-sidebar__shared-header')).toHaveTextContent('42');
+		expect(view.container.querySelector('.sj-mail-sidebar__shared-badge')?.textContent).toBe('Shared');
 		await fireEvent.keyDown(shared, { key: 'Home' });
 		expect(primary).toHaveFocus();
 		primary.click();
 		expect(onBackToMyMail).toHaveBeenCalledOnce();
 		expect(view.getByText(/Outlook Classic/)).toBeVisible();
+	});
+
+	it('preserves the unshared sidebar and Compose position even when the primary address is known', () => {
+		const { container } = render(MailSidebar, {
+			...defaultProps, primaryId: '31', primaryEmail: 'owner@example.test'
+		});
+		expect(container.querySelector('.sj-mail-sidebar__shared-header, .sj-mail-sidebar__accounts')).toBeNull();
+		expect(container.querySelector('nav button')).toHaveAccessibleName('Compose');
+	});
+
+	it.each([false, true])('keeps exact shared mailbox button names in drawer mode %s', async inDrawer => {
+		const onSelectShared = vi.fn();
+		const props = {
+			...defaultProps, inDrawer, primaryEmail: 'owner@example.test', onSelectShared,
+			sharedMailboxes: [{ id: '42', name: 'support@example.test', isReadOnly: true, grants: ['read'], sendAsAliases: [] }]
+		};
+		const view = render(MailSidebar, props);
+		expect(view.getByText('Shared mailboxes')).toBeVisible();
+		expect(view.container.querySelector('.sj-mail-sidebar__shared-header')).not.toHaveTextContent('·');
+		const row = view.getByRole('button', { name: /^support@example\.test$/ });
+		expect(row).toHaveAccessibleDescription('Shared mailbox · 42');
+		await fireEvent.click(row);
+		expect(onSelectShared).toHaveBeenCalledWith('42');
 	});
 
 	it('renders exactly 8 view items with the correct labels', () => {

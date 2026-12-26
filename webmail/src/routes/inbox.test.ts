@@ -5,6 +5,9 @@ import { toasts, clearToasts } from '$lib/components/ui';
 import InboxPage from './inbox/+page.svelte';
 import { page } from '$app/stores';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
+import { touRemediation } from '$lib/stores/touRemediation';
+import { riskRemediation } from '$lib/stores/riskRemediation';
 import * as jmap from '$lib/jmap/client';
 import * as writes from '$lib/jmap/offline-client';
 import * as inboxModel from '$lib/stores/inboxModel';
@@ -331,6 +334,57 @@ describe('Inbox Page - Coordinator', () => {
 	afterEach(() => {
 		endMailLogin();
 		vi.unstubAllGlobals();
+	});
+
+	it('cancels quarantine and receipt-policy reads before late denials can open remediation', async () => {
+		const { mockFetch } = setupInboxTest();
+		const gate = Promise.withResolvers<void>();
+		const signals = new Map<string, AbortSignal>();
+		vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			if (url !== '/api/quarantine/count' && url !== '/api/user/notification-preferences') return mockFetch(input, init);
+			signals.set(url, init!.signal!);
+			await gate.promise;
+			return Response.json({ remediation: url.includes('quarantine') ? 'terms' : 'risk' }, { status: 403 });
+		});
+		await renderInbox();
+		await waitFor(() => expect(signals.size).toBe(2));
+		endMailLogin();
+		gate.resolve();
+		await new Promise(resolve => setTimeout(resolve, 0));
+		for (const signal of signals.values()) expect(signal.aborted).toBe(true);
+		expect(get(touRemediation).pending).toBe(false);
+		expect(get(riskRemediation).pending).toBe(false);
+	});
+
+	it.each(['message', 'failure'])('ignores a late newsletter %s after changing workspace', async outcome => {
+		setupInboxTest([testEmail()], ['read']);
+		const bundles = vi.spyOn(jmap, 'emailBundles').mockResolvedValue({
+			bundles: [{ listId: 'digest@example.test', latestEmailId: 'digest', latestReceivedAt: '2024-06-15', count: 1 }],
+			position: 0
+		});
+		const late = Promise.withResolvers<Awaited<ReturnType<typeof jmap.emailGet>>>();
+		const read = vi.spyOn(jmap, 'emailGet').mockReturnValueOnce(late.promise);
+		clearToasts();
+		try {
+			const { container } = await renderInbox();
+			await fireEvent.click(await screen.findByText('Newsletters'));
+			await fireEvent.click(screen.getByText('digest@example.test'));
+			expect(read).toHaveBeenCalledWith(['digest'], undefined, expect.any(AbortSignal));
+			const signal = read.mock.calls[0][2]!;
+			mailbox('shared');
+			await waitFor(() => expect(container.querySelector('.sj-inbox__shared-strip')).toHaveTextContent('shared@example.test'));
+			expect(signal.aborted).toBe(true);
+			if (outcome === 'message') late.resolve([{ ...testEmail(), id: 'digest', subject: 'Private newsletter' }]);
+			else late.reject(new Error('retired'));
+			await tick();
+			expect(screen.queryByText('Private newsletter')).toBeNull();
+			expect(read).toHaveBeenCalledOnce();
+			expect(toasts).toHaveLength(0);
+		} finally {
+			bundles.mockRestore();
+			read.mockRestore();
+		}
 	});
 
 	it('mounts inbox page without crashing', async () => {

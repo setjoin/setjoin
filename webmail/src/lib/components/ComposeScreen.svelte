@@ -6,7 +6,7 @@
 	import RichTextEditor from './RichTextEditor.svelte';
 	import RichTextEditorToolbar from './RichTextEditorToolbar.svelte';
 	import { composeStore } from '$lib/stores/compose';
-	import { captureMailLogin } from '$lib/offline/personalSession';
+	import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 	import { beginSend, MailWriteIssue, sendState, type Current, type DraftOutcome, type ReplyOutcome } from '$lib/stores/mailWrite';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
@@ -199,6 +199,7 @@
 	let primaryId = $state('');
 	type SenderOption = {
 		kind: MailIdentityKind;
+		displayAddress?: string;
 		value: string;
 		account: string | null;
 		email: string;
@@ -232,7 +233,7 @@
 		}
 		for (const { id, name } of onBehalfShared) {
 			if (nonempty(userEmail)) options.push({
-				kind: 'behalf', value: `s:${id}:onbehalf`, account: id, email: userEmail,
+				kind: 'behalf', value: `s:${id}:onbehalf`, account: id, email: userEmail, displayAddress: name,
 				label: t('compose.on_behalf_of', { name }), caption: t('compose.sendingOnBehalf', { name }),
 			});
 		}
@@ -240,7 +241,7 @@
 		return options.filter((option, index) => options.findIndex(other => other.value === option.value) === index)
 			.map(option => ({
 				...option,
-				identity: mailIdentity(option.kind, option.account ?? primaryId, option.email, option.value)
+				identity: mailIdentity(option.kind, option.account ?? primaryId, option.displayAddress ?? option.email, option.value)
 			}));
 	});
 	const activeSender = $derived(senderOptions.find(option => option.value === fromSelectValue));
@@ -420,13 +421,13 @@
 
 	async function loadMeetingRooms(signal?: AbortSignal) {
 		meetingRoomsLoading = true; meetingRoomsError = '';
-		void signal;
 		try {
 			// CalendarEvent/resourceList is the real bookable-rooms seam; the old
 			// fetch hit /api/calendar/rooms — a route that never existed — and
 			// discarded its body even on the success path (silently masked by the
 			// always-ok test stub until the stub failed loudly).
 			const res = await calendarEventResourceList();
+			if (closed || !mountedLogin() || signal?.aborted) return;
 			meetingRooms = ((res.list as { id: string; name: string; email: string; resourceType?: string }[]) ?? [])
 				.filter((r) => (r.resourceType ?? 'room') === 'room');
 			{
@@ -437,7 +438,7 @@
 				);
 			}
 		} catch (e) {
-			if ((e as Error).name === 'AbortError') return;
+			if (closed || !mountedLogin() || signal?.aborted || (e as Error).name === 'AbortError') return;
 			meetingRoomsError = 'Could not load rooms';
 		}
 		finally { if (!signal?.aborted) meetingRoomsLoading = false; }
@@ -476,6 +477,7 @@
 	// One-time initialization from this session's opts. Under the sessions model a
 	// ComposeScreen is mounted once per window (opts are fixed at open()), so this
 	// runs exactly once — not on every store change as the old open-gated effect did.
+	let personalSendersReady: Promise<void> | undefined;
 	let initialized = false;
 	$effect(() => {
 		if (initialized || !session || !mountedLogin()) return;
@@ -539,7 +541,7 @@
 			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
 			compose.bodyHtml = safeBody;
 			if (safeBody) {
-				tick().then(() => { if (!closed) programmaticSetEditorContent(safeBody); });
+				tick().then(() => { if (!closed && mountedLogin()) programmaticSetEditorContent(safeBody); });
 			}
 		} else if (opts.body) {
 			const prefill = opts.body;
@@ -552,13 +554,17 @@
 		}
 
 		loadUndoWindowPref();
+		personalSendersReady = loadPersonalSenders();
 		loadMailboxes();
 		loadSignatures();
 		loadTemplates();
 		// F2: load S/MIME cert state so we can warn at toggle-time (not just at Send).
 		// Non-critical — a failure simply leaves hasDefaultCert false (no hint shown).
-		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', { loginRedirect: null })
+		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', {
+			signal: mailLoginSignal(), stillCurrent: mountedLogin, loginRedirect: null
+		})
 			.then((data) => {
+				if (closed || !mountedLogin()) return;
 				hasDefaultCert = (data.certs ?? []).some((c) => c.isDefault);
 			})
 			.catch(() => {});
@@ -923,6 +929,25 @@
 	//      removeCategory, addVoteOption, updateVoteOption, removeVoteOption) ---
 	// (GAL/mailtips autocomplete moved to ComposeStore — compose.onGalInput etc.)
 
+	// Personal sender discovery belongs to the login. A From change cancels
+	// folder reads but must leave this initial alias list available.
+	async function loadPersonalSenders() {
+		const edge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
+		try {
+			const { data, error, response } = await edge.GET('/auth/me', {
+				credentials: 'include', signal: mailLoginSignal()
+			});
+			if (closed || !mountedLogin()) return;
+			if (response.ok && error === undefined && data) {
+				delegates = (data.delegates ?? []) as typeof delegates;
+				aliases = (data.aliases ?? []) as typeof aliases;
+				if (!compose.fromEmail && !compose.sharedAccountId && data.email) compose.fromEmail = data.email;
+			}
+		} catch {
+			if (!closed && mountedLogin()) mailboxError = t('compose.mailboxLoadError');
+		}
+	}
+
 	async function loadMailboxes(foldersOnly = false) {
 		const account = compose.sharedAccountId;
 		const signal = compose.mailboxSignal;
@@ -941,14 +966,6 @@
 			if (!current()) return;
 			compose.mailboxes = folders;
 			if (foldersOnly) return;
-			const composeAuthEdge = createEdgeClient({ loginRedirect: null, allowStatuses: [401, 403, 500] });
-			const { data, error, response } = await composeAuthEdge.GET('/auth/me', { credentials: 'include', signal });
-			if (!current()) return;
-			if (response.ok && error === undefined && data) {
-				delegates = (data.delegates ?? []) as typeof delegates;
-				aliases = (data.aliases ?? []) as typeof aliases;
-				if (!compose.fromEmail && data.email) compose.fromEmail = data.email;
-			}
 			if (!compose.signature) {
 				compose.signature = '--\n' + (userEmail || '') + '\n';
 			}
@@ -1054,7 +1071,8 @@
 	// empty (menu shows the empty state).
 	async function loadTemplates() {
 		try {
-			templates = await emailTemplateList();
+			const list = await emailTemplateList();
+			if (!closed && mountedLogin()) templates = list;
 		} catch { /* unavailable */ }
 	}
 
@@ -1250,6 +1268,13 @@
 
 		const current = captureEditor();
 		if (!current()) { error = t('compose.send_failed'); return; }
+		// Never stage a message with a placeholder sender while /auth/me is
+		// still resolving. Recheck the editor before acquiring the write.
+		if (!compose.fromEmail) {
+			await personalSendersReady;
+			if (!current() || writeBlocked) return;
+			if (!compose.fromEmail) { error = t('compose.send_failed'); return; }
+		}
 		const write = beginWrite('sending');
 		if (!write) return;
 		const account = compose.sharedAccountId;
@@ -1566,6 +1591,9 @@
 
 	// -- Assist (Task 9) --
 	async function runAssist(action: string) {
+		const signal = compose.mailboxSignal;
+		const current = () => !closed && mountedLogin() && !signal.aborted;
+		if (!current()) return;
 		assistBusy = true;
 		assistHint = t('compose.assistThinking');
 		try {
@@ -1583,17 +1611,19 @@
 				prompt = `Shorten this email body to its essentials. Body only, plain text, no markdown:\n\n${body}`;
 			}
 			const content = await assistComplete([{ role: 'user', content: prompt }], $locale);
-			if (content && editorRef) {
+			if (current() && content && editorRef) {
 				// Assist output is a semi-untrusted channel (LLM output influenced by
 				// quoted attacker email text); sanitize before writing into the editor,
 				// mirroring the reply-context path.
 				editorRef.setContent(sanitizeHTML(content));
 			}
 		} catch {
-			showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
+			if (current()) showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
 		} finally {
-			assistBusy = false;
-			assistHint = '';
+			if (!closed && mountedLogin()) {
+				assistBusy = false;
+				assistHint = '';
+			}
 		}
 	}
 </script>

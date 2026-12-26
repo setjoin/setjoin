@@ -113,13 +113,14 @@
 
   // Minimized windows still own live editors. Route changes (including Back)
   // must go through their normal save/discard flow before changing mailbox.
-  beforeNavigate(({ from, to, cancel }) => {
+  beforeNavigate(({ to, cancel }) => {
     if (to?.url.pathname !== '/inbox' || !$composeStore.sessions.length) return;
-    const previous = from?.url.searchParams.get('mbx') ?? null;
-    if (previous === to.url.searchParams.get('mbx')) return;
+    const target = to.url.searchParams.get('mbx') || null;
+    const conflict = composeStore.collectLiveSnapshots().findIndex(draft => draft.accountId !== target);
+    if (conflict < 0) return;
     cancel();
     showToast(t('mail_scope.drafts'));
-    composeStore.restore($composeStore.sessions[0].id);
+    composeStore.restore($composeStore.sessions[conflict].id);
   });
 
   let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
@@ -1030,7 +1031,11 @@
     />
 
     <!-- Reminder toasts (event VALARM / task reminder_at / flagged mail) — A6 surface. -->
-    <RemindersWindow />
+    {#if !retiringMail}
+      {#key $mailLoginGeneration}
+        <RemindersWindow />
+      {/key}
+    {/if}
   {/if}
 
   {#if touPendingList !== null && touPendingList.length > 0}

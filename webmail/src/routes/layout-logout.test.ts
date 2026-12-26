@@ -78,6 +78,38 @@ describe('Layout doLogout error feedback (#693)', () => {
 		expect(cancel).toHaveBeenCalledOnce();
 	});
 
+	it('compares every live draft with the destination after visiting Calendar, treating empty mbx as personal', async () => {
+		render(Layout);
+		await tick();
+		const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+		const cancel = vi.fn();
+		const target = { params: {}, scroll: null };
+		const navigate = (query: string) => guard({
+			type: 'goto', willUnload: false, complete: Promise.resolve(), cancel,
+			from: { ...target, route: { id: '/calendar' }, url: new URL('https://example.test/calendar') },
+			to: { ...target, route: { id: '/inbox' }, url: new URL('https://example.test/inbox' + query) }
+		});
+		const personal = composeStore.open()!;
+		const other = composeStore.open()!;
+		composeStore.minimize(other);
+		const draft = composeStore.collectLiveSnapshots()[1];
+		const unregister = composeStore.registerSnapshotReader(other, () => ({ ...draft, accountId: '42' }));
+		try {
+			navigate('');
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(get(composeStore).sessions.find(row => !row.minimized)?.id).toBe(other);
+			navigate('?mbx=');
+			expect(cancel).toHaveBeenCalledTimes(2);
+			composeStore.close(other);
+			navigate('?mbx=');
+			expect(cancel).toHaveBeenCalledTimes(2);
+		} finally {
+			unregister();
+			composeStore.close(other);
+			composeStore.close(personal);
+		}
+	});
+
 	it('announces sign-out in a live region that survives removal of the shell', async () => {
 		const view = render(Layout);
 		await tick();

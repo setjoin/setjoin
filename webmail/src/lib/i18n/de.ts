@@ -356,7 +356,7 @@ const de: Record<string, string> = {
   "mail_scope.label": "{kind} · ID {id} · {email}",
   "mail_scope.notice": "Die Postfächer bleiben in dieser Sitzung getrennt. Outlook Classic-Profile werden nicht übernommen.",
   "mail_scope.signed_out": "Abgemeldet. E-Mails wurden aus dieser Ansicht entfernt.",
-  "mail_scope.drafts": "Speichern oder schließen Sie offene Entwürfe vor dem Postfachwechsel.",
+  "mail_scope.drafts": "Speichern und schließen Sie offene Entwürfe oder verwerfen Sie sie, bevor Sie das Postfach wechseln.",
   "inbox.shared.section": "Freigegebene Postfächer",
   "inbox.shared.badge": "Freigegeben",
   "inbox.shared.back": "Zurück zu meiner Mailbox",

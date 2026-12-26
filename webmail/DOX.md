@@ -415,8 +415,11 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 
 #### Mail session isolation (#989)
 
-The folder header and switcher identify the primary or shared mailbox by
-address and JMAP account ID. Tab reaches each button. Arrow keys, Home and
+When shared mailboxes are available, the folder header and switcher identify
+the primary or shared mailbox by address and JMAP account ID. Each button's
+accessible name is the address. Its description gives the kind and ID.
+A personal-only sidebar keeps the usual Compose position. Tab reaches each
+button. Arrow keys, Home and
 End move focus. Enter or Space activates the focused mailbox. A new login
 uses the existing sign-out and sign-in flow. This covers the current
 webmail session only. Outlook Classic profiles, PST/OST import and remote
@@ -424,8 +427,11 @@ session revocation are outside this contract.
 
 `personalSession.endMailLogin` owns the login generation and cancellation
 signal exposed by `offline/mailLogin.ts`. Retire discovery, Inbox, live
-editors (including minimized windows) and recipient history at the start of
-teardown. A credential refresh alone preserves the login. Retain the existing
+editors (including minimized windows), reminders and recipient history at
+the start of teardown. Keep mail reads in `jmap/client.ts`'s `scopedReads`.
+Check the login after account discovery and between dependent reads.
+REST callers pass the login signal and a freshness check so a retired
+401 or 403 cannot redirect or request remediation in the next login. A credential refresh alone preserves the login. Retain the existing
 owner check for 401 recovery. Explicit logout purges the recovery snapshot.
 
 Switching workspaces resets the folder, rows, thread, search and selection.
@@ -434,12 +440,16 @@ returns to the same ID. `Mailbox/get` can include other delegated tags.
 The reducer marks these with `myRights.mayCreateChild === false`.
 Exclude them before resolving folder roles. The server enforces access.
 
-Close or save and close live editors before navigating to another mailbox.
+Compare the destination with every live draft's mailbox, including when
+returning from another app. Save and close or discard conflicting drafts.
 In a new message, an explicit From change keeps the text and reloads folder
-IDs when the mailbox changes. The From token, mailbox ID and sender kind
+IDs when the mailbox changes. Personal aliases finish loading for the same
+login across a From change. For on-behalf grants the indicator identifies
+the delegated mailbox while submission uses the user's address.
+The From token, mailbox ID and sender kind
 distinguish overlapping addresses. Learned recipients belong to the signed-in
 owner and selected mailbox. An alias within a mailbox shares its history.
-See `stores/mailIsolation.test.ts` for synthetic delayed reads and logout.
+See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
 
 #### Inbox workflows (#902)
 
@@ -847,7 +857,7 @@ keep a way back to the tree. See the [directory tests](src/routes/directory/dire
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
 
-- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once in the authenticated shell** (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A permanently mounted polite `role="status"` region announces the first non-empty load once and later only new `${id}:${firedAt ?? fireAt}` reminder keys (a snoozed reminder that re-fires announces again); same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
+- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. It announces the first non-empty load once and later only new `${id}:${firedAt ?? fireAt}` reminder keys (a snoozed reminder that re-fires announces again); same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
 ---
 

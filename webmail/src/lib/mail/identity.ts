@@ -9,6 +9,7 @@ export function mailIdentity(kind: MailIdentityKind, id: string, email: string, 
 	return {
 		key: JSON.stringify([kind, id, token, email]),
 		title,
-		label: id ? t('mail_scope.label', { kind: title, id, email }) : [title, email].join(' · ')
+		description: [title, id].filter(Boolean).join(' · '),
+		label: id && email ? t('mail_scope.label', { kind: title, id, email }) : [title, id, email].filter(Boolean).join(' · ')
 	};
 }

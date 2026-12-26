@@ -133,11 +133,12 @@
 		activeSavedId = null,
 	}: Props = $props();
 
+	const switcherId = $props.id();
 	const primary = $derived(mailIdentity('primary', primaryId, primaryEmail));
 	const scope = $derived(sharedContext ? mailIdentity('shared', activeSharedId ?? '', sharedName) : primary);
 	const choices = $derived([
-		{ ...primary, id: null },
-		...sharedMailboxes.map(acct => ({ ...mailIdentity('shared', acct.id, acct.name), id: acct.id }))
+		{ ...primary, id: null, address: primaryEmail },
+		...sharedMailboxes.map(acct => ({ ...mailIdentity('shared', acct.id, acct.name), id: acct.id, address: acct.name }))
 	]);
 
 	function moveFocus(event: KeyboardEvent) {
@@ -255,7 +256,7 @@
 	     header block (shared mailbox name + a "Shared" badge + a back-to-my-mail
 	     X). Signal 2 is the page's persistent info strip; signal 3 is the
 	     compose From Select — three REDUNDANT signals per the design pin. -->
-	{#if primaryEmail || sharedContext}
+	{#if sharedMailboxes.length > 0}
 		<div class="sj-mail-sidebar__shared-header" data-identity={scope.key}>
 			<div class="sj-mail-sidebar__shared-header-row">
 				<span class="sj-mail-sidebar__shared-name">{sharedContext ? sharedName : primaryEmail}</span>
@@ -265,7 +266,12 @@
 					</IconButton>
 				{/if}
 			</div>
-			<span class="sj-mail-sidebar__shared-badge">{scope.title} · {sharedContext ? activeSharedId : primaryId}</span>
+			<div class="sj-mail-sidebar__scope">
+				<span class="sj-mail-sidebar__shared-badge">{sharedContext ? t('inbox.shared.badge') : scope.title}</span>
+				{#if sharedContext ? activeSharedId : primaryId}
+					<span>{sharedContext ? activeSharedId : primaryId}</span>
+				{/if}
+			</div>
 		</div>
 	{/if}
 
@@ -393,22 +399,25 @@
 		{/if}
 	{/if}
 
-	{#if primaryEmail || sharedMailboxes.length}
+	{#if sharedMailboxes.length > 0}
 		<div class="sj-mail-sidebar__accounts">
-			{#if sharedMailboxes.length}
-				<div class="sj-mail-sidebar__tags-header">{t('mail_scope.switch')}</div>
-				<div role="group" aria-label={t('mail_scope.switch')}>
-					{#each choices as choice (choice.key)}
-						<button type="button" data-identity={choice.key} onkeydown={moveFocus}
-							aria-current={choice.id === activeSharedId ? 'true' : undefined}
-							onclick={() => {
-								if (choice.id === activeSharedId) return;
-								if (choice.id === null) onBackToMyMail();
-								else onSelectShared(choice.id);
-							}}>{choice.label}</button>
-					{/each}
-				</div>
-			{/if}
+			<div class="sj-mail-sidebar__tags-header">{t('inbox.shared.section')}</div>
+			<div role="group" aria-label={t('mail_scope.switch')}>
+				{#each choices as choice, index (choice.key)}
+					{@const rowId = `${switcherId}-mailbox-${index}`}
+					<button type="button" data-identity={choice.key} onkeydown={moveFocus}
+						aria-labelledby={rowId} aria-describedby={rowId + '-scope'}
+						aria-current={choice.id === activeSharedId ? 'true' : undefined}
+						onclick={() => {
+							if (choice.id === activeSharedId) return;
+							if (choice.id === null) onBackToMyMail();
+							else onSelectShared(choice.id);
+						}}>
+						<span id={rowId}>{choice.address}</span>
+						<span id={rowId + '-scope'} class="sj-mail-sidebar__description">{choice.description}</span>
+					</button>
+				{/each}
+			</div>
 			<p>{t('mail_scope.notice')}</p>
 		</div>
 	{/if}
@@ -471,6 +480,17 @@
 		font-weight: 600;
 		overflow-wrap: anywhere;
 	}
+	.sj-mail-sidebar__scope {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		overflow-wrap: anywhere;
+		font-size: var(--text-sm);
+	}
+	.sj-mail-sidebar__description {
+		display: block;
+		font-weight: var(--weight-medium);
+	}
 	.sj-mail-sidebar__accounts {
 		color: var(--text-secondary);
 		font-size: var(--text-sm);
@@ -497,7 +517,7 @@
 		color: var(--accent-fg-on-subtle);
 		border-inline-start-color: var(--accent);
 	}
-	.sj-mail-sidebar__accounts button:focus-visible { box-shadow: var(--focus-ring); }
+	.sj-mail-sidebar__accounts button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.sj-mail-sidebar__accounts button { min-height: var(--touch-target-min); }
@@ -505,6 +525,12 @@
 
 	@media (forced-colors: active) {
 		.sj-mail-sidebar__accounts button { border-color: ButtonBorder; }
+		.sj-mail-sidebar__accounts button[aria-current] {
+			border-color: Highlight;
+			background: Highlight;
+			color: HighlightText;
+			forced-color-adjust: none;
+		}
 		.sj-mail-sidebar__accounts button:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
 	}
 	.sj-mail-sidebar__shared-badge {

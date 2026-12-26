@@ -271,6 +271,13 @@ describe('isolated mail sessions', () => {
 		expect(editor.cacheSuggestions.map(row => row.email)).toEqual(['shared@example.test']);
 	});
 
+	it('omits unresolved mailbox label segments without losing the identity kind', () => {
+		expect(mailIdentity('primary', '', '').label).toBe('Primary mailbox');
+		expect(mailIdentity('primary', '', alias).label).toBe('Primary mailbox · ' + alias);
+		expect(mailIdentity('shared', '42', '').label).toBe('Shared mailbox · 42');
+		expect(mailIdentity('shared', '42', alias).label).toBe('Shared mailbox · ID 42 · ' + alias);
+	});
+
 	it('keeps translated labels and placeholders in parity', () => {
 		const keys = (bundle: Record<string, string>) => Object.keys(bundle).filter(k => k.startsWith('mail_scope.')).sort();
 		expect(keys(en)).toHaveLength(10);
