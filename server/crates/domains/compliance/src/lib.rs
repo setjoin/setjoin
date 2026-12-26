@@ -20,6 +20,7 @@ pub mod ediscovery_bundle_verify;
 pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod ediscovery_hold_cap;
+pub mod ediscovery_search_scope_guard;
 pub mod exchange_governance_engine;
 pub mod export;
 pub mod export_chain_guard;
