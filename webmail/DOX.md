@@ -368,7 +368,7 @@ guest app list includes Meet. Denied or unresolved access after discovery uses
 the ordinary guest fallback. This changes neither the anonymous lobby nor the
 separate creation policy. See [layout cases](src/routes/layout.test.ts).
 
-- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, four consoles); theme toggle; settings gear; avatar/sign-out button.
+- **56px app rail**: logomark; app buttons (Mail/Calendar/Contacts/Tasks, 38×38, 18px Lucide icons, `--surface-selected` wash on active); admin icons (RBAC-gated, five consoles); theme toggle; settings gear; avatar/sign-out button.
 - **App visibility gating**: rail, mobile drawer, launcher tiles, and command palette all render from the per-user effective-access list in `/.well-known/jmap`. A blocked app does not appear anywhere. Guest identity adds an independent, fail-closed shell projection: even while capabilities are absent, loading, or errored, a guest sees only the current guest-safe app set (Chat and, since G3, entitlement-backed Meet) plus theme/sign-out — never Settings, admin rows, mail/PIM navigation, compose surfaces, reminders, the welcome tour, or member palette actions. The backend remains authoritative; this client projection prevents fallback-capability flashes.
 - **52px per-app topbar**: title, search (where relevant), contextual actions.
 - **Responsive breakpoints**: `<768` — hamburger drawer (no rail, 44px touch rows, Escape/backdrop close, `role="dialog"`); `768–1279` — rail and two panes with folders in a drawer. At `≥1280`, folders stay visible in the three-pane view.
@@ -389,6 +389,15 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - **TermsAcceptance** (`src/lib/components/TermsAcceptance.svelte`, CA-3b): scroll-gated end-user Terms-of-Use acceptance modal. Props `{pending: Tou[], onAllAccepted}`; steps the queue one doc at a time, enables Accept only after scroll-to-bottom (when `require_scroll`), POSTs `/terms/accept` per doc and logs out (`POST /auth/logout`) on decline; a polite live region announces queue advance + final acceptance. The pending list comes from authserver `GET /terms/pending`. **Built + tested (`TermsAcceptance.test.ts`) but not yet mounted in the authenticated shell** — client-side ToU enforcement is not wired; the server-side `require_terms` CA verb is the actual gate.
 - **DeviceNotApprovedBanner** (`src/lib/components/DeviceNotApprovedBanner.svelte`, CA-2): thin `role="alert"` warning banner mounted once in the authenticated shell (`+layout.svelte`). Renders only when `lockedDown && !approved` (derives from `$effectiveCaps.deviceLockdown`). Warning-fg/bg palette; Lucide `ShieldAlert`; i18n key `device_lockdown.report_only_banner`. Purely informational — the hard block is the `/blocked` route.
 - **RiskRemediation** (`src/lib/components/RiskRemediation.svelte`, CA-3b): full-screen fixed overlay (`z-index 1001`) mounted in the authenticated shell (`+layout.svelte`), activated when the runtime CA middleware returns a `require_risk_remediation` 403 response. Props: `signals[]`, `correlationId`, `onVerified`, `initialState` (test seam). States: `idle → loading → success → error → locked` (423 = too many attempts). POSTs `POST /auth/mfa/reauth`; on success calls `onVerified()` after 1.8 s delay. Trust copy contract: never says "high risk" or "suspicious" — maps `impossible_travel`/`failed_auth_velocity` signals to reassuring copy. "What clears this?" `aria-expanded` disclosure. Correlation-ID chip with clipboard copy. Focus-trapped via `focusTrap` action; `aria-live="polite"` announcer; `prefers-reduced-motion` guards all animations. Built + tested (`RiskRemediation.test.ts`).
+
+#### Global navigation and admin menus (W03, #893)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail03NavMenu.ts)
+and [synthetic tests](src/lib/acceptance/webmail03NavMenu.test.ts) keep rollout
+OFF by default. Fixture grants, feature flags and entitlements determine visible
+destinations, title keys and permitted badge reads. Supplied measurements and
+focus records cover drawers, touch targets, headings, wide tables and Assist.
+Live server authorization, rendered UI and browser E2E verification remain pending.
 
 ---
 
@@ -508,6 +517,17 @@ Requests, local refusal, delivery reports and reported display stay distinct.
 Live server evidence and enforcement, UI and device wiring, and isolated
 Outlook Classic comparisons with test certificates and attachment digests
 remain pending. This helper performs no scanning, verification or delivery.
+
+#### Webmail 12 Stage-0 acceptance (#902)
+
+The [pure TypeScript model](src/lib/acceptance/webmail12MailOperations.ts)
+and [synthetic tests](src/lib/acceptance/webmail12MailOperations.test.ts)
+cover draft exit and stale receipts, Trash, navigation, saved searches,
+sample layout measurements and notification archive. Location and snooze
+each allow at most one tag. Archive removes location and preserves snooze
+and ordinary labels. This contract stays default OFF and changes no runtime
+permissions or behavior. Live server, UI and browser E2E verification remain
+pending, including draft recovery, localization, layout and push actions.
 
 #### Inbox workflows (#902)
 
@@ -1115,6 +1135,17 @@ or reconnect. The route reloads current permissions, including on restoration
 from the browser back-forward cache. Check the Notes store and sync validation
 tests and exercise owner, reader and editor in separate browser contexts.
 
+### Webmail 11 collaboration acceptance (#901)
+
+The [pure Stage 0 contract](src/lib/acceptance/webmail11CollabSurface.ts)
+and [synthetic cases](src/lib/acceptance/webmail11CollabSurface.test.ts)
+model task controls, request-specific approval drafts and receipts, reviewed
+chat members and channel joins. Only a unique visible alias or UPN resolves
+to a local member and primary email. Organization, account, user and session
+IDs must match independently. This model stays **default OFF** and changes
+no authority, capability or route. Live server checks, desktop and narrow
+UI checks and [E2E verification](e2e/DOX.md#team-actions-901) remain pending.
+
 #### Quick note to shared page (E05, #1109)
 
 The [pure Stage 0 model](src/lib/notes/sharedPageCopy.ts) is default OFF and
@@ -1265,6 +1296,19 @@ Capability-gated the same way as mail/calendar/contacts/tasks (the `appForPath` 
   revoke retain explicit user intent after refreshing exact access; inheritance
   refreshes access and re-runs the bounded impact preview before confirmation.
 - **P3 — the secure-vault ContentStore + in-app viewer (ARCH-017).** `sync/vaultstore.ts`'s `VaultStore` implements `ContentStore` (not the desktop-only `MirrorContentStore`) over `window.setjoinNative.drive` (the offline-core byte plane) + the generic `db` bridge: `fetchChunk`/`pushChunk`/`hasChunk` are thin native calls (a `tls:`-prefixed rejection is re-thrown as `DriveTlsError`, grill G's last hop before a localized hint); `putLocal` fetches only missing chunks (idempotent) and records a `dc_manifests` row (TS-owned metadata — Rust owns only `dc_chunks` bytes, never a raw `DELETE` from here); `pin`/`unpin`/`enforceQuota` implement pin-exempt LRU eviction against the space's device-side `vault_quota_mb` (distinct from the server's `quota_bytes`), evicting via `drive.deleteChunks` — never a direct SQL delete of chunk rows. `sync/nativeToken.ts`'s `getNativeToken()` mints/caches (re-mints ~60s before expiry) the same `POST /api/drive/native-token` bearer P2's `mirrorBridge` mints, via `nativeToken.ts`'s cache, never a second auth path. `src/lib/drive/opener.svelte.ts` is the spec §8.1 `SecureOpener` R4 seam — ONE v1 impl (`inAppRenderer`): reactive state (no imperative "mount a component" convention exists in this codebase — every dialog/sheet here is state-driven from its host), so `DriveApp.svelte` watches `inAppRenderer.current` and renders `SecureViewer.svelte` against it. `SecureViewer.svelte` (`src/lib/components/drive/`) dispatches by content-type: image → RAM-blob `<img>`; SVG **never** via `<img>` (routes through `sanitize.ts` + a `sandbox=""` `srcdoc` iframe instead, reusing `MessageCard.svelte`'s precedent — SVG can carry script/`foreignObject`); pdf / a `ready` office rendition → `<embed type="application/pdf">` (the browser's own PDF viewer — native feature over a pdf.js dependency); html/eml → the same sandboxed iframe; text → escaped `<pre>`; AV → a RAM blob, or (vault-mode AV, or any content over the 512 MiB RAM cap) the native loopback ticket URL (`http://127.0.0.1:<port>/t/<hex>` from `drive.serveStart`/`serveGrant`, revoked on close) — no plaintext temp file either way. Office renditions always re-ask the server (`GET /api/drive/versions/{id}/preview`, parsing a 404 problem's `detail` for the live `status=` word) rather than trusting the viewer's snapshotted `previewStatus` prop, since `getPreview` (Go) is the single source of truth and also owns the lazy `'none'→'pending'` flip. Currently only `{kind:'online'}` sources are wired from the UI (`VaultStore`'s `{kind:'vault'}` path is exercised at the unit level only — no "pin for offline" action exists yet to populate the vault from this screen). i18n: `drive.viewer.*` + `drive.version.view`, en/de/zh. CSP: the gateway header, the SvelteKit meta CSP, and Electron's `SESSION_CSP` all carry the `media-src http://127.0.0.1:*` / `connect-src`+`img-src blob:` / **`object-src 'self' blob:`** delta the viewer needs (`mailserver/internal/middleware/security.go`, `svelte.config.js`, `clients/desktop/electron/src/security/session-lockdown.ts`) — script-src is untouched everywhere. **object-src is the pdf/office `<embed>`'s own gate** (not img-src/media-src — `<object>`/`<embed>`/`<applet>` resource loading is object-src's job specifically), so a bare `'none'` there silently blanked every ready pdf/office preview with no error (B5, 2026-07-11 codebase review, fixed). Tests: `sync/vaultstore.test.ts` (node:sqlite-backed, real SQL), `sync/nativeToken.test.ts`, `components/drive/SecureViewer.test.ts`, `e2e/drive-secure.spec.ts` (I-11(b): blob/loopback-only render + the server secure gate + G3 view-audit dedupe — I-11(a) no-plaintext-on-disk is the Rust marker-scan gate in `offline-core/tests/drive_test.rs`, I-11(c) downloadURL-never-invoked is the Electron `session-lockdown.test.ts` spy).
+
+#### Webmail 13 Drive operations and sharing (#903)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail13DriveOps.ts)
+and [synthetic tests](src/lib/acceptance/webmail13DriveOps.test.ts) bind reads,
+reviews and receipts to the current selection. Each retry gets a fresh request
+object. Access loss discards the affected view. The drawer separates effective
+capabilities, named grants and explicit link recipients. Lock selection, audit
+identity and sharing fallback checks use current observations.
+
+Drive stays default-OFF. This model performs no writes or cache deletion.
+Live server authorization, revocation and fallback behavior, UI integration,
+keyboard and touch access, narrow layouts and browser E2E verification remain pending.
 
 #### Share link audience and reissue (#1001)
 
@@ -2225,6 +2269,16 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### Webmail 16 migration, import and export (#906)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail16MailMigration.ts)
+and [synthetic tests](src/lib/acceptance/webmail16MailMigration.test.ts) are default-OFF.
+They model job recovery, scoped assessment and mailbox results, source receipts,
+CSV review and cancellation retries. Unknown counts stay unknown. A lost reply
+requires review before replay. Views omit credentials and raw errors.
+Live server, UI and E2E verification remain pending, including narrow screens,
+keyboard and screen reader checks. Permissions and rollout gates are unchanged.
+
 ### OneDrive library preflight (H02, #1045)
 
 The [pure Stage 0 model](src/lib/migration/onedrivePreflightRisk.ts) and
@@ -2315,6 +2369,17 @@ retirement and proves no recovery beyond the sample.
 
 Sharing and connected-agent scope controls show both localized capability descriptions and raw identifiers (unknown permissions/levels stay raw without inventing localized types); revoke controls name the object they affect, and default calendar-share revocation confirms the audience/level/impact before submission. Connected-agent audit reads fail and retry independently of grants, keep the last good rows with their last-success timestamp on refresh failure, and show the empty state only after a successful empty read. The Agent Access console's per-tab applied filters, tab and offsets are persisted under an account-scoped `sessionStorage` key normalized from the authenticated email/username, and nothing is read or written unscoped before an identity is available. One-time token copy reports success only after the clipboard write resolves and keeps a manual-copy fallback on failure.
 
+#### Personal preferences, delegation and automatic replies (#904)
+
+The [W14 Stage-0 contract](src/lib/acceptance/webmail14PersonalPrefs.ts) and
+[synthetic tests](src/lib/acceptance/webmail14PersonalPrefs.test.ts) are pure
+TypeScript and default OFF. They compare device and account preferences, model
+mailbox-scoped reads, searches, saves and local discard/undo, and check supplied
+keyboard, focus and contrast observations. Each visit owns its request snapshots.
+Only a confirmed empty notification record admits first-use defaults. Live server
+round trips, capability and help destinations, desktop and 320 px UI checks,
+screen reader behavior and browser E2E verification remain pending.
+
 #### Account security settings
 
 `SecurityBootstrap.svelte` mounts `authedBootstrap` for the current identity and authentication generation. A fresh discovery document is required before protected reads or retries. Replacing the owner cancels the old readers and retires pending results and dialogs. Score, devices, login history, active sessions, account metadata, passkey metadata and certificate reads settle independently. `overview.ts` checks the response shapes. A failed or malformed read offers a retry confined to its section. The history reader preserves its failed-attempt filter and offset pagination.
@@ -2328,6 +2393,17 @@ A session DELETE requires `status=revoked`. The revoke-all POST requires `status
 Protecting the account uses an independent session preview. A failed or pending preview disables commit. The field description includes both consequences, the persistent confirmation instruction and any current input error. Only the existing secure-account command accepts a terminal 401 and follows `/?secured=1`. Cancel and Escape send no command. Verify the field description with a screen reader separately from DOM checks.
 
 Use `settings.possession.test.ts` and `security/mfa-reauth.test.ts` for method eligibility and stale proofs. Keep `security/page.test.ts` for transport errors and cancellation, `security/security.test.ts` for history and confirmation states, and `security/security.workflows.test.ts` for independent retries, receipts and dialog descriptions. Test sign-in and recovery help with synthetic responses. Do not collect account data or include verification material in evidence.
+
+#### Webmail 15 acceptance (#905)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail15RulesTemplates.ts)
+and [synthetic tests](src/lib/acceptance/webmail15RulesTemplates.test.ts)
+are Stage 0 and default OFF. They cover guarded quick step and template edits,
+ordered rule previews and recovery, signature defaults and welcome email
+selections, receipts and layout observations. They perform no writes, rule
+execution or mail delivery. Live server checks, UI and accessibility review,
+and browser E2E verification including German layouts at 320, 390 and 768 px
+remain pending.
 
 #### Personal rule preview
 
@@ -2570,6 +2646,16 @@ For strengths, read `requirement` from `auth-strengths-list` and send
 it when editing. A custom DELETE returns 204 and retains the row. Check the
 refreshed list and tell the operator when the strength remains.
 
+**W19 conditional access acceptance (#909, Stage-0)**
+
+The [pure TypeScript contract](src/lib/acceptance/webmail19ConditionalAccess.ts)
+and [synthetic cases](src/lib/acceptance/webmail19ConditionalAccess.test.ts)
+are default OFF. They preserve per-user receipts through a mid-batch denial,
+require fresh evidence for retries and lockout review, reconcile restores
+from rereads, and discard superseded simulation results. They make no
+requests and change no feature flags or permissions. Live server, UI and
+E2E verification remain pending, including localized pagination and narrow layouts.
+
 **RoleMembersPanel** (`src/lib/components/admin/RoleMembersPanel.svelte`):
 
 - `GET /admin/roles/{id}` returns each member’s `grantedBy` as an administrator ID or `null`. Display the actual ID for a manual grant and label a null grant as SSO in all three locales.
@@ -2648,6 +2734,40 @@ gateway.
 **Admin layout:** `admin/+layout.svelte` — M2-derived app rail, four-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle (gated on `effectiveCapabilities.features.assist`). |
 
 ---
+
+### Directory administration (W18, #908)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail18DirectoryAdmin.ts)
+and [synthetic tests](src/lib/acceptance/webmail18DirectoryAdmin.test.ts) are
+Stage-0 only and default OFF. They check tenant and session boundaries, scoped
+role edits, account and external collaboration targets, department changes,
+saved policy previews and job retries. Role fixtures allow edits only within
+one delegated domain and check both the original and proposed permissions.
+Audit references model outcome evidence. The contract makes no requests or writes.
+Live server authorization and audit verification, UI integration, keyboard
+and narrow-screen checks, and E2E verification remain pending.
+
+### Domains, delivery policy and statistics (W21, #911)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail21DeliveryStats.ts)
+and [synthetic tests](src/lib/acceptance/webmail21DeliveryStats.test.ts) are default OFF.
+They scope DNS checks to the current domain and report reads to the selected
+period. Chart and table cells share verified counts. Unknown values stay
+distinct from zero. Fixtures also cover policy conflicts, byte readback,
+DMARC refresh targets, rule and filter changes, trust lists and TLS restart guidance.
+No routes, permissions, timers or services change. Live server checks, UI integration,
+responsive and forced-colors accessibility checks and browser E2E remain pending.
+
+### Feature flags and external integrations (W23, #913)
+
+The [pure TypeScript Stage 0 contract](src/lib/acceptance/webmail23FeatureIntegrations.ts)
+and [synthetic cases](src/lib/acceptance/webmail23FeatureIntegrations.test.ts)
+keep rollout OFF by default. They separate saved intent from gateway state,
+Office qualification from activation, and Webhook receipts from delivery logs.
+Explicit confirmations carry synthetic actor and reason references. One-time
+secrets appear only as masked markers. No live settings or audit records change.
+Server receipts and permissions, UI focus and screen reader behavior, localized
+narrow layouts and browser E2E verification remain pending for W23.
 
 ### First-round candidate review (J01, #1010)
 
@@ -2823,6 +2943,17 @@ Live server enforcement, UI recovery, device checks and the approved isolated
 OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
 cloud sync needs separate approval. Retain redacted steps, values, differences,
 approved decisions and reviewer conclusions with the external evidence.
+
+### Webmail 22 health, backup and restore (#912)
+
+The [Stage-0 contract](src/lib/acceptance/webmail22HealthBackup.ts) and
+[tests](src/lib/acceptance/webmail22HealthBackup.test.ts) use pure TypeScript
+and synthetic receipts only. They model localized times, stale reads, job
+tracking and confirmation. A completed backup or scan cannot establish
+[isolated restore evidence](../docs/guides/RESTORE_REHEARSAL.md). The contract
+is OFF by default and performs no system operations. Live server contract
+checks, UI integration and desktop and narrow-screen E2E verification remain
+pending. Use isolated fixtures for deployment, import, backup and restore.
 
 ### Migration project authorization (H01, #1006)
 
@@ -3363,6 +3494,28 @@ existing controls. Never run an older unscoped reader on a marked queue.
 **Types (`src/lib/types/jmap.ts`):**
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
+
+#### Agent authorization and approval policy (W06, #896)
+
+The [pure Stage-0 contract](src/lib/acceptance/webmail06ApprovalPolicy.ts)
+and [synthetic tests](src/lib/acceptance/webmail06ApprovalPolicy.test.ts)
+limit task recovery to preview and pair the 11 raw scopes with localized labels.
+Independent review requires a current pending request, a distinct assigned
+approver and scopes covered by the active grant, client and policy. Missing
+evidence denies review. Rollout stays OFF by default. Live server enforcement,
+UI integration and browser E2E checks for T10, T31 and T36 remain pending.
+
+#### Identity sources, people and conflicts (W20, #910)
+
+[`webmail20IdentitySources.ts`](src/lib/acceptance/webmail20IdentitySources.ts)
+and its [synthetic tests](src/lib/acceptance/webmail20IdentitySources.test.ts)
+form a pure TypeScript Stage-0 contract. Fresh selection and input snapshots
+bind details, failed-decision rechecks, source plans and transition handoffs.
+The model blocks ambiguous UPN/email matches and requires explicit approval
+for the reviewed link candidate. It also separates loaded audit rows from
+pending queries and retirement from pause or resume. Identity flags stay
+default-OFF. Live server and browser handoff verification, localized UI,
+accessibility, responsive layouts and E2E checks remain pending.
 
 #### Controlled acceptance requests by scenario (J06, #1056)
 
