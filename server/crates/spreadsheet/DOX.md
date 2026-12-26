@@ -579,6 +579,32 @@ self-referencing formula that also expands an over-depth name still fails
 closed atomically, and a heavy cell cannot leave permanent clean `#VALUE!`
 caches that downstream `IFERROR` formulas could mask.
 
+### X03 trigonometric and hyperbolic functions
+
+`src/functions_x03.rs` (#1082) uses C02 scalar numeric coercion and returns
+a finite number or a worksheet error. Angles use radians unless converted
+by `DEGREES` or `RADIANS`. All functions take one argument except `ATAN2`.
+Wrong arity and nonnumeric text yield `#VALUE!`. Domain violations and
+non-finite results yield `#NUM!` before an enclosing function runs.
+
+- `ACOS` and `ASIN` accept [-1, 1], `ACOSH` accepts x ≥ 1, `ATANH` requires
+  |x| < 1 and `ACOTH` requires |x| > 1. `ACOT` uses the branch from 0 to π.
+  `ATAN` and `ASINH` accept any finite scalar.
+- `ATAN2(x, y)` returns an angle in (-π, π] with the negative x-axis at π.
+  The origin gives `#DIV/0!`.
+- `SIN`, `COS`, `TAN`, `SINH`, `COSH` and `TANH` use binary64 inputs.
+  `COT`, `COTH`, `CSC`, `CSCH`, `SEC` and `SECH` require |x| < 2²⁷.
+  Zero gives `#DIV/0!` for the first four. Near-pole inputs retain their
+  finite results without snapping to zero. These six functions plus
+  `ACOT` and `ACOTH` also accept the OOXML `_xlfn.` prefix.
+
+`tests/x03_trig.rs` records a synthetic input, edit and expected values for
+each name. It compares numbers within max(1e-15, 2e-14 × |expected|) and
+checks types and errors exactly. Each case uses both absent and deliberately
+wrong XLSX caches, exercises an upstream formula and a dependent through
+incremental and full recalculation, and checks saved and reopened values.
+Native Windows Excel LTSC 2024 comparison remains unverified.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
