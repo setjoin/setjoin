@@ -44,8 +44,9 @@ pub struct OfflineSync {
     draft: Option<String>,
     pending_limit: usize,
     pending: VecDeque<PendingSend>,
-    // Keep only the UUID after ack so a late enqueue cannot resend the body.
+    // Keep UUIDs in both lookup and acknowledgement order until pruned.
     acknowledged: HashSet<ClientId>,
+    ack_order: VecDeque<ClientId>,
 }
 
 impl OfflineSync {
@@ -59,6 +60,7 @@ impl OfflineSync {
             pending_limit,
             pending: VecDeque::new(),
             acknowledged: HashSet::new(),
+            ack_order: VecDeque::new(),
         }
     }
 
@@ -93,8 +95,38 @@ impl OfflineSync {
         self.messages.get(&id)
     }
 
-    /// Apply a creation, edit or deletion. A tombstone wins ties in either
-    /// arrival order. Only a strictly newer live version can replace it.
+    /// Retain at most `max_messages` cached rows (including tombstones) by
+    /// highest sequence, breaking ties by highest message ID, and the last
+    /// `max_acknowledged` confirmed UUIDs. Pending sends, drafts and cursors
+    /// are untouched. Call periodically to bound retention.
+    ///
+    /// Prune only beyond the replay horizon. A forgotten row loses its
+    /// version check and a forgotten UUID can be enqueued again.
+    pub fn prune(&mut self, max_messages: usize, max_acknowledged: usize) {
+        if max_messages == 0 {
+            self.messages.clear();
+        } else if self.messages.len() > max_messages {
+            let mut versions: Vec<_> = self
+                .messages
+                .iter()
+                .map(|(&id, message)| (message.seq, id))
+                .collect();
+            // One key per row, so the first eviction index is in bounds.
+            // Partition in linear time without sorting the retained history.
+            versions.select_nth_unstable_by(max_messages, |a, b| b.cmp(a));
+            for (_, id) in versions.into_iter().skip(max_messages) {
+                self.messages.remove(&id);
+            }
+        }
+        let expired = self.ack_order.len().saturating_sub(max_acknowledged);
+        for id in self.ack_order.drain(..expired) {
+            self.acknowledged.remove(&id);
+        }
+    }
+
+    /// Apply a creation, edit or deletion. A cached tombstone is sticky
+    /// against older and equal sequences in either arrival order. A strictly
+    /// newer live version can restore the message.
     pub fn reconcile(&mut self, id: i64, seq: i64, content: Content) -> bool {
         if seq <= 0 {
             return false;
@@ -185,6 +217,7 @@ impl OfflineSync {
             return false;
         };
         self.pending.remove(index);
+        self.ack_order.push_back(client_id);
         self.acknowledged.insert(client_id)
     }
 }
@@ -259,6 +292,62 @@ mod tests {
         assert_eq!(sync.message(1).map(|m| &m.content), Some(&root("newer")));
         assert_eq!(sync.watermark(), 30);
         assert_eq!(sync.unread_count(), 1);
+    }
+
+    #[test]
+    fn pruning_keeps_newest_versions_including_tombstones_and_preserves_cursors() {
+        let mut sync = OfflineSync::new(0);
+        assert!(sync.reconcile(1, 2, root("old")));
+        assert!(sync.reconcile(1, 8, Content::Tombstone));
+        assert!(sync.reconcile(3, 7, root("keep")));
+        assert!(sync.reconcile(2, 7, root("evict")));
+        assert!(sync.reconcile(4, 5, root("older")));
+        sync.observe_seq(10);
+        sync.mark_read(6);
+
+        sync.prune(2, 0);
+        assert!(sync.message(2).is_none());
+        assert!(sync.message(4).is_none());
+        sync.prune(2, 0); // Already at the limit.
+        assert!(sync.message(3).is_some());
+        assert_eq!(sync.unread_count(), 1);
+        assert!(!sync.reconcile(1, 8, root("stale")));
+        assert!(sync.reconcile(1, 9, root("restored")));
+        sync.prune(0, 0);
+        assert!(sync.messages.is_empty());
+        assert_eq!(sync.watermark(), 10);
+        assert_eq!(sync.read_through(), 6);
+    }
+
+    #[test]
+    fn pruning_expires_oldest_ack_first_and_never_drops_pending_sends() {
+        let mut sync = OfflineSync::new(2);
+        for id in [A, B] {
+            sync.set_draft(Some("sent".into()));
+            assert_eq!(sync.enqueue(id), EnqueueResult::Enqueued);
+        }
+        assert!(sync.ack(B));
+        assert!(sync.ack(A));
+        assert!(!sync.ack(B));
+        sync.prune(0, 1);
+        sync.set_draft(Some("retry".into()));
+        assert_eq!(sync.enqueue(A), EnqueueResult::AlreadyAcknowledged);
+        assert_eq!(sync.enqueue(B), EnqueueResult::Enqueued);
+        assert_eq!(sync.begin_send().map(|s| s.client_id), Some(B));
+        let queued = [3; 16];
+        sync.set_draft(Some("queued".into()));
+        assert_eq!(sync.enqueue(queued), EnqueueResult::Enqueued);
+        sync.set_draft(Some("next".into()));
+
+        sync.prune(0, 0);
+        assert_eq!(sync.enqueue(B), EnqueueResult::AlreadyPending);
+        assert_eq!(sync.enqueue(queued), EnqueueResult::AlreadyPending);
+        assert_eq!(sync.draft(), Some("next"));
+        assert!(sync.retry(B, 1));
+        assert_eq!(sync.begin_send().map(|s| s.body.as_str()), Some("retry"));
+        assert!(sync.ack(B));
+        assert_eq!(sync.enqueue(A), EnqueueResult::Enqueued);
+        assert_eq!(sync.begin_send().map(|s| s.body.as_str()), Some("queued"));
     }
 
     #[test]

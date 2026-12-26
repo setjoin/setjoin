@@ -122,6 +122,7 @@ pub mod monthly_report;
 pub mod monthly_report_recovery;
 mod names;
 pub mod pivot;
+pub mod pivot_aggregator;
 pub mod power_query;
 pub mod print_pdf;
 mod recalc;

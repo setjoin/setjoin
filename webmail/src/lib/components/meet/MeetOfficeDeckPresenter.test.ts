@@ -66,6 +66,11 @@ describe('Meet Office deck controls', () => {
 		expect(badge).toHaveTextContent('Recording cues synced');
 	});
 
+	it.each([NaN, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1])('reports malformed cue sequence %s as unavailable', (checkpointSeq) => {
+		setup({}, { recordingCue: { presentationId: 42, checkpointSeq } });
+		expect(screen.getByText('Recording sync unavailable')).toBeVisible();
+	});
+
 	it('keeps viewers read-only and hides the entire surface when disabled', async () => {
 		const { rerender, presentation, container } = setup({
 			checkpoint: { ...checkpoint, amPresenter: false, myParticipantId: 8 },
@@ -139,6 +144,13 @@ describe('Meet Office deck controls', () => {
 		expect(presentation.end).toHaveBeenCalledTimes(1);
 	});
 
+	it('names a handoff target with its participant ID when the display name is blank', async () => {
+		const { presentation } = setup({}, { handoffTargets: [{ participantId: 8, displayName: '  \t ' }] });
+		await fireEvent.click(button('Hand off'));
+		await fireEvent.click(button('8'));
+		expect(presentation.grantPresenter).toHaveBeenCalledExactlyOnceWith(8);
+	});
+
 	it('retires an open handoff when a new presenter epoch arrives', async () => {
 		const { rerender, presentation } = setup();
 		await fireEvent.click(button('Hand off'));
@@ -171,6 +183,19 @@ describe('Meet Office deck controls', () => {
 			presentation: { ...presentation, checkpoint: null, assertiveMessage: 'Presentation access was removed.' },
 		});
 		expect(alert).toHaveTextContent('Presentation access was removed.');
+	});
+
+	it('handles a rejected adapter action and allows retry without advancing the confirmed page', async () => {
+		const changePage = vi.fn<() => Promise<void>>()
+			.mockRejectedValueOnce(new Error('private adapter detail')).mockResolvedValueOnce(undefined);
+		setup({ changePage });
+		await fireEvent.click(button('Next page'));
+		expect(screen.getByRole('alert')).toHaveTextContent('The presentation is unavailable right now.');
+		expect(document.body).not.toHaveTextContent('private adapter detail');
+		expect(screen.getByText('Page 2 of 4')).toBeVisible();
+		await fireEvent.click(button('Next page'));
+		expect(changePage).toHaveBeenCalledTimes(2);
+		expect(screen.getByRole('alert')).toBeEmptyDOMElement();
 	});
 
 	it('suppresses duplicate submissions until the store settles', async () => {

@@ -14,6 +14,7 @@ pub mod canonical;
 pub mod canvas;
 pub mod capture;
 pub mod ink;
+pub mod ink_stroke_model;
 pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_merge;
