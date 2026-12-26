@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { Badge, Button, Dialog, Input } from '$lib/components/ui';
 	import {
 		createXlsxGridStore, displayCell,
@@ -9,10 +9,12 @@
 	} from '$lib/office/xlsxGridStore.svelte';
 
 	let {
-		initialSheets = [], rows = 16, columns = 8, calculationMode = 'auto',
+		workbookId, initialSheets = [], rows = 16, columns = 8, calculationMode = 'auto',
 		readOnly = false, revoked = false, onChange
 	}: {
-		/** Replace the snapshot to load a new workbook or refreshed calculation results. */
+		/** Change this ID when switching workbooks to reset the grid view. */
+		workbookId?: string;
+		/** Replace the snapshot to refresh calculation results in the current workbook. */
 		initialSheets?: readonly XlsxSheet[];
 		rows?: number;
 		columns?: number;
@@ -25,9 +27,11 @@
 	const uid = $props.id();
 	const locked = $derived(readOnly || revoked);
 	const snapshot = $derived(revoked ? null : initialSheets);
-	const grid = $derived(createXlsxGridStore(
-		snapshot ?? [], () => !locked, (change) => onChange?.(change), () => ({ rows, columns })
-	));
+	let loaded = untrack(() => snapshot);
+	let loadedId = untrack(() => workbookId);
+	const grid = createXlsxGridStore(
+		loaded ?? [], () => !locked, (change) => onChange?.(change), () => ({ rows, columns })
+	);
 	let workspace = $state<HTMLElement>();
 	let editor = $state<HTMLInputElement>();
 	let reference = $state<string | null>(null);
@@ -47,10 +51,16 @@
 		nameError = '';
 	}
 
-	$effect(() => {
-		// A replacement workbook must never inherit a rename or address from the old one.
-		const current = grid;
-		if (locked) current.cancel();
+	$effect.pre(() => {
+		const next = snapshot;
+		if (next !== loaded || workbookId !== loadedId) {
+			const reset = !next || !loaded || workbookId !== loadedId;
+			// Navigation within the grid must not trigger another snapshot refresh.
+			untrack(() => grid.refresh(next ?? [], reset));
+			loaded = next;
+			loadedId = workbookId;
+		}
+		if (locked) grid.cancel();
 		closeRename();
 		resetReference();
 	});
@@ -131,7 +141,7 @@
 
 <section bind:this={workspace} aria-label="Spreadsheet" class="workspace">
 	{#if revoked}
-		<p role="alert" class="lock">Access revoked. This workbook is no longer available.</p>
+		<p role="alert">Access revoked. This workbook is no longer available.</p>
 	{:else}
 		{#if readOnly}
 			<p class="lock" aria-live="polite">Read-only workbook. You can inspect cells and formulas.</p>

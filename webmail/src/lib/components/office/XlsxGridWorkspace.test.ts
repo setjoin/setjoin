@@ -89,6 +89,42 @@ describe('XLSX grid workspace', () => {
 		expect(onChange).not.toHaveBeenCalled();
 	});
 
+	it('refreshes calculated values without losing the active sheet, selection or formula view', async () => {
+		const { rerender, onChange } = setup();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Costs' }));
+		await fireEvent.click(cell('B2'));
+		await fireEvent.click(button('Show formulas'));
+
+		const refreshed = workbook();
+		refreshed[1].cells.B2 = { formula: '=2*3', value: 6 };
+		await rerender({ initialSheets: refreshed });
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Costs');
+		expect(cell('B2')).toHaveAttribute('aria-selected', 'true');
+		expect(button('Show formulas')).toHaveAttribute('aria-pressed', 'true');
+		expect(cell('B2')).toHaveTextContent('=2*3');
+		await fireEvent.click(button('Show formulas'));
+		expect(cell('B2')).toHaveTextContent('6');
+
+		await rerender({ initialSheets: [...refreshed].reverse() });
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Costs');
+		expect(cell('B2')).toHaveAttribute('aria-selected', 'true');
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
+	it('resets the view when a different workbook reuses sheet IDs', async () => {
+		const { rerender, onChange } = setup();
+		await fireEvent.click(screen.getByRole('tab', { name: 'Costs' }));
+		await fireEvent.click(cell('B2'));
+		await fireEvent.click(button('Show formulas'));
+		await enter(editor(), 'old draft');
+		await rerender({ workbookId: 'replacement', initialSheets: workbook() });
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Sales');
+		expect(cell('A1')).toHaveAttribute('aria-selected', 'true');
+		expect(editor()).toHaveValue('12');
+		expect(button('Show formulas')).toHaveAttribute('aria-pressed', 'false');
+		expect(onChange).not.toHaveBeenCalled();
+	});
+
 	it('moves focus, edits on Enter or Space, cancels on Escape and commits on Tab or Enter', async () => {
 		const { onChange, initialSheets } = setup();
 		await fireEvent.keyDown(cell('A1'), { key: 'ArrowRight' });
@@ -258,6 +294,7 @@ describe('XLSX grid workspace', () => {
 		await fireEvent.click(button('Rename sheet'));
 		await rerender({ revoked: true });
 		expect(screen.getByRole('alert')).toHaveTextContent('Access revoked');
+		expect(screen.getByRole('alert')).not.toHaveClass('lock');
 		expect(screen.queryByRole('grid')).toBeNull();
 		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(screen.queryByText('Sales')).toBeNull();

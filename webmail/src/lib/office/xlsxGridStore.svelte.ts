@@ -57,6 +57,12 @@ export function displayCell(cell: XlsxCell | undefined, formulas: boolean) {
 	return cell?.error ?? String(cell?.value ?? (cell?.formula ? 'Pending' : ''));
 }
 
+function copySheets(source: readonly XlsxSheet[]): XlsxSheet[] {
+	return source.length
+		? source.map(({ id, name, cells }) => ({ id, name, cells: { ...cells } }))
+		: [{ id: 'sheet-1', name: 'Sheet1', cells: {} }];
+}
+
 export function createXlsxGridStore(
 	initialSheets: readonly XlsxSheet[],
 	canEdit: () => boolean,
@@ -66,9 +72,7 @@ export function createXlsxGridStore(
 	// Bound DOM work independently of the workbook's address space.
 	const height = $derived(windowSize(viewport().rows, 100));
 	const width = $derived(windowSize(viewport().columns, 52));
-	const sheets = $state<XlsxSheet[]>(initialSheets.length
-		? initialSheets.map(({ id, name, cells }) => ({ id, name, cells: { ...cells } }))
-		: [{ id: 'sheet-1', name: 'Sheet1', cells: {} }]);
+	let sheets = $state(copySheets(initialSheets));
 	let index = $state(0);
 	const sheet = $derived(sheets[index]);
 	let row = $state(1);
@@ -80,6 +84,19 @@ export function createXlsxGridStore(
 	const columnNames = $derived(Array.from({ length: width }, (_, i) => columnLabel(left + i)));
 	let draft = $state<string | null>(null);
 	let formulas = $state(false);
+
+	function refresh(source: readonly XlsxSheet[], reset: boolean) {
+		const activeId = sheet.id;
+		const next = reset ? -1 : source.findIndex((item) => item.id === activeId);
+		draft = null;
+		sheets = copySheets(source);
+		index = Math.max(0, next);
+		if (next < 0) {
+			row = 1;
+			column = 1;
+		}
+		if (reset) formulas = false;
+	}
 
 	function commit() {
 		const text = draft;
@@ -174,6 +191,6 @@ export function createXlsxGridStore(
 		toggleFormulas() { formulas = !formulas; },
 		edit(text = displayCell(sheet.cells[address], true)) { if (canEdit()) draft = text; },
 		cancel() { draft = null; },
-		select, navigate, commit, selectSheet, addSheet, renameSheet
+		refresh, select, navigate, commit, selectSheet, addSheet, renameSheet
 	};
 }
