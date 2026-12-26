@@ -1,6 +1,7 @@
 //! Shared keyed FTRL models and the inbound connection's bounded scoring batch.
 #![forbid(unsafe_code)]
 pub mod model;
+pub mod spf_dmarc_weight_guard;
 use model::{Model, SIZE};
 use std::{
     collections::HashMap,
