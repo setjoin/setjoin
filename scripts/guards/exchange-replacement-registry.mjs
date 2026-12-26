@@ -155,19 +155,22 @@ function projectionSql(projection) {
 
 export async function checkSqlProjection(projection, dir) {
   const version = projection.registryVersion;
-  const names = version === 1 ? [baselineName] : (await readdir(dir))
-    .filter((name) => Number(/^V(\d+)__.+\.sql$/.exec(name)?.[1]) > 1)
-    .sort();
-  const rows = [];
-  for (const name of names) {
+  // Forward migrations can replace a projection without changing its registry version.
+  const migrations = (await readdir(dir))
+    .map((name) => ({ name, number: Number(/^V(\d+)__.+\.sql$/.exec(name)?.[1]) }))
+    .filter(({ name, number }) => name === baselineName || number > 1)
+    .sort((a, b) => a.number - b.number);
+  let latest;
+  for (const { name, number } of migrations) {
     for (const row of registryRows(await readFile(resolve(dir, name), 'utf8'))) {
-      if (row.version === version) rows.push({ ...row, name });
+      if (row.version !== version) continue;
+      requireValue(latest?.number !== number, 'duplicate SQL projection for registry version ' + version + ' at ' + name);
+      latest = { ...row, name, number };
     }
   }
-  requireValue(rows.length === 1, 'expected one SQL projection row for registry version ' + version);
-  const [row] = rows;
-  requireValue(row.digest === projection.sourceDigest &&
-    canonical(row.projection) === canonical(projection), 'generated SQL projection drift at ' + row.name);
+  requireValue(latest, 'missing SQL projection for registry version ' + version);
+  requireValue(latest.digest === projection.sourceDigest &&
+    canonical(latest.projection) === canonical(projection), 'generated SQL projection drift at ' + latest.name);
 }
 
 async function main() {

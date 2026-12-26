@@ -22,6 +22,7 @@
 
 <script lang="ts">
 	import { Badge, Button, Dialog, ListSkeleton, Select, Table } from '$lib/components/ui';
+	import { locale } from '$lib/i18n';
 
 	let {
 		batches, loading = false, error = null, readOnly = false, revoked = false, onAction, onReload
@@ -167,7 +168,7 @@
 	{:else if loading}
 		<ListSkeleton variant="table" label="Loading migration batches" />
 	{:else if error}
-		<p role="alert">{error}</p>
+		<p role="alert" lang={$locale}>{error}</p>
 		{#if onReload}<Button variant="secondary" onclick={onReload}>Reload batches</Button>{/if}
 	{:else if !batches.length}
 		<p role="status" aria-live="polite">No migration batches yet.</p>

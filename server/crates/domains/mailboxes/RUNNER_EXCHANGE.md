@@ -65,6 +65,14 @@ The registry is installation-wide. Project and run lists apply the current
 admin domain scope in SQL. Unused query parameters are ignored and foreign
 project runs return `[]`.
 
+V022 keeps `EXSE-CU1-ONPREM` unassessed and caps claims at experimental.
+The decision handler uses `src/exchange_claim.rs` to validate `waiverExpiresAt`
+as strict RFC 3339 before the SQL cast. Malformed timestamps return HTTP 400
+with `BZ316`. SQL enforces `mappingMaximum` and requires a finite future expiry
+only for waivers. An expired waiver makes the claim stale. Both publish
+reducers recheck expiry against their statement time and return `BZ320`
+(`evidenceIncomplete`) even if no one has resolved the snapshot again.
+
 Run `exchange::` in `suite_serial_mailsec_jmap` with the assigned PostgreSQL
 fixture. Tests drive the gateway and deletion worker, compare complete JSON,
 headers, committed rows, audit entries and both Exchange notification channels,
