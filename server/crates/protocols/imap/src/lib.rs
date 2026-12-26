@@ -7,6 +7,7 @@ mod conn;
 mod folders;
 mod hooks;
 mod idle;
+pub mod idle_notify;
 mod messages;
 mod oauth;
 pub mod qresync_plan;

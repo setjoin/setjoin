@@ -5,6 +5,7 @@
 pub mod artifact;
 pub mod autodiscover;
 pub mod eas_folder_sync;
+pub mod eas_meeting_response;
 pub mod eas_policy;
 pub mod eas_provision;
 pub mod eas_search;
@@ -12,11 +13,13 @@ pub mod eas_sync;
 pub mod ews_availability;
 pub mod ews_conversation;
 pub mod ews_create_item;
+pub mod ews_oof_settings;
 pub mod ews_soap;
 pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
 #[cfg(feature = "wire")]
 pub mod input;
+pub mod mapi_freebusy;
 pub mod mapi_http;
 pub mod mapi_notification;
 pub mod mapi_nspi;

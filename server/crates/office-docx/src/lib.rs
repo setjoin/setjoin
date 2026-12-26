@@ -158,6 +158,7 @@ pub mod style_cascade;
 pub mod templates;
 pub mod three_way_merge;
 pub mod toc;
+pub mod toc_footnote_plan;
 pub mod tracked_changes;
 mod wordml;
 

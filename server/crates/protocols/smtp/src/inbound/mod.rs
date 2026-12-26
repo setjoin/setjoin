@@ -1,6 +1,7 @@
 //! Enabled inbound adapters. SMTP intake and reducers remain the public seams.
 mod clamav;
 pub mod disclaimer_stamp;
+pub mod dmarc_align;
 pub mod exchange_policy;
 pub(crate) mod imip;
 mod links;

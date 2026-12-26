@@ -6,24 +6,26 @@ use std::future::{ready, Future};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{HeaderValue, ALLOW};
+use hyper::body::Body as _;
+use hyper::header::{HeaderValue, ALLOW, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::Value;
 use setjoin_authz::principals::MailboxPrincipal;
-use setjoin_contracts::authority::AuthorityKey;
+use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_http_wire::{
     autodiscover::Settings, eas_sync::DeviceState, ews_soap::Operation, input::read_body,
     mapi_http, response::empty_response, wbxml::Node,
 };
 
+use crate::autodiscover_handler::AutodiscoverHandler;
 use crate::drive_git_handler::{
-    DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, MAX_BODY_BYTES,
+    DriveGitHandler, GitRef, LfsBatch, RepositoryAccess, LFS_MEDIA_TYPE, MAX_BODY_BYTES,
 };
 use crate::eas_handler::{EasHandler, MailboxCommand};
 use crate::ews_handler::EwsHandler;
 use crate::mapi_http_handler::{MapiHttpHandler, ValidatedRequest};
 use crate::oab_handler::OabHandler;
-use crate::{autodiscover_handler, Body, RequestContext};
+use crate::{Body, RequestContext};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProtocolSurfaceFlags {
@@ -114,13 +116,21 @@ enum Endpoint<'a> {
     LfsBatch(&'a str),
 }
 
-impl Endpoint<'_> {
-    fn method(self) -> &'static str {
-        match self {
-            Self::Oab(_) | Self::InfoRefs(_) => "GET",
-            Self::Autodiscover | Self::Ews | Self::Eas | Self::Mapi | Self::LfsBatch(_) => "POST",
-        }
+// Match DriveGitHandler's single LFS media type before reading the stream.
+fn lfs_content_type(headers: &hyper::HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_TYPE).iter();
+    let Some(value) = values.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
     }
+    let Some((media, param)) = value.split_once(';') else {
+        return value.trim().eq_ignore_ascii_case(LFS_MEDIA_TYPE);
+    };
+    media.trim().eq_ignore_ascii_case(LFS_MEDIA_TYPE)
+        && (param.trim().eq_ignore_ascii_case("charset=utf-8")
+            || param.trim().eq_ignore_ascii_case("charset=\"utf-8\""))
 }
 
 impl ExchangeProtocolRouter {
@@ -180,11 +190,12 @@ impl ExchangeProtocolRouter {
                 .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
         {
             if let Some(mount) = path.strip_suffix("/info/refs") {
-                return Some(Endpoint::InfoRefs(mount));
+                return (mount.len() > "/git".len()).then_some(Endpoint::InfoRefs(mount));
             }
             return path
                 .strip_suffix("/info/lfs/objects/batch")
                 .or_else(|| path.strip_suffix("/objects/batch"))
+                .filter(|mount| mount.len() > "/git".len())
                 .map(Endpoint::LfsBatch);
         }
         None
@@ -203,21 +214,14 @@ impl ExchangeProtocolRouter {
         let Some(endpoint) = self.endpoint(request.uri().path()) else {
             return reject(StatusCode::NOT_FOUND);
         };
-        let method = endpoint.method();
-        if request.method().as_str() != method {
-            let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
-            reply
-                .headers_mut()
-                .insert(ALLOW, HeaderValue::from_static(method));
-            return reply;
-        }
-
         match endpoint {
             Endpoint::Autodiscover => {
                 let Some(settings) = host.autodiscover() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
-                autodiscover_handler::handle(request, true, &settings).await
+                AutodiscoverHandler { enabled: true }
+                    .handle(request, host.mailbox(), &settings)
+                    .await
             }
             Endpoint::Ews => {
                 EwsHandler { enabled: true }
@@ -256,23 +260,53 @@ impl ExchangeProtocolRouter {
                 let Some((handler, policy)) = host.oab() else {
                     return reject(StatusCode::NOT_FOUND);
                 };
+                if request.method() != Method::GET {
+                    let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
+                    reply
+                        .headers_mut()
+                        .insert(ALLOW, HeaderValue::from_static("GET"));
+                    return reply;
+                }
                 handler.get(Some(policy), filename)
             }
             Endpoint::InfoRefs(mount) | Endpoint::LfsBatch(mount) => {
                 let Some(repo) = host.repository(mount) else {
                     return reject(StatusCode::NOT_FOUND);
                 };
-                let bytes = match read_body(&mut request, MAX_BODY_BYTES).await {
-                    Ok(bytes) => bytes,
-                    Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
-                    Err(_) => return reject(StatusCode::BAD_REQUEST),
-                };
-                let request = request.map(|_| bytes.as_slice());
                 let handler = DriveGitHandler {
                     enabled: true,
                     authenticated: repo.authenticated,
                 };
-                let reply = if request.method() == Method::GET {
+                // Only decide whether to poll the stream here. The endpoint
+                // handler owns admission, challenges and method refusals.
+                let admitted = repo.authenticated.is_some_and(|key| {
+                    matches!(key.scope, ResourceScope::Drive(_))
+                        && key.check_current(repo.access.current).is_ok()
+                });
+                let discovery = matches!(endpoint, Endpoint::InfoRefs(_));
+                // Discovery requires an empty body. Never wait for more frames.
+                if discovery
+                    && admitted
+                    && request.method() == Method::GET
+                    && !request.body().is_end_stream()
+                {
+                    return reject(StatusCode::BAD_REQUEST);
+                }
+                let bytes = if !discovery
+                    && admitted
+                    && request.method() == Method::POST
+                    && lfs_content_type(request.headers())
+                {
+                    match read_body(&mut request, MAX_BODY_BYTES).await {
+                        Ok(bytes) => bytes,
+                        Err(413) => return reject(StatusCode::PAYLOAD_TOO_LARGE),
+                        Err(_) => return reject(StatusCode::BAD_REQUEST),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let request = request.map(|_| bytes.as_slice());
+                let reply = if discovery {
                     handler.info_refs(&request, repo.access, repo.refs)
                 } else {
                     handler.lfs_batch(&request, repo.access, repo.resolve)
@@ -290,11 +324,9 @@ impl ExchangeProtocolRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drive_git_handler::LFS_MEDIA_TYPE;
     use crate::response_projection::{context, REQUEST_ID};
-    use hyper::header::{CONTENT_TYPE, ETAG, WWW_AUTHENTICATE};
+    use hyper::header::{ETAG, WWW_AUTHENTICATE};
     use serde_json::json;
-    use setjoin_contracts::authority::ResourceScope;
     use setjoin_contracts::ids::{ActorId, Generation, SpaceId};
     use setjoin_http_wire::autodiscover::{build_get_user_settings_request, Endpoints};
     use setjoin_mailboxes::oab_v4::{AddressList, Download};
@@ -387,6 +419,14 @@ mod tests {
             .await
     }
 
+    fn unread(method: Method, uri: &str) -> Request<Body> {
+        type FrameResult = Result<hyper::body::Frame<Bytes>, crate::BoxError>;
+        let frames = futures_util::stream::poll_fn::<FrameResult, _>(|_| {
+            panic!("unexpected request body read")
+        });
+        request(method, uri, "").map(|_| http_body_util::StreamBody::new(frames).boxed())
+    }
+
     #[tokio::test]
     async fn gates_hide_methods_and_only_enable_their_own_endpoints() {
         let off = ProtocolSurfaceFlags::default();
@@ -439,13 +479,20 @@ mod tests {
                 .await;
             assert_eq!(reply.status(), 404, "{uri}");
             for flags in std::iter::once(off).chain(cases.iter().map(|c| c.0)) {
-                let reply = send(flags, request(Method::DELETE, uri, "")).await;
-                if flags == *owner {
-                    assert_eq!(reply.status(), 405, "{uri}");
-                    assert_eq!(reply.headers()[ALLOW], method.as_str());
-                } else {
+                let reply = send(flags, unread(Method::DELETE, uri)).await;
+                if flags != *owner {
                     assert_eq!(reply.status(), 404, "{uri}");
                     assert!(!reply.headers().contains_key(ALLOW));
+                } else if matches!(*uri, DISCOVERY | EWS | MAPI) {
+                    assert_eq!(reply.status(), 401, "{uri}");
+                    assert!(reply.headers().contains_key(WWW_AUTHENTICATE));
+                    assert!(!reply.headers().contains_key(ALLOW));
+                    if *uri == MAPI {
+                        assert_eq!(reply.headers()["x-responsecode"], "1");
+                    }
+                } else {
+                    assert_eq!(reply.status(), 405, "{uri}");
+                    assert_eq!(reply.headers()[ALLOW], method.as_str());
                 }
             }
         }
@@ -478,6 +525,9 @@ mod tests {
             "/git/a%2fb/info/refs",
             "/git/%252E%252e/info/refs",
             "/git/%/objects/batch",
+            "/git/info/refs",
+            "/git/objects/batch",
+            "/git/info/lfs/objects/batch",
             "/git/app/git-upload-pack",
             "/git/app/info/refs/",
         ] {
@@ -513,15 +563,13 @@ mod tests {
             (Method::GET, REFS),
             (Method::POST, BATCH),
         ] {
-            let reply = router
-                .dispatch(
-                    request(method, uri, ""),
-                    &context(),
-                    REQUEST_ID,
-                    &mut NoGrants,
-                )
-                .await;
-            assert_eq!(reply.status(), 404, "{uri}");
+            for method in [method, Method::DELETE] {
+                let reply = router
+                    .dispatch(unread(method, uri), &context(), REQUEST_ID, &mut NoGrants)
+                    .await;
+                assert_eq!(reply.status(), 404, "{uri}");
+                assert!(!reply.headers().contains_key(ALLOW));
+            }
         }
     }
 
@@ -541,10 +589,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routes_autodiscover_and_preserves_activesync_query() {
+    async fn autodiscover_requires_a_mailbox_even_with_valid_settings_and_soap() {
         let flags = ProtocolSurfaceFlags {
             autodiscover: true,
-            eas: true,
             ..Default::default()
         };
         let xml = build_get_user_settings_request(
@@ -556,9 +603,26 @@ mod tests {
         req.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("text/xml"));
         let reply = send(flags, req).await;
-        assert_eq!(reply.status(), 200);
-        assert_eq!(reply.headers()[CONTENT_TYPE], "text/xml; charset=utf-8");
+        assert_eq!(reply.status(), 401);
+        assert_eq!(
+            reply.headers()[WWW_AUTHENTICATE],
+            "Negotiate, Bearer realm=\"mailserver\""
+        );
+        assert!(reply
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty());
+    }
 
+    #[tokio::test]
+    async fn preserves_activesync_query() {
+        let flags = ProtocolSurfaceFlags {
+            eas: true,
+            ..Default::default()
+        };
         // WBXML Provision / Policies / Policy / PolicyType, page 14.
         let body = b"\x03\x01\x6a\x00\x00\x0e\x45\x46\x47\x48\x03MS-EAS-Provisioning-WBXML\x00\x01\x01\x01\x01";
         let mut req = request(Method::POST, EAS, Bytes::from_static(body));
@@ -613,6 +677,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_checks_credentials_and_live_drive_grant_before_method_or_body() {
+        struct GitHost {
+            authenticated: Option<AuthorityKey>,
+            current: AuthorityKey,
+        }
+        impl ProtocolHost for GitHost {
+            fn repository(&self, _: &str) -> Option<GitRepository<'_>> {
+                Some(GitRepository {
+                    authenticated: self.authenticated,
+                    access: RepositoryAccess {
+                        current: self.current,
+                        can_write: false,
+                    },
+                    refs: &[],
+                    resolve: Box::new(|_| panic!("unexpected LFS resolution")),
+                })
+            }
+        }
+        let router = ExchangeProtocolRouter::new(ProtocolSurfaceFlags {
+            drive_git: true,
+            ..Default::default()
+        });
+        let drive = AuthorityKey {
+            actor: ActorId::new(1).unwrap(),
+            scope: ResourceScope::Drive(SpaceId::new(2).unwrap()),
+            generation: Generation(3),
+        };
+        let user = AuthorityKey {
+            scope: ResourceScope::User(drive.actor),
+            ..drive
+        };
+        let stale = AuthorityKey {
+            generation: Generation(2),
+            ..drive
+        };
+        for (authenticated, current, status) in [
+            (None, drive, 401),
+            (Some(user), user, 403),
+            (Some(stale), drive, 403),
+        ] {
+            let mut host = GitHost {
+                authenticated,
+                current,
+            };
+            for (method, uri) in [
+                (Method::POST, BATCH),
+                (Method::GET, BATCH),
+                (Method::POST, REFS),
+            ] {
+                let mut req = unread(method, uri);
+                req.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static(LFS_MEDIA_TYPE));
+                let reply = router
+                    .dispatch(req, &context(), REQUEST_ID, &mut host)
+                    .await;
+                assert_eq!(reply.status(), status);
+                assert!(!reply.headers().contains_key(ALLOW));
+                if status == 401 {
+                    assert_eq!(reply.headers()[WWW_AUTHENTICATE], "Bearer");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn git_does_not_read_discovery_or_invalid_batch_requests() {
+        let flags = ProtocolSurfaceFlags {
+            drive_git: true,
+            ..Default::default()
+        };
+        assert_eq!(send(flags, unread(Method::GET, REFS)).await.status(), 400);
+        for (method, uri, allow) in [(Method::POST, REFS, "GET"), (Method::GET, BATCH, "POST")] {
+            let reply = send(flags, unread(method, uri)).await;
+            assert_eq!(reply.status(), 405);
+            assert_eq!(reply.headers()[ALLOW], allow);
+        }
+        for types in [
+            vec![],
+            vec!["text/plain"],
+            vec!["application/vnd.git-lfs+json; charset=utf-16"],
+            vec!["application/vnd.git-lfs+json; charset=utf-8; extra=1"],
+            vec![LFS_MEDIA_TYPE, LFS_MEDIA_TYPE],
+        ] {
+            let mut req = unread(Method::POST, BATCH);
+            for media in types {
+                req.headers_mut()
+                    .append(CONTENT_TYPE, HeaderValue::from_static(media));
+            }
+            assert_eq!(send(flags, req).await.status(), 415);
+        }
+    }
+
+    #[tokio::test]
     async fn git_binds_exact_mount_and_bounds_batch_input() {
         let flags = ProtocolSurfaceFlags {
             drive_git: true,
@@ -625,10 +782,11 @@ mod tests {
             "application/x-git-upload-pack-advertisement"
         );
         let other = REFS.replace("App", "app");
-        assert_eq!(
-            send(flags, request(Method::GET, &other, "")).await.status(),
-            404
-        );
+        for method in [Method::GET, Method::POST] {
+            let reply = send(flags, unread(method, &other)).await;
+            assert_eq!(reply.status(), 404);
+            assert!(!reply.headers().contains_key(ALLOW));
+        }
 
         let batch = json!({"operation":"download","objects":[{"oid":"a".repeat(64),"size":7}]});
         let mut req = request(Method::POST, BATCH, batch.to_string());
@@ -643,11 +801,11 @@ mod tests {
             batch["objects"]
         );
         let oversized = vec![0; MAX_BODY_BYTES.checked_add(1).unwrap()];
-        assert_eq!(
-            send(flags, request(Method::POST, BATCH, oversized))
-                .await
-                .status(),
-            413
+        let mut req = request(Method::POST, BATCH, oversized);
+        req.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("Application/Vnd.Git-Lfs+Json; charset=\"UTF-8\""),
         );
+        assert_eq!(send(flags, req).await.status(), 413);
     }
 }

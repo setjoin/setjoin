@@ -22,6 +22,7 @@ pub mod page_merge;
 mod proptest_test;
 pub mod quick_capture_parser;
 pub mod recovery;
+pub mod search_tokenizer;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]

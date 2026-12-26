@@ -32,6 +32,7 @@ mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;
 mod pqc_cache;
+pub mod tls_connector_profile;
 pub(crate) mod tlsrpt;
 pub mod transport;
 pub use network::SystemNetwork;

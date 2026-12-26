@@ -18,6 +18,7 @@ pub mod retention;
 pub mod retention_mrm;
 pub mod search;
 pub mod sql;
+pub mod supervision_policy;
 
 pub use sql::SQL_CONTRACTS;
 

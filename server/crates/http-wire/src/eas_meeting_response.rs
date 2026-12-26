@@ -1,0 +1,390 @@
+//! Bounded validation of decoded ActiveSync MeetingResponse and ComposeMail
+//! requests. The caller authorizes the referenced items and commits each send
+//! and its ClientId receipt together for the authenticated mailbox and device.
+#![forbid(unsafe_code)]
+
+pub const MAX_ID_BYTES: usize = 256;
+pub const MAX_CLIENT_ID_BYTES: usize = 40;
+/// The enclosing WBXML document must independently fit its transport limit.
+pub const MAX_MIME_BYTES: usize = crate::wbxml::MAX_BODY_BYTES;
+/// Includes the empty line separating the headers from the opaque body.
+pub const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_LINE_BYTES: usize = 998;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    InvalidCollectionId,
+    InvalidRequestId,
+    InvalidUserResponse,
+    InvalidProposedTime,
+    InvalidClientId,
+    InvalidSource,
+    InvalidReplaceMime,
+    InvalidMimeSize,
+    InvalidHeader,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum UserResponse {
+    Accept = 1,
+    Tentative = 2,
+    Decline = 3,
+}
+
+impl TryFrom<u8> for UserResponse {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self, Error> {
+        match value {
+            1 => Ok(Self::Accept),
+            2 => Ok(Self::Tentative),
+            3 => Ok(Self::Decline),
+            _ => Err(Error::InvalidUserResponse),
+        }
+    }
+}
+
+/// One Request element. Times are decoded UTC milliseconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MeetingResponse<'a> {
+    pub collection_id: &'a str,
+    pub request_id: &'a str,
+    pub user_response: u8,
+    pub proposed_start_ms: Option<i64>,
+    pub proposed_end_ms: Option<i64>,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= MAX_ID_BYTES
+        && !id.is_empty()
+        && id != "0"
+        && !id.contains(|c: char| c.is_control() || c.is_whitespace())
+}
+
+impl MeetingResponse<'_> {
+    /// A tentative or declining attendee can propose a different time.
+    /// Both endpoints must be present and the end must follow the start.
+    pub fn validate(&self) -> Result<UserResponse, Error> {
+        if !valid_id(self.collection_id) {
+            return Err(Error::InvalidCollectionId);
+        }
+        if !valid_id(self.request_id) {
+            return Err(Error::InvalidRequestId);
+        }
+        let response = UserResponse::try_from(self.user_response)?;
+        match (self.proposed_start_ms, self.proposed_end_ms) {
+            (None, None) => Ok(response),
+            (Some(start), Some(end)) if response != UserResponse::Accept && start < end => {
+                Ok(response)
+            }
+            _ => Err(Error::InvalidProposedTime),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MailCommand {
+    SendMail,
+    SmartReply,
+    SmartForward,
+}
+
+/// This profile references the original message by FolderId and ItemId.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Source<'a> {
+    pub folder_id: &'a str,
+    pub item_id: &'a str,
+}
+
+/// Case-sensitive retry key. Reuse the exact value for a retry.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ClientId<'a>(&'a str);
+
+impl<'a> ClientId<'a> {
+    pub fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MailEnvelope<'a> {
+    pub command: MailCommand,
+    pub client_id: &'a str,
+    /// Presence of SaveInSentItems is independent of command and ReplaceMime.
+    pub save_in_sent_items: bool,
+    pub replace_mime: bool,
+    pub source: Option<Source<'a>>,
+    pub mime: &'a [u8],
+}
+
+impl<'a> MailEnvelope<'a> {
+    /// Return the exact visible-ASCII ClientId for the caller's replay check.
+    /// MIME headers must be single-line UTF-8 fields with CRLF framing.
+    pub fn validate(&self) -> Result<ClientId<'a>, Error> {
+        if self.client_id.is_empty()
+            || self.client_id.len() > MAX_CLIENT_ID_BYTES
+            || !self.client_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::InvalidClientId);
+        }
+        match (self.command, self.source) {
+            (MailCommand::SendMail, None) => {
+                if self.replace_mime {
+                    return Err(Error::InvalidReplaceMime);
+                }
+            }
+            (MailCommand::SmartReply | MailCommand::SmartForward, Some(source))
+                if valid_id(source.folder_id) && valid_id(source.item_id) => {}
+            _ => return Err(Error::InvalidSource),
+        }
+        validate_mime(self.mime)?;
+        Ok(ClientId(self.client_id))
+    }
+}
+
+/// Check each externally supplied field before joining it into a MIME message.
+/// A serialized message cannot distinguish an injected field from an intended
+/// one. The value includes any whitespace to be written after the colon.
+pub fn validate_header(name: &str, value: &str) -> Result<(), Error> {
+    let len = name
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or(Error::InvalidHeader)?;
+    if len > MAX_LINE_BYTES
+        || name.is_empty()
+        || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
+        || value
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(Error::InvalidHeader);
+    }
+    Ok(())
+}
+
+// Require complete CRLF lines and reject folding. Stop at the first blank line
+// so binary attachments and header-like text in the body remain untouched.
+fn validate_mime(mime: &[u8]) -> Result<(), Error> {
+    if mime.is_empty() || mime.len() > MAX_MIME_BYTES {
+        return Err(Error::InvalidMimeSize);
+    }
+    let prefix = mime.get(..MAX_HEADER_BYTES).unwrap_or(mime);
+    for (index, line) in prefix.split_inclusive(|&b| b == b'\n').enumerate() {
+        let line = line.strip_suffix(b"\r\n").ok_or(Error::InvalidHeader)?;
+        if line.is_empty() && index > 0 {
+            return Ok(());
+        }
+        let (name, value) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| s.split_once(':'))
+            .ok_or(Error::InvalidHeader)?;
+        validate_header(name, value)?;
+    }
+    Err(Error::InvalidHeader)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MEETING: MeetingResponse<'static> = MeetingResponse {
+        collection_id: "calendar",
+        request_id: "5:42",
+        user_response: 1,
+        proposed_start_ms: None,
+        proposed_end_ms: None,
+    };
+    const MAIL: MailEnvelope<'static> = MailEnvelope {
+        command: MailCommand::SendMail,
+        client_id: "Send-123",
+        save_in_sent_items: false,
+        replace_mime: false,
+        source: None,
+        mime: b"To: a@example.org\r\nSubject: Test\r\n\r\nbody",
+    };
+    const SOURCE: Source<'static> = Source {
+        folder_id: "inbox",
+        item_id: "3:17",
+    };
+
+    #[test]
+    fn only_defined_responses_round_trip() {
+        for code in u8::MIN..=u8::MAX {
+            let expected = match code {
+                1 => Ok(UserResponse::Accept),
+                2 => Ok(UserResponse::Tentative),
+                3 => Ok(UserResponse::Decline),
+                _ => Err(Error::InvalidUserResponse),
+            };
+            let request = MeetingResponse {
+                user_response: code,
+                ..MEETING
+            };
+            assert_eq!(request.validate(), expected);
+            if let Ok(response) = expected {
+                assert_eq!(response as u8, code);
+            }
+        }
+    }
+
+    #[test]
+    fn only_tentative_and_decline_allow_increasing_proposals() {
+        let proposal = |user_response, proposed_start_ms, proposed_end_ms| {
+            MeetingResponse {
+                user_response,
+                proposed_start_ms,
+                proposed_end_ms,
+                ..MEETING
+            }
+            .validate()
+        };
+        let invalid = Err(Error::InvalidProposedTime);
+        assert_eq!(proposal(1, Some(1), Some(2)), invalid);
+        for code in [2, 3] {
+            assert_eq!(proposal(code, None, Some(1)), invalid);
+            assert_eq!(proposal(code, Some(1), None), invalid);
+            assert_eq!(proposal(code, Some(1), Some(1)), invalid);
+            assert_eq!(proposal(code, Some(2), Some(1)), invalid);
+            assert_eq!(
+                proposal(code, Some(1), Some(2)),
+                UserResponse::try_from(code)
+            );
+        }
+    }
+
+    #[test]
+    fn meeting_and_source_ids_are_bounded_and_never_trimmed() {
+        let limit = "a".repeat(MAX_ID_BYTES);
+        let too_long = format!("{limit}b");
+        let mut meeting = MEETING;
+        meeting.collection_id = &limit;
+        meeting.request_id = &limit;
+        assert_eq!(meeting.validate(), Ok(UserResponse::Accept));
+
+        for id in ["", "0", " ", " a", "x\0", "x\r\nBcc:y", &too_long] {
+            let mut request = MEETING;
+            request.collection_id = id;
+            assert_eq!(request.validate(), Err(Error::InvalidCollectionId));
+            request.collection_id = MEETING.collection_id;
+            request.request_id = id;
+            assert_eq!(request.validate(), Err(Error::InvalidRequestId));
+
+            let mut mail = MAIL;
+            mail.command = MailCommand::SmartReply;
+            mail.source = Some(Source {
+                folder_id: id,
+                ..SOURCE
+            });
+            assert_eq!(mail.validate(), Err(Error::InvalidSource));
+            mail.source = Some(Source {
+                item_id: id,
+                ..SOURCE
+            });
+            assert_eq!(mail.validate(), Err(Error::InvalidSource));
+        }
+    }
+
+    #[test]
+    fn client_id_is_an_exact_bounded_retry_key() {
+        let mut mail = MAIL;
+        let key = "Ab".repeat(20);
+        mail.client_id = &key;
+        let original = mail.validate();
+        assert_eq!(original.map(ClientId::as_str), Ok(key.as_str()));
+        let retry = key.clone();
+        mail.client_id = &retry;
+        assert_eq!(mail.validate(), original);
+        let lower = key.to_ascii_lowercase();
+        mail.client_id = &lower;
+        assert_eq!(mail.validate(), Ok(ClientId(&lower)));
+        assert_ne!(mail.validate(), original);
+        for id in ["", " ", "a b", "a\rb", "a\nb", "a\0b", &format!("{key}x")] {
+            mail.client_id = id;
+            assert_eq!(mail.validate(), Err(Error::InvalidClientId));
+        }
+    }
+
+    #[test]
+    fn only_smart_commands_require_source_and_allow_replace_mime() {
+        use MailCommand::*;
+        for save_in_sent_items in [false, true] {
+            let mut mail = MailEnvelope {
+                save_in_sent_items,
+                ..MAIL
+            };
+            assert!(mail.validate().is_ok());
+            mail.replace_mime = true;
+            assert_eq!(mail.validate(), Err(Error::InvalidReplaceMime));
+            mail.replace_mime = false;
+            mail.source = Some(SOURCE);
+            assert_eq!(mail.validate(), Err(Error::InvalidSource));
+            for command in [SmartReply, SmartForward] {
+                mail.command = command;
+                mail.source = None;
+                assert_eq!(mail.validate(), Err(Error::InvalidSource));
+                mail.source = Some(SOURCE);
+                for replace in [false, true] {
+                    mail.replace_mime = replace;
+                    assert_eq!(mail.validate(), Ok(ClientId(MAIL.client_id)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn individual_header_fields_cannot_introduce_new_lines() {
+        for name in ["", "Bad Name", "Bad:", "X\r\nBcc"] {
+            assert_eq!(validate_header(name, "ok"), Err(Error::InvalidHeader));
+        }
+        for value in ["x\r\nBcc: b@example.org", "\r", "\n", "\0", "\u{2028}"] {
+            assert_eq!(validate_header("Subject", value), Err(Error::InvalidHeader));
+        }
+        assert_eq!(validate_header("Subject", "\tHello"), Ok(()));
+        assert_eq!(validate_header("X", &"x".repeat(996)), Ok(()));
+        assert_eq!(
+            validate_header("X", &"x".repeat(997)),
+            Err(Error::InvalidHeader)
+        );
+    }
+
+    #[test]
+    fn require_crlf_headers_without_folding_or_embedded_controls() {
+        let mut mail = MAIL;
+        for mime in [
+            b"\r\nbody".as_slice(),
+            b"Subject: missing separator\r\n",
+            b"Subject: x\r\n\r",
+            b"no colon\r\n\r\n",
+            b"Subject: x\nBcc: y\r\n\r\n",
+            b"Subject: x\rBcc: y\r\n\r\n",
+            b"Subject: x\r\n Bcc: y\r\n\r\n",
+            b"Subject: x\0y\r\n\r\n",
+            b"Subject: \xff\r\n\r\n",
+        ] {
+            mail.mime = mime;
+            assert_eq!(mail.validate(), Err(Error::InvalidHeader));
+        }
+        mail.mime = b"Subject: x\r\n\r\n\xff\0\r\nBcc: body\n";
+        assert!(mail.validate().is_ok());
+    }
+
+    #[test]
+    fn mime_and_header_budgets_include_framing() {
+        let mut headers = "X:ab\r\n".repeat((MAX_HEADER_BYTES - 2) / 6);
+        headers.push_str("\r\n");
+        assert_eq!(headers.len(), MAX_HEADER_BYTES);
+        assert_eq!(validate_mime(headers.as_bytes()), Ok(()));
+        headers.insert(0, 'X');
+        assert_eq!(validate_mime(headers.as_bytes()), Err(Error::InvalidHeader));
+
+        assert_eq!(validate_mime(b""), Err(Error::InvalidMimeSize));
+        let mut mime = Vec::with_capacity(MAX_MIME_BYTES + 1);
+        mime.extend_from_slice(MAIL.mime);
+        mime.resize(MAX_MIME_BYTES, 0);
+        assert_eq!(validate_mime(&mime), Ok(()));
+        mime.push(0);
+        assert_eq!(validate_mime(&mime), Err(Error::InvalidMimeSize));
+    }
+}
