@@ -13,6 +13,7 @@ pub mod control_allowlist;
 mod directory;
 pub mod dirsync_cookie_plan;
 pub mod dirsync_delta_cap;
+pub mod dn_depth_guard;
 pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
