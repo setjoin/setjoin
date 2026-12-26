@@ -368,9 +368,8 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
-`COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
-`MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
+The core evaluator supports `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+`COUNTA`, `AND`, `OR`, `NOT`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
 `ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
 references ignores empty, text and boolean items; `COUNT` also ignores error
@@ -378,9 +377,36 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### Numeric bounds and transforms (X02, #1081)
+
+`src/functions_x02.rs` handles 26 case-insensitive names, including their
+`_xlfn.` spellings. Results are scalar numbers except for the text returned
+by `BASE` and `ROMAN`. Errors keep their native type through recalculation.
+
+- `CEILING.MATH`, `CEILING.PRECISE`, `ISO.CEILING`, `FLOOR.MATH` and
+  `FLOOR.PRECISE` use absolute significance. Zero significance returns zero.
+  Nonzero mode reverses rounding for negative inputs in the two MATH variants.
+  `EVEN` and `ODD` round away from zero, `INT` rounds down, and `TRUNC`
+  drops decimal places toward zero, including positions left of the point.
+- `EXP`, `LN`, `LOG`, `LOG10`, `POWER`, `SQRT` and `SQRTPI` return `#NUM!`
+  for non-real or non-finite results. `POWER(0,0)` returns `#NUM!`.
+  Zero to a negative power and a logarithm base of one return `#DIV/0!`.
+- `ABS`, `SIGN`, `PI`, `MOD` (divisor sign), `QUOTIENT` (toward zero)
+  and `PRODUCT` share the evaluator's coercion rules. Both division functions
+  reject zero divisors. `PRODUCT` uses the aggregate reference rules above.
+- `BASE` accepts nonnegative numbers below 2^53 and padding up to 255 digits.
+  `DECIMAL` accepts up to 255 digits. Both support radices 2–36.
+  `ROMAN` emits forms 0–4 for 1–3999. `ARABIC` accepts those spellings
+  case-insensitively with an optional minus sign. Zero maps to empty text.
+
+`tests/x02_math_bounds.rs` uses synthetic inputs and checks every function
+through clean and deliberately incorrect XLSX caches, input edits, incremental
+and full recalculation, and save/reopen. The seven exponential, logarithmic,
+power and root functions above use relative tolerance 2e-15 and absolute
+tolerance zero. All other results, types and errors compare exactly.
+Native Excel LTSC 2024 comparison remains unverified.
 
 ### Defined-name API
 

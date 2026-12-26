@@ -51,12 +51,12 @@ pub(crate) const MAX_EVAL_VALUE_ELEMENTS: usize = 1_000_000;
 /// within the UTF-16 work budget.
 pub(crate) const MAX_NAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
-const ERR_DIV0: &str = "#DIV/0!";
-const ERR_VALUE: &str = "#VALUE!";
+pub(crate) const ERR_DIV0: &str = "#DIV/0!";
+pub(crate) const ERR_VALUE: &str = "#VALUE!";
 const ERR_REF: &str = "#REF!";
-const ERR_NAME: &str = "#NAME?";
+pub(crate) const ERR_NAME: &str = "#NAME?";
 const ERR_NA: &str = "#N/A";
-const ERR_NUM: &str = "#NUM!";
+pub(crate) const ERR_NUM: &str = "#NUM!";
 const ERR_SPILL: &str = "#SPILL!";
 const ERR_CALC: &str = "#CALC!";
 /// Internal cycle marker; never accepted by `CellValue` or written to OOXML.
@@ -942,7 +942,7 @@ impl Value {
         }
     }
 
-    fn scalar(self) -> std::result::Result<Self, String> {
+    pub(crate) fn scalar(self) -> std::result::Result<Self, String> {
         if contains_cycle_error(&self) {
             return Err(ERR_CYCLE.to_owned());
         }
@@ -956,7 +956,7 @@ impl Value {
         }
     }
 
-    fn coerce_number(self) -> std::result::Result<f64, String> {
+    pub(crate) fn coerce_number(self) -> std::result::Result<f64, String> {
         match self.scalar()? {
             Self::Empty => Ok(0.0),
             Self::Number(number) => Ok(number),
@@ -970,7 +970,7 @@ impl Value {
         }
     }
 
-    fn coerce_text(self) -> std::result::Result<String, String> {
+    pub(crate) fn coerce_text(self) -> std::result::Result<String, String> {
         match self.scalar()? {
             Self::Empty => Ok(String::new()),
             Self::Text(text) => Ok(text),
@@ -2450,24 +2450,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 Value::error(ERR_NUM)
             }
         }
-        "PRODUCT" => {
-            let mut numbers = Vec::new();
-            for arg in args {
-                if let Err(value) = collect_plain_numbers(arg, &mut numbers) {
-                    return value;
-                }
-            }
-            if numbers.is_empty() {
-                Value::Number(0.0)
-            } else {
-                let product: f64 = numbers.into_iter().product();
-                if product.is_finite() {
-                    Value::Number(product)
-                } else {
-                    Value::error(ERR_NUM)
-                }
-            }
-        }
         "AVERAGE" => {
             let mut numbers = Vec::new();
             for arg in args {
@@ -2556,71 +2538,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 Some(Ok(flag)) => Value::Bool(!flag),
                 Some(Err(literal)) => Value::Error(literal),
                 None => Value::error(ERR_VALUE),
-            }
-        }
-        "ABS" => first_number_function(name, args, |number| Value::Number(number.abs())),
-        "INT" => first_number_function(name, args, |number| Value::Number(number.floor())),
-        "SQRT" => first_number_function(name, args, |number| {
-            if number < 0.0 {
-                Value::error(ERR_NUM)
-            } else {
-                Value::Number(number.sqrt())
-            }
-        }),
-        "LOG10" => first_number_function(name, args, |number| {
-            if number <= 0.0 {
-                Value::error(ERR_NUM)
-            } else {
-                Value::Number(number.log10())
-            }
-        }),
-        "LN" => first_number_function(name, args, |number| {
-            if number <= 0.0 {
-                Value::error(ERR_NUM)
-            } else {
-                Value::Number(number.ln())
-            }
-        }),
-        "POWER" => {
-            if args.len() != 2 {
-                return Value::error(ERR_VALUE);
-            }
-            let mut iter = args.into_iter();
-            let Some(base) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let Some(exponent) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            evaluate_binary(BinaryOp::Power, base, exponent, ctx)
-        }
-        "MOD" => {
-            if args.len() != 2 {
-                return Value::error(ERR_VALUE);
-            }
-            let mut iter = args.into_iter();
-            let Some(left) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let Some(right) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let left_number = match left.coerce_number() {
-                Ok(number) => number,
-                Err(literal) => return Value::Error(literal),
-            };
-            let right_number = match right.coerce_number() {
-                Ok(number) => number,
-                Err(literal) => return Value::Error(literal),
-            };
-            if right_number == 0.0 {
-                return Value::error(ERR_DIV0);
-            }
-            let result = left_number - right_number * (left_number / right_number).floor();
-            if result.is_finite() {
-                Value::Number(result)
-            } else {
-                Value::error(ERR_NUM)
             }
         }
         "ROUND" => {
@@ -2806,24 +2723,11 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => crate::functions_x02::evaluate(name, args),
     }
 }
 
-fn first_number_function(name: &str, args: Vec<Value>, apply: impl FnOnce(f64) -> Value) -> Value {
-    if name.is_empty() || args.len() != 1 {
-        return Value::error(ERR_VALUE);
-    }
-    let Some(value) = args.into_iter().next() else {
-        return Value::error(ERR_VALUE);
-    };
-    match value.coerce_number() {
-        Ok(number) => apply(number),
-        Err(literal) => Value::Error(literal),
-    }
-}
-
-fn collect_numbers(
+pub(crate) fn collect_numbers(
     value: Value,
     state: &mut f64,
     mut apply: impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
