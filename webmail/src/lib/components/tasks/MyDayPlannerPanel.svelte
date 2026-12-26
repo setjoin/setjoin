@@ -57,7 +57,7 @@
 		for (const task of tasks) {
 			if (task.accountId !== accountId) continue;
 			if (!task.id.trim() || items.has(task.id)) return null;
-			const due = dueDay(task.dueAt, planner.timeZone);
+			const due = dueDay(task.dueAt ?? undefined, planner.timeZone);
 			const reasons: string[] = [];
 			if (due && due < day) reasons.push('Overdue');
 			if (due === day) reasons.push('Due today');
