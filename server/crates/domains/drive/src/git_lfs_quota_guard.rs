@@ -200,6 +200,10 @@ impl LfsQuotaGuard {
         if now_secs < self.last_now_secs {
             return Err(QuotaError::ClockRollback);
         }
+        // Reject an unrepresentable deadline before advancing the clock or sweeping.
+        if now_secs.checked_add(self.policy.ttl_secs).is_none() {
+            return Err(QuotaError::Overflow);
+        }
         // With a positive TTL, new receipts outlive the current clock tick.
         if now_secs > self.last_now_secs {
             self.pending.retain(|_, r| r.expires_at_secs > now_secs);
@@ -571,6 +575,22 @@ mod tests {
             Err(Overflow)
         );
         assert!(fresh.pending.is_empty());
+    }
+
+    #[test]
+    fn deadline_overflow_preserves_live_receipts_and_the_clock() -> Result<(), QuotaError> {
+        let mut guard = LfsQuotaGuard::new(POLICY, 0, 0)?;
+        let receipt = reserve(&mut guard, access(1, 1));
+        assert_eq!(guard.expire(POLICY.tenant_id, u64::MAX), Err(Overflow));
+        assert_eq!(
+            guard.reserve_upload(access(2, u64::MAX), ABC, 3),
+            Err(Overflow)
+        );
+        assert_eq!(guard.usage()?.reserved_bytes, 3);
+        assert_eq!(reserve(&mut guard, access(1, 2)), receipt);
+        guard.commit_upload(access(1, 3), receipt, b"abc")?;
+        assert_eq!(guard.usage()?.used_bytes, 3);
+        Ok(())
     }
 
     #[test]

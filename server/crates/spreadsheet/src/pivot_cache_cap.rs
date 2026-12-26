@@ -163,11 +163,16 @@ fn check_dictionaries(fields: &[CacheField<'_>], largest: usize) -> Result<(), C
     for field in fields {
         items.clear();
         for item in field.shared_items {
-            if let CellValue::Text(text) | CellValue::Error(text) = item.value() {
+            let value = item.value();
+            if let CellValue::Text(text) | CellValue::Error(text) = value {
                 bytes_left = bytes_left
                     .checked_sub(text.len())
                     .ok_or(CacheError::ItemText)?;
-                if text.chars().any(unsafe_char) {
+                let multiline = matches!(value, CellValue::Text(_));
+                if text.chars().any(|c| match c {
+                    '\t' | '\n' | '\r' => !multiline,
+                    _ => unsafe_char(c),
+                }) {
                     return Err(CacheError::ItemText);
                 }
             }
@@ -391,6 +396,31 @@ mod tests {
         }
         let fields = [field("Étage", &[]), field(" étage ", &[])];
         assert_eq!(admit_cache(&local(0, &fields)), Err(CacheError::FieldName));
+    }
+
+    #[test]
+    fn tabs_and_line_breaks_are_valid_in_text_items_only() {
+        for text in ["a\tb", "a\nb", "a\rb", "a\r\nb"] {
+            let items = [Item::new(CellValue::Text(text.into())).unwrap()];
+            assert!(admit_cache(&local(1, &[field("Field", &items)])).is_ok());
+            assert_eq!(
+                admit_cache(&local(1, &[field(text, &items)])),
+                Err(CacheError::FieldName)
+            );
+        }
+        for text in [
+            "a\u{7f}b",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{202e}b",
+        ] {
+            let items = [Item::new(CellValue::Text(text.into())).unwrap()];
+            assert_eq!(
+                admit_cache(&local(1, &[field("Field", &items)])),
+                Err(CacheError::ItemText)
+            );
+        }
     }
 
     #[test]

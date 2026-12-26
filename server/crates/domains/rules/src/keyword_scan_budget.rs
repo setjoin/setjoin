@@ -122,7 +122,10 @@ fn reserve(patterns: &[&str], body: &str, budget: Budget) -> Result<(usize, usiz
         .filter(|&cost| cost <= budget.max_steps)
         .ok_or(Reason::StepLimit)?;
     // Only walk the body once the full scan fits both budgets.
-    if body.chars().any(forbidden) {
+    if body
+        .chars()
+        .any(|c| !matches!(c, '\t' | '\r' | '\n') && forbidden(c))
+    {
         return Err(Reason::InvalidBody);
     }
     Ok((scan_bytes, steps))
@@ -268,10 +271,26 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_and_tabs_are_charged_in_bodies_but_rejected_in_patterns() {
+        for (body, scan_bytes, steps) in [
+            ("a\nb", 3, 4),
+            ("a\r\nb", 4, 5),
+            ("a\rb", 3, 4),
+            ("a\tb", 3, 4),
+        ] {
+            assert_eq!(admit(&["a"], body, MAX_BUDGET), Admit { scan_bytes, steps });
+            assert_eq!(
+                admit(&[body], "text", MAX_BUDGET),
+                HoldForReview(Reason::InvalidPattern)
+            );
+        }
+    }
+
+    #[test]
     fn controls_and_direction_changes_are_rejected_even_after_a_literal() {
         for c in [
-            '\0', '\t', '\r', '\n', '\u{7f}', '\u{85}', '\u{061c}', '\u{200e}', '\u{200f}',
-            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+            '\0', '\u{7f}', '\u{85}', '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}',
+            '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
         ] {
             let bad = format!("text{c}");
             assert_eq!(

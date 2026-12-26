@@ -171,7 +171,7 @@ fn plain_text(body: &[u8]) -> bool {
             .iter()
             .any(|prefix| start.starts_with(prefix))
         && !text.chars().any(|c| {
-            c.is_control()
+            (!matches!(c, '\t' | '\n' | '\r') && c.is_control())
                 || matches!(
                     c,
                     '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -485,6 +485,9 @@ mod tests {
                 "attachment",
             ),
             ("text/plain", b"abc", "text/plain", "attachment"),
+            ("text/plain", b"hello\n", "text/plain", "attachment"),
+            ("text/plain", b"a\r\nb", "text/plain", "attachment"),
+            ("text/plain", b"a\tb", "text/plain", "attachment"),
             (
                 "application/octet-stream",
                 PNG,
@@ -528,7 +531,11 @@ mod tests {
             ("text/plain", b" <script>"),
             ("text/plain", b"MZbinary"),
             ("text/plain", b"\xff"),
-            ("text/plain", b"a\0b"),
+            ("text/plain", b"a\x00b"),
+            ("text/plain", b"a\x0bb"),
+            ("text/plain", "a\u{2028}b".as_bytes()),
+            ("text/plain", "a\u{2029}b".as_bytes()),
+            ("text/plain", "a\u{202e}b".as_bytes()),
             ("text/plain", "a\u{2066}b".as_bytes()),
             ("image/svg+xml", b"<svg/>"),
             ("text/html", b"<html>"),

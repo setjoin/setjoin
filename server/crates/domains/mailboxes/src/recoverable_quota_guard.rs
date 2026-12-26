@@ -97,6 +97,9 @@ pub fn evaluate(
     operation: Operation,
     now: i64,
 ) -> Result<Decision, Error> {
+    if now < 0 {
+        return Err(Error::InvalidTimestamp);
+    }
     let target = match operation {
         Operation::Inspect => None,
         Operation::Add(target) | Operation::Purge { target, .. } => Some(target),
@@ -146,7 +149,7 @@ pub fn evaluate(
         Operation::Inspect => Action::ReportOnly,
         Operation::Add(_) if status == QuotaStatus::QuotaReached => Action::RefuseCopy,
         Operation::Add(_) => Action::AdmitCopy,
-        Operation::Purge { deleted_at, .. } if deleted_at > now => {
+        Operation::Purge { deleted_at, .. } if !(0..=now).contains(&deleted_at) => {
             return Err(Error::InvalidTimestamp);
         }
         Operation::Purge { .. } if held => Action::RefuseHeldPurge,
@@ -321,6 +324,26 @@ mod tests {
         assert!(decision.hold_warning);
         assert_eq!(check(live, purge(TARGET))?.action, RefuseHeldPurge);
         Ok(())
+    }
+
+    #[test]
+    fn rejects_negative_timestamps_but_accepts_the_epoch() {
+        let at_epoch = Purge {
+            target: TARGET,
+            deleted_at: 0,
+        };
+        for op in [Inspect, Add(TARGET), at_epoch] {
+            assert_eq!(
+                evaluate(MAILBOX, POLICY, SNAPSHOT, op, -1),
+                Err(Error::InvalidTimestamp)
+            );
+            assert!(evaluate(MAILBOX, POLICY, SNAPSHOT, op, 0).is_ok());
+        }
+        let before_epoch = Purge {
+            target: TARGET,
+            deleted_at: -1,
+        };
+        assert_eq!(check(SNAPSHOT, before_epoch), Err(Error::InvalidTimestamp));
     }
 
     #[test]

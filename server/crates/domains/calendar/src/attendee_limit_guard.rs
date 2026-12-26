@@ -81,8 +81,8 @@ fn domain(name: &str) -> Option<String> {
     }
 }
 
-// Preserve the local part byte for byte. Only the DNS name is case-insensitive.
-fn mailbox(address: &str) -> Option<(&str, String)> {
+// Use one case-insensitive key for suppression, self-delivery and deduplication.
+fn mailbox(address: &str) -> Option<(String, String)> {
     if address.len() > MAX_ADDRESS_BYTES {
         return None;
     }
@@ -97,7 +97,7 @@ fn mailbox(address: &str) -> Option<(&str, String)> {
     {
         return None;
     }
-    Some((local, domain(name)?))
+    Some((local.to_ascii_lowercase(), domain(name)?))
 }
 
 fn bounce_address(local: &str) -> bool {
@@ -136,7 +136,7 @@ pub fn admit<'a>(invite: &Invite<'a>, policy: &Policy<'_>) -> Result<Admission<'
         bounced.insert(mailbox(address).ok_or(InvalidPolicy)?);
     }
     let owner = mailbox(invite.verified_organizer).ok_or(InvalidOrganizer)?;
-    if !internal.contains(&owner.1) || bounce_address(owner.0) || bounced.contains(&owner) {
+    if !internal.contains(&owner.1) || bounce_address(&owner.0) || bounced.contains(&owner) {
         return Err(InvalidOrganizer);
     }
     if invite.attendees.len() > MAX_RAW_ATTENDEES {
@@ -156,11 +156,7 @@ pub fn admit<'a>(invite: &Invite<'a>, policy: &Policy<'_>) -> Result<Admission<'
     let mut external = 0usize;
     for &address in invite.attendees {
         let key = mailbox(address).ok_or(InvalidAttendee)?;
-        // iMIP compares the organizer case-insensitively, including the local part.
-        if address.eq_ignore_ascii_case(invite.verified_organizer)
-            || bounce_address(key.0)
-            || bounced.contains(&key)
-        {
+        if key == owner || bounce_address(&key.0) || bounced.contains(&key) {
             return Err(DeliveryLoop);
         }
         if seen.contains(&key) {
@@ -215,19 +211,25 @@ mod tests {
     }
 
     #[test]
-    fn counts_distinct_mailboxes_and_preserves_order_and_local_case() {
+    fn counts_distinct_mailboxes_and_preserves_order_and_first_spelling() {
         let request = Invite {
             external_acknowledged: true,
-            ..invite(&[GUEST, LOCAL, "Guest+tag@OUTSIDE.test", "member@TEAM.test"])
+            ..invite(&[GUEST, LOCAL, "guest+tag@OUTSIDE.test", "Member@TEAM.test"])
         };
         let result = admit(&request, &policy()).unwrap();
         assert_eq!(result.recipients(), &[GUEST, LOCAL]);
         assert_eq!(result.external_count(), 1);
+    }
 
-        let distinct = [LOCAL, "Member@team.test"];
-        let result = admit(&invite(&distinct), &policy()).unwrap();
-        assert_eq!(result.recipients(), distinct);
-        assert_eq!(result.external_count(), 0);
+    #[test]
+    fn local_case_variants_share_one_external_delivery() {
+        let request = Invite {
+            external_acknowledged: true,
+            ..invite(&["victim@outside.test", "Victim@outside.test"])
+        };
+        let result = admit(&request, &policy()).unwrap();
+        assert_eq!(result.recipients(), &["victim@outside.test"]);
+        assert_eq!(result.external_count(), 1);
     }
 
     #[test]
@@ -255,7 +257,7 @@ mod tests {
             ..invite(&[LOCAL, "a@team.test", GUEST])
         };
         assert_eq!(admit(&request, &policy()).unwrap_err(), TotalLimit);
-        request.attendees = &[GUEST, "guest+tag@OUTSIDE.test"];
+        request.attendees = &[GUEST, "guest+other@OUTSIDE.test"];
         assert_eq!(admit(&request, &policy()).unwrap_err(), ExternalLimit);
         request.attendees = &[GUEST];
         let internal_only = Policy {
@@ -334,6 +336,7 @@ mod tests {
             "BOUNCE@outside.test",
             "bounces+receipt@outside.test",
             "failed@OUTSIDE.test",
+            "Failed@outside.test",
         ] {
             let attendees = [LOCAL, target];
             let request = Invite {
@@ -343,6 +346,18 @@ mod tests {
             assert_eq!(admit(&request, &policy()).unwrap_err(), DeliveryLoop);
         }
         assert!(admit(&invite(&["bouncehouse@team.test"]), &policy()).is_ok());
+    }
+
+    #[test]
+    fn mixed_case_bounce_record_blocks_the_organizer() {
+        let tenant = Policy {
+            bounced: &["Owner@TEAM.test"],
+            ..policy()
+        };
+        assert_eq!(
+            admit(&invite(&[LOCAL]), &tenant).unwrap_err(),
+            InvalidOrganizer
+        );
     }
 
     #[test]
