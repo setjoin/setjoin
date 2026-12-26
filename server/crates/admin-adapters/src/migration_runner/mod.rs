@@ -20,6 +20,7 @@ use tokio::sync::watch;
 mod auxiliary;
 pub mod delta_checkpoint;
 pub mod ews;
+pub mod ews_batch_plan;
 mod ews_xml;
 mod folder_i18n;
 pub mod imap;
