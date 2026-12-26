@@ -7,6 +7,7 @@
 pub mod ad;
 pub mod ad_diff_planner;
 pub mod ad_uac_sync_guard;
+pub mod group_nesting_cycle_guard;
 pub mod ldap;
 pub mod observers;
 pub mod opath_filter;
