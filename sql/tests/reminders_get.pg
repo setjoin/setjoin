@@ -8,7 +8,7 @@
 -- read is scoped by r.mailbox_id = p_mailbox_id (the mailbox id). The foreign-row
 -- test proves another mailbox's reminders never leak.
 BEGIN;
-SELECT plan(18);
+SELECT plan(21);
 
 CREATE TEMP TABLE _rg AS
   SELECT mk_account('rgA') AS mbA, mk_account('rgB') AS mbB;
@@ -84,6 +84,26 @@ SELECT is((SELECT count(*) FROM pg_class WHERE relrowsecurity AND relforcerowsec
 SELECT ok(has_table_privilege('setjoin_app','scheduled_actions','INSERT')
   AND has_table_privilege('setjoin_app','scheduled_actions','DELETE')
   AND has_table_privilege('setjoin_app','reminders','UPDATE'), 'request grants remain present');
+
+-- Repeat the migration ACL assertions after the reducer and privilege reloads.
+SELECT ok(NOT has_schema_privilege('setjoin_worker','public','CREATE'),
+  'temporary schema grant was withdrawn');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_proc p WHERE p.oid IN (
+    'public.scan_due_reminders()'::regprocedure,
+    'public.scheduled_action_remind(public.scheduled_actions)'::regprocedure,
+    'public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure)
+  AND has_function_privilege('setjoin_worker',p.oid,'EXECUTE')
+  AND NOT has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+  AND NOT EXISTS (SELECT FROM aclexplode(COALESCE(p.proacl,acldefault('f',p.proowner)))
+                  WHERE grantee=0 AND privilege_type='EXECUTE')),
+  3::bigint, 'only the worker runtime may scan or dispatch');
+SELECT is((SELECT count(*) FROM pg_catalog.pg_proc p WHERE p.oid IN (
+    'public.task_assignee_set_status(bigint,bigint,text)'::regprocedure,
+    'public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure)
+  AND p.prosecdef AND p.proowner='setjoin_worker'::regrole
+  AND p.proconfig=ARRAY['search_path=pg_catalog, public']
+  AND has_function_privilege('setjoin_app',p.oid,'EXECUTE')=(p.proname='task_assignee_set_status')),
+  2::bigint, 'definers retain worker ownership, pinned paths and distinct caller grants');
 
 -- Capture the partition access path for PG17 review. EXPLAIN on the
 -- outer PL/pgSQL call alone would hide this join.

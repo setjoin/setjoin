@@ -10,16 +10,16 @@ BEGIN
     FOR v_rec IN
         SELECT 'event' AS source_type, e.id AS source_id, c.mailbox_id,
                alarm->>'trigger' AS trigger_at, NULL::TIMESTAMPTZ AS fire_at
-        FROM calendar_events e JOIN calendars c ON c.id = e.calendar_id
+        FROM public.calendar_events e JOIN public.calendars c ON c.id = e.calendar_id
         CROSS JOIN LATERAL jsonb_array_elements(e.valarm) alarm
         WHERE e.status <> 'cancelled' AND e.valarm IS NOT NULL
         UNION ALL
         SELECT 'task', t.id, t.mailbox_id, NULL, t.reminder_at
-        FROM tasks t
+        FROM public.tasks t
         WHERE t.reminder_at <= now() AND t.status NOT IN ('completed','cancelled')
         UNION ALL
         SELECT 'flag', m.id, m.mailbox_id, NULL, m.flag_reminder_at
-        FROM messages m
+        FROM public.messages m
         WHERE m.is_flagged AND NOT m.is_deleted AND m.flag_reminder_at <= now()
     LOOP
         BEGIN
@@ -29,14 +29,14 @@ BEGIN
         END;
         IF v_fire IS NULL OR NOT isfinite(v_fire) OR v_fire > now() THEN CONTINUE; END IF;
         IF EXISTS (
-            SELECT 1 FROM reminders r
+            SELECT 1 FROM public.reminders r
             WHERE r.mailbox_id = v_rec.mailbox_id AND r.source_type = v_rec.source_type
               AND r.source_id = v_rec.source_id AND r.fire_at = v_fire
         ) THEN CONTINUE; END IF;
 
         -- A pre-upgrade queue entry can still be awaiting dispatch without a key.
         IF EXISTS (
-            SELECT 1 FROM scheduled_actions a
+            SELECT 1 FROM public.scheduled_actions a
             WHERE a.mailbox_id = v_rec.mailbox_id AND a.action_kind = 'remind'
               AND a.dedup_key IS NULL AND a.status IN ('pending','enqueued','processing')
               AND a.fire_at = v_fire AND a.payload @> jsonb_build_object(
@@ -51,3 +51,6 @@ BEGIN
     END LOOP;
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.scan_due_reminders() FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.scan_due_reminders() TO setjoin_worker;

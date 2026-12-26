@@ -1,6 +1,6 @@
 -- Cancellation cannot remove a processing action. Lock mailbox, source,
 -- then ledger on both initial delivery and wakeup.
-CREATE OR REPLACE FUNCTION scheduled_action_remind(p_action scheduled_actions)
+CREATE OR REPLACE FUNCTION scheduled_action_remind(p_action public.scheduled_actions)
 RETURNS JSONB AS $$
 DECLARE
     v_mailbox_id BIGINT := p_action.mailbox_id;
@@ -64,3 +64,6 @@ BEGIN
     RETURN jsonb_build_object('status', 'ok', 'note', 'fired');
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.scheduled_action_remind(public.scheduled_actions) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.scheduled_action_remind(public.scheduled_actions) TO setjoin_worker;

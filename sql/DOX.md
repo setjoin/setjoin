@@ -424,7 +424,18 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 ### Mail tasks and reminders (V020)
 
 Apply [V020](dbschema/V020__a08_mail_task_reminders_and_ref_separation.sql) after V019 with the direct DDL owner.
-The transaction scrubs stored flag subjects under worker ownership. The mailbox-scoped
+V020 takes the operator lock (21322, 21840) before the secondary lock (21322, 21845).
+Only the isolated owner may upgrade populated catalogs. Other direct logins
+must own empty users and mailboxes tables and see all their rows. The worker
+must start and finish without CREATE on public. The transaction scrubs stored
+flag subjects under worker ownership.
+
+The [role provisioner](../scripts/provision-roles.sql) keeps reminder scans,
+reminder dispatch and mail-work dispatch worker-only after every reload.
+The two permanent definers use worker ownership, explicit public relations
+and a pinned search path. The assignee status writer also admits setjoin_app
+with the authenticated user check. [Role assertions](tests/reminders_get.pg)
+cover the final grants. The mailbox-scoped
 partial unique index covers new message-derived task creations. The original SHA-256
 key survives detachment and hard deletion but never appears in a task response.
 [Task reducers](reducers/jmap_task.sql) check live mail access and both parts of

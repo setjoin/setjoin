@@ -28,7 +28,7 @@ CREATE OR REPLACE FUNCTION bump_reminder_state(
 DECLARE
     v_state BIGINT;
 BEGIN
-    UPDATE mailboxes SET jmap_reminder_state = jmap_reminder_state + 1
+    UPDATE public.mailboxes SET jmap_reminder_state = jmap_reminder_state + 1
     WHERE id = p_mailbox_id
     RETURNING jmap_reminder_state INTO v_state;
 
@@ -67,7 +67,7 @@ BEGIN
       AND source_id = p_source_id AND dismissed_at IS NULL;
     IF FOUND THEN PERFORM bump_reminder_state(p_mailbox_id); END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 -- reminder_dismiss: mark a single reminder dismissed (owner-scoped, R3).
 CREATE OR REPLACE FUNCTION reminder_dismiss(

@@ -243,7 +243,7 @@ CREATE OR REPLACE FUNCTION task_message_key(
   p_mailbox_id BIGINT, p_message_id BIGINT, p_received_at TIMESTAMPTZ
 ) RETURNS TEXT AS $$
 BEGIN
-  PERFORM 1 FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+  PERFORM 1 FROM public.messages m JOIN public.mailboxes mb ON mb.id = m.mailbox_id
   WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id
     AND m.received_at = p_received_at AND NOT m.is_deleted
     AND check_user_app_entitlement(mb.user_id, 'mail') FOR SHARE OF m;
@@ -262,19 +262,19 @@ DECLARE
   v_received_at TIMESTAMPTZ;
 BEGIN
   SELECT t.linked_message_id, t.linked_message_received_at INTO v_message_id, v_received_at
-  FROM tasks t JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.user_id = p_actor_id
+  FROM public.tasks t JOIN public.mailboxes mb ON mb.id = t.mailbox_id AND mb.user_id = p_actor_id
   WHERE t.id = p_task_id AND t.mailbox_id = p_mailbox_id
     AND t.status IN ('completed','cancelled');
   IF v_message_id IS NULL OR NOT check_user_app_entitlement(p_actor_id, 'mail') THEN RETURN; END IF;
 
-  PERFORM 1 FROM messages WHERE id = v_message_id AND received_at = v_received_at
+  PERFORM 1 FROM public.messages WHERE id = v_message_id AND received_at = v_received_at
     AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
   IF NOT FOUND THEN RETURN; END IF;
-  UPDATE messages SET is_flagged = FALSE, flag_due_at = NULL, flag_reminder_at = NULL
+  UPDATE public.messages SET is_flagged = FALSE, flag_due_at = NULL, flag_reminder_at = NULL
   WHERE id = v_message_id AND received_at = v_received_at AND mailbox_id = p_mailbox_id
     AND NOT is_deleted AND (is_flagged OR flag_due_at IS NOT NULL OR flag_reminder_at IS NOT NULL)
     AND NOT EXISTS (
-      SELECT 1 FROM tasks WHERE mailbox_id = p_mailbox_id AND linked_message_id = v_message_id
+      SELECT 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id AND linked_message_id = v_message_id
         AND linked_message_received_at = v_received_at AND status NOT IN ('completed','cancelled')
     );
   IF FOUND THEN
@@ -282,7 +282,7 @@ BEGIN
     PERFORM notify_state_change(p_mailbox_id, NULL, v_message_id, 'updated');
   END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_create(
   p_mailbox_id BIGINT,
@@ -306,7 +306,7 @@ DECLARE
 BEGIN
   v_old_state := entity_state(p_mailbox_id, 'Task');
 
-  SELECT user_id INTO v_owner_user_id FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT user_id INTO v_owner_user_id FROM public.mailboxes WHERE id = p_mailbox_id;
 
   -- Canonical lock order: users (sorted) -> mailboxes (sorted, incl. assignees' primary mailboxes) -> tasks.
   SELECT array_agg(DISTINCT u_id ORDER BY u_id) INTO v_user_ids
@@ -321,7 +321,7 @@ BEGIN
   ) u;
 
   IF v_user_ids IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
   END IF;
 
   SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
@@ -329,13 +329,13 @@ BEGIN
     SELECT p_mailbox_id AS mb_id
     UNION
     SELECT mb.id AS mb_id
-      FROM mailboxes mb
+      FROM public.mailboxes mb
      WHERE v_user_ids IS NOT NULL
        AND mb.user_id = ANY(v_user_ids)
        AND mb.is_primary
   ) m;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
 
   FOR v_client_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
   LOOP
@@ -367,7 +367,7 @@ BEGIN
           CONTINUE;
         END IF;
       END IF;
-      INSERT INTO tasks (
+      INSERT INTO public.tasks (
         mailbox_id, parent_id, title, description, status, priority,
         start_at, due_at, reminder_at, assignee_user_id,
         source_dedup_key, linked_message_id, linked_message_received_at, linked_event_id,
@@ -376,7 +376,7 @@ BEGIN
         p_mailbox_id,
         -- Reference ids come from client JSON; null any that don't belong to this
         -- mailbox so a task can't carry a dangling cross-tenant parent/link.
-        (SELECT id FROM tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
+        (SELECT id FROM public.tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
         COALESCE(v_obj->>'title', 'Untitled Task'),
         v_obj->>'description',
         COALESCE(v_obj->>'status', 'needs-action'),
@@ -387,20 +387,20 @@ BEGIN
         v_assignee_id,
         v_key, (v_obj->>'linkedMessageId')::BIGINT,
         (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ,
-        (SELECT ce.id FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id
+        (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
           WHERE ce.id = (v_obj->>'linkedEventId')::BIGINT AND c.mailbox_id = p_mailbox_id),
         COALESCE(array(SELECT jsonb_array_elements_text(v_obj->'categories')), '{}'),
         v_obj->>'recurrenceRule',
         -- QoL #20: a brand-new task lands at the END of the manual order. A client
         -- sortOrder is honoured if sent, else MAX+1 for this mailbox.
         COALESCE((v_obj->>'sortOrder')::DOUBLE PRECISION,
-                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)),
+                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)),
         -- QoL #21: validate + assign item ids (defaults to '[]' when absent).
         task_checklist_normalize(v_obj->'checklist'),
         -- The Task/changes token is MAX(tasks.jmap_state). A literal 1 would not
         -- advance the cursor when the mailbox already has tasks past state 1, so a
         -- state-polling client would miss the create. Stamp MAX+1 (monotonic).
-        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)
+        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)
       )
       RETURNING id INTO v_id;
 
@@ -442,7 +442,7 @@ BEGIN
     'notCreated', v_notCreated
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_update(
   p_mailbox_id BIGINT,

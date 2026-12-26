@@ -57,7 +57,7 @@ $$ LANGUAGE plpgsql;
 -- spawn here (ponytail: the spawn belongs to the owner/list edit paths — an
 -- assignee completing a recurring personal task pings the owner, who owns
 -- the series; add assignee-side spawning if a future request asks for it).
-CREATE OR REPLACE FUNCTION task_assignee_set_status(
+CREATE OR REPLACE FUNCTION public.task_assignee_set_status(
   p_user_id BIGINT,
   p_task_id BIGINT,
   p_status  TEXT

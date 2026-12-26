@@ -69,20 +69,20 @@ BEGIN
     -- lock. Let its live-source check retire claimed reminders instead.
     IF p_kind = 'remind' THEN
         WITH candidates AS (
-            SELECT id FROM scheduled_actions
+            SELECT id FROM public.scheduled_actions
             WHERE mailbox_id = p_mailbox_id AND action_kind = 'remind'
               AND status IN ('pending', 'enqueued')
               AND payload @> COALESCE(p_payload_match, '{}'::JSONB)
             FOR UPDATE SKIP LOCKED
         )
-        DELETE FROM scheduled_actions a USING candidates c
+        DELETE FROM public.scheduled_actions a USING candidates c
         WHERE a.id = c.id AND a.mailbox_id = p_mailbox_id;
         GET DIAGNOSTICS v_count = ROW_COUNT;
         RETURN v_count;
     END IF;
 
     WITH del AS (
-        DELETE FROM scheduled_actions
+        DELETE FROM public.scheduled_actions
         WHERE mailbox_id = p_mailbox_id
           AND action_kind = p_kind
           AND status IN ('pending', 'enqueued')

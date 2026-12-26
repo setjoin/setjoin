@@ -10,7 +10,8 @@ BEGIN
        NOT BETWEEN 1 AND 5000 THEN
         PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
     END IF;
-    IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21845) THEN
+    IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21840)
+       OR NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21845) THEN
         RAISE EXCEPTION 'V020 operator lock unavailable';
     END IF;
     LOCK TABLE public.schema_migrations IN SHARE ROW EXCLUSIVE MODE;
@@ -22,11 +23,35 @@ BEGIN
            WHERE oid = 'public.schema_migrations'::regclass AND relkind = 'r' AND relowner = v_owner) THEN
         RAISE EXCEPTION 'V020 requires the owned standard V019 prefix';
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_app')
-       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker')
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_app'
+                   AND NOT (rolsuper OR rolbypassrls OR rolcreaterole))
+       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker'
+                      AND rolbypassrls AND NOT rolsuper)
+       OR NOT pg_catalog.pg_has_role(current_user, 'setjoin_worker', 'USAGE')
+       OR pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_worker', 'MEMBER')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_owner', 'MEMBER') THEN
         RAISE EXCEPTION 'V020 isolated runtime roles required';
+    END IF;
+    IF current_user <> 'setjoin_owner' THEN
+        IF (SELECT count(*) FROM pg_catalog.pg_class
+            WHERE oid IN ('public.users'::regclass, 'public.mailboxes'::regclass)
+              AND relkind IN ('r', 'p') AND relowner = v_owner) <> 2 THEN
+            RAISE EXCEPTION 'V020 fresh owned catalog required';
+        END IF;
+        IF pg_catalog.row_security_active('public.users'::regclass)
+           OR pg_catalog.row_security_active('public.mailboxes'::regclass) THEN
+            RAISE EXCEPTION 'V020 unrestricted bootstrap visibility required';
+        END IF;
+        IF EXISTS (SELECT 1 FROM public.users) OR EXISTS (SELECT 1 FROM public.mailboxes) THEN
+            RAISE EXCEPTION 'V020 empty bootstrap required';
+        END IF;
+    ELSE
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                        WHERE oid = v_owner AND rolcanlogin
+                          AND NOT (rolsuper OR rolbypassrls OR rolcreatedb)) THEN
+            RAISE EXCEPTION 'V020 isolated migration owner required';
+        END IF;
     END IF;
 END;
 $preflight$;
@@ -35,23 +60,17 @@ ALTER TABLE public.tasks ADD COLUMN IF NOT EXISTS source_dedup_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_mailbox_source_dedup_uidx
     ON public.tasks (mailbox_id, source_dedup_key) WHERE source_dedup_key IS NOT NULL;
 
--- Preserve any pre-existing schema grant during the worker ownership transfers.
-DO $grant$
-BEGIN
-    PERFORM set_config('setjoin.v020_revoke_create', 'no', true);
-    IF NOT has_schema_privilege('setjoin_worker', 'public', 'CREATE') THEN
-        GRANT CREATE ON SCHEMA public TO setjoin_worker;
-        PERFORM set_config('setjoin.v020_revoke_create', 'yes', true);
-    END IF;
-END;
-$grant$;
+-- Preflight rules out a pre-existing grant. Revoke before checking the final ACLs.
+GRANT CREATE ON SCHEMA public TO setjoin_worker;
 
 -- The DDL owner is subject to FORCE RLS. This transaction-private worker
 -- function scrubs historical flag projections in bounded batches.
 CREATE OR REPLACE FUNCTION public.a08_scrub_flag_titles()
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
 BEGIN
-    IF row_security_active('public.reminders') OR row_security_active('public.scheduled_actions') THEN
+    IF current_user <> 'setjoin_worker'
+       OR pg_catalog.row_security_active('public.reminders'::regclass)
+       OR pg_catalog.row_security_active('public.scheduled_actions'::regclass) THEN
         RAISE EXCEPTION 'V020 requires cross-mailbox scrub authority';
     END IF;
     LOOP
@@ -78,7 +97,7 @@ BEGIN
 END;
 $$;
 SELECT public.apply_worker_ownership('public.a08_scrub_flag_titles()'::regprocedure);
-REVOKE EXECUTE ON FUNCTION public.a08_scrub_flag_titles() FROM setjoin_app;
+REVOKE ALL ON FUNCTION public.a08_scrub_flag_titles() FROM PUBLIC, setjoin_app;
 SELECT public.a08_scrub_flag_titles();
 DROP FUNCTION public.a08_scrub_flag_titles();
 
@@ -145,20 +164,20 @@ BEGIN
     -- lock. Let its live-source check retire claimed reminders instead.
     IF p_kind = 'remind' THEN
         WITH candidates AS (
-            SELECT id FROM scheduled_actions
+            SELECT id FROM public.scheduled_actions
             WHERE mailbox_id = p_mailbox_id AND action_kind = 'remind'
               AND status IN ('pending', 'enqueued')
               AND payload @> COALESCE(p_payload_match, '{}'::JSONB)
             FOR UPDATE SKIP LOCKED
         )
-        DELETE FROM scheduled_actions a USING candidates c
+        DELETE FROM public.scheduled_actions a USING candidates c
         WHERE a.id = c.id AND a.mailbox_id = p_mailbox_id;
         GET DIAGNOSTICS v_count = ROW_COUNT;
         RETURN v_count;
     END IF;
 
     WITH del AS (
-        DELETE FROM scheduled_actions
+        DELETE FROM public.scheduled_actions
         WHERE mailbox_id = p_mailbox_id
           AND action_kind = p_kind
           AND status IN ('pending', 'enqueued')
@@ -179,7 +198,7 @@ CREATE OR REPLACE FUNCTION bump_reminder_state(
 DECLARE
     v_state BIGINT;
 BEGIN
-    UPDATE mailboxes SET jmap_reminder_state = jmap_reminder_state + 1
+    UPDATE public.mailboxes SET jmap_reminder_state = jmap_reminder_state + 1
     WHERE id = p_mailbox_id
     RETURNING jmap_reminder_state INTO v_state;
 
@@ -216,7 +235,7 @@ BEGIN
       AND source_id = p_source_id AND dismissed_at IS NULL;
     IF FOUND THEN PERFORM bump_reminder_state(p_mailbox_id); END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 CREATE OR REPLACE FUNCTION reminder_dismiss(
     p_mailbox_id  BIGINT,
@@ -370,16 +389,16 @@ BEGIN
     FOR v_rec IN
         SELECT 'event' AS source_type, e.id AS source_id, c.mailbox_id,
                alarm->>'trigger' AS trigger_at, NULL::TIMESTAMPTZ AS fire_at
-        FROM calendar_events e JOIN calendars c ON c.id = e.calendar_id
+        FROM public.calendar_events e JOIN public.calendars c ON c.id = e.calendar_id
         CROSS JOIN LATERAL jsonb_array_elements(e.valarm) alarm
         WHERE e.status <> 'cancelled' AND e.valarm IS NOT NULL
         UNION ALL
         SELECT 'task', t.id, t.mailbox_id, NULL, t.reminder_at
-        FROM tasks t
+        FROM public.tasks t
         WHERE t.reminder_at <= now() AND t.status NOT IN ('completed','cancelled')
         UNION ALL
         SELECT 'flag', m.id, m.mailbox_id, NULL, m.flag_reminder_at
-        FROM messages m
+        FROM public.messages m
         WHERE m.is_flagged AND NOT m.is_deleted AND m.flag_reminder_at <= now()
     LOOP
         BEGIN
@@ -389,14 +408,14 @@ BEGIN
         END;
         IF v_fire IS NULL OR NOT isfinite(v_fire) OR v_fire > now() THEN CONTINUE; END IF;
         IF EXISTS (
-            SELECT 1 FROM reminders r
+            SELECT 1 FROM public.reminders r
             WHERE r.mailbox_id = v_rec.mailbox_id AND r.source_type = v_rec.source_type
               AND r.source_id = v_rec.source_id AND r.fire_at = v_fire
         ) THEN CONTINUE; END IF;
 
         -- A pre-upgrade queue entry can still be awaiting dispatch without a key.
         IF EXISTS (
-            SELECT 1 FROM scheduled_actions a
+            SELECT 1 FROM public.scheduled_actions a
             WHERE a.mailbox_id = v_rec.mailbox_id AND a.action_kind = 'remind'
               AND a.dedup_key IS NULL AND a.status IN ('pending','enqueued','processing')
               AND a.fire_at = v_fire AND a.payload @> jsonb_build_object(
@@ -413,7 +432,7 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- sql/reducers/scheduled_action_remind.sql
-CREATE OR REPLACE FUNCTION scheduled_action_remind(p_action scheduled_actions)
+CREATE OR REPLACE FUNCTION scheduled_action_remind(p_action public.scheduled_actions)
 RETURNS JSONB AS $$
 DECLARE
     v_mailbox_id BIGINT := p_action.mailbox_id;
@@ -605,7 +624,7 @@ CREATE OR REPLACE FUNCTION task_message_key(
   p_mailbox_id BIGINT, p_message_id BIGINT, p_received_at TIMESTAMPTZ
 ) RETURNS TEXT AS $$
 BEGIN
-  PERFORM 1 FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+  PERFORM 1 FROM public.messages m JOIN public.mailboxes mb ON mb.id = m.mailbox_id
   WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id
     AND m.received_at = p_received_at AND NOT m.is_deleted
     AND check_user_app_entitlement(mb.user_id, 'mail') FOR SHARE OF m;
@@ -623,19 +642,19 @@ DECLARE
   v_received_at TIMESTAMPTZ;
 BEGIN
   SELECT t.linked_message_id, t.linked_message_received_at INTO v_message_id, v_received_at
-  FROM tasks t JOIN mailboxes mb ON mb.id = t.mailbox_id AND mb.user_id = p_actor_id
+  FROM public.tasks t JOIN public.mailboxes mb ON mb.id = t.mailbox_id AND mb.user_id = p_actor_id
   WHERE t.id = p_task_id AND t.mailbox_id = p_mailbox_id
     AND t.status IN ('completed','cancelled');
   IF v_message_id IS NULL OR NOT check_user_app_entitlement(p_actor_id, 'mail') THEN RETURN; END IF;
 
-  PERFORM 1 FROM messages WHERE id = v_message_id AND received_at = v_received_at
+  PERFORM 1 FROM public.messages WHERE id = v_message_id AND received_at = v_received_at
     AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
   IF NOT FOUND THEN RETURN; END IF;
-  UPDATE messages SET is_flagged = FALSE, flag_due_at = NULL, flag_reminder_at = NULL
+  UPDATE public.messages SET is_flagged = FALSE, flag_due_at = NULL, flag_reminder_at = NULL
   WHERE id = v_message_id AND received_at = v_received_at AND mailbox_id = p_mailbox_id
     AND NOT is_deleted AND (is_flagged OR flag_due_at IS NOT NULL OR flag_reminder_at IS NOT NULL)
     AND NOT EXISTS (
-      SELECT 1 FROM tasks WHERE mailbox_id = p_mailbox_id AND linked_message_id = v_message_id
+      SELECT 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id AND linked_message_id = v_message_id
         AND linked_message_received_at = v_received_at AND status NOT IN ('completed','cancelled')
     );
   IF FOUND THEN
@@ -643,7 +662,7 @@ BEGIN
     PERFORM notify_state_change(p_mailbox_id, NULL, v_message_id, 'updated');
   END IF;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_create(
   p_mailbox_id BIGINT,
@@ -667,7 +686,7 @@ DECLARE
 BEGIN
   v_old_state := entity_state(p_mailbox_id, 'Task');
 
-  SELECT user_id INTO v_owner_user_id FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT user_id INTO v_owner_user_id FROM public.mailboxes WHERE id = p_mailbox_id;
 
   -- Canonical lock order: users (sorted) -> mailboxes (sorted, incl. assignees' primary mailboxes) -> tasks.
   SELECT array_agg(DISTINCT u_id ORDER BY u_id) INTO v_user_ids
@@ -682,7 +701,7 @@ BEGIN
   ) u;
 
   IF v_user_ids IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
   END IF;
 
   SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
@@ -690,13 +709,13 @@ BEGIN
     SELECT p_mailbox_id AS mb_id
     UNION
     SELECT mb.id AS mb_id
-      FROM mailboxes mb
+      FROM public.mailboxes mb
      WHERE v_user_ids IS NOT NULL
        AND mb.user_id = ANY(v_user_ids)
        AND mb.is_primary
   ) m;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
 
   FOR v_client_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
   LOOP
@@ -728,7 +747,7 @@ BEGIN
           CONTINUE;
         END IF;
       END IF;
-      INSERT INTO tasks (
+      INSERT INTO public.tasks (
         mailbox_id, parent_id, title, description, status, priority,
         start_at, due_at, reminder_at, assignee_user_id,
         source_dedup_key, linked_message_id, linked_message_received_at, linked_event_id,
@@ -737,7 +756,7 @@ BEGIN
         p_mailbox_id,
         -- Reference ids come from client JSON; null any that don't belong to this
         -- mailbox so a task can't carry a dangling cross-tenant parent/link.
-        (SELECT id FROM tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
+        (SELECT id FROM public.tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
         COALESCE(v_obj->>'title', 'Untitled Task'),
         v_obj->>'description',
         COALESCE(v_obj->>'status', 'needs-action'),
@@ -748,20 +767,20 @@ BEGIN
         v_assignee_id,
         v_key, (v_obj->>'linkedMessageId')::BIGINT,
         (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ,
-        (SELECT ce.id FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id
+        (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
           WHERE ce.id = (v_obj->>'linkedEventId')::BIGINT AND c.mailbox_id = p_mailbox_id),
         COALESCE(array(SELECT jsonb_array_elements_text(v_obj->'categories')), '{}'),
         v_obj->>'recurrenceRule',
         -- QoL #20: a brand-new task lands at the END of the manual order. A client
         -- sortOrder is honoured if sent, else MAX+1 for this mailbox.
         COALESCE((v_obj->>'sortOrder')::DOUBLE PRECISION,
-                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)),
+                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)),
         -- QoL #21: validate + assign item ids (defaults to '[]' when absent).
         task_checklist_normalize(v_obj->'checklist'),
         -- The Task/changes token is MAX(tasks.jmap_state). A literal 1 would not
         -- advance the cursor when the mailbox already has tasks past state 1, so a
         -- state-polling client would miss the create. Stamp MAX+1 (monotonic).
-        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)
+        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)
       )
       RETURNING id INTO v_id;
 
@@ -803,7 +822,7 @@ BEGIN
     'notCreated', v_notCreated
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_update(
   p_mailbox_id BIGINT,
@@ -1648,7 +1667,7 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE OR REPLACE FUNCTION task_assignee_set_status(
+CREATE OR REPLACE FUNCTION public.task_assignee_set_status(
   p_user_id BIGINT,
   p_task_id BIGINT,
   p_status  TEXT
@@ -2235,74 +2254,74 @@ END;
 $$ LANGUAGE plpgsql;
 
 -- sql/reducers/mail_work_outbox_dispatch_internal.sql
-CREATE OR REPLACE FUNCTION mail_work_outbox_dispatch_internal(p_outbox_id bigint)
+CREATE OR REPLACE FUNCTION public.mail_work_outbox_dispatch_internal(p_outbox_id bigint)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path=pg_catalog,public AS $$
-DECLARE v_out mail_work_outbox%ROWTYPE; v_event mail_thread_work_events%ROWTYPE;
+SET search_path = pg_catalog, public AS $$
+DECLARE v_out public.mail_work_outbox%ROWTYPE; v_event public.mail_thread_work_events%ROWTYPE;
   v_actor bigint; v_target bigint; v_result_id bigint; v_actor_mailbox bigint;
   v_subject text; v_task jsonb; v_sent jsonb; v_receipt jsonb; v_complete_event uuid:=gen_random_uuid();
-  v_work mail_thread_work%ROWTYPE;
+  v_work public.mail_thread_work%ROWTYPE;
 BEGIN
-  SELECT * INTO v_out FROM mail_work_outbox WHERE id=p_outbox_id AND state='claimed' FOR UPDATE;
+  SELECT * INTO v_out FROM public.mail_work_outbox WHERE id=p_outbox_id AND state='claimed' FOR UPDATE;
   IF NOT FOUND OR v_out.consumer_kind NOT IN ('task','chat','drive') THEN
     RAISE EXCEPTION 'mail-work internal action claim is unavailable' USING ERRCODE='BZ304';
   END IF;
-  SELECT receipt INTO v_receipt FROM mail_work_consumer_effects WHERE outbox_id=p_outbox_id;
+  SELECT receipt INTO v_receipt FROM public.mail_work_consumer_effects WHERE outbox_id=p_outbox_id;
   IF FOUND THEN RETURN v_receipt||'{"replayed":true}'::jsonb; END IF;
-  SELECT * INTO v_event FROM mail_thread_work_events WHERE id=v_out.event_id FOR SHARE;
+  SELECT * INTO v_event FROM public.mail_thread_work_events WHERE id=v_out.event_id FOR SHARE;
   v_actor:=NULLIF(v_out.payload->>'actorUserId','')::bigint;
   v_target:=NULLIF(v_out.payload->>'targetId','')::bigint;
-  IF v_event.id IS NULL OR v_actor IS NULL OR NOT mail_work_can_collaborate(v_event.mailbox_id,v_actor) THEN
+  IF v_event.id IS NULL OR v_actor IS NULL OR NOT public.mail_work_can_collaborate(v_event.mailbox_id,v_actor) THEN
     RAISE EXCEPTION 'mail-work internal action authority is unavailable' USING ERRCODE='BZ005';
   END IF;
-  SELECT * INTO v_work FROM mail_thread_work
+  SELECT * INTO v_work FROM public.mail_thread_work
     WHERE mailbox_id=v_event.mailbox_id AND thread_id=v_event.thread_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'mail-work thread is unavailable' USING ERRCODE='BZ006'; END IF;
 
   IF v_out.consumer_kind='task' THEN
-    SELECT id INTO v_actor_mailbox FROM mailboxes
+    SELECT id INTO v_actor_mailbox FROM public.mailboxes
       WHERE user_id=v_actor AND is_primary AND enabled ORDER BY id LIMIT 1;
     SELECT COALESCE(NULLIF(subject,''),'Shared mailbox conversation') INTO v_subject
-      FROM messages WHERE mailbox_id=v_event.mailbox_id AND thread_id=v_event.thread_id
+      FROM public.messages WHERE mailbox_id=v_event.mailbox_id AND thread_id=v_event.thread_id
         AND NOT is_deleted ORDER BY received_at DESC,id DESC LIMIT 1;
     IF v_actor_mailbox IS NULL OR v_subject IS NULL THEN
       RAISE EXCEPTION 'task source is unavailable' USING ERRCODE='BZ005';
     END IF;
-    v_task:=jmap_task_set_create(v_actor_mailbox,jsonb_build_object('mailwork',jsonb_build_object(
+    v_task:=public.jmap_task_set_create(v_actor_mailbox,jsonb_build_object('mailwork',jsonb_build_object(
       -- User-requested title snapshot. Only mail_work_action_links stores the reference.
       'title',v_subject,
       'categories',jsonb_build_array('shared-mail'))));
     v_result_id:=NULLIF(v_task#>>'{created,mailwork,id}','')::bigint;
     IF v_result_id IS NULL THEN RAISE EXCEPTION 'task creation failed' USING ERRCODE='BZ304'; END IF;
   ELSIF v_out.consumer_kind='chat' THEN
-    v_sent:=chat_message_send(v_actor,v_target,
+    v_sent:=public.chat_message_send(v_actor,v_target,
       'Shared mailbox work: /inbox?accountId='||v_event.mailbox_id||'&threadId='||v_event.thread_id);
     v_result_id:=NULLIF(v_sent->>'messageId','')::bigint;
     IF v_result_id IS NULL THEN RAISE EXCEPTION 'chat post failed' USING ERRCODE='BZ304'; END IF;
   ELSE
-    IF NOT drive_runtime_has_node_capability(v_actor,v_target,'read_metadata')
-       OR NOT EXISTS(SELECT 1 FROM drive_nodes WHERE id=v_target AND deleted_at IS NULL) THEN
+    IF NOT public.drive_runtime_has_node_capability(v_actor,v_target,'read_metadata')
+       OR NOT EXISTS(SELECT 1 FROM public.drive_nodes WHERE id=v_target AND deleted_at IS NULL) THEN
       RAISE EXCEPTION 'Drive target is unavailable' USING ERRCODE='BZ005';
     END IF;
     v_result_id:=v_target;
   END IF;
 
-  INSERT INTO mail_work_action_links(mailbox_id,thread_id,action_kind,target_id,result_id,event_id,created_by)
+  INSERT INTO public.mail_work_action_links(mailbox_id,thread_id,action_kind,target_id,result_id,event_id,created_by)
   VALUES(v_event.mailbox_id,v_event.thread_id,v_out.consumer_kind,v_target,v_result_id,v_event.id,v_actor);
-  UPDATE mail_thread_work SET generation=generation+1,last_activity_at=statement_timestamp(),last_event_id=v_complete_event
+  UPDATE public.mail_thread_work SET generation=generation+1,last_activity_at=statement_timestamp(),last_event_id=v_complete_event
     WHERE mailbox_id=v_event.mailbox_id AND thread_id=v_event.thread_id RETURNING * INTO v_work;
-  INSERT INTO mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,
+  INSERT INTO public.mail_thread_work_events(id,mailbox_id,thread_id,generation,event_type,actor_user_id,
     actor_display_snapshot,before_state,after_state,reason)
   VALUES(v_complete_event,v_event.mailbox_id,v_event.thread_id,v_work.generation,'action_completed',v_actor,
     v_event.actor_display_snapshot,'{}'::jsonb,
     jsonb_build_object('actionKind',v_out.consumer_kind,'targetId',v_target,'resultId',v_result_id),
     'Approved internal action completed');
-  PERFORM notify_mailwork_state(v_event.mailbox_id,'work',v_event.thread_id,'updated');
+  PERFORM public.notify_mailwork_state(v_event.mailbox_id,'work',v_event.thread_id,'updated');
   v_receipt:=jsonb_build_object('outboxId',p_outbox_id::text,'eventId',v_event.id,
     'completionEventId',v_complete_event,'actionKind',v_out.consumer_kind,
     'targetId',CASE WHEN v_target IS NULL THEN NULL ELSE v_target::text END,
     'resultId',v_result_id::text,'outcome','completed','replayed',false);
-  INSERT INTO mail_work_consumer_effects(outbox_id,receipt) VALUES(p_outbox_id,v_receipt);
+  INSERT INTO public.mail_work_consumer_effects(outbox_id,receipt) VALUES(p_outbox_id,v_receipt);
   RETURN v_receipt;
 END $$;
 SELECT public.apply_worker_ownership('public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure);
@@ -2323,16 +2342,16 @@ REVOKE ALL ON FUNCTION public.reminder_dismiss_all(bigint,text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.reminder_dismiss_all(bigint,text[]) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.reminder_snooze(bigint,bigint,timestamptz,text[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.reminder_snooze(bigint,bigint,timestamptz,text[]) TO setjoin_app, setjoin_worker;
-REVOKE ALL ON FUNCTION public.reminders_get(bigint,int,text[]) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.reminders_get(bigint,int,text[]) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.reminders_get(bigint,int4,text[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.reminders_get(bigint,int4,text[]) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.scan_due_reminders() FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.scan_due_reminders() TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.scheduled_action_remind(scheduled_actions) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.scheduled_action_remind(scheduled_actions) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.scheduled_action_remind(public.scheduled_actions) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.scheduled_action_remind(public.scheduled_actions) TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.jmap_task_get(bigint,bigint[]) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.jmap_task_get(bigint,bigint[]) TO setjoin_app, setjoin_worker;
-REVOKE ALL ON FUNCTION public.jmap_task_query(bigint,jsonb,jsonb,int,int) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.jmap_task_query(bigint,jsonb,jsonb,int,int) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.jmap_task_query(bigint,jsonb,jsonb,int4,int4) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_task_query(bigint,jsonb,jsonb,int4,int4) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.task_message_key(bigint,bigint,timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.task_message_key(bigint,bigint,timestamptz) TO setjoin_app, setjoin_worker;
 REVOKE ALL ON FUNCTION public.finish_task_followup(bigint,bigint,bigint) FROM PUBLIC;
@@ -2358,19 +2377,70 @@ GRANT EXECUTE ON FUNCTION public.jmap_email_set_destroy(bigint,bigint[]) TO setj
 REVOKE ALL ON FUNCTION public.mail_work_outbox_dispatch_internal(bigint) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.mail_work_outbox_dispatch_internal(bigint) TO setjoin_worker;
 
+REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+
 DO $postcondition$
 BEGIN
-    IF current_setting('setjoin.v020_revoke_create', true) = 'yes' THEN
-        REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    IF current_user <> session_user
+       OR pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE')
+       OR pg_catalog.to_regprocedure('public.a08_scrub_flag_titles()') IS NOT NULL THEN
+        RAISE EXCEPTION 'V020 temporary worker privileges or scrub routine still present';
     END IF;
-    IF (SELECT count(*) FROM pg_class WHERE oid IN (
+
+    IF (SELECT count(*) FROM pg_catalog.pg_class WHERE oid IN (
         'public.tasks'::regclass, 'public.reminders'::regclass,
         'public.messages'::regclass, 'public.scheduled_actions'::regclass
     ) AND relrowsecurity AND relforcerowsecurity) <> 4
-       OR NOT has_table_privilege('setjoin_app','public.scheduled_actions','INSERT')
-       OR NOT has_table_privilege('setjoin_app','public.scheduled_actions','DELETE')
-       OR NOT has_table_privilege('setjoin_app','public.reminders','UPDATE') THEN
+       OR NOT pg_catalog.has_table_privilege('setjoin_app','public.scheduled_actions','INSERT')
+       OR NOT pg_catalog.has_table_privilege('setjoin_app','public.scheduled_actions','DELETE')
+       OR NOT pg_catalog.has_table_privilege('setjoin_app','public.reminders','UPDATE') THEN
         RAISE EXCEPTION 'V020 missing isolation or request grants';
+    END IF;
+
+    -- Check exact overloads, including effective privileges inherited through roles.
+    -- ACL defaults can grant PUBLIC execution even when proacl is NULL.
+    IF EXISTS (
+        SELECT 1 FROM (VALUES
+            ('public.enqueue_scheduled_action(text,timestamptz,jsonb,bigint,text)'::regprocedure, true, false),
+            ('public.cancel_scheduled_action(bigint,text,jsonb)'::regprocedure, true, false),
+            ('public.bump_reminder_state(bigint,text,jsonb)'::regprocedure, true, false),
+            ('public.reminder_sources(bigint,text[])'::regprocedure, true, false),
+            ('public.cancel_source_reminders(bigint,text,bigint)'::regprocedure, true, false),
+            ('public.reminder_dismiss(bigint,bigint,text[])'::regprocedure, true, false),
+            ('public.reminder_dismiss_all(bigint,text[])'::regprocedure, true, false),
+            ('public.reminder_snooze(bigint,bigint,timestamptz,text[])'::regprocedure, true, false),
+            ('public.reminders_get(bigint,int4,text[])'::regprocedure, true, false),
+            ('public.scan_due_reminders()'::regprocedure, false, false),
+            ('public.scheduled_action_remind(public.scheduled_actions)'::regprocedure, false, false),
+            ('public.jmap_task_get(bigint,bigint[])'::regprocedure, true, false),
+            ('public.jmap_task_query(bigint,jsonb,jsonb,int4,int4)'::regprocedure, true, false),
+            ('public.task_message_key(bigint,bigint,timestamptz)'::regprocedure, true, false),
+            ('public.finish_task_followup(bigint,bigint,bigint)'::regprocedure, true, false),
+            ('public.jmap_task_set_create(bigint,jsonb)'::regprocedure, true, false),
+            ('public.jmap_task_set_update(bigint,jsonb)'::regprocedure, true, false),
+            ('public.jmap_task_set_destroy(bigint,bigint[])'::regprocedure, true, false),
+            ('public.task_list_tasks(bigint,bigint)'::regprocedure, true, false),
+            ('public.task_list_task_set(bigint,bigint,jsonb,jsonb,jsonb)'::regprocedure, true, false),
+            ('public.tasks_assigned_to_me(bigint)'::regprocedure, true, false),
+            ('public.task_assignee_set_status(bigint,bigint,text)'::regprocedure, true, true),
+            ('public.jmap_email_set_update(bigint,jsonb)'::regprocedure, true, false),
+            ('public.jmap_email_set_destroy(bigint,bigint[])'::regprocedure, true, false),
+            ('public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure, false, true)
+        ) AS expected(id, app_execute, is_definer)
+        LEFT JOIN pg_catalog.pg_proc p ON p.oid = expected.id
+        WHERE p.oid IS NULL
+           OR p.prosecdef IS DISTINCT FROM expected.is_definer
+           OR (expected.is_definer AND (
+               p.proowner <> 'setjoin_worker'::regrole
+               OR p.proconfig IS DISTINCT FROM ARRAY['search_path=pg_catalog, public']))
+           OR pg_catalog.has_function_privilege('setjoin_app', p.oid, 'EXECUTE')
+                IS DISTINCT FROM expected.app_execute
+           OR pg_catalog.has_function_privilege('setjoin_worker', p.oid, 'EXECUTE') IS NOT TRUE
+           OR EXISTS (
+               SELECT FROM pg_catalog.aclexplode(COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner)))
+               WHERE grantee = 0 AND privilege_type = 'EXECUTE')
+    ) THEN
+        RAISE EXCEPTION 'V020 reducer execution grants, owner or search path not confirmed';
     END IF;
 END;
 $postcondition$;
