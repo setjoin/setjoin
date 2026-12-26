@@ -2973,6 +2973,26 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP purchase form comparison (T13)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT13.ts)
+stays OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic tests](src/lib/erp/erpCardT13.test.ts) supply a T12 decision,
+the original 24 sample keys, a separate archive receipt for 79 server
+observations and a sample-owner grant for one original purchase entry.
+Pause and rescope retain their destination and block comparison. Both traces
+must match the authorized buyer, company, language, effective view, order and
+revision. The grant expires at the start of its expiry date.
+
+The fixture compares control types, relations, defaults and writability,
+then checks each revision and receipt from ordinary, section and temporary
+lines through date propagation, save, reopen, a quantity edit and undo.
+Temporary keys survive save. The comparator must independently detect a
+wrong relation, a missing warning and a lost reopened line. Archived results
+cannot replace interaction evidence. A synthetic match leaves T13 on hold
+pending authorized live verification. This model runs no server, UI,
+database, Odoo or migration work and provides no purchase editor.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
