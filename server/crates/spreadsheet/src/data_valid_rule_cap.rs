@@ -262,7 +262,12 @@ fn check_formula(text: &str, list_bytes: Option<usize>, sheets: &HashSet<String>
             }
         }
     }
-    Ok(())
+    LimitProfile::EXCEL_LTSC_2024
+        .check_formula(text)
+        .map_err(|error| match Error::from(error) {
+            limit @ Error::LimitExceeded(_) => limit,
+            _ => blocked(),
+        })
 }
 
 #[cfg(test)]
@@ -436,6 +441,22 @@ mod tests {
         for malformed in ["\"", "\"unclosed", r#""a"&"b""#, r#""a"&DDE(1,2,3)&"b""#] {
             assert!(cap.check_sheet(&book, 0, &[list(malformed)?]).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn excel_argument_limit_applies_to_both_operands() -> Result<()> {
+        let book = Workbook::new();
+        let cap = DataValidationRuleCap::default();
+        let at_limit = format!("SUM({}1)", "1,".repeat(254));
+        let over = format!("SUM({}1)", "1,".repeat(255));
+        let mut between = rule(ValidationType::Decimal, &at_limit)?;
+        between.operator = ValidationOperator::Between;
+        between.formula2 = Some(at_limit);
+        cap.check_sheet(&book, 0, std::slice::from_ref(&between))?;
+        between.formula2 = Some(over.clone());
+        limited(cap.check_sheet(&book, 0, &[between]));
+        limited(cap.check_sheet(&book, 0, &[rule(ValidationType::CustomFormula, &over)?]));
         Ok(())
     }
 
