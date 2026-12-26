@@ -27,6 +27,7 @@ mod folder_i18n;
 pub mod imap;
 pub mod m365;
 mod microsoft;
+pub mod parity_diff_report;
 
 pub use imap::{ImapConfig, ImapConnector};
 
