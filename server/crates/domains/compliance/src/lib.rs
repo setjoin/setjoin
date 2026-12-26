@@ -52,6 +52,7 @@ pub mod retention_tag_hierarchy_guard;
 pub mod search;
 pub mod sql;
 pub mod supervision_policy;
+pub mod supervision_policy_cap_guard;
 pub mod supervision_queue_cap;
 pub mod supervision_workflow;
 
