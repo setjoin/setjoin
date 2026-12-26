@@ -8,6 +8,7 @@ pub mod autodiscover;
 pub mod autodiscover_conformance;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
+pub mod eas_oof_and_settings;
 pub mod eas_policy;
 pub mod eas_provision;
 pub mod eas_search;
