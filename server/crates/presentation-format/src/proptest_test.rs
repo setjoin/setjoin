@@ -152,6 +152,36 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
+    fn accepted_review_mutations_have_a_unique_encoding(
+        edits in proptest::collection::vec((0usize..160, any::<u8>()), 1..8)
+    ) {
+        use crate::review::{Anchor, DeckVersion, Member, ReviewShape, ReviewSlide, Role};
+        let member = Member { actor: "Ada", role: Role::Editor };
+        let slide = ReviewSlide {
+            id: SlideId(256),
+            hidden: false,
+            shapes: vec![ReviewShape { id: ObjectId(2), text: "Before".into() }],
+        };
+        let mut deck = DeckVersion::new(member, 0, vec![slide]).unwrap();
+        let anchor = Anchor {
+            slide: SlideId(256),
+            object: Some(ObjectId(2)),
+            position: Some((123, 456)),
+        };
+        deck.add_comment(member, 1, anchor, "Root", "2024-06-15").unwrap();
+        deck.reply(member, 1, 0, "Reply", "2024-06-15").unwrap();
+        let mut raw = deck.export(member).unwrap();
+        for (offset, value) in edits {
+            if let Some(byte) = raw.get_mut(offset) {
+                *byte = value;
+            }
+        }
+        if let Ok(reopened) = DeckVersion::reopen(member, 2, &raw) {
+            prop_assert_eq!(reopened.export(member).unwrap(), raw);
+        }
+    }
+
+    #[test]
     fn arbitrary_bytes_never_break_the_seam_and_read_only_keeps_original(
         raw in proptest::collection::vec(any::<u8>(), 0..2048)
     ) {

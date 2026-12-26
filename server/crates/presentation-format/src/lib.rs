@@ -98,6 +98,7 @@ pub mod media;
 mod model;
 pub mod objects;
 mod ooxml;
+pub mod review;
 mod slide;
 mod slideshow;
 mod spatial;
