@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X25)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -336,15 +336,12 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
-order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
-the selected/failed arguments as needed, while malformed-arity calls to those
-six functions still evaluate their provided arguments so cycle or missing-cell
-errors are not masked by the arity error.
+Each formula cache holds a scalar `CellValue` (finite `Number`, `Text`,
+`Boolean` or `Error`). A final empty reference becomes `Number(0)`. C04
+handles array results and spill. Errors propagate left to right for binary
+operators and in argument order for aggregates. `IF`, `IFERROR` and `IFNA`
+evaluate only the required branches. Malformed calls still evaluate supplied
+arguments so arity errors cannot mask cycles or budget exhaustion.
 
 - Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
   1/0, and text to a trimmed finite decimal/exponent number (including an
@@ -373,15 +370,66 @@ Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
+and the information functions below. Aggregation over ranges and single-cell
 references ignores empty, text and boolean items; `COUNT` also ignores error
 items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### Information and sheet attributes (X25, #1099)
+
+`src/eval/info.rs` uses the workbook, formula location and current calculation
+overlay. It never reads the filesystem, environment, OS, user identity, machine
+name, memory statistics or server configuration. Selectors are case-insensitive.
+Imported formula caches remain untrusted until recalculation.
+
+- `CELL(key, reference)` uses the upper-left cell. `address` gives absolute
+  A1 text such as `$AA$7` without any sheet, workbook or path prefix.
+  `row` and `col` are one-based. `contents` gives the evaluated value, with
+  blanks as zero and dates as serials. `type` gives `b` for a blank, `l` for
+  text and `v` otherwise. `filename` always gives empty text, including after
+  open, save and reopen. This models an unsaved workbook.
+- `CELL("format", reference)` returns a classification only. Supported codes
+  include fixed (`F0`, `F2`), grouped (`,0`, `,2`), dollar currency (`C0`,
+  `C2`), percent (`P0`, `P2`), scientific (`S2`) and common date and time
+  patterns (`D1`–`D9`). A red negative section adds `-`, and parentheses
+  add `()`. General and unrecognized formats give `G`. Custom and localized
+  format parity is limited to the patterns in `format_code`.
+- Without a reference, `CELL` uses the formula cell for coordinates and
+  formatting because there is no interactive selection. `filename` still
+  gives empty text. Omitted-reference `contents` and `type`, unsupported
+  selectors and non-reference arguments give `#VALUE!`. A broken reference
+  gives `#REF!`.
+- `INFO("numfile")` counts worksheets in this workbook alone.
+  `INFO("recalc")` returns `Manual` for workbook `calcMode="manual"` and
+  `Automatic` otherwise. All other selectors, including `directory`, `origin`,
+  `osversion`, `release`, `system`, `memavail`, `memused` and `totmem`, give
+  `#VALUE!`. No host fallback exists.
+- `SHEET()` gives the caller's one-based position. A reference selects its
+  sheet and a text name uses case-insensitive lookup (unknown gives `#N/A`).
+  `SHEETS()` counts workbook sheets. A valid single-sheet reference gives
+  one and an invalid reference gives `#REF!`. The existing external and 3D
+  reference restrictions still apply. `ISREF` recognizes cells, ranges and
+  live spill references, including named references. Computed arrays and
+  literals give false. `ISFORMULA` inspects the first referenced cell's
+  formula and rejects non-references with `#VALUE!`.
+- `NA()` returns `#N/A`. `ERROR.TYPE` assigns 1 through 8 in order to
+  `#NULL!`, `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A` and
+  `#GETTING_DATA`. Other inputs give `#N/A`. `ISERROR` recognizes all
+  supported errors, `ISERR` excludes `#N/A`, and `ISNA` recognizes only
+  `#N/A`. Internal cycles bypass these handlers and retain C02 reporting.
+- `TYPE` returns 1 for numbers and blanks, 2 for text, 4 for logicals,
+  16 for errors and 64 for arrays and multi-cell ranges. `N` preserves
+  numbers, serials and errors, converts true to one and other values to
+  zero. `ISBLANK`, `ISLOGICAL`, `ISNUMBER`, `ISTEXT` and `ISNONTEXT` inspect
+  the value without coercion. Empty text is text. `ISEVEN` and `ISODD`
+  reject logicals with `#VALUE!` and truncate numeric inputs toward zero.
+
+`tests/x25_info.rs` covers clean and deliberately poisoned XLSX caches,
+A1 edits, incremental and full recalculation, metadata edits, cycle recovery
+and save/reopen. **Native Windows Excel LTSC 2024 parity is pending.**
 
 ### Defined-name API
 
@@ -532,7 +580,12 @@ the true result. Only a workbook's first calculation is always full (its
 satisfy dependencies during incremental work either.
 
 - Clean save (no value/formula edit): caches and `calcPr` are preserved.
-- Formatting or active-sheet edits: caches and `calcPr` are preserved.
+- Active-sheet changes preserve caches. Formatting marks the styled cell
+  dirty. Sheet insertion, copy and movement seed `SHEET`, `SHEETS` and
+  `INFO` consumers, including calls in defined names. Before recalculation,
+  the writer conservatively drops caches and requests recalculation if it
+  detects a potential `CELL` call after formatting or a sheet metadata call
+  after a sheet structure change. Other format-only edits preserve caches.
 - `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite: every
   cached result is omitted on save and `fullCalcOnLoad="1"` is set/added in
   `calcPr`; other `calcPr` attributes are kept. A sheet copy clears the caches
@@ -620,9 +673,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). X25 cases live in `tests/x25_info.rs`. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -967,12 +1018,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 covers bounded array results, spills and implicit intersection. X25
+  adds the information functions above. Volatile functions, locale/date
+  formatting parity, Excel's General-format text rendering for numbers and
+  complex currency/accounting rounding remain outside the profile.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

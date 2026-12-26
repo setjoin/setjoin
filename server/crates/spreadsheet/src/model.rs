@@ -1664,6 +1664,8 @@ impl Workbook {
             .ok_or_else(|| Error::Conflict(format!("sheet index {sheet_index} does not exist")))?;
         let row = sheet.rows.entry(addr.row()).or_default();
         row.cells.insert(addr.column(), cell);
+        self.calc.mark_cell(sheet_index, addr);
+        self.calc.format_changed = true;
         self.invalidate_pivots();
         Ok(())
     }
@@ -1721,11 +1723,7 @@ impl Workbook {
     /// result.
     pub fn evaluate_cell(&self, sheet_index: usize, addr: CellAddr) -> Result<CellValue> {
         self.ensure_sheet_index(sheet_index)?;
-        let clean = self.calc.has_calculated
-            && self.calc.dirty_cells.is_empty()
-            && self.calc.dirty_names.is_empty()
-            && self.calc.dirty_tables.is_empty()
-            && !self.calc.dirty_all;
+        let clean = self.calc.is_clean();
         if let Some(cell) = self.cell(sheet_index, addr) {
             if cell.formula.is_none() {
                 if !cell.value.is_empty() {
@@ -2886,6 +2884,30 @@ impl Workbook {
 
     /// Formula cache and calculation hints as they would be written now.
     pub(crate) fn write_hints(&self) -> (bool, bool) {
+        // An imported workbook can be edited and saved before its first
+        // graph build. Conservatively omit caches for metadata consumers.
+        if !self.drop_caches_on_save && (self.calc.sheet_layout_changed || self.calc.format_changed)
+        {
+            let affected = |formula: &str| {
+                let upper = formula.to_ascii_uppercase();
+                (self.calc.format_changed && upper.contains("CELL("))
+                    || (self.calc.sheet_layout_changed
+                        && ["SHEET(", "SHEETS(", "INFO("]
+                            .iter()
+                            .any(|name| upper.contains(name)))
+            };
+            if self
+                .sheets
+                .iter()
+                .flat_map(Sheet::cells)
+                .any(|(_, cell)| cell.formula.as_deref().is_some_and(affected))
+                || self
+                    .all_defined_names()
+                    .map_or(true, |names| names.iter().any(|n| affected(&n.formula)))
+            {
+                return (true, true);
+            }
+        }
         (self.drop_caches_on_save, self.full_calc_on_load)
     }
 }

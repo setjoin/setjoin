@@ -742,8 +742,8 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
-    // `full_calc_on_load` alone keeps existing caches; only an actual value or
-    // formula edit (`drop_caches_on_save`) discards them.
+    // A load-time calculation request alone keeps existing caches. Edits
+    // affecting formula results, including metadata reads, discard them.
     let write_caches = !drop_caches;
 
     let mut shared: Vec<String> = Vec::new();
