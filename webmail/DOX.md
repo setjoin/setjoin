@@ -419,6 +419,21 @@ separate creation policy. See [layout cases](src/routes/layout.test.ts).
 - Forgot password opens local account-support instructions. Opening or dismissing help sends no request. The Edge recovery operations are submission endpoints. This deployment exposes no verified browser page for them. `/recover` handles [deleted mail recovery](#deleted-mail-recovery).
 - `/setup` displays localized readiness, local `mailctl bootstrap-admin` and `mailctl restore` guidance, and an explicit sample-address substitution. Operator secrets stay on the server. One mount owns the `/setup/status` request and two-second follow-up timer. Language changes update the copy without restarting the probe. Explicit `false` records an open setup. Explicit `true` or a 404 after that observed `false` returns to `/` by replacement. Initial 404, unavailable or malformed replies keep polling. Unmount cancels the request and timer.
 
+#### AD login and session revocation (T06, #16)
+
+The [pure Stage 0 contract](src/lib/mail/adSessionRevocationEvidence.ts) and
+[synthetic cases](src/lib/mail/adSessionRevocationEvidence.test.ts) stay default OFF.
+During an AD outage, fresh verification and AD-dependent renewal fail explicitly
+without local password fallback. A read uses the same unexpired session and epoch.
+For AD disablement and forced sign-out, measure discovery and propagation separately.
+After the server confirms the epoch change, the first request on each selected
+path must be denied for revocation before token expiry. Elapsed time to each
+observed denial includes probe delay. Changed source fingerprints yield `STALE`.
+
+Live verification remains pending on #2, an approved identity and session bridge,
+a dedicated AD lab, server enforcement, UI and device runs, and isolated Exchange
+comparison. Synthetic consistency grants no access or rollout approval.
+
 ---
 
 ### Inbox (`src/routes/inbox/+page.svelte`)
