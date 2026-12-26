@@ -27,6 +27,7 @@ pub mod quarantine_action_guard;
 pub mod recipient_expand_cap;
 pub mod recipient_expand_cap_guard;
 pub mod redirect_chain_cap_guard;
+pub mod redirect_recipient_cap_guard;
 pub mod rule_action_throttle;
 pub mod rule_eval_budget;
 pub mod sender_domain_block_guard;

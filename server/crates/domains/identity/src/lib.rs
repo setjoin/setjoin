@@ -47,6 +47,7 @@ pub mod totp_replay_window_guard;
 pub mod push_delivery;
 
 pub mod recovery;
+pub mod recovery_email_verify_guard;
 
 pub mod webauthn;
 pub mod webauthn_sign_count_guard;
