@@ -235,9 +235,41 @@ fn increment(count: &mut usize) -> Result<(), Error> {
     Ok(())
 }
 
-// Walk even excluded branches to validate the entire snapshot. Each directory
-// has at most one incoming pointer, so revisiting the root is the only possible
-// cycle in the reachable tree. Recursion is bounded before each descent.
+// A back edge can also be a second incoming pointer. Check all components
+// before rejecting repeated targets. The stack holds at most one entry per
+// pointer and one exit per directory, independent of the lookup hop limit.
+fn check_cycles(directories: &BTreeMap<String, Vec<Entry>>) -> Result<(), Error> {
+    let mut active = BTreeSet::new();
+    let mut complete = BTreeSet::new();
+    let mut stack = Vec::new();
+    for start in directories.keys() {
+        stack.push((start, false));
+        while let Some((directory, exiting)) = stack.pop() {
+            if exiting {
+                active.remove(directory);
+                complete.insert(directory);
+                continue;
+            }
+            if complete.contains(directory) {
+                continue;
+            }
+            if !active.insert(directory) {
+                return Err(Error::PointerCycle);
+            }
+            stack.push((directory, true));
+            if let Some(entries) = directories.get(directory) {
+                for entry in entries {
+                    if entry.kind != Kind::Endpoint {
+                        stack.push((&entry.target, false));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Walk even excluded branches. Recursion is bounded before each descent.
 fn visit(
     directories: &mut BTreeMap<String, Vec<Entry>>,
     directory: &str,
@@ -308,7 +340,6 @@ pub fn plan_scp_lookup(lookup: &Lookup<'_>, records: &[Scp<'_>]) -> Result<Plan,
     }
     let root = lookup.root.to_ascii_lowercase();
     let mut directories = BTreeMap::<String, Vec<Entry>>::new();
-    let mut targets = BTreeSet::new();
     for scp in records {
         if !valid_directory(scp.directory) {
             return Err(Error::InvalidDirectory);
@@ -317,13 +348,19 @@ pub fn plan_scp_lookup(lookup: &Lookup<'_>, records: &[Scp<'_>]) -> Result<Plan,
         if entry.target == root {
             return Err(Error::PointerCycle);
         }
-        if !targets.insert(entry.target.clone()) {
-            return Err(Error::Duplicate);
-        }
         directories
             .entry(scp.directory.to_ascii_lowercase())
             .or_default()
             .push(entry);
+    }
+    check_cycles(&directories)?;
+    let mut targets = BTreeSet::new();
+    if directories
+        .values()
+        .flatten()
+        .any(|entry| !targets.insert(&entry.target))
+    {
+        return Err(Error::Duplicate);
     }
     let mut plan = Plan::default();
     plan.trace.records = records.len();
@@ -496,6 +533,30 @@ mod tests {
                 Err(Error::InvalidBinding)
             );
         }
+    }
+
+    #[test]
+    fn non_root_and_disconnected_cycles_take_precedence_over_other_graph_errors() {
+        let cycle = [
+            pointer("a", &["Ptr=B"]),
+            pointer("b", &["Ptr=A", "Domain=other.org"]),
+        ];
+        for first in [pointer("forest", &["Ptr=a"]), url(A, &[])] {
+            let mut records = [first, cycle[0], cycle[1]];
+            assert_eq!(plan_scp_lookup(&LOOKUP, &records), Err(Error::PointerCycle));
+            records.reverse();
+            assert_eq!(plan_scp_lookup(&LOOKUP, &records), Err(Error::PointerCycle));
+        }
+        let shared = [
+            pointer("forest", &["Ptr=a"]),
+            pointer("forest", &["Ptr=b"]),
+            pointer("a", &["Ptr=B"]),
+            Scp {
+                directory: "b",
+                ..url(A, &[])
+            },
+        ];
+        assert_eq!(plan_scp_lookup(&LOOKUP, &shared), Err(Error::Duplicate));
     }
 
     #[test]
