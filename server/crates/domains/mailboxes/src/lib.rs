@@ -54,6 +54,7 @@ pub mod recovery_deleted_items;
 pub mod retention_tag_assign;
 pub mod retention_tag_guard;
 pub mod send_grant_revoke_fence;
+pub mod send_limit_velocity_guard;
 pub mod send_quota_window;
 pub mod send_recipient_quota;
 pub mod sent_copy_policy;
