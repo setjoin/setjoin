@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use crate::address::CellAddr;
 use crate::error::{Error, Result};
+use crate::eval::random_seq::{Generator, RandomStream};
 use crate::eval::{
     evaluate_for_spill_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
     EvalOutput, Expr, ParsedNames, RefShape, Reference, ResultOverlay, EVAL_WORK_BUDGET,
@@ -69,6 +70,8 @@ impl RecalcReport {
 /// Calculation state carried by a [`Workbook`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CalcState {
+    /// Explicit replay state only. XLSX never supplies or persists a seed.
+    pub(crate) random_seed: Option<u64>,
     /// False until the engine has calculated every formula at least once. A
     /// workbook opened from XLSX starts false, so stale `<v>` caches can never
     /// satisfy an incremental calculation on their own.
@@ -387,6 +390,7 @@ const RECALC_CACHE_BYTES_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 struct NameExpansion {
+    volatile: bool,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -399,6 +403,7 @@ struct NameExpansion {
 
 #[derive(Default)]
 struct Collected {
+    volatile: bool,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -611,6 +616,7 @@ fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Resul
 }
 
 struct GraphNode {
+    volatile: bool,
     key: (usize, CellAddr),
     expression: Option<Expr>,
     name_cycle: bool,
@@ -770,7 +776,8 @@ impl ExpansionContext<'_> {
                 self.collect_expression(left, context_sheet, depth + 1, output)?;
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { name, args } => {
+                output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
                 for argument in args {
                     self.collect_expression(argument, context_sheet, depth + 1, output)?;
                 }
@@ -883,6 +890,7 @@ impl ExpansionContext<'_> {
                 None
             };
             let expansion = Rc::new(NameExpansion {
+                volatile: collected.volatile,
                 regions: collected.regions,
                 used_names: collected.used_names,
                 used_tables: collected.used_tables,
@@ -932,6 +940,7 @@ impl ExpansionContext<'_> {
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
         output.name_cycle |= expansion.name_cycle;
+        output.volatile |= expansion.volatile;
         output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
@@ -988,6 +997,7 @@ impl DependencyGraph {
                 collector.charge(1)?;
                 let id = nodes.len();
                 nodes.push(GraphNode {
+                    volatile: false,
                     key: (sheet_index, address),
                     expression: None,
                     name_cycle: false,
@@ -1047,6 +1057,7 @@ impl DependencyGraph {
                     }
                 }
                 node.name_cycle = collected.name_cycle;
+                node.volatile = collected.volatile;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
                     regions,
@@ -1216,6 +1227,11 @@ impl DependencyGraph {
         fn seed(id: usize, dirty: &mut BTreeSet<usize>, queue: &mut VecDeque<usize>) {
             if dirty.insert(id) {
                 queue.push_back(id);
+            }
+        }
+        for (id, node) in self.nodes.iter().enumerate() {
+            if node.volatile {
+                seed(id, &mut dirty, &mut queue);
             }
         }
         let mut range_scan_work = 0usize;
@@ -1614,6 +1630,11 @@ fn recalculate_with_limits(
         ));
     }
     let full = matches!(mode, RecalcMode::Full);
+    // Replaying a cell during spill discovery must not change its draws.
+    let run_seed = workbook
+        .calc
+        .random_seed
+        .unwrap_or_else(RandomStream::fresh_seed);
     let total_formulas = graph.nodes.len();
     let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
         workbook.sheets.iter().map(parse_merge_ranges).collect();
@@ -1810,8 +1831,8 @@ fn recalculate_with_limits(
                     workbook,
                     &graph.names,
                     &overlay,
-                    &next_spill.ranges,
-                    &next_spill.blocked,
+                    &next_spill,
+                    run_seed,
                     &mut node_budget,
                 );
                 if node_budget.exhausted() {
@@ -2246,6 +2267,12 @@ fn recalculate_with_limits(
         ));
     }
 
+    if graph.nodes.iter().any(|node| node.volatile) {
+        workbook.invalidate_recalculated_pivots(&final_assignments, &final_spill);
+        if let Some(seed) = &mut workbook.calc.random_seed {
+            *seed = seed.wrapping_add(1);
+        }
+    }
     let recalculated = final_assignments.len();
     for ((sheet_index, address), result) in final_assignments {
         let Some(sheet) = workbook.sheets.get_mut(sheet_index) else {
@@ -2358,6 +2385,33 @@ mod tests {
             }],
         };
         assert!(cyclic.has_cycles());
+    }
+
+    #[test]
+    fn generated_arrays_charge_work_and_elements_even_in_error_handlers() -> Result<()> {
+        for function in ["SEQUENCE", "RANDARRAY"] {
+            let mut book = Workbook::new();
+            book.set_formula(0, addr("A1"), &format!("IFERROR({function}(10,10),0)"))?;
+            for limits in [
+                RecalcEvalLimits {
+                    node_work: 90,
+                    ..RecalcEvalLimits::DEFAULT
+                },
+                RecalcEvalLimits {
+                    total_value_elements: 90,
+                    ..RecalcEvalLimits::DEFAULT
+                },
+            ] {
+                assert!(matches!(
+                    recalculate_with_limits(&mut book, RecalcMode::Full, limits),
+                    Err(Error::LimitExceeded(_))
+                ));
+                assert!(!book.calc.has_calculated);
+                assert!(book.effective_value(0, addr("A1")).is_none());
+                assert!(book.spill_ranges(0).is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]

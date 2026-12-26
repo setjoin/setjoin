@@ -369,6 +369,49 @@ impl Workbook {
         }
     }
 
+    // Volatile recalculation can change sources without any edit. Refreshing
+    // one report also recalculates the workbook, so leave unrelated reports
+    // current when their inputs did not change.
+    pub(crate) fn invalidate_recalculated_pivots(
+        &mut self,
+        assignments: &[((usize, CellAddr), CellValue)],
+        spill: &crate::spill::SpillState,
+    ) {
+        for index in 0..self.meta.pivots.len() {
+            let pivot = &self.meta.pivots[index];
+            if pivot.stale {
+                continue;
+            }
+            let source = match &pivot.definition.source {
+                PivotSource::Range { sheet, start, end } => {
+                    self.sheet_index(sheet).map(|s| (s, *start, *end))
+                }
+                PivotSource::Table(name) => self
+                    .table_by_name(name)
+                    .map(|t| (t.sheet_index, t.start, t.end)),
+                PivotSource::Deleted => None,
+            };
+            let Some((sheet, start, end)) = source else {
+                self.meta.pivots[index].stale = true;
+                continue;
+            };
+            let inside = |&(s, addr): &(usize, CellAddr)| {
+                s == sheet
+                    && (start.row()..=end.row()).contains(&addr.row())
+                    && (start.column()..=end.column()).contains(&addr.column())
+            };
+            let old = &self.calc.spill.ghost_values;
+            let new = &spill.ghost_values;
+            let changed = assignments.iter().any(|(key, value)| {
+                inside(key) && self.effective_value(key.0, key.1) != Some(value)
+            }) || old
+                .iter()
+                .any(|(key, value)| inside(key) && new.get(key) != Some(value))
+                || new.keys().any(|key| inside(key) && !old.contains_key(key));
+            self.meta.pivots[index].stale = changed;
+        }
+    }
+
     pub fn refresh_pivot(&mut self, name: &str) -> Result<()> {
         let index = self
             .meta

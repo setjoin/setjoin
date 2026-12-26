@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X05)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -144,7 +144,7 @@ the style table. `Sheet::name()`, `sheet_id()`, `cells()`, `cell(addr)` and
   cells are evaluated by a full calculation of a clone).
 - `recalculate() -> Result<RecalcReport>` is the explicit full recalculation
   mode; `recalculate_incremental() -> Result<RecalcReport>` recalculates the
-  dirty closure since the previous calculation (falling back to full on a
+  dirty closure from edits and volatile calls (falling back to full on a
   workbook that has not been calculated yet, including every workbook opened
   from XLSX). `RecalcReport` reports `total_formulas`, `recalculated`, `dirty`,
   `cycle_cells: Vec<CellLocation>` and `has_cycles()`; `CellLocation` carries
@@ -336,12 +336,12 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
-order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
+A scalar result is a finite `Number`, `Text`, `Boolean` or `Error`. An empty
+reference becomes `Number(0)` at the top level. Multi-cell results use C04
+spill handling. Scalar arguments reject multi-cell ranges with `#VALUE!`
+unless explicitly intersected with `@`. Errors propagate left to right for
+binary operators and in argument order for aggregate functions.
+`IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
 errors are not masked by the arity error.
@@ -379,9 +379,9 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See C05 for `SUBTOTAL` and
+[X05](#random-and-sequence-functions-x05-1135) for the four generators.
+Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -464,8 +464,9 @@ unchanged. Pending dirty seeds are moved or dropped with row/column edits,
 shifted on worksheet insert and remapped on worksheet move; if a pending seed
 cannot fit after a grid edit the engine falls back to a full recalculation.
 
-`recalculate_incremental` propagates seeds forward through formula dependents
-and evaluates only the dirty closure in Kahn topological order; clean formula
+`recalculate_incremental` also seeds volatile formulas on every call, including
+those reached via a defined name. It propagates seeds through dependents
+and evaluates only the dirty closure in Kahn topological order. Clean formula
 cells keep their previously computed results. Evaluation reads formula-cell
 values only from the run overlay: dirty results are inserted as they are
 computed and, only for a workbook with `has_calculated` set, clean non-dirty
@@ -620,9 +621,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The X05 integration tests live in `tests/x05_random_seq.rs`.
+Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -799,13 +799,74 @@ Run the same crate commands listed under Verification.
   formula-less follower cells inside `ref`, those follower literals are
   cleared as cached outputs rather than treated as user-authored blockers
   (cells carrying their own `<f>` formula or lying outside any imported `ref`
-  remain blockers). Reopening and recalculating reproduces identical live spill
-  ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
+  remain blockers). Reopening and recalculating rebuilds live spill ranges,
+  ghost values, `#SPILL!` diagnostics and `A1#` dependents. Volatile calls may
+  change values and shapes on each run. Non-spilling
   cells referenced with `#` return `#REF!` (only genuinely blocked spill
   anchors propagate `#SPILL!`). External/3D/structured dynamic array formulas,
   overlapping imported `t="array" ref="..."` ranges, `shared`/`dataTable`
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
+
+## Random and sequence functions (X05, #1135)
+
+`src/eval/random_seq.rs` accepts case-insensitive calls, including
+`_xlfn.RANDARRAY` and `_xlfn.SEQUENCE` in XLSX. Written formulas keep the
+authored spelling. Omitted optional slots use defaults, including between
+commas. Explicit blank references use C02 coercion. Missing required slots
+and wrong arity return `#VALUE!`. Scalar errors propagate in argument order.
+
+- `RAND()` draws a uniform multiple of 2⁻⁵³ in `[0, 1)`.
+- `RANDBETWEEN(bottom, top)` draws uniformly from the integers from
+  `ceil(bottom)` through `floor(top)`, inclusive, including negative bounds.
+  Reversed bounds or an interval containing no integer return `#NUM!`.
+- `RANDARRAY([rows], [columns], [min], [max], [whole_number])` defaults to
+  `1, 1, 0, 1, FALSE`. Decimal samples use `[min, max)`, clamping rounded
+  upper endpoints to the previous representable number. Equal bounds return
+  that constant. Reversed bounds return `#NUM!`. The flag accepts booleans
+  and numbers (zero is false). Whole mode requires integral endpoints and
+  samples inclusively. Both integer functions reject integer endpoints
+  outside ±2⁵³ with `#NUM!` and use rejection sampling to avoid modulo bias.
+- `SEQUENCE(rows, [columns], [start], [step])` defaults to one column,
+  start 1 and step 1. Each row-major element uses binary64 fused
+  `step * index + start` from index zero. Steps can be zero, fractional or
+  negative. A non-finite numeric argument or generated result returns
+  `#NUM!` for the formula without publishing a partial spill. C02 still
+  rejects non-finite literal syntax at parse time with `#VALUE!`.
+
+Both arrays require positive integral dimensions (`#VALUE!`, or `#NUM!`
+above the unsigned 32-bit shape limit). A 1×1 result is scalar. C04 handles
+larger spills, obstructions, `#SPILL!` recovery, ghosts and `A1#`. An
+oversized target crossing a sheet edge reports a boundary obstruction.
+Otherwise more than 65,536 generated cells fails with `Error::LimitExceeded`.
+Generation charges work and materialized elements before allocation, plus
+work per rejected integer draw. Budget failures bypass `IFERROR` and commit
+neither caches, spill state nor seed advancement.
+
+The default run seed comes from a fresh standard-library `RandomState`
+hash. `Workbook::set_random_seed(u64)` starts reproducible replay. Each
+successful recalculation with a volatile formula increments an explicit
+seed modulo 2⁶⁴. The seed belongs to in-memory calculation state and is
+absent from XLSX. Each formula starts a SplitMix64 stream derived from the
+run seed, sheet index and cell address. This keeps draws stable across C04
+spill discovery retries. These draws are unsuitable for security purposes.
+Use `effective_value` after recalculation to inspect the committed draw.
+`evaluate_cell` can recalculate on a clone without advancing the original.
+
+The three random functions are volatile even inside a nested or scoped
+defined name or a syntactically present conditional branch. Each incremental
+run selects them and their dependents without an edit. C02 memoizes a name
+within a formula. `SEQUENCE` itself is nonvolatile. Changed pivot inputs,
+including spill followers, invalidate the affected C06 reports.
+
+Run `cargo test -p setjoin-spreadsheet --test x05_random_seq` from `server/`.
+Tests check exact integer results, shapes, errors, seeded replay and
+interval membership, with absolute tolerance 1e-12 for fractional sequence
+and aggregate comparisons. Unseeded recalculations have no equality or
+inequality requirement. Clean and forged XLSX fixtures exercise save,
+reopen and recalculation. Native Windows Excel LTSC 2024 parity remains
+pending, including fractional bounds, error codes, spill metadata and
+volatile recalculation. No cross-engine random stream identity is claimed.
 
 ## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
 
@@ -967,12 +1028,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 covers dynamic arrays, spills and implicit intersection. X05 covers
+  random and sequence functions. Other volatile functions, locale/date
+  formatting parity, Excel's General-format text rendering for numbers and
+  complex-currency/accounting rounding remain outside this profile.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

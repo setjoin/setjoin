@@ -23,12 +23,15 @@ use crate::formula::{
 };
 use crate::model::Workbook;
 use crate::recalc::CellLocation;
-use crate::spill::{SpillDiagnostic, SpillRange, MAX_SPILL_CELLS};
+use crate::spill::{SpillDiagnostic, SpillRange, SpillState, MAX_SPILL_CELLS};
 use crate::table::{
     parse_qualified_structured_ref, parse_unqualified_structured_ref_at, resolve_structured_ref,
     StructuredRef,
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
+
+pub(crate) mod random_seq;
+use random_seq::{Generator, RandomStream};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -1185,6 +1188,7 @@ impl EvalBudget {
 }
 
 struct EvalContext<'a> {
+    random: RandomStream,
     workbook: &'a Workbook,
     names: &'a ParsedNames,
     overlay: &'a ResultOverlay,
@@ -2404,6 +2408,11 @@ fn evaluate_call(
         }
         evaluated.push(value);
     }
+    if let Some(generator) = Generator::parse(&upper) {
+        return generator
+            .evaluate(args, evaluated, ctx)
+            .unwrap_or_else(Value::Error);
+    }
     evaluate_function(&upper, evaluated, ctx)
 }
 
@@ -3101,6 +3110,7 @@ pub(crate) fn evaluate_to_cell_value_with_budget(
     let empty_spills = BTreeMap::new();
     let empty_blocked = BTreeMap::new();
     let mut ctx = EvalContext {
+        random: RandomStream::standalone(workbook),
         workbook,
         names,
         overlay,
@@ -3129,18 +3139,19 @@ pub(crate) fn evaluate_for_spill_with_budget(
     workbook: &Workbook,
     names: &ParsedNames,
     overlay: &ResultOverlay,
-    spill_ranges: &BTreeMap<(usize, CellAddr), SpillRange>,
-    blocked_spills: &BTreeMap<(usize, CellAddr), SpillDiagnostic>,
+    spill: &SpillState,
+    run_seed: u64,
     budget: &mut EvalBudget,
 ) -> EvalOutput {
     let sheet_index = location.sheet_index;
     let anchor = location.address;
     let mut ctx = EvalContext {
+        random: RandomStream::for_cell(run_seed, location),
         workbook,
         names,
         overlay,
-        spill_ranges,
-        blocked_spills,
+        spill_ranges: &spill.ranges,
+        blocked_spills: &spill.blocked,
         current_cell: Some((sheet_index, anchor)),
         boundary_overflow: None,
         name_stack: Vec::new(),
@@ -3362,6 +3373,7 @@ pub(crate) fn evaluate_formula_text(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        random: RandomStream::standalone(wb),
         workbook: wb,
         names: &names,
         overlay: &overlay,
@@ -3411,6 +3423,7 @@ pub(crate) fn evaluate_list_source(
         MAX_NAME_CACHE_BYTES,
     );
     let mut ctx = EvalContext {
+        random: RandomStream::standalone(wb),
         workbook: wb,
         names: &names,
         overlay: &overlay,
