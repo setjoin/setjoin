@@ -32,6 +32,24 @@ afterEach(() => {
 });
 
 describe('MRM retention policy tags', () => {
+	it.each([
+		{ reason: 'non-array', value: { length: 0 } },
+		{ reason: 'missing row', value: [tags[0], null] },
+		{ reason: 'blank ID', value: [{ ...tags[0], id: ' ' }] },
+		{ reason: 'duplicate ID', value: [tags[0], { ...tags[1], id: tags[0].id }] },
+		{ reason: 'unknown type', value: [tags[0], { ...tags[1], type: 'Other' }] },
+		{ reason: 'unknown action', value: [tags[0], { ...tags[1], action: 'Other' }] },
+		{ reason: 'wrong enum on disabled tag', value: [{ ...tags[0], action: 'DPT', retentionDays: null }] }
+	])('withdraws the tag list and announces unavailable for $reason', async ({ value }) => {
+		const { rerender } = render(Panel, { props: snapshot });
+		const region = screen.getByRole('region', { name: 'MRM retention policy tags' });
+		await rerender({ tags: value as unknown as RetentionPolicyTag[] });
+		expect(within(region).getByRole('status')).toHaveTextContent('Data unavailable');
+		expect(region.querySelector('details')).toBeNull();
+		expect(holdStatus()).toHaveTextContent('Permanent deletion is blocked');
+		expect(screen.getByRole('meter', { name: 'Shared quota' })).toBeVisible();
+	});
+
 	it('pairs each scope with its configured action and period, including disabled tags', async () => {
 		const view = render(Panel, { props: snapshot });
 		expect(row('Archive')).toHaveTextContent('DPT Archive Move to archive 365 days');

@@ -5,12 +5,16 @@
 
 	const holdTypes = ['LitigationHold', 'InPlaceHold'] as const;
 	const folders = ['Deletions', 'Versions', 'Purges', 'DiscoveryHolds'] as const;
+	const tagTypes = ['DPT', 'RPT', 'Personal'] as const;
+	const tagActions = [
+		'MoveToArchive', 'DeleteAndAllowRecovery', 'PermanentlyDelete', 'MarkAsPastRetentionLimit'
+	] as const;
 
 	export interface RetentionPolicyTag {
 		id: string;
 		name: string;
-		type: 'DPT' | 'RPT' | 'Personal';
-		action: 'MoveToArchive' | 'DeleteAndAllowRecovery' | 'PermanentlyDelete' | 'MarkAsPastRetentionLimit';
+		type: (typeof tagTypes)[number];
+		action: (typeof tagActions)[number];
 		/** A disabled tag has no retention period. */
 		retentionDays: number | null;
 	}
@@ -74,6 +78,16 @@
 			DiscoveryHolds: 'eDiscovery-Sperren', share: 'Anteil am Kontingent'
 		}
 	} satisfies Record<Locale, Record<string, string>>;
+
+	function validTags(tags?: readonly RetentionPolicyTag[] | null): tags is readonly RetentionPolicyTag[] {
+		if (!Array.isArray(tags)) return false;
+		for (const tag of tags) {
+			if (typeof tag?.id !== 'string' || !tag.id.trim()
+				|| typeof tag.name !== 'string' || !tag.name.trim()
+				|| !tagTypes.includes(tag.type) || !tagActions.includes(tag.action)) return false;
+		}
+		return new Set(tags.map(tag => tag.id)).size === tags.length;
+	}
 
 	function validBytes(value: number | undefined): value is number {
 		return value !== undefined && Number.isSafeInteger(value) && value >= 0;
@@ -162,7 +176,7 @@
 
 	<section aria-labelledby="{uid}-tags">
 		<h3 id="{uid}-tags">{copy.tags}</h3>
-		{#if tags}
+		{#if validTags(tags)}
 			{#each tags as tag (tag.id)}
 				<details>
 					<summary onkeydown={navigate}>
@@ -183,7 +197,7 @@
 				<p>{copy.empty}</p>
 			{/each}
 		{:else}
-			<p>{copy.unavailable}</p>
+			<p role="status">{copy.unavailable}</p>
 		{/if}
 	</section>
 
@@ -263,6 +277,7 @@
 	summary::-webkit-details-marker { display: none; }
 	summary::before {
 		content: '';
+		flex: none;
 		width: var(--space-2);
 		height: var(--space-2);
 		border: solid currentcolor;
@@ -284,6 +299,7 @@
 
 	@media (forced-colors: active) {
 		.panel, details, li, .kind { border: 1px solid ButtonBorder; }
+		.locked { border-color: Highlight; }
 		summary:focus-visible { outline-color: Highlight; }
 	}
 </style>
