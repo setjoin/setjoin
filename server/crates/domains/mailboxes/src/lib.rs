@@ -10,6 +10,7 @@
 pub mod cutover_preflight;
 pub mod cutover_receipt;
 pub mod delegate_send_policy;
+pub mod delegation_drift_diff;
 pub mod distribution_group;
 pub mod exchange;
 pub mod exchange_artifact;
