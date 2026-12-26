@@ -51,6 +51,17 @@ describe('W16 T32 personal migration', () => {
 		}
 	});
 
+	it('keeps checking after an unconfirmed creation if the prior terminal job is still latest', () => {
+		for (const status of ['completed', 'failed', 'cancelled'] as const) {
+			const lastVerified = { ...latest, status } as const;
+			const input = { lastVerified, created: 'unconfirmed' } as const;
+			expect(personalMigration({ ...input, latest: lastVerified }))
+				.toMatchObject({ next: 'check-status', actions: [], createOnRestore: false });
+			expect(personalMigration({ ...input, latest: { ...lastVerified, id: '74' } }).next).toBe('review-result');
+			expect(personalMigration({ lastVerified, latest: lastVerified }).next).toBe('review-result');
+		}
+	});
+
 	it('preserves creation after upload and refresh failures without replaying a multipart write', () => {
 		const created = { id: '74', upload: 'failed' } as const;
 		for (const read of [null, latest, empty]) {
@@ -114,6 +125,13 @@ describe('W16 T52 assessment scope', () => {
 		}
 		expect(assessmentStatus({ ...input, allowed: false }).confirmation).toBeNull();
 		expect(assessmentStatus({ ...input, review: undefined }).confirmation).toBeNull();
+	});
+
+	it('requires a digest for artifact deletion but allows mapping without one', () => {
+		const deletion = { ...run, impact: 'delete-artifact' } as const;
+		expect(assessmentStatus({ ...input, review: deletion }))
+			.toMatchObject({ invalidDigest: true, digestSource: null, confirmation: null });
+		expect(assessmentStatus(input)).toMatchObject({ invalidDigest: false, confirmation: { impact: 'mapping' } });
 	});
 
 	it('separates document language, validates digest provenance and never publishes', () => {
@@ -227,6 +245,16 @@ describe('W16 T54 source configuration and batch start', () => {
 		expect(jobsStatus(1, { ...read, rows: [jobs[0], jobs[0]] }).status).toBe('unread');
 	});
 
+	it('requires positive safe sequences for both the request and the stale snapshot', () => {
+		const unread = { status: 'unread', rows: [], updatedAt: null, showSetup: false, retry: true } as const;
+		for (const sequence of [0, -1, 0.5]) {
+			expect(jobsStatus(2, null, { ...read, sequence })).toMatchObject(unread);
+		}
+		for (const sequence of [1.5, Number.MAX_SAFE_INTEGER + 1, Infinity]) {
+			expect(jobsStatus(sequence, null, read)).toMatchObject(unread);
+		}
+	});
+
 	it('only accepts matching source receipts, retaining the last confirmed connection on failure', () => {
 		for (const source of ['imap', 'ews', 'm365'] as const) {
 			const current = { ...scope, source };
@@ -315,6 +343,22 @@ describe('W16 T55 CSV preview and selective cancellation', () => {
 		expect(cancellationStatus(batch, 'pending', list, true).canConfirm).toBe(false);
 		expect(cancellationStatus(batch, 'confirming', list, false).canConfirm).toBe(false);
 		expect(cancelReview(jobsStatus(2, null, read), 43, 'all', true).count).toBe(0);
+	});
+
+	it('keeps conflicting cancellation replies unconfirmed in either order within one batch and job', () => {
+		const confirmed = { batchId: 42, id: 1, status: 'confirmed' } as const;
+		const rejected = { ...confirmed, status: 'rejected' } as const;
+		const duplicate = { ...confirmed, id: 2 } as const;
+		for (const replies of [[confirmed, rejected], [rejected, confirmed], [confirmed, rejected, confirmed]] as const) {
+			const result = cancellationStatus(batch, 'finished', list, true, [
+				...replies, duplicate, duplicate, { ...rejected, batchId: 41, id: 2 }
+			]);
+			expect(result.items).toEqual([
+				{ id: 1, status: 'unconfirmed' }, { id: 2, status: 'confirmed' }, { id: 3, status: 'unconfirmed' }
+			]);
+			expect(result).toMatchObject({ confirmed: [2], remaining: [1, 3], retry: [] });
+			expect(Object.isFrozen(result.items[0])).toBe(true);
+		}
 	});
 
 	it('retains failures, ignores foreign results and requires a fresh read before retrying remaining jobs', () => {
