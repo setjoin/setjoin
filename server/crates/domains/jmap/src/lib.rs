@@ -6,6 +6,7 @@ pub mod email_changes;
 pub mod email_get;
 pub mod email_list;
 pub mod email_query;
+pub mod email_query_budget_guard;
 pub mod email_set;
 pub mod email_set_batch_cap_guard;
 pub mod failure;

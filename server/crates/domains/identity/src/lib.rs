@@ -40,6 +40,7 @@ pub mod password;
 
 pub mod push;
 pub mod totp;
+pub mod totp_replay_window_guard;
 
 pub mod push_delivery;
 

@@ -8,6 +8,7 @@ mod date;
 pub mod header_folding_abuse_guard;
 pub mod journal_envelope;
 mod media;
+pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;
 mod transfer;
