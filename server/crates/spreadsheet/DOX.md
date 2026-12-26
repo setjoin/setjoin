@@ -380,6 +380,47 @@ coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
 returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
 
+### Conditional sums, rounding and aggregation (X01)
+
+The per-function matrix and synthetic ledger in [x01_sum_round.rs](tests/x01_sum_round.rs)
+cover scalar finite numbers and native error literals. The suite checks all
+eleven functions after an edit, full and incremental recalculation, XLSX save
+and reopen, including deliberately wrong numeric and error caches in the
+inputs and outputs. It checks rounded currency and integer examples exactly
+and uses absolute or relative tolerance 1e-12 for other floating comparisons.
+Windows Excel LTSC 2024 comparison remains unverified.
+
+- `SUM` and `SUMSQ` follow the reference and literal coercions above.
+  `SUMPRODUCT` requires equal dimensions and treats nonnumeric array entries
+  as zero. Sparse ranges retain positions, including spill followers. Empty
+  ranges return a blank at every position, even across an entire worksheet.
+- `SUMIF` and `SUMIFS` support numeric and text comparisons, case-insensitive
+  `*`, `?` and `~` escapes. Only selected amounts contribute errors.
+  A truly blank cell matches `""` and `"<>0"`. It fails `0`, `"=0"` and
+  `"<>"`. Numeric zero has the opposite results for these criteria.
+  Direct A1 `SUMIF` sum ranges use the criteria shape from their top-left
+  cell in both evaluation and dependency collection. Other range sources
+  and all `SUMIFS` pairs require matching dimensions.
+- `ROUND`, `ROUNDDOWN` and `ROUNDUP` truncate the digit argument and keep
+  the C02 limit of -15 through 15, returning `#NUM!` for unsupported precision
+  or scaling overflow. They round ties away from zero, truncate toward zero
+  and round away from zero respectively. `MROUND` rounds to a same-sign
+  multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
+  Remainders use the shortest decimal representation of the f64 inputs.
+- `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
+  them. Both skip filtered rows and nested totals. Only codes 1–11 need
+  filter-column values to distinguish the two kinds of hidden rows.
+  Saved table value lists and custom comparisons treat blanks as distinct
+  from zero. A hidden row passing the filter counts as manually hidden.
+  The engine does not reapply filters to visible rows or implement
+  worksheet-level AutoFilter, color, icon or dynamic filters.
+- `AGGREGATE` (also `_xlfn.AGGREGATE`) implements selectors 1–19. Options
+  0, 2, 4 and 6 include filtered and manually hidden rows. Options 1, 3,
+  5 and 7 omit both. Options 0–3 skip nested totals and 4–7 retain them.
+  Options 2, 3, 6 and 7 omit errors. Option 4 ignores nothing. Direct
+  calculated arrays lose row visibility. The 255-argument limit allows
+  253 references for `AGGREGATE` and 254 for `SUBTOTAL`.
+
 ### Numeric bounds and transforms (X02, #1081)
 
 `src/functions_x02.rs` handles 26 case-insensitive names, including their

@@ -19,7 +19,7 @@ use crate::address::CellAddr;
 use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings, VolatileContext};
 use crate::error::{Error, Result};
 use crate::eval::{
-    evaluate_for_spill_with_budget, EvalBudget, EvalOutput, Expr, ParsedNames, RefShape, Reference,
+    evaluate_for_spill_with_budget, functions_x01, EvalBudget, EvalOutput, Expr, ParsedNames, RefShape, Reference,
     ResultOverlay, EVAL_WORK_BUDGET, MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH,
     MAX_NAME_CACHE_BYTES, RECALC_EVAL_WORK_BUDGET,
 };
@@ -782,8 +782,41 @@ impl ExpansionContext<'_> {
             }
             Expr::Call { name, args } => {
                 output.volatile |= calc_mode::volatile_function(name);
-                for argument in args {
+                // Only the arguments of this aggregate can introduce implicit
+                // table-filter dependencies, never sibling expressions.
+                let filters = if self.workbook.tables.is_empty() {
+                    0..0
+                } else {
+                    functions_x01::filter_arguments(name, args)
+                };
+                for (index, argument) in args.iter().enumerate() {
+                    if !filters.contains(&index) || functions_x01::calculated_array(argument) {
+                        self.collect_expression(argument, context_sheet, depth + 1, output)?;
+                        continue;
+                    }
+                    let mut regions = std::mem::take(&mut output.regions);
                     self.collect_expression(argument, context_sheet, depth + 1, output)?;
+                    for region in &output.regions {
+                        self.collector.charge(1)?;
+                        for addr in functions_x01::filter_inputs(
+                            self.workbook,
+                            region.sheet,
+                            region.row_start,
+                            region.row_end,
+                            |cost| self.collector.charge(cost),
+                            &mut output.used_tables,
+                        )? {
+                            regions.insert(Region {
+                                sheet: region.sheet,
+                                row_start: addr.row(),
+                                row_end: addr.row(),
+                                column_start: addr.column(),
+                                column_end: addr.column(),
+                            });
+                        }
+                    }
+                    regions.extend(std::mem::take(&mut output.regions));
+                    output.regions = regions;
                 }
                 Ok(())
             }
