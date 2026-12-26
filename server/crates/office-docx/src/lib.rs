@@ -130,6 +130,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod branch_merge;
 mod error;
 pub mod export_pdf;
 pub mod flow;
