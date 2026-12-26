@@ -1940,6 +1940,17 @@ pub static ROUTE_GROUPS: &[RouteGroup] = &[
         mount: Mount::Api,
         middleware: None,
         registrations: &[
+            ("GET", "/notes/notebooks/{id}/members"),
+            ("POST", "/notes/notebooks/{id}/members"),
+            ("DELETE", "/notes/notebooks/{id}/members/{userId}"),
+            ("GET", "/notes/{pageId}/attachments"),
+            ("POST", "/notes/{pageId}/attachments"),
+            ("DELETE", "/notes/{pageId}/attachments/{attachmentId}"),
+            (
+                "GET",
+                "/notes/{pageId}/attachments/{attachmentId}/content/{generation}",
+            ),
+            ("POST", "/notes/sections/{id}/pages-with-attachments"),
             ("GET", "/notes/notebooks"),
             ("POST", "/notes/notebooks"),
             ("PATCH", "/notes/notebooks/{id}"),

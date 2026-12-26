@@ -251,6 +251,8 @@ impl JmapCommands {
                 json!({(MAIL):{},(VENDOR):{"delegateGrants":d.grants,"sendAsAliases":d.aliases}});
             if has("send_as") || has("send_on_behalf") || has("full_access") {
                 caps["urn:ietf:params:jmap:submission"] = submission.clone();
+                caps[VENDOR]["inlineDelegatedSubmission"] = json!(true);
+                body["capabilities"][VENDOR]["inlineDelegatedSubmission"] = json!(true);
             }
             body["accounts"][d.id.to_string()] = json!({"name":d.email,"isPersonal":false,"isReadOnly":!has("full_access"),"accountCapabilities":caps});
         }

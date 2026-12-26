@@ -16,7 +16,7 @@ BEGIN
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('notes:' || p_user_id || ':' || p_operation_id, 0));
-  v_result := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
+  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest, '{}'::jsonb);
   IF v_result IS NULL THEN
     PERFORM pg_advisory_xact_lock(hashtextextended('notes_import_batch:' || p_user_id || ':' ||
       coalesce(p_batch_id::text, 'quota'), 0));

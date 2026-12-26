@@ -54,6 +54,7 @@
 		calendar: ['calendar', 'events', 'schedule', '日历', '日程', 'kalender', 'termine'],
 		contacts: ['contacts', 'people', 'address book', '联系人', '通讯录', 'kontakte'],
 		tasks: ['tasks', 'todo', 'checklist', '任务', '待办', 'aufgaben'],
+		notes: ['notes', 'notebooks', '笔记', 'notizen'],
 		approvals: ['approvals', 'requests', 'workflow', '审批', 'genehmigungen'],
 		drive: ['drive', 'files', 'documents', 'cloud', '云盘', '文件', 'dateien'],
 		chat: ['chat', 'messages', 'channels', '聊天', '消息', 'nachrichten'],

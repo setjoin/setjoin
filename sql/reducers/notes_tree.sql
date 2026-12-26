@@ -1,6 +1,6 @@
 -- notes_tree.sql — read projections for notebooks tree and page detail (E03).
 -- SECURITY INVOKER + explicit notes_notebook_role predicates alongside FORCE
--- RLS. Non-owner/unknown/inactive actors observe NULL (HTTP 404) or empty lists
+-- RLS. Unauthorized or inactive actors observe NULL (HTTP 404) or empty lists
 -- without any resource-existence oracle. Quick notebooks are excluded from the
 -- standard tree; quick pages remain readable through page detail and search.
 -- audit: READ_ONLY
@@ -32,6 +32,17 @@ BEGIN
     RAISE EXCEPTION 'notes actor does not match authenticated context'
       USING ERRCODE = '42501';
   END IF;
+  -- Directory visibility can materialize the GAL. Resolve each distinct
+  -- notebook author once for this statement, including repeated editors.
+  WITH authors AS MATERIALIZED (
+    SELECT a.user_id, public.notes_author_projection(p_user_id, p_notebook_id, a.user_id) AS label
+    FROM (
+      SELECT DISTINCT actor.user_id FROM public.notes_pages p
+      CROSS JOIN LATERAL (VALUES (p.created_by_user_id), (p.updated_by_user_id)) actor(user_id)
+       WHERE p.notebook_id = p_notebook_id AND actor.user_id IS NOT NULL
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+    ) a
+  )
   SELECT jsonb_build_object(
     'notebook', jsonb_build_object(
       'id', n.id,
@@ -39,7 +50,7 @@ BEGIN
       'kind', n.kind,
       'createdAt', public.notes_iso_utc(n.created_at),
       'updatedAt', public.notes_iso_utc(n.updated_at)
-    ),
+    ) || public.notes_permissions(p_user_id, n.id),
     'sections', COALESCE(jsonb_agg(jsonb_build_object(
       'id', s.id,
       'title', s.title,
@@ -54,10 +65,14 @@ BEGIN
           'position', p.position,
           'revision', p.revision,
           'conflictOfPageId', p.conflict_of_page_id,
-          'copiedFromPageId', p.copied_from_page_id,
+          'createdBy', creator.label,
+          'updatedBy', editor.label,
+          'copiedFromPageId', CASE WHEN NOT n.is_shared THEN p.copied_from_page_id END,
           'updatedAt', public.notes_iso_utc(p.updated_at)
         ) ORDER BY p.position, p.id)
           FROM public.notes_pages p
+          LEFT JOIN authors creator ON creator.user_id = p.created_by_user_id
+          LEFT JOIN authors editor ON editor.user_id = p.updated_by_user_id
          WHERE p.section_id = s.id
            AND p.notebook_id = n.id
            AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
@@ -113,10 +128,13 @@ BEGIN
     'color', p.color,
     'conflictOfPageId', p.conflict_of_page_id,
     'conflictBaseRevision', p.conflict_base_revision,
-    'copiedFromPageId', p.copied_from_page_id,
+    'createdBy', public.notes_author_projection(p_user_id, n.id, p.created_by_user_id),
+    'updatedBy', public.notes_author_projection(p_user_id, n.id, p.updated_by_user_id),
+    'copiedFromPageId', CASE WHEN NOT n.is_shared THEN p.copied_from_page_id END,
     'containerKind', n.kind,
     'mailRefs', public.notes_page_mail_refs_json(p_user_id, p.id)
-  ) || CASE WHEN p.owner_user_id = p_user_id
+  ) || public.notes_permissions(p_user_id, n.id)
+    || CASE WHEN p.owner_user_id = p_user_id
              AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
             THEN public.notes_import_origin(p_user_id,p.id) ELSE '{}'::jsonb END
     INTO v_out

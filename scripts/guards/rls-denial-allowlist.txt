@@ -420,3 +420,5 @@ notes_import_batches	COVERED	rls_notes.pg	notes RLS denial: foreign user sees ze
 notes_import_items	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notes_import_items	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_import_sources	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notes_page_import_sources	Owner isolation under setjoin_app with FORCE RLS (V021).
 notes_page_email_refs	COVERED	notes_e01.pg	notes RLS denial: foreign user sees zero mail refs	FORCE RLS notes_page_email_refs owner-only denial proof under setjoin_app (V015).
+notes_notebook_members	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero notebook memberships	An entitled nonmember cannot read an owner-visible membership under setjoin_app (V018).
+notes_page_attachments	COVERED	rls_notes.pg	notes RLS denial: foreign user sees zero page attachments	An entitled nonmember cannot read an owner-visible attachment under setjoin_app (V018).

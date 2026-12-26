@@ -4,17 +4,22 @@
 //! Foundation dependencies only. Identity is always the sealed verified
 //! principal; path ids name targets but never grant authority. All business
 //! writes commit through the PL/pgSQL reducers in `sql/reducers/notes_*.sql`
-//! (V012, V015 and V021), which own authorization, audit, receipts and notifications in one
+//! (V012, V015, V018 and V021), which own authorization, audit, receipts and notifications in one
 //! transaction. `feature.notes` stays OFF by default; callers gate admission
 //! with [`feature_enabled`] + [`app_entitled`] before any resource lookup.
 #![forbid(unsafe_code)]
 
+pub mod audio_marks;
 pub mod canonical;
+pub mod canvas;
+pub mod capture;
 pub mod ink;
 pub mod onenote_import;
 pub mod outlook_import;
 #[cfg(test)]
 mod proptest_test;
+pub mod recovery;
+pub mod sharing;
 pub mod sql;
 #[cfg(test)]
 mod tests;
@@ -40,7 +45,7 @@ use std::time::{Duration, Instant};
 
 pub const FEATURE_KEY: &str = "feature.notes";
 /// Closed audit action catalogue mirrored by `notes_audit_actions()`.
-pub const AUDIT_ACTIONS: [&str; 19] = [
+pub const AUDIT_ACTIONS: [&str; 27] = [
     "notebook.create",
     "notebook.rename",
     "notebook.delete",
@@ -55,6 +60,14 @@ pub const AUDIT_ACTIONS: [&str; 19] = [
     "page.delete",
     "page.mail_ref_attach",
     "page.mail_ref_detach",
+    "notebook.shared_create",
+    "member.set",
+    "member.revoke",
+    "page.share_copy",
+    "page.create_attached",
+    "attachment.add",
+    "attachment.remove",
+    "attachment.download",
     "import.batch_create",
     "import.batch_run",
     "import.batch_cancel",
@@ -62,7 +75,7 @@ pub const AUDIT_ACTIONS: [&str; 19] = [
     "import.item_resolve",
 ];
 /// Closed idempotency receipt operation kinds mirrored by the receipt CHECK.
-pub const OPERATION_KINDS: [&str; 20] = [
+pub const OPERATION_KINDS: [&str; 27] = [
     "notebook_create",
     "notebook_rename",
     "notebook_delete",
@@ -78,6 +91,13 @@ pub const OPERATION_KINDS: [&str; 20] = [
     "quick_page_from_mail",
     "page_mail_ref_attach",
     "page_mail_ref_detach",
+    "shared_notebook_create",
+    "member_set",
+    "member_revoke",
+    "page_share_copy",
+    "page_create_attached",
+    "attachment_add",
+    "attachment_remove",
     "import_batch_create",
     "import_batch_run",
     "import_batch_cancel",
@@ -85,7 +105,7 @@ pub const OPERATION_KINDS: [&str; 20] = [
     "import_item_resolve",
 ];
 /// Closed receipt outcome vocabulary mirrored by the receipt CHECK.
-pub const RECEIPT_OUTCOMES: [&str; 16] = [
+pub const RECEIPT_OUTCOMES: [&str; 19] = [
     "created",
     "renamed",
     "deleted",
@@ -97,6 +117,9 @@ pub const RECEIPT_OUTCOMES: [&str; 16] = [
     "existing",
     "attached",
     "detached",
+    "granted",
+    "changed",
+    "revoked",
     "staged",
     "completed",
     "completed_with_errors",

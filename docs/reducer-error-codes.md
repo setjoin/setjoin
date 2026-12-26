@@ -898,6 +898,8 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 | **BZ341** | `conflict` | Notes section still contains pages and cannot be deleted | `notes_sections.sql` | `type`, `slug` |
 | **BZ342** | `conflict` | Notes quick-notes container or default section is protected from structural mutation | `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql` | `type`, `slug` |
 | **BZ343** | `conflict` | Notes page depth or subtree size limit exceeded | `notes_pages.sql` | `type`, `slug` |
+| **BZ344** | `preconditionFailed` | Notes stale authorized ACL or page revision (412) | `notes_member_set.sql`, `notes_member_revoke.sql`, `notes_publish.sql` | `type`, `slug` |
+| **BZ345** | `serverFail` | Notes attachment unavailable for publication (503) | `notes_lock_blobs.sql` | `type`, `slug` |
 
 ### BZ333 (Group moderation delivery) {#BZ333}
 
@@ -924,7 +926,7 @@ raised by V021 for import revision conflicts. The W0/W1 save path commits a
 the adapter answers 409 `notes_revision_conflict` with `currentRevision`,
 `conflictCopyId` and `conflictCopyRevision`. **BZ338** (409 `notes_tree_conflict`) carries
 `currentSourceTreeVersion`/`currentTargetTreeVersion` hints. **BZ339** rejects
-idempotency-key reuse with a different digest. **BZ340–BZ342** protect
+idempotency-key reuse with a different digest or obsolete membership grant. **BZ340–BZ342** protect
 non-empty notebooks/sections and the quick-notes container. **BZ343** guards
 the 8-level page depth and 1000-node subtree ceilings. These codes are mapped
 for JMAP-class parity in `reducer_error.rs`, while the Notes HTTP adapter maps
@@ -939,7 +941,7 @@ them to RFC 9457 Problem Details directly.
 
 ## Future Error Codes
 
-Allocations currently extend through **BZ343**. Always check the registry before choosing a code.
+Allocations currently extend through **BZ345**. Always check the registry before choosing a code.
 Verify reducer usage and the Rust classifier before allocating (BZ261–BZ263 are Feature Registry Authority; BZ252–BZ260 are Drive node ACL and normalized directory-group authority; BZ242–BZ251 cover application recovery and retired updater codes; BZ228–BZ241 are Identity Model Modernization and its registry hardening; BZ227 is Identity Model Modernization I0 federation-pair completeness; BZ224–BZ226 are Guest Accounts G2; BZ209–BZ213 are now registered — Pillar C2 Task 2's
 room lifecycle reducers (BZ209/BZ210/BZ211, see the BZ209 section above) and Task 3's outbound room arm
 (BZ212/BZ213, see the BZ212 section above); BZ207/BZ208

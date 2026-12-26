@@ -176,6 +176,7 @@ export class SyncCoordinator {
 	readonly #revocationEpochs = new Map<string, number>();
 	readonly #purgeMutexByScope = new Map<string, Promise<void>>();
 	readonly #scopeRevokedListeners = new Set<(event: ScopeRevokedEvent) => Promise<void> | void>();
+	readonly #notesInvalidatedListeners = new Set<() => void>();
 	readonly #mailboxInvalidatedListeners = new Set<() => void>();
 	readonly #unsubscribers: Array<() => void> = [];
 	readonly #concurrencyWaitQueue: ConsumerEntry[] = [];
@@ -372,6 +373,7 @@ export class SyncCoordinator {
 	 */
 	handleReconnect(): void {
 		if (this.#disposed) return;
+		this.#invalidateNotes();
 		for (const entry of this.#entries.values()) {
 			if (entry.detached || entry.disposed) continue;
 			entry.reconnectPending = true;
@@ -389,6 +391,23 @@ export class SyncCoordinator {
 	onScopeRevoked(listener: (event: ScopeRevokedEvent) => Promise<void> | void): () => void {
 		this.#scopeRevokedListeners.add(listener);
 		return () => this.#scopeRevokedListeners.delete(listener);
+	}
+
+	/** Notes has no attachable scope. Fence all mixed results for this login together. */
+	onNotesInvalidated(listener: () => void): () => void {
+		if (this.#disposed) return () => {};
+		this.#notesInvalidatedListeners.add(listener);
+		return () => this.#notesInvalidatedListeners.delete(listener);
+	}
+
+	#invalidateNotes(): void {
+		for (const listener of [...this.#notesInvalidatedListeners]) {
+			try {
+				listener();
+			} catch {
+				this.#onWarning('notes_invalidated: observer failed', {});
+			}
+		}
 	}
 
 	/**
@@ -415,14 +434,17 @@ export class SyncCoordinator {
 		if (this.#disposed) return Promise.resolve();
 		const event = validateScopeRevoked(raw, this.#onWarning);
 		if (!event) return Promise.resolve();
-		const scopeKey = scopeKeyString({ kind: event.scopeKind, id: event.scopeId });
+		const scopeKey = event.scopeKind === 'notes'
+			? 'notes:session'
+			: scopeKeyString({ kind: event.scopeKind, id: event.scopeId });
 
 		// Synchronous write barrier: bump epoch & abort active work BEFORE any await.
 		this.#revocationEpochs.set(scopeKey, (this.#revocationEpochs.get(scopeKey) ?? 0) + 1);
 
 		const set = this.#entriesByScope.get(scopeKey);
 		const consumers: ConsumerEntry[] = set ? [...set] : [];
-		const shouldDetach = event.subtreeAnchorId === undefined;
+		if (event.scopeKind === 'notes') this.#invalidateNotes();
+		const shouldDetach = event.scopeKind !== 'notes' && event.subtreeAnchorId === undefined;
 
 		for (const entry of consumers) {
 			this.#clearTimers(entry);
@@ -664,6 +686,7 @@ export class SyncCoordinator {
 		}
 		this.#unsubscribers.length = 0;
 		this.#mailboxInvalidatedListeners.clear();
+		this.#notesInvalidatedListeners.clear();
 		for (const entry of this.#entries.values()) {
 			entry.disposed = true;
 			this.#clearTimers(entry);

@@ -105,10 +105,10 @@ impl<K: KeySource> BlobCommands<K> {
     }
 }
 
-struct GatewayBlobStore<'a> {
-    worker_exec: &'a WorkerPool,
-    factory: &'a TxFactory,
-    user: UserPrincipal,
+pub(crate) struct GatewayBlobStore<'a> {
+    pub(crate) worker_exec: &'a WorkerPool,
+    pub(crate) factory: &'a TxFactory,
+    pub(crate) user: UserPrincipal,
 }
 
 impl<'a> BlobHttpStore for GatewayBlobStore<'a> {

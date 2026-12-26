@@ -4,7 +4,7 @@
 -- Tenant C (disabled user) and Tenant D (active, no explicit Notes entitlement).
 -- All fixture mutations run inside BEGIN..ROLLBACK.
 BEGIN;
-SELECT plan(64);
+SELECT plan(69);
 
 -- ── Static posture / helper metadata (superuser connection) ────────────────
 SELECT is(
@@ -77,10 +77,12 @@ VALUES ('e0300000-0000-4000-8000-0000000000c6'::uuid, :uc,
         'e0300000-0000-4000-8000-0000000000c4'::uuid,
         'e0300000-0000-4000-8000-0000000000c5'::uuid, NULL, 0,
         'C private title', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+INSERT INTO notes_notebooks (id, owner_user_id, kind, title, is_shared, acl_version)
+VALUES ('e0300000-0000-4000-8000-0000000000b1'::uuid, :ub, 'standard', 'B shared notebook', true, 1);
+INSERT INTO notes_notebook_members (notebook_id, member_user_id, role, acl_version)
+VALUES ('e0300000-0000-4000-8000-0000000000b1', :uc, 'viewer', 1)
+RETURNING scope_id AS b_scope \gset
 UPDATE users SET enabled = false WHERE id = :uc;
-
-INSERT INTO notes_notebooks (id, owner_user_id, kind, title)
-VALUES ('e0300000-0000-4000-8000-0000000000b1'::uuid, :ub, 'standard', 'B private notebook');
 INSERT INTO notes_sections (id, notebook_id, title, position, is_default)
 VALUES ('e0300000-0000-4000-8000-0000000000b2'::uuid,
         'e0300000-0000-4000-8000-0000000000b1'::uuid, 'B section', 0, false);
@@ -90,6 +92,12 @@ VALUES ('e0300000-0000-4000-8000-0000000000b3'::uuid, :ub,
         'e0300000-0000-4000-8000-0000000000b1'::uuid,
         'e0300000-0000-4000-8000-0000000000b2'::uuid, NULL, 0,
         'B secret title', '{"type":"doc","content":[]}'::jsonb, 1, '', 1);
+SELECT encode(sha256(gen_random_uuid()::text::bytea), 'hex') AS b_sha \gset
+INSERT INTO blobs (sha256, minio_ref, size_bytes) VALUES (:'b_sha', :'b_sha', 7);
+INSERT INTO notes_page_attachments (page_id, notebook_id, blob_sha256, filename, content_type, size_bytes)
+VALUES ('e0300000-0000-4000-8000-0000000000b3', 'e0300000-0000-4000-8000-0000000000b1',
+        :'b_sha', 'b.txt', 'text/plain', 7)
+RETURNING id AS b_attachment \gset
 INSERT INTO notes_operation_receipts (owner_user_id, operation_id, operation_kind,
                                       request_digest, result_outcome, result_page_id,
                                       result_revision, result_current_revision)
@@ -103,6 +111,20 @@ VALUES ('e0300000-0000-4000-8000-0000000000b1'::uuid, :ub, 'notebook.create',
 SET LOCAL ROLE setjoin_app;
 SELECT set_config('app.current_user_id', :ua::text, true);
 SELECT set_config('app.capture_notify', 'on', true);
+
+-- Tenant A is entitled but has no membership in B's shared notebook.
+SELECT is(
+  (SELECT count(*) FROM notes_notebook_members WHERE scope_id = :b_scope),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero notebook memberships');
+SELECT is(
+  (SELECT count(*) FROM notes_page_attachments WHERE id = :'b_attachment'::uuid),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero page attachments');
+SELECT throws_ok(
+  $$ SELECT public.notes_emit_scope_revoked(NULL::public.notes_notebook_members, 2, 'notes_member_revoked') $$,
+  '42501', NULL,
+  'notes RLS denial: app cannot call the private revocation emitter');
 
 SELECT notes_notebook_create(:ua, 'A notebook',
   'e0300000-0000-4000-8000-0000000000a1'::uuid, repeat('1', 64)) ->> 'id' AS anb \gset
@@ -164,7 +186,7 @@ SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,
     :ub,:'anb',:'asec'),'BZ334',NULL,'foreign section cannot be an import target');
 SELECT throws_ok(format($$ SELECT notes_import_batch_get(%s,%L) $$,:ub,:'import_batch'),
     'BZ334',NULL,'foreign batch is invisible by id');
-SELECT throws_ok(format($$ SELECT notes_receipt_replay(%s,gen_random_uuid(),'import_batch_run',repeat('a',64)) $$,:ua),
+SELECT throws_ok(format($$ SELECT notes_authorized_replay(%s,gen_random_uuid(),'import_batch_run',repeat('a',64),'{}'::jsonb) $$,:ua),
     '42501',NULL,'foreign actor cannot query import receipt metadata');
 SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :ua), 0::bigint,
   'notes RLS denial: foreign user sees zero notes_import_batches');
@@ -173,6 +195,14 @@ SELECT is((SELECT count(*) FROM notes_import_items WHERE owner_user_id = :ua), 0
 SELECT is((SELECT count(*) FROM notes_page_import_sources WHERE owner_user_id = :ua), 0::bigint,
   'notes RLS denial: foreign user sees zero notes_page_import_sources');
 
+SELECT is(
+  (SELECT count(*) FROM notes_notebook_members WHERE scope_id = :b_scope),
+  1::bigint,
+  'notes RLS allow: notebook owner sees the seeded membership');
+SELECT is(
+  (SELECT count(*) FROM notes_page_attachments WHERE id = :'b_attachment'::uuid),
+  1::bigint,
+  'notes RLS allow: notebook owner sees the seeded attachment');
 SELECT is(
   (SELECT count(*) FROM notes_notebooks WHERE id = :'anb'::uuid),
   0::bigint,

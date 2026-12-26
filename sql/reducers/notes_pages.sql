@@ -64,8 +64,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_create', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_create', p_request_digest,
+    jsonb_build_object('sectionId', p_section_id, 'parent', p_parent_page_id, 'before', p_before_page_id, 'after', p_after_page_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -224,7 +225,7 @@ CREATE OR REPLACE FUNCTION public.notes_page_save(
 RETURNS jsonb
 LANGUAGE plpgsql
 VOLATILE
-SECURITY INVOKER
+SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
@@ -233,6 +234,7 @@ DECLARE
   v_section_id     UUID;
   v_notebook_id    UUID;
   v_tree_version   BIGINT;
+  v_grant         UUID;
   v_cur            RECORD;
   v_title          TEXT;
   v_content        JSONB;
@@ -270,13 +272,18 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_save', p_request_digest
-  );
-  IF v_replay IS NOT NULL THEN
-    RETURN v_replay;
-  END IF;
 
+
+  SELECT n.id INTO v_notebook_id
+    FROM public.notes_notebooks n JOIN public.notes_pages p ON p.notebook_id = n.id
+   WHERE p.id = p_page_id AND p.owner_user_id = n.owner_user_id
+     AND public.notes_notebook_role(p_user_id, n.id) IN ('owner', 'editor') FOR SHARE OF n;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  SELECT m.grant_id INTO v_grant FROM public.notes_notebook_members m
+   WHERE m.notebook_id = v_notebook_id AND m.member_user_id = p_user_id AND m.role = 'editor' FOR SHARE;
   IF p_content IS NULL OR p_categories IS NULL THEN
     RAISE EXCEPTION 'notes save requires a full editable snapshot'
       USING ERRCODE = 'BZ335',
@@ -337,6 +344,16 @@ BEGIN
       USING ERRCODE = 'BZ334',
             HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
+  v_replay := public.notes_receipt_replay(
+    p_user_id, p_operation_id, 'page_save', p_request_digest
+  );
+  IF v_replay IS NOT NULL THEN
+    IF (v_replay->>'pageId')::uuid IS DISTINCT FROM p_page_id THEN
+      RAISE EXCEPTION 'notes idempotency conflict'
+      USING ERRCODE = 'BZ339', HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
+    END IF;
+    RETURN v_replay;
+  END IF;
   IF p_base_revision > v_cur.revision THEN
     RAISE EXCEPTION 'notes base revision is ahead of current revision'
       USING ERRCODE = 'BZ335',
@@ -348,12 +365,12 @@ BEGIN
      AND v_cur.categories = v_categories
      AND v_cur.color IS NOT DISTINCT FROM v_color THEN
     INSERT INTO public.notes_operation_receipts (
-      owner_user_id, operation_id, operation_kind, request_digest,
+      actor_grant_id, owner_user_id, operation_id, operation_kind, request_digest,
       result_outcome, result_page_id, result_revision, result_current_revision,
       result_notebook_id, result_section_id, result_parent_page_id, result_position,
       result_source_tree_version, result_target_tree_version, created_at
     ) VALUES (
-      p_user_id, p_operation_id, 'page_save', p_request_digest,
+      v_grant, p_user_id, p_operation_id, 'page_save', p_request_digest,
       'unchanged', p_page_id, v_cur.revision, v_cur.revision,
       v_cur.notebook_id, v_cur.section_id, v_cur.parent_page_id, v_cur.position,
       v_tree_version, v_tree_version, v_now
@@ -385,6 +402,7 @@ BEGIN
            updated_by_user_id = p_user_id
      WHERE p.id = p_page_id
        AND p.notebook_id = v_cur.notebook_id
+       AND p.revision = p_base_revision
        AND p.section_id = v_cur.section_id
        AND public.notes_notebook_role(p_user_id, p.notebook_id) IN ('owner', 'editor')
     RETURNING p.revision, p.updated_at INTO v_new_revision, v_new_updated;
@@ -395,12 +413,12 @@ BEGIN
     END IF;
 
     INSERT INTO public.notes_operation_receipts (
-      owner_user_id, operation_id, operation_kind, request_digest,
+      actor_grant_id, owner_user_id, operation_id, operation_kind, request_digest,
       result_outcome, result_page_id, result_revision, result_current_revision,
       result_notebook_id, result_section_id, result_parent_page_id, result_position,
       result_source_tree_version, result_target_tree_version, created_at
     ) VALUES (
-      p_user_id, p_operation_id, 'page_save', p_request_digest,
+      v_grant, p_user_id, p_operation_id, 'page_save', p_request_digest,
       'saved', p_page_id, v_new_revision, v_new_revision,
       v_cur.notebook_id, v_cur.section_id, v_cur.parent_page_id, v_cur.position,
       v_tree_version, v_tree_version, v_now
@@ -410,8 +428,7 @@ BEGIN
       p_user_id, v_cur.notebook_id, 'page.save', 'page', p_page_id,
       p_request_id, p_operation_id, 'success', p_ip
     );
-    PERFORM public.app_notify(
-      'notes:' || p_user_id::text,
+    PERFORM public.notes_notify_edit(v_cur.owner_user_id, p_user_id,
       jsonb_build_object(
         'event', 'page.saved',
         'pageId', p_page_id,
@@ -447,7 +464,7 @@ BEGIN
     categories, color, conflict_of_page_id, conflict_base_revision,
     copied_from_page_id, updated_by_user_id, created_at, updated_at
   ) VALUES (
-    p_user_id, v_cur.notebook_id, v_cur.section_id, v_cur.parent_page_id, v_conflict_pos,
+    v_cur.owner_user_id, v_cur.notebook_id, v_cur.section_id, v_cur.parent_page_id, v_conflict_pos,
     v_title, v_content, 1, v_search_text, 1,
     v_categories, v_color, p_page_id, p_base_revision,
     NULL, p_user_id, v_now, v_now
@@ -467,13 +484,13 @@ BEGIN
   END IF;
 
   INSERT INTO public.notes_operation_receipts (
-    owner_user_id, operation_id, operation_kind, request_digest,
+    actor_grant_id, owner_user_id, operation_id, operation_kind, request_digest,
     result_outcome, result_page_id, result_revision, result_current_revision,
     result_conflict_page_id, result_conflict_revision,
     result_notebook_id, result_section_id, result_parent_page_id, result_position,
     result_source_tree_version, result_target_tree_version, created_at
   ) VALUES (
-    p_user_id, p_operation_id, 'page_save', p_request_digest,
+    v_grant, p_user_id, p_operation_id, 'page_save', p_request_digest,
     'conflict_copy', p_page_id, v_cur.revision, v_cur.revision,
     v_conflict_id, 1,
     v_cur.notebook_id, v_cur.section_id, v_cur.parent_page_id, v_conflict_pos,
@@ -484,8 +501,7 @@ BEGIN
     p_user_id, v_cur.notebook_id, 'page.conflict_copy', 'page', v_conflict_id,
     p_request_id, p_operation_id, 'conflict', p_ip
   );
-  PERFORM public.app_notify(
-    'notes:' || p_user_id::text,
+  PERFORM public.notes_notify_edit(v_cur.owner_user_id, p_user_id,
     jsonb_build_object(
       'event', 'page.conflict_copy',
       'pageId', p_page_id,
@@ -597,8 +613,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_move', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_move', p_request_digest,
+    jsonb_build_object('sectionId', p_target_section_id, 'pageId', p_page_id, 'parent', p_target_parent_page_id, 'before', p_before_page_id, 'after', p_after_page_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -868,8 +885,7 @@ BEGIN
   UPDATE public.notes_pages p
      SET section_id = v_target_section,
          parent_page_id = p_target_parent_page_id,
-         position = v_new_position,
-         updated_by_user_id = p_user_id
+         position = v_new_position
    WHERE p.id = p_page_id
      AND p.notebook_id = v_source_nb
      AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
@@ -880,8 +896,7 @@ BEGIN
   END IF;
   IF v_target_section IS DISTINCT FROM v_source_section THEN
     UPDATE public.notes_pages p
-       SET section_id = v_target_section,
-           updated_by_user_id = p_user_id
+       SET section_id = v_target_section
      WHERE p.id = ANY(v_desc_ids)
        AND p.id <> p_page_id
        AND p.notebook_id = v_source_nb
@@ -1028,8 +1043,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_copy', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_copy', p_request_digest,
+    jsonb_build_object('sectionId', p_target_section_id, 'pageId', p_page_id, 'parent', p_target_parent_page_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -1282,8 +1298,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'page_delete', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_delete', p_request_digest,
+    jsonb_build_object('pageId', p_page_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;

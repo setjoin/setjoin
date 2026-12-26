@@ -31,6 +31,9 @@ use setjoin_pg::{ListenEvent, ListenHub, Row, StatementFailure};
 use tokio::sync::{mpsc, Notify};
 use tokio_util::sync::CancellationToken;
 
+mod notes;
+pub use notes::{NotesDownload, NotesSyncResolver};
+
 /// Maximum scopes a single connection may attach concurrently (aligned with
 /// `#555` `validate.ts:MAX_ATTACHED_SCOPES`).
 pub const MAX_ATTACHED_SCOPES: usize = 512;
@@ -167,10 +170,61 @@ impl MailboxDataTypes {
     }
 }
 
+/// Unlike an attachable scope, a Notes control is routed to the member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocationScopeKind {
+    Mailbox,
+    Space,
+    Channel,
+    Notes,
+}
+
+impl From<ScopeKind> for RevocationScopeKind {
+    fn from(kind: ScopeKind) -> Self {
+        match kind {
+            ScopeKind::Mailbox => Self::Mailbox,
+            ScopeKind::Space => Self::Space,
+            ScopeKind::Channel => Self::Channel,
+        }
+    }
+}
+
+impl TryFrom<RevocationScopeKind> for ScopeKind {
+    type Error = ();
+
+    fn try_from(kind: RevocationScopeKind) -> Result<Self, Self::Error> {
+        match kind {
+            RevocationScopeKind::Mailbox => Ok(Self::Mailbox),
+            RevocationScopeKind::Space => Ok(Self::Space),
+            RevocationScopeKind::Channel => Ok(Self::Channel),
+            RevocationScopeKind::Notes => Err(()),
+        }
+    }
+}
+
+impl RevocationScopeKind {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "notes" => Some(Self::Notes),
+            _ => ScopeKind::parse(raw).map(Self::from),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Space => "space",
+            Self::Channel => "channel",
+            Self::Notes => "notes",
+        }
+    }
+}
+
 /// Wire payload for `ScopeRevoked` (WS) / `scope_revoked` (SSE).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopeRevokedWire {
-    pub scope_kind: ScopeKind,
+    pub scope_kind: RevocationScopeKind,
+    pub acl_version: Option<String>,
     pub scope_id: String,
     pub subtree_anchor_id: Option<String>,
     pub reason: Option<String>,
@@ -181,6 +235,9 @@ impl ScopeRevokedWire {
         let mut obj = serde_json::Map::new();
         obj.insert("scopeKind".into(), json!(self.scope_kind.as_str()));
         obj.insert("scopeId".into(), json!(self.scope_id));
+        if let Some(version) = &self.acl_version {
+            obj.insert("aclVersion".into(), json!(version));
+        }
         if let Some(anchor) = &self.subtree_anchor_id {
             obj.insert("subtreeAnchorId".into(), json!(anchor));
         }
@@ -444,6 +501,7 @@ struct AttachedScope {
 }
 
 struct ConnEntry {
+    notes: notes::ConnectionState,
     user_id: i64,
     primary_mailbox: Option<i64>,
     is_guest: bool,
@@ -659,9 +717,20 @@ pub enum SyncRead<'a> {
     SpaceAccess(ActorId, i64),
     Watermarks,
     Revocation(i64),
+    NotesSnapshot(ActorId),
+    NotesJournal {
+        actor: ActorId,
+        after: i64,
+        through: i64,
+        floor: i64,
+        missing: &'a [i64],
+    },
     DriveInvalidation(i64),
     RevocationsAfter(i64),
-    DriveInvalidationsAfter { floor: i64, after: i64 },
+    DriveInvalidationsAfter {
+        floor: i64,
+        after: i64,
+    },
 }
 
 /// The host owns the two credentials. Neither arbitrary SQL nor pool handles
@@ -679,6 +748,7 @@ pub struct SyncWakeupHub {
     tx_factory: TxFactory,
     store: Arc<dyn SyncStore>,
     registry: Mutex<Registry>,
+    notes: notes::Delivery,
     next_conn_id: AtomicU64,
     next_grant_gen: AtomicU64,
     last_seen_revocation_id: AtomicI64,
@@ -708,6 +778,7 @@ impl SyncWakeupHub {
             tx_factory,
             store,
             registry: Mutex::new(Registry::default()),
+            notes: notes::Delivery::default(),
             next_conn_id: AtomicU64::new(1),
             next_grant_gen: AtomicU64::new(1),
             last_seen_revocation_id: AtomicI64::new(0),
@@ -744,6 +815,7 @@ impl SyncWakeupHub {
             tx_factory,
             store,
             registry: Mutex::new(Registry::default()),
+            notes: notes::Delivery::default(),
             next_conn_id: AtomicU64::new(1),
             next_grant_gen: AtomicU64::new(1),
             last_seen_revocation_id: AtomicI64::new(0),
@@ -799,6 +871,7 @@ impl SyncWakeupHub {
             reg.connections.insert(
                 id,
                 ConnEntry {
+                    notes: notes::ConnectionState::default(),
                     user_id,
                     primary_mailbox,
                     is_guest,
@@ -1511,6 +1584,7 @@ impl SyncWakeupHub {
             _ => return,
         };
 
+        let mut epochs = listen_hub.connection_epochs();
         if let Some(hub) = weak_hub.upgrade() {
             if let Ok(rows) = hub.read(SyncRead::Watermarks).await {
                 if let Some(r) = rows.first() {
@@ -1524,6 +1598,7 @@ impl SyncWakeupHub {
                     }
                 }
             }
+            hub.notes.set_online(epochs.borrow_and_update().is_some());
             hub.ready_flag.store(true, Ordering::Release);
             hub.ready.notify_waiters();
         } else {
@@ -1534,6 +1609,17 @@ impl SyncWakeupHub {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
+                changed = epochs.changed() => {
+                    let Some(hub) = weak_hub.upgrade() else { break };
+                    // Even a fast disconnect/reconnect invalidates active transfers.
+                    hub.notes.set_online(false);
+                    if changed.is_err() {
+                        break;
+                    }
+                    if epochs.borrow_and_update().is_some() {
+                        hub.notes.set_online(true);
+                    }
+                }
                 ev = revoke_sub.recv() => {
                     let Some(hub) = weak_hub.upgrade() else { break };
                     match ev {
@@ -1605,6 +1691,11 @@ impl SyncWakeupHub {
                     }
                 }
             }
+        }
+        if let Some(hub) = weak_hub.upgrade() {
+            hub.notes.set_online(false);
+            hub.ready_flag.store(false, Ordering::Release);
+            hub.fail_closed_all_connections("revocation listener stopped");
         }
         // Explicitly drop all subscriptions on shutdown.
         drop((
@@ -1699,38 +1790,34 @@ impl SyncWakeupHub {
                 return;
             }
         };
-        for row in rows {
-            let id: i64 = match row.try_get(0) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            self.last_seen_revocation_id.fetch_max(id, Ordering::AcqRel);
-            let target_user: Option<i64> = row.try_get(1).ok().flatten();
-            let scope_kind_str: String = match row.try_get(2) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let Some(scope_kind) = ScopeKind::parse(&scope_kind_str) else {
-                continue;
-            };
-            let scope_id: i64 = match row.try_get(3) {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let subtree_anchor_id: Option<i64> = row.try_get(4).ok().flatten();
-            let reason: String = row.try_get(5).unwrap_or_default();
+        if rows.len() != 1 || self.dispatch_revocation(&rows[0]).await != Some(rev_id) {
+            self.fail_closed_all_connections("revocation row unavailable");
+        }
+    }
 
+    async fn dispatch_revocation(&self, row: &Row) -> Option<i64> {
+        let id: i64 = row.try_get(0).ok()?;
+        if id <= 0 {
+            return None;
+        }
+        let kind = RevocationScopeKind::parse(&row.try_get::<_, String>(2).ok()?)?;
+        self.last_seen_revocation_id.fetch_max(id, Ordering::AcqRel);
+        if let Ok(kind) = ScopeKind::try_from(kind) {
+            let key = ScopeKey {
+                kind,
+                id: row.try_get(3).ok()?,
+            };
             self.apply_revocation_row(
-                target_user,
-                ScopeKey {
-                    kind: scope_kind,
-                    id: scope_id,
-                },
-                subtree_anchor_id,
-                reason,
+                row.try_get(1).ok()?,
+                key,
+                row.try_get(4).ok()?,
+                row.try_get(5).ok()?,
             )
             .await;
+        } else {
+            self.deliver_notes(notes::Event::decode(row)?);
         }
+        Some(id)
     }
 
     async fn apply_revocation_row(
@@ -1740,16 +1827,29 @@ impl SyncWakeupHub {
         subtree_anchor_id: Option<i64>,
         reason: String,
     ) {
+        let mut unattached = Vec::new();
         let candidates: Vec<(u64, i64, bool, String, u64)> = {
             let reg = self
                 .registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(conn_ids) = reg.scope_index.get(&key) else {
-                return;
-            };
-            conn_ids
-                .iter()
+            // A submit-only connection can have an active editor without
+            // a mail-data subscription. Take one disjoint registry snapshot.
+            if let (ScopeKind::Mailbox, Some(uid), None) =
+                (key.kind, target_user, subtree_anchor_id)
+            {
+                if let Some(ids) = reg.user_index.get(&uid) {
+                    unattached.extend(ids.iter().copied().filter(|cid| {
+                        reg.connections.get(cid).is_some_and(|conn| {
+                            conn.user_id == uid && !conn.is_guest && !conn.scopes.contains_key(&key)
+                        })
+                    }));
+                }
+            }
+            reg.scope_index
+                .get(&key)
+                .into_iter()
+                .flatten()
                 .filter_map(|cid| {
                     let conn = reg.connections.get(cid)?;
                     if let Some(uid) = target_user {
@@ -1769,6 +1869,18 @@ impl SyncWakeupHub {
                 .collect()
         };
 
+        for conn_id in unattached {
+            self.send_control_for_conn(
+                conn_id,
+                ControlMessage::ScopeRevoked(ScopeRevokedWire {
+                    scope_kind: key.kind.into(),
+                    acl_version: None,
+                    scope_id: key.id.to_string(),
+                    subtree_anchor_id: None,
+                    reason: (!reason.is_empty()).then_some(reason.clone()),
+                }),
+            );
+        }
         for (conn_id, user_id, is_guest, alias, gen) in candidates {
             if let Some(anchor) = subtree_anchor_id {
                 let still_has_access = self.check_live_scope_access(user_id, is_guest, key).await;
@@ -1777,7 +1889,8 @@ impl SyncWakeupHub {
                         self.send_control_for_conn(
                             conn_id,
                             ControlMessage::ScopeRevoked(ScopeRevokedWire {
-                                scope_kind: key.kind,
+                                scope_kind: key.kind.into(),
+                                acl_version: None,
                                 scope_id: alias,
                                 subtree_anchor_id: Some(anchor.to_string()),
                                 reason: (!reason.is_empty()).then_some(reason.clone()),
@@ -1925,6 +2038,8 @@ impl SyncWakeupHub {
     pub async fn handle_revocation_resync(&self) {
         self.revocation_signal_epoch.fetch_add(1, Ordering::AcqRel);
 
+        self.reconcile_notes().await;
+
         // 1. Replay every durable scope_revocations row with a safe lookback
         //    window so out-of-order SKIP LOCKED IDs committed below
         //    last_seen_revocation_id are never missed (bounded 1000-row pages).
@@ -1945,33 +2060,11 @@ impl SyncWakeupHub {
             }
             let batch_len = rows.len();
             for row in rows {
-                let Ok(id) = row.try_get::<_, i64>(0) else {
-                    continue;
+                let Some(id) = self.dispatch_revocation(&row).await else {
+                    self.fail_closed_all_connections("invalid revocation row");
+                    return;
                 };
                 cursor = cursor.max(id);
-                self.last_seen_revocation_id.fetch_max(id, Ordering::AcqRel);
-                let target_user: Option<i64> = row.try_get(1).ok().flatten();
-                let Ok(scope_kind_str) = row.try_get::<_, String>(2) else {
-                    continue;
-                };
-                let Some(scope_kind) = ScopeKind::parse(&scope_kind_str) else {
-                    continue;
-                };
-                let Ok(scope_id) = row.try_get::<_, i64>(3) else {
-                    continue;
-                };
-                let subtree_anchor_id: Option<i64> = row.try_get(4).ok().flatten();
-                let reason: String = row.try_get(5).unwrap_or_default();
-                self.apply_revocation_row(
-                    target_user,
-                    ScopeKey {
-                        kind: scope_kind,
-                        id: scope_id,
-                    },
-                    subtree_anchor_id,
-                    reason,
-                )
-                .await;
             }
             if batch_len < 1000 {
                 break;
@@ -2139,7 +2232,8 @@ impl SyncWakeupHub {
                             &tx,
                             &restart,
                             ControlMessage::ScopeRevoked(ScopeRevokedWire {
-                                scope_kind: key.kind,
+                                scope_kind: key.kind.into(),
+                                acl_version: None,
                                 scope_id: alias,
                                 subtree_anchor_id: None,
                                 reason: reason.or_else(|| Some("scope_narrowed".to_owned())),
@@ -2255,7 +2349,8 @@ impl SyncWakeupHub {
             &tx,
             &restart,
             ControlMessage::ScopeRevoked(ScopeRevokedWire {
-                scope_kind: key.kind,
+                scope_kind: key.kind.into(),
+                acl_version: None,
                 scope_id: alias,
                 subtree_anchor_id,
                 reason,
@@ -2294,6 +2389,7 @@ impl SyncWakeupHub {
     }
 
     fn fail_closed_all_connections(&self, reason: &'static str) {
+        self.notes.cancel_all();
         let targets: Vec<ControlTarget> = {
             let reg = self
                 .registry
@@ -2333,13 +2429,17 @@ fn send_control_or_restart(
     tx: &mpsc::Sender<ControlMessage>,
     restart: &Arc<dyn Fn(&'static str) + Send + Sync>,
     msg: ControlMessage,
-) {
+) -> bool {
     match tx.try_send(msg) {
-        Ok(()) => {}
+        Ok(()) => true,
         Err(mpsc::error::TrySendError::Full(_)) => {
             restart("control rail overflow");
+            false
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            restart("control rail closed");
+            false
+        }
     }
 }
 
@@ -2717,7 +2817,8 @@ mod tests {
     #[test]
     fn wire_frames_always_emit_string_ids() {
         let rev = ScopeRevokedWire {
-            scope_kind: ScopeKind::Space,
+            scope_kind: ScopeKind::Space.into(),
+            acl_version: None,
             scope_id: "42".into(),
             subtree_anchor_id: Some("99".into()),
             reason: Some("revoke".into()),
@@ -2781,6 +2882,7 @@ mod tests {
         let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(1);
         let restart_close: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
         let mut conn = ConnEntry {
+            notes: notes::ConnectionState::default(),
             user_id: 1,
             primary_mailbox: None,
             is_guest: false,
@@ -2842,6 +2944,7 @@ mod tests {
             let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(1);
             let restart_close: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
             ConnEntry {
+                notes: notes::ConnectionState::default(),
                 user_id,
                 primary_mailbox,
                 is_guest,

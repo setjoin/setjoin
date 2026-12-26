@@ -14,6 +14,7 @@ async fn notes_e02_outlook_import() {
     let worker_pool = AdminWorkerPool::from_dsn(worker_dsn, 2).expect("worker pool");
     let tx_factory = TxFactory::without_listener(app_pool.clone(), Some(worker_pool));
     let route = NotesRoute {
+        transfers: None,
         exec: app_pool,
         keys: Arc::new(TestKeys::new()),
         issuer: TEST_ISSUER.to_owned(),

@@ -226,6 +226,9 @@ def load_owned_catalog(
     if v006_retention:
         # Restore V006 grants after the current worker-only provisioning pass.
         load("--single-transaction", "--file", str(retention.PREDECESSOR))
+    if catalog[-1][0] < 19:
+        for definition in scheduling.replay_pre_v019():
+            load(stdin=definition)
     if calendar_predecessor:
         load("--single-transaction", "--file", str(scheduling.PREDECESSOR))
     if mail_predecessor:

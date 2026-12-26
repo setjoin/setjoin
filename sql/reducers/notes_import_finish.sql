@@ -56,6 +56,6 @@ BEGIN
     coalesce(p_item_id,p_batch_id),p_request_id,p_operation_id,v_outcome,p_ip);
   PERFORM public.app_notify('notes:' || p_user_id, jsonb_build_object(
     'event',v_action,'batchId',p_batch_id,'revision',v_batch.revision,'status',v_batch.status)::text);
-  RETURN public.notes_receipt_replay(p_user_id,p_operation_id,p_kind,p_digest);
+  RETURN public.notes_authorized_replay(p_user_id,p_operation_id,p_kind,p_digest,'{}'::jsonb);
 END;
 $$;

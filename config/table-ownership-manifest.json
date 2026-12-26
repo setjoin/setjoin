@@ -2974,6 +2974,13 @@
       "rls_scope_column": "actor_user_id",
       "read_contracts": []
     },
+    "notes_notebook_members": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "member_user_id",
+      "read_contracts": []
+    },
     "notes_notebooks": {
       "owner": "notes",
       "security_class": "user_scoped",
@@ -3007,6 +3014,13 @@
       "security_class": "user_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "owner_user_id",
+      "read_contracts": []
+    },
+    "notes_page_attachments": {
+      "owner": "notes",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "notebook_id -> notes_notebooks.owner_user_id",
       "read_contracts": []
     },
     "notes_page_email_refs": {

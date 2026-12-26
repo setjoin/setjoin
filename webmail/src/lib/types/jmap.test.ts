@@ -62,6 +62,11 @@ describe('explicitlyEnabledApps (fail-closed capability derivation)', () => {
     expect(explicitlyEnabledApps(payload({ mail: undefined, calendar: true }))).toEqual(['calendar']);
   });
 
+  it('requires explicit Notes capability', () => {
+    expect(explicitlyEnabledApps(payload({ notes: false }))).toEqual([]);
+    expect(explicitlyEnabledApps(payload({ notes: true }))).toEqual(['notes']);
+  });
+
   it('returns apps in canonical APP_IDS order', () => {
     expect(explicitlyEnabledApps(payload({ meet: true, mail: true, chat: true }))).toEqual([
       'mail',

@@ -210,22 +210,40 @@ ALTER TABLE public.notes_operation_receipts
         'section_create', 'section_rename', 'section_delete',
         'page_create', 'page_save', 'page_move', 'page_copy', 'page_delete',
         'quick_page_create', 'quick_page_from_mail', 'page_mail_ref_attach', 'page_mail_ref_detach',
-        'import_batch_create', 'import_batch_run', 'import_item_correct', 'import_item_resolve', 'import_batch_cancel'
+        'shared_notebook_create', 'member_set', 'member_revoke', 'page_share_copy',
+        'page_create_attached', 'attachment_add', 'attachment_remove',
+        'import_batch_create', 'import_batch_run', 'import_batch_cancel', 'import_item_correct', 'import_item_resolve'
     )),
     DROP CONSTRAINT notes_operation_receipts_outcome_check,
     ADD CONSTRAINT notes_operation_receipts_outcome_check CHECK (result_outcome IN (
         'created','renamed','deleted','saved','unchanged','moved','copied','conflict_copy',
-        'existing','attached','detached','staged','completed','completed_with_errors','resolved','cancelled'
+        'existing','attached','detached','granted','changed','revoked',
+        'staged','completed','completed_with_errors','resolved','cancelled'
     ));
 ALTER TABLE public.notes_audit_log
     DROP CONSTRAINT notes_audit_log_target_check,
     ADD CONSTRAINT notes_audit_log_target_check CHECK (
-        target_type IS NULL OR target_type IN ('notebook','section','page','import_batch','import_item')
+        target_type IS NULL OR target_type IN ('notebook','section','page','attachment','member','import_batch','import_item')
     );
 
 -- Embedded reducers
 
 -- From sql/reducers/notes_helpers.sql
+-- notes_helpers.sql — Notes domain helpers (E03 / #999).
+--
+-- Canonical content v1 validation + search_text derivation, category/title/color
+-- normalization, the closed audit action catalogue, and the two ARCH-018
+-- FORCE-RLS scope helpers for the `notes` domain:
+--   * notes_account_active(bigint)            -> 'active' | NULL
+--   * notes_notebook_role(bigint, uuid)       -> 'owner' | 'editor' | 'viewer' | NULL
+--
+-- Both scope helpers are worker-owned SECURITY DEFINER STABLE with pinned
+-- search_path (`pg_catalog, public`), no PUBLIC EXECUTE, and explicit EXECUTE
+-- grants for setjoin_app + setjoin_worker. They never consult notes_* tables
+-- from a policy recursively: notes_notebook_role alone reads notes_notebooks.
+
+-- Closed audit action catalogue. notes_audit_write rejects any action outside
+-- this closed set; the Rust domain mirrors this list in `notes::AUDIT_ACTIONS`.
 CREATE OR REPLACE FUNCTION public.notes_audit_actions()
 RETURNS text[]
 LANGUAGE sql
@@ -246,12 +264,734 @@ AS $$
     'page.delete',
     'page.mail_ref_attach',
     'page.mail_ref_detach',
+    'notebook.shared_create',
+    'member.set',
+    'member.revoke',
+    'page.share_copy',
+    'page.create_attached',
+    'attachment.add',
+    'attachment.remove',
+    'attachment.download',
     'import.batch_create',
     'import.batch_run',
     'import.batch_cancel',
     'import.item_correct',
     'import.item_resolve'
   ]::text[]
+$$;
+
+-- Account-level active fact for Notes. Missing users.enabled, a guest account,
+-- a missing/disabled feature.notes toggle row, or a missing/disabled explicit
+-- user_app_entitlements(app='notes') row all fail closed to NULL. This function
+-- never depends on the legacy COALESCE(..., TRUE) default-allow behaviour.
+CREATE OR REPLACE FUNCTION public.notes_account_active(p_user_id BIGINT)
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+  SELECT public.notes_account_active_internal(p_user_id)
+   WHERE p_user_id IS NOT NULL AND
+     (p_user_id = NULLIF(current_setting('app.current_user_id', true), '')::bigint
+      OR public.rls_caller_is_privileged())
+$$;
+
+-- Single authorisation seam for notes_notebooks/notes_sections/notes_pages.
+CREATE OR REPLACE FUNCTION public.notes_notebook_role(
+  p_user_id     BIGINT,
+  p_notebook_id UUID
+)
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  RETURN CASE
+    WHEN p_user_id IS NULL OR p_notebook_id IS NULL THEN NULL
+    WHEN public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN NULL
+    WHEN EXISTS (
+      SELECT 1 FROM public.notes_notebooks n
+       WHERE n.id = p_notebook_id
+         AND n.owner_user_id = p_user_id
+    ) THEN 'owner'
+    ELSE (
+      SELECT m.role
+        FROM public.notes_notebook_members m
+        JOIN public.notes_notebooks n ON n.id = m.notebook_id
+       WHERE m.member_user_id = p_user_id AND m.notebook_id = p_notebook_id
+         AND n.is_shared AND n.kind = 'standard'
+         AND public.notes_account_active_internal(n.owner_user_id) = 'active'
+    )
+  END;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.notes_notebook_role(BIGINT, UUID) FROM PUBLIC;
+DO $notes_scope_ownership$
+DECLARE
+  v_had_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.notes_account_active(BIGINT) OWNER TO setjoin_worker;
+  ALTER FUNCTION public.notes_notebook_role(BIGINT, UUID) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$notes_scope_ownership$;
+GRANT EXECUTE ON FUNCTION public.notes_account_active(BIGINT) TO setjoin_app, setjoin_worker;
+GRANT EXECUTE ON FUNCTION public.notes_notebook_role(BIGINT, UUID) TO setjoin_app, setjoin_worker;
+
+-- Category normalization: NFC + trim + collapse internal whitespace + drop
+-- empty + case-insensitive dedupe preserving the first display spelling, capped
+-- at 20 entries of at most 64 characters. Shared by E01 quick-list filtering.
+CREATE OR REPLACE FUNCTION public.notes_category_normalize_one(p_raw text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_norm text;
+BEGIN
+  IF p_raw IS NULL THEN
+    RETURN NULL;
+  END IF;
+  v_norm := btrim(regexp_replace(normalize(p_raw, NFC), E'[ \t\r\n\f\013]+', ' ', 'g'), E' \t\r\n\f\013');
+  IF v_norm = '' THEN
+    RETURN NULL;
+  END IF;
+  IF char_length(v_norm) > 64 THEN
+    RAISE EXCEPTION 'notes category is too long'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
+  END IF;
+  RETURN v_norm;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_categories_normalize(p_categories text[])
+RETURNS text[]
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_out  text[] := ARRAY[]::text[];
+  v_seen text[] := ARRAY[]::text[];
+  v_raw  text;
+  v_norm text;
+  v_idx  integer;
+BEGIN
+  IF p_categories IS NULL THEN
+    RETURN ARRAY[]::text[];
+  END IF;
+  IF array_ndims(p_categories) > 1 THEN
+    RAISE EXCEPTION 'notes categories must be a one-dimensional list'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
+  END IF;
+  IF COALESCE(cardinality(p_categories), 0) > 20 THEN
+    RAISE EXCEPTION 'notes categories exceed the limit of 20'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
+  END IF;
+  FOR v_idx IN 1 .. COALESCE(cardinality(p_categories), 0) LOOP
+    v_raw := p_categories[v_idx];
+    IF v_raw IS NULL THEN
+      RAISE EXCEPTION 'notes category must not be null'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
+    END IF;
+    v_norm := public.notes_category_normalize_one(v_raw);
+    CONTINUE WHEN v_norm IS NULL;
+    IF NOT (lower(v_norm) = ANY(v_seen)) THEN
+      IF cardinality(v_out) >= 20 THEN
+        RAISE EXCEPTION 'notes categories exceed the limit of 20'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
+      END IF;
+      v_out := array_append(v_out, v_norm);
+      v_seen := array_append(v_seen, lower(v_norm));
+    END IF;
+  END LOOP;
+  RETURN v_out;
+END;
+$$;
+
+-- Pure state-invariant predicate for the notes_pages.categories CHECK.
+CREATE OR REPLACE FUNCTION public.notes_categories_valid(p_categories text[])
+RETURNS boolean
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_seen text[] := ARRAY[]::text[];
+  v_raw  text;
+  v_norm text;
+  v_idx  integer;
+BEGIN
+  IF p_categories IS NULL THEN
+    RETURN TRUE;
+  END IF;
+  IF array_ndims(p_categories) > 1 THEN
+    RETURN FALSE;
+  END IF;
+  IF cardinality(p_categories) > 20 THEN
+    RETURN FALSE;
+  END IF;
+  FOR v_idx IN 1 .. COALESCE(cardinality(p_categories), 0) LOOP
+    v_raw := p_categories[v_idx];
+    IF v_raw IS NULL OR char_length(v_raw) > 64 OR v_raw = '' THEN
+      RETURN FALSE;
+    END IF;
+    v_norm := btrim(regexp_replace(normalize(v_raw, NFC), E'[ \t\r\n\f\013]+', ' ', 'g'), E' \t\r\n\f\013');
+    IF v_norm <> v_raw OR lower(v_norm) = ANY(v_seen) THEN
+      RETURN FALSE;
+    END IF;
+    v_seen := array_append(v_seen, lower(v_norm));
+  END LOOP;
+  RETURN TRUE;
+END;
+$$;
+
+-- Shared category match rule (case-insensitive against normalized stored tags).
+CREATE OR REPLACE FUNCTION public.notes_category_matches(
+  p_categories text[],
+  p_category   text
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN p_category IS NULL OR btrim(p_category, E' \t\r\n\f\013') = '' THEN TRUE
+    WHEN p_categories IS NULL THEN FALSE
+    ELSE EXISTS (
+      SELECT 1
+        FROM unnest(p_categories) AS c(value)
+       WHERE lower(c.value) = lower(
+               btrim(regexp_replace(normalize(btrim(p_category, E' \t\r\n\f\013'), NFC), E'[ \t\r\n\f\013]+', ' ', 'g'), E' \t\r\n\f\013')
+             )
+    )
+  END
+$$;
+
+-- Title normalization: NFC + trim + length guard. Empty titles are legal for
+-- pages (E01 quick notes compatibility); notebook/section titles reject empty.
+CREATE OR REPLACE FUNCTION public.notes_title_normalize(p_title text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_title text;
+BEGIN
+  IF p_title IS NULL THEN
+    RAISE EXCEPTION 'notes title is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_title"}';
+  END IF;
+  v_title := btrim(normalize(p_title, NFC), E' \t\r\n\f\013');
+  IF char_length(v_title) > 200 THEN
+    RAISE EXCEPTION 'notes title exceeds 200 characters'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_title"}';
+  END IF;
+  RETURN v_title;
+END;
+$$;
+
+-- Fixed color token palette shared with the Rust domain.
+CREATE OR REPLACE FUNCTION public.notes_color_palette()
+RETURNS text[]
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT ARRAY['yellow', 'green', 'blue', 'pink', 'purple', 'white']::text[]
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_color_validate(p_color text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+  IF p_color IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF NOT (p_color = ANY(public.notes_color_palette())) THEN
+    RAISE EXCEPTION 'invalid notes color token'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_color"}';
+  END IF;
+  RETURN p_color;
+END;
+$$;
+
+-- Link href validation: no control characters, trimmed length 1..2048, no
+-- protocol-relative URLs and only http/https/mailto schemes. URL values are
+-- never fetched server-side and are not included in search_text.
+CREATE OR REPLACE FUNCTION public.notes_link_validate(p_href text)
+RETURNS void
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_trim   text;
+  v_scheme text;
+BEGIN
+  IF p_href IS NULL OR jsonb_typeof(to_jsonb(p_href)) <> 'string' THEN
+    RAISE EXCEPTION 'notes link href is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  IF p_href ~ '[[:cntrl:]]' OR p_href ~ E'[\u0080-\u009F]' THEN
+    RAISE EXCEPTION 'notes link contains control characters'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  v_trim := btrim(p_href, E' \t\r\n\f\013');
+  IF v_trim = '' OR char_length(v_trim) > 2048 THEN
+    RAISE EXCEPTION 'notes link length is invalid'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  IF v_trim ~ E'[ \t\r\n\f\013]' THEN
+    RAISE EXCEPTION 'notes link contains whitespace'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  IF left(v_trim, 2) = '//' THEN
+    RAISE EXCEPTION 'protocol-relative notes links are forbidden'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  v_scheme := lower(substring(v_trim FROM '^([A-Za-z][A-Za-z0-9+.-]*):'));
+  IF v_scheme IS NULL OR NOT (v_scheme = ANY(ARRAY['http', 'https', 'mailto'])) THEN
+    RAISE EXCEPTION 'notes link scheme is not allowed'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+  IF v_scheme IN ('http', 'https') THEN
+    IF v_trim !~* '^https?://[^/]+(/.*)?$' THEN
+      RAISE EXCEPTION 'notes http link is malformed'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+    END IF;
+  ELSIF length(v_trim) <= 7 THEN
+    RAISE EXCEPTION 'notes mailto link is malformed'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+  END IF;
+END;
+$$;
+
+-- Canonical content v1 structural validator. Allowed nodes:
+-- doc, paragraph, text, bulletList, orderedList, listItem, taskList, taskItem.
+-- Marks: bold, italic, link(attrs.href). Attrs: orderedList.start,
+-- taskItem.checked. Unknown nodes/attrs/marks or future schema versions fail
+-- closed with BZ335; byte/node/text ceilings raise BZ336.
+CREATE OR REPLACE FUNCTION public.notes_content_validate_node(
+  p_node        jsonb,
+  p_depth       integer,
+  p_list_depth  integer,
+  p_parent_kind text
+)
+RETURNS integer
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_type      text;
+  v_key       text;
+  v_child     jsonb;
+  v_attr      text;
+  v_count     integer := 1;
+  v_list_deep integer := p_list_depth;
+  v_mark      jsonb;
+  v_mark_type text;
+  v_mark_key  text;
+  v_href      text;
+  v_has_para  boolean := FALSE;
+  v_start     jsonb;
+  v_checked   jsonb;
+BEGIN
+  IF p_depth > 32 THEN
+    RAISE EXCEPTION 'notes document exceeds the maximum depth'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+  IF p_node IS NULL OR jsonb_typeof(p_node) <> 'object' THEN
+    RAISE EXCEPTION 'notes document node must be an object'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+  v_type := p_node->>'type';
+  IF v_type IS NULL OR NOT (v_type = ANY(ARRAY[
+    'doc', 'paragraph', 'text', 'bulletList', 'orderedList',
+    'listItem', 'taskList', 'taskItem'
+  ])) THEN
+    RAISE EXCEPTION 'unsupported notes document node'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+
+  -- Parent/child grammar.
+  IF v_type = 'doc' THEN
+    IF p_parent_kind IS NOT NULL THEN
+      RAISE EXCEPTION 'doc must be the document root'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF p_parent_kind IS NULL THEN
+    RAISE EXCEPTION 'document root must be doc'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  ELSIF v_type = 'text' THEN
+    IF p_parent_kind NOT IN ('paragraph', 'listItem', 'taskItem') THEN
+      RAISE EXCEPTION 'text node is not allowed here'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF v_type = 'paragraph' THEN
+    IF p_parent_kind NOT IN ('doc', 'listItem', 'taskItem') THEN
+      RAISE EXCEPTION 'paragraph node is not allowed here'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF v_type IN ('bulletList', 'orderedList') THEN
+    IF p_parent_kind NOT IN ('doc', 'listItem', 'taskItem') THEN
+      RAISE EXCEPTION 'list node is not allowed here'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF v_type = 'listItem' THEN
+    IF p_parent_kind NOT IN ('bulletList', 'orderedList') THEN
+      RAISE EXCEPTION 'listItem is only allowed inside a bullet/ordered list'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF v_type = 'taskList' THEN
+    IF p_parent_kind NOT IN ('doc', 'listItem', 'taskItem') THEN
+      RAISE EXCEPTION 'taskList node is not allowed here'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  ELSIF v_type = 'taskItem' THEN
+    IF p_parent_kind IS DISTINCT FROM 'taskList' THEN
+      RAISE EXCEPTION 'taskItem is only allowed inside a taskList'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  END IF;
+
+  IF v_type IN ('bulletList', 'orderedList', 'taskList') THEN
+    v_list_deep := p_list_depth + 1;
+    IF v_list_deep > 8 THEN
+      RAISE EXCEPTION 'notes list nesting exceeds 8'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  END IF;
+
+  -- Attribute / mark whitelist.
+  FOR v_key IN SELECT jsonb_object_keys(p_node) LOOP
+    IF v_key NOT IN ('type', 'attrs', 'content', 'marks', 'text') THEN
+      RAISE EXCEPTION 'unknown notes node property'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    IF v_key = 'attrs' AND v_type NOT IN ('orderedList', 'taskItem') THEN
+      RAISE EXCEPTION 'notes node does not allow attrs'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    IF v_key = 'marks' AND v_type <> 'text' THEN
+      RAISE EXCEPTION 'only text nodes may carry marks'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    IF v_key = 'text' AND v_type <> 'text' THEN
+      RAISE EXCEPTION 'only text nodes may carry text'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    IF v_key = 'content' AND v_type = 'text' THEN
+      RAISE EXCEPTION 'text nodes cannot have content'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+  END LOOP;
+
+  IF v_type = 'text' THEN
+    IF NOT (p_node ? 'text') OR jsonb_typeof(p_node->'text') <> 'string' THEN
+      RAISE EXCEPTION 'text node requires a string text field'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    IF char_length(p_node->>'text') > 20000 THEN
+      RAISE EXCEPTION 'notes text node exceeds 20000 characters'
+        USING ERRCODE = 'BZ336',
+              HINT = '{"type":"invalidArguments","slug":"notes_document_too_large"}';
+    END IF;
+    IF p_node ? 'marks' THEN
+      IF jsonb_typeof(p_node->'marks') <> 'array' THEN
+        RAISE EXCEPTION 'text marks must be an array'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+      END IF;
+      FOR v_mark IN SELECT value FROM jsonb_array_elements(p_node->'marks') LOOP
+        IF jsonb_typeof(v_mark) <> 'object' THEN
+          RAISE EXCEPTION 'mark must be an object'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+        v_mark_type := v_mark->>'type';
+        IF v_mark_type IS NULL OR NOT (v_mark_type = ANY(ARRAY['bold', 'italic', 'link'])) THEN
+          RAISE EXCEPTION 'unsupported notes mark'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+        FOR v_mark_key IN SELECT jsonb_object_keys(v_mark) LOOP
+          IF v_mark_key NOT IN ('type', 'attrs') THEN
+            RAISE EXCEPTION 'unknown notes mark property'
+              USING ERRCODE = 'BZ335',
+                    HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+          END IF;
+          IF v_mark_key = 'attrs' AND v_mark_type <> 'link' THEN
+            RAISE EXCEPTION 'bold/italic marks do not accept attrs'
+              USING ERRCODE = 'BZ335',
+                    HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+          END IF;
+        END LOOP;
+        IF v_mark_type = 'link' THEN
+          IF NOT (v_mark ? 'attrs') OR jsonb_typeof(v_mark->'attrs') <> 'object'
+             OR NOT ((v_mark->'attrs') ? 'href')
+             OR jsonb_typeof(v_mark->'attrs'->'href') <> 'string' THEN
+            RAISE EXCEPTION 'link mark requires string href'
+              USING ERRCODE = 'BZ335',
+                    HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+          END IF;
+          FOR v_mark_key IN SELECT jsonb_object_keys(v_mark->'attrs') LOOP
+            IF v_mark_key <> 'href' THEN
+              RAISE EXCEPTION 'unknown notes link mark attribute'
+                USING ERRCODE = 'BZ335',
+                      HINT = '{"type":"invalidArguments","slug":"notes_invalid_link"}';
+            END IF;
+          END LOOP;
+          v_href := v_mark->'attrs'->>'href';
+          PERFORM public.notes_link_validate(v_href);
+        ELSIF v_mark ? 'attrs' AND jsonb_typeof(v_mark->'attrs') <> 'object' THEN
+          RAISE EXCEPTION 'mark attrs must be an object'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+      END LOOP;
+    END IF;
+  END IF;
+
+  IF v_type = 'orderedList' AND p_node ? 'attrs' THEN
+    IF jsonb_typeof(p_node->'attrs') <> 'object' THEN
+      RAISE EXCEPTION 'orderedList attrs must be an object'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    FOR v_attr IN SELECT jsonb_object_keys(p_node->'attrs') LOOP
+      IF v_attr <> 'start' THEN
+        RAISE EXCEPTION 'unknown orderedList attribute'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+      END IF;
+    END LOOP;
+    IF (p_node->'attrs') ? 'start' THEN
+      v_start := p_node->'attrs'->'start';
+      IF jsonb_typeof(v_start) <> 'number'
+         OR (v_start::text) !~ '^[0-9]+$'
+         OR (v_start::text)::numeric < 1
+         OR (v_start::text)::numeric > 1000000 THEN
+        RAISE EXCEPTION 'orderedList start must be a positive integer'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+      END IF;
+    END IF;
+  END IF;
+
+  IF v_type = 'taskItem' AND p_node ? 'attrs' THEN
+    IF jsonb_typeof(p_node->'attrs') <> 'object' THEN
+      RAISE EXCEPTION 'taskItem attrs must be an object'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    FOR v_attr IN SELECT jsonb_object_keys(p_node->'attrs') LOOP
+      IF v_attr <> 'checked' THEN
+        RAISE EXCEPTION 'unknown taskItem attribute'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+      END IF;
+    END LOOP;
+    IF (p_node->'attrs') ? 'checked' THEN
+      v_checked := p_node->'attrs'->'checked';
+      IF jsonb_typeof(v_checked) <> 'boolean' THEN
+        RAISE EXCEPTION 'taskItem checked must be boolean'
+          USING ERRCODE = 'BZ335',
+                HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+      END IF;
+    END IF;
+  END IF;
+
+  IF p_node ? 'content' THEN
+    IF jsonb_typeof(p_node->'content') <> 'array' THEN
+      RAISE EXCEPTION 'notes node content must be an array'
+        USING ERRCODE = 'BZ335',
+              HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+    END IF;
+    FOR v_child IN SELECT value FROM jsonb_array_elements(p_node->'content') LOOP
+      IF v_type IN ('bulletList', 'orderedList') THEN
+        IF v_child->>'type' IS DISTINCT FROM 'listItem' THEN
+          RAISE EXCEPTION 'ordered/bullet lists may only contain listItem'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+      ELSIF v_type = 'taskList' THEN
+        IF v_child->>'type' IS DISTINCT FROM 'taskItem' THEN
+          RAISE EXCEPTION 'taskList may only contain taskItem'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+      ELSIF v_type = 'paragraph' THEN
+        IF v_child->>'type' IS DISTINCT FROM 'text' THEN
+          RAISE EXCEPTION 'paragraph may only contain text'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+      ELSIF v_type = 'doc' THEN
+        IF v_child->>'type' NOT IN ('paragraph', 'bulletList', 'orderedList', 'taskList') THEN
+          RAISE EXCEPTION 'doc may only contain block nodes'
+            USING ERRCODE = 'BZ335',
+                  HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+        END IF;
+      END IF;
+      IF v_child->>'type' = 'paragraph' THEN
+        v_has_para := TRUE;
+      END IF;
+      v_count := v_count + public.notes_content_validate_node(
+        v_child, p_depth + 1, v_list_deep, v_type
+      );
+      IF v_count > 2000 THEN
+        RAISE EXCEPTION 'notes document exceeds 2000 nodes'
+          USING ERRCODE = 'BZ336',
+                HINT = '{"type":"invalidArguments","slug":"notes_document_too_large"}';
+      END IF;
+    END LOOP;
+  END IF;
+
+  IF v_type = 'doc' AND NOT (p_node ? 'content') THEN
+    RAISE EXCEPTION 'doc requires a content array'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+  IF v_type IN ('listItem', 'taskItem') AND NOT v_has_para THEN
+    RAISE EXCEPTION 'list items require at least one paragraph'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+
+  RETURN v_count;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_content_validate(p_content jsonb)
+RETURNS void
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+  IF p_content IS NULL OR jsonb_typeof(p_content) <> 'object' THEN
+    RAISE EXCEPTION 'notes document must be a JSON object'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
+  IF octet_length(p_content::text) > 262144 THEN
+    RAISE EXCEPTION 'notes document exceeds 256 KiB'
+      USING ERRCODE = 'BZ336',
+            HINT = '{"type":"invalidArguments","slug":"notes_document_too_large"}';
+  END IF;
+  PERFORM public.notes_content_validate_node(p_content, 1, 0, NULL);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_content_collect_text(p_node jsonb)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_type text;
+  v_out  text := '';
+  v_item jsonb;
+BEGIN
+  IF p_node IS NULL OR jsonb_typeof(p_node) <> 'object' THEN
+    RETURN '';
+  END IF;
+  v_type := p_node->>'type';
+  IF v_type = 'text' THEN
+    RETURN COALESCE(p_node->>'text', '');
+  END IF;
+  IF p_node ? 'content' AND jsonb_typeof(p_node->'content') = 'array' THEN
+    FOR v_item IN SELECT value FROM jsonb_array_elements(p_node->'content') LOOP
+      v_out := v_out || public.notes_content_collect_text(v_item);
+    END LOOP;
+  END IF;
+  IF v_type IN ('paragraph', 'listItem', 'taskItem') THEN
+    v_out := v_out || E'\n';
+  END IF;
+  RETURN v_out;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_content_search_text(p_content jsonb)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_raw  text;
+  v_norm text;
+BEGIN
+  v_raw := public.notes_content_collect_text(p_content);
+  v_norm := btrim(regexp_replace(v_raw, E'[ \t\r\n\f\013]+', ' ', 'g'), E' \t\r\n\f\013');
+  IF octet_length(v_norm) > 65536 THEN
+    RAISE EXCEPTION 'notes search text exceeds 64 KiB'
+      USING ERRCODE = 'BZ336',
+            HINT = '{"type":"invalidArguments","slug":"notes_document_too_large"}';
+  END IF;
+  RETURN v_norm;
+END;
+$$;
+
+-- Escape a search query as a literal ILIKE pattern (%, _ and \ are literal).
+CREATE OR REPLACE FUNCTION public.notes_like_pattern(p_q text)
+RETURNS text
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  v_q text;
+BEGIN
+  IF p_q IS NULL THEN
+    RETURN NULL;
+  END IF;
+  v_q := btrim(p_q, E' \t\r\n\f\013');
+  v_q := replace(v_q, E'\\', E'\\\\');
+  v_q := replace(v_q, '%', '\%');
+  v_q := replace(v_q, '_', '\_');
+  RETURN '%' || v_q || '%';
+END;
 $$;
 
 -- From sql/reducers/notes_audit_write.sql
@@ -293,7 +1033,7 @@ BEGIN
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   IF p_target_type IS NOT NULL
-     AND p_target_type NOT IN ('notebook', 'section', 'page', 'import_batch', 'import_item') THEN
+     AND p_target_type NOT IN ('notebook', 'section', 'page', 'attachment', 'member', 'import_batch', 'import_item') THEN
     RAISE EXCEPTION 'invalid notes audit target type'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
@@ -354,11 +1094,13 @@ CREATE OR REPLACE FUNCTION public.notes_receipt_replay(
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
-SECURITY INVOKER
+SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_row RECORD;
+  v_role text;
+  v_grant uuid;
   v_out jsonb;
   v_title text;
   v_copied_from uuid;
@@ -368,7 +1110,8 @@ BEGIN
     RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
   END IF;
   IF public.notes_account_active(p_owner_user_id) IS DISTINCT FROM 'active' THEN
-    RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
   IF p_operation_id IS NULL THEN
     RAISE EXCEPTION 'notes operation id is required'
@@ -387,23 +1130,69 @@ BEGIN
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
-  IF v_row.operation_kind IS DISTINCT FROM p_operation_kind
+  -- Import receipts belong to the active owner and carry no notebook grant.
+  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
+                               'import_item_correct','import_item_resolve') THEN
+    IF v_row.operation_kind IS DISTINCT FROM p_operation_kind
+       OR v_row.request_digest IS DISTINCT FROM p_request_digest
+       OR v_row.actor_grant_id IS NOT NULL THEN
+      RAISE EXCEPTION 'notes idempotency key reused with different request'
+        USING ERRCODE = 'BZ339', HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
+    END IF;
+    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
+    RETURN jsonb_strip_nulls(jsonb_build_object(
+      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
+      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
+      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
+      'pageId', v_row.result_page_id
+    ));
+  END IF;
+  v_role := public.notes_notebook_role(p_owner_user_id, v_row.result_notebook_id);
+  IF v_role IS NULL OR (v_role <> 'owner' AND (
+      v_role <> 'editor' OR v_row.operation_kind NOT IN ('page_save','attachment_add','attachment_remove')
+      OR (v_row.operation_kind <> 'page_save'
+          AND NOT public.notes_attachment_access(p_owner_user_id, v_row.result_notebook_id))
+  )) THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF v_role = 'editor' THEN
+    SELECT m.grant_id INTO v_grant FROM public.notes_notebook_members m
+     WHERE m.member_user_id = p_owner_user_id AND m.notebook_id = v_row.result_notebook_id;
+  END IF;
+  IF v_row.result_page_id IS NOT NULL AND v_row.operation_kind <> 'page_delete' AND NOT EXISTS (
+    SELECT 1 FROM public.notes_pages p
+     WHERE p.id = v_row.result_page_id AND p.notebook_id = v_row.result_notebook_id
+       AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role
+  ) THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF (v_role = 'editor' AND v_grant IS NULL)
+     OR (v_row.operation_kind IN ('page_save','attachment_add','attachment_remove','page_create_attached',
+                                  'page_share_copy','page_create','page_move','page_copy','quick_page_create',
+                                  'quick_page_from_mail','page_mail_ref_attach','page_mail_ref_detach')
+         AND (v_row.result_page_id IS NULL OR v_row.result_revision IS NULL))
+     OR (v_row.result_outcome = 'conflict_copy' AND NOT EXISTS (
+       SELECT 1 FROM public.notes_pages p WHERE p.id = v_row.result_conflict_page_id
+         AND p.notebook_id = v_row.result_notebook_id AND p.conflict_of_page_id = v_row.result_page_id
+         AND public.notes_notebook_role(p_owner_user_id,p.notebook_id) = v_role
+     ))
+     OR v_row.actor_grant_id IS DISTINCT FROM v_grant OR v_row.operation_kind IS DISTINCT FROM p_operation_kind
      OR v_row.request_digest IS DISTINCT FROM p_request_digest THEN
     RAISE EXCEPTION 'notes idempotency key reused with different request'
       USING ERRCODE = 'BZ339',
             HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
   END IF;
 
-  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
-                               'import_item_correct','import_item_resolve') THEN
-    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
-    v_out := jsonb_strip_nulls(jsonb_build_object(
-      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
-      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
-      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
-      'pageId', v_row.result_page_id
-    ));
-  ELSIF v_row.operation_kind IN ('notebook_create', 'notebook_rename') THEN
+  IF v_row.operation_kind IN ('member_set','member_revoke') THEN
+    RETURN jsonb_build_object('outcome', v_row.result_outcome, 'notebookId', v_row.result_notebook_id,
+      'aclVersion', v_row.result_acl_version::text, 'memberScopeId', v_row.result_member_scope_id::text);
+  ELSIF v_row.operation_kind IN ('page_share_copy','page_create_attached','attachment_add','attachment_remove') THEN
+    RETURN jsonb_build_object('outcome', v_row.result_outcome, 'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id, 'sectionId', v_row.result_section_id,
+      'revision', v_row.result_revision, 'attachmentIds', coalesce(v_row.result_attachment_ids, ARRAY[]::uuid[]));
+  ELSIF v_row.operation_kind IN ('notebook_create', 'notebook_rename', 'shared_notebook_create') THEN
     SELECT n.title INTO v_title
       FROM public.notes_notebooks n
      WHERE n.id = v_row.result_notebook_id
@@ -415,6 +1204,9 @@ BEGIN
       'title', COALESCE(v_title, ''),
       'kind', 'standard'
     );
+    IF v_row.operation_kind = 'shared_notebook_create' THEN
+      v_out := v_out || jsonb_build_object('isShared', true, 'aclVersion', '0');
+    END IF;
   ELSIF v_row.operation_kind = 'notebook_delete' THEN
     v_out := jsonb_build_object(
       'outcome', v_row.result_outcome,
@@ -472,7 +1264,7 @@ BEGIN
       SELECT p.conflict_base_revision INTO v_conflict_base
         FROM public.notes_pages p
        WHERE p.id = v_row.result_conflict_page_id
-         AND p.owner_user_id = p_owner_user_id;
+         AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role;
       v_out := jsonb_build_object(
         'outcome', v_row.result_outcome,
         'pageId', v_row.result_page_id,
@@ -502,7 +1294,7 @@ BEGIN
                             (SELECT public.notes_iso_utc(p.updated_at)
                                FROM public.notes_pages p
                               WHERE p.id = v_row.result_page_id
-                                AND p.owner_user_id = p_owner_user_id),
+                                AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role),
                             public.notes_iso_utc(v_row.created_at))
                      END,
         'sourceTreeVersion', v_row.result_source_tree_version,
@@ -529,7 +1321,7 @@ BEGIN
     SELECT p.copied_from_page_id INTO v_copied_from
       FROM public.notes_pages p
      WHERE p.id = v_row.result_page_id
-       AND p.owner_user_id = p_owner_user_id;
+       AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role;
     v_out := jsonb_build_object(
       'outcome', v_row.result_outcome,
       'id', v_row.result_page_id,
@@ -600,6 +1392,147 @@ BEGIN
 END;
 $$;
 
+-- From sql/reducers/notes_authorized_replay.sql
+-- audit: EXEMPT Notes mutations audit within the calling transaction.
+CREATE OR REPLACE FUNCTION public.notes_authorized_replay(
+  p_user_id bigint, p_operation_id uuid, p_kind text, p_digest text, p_target jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_keys text[];
+  v_page uuid := (p_target->>'pageId')::uuid;
+  v_section uuid := (p_target->>'sectionId')::uuid;
+  v_notebook uuid := (p_target->>'notebookId')::uuid;
+  v_source uuid;
+  v_target uuid;
+  v_anchor uuid;
+  v_replay jsonb;
+BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
+  v_keys := CASE p_kind
+    -- Import commands bind the target IDs and package bytes in the request
+    -- digest. Their owner-only metadata can outlive both batch and page.
+    WHEN 'import_batch_create' THEN ARRAY[]::text[]
+    WHEN 'import_batch_run' THEN ARRAY[]::text[]
+    WHEN 'import_batch_cancel' THEN ARRAY[]::text[]
+    WHEN 'import_item_correct' THEN ARRAY[]::text[]
+    WHEN 'import_item_resolve' THEN ARRAY[]::text[]
+    WHEN 'notebook_create' THEN ARRAY[]::text[]
+    WHEN 'notebook_rename' THEN ARRAY['notebookId']::text[]
+    WHEN 'notebook_delete' THEN ARRAY['notebookId']::text[]
+    WHEN 'section_create' THEN ARRAY['notebookId']::text[]
+    WHEN 'section_rename' THEN ARRAY['sectionId']::text[]
+    WHEN 'section_delete' THEN ARRAY['sectionId']::text[]
+    WHEN 'page_create' THEN ARRAY['sectionId','parent','before','after']::text[]
+    WHEN 'page_move' THEN ARRAY['sectionId','pageId','parent','before','after']::text[]
+    WHEN 'page_copy' THEN ARRAY['sectionId','pageId','parent']::text[]
+    WHEN 'page_delete' THEN ARRAY['pageId']::text[]
+    WHEN 'quick_page_create' THEN ARRAY[]::text[]
+    WHEN 'quick_page_from_mail' THEN ARRAY['mailbox','message','received']::text[]
+    WHEN 'page_mail_ref_attach' THEN ARRAY['mailbox','message','received','pageId']::text[]
+    WHEN 'page_mail_ref_detach' THEN ARRAY['pageId','refId']::text[]
+    WHEN 'page_create_attached' THEN ARRAY['sectionId']::text[]
+    WHEN 'attachment_add' THEN ARRAY['pageId']::text[]
+  END;
+  IF v_keys IS NULL OR p_target IS NULL OR jsonb_typeof(p_target) <> 'object'
+     OR NOT (p_target ?& v_keys) OR p_target - v_keys <> '{}'::jsonb THEN
+    RAISE EXCEPTION 'invalid notes request'
+      USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_target ? 'notebookId' AND public.notes_notebook_role(p_user_id, v_notebook) IS DISTINCT FROM 'owner' THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_target ? 'pageId' THEN
+    SELECT p.notebook_id INTO v_source FROM public.notes_pages p
+     WHERE p.id = v_page AND (
+       (p.owner_user_id = p_user_id AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner')
+       OR (p_kind = 'attachment_add' AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'editor'
+           AND public.notes_attachment_access(p_user_id, p.notebook_id)));
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    END IF;
+  END IF;
+  IF p_target ? 'sectionId' THEN
+    SELECT s.notebook_id INTO v_target FROM public.notes_sections s
+     WHERE s.id = v_section AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner';
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    END IF;
+    IF p_kind = 'page_move' AND v_source <> v_target THEN
+      RAISE EXCEPTION 'invalid notes request'
+      USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+    END IF;
+    IF p_kind = 'page_copy' AND v_source <> v_target AND EXISTS (
+      SELECT 1 FROM public.notes_notebooks WHERE id = v_target AND owner_user_id = p_user_id AND is_shared
+    ) THEN
+      RAISE EXCEPTION 'invalid notes request'
+      USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+    END IF;
+    FOREACH v_anchor IN ARRAY ARRAY[(p_target->>'parent')::uuid, (p_target->>'before')::uuid,
+                                     (p_target->>'after')::uuid] LOOP
+      IF v_anchor IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM public.notes_pages p
+         WHERE p.id = v_anchor AND p.section_id = v_section AND p.owner_user_id = p_user_id
+           AND p.notebook_id = v_target
+      ) THEN
+        RAISE EXCEPTION 'notes anchor or parent is invalid'
+          USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_move"}';
+      END IF;
+    END LOOP;
+  END IF;
+  IF p_target ? 'mailbox' AND public.notes_mail_ref_can_read(p_user_id,
+      (p_target->>'mailbox')::bigint, (p_target->>'message')::bigint,
+      (p_target->>'received')::timestamptz) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_kind = 'page_mail_ref_detach' AND NOT EXISTS (
+    SELECT 1 FROM public.notes_page_email_refs r WHERE r.owner_user_id = p_user_id
+      AND r.id = (p_target->>'refId')::uuid AND r.page_id = v_page
+  ) AND NOT EXISTS (
+    SELECT 1 FROM public.notes_operation_receipts r WHERE r.owner_user_id = p_user_id
+      AND r.operation_id = p_operation_id AND r.operation_kind = p_kind
+      AND r.result_page_id = v_page AND r.result_ref_id = (p_target->>'refId')::uuid
+  ) THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  v_replay := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
+  IF v_replay IS NOT NULL AND (
+      (v_page IS NOT NULL AND p_kind <> 'page_copy' AND (v_replay->>'pageId')::uuid IS DISTINCT FROM v_page)
+      OR (v_section IS NOT NULL AND (v_replay->>'sectionId')::uuid IS DISTINCT FROM v_section)
+      OR (v_notebook IS NOT NULL AND (v_replay->>'notebookId')::uuid IS DISTINCT FROM v_notebook)
+      OR (p_kind = 'page_copy' AND (v_replay->>'copiedFromPageId')::uuid IS DISTINCT FROM v_page)
+      OR (p_kind = 'page_mail_ref_detach' AND v_replay->>'refId' IS DISTINCT FROM p_target->>'refId')
+      OR (p_target ? 'mailbox' AND NOT EXISTS (
+        SELECT 1 FROM public.notes_page_email_refs r
+         WHERE r.owner_user_id = p_user_id AND r.id = (v_replay->>'refId')::uuid
+           AND r.page_id = (v_replay->>'pageId')::uuid
+           AND r.source_mailbox_id = (p_target->>'mailbox')::bigint
+           AND r.source_message_id = (p_target->>'message')::bigint
+           AND r.source_received_at = (p_target->>'received')::timestamptz))
+  ) THEN
+    RAISE EXCEPTION 'notes idempotency conflict'
+      USING ERRCODE = 'BZ339', HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
+  END IF;
+  RETURN v_replay;
+END;
+$$;
+
 -- From sql/reducers/notes_purge_user.sql
 -- notes_purge_user.sql — the single account-erasure purge path for Notes
 -- (plan §3.2 F / §6.5 #11). SECURITY INVOKER, worker-only EXECUTE
@@ -608,8 +1541,9 @@ $$;
 -- Notes ownership/structure FK into users(id) is ON DELETE RESTRICT, so a
 -- missed purge fails closed at user deletion.
 --
--- Deletion order: import items, batches, sources, mail refs → pages → sections → notebooks → operation receipts. The
--- append-only notes_audit_log is intentionally retained (no FK to users).
+-- Revoke memberships and delete doomed roots before pages and receipts.
+-- Clear surviving attribution. Retain audit and revocation history.
+-- Remove import items, batches and sources before deleting pages.
 -- audit: EXEMPT account erasure purge is called inside audited user deletion.
 CREATE OR REPLACE FUNCTION public.notes_purge_user(p_user_id BIGINT)
 RETURNS void
@@ -622,9 +1556,38 @@ BEGIN
   IF p_user_id IS NULL THEN
     RETURN;
   END IF;
+  PERFORM 1 FROM public.notes_notebooks n
+   WHERE n.owner_user_id = p_user_id OR EXISTS (
+     SELECT 1 FROM public.notes_notebook_members m
+      WHERE m.notebook_id = n.id AND m.member_user_id = p_user_id
+   ) ORDER BY n.id FOR UPDATE;
+  PERFORM 1 FROM public.notes_notebook_members m
+   WHERE m.member_user_id = p_user_id OR m.notebook_id IN (
+     SELECT id FROM public.notes_notebooks WHERE owner_user_id = p_user_id
+   ) ORDER BY m.notebook_id, m.scope_id FOR UPDATE;
+  DELETE FROM public.notes_notebook_members m
+   WHERE m.member_user_id = p_user_id OR m.notebook_id IN (
+     SELECT id FROM public.notes_notebooks WHERE owner_user_id = p_user_id
+   );
+  DELETE FROM public.notes_page_attachments a
+   WHERE a.page_id IN (SELECT id FROM public.notes_pages WHERE owner_user_id = p_user_id)
+      OR a.notebook_id IN (SELECT id FROM public.notes_notebooks WHERE owner_user_id = p_user_id);
   DELETE FROM public.notes_import_items WHERE owner_user_id = p_user_id;
   DELETE FROM public.notes_import_batches WHERE owner_user_id = p_user_id;
   DELETE FROM public.notes_page_import_sources WHERE owner_user_id = p_user_id;
+  DELETE FROM public.notes_page_email_refs r
+   WHERE r.owner_user_id = p_user_id
+      OR r.page_id IN (
+           SELECT x.id
+             FROM public.notes_pages x
+            WHERE x.owner_user_id = p_user_id
+               OR x.notebook_id IN (
+                    SELECT n.id FROM public.notes_notebooks n WHERE n.owner_user_id = p_user_id
+                  )
+         );
+  UPDATE public.notes_pages SET created_by_user_id = NULL WHERE created_by_user_id = p_user_id;
+  UPDATE public.notes_pages SET updated_by_user_id = NULL WHERE updated_by_user_id = p_user_id;
+  UPDATE public.notes_page_attachments SET uploaded_by_user_id = NULL WHERE uploaded_by_user_id = p_user_id;
   -- Clear self/conflict references before DELETE so account erasure does not
   -- depend on FK delete actions (parent_page_id) and never leaves a half-null
   -- conflict pair from an ON DELETE SET NULL update.
@@ -652,16 +1615,6 @@ BEGIN
          END
    WHERE p.conflict_of_page_id IN (SELECT id FROM doomed)
       OR p.parent_page_id IN (SELECT id FROM doomed);
-  DELETE FROM public.notes_page_email_refs r
-   WHERE r.owner_user_id = p_user_id
-      OR r.page_id IN (
-           SELECT x.id
-             FROM public.notes_pages x
-            WHERE x.owner_user_id = p_user_id
-               OR x.notebook_id IN (
-                    SELECT n.id FROM public.notes_notebooks n WHERE n.owner_user_id = p_user_id
-                  )
-         );
   DELETE FROM public.notes_pages p
    WHERE p.owner_user_id = p_user_id
       OR p.notebook_id IN (
@@ -805,7 +1758,7 @@ BEGIN
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('notes:' || p_user_id || ':' || p_operation_id, 0));
-  v_result := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
+  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest, '{}'::jsonb);
   IF v_result IS NULL THEN
     PERFORM pg_advisory_xact_lock(hashtextextended('notes_import_batch:' || p_user_id || ':' ||
       coalesce(p_batch_id::text, 'quota'), 0));
@@ -912,7 +1865,7 @@ BEGIN
     coalesce(p_item_id,p_batch_id),p_request_id,p_operation_id,v_outcome,p_ip);
   PERFORM public.app_notify('notes:' || p_user_id, jsonb_build_object(
     'event',v_action,'batchId',p_batch_id,'revision',v_batch.revision,'status',v_batch.status)::text);
-  RETURN public.notes_receipt_replay(p_user_id,p_operation_id,p_kind,p_digest);
+  RETURN public.notes_authorized_replay(p_user_id,p_operation_id,p_kind,p_digest,'{}'::jsonb);
 END;
 $$;
 
@@ -1408,6 +2361,100 @@ REVOKE ALL ON FUNCTION public.notes_prune_import_batches(integer) FROM PUBLIC, s
 GRANT EXECUTE ON FUNCTION public.notes_prune_import_batches(integer) TO setjoin_worker;
 
 -- From sql/reducers/notes_tree.sql
+-- notes_tree.sql — read projections for notebooks tree and page detail (E03).
+-- SECURITY INVOKER + explicit notes_notebook_role predicates alongside FORCE
+-- RLS. Unauthorized or inactive actors observe NULL (HTTP 404) or empty lists
+-- without any resource-existence oracle. Quick notebooks are excluded from the
+-- standard tree; quick pages remain readable through page detail and search.
+-- audit: READ_ONLY
+
+CREATE OR REPLACE FUNCTION public.notes_iso_utc(p_ts TIMESTAMPTZ)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT to_char(p_ts AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_tree(
+  p_user_id     BIGINT,
+  p_notebook_id UUID
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc BIGINT;
+  v_out jsonb;
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  -- Directory visibility can materialize the GAL. Resolve each distinct
+  -- notebook author once for this statement, including repeated editors.
+  WITH authors AS MATERIALIZED (
+    SELECT a.user_id, public.notes_author_projection(p_user_id, p_notebook_id, a.user_id) AS label
+    FROM (
+      SELECT DISTINCT actor.user_id FROM public.notes_pages p
+      CROSS JOIN LATERAL (VALUES (p.created_by_user_id), (p.updated_by_user_id)) actor(user_id)
+       WHERE p.notebook_id = p_notebook_id AND actor.user_id IS NOT NULL
+         AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+    ) a
+  )
+  SELECT jsonb_build_object(
+    'notebook', jsonb_build_object(
+      'id', n.id,
+      'title', n.title,
+      'kind', n.kind,
+      'createdAt', public.notes_iso_utc(n.created_at),
+      'updatedAt', public.notes_iso_utc(n.updated_at)
+    ) || public.notes_permissions(p_user_id, n.id),
+    'sections', COALESCE(jsonb_agg(jsonb_build_object(
+      'id', s.id,
+      'title', s.title,
+      'position', s.position,
+      'isDefault', s.is_default,
+      'treeVersion', s.tree_version,
+      'pages', COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'id', p.id,
+          'parentPageId', p.parent_page_id,
+          'title', p.title,
+          'position', p.position,
+          'revision', p.revision,
+          'conflictOfPageId', p.conflict_of_page_id,
+          'createdBy', creator.label,
+          'updatedBy', editor.label,
+          'copiedFromPageId', CASE WHEN NOT n.is_shared THEN p.copied_from_page_id END,
+          'updatedAt', public.notes_iso_utc(p.updated_at)
+        ) ORDER BY p.position, p.id)
+          FROM public.notes_pages p
+          LEFT JOIN authors creator ON creator.user_id = p.created_by_user_id
+          LEFT JOIN authors editor ON editor.user_id = p.updated_by_user_id
+         WHERE p.section_id = s.id
+           AND p.notebook_id = n.id
+           AND public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
+      ), '[]'::jsonb)
+    ) ORDER BY s.position, s.id) FILTER (WHERE s.id IS NOT NULL), '[]'::jsonb)
+  )
+    INTO v_out
+    FROM public.notes_notebooks n
+    LEFT JOIN public.notes_sections s
+      ON s.notebook_id = n.id
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) IS NOT NULL
+   WHERE n.id = p_notebook_id
+     AND n.kind = 'standard'
+     AND public.notes_notebook_role(p_user_id, n.id) IS NOT NULL
+   GROUP BY n.id;
+  RETURN v_out;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.notes_page_get(
   p_user_id BIGINT,
   p_page_id UUID
@@ -1444,10 +2491,13 @@ BEGIN
     'color', p.color,
     'conflictOfPageId', p.conflict_of_page_id,
     'conflictBaseRevision', p.conflict_base_revision,
-    'copiedFromPageId', p.copied_from_page_id,
+    'createdBy', public.notes_author_projection(p_user_id, n.id, p.created_by_user_id),
+    'updatedBy', public.notes_author_projection(p_user_id, n.id, p.updated_by_user_id),
+    'copiedFromPageId', CASE WHEN NOT n.is_shared THEN p.copied_from_page_id END,
     'containerKind', n.kind,
     'mailRefs', public.notes_page_mail_refs_json(p_user_id, p.id)
-  ) || CASE WHEN p.owner_user_id = p_user_id
+  ) || public.notes_permissions(p_user_id, n.id)
+    || CASE WHEN p.owner_user_id = p_user_id
              AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
             THEN public.notes_import_origin(p_user_id,p.id) ELSE '{}'::jsonb END
     INTO v_out
@@ -1463,6 +2513,897 @@ END;
 $$;
 
 -- From sql/reducers/notes_mail_refs.sql
+-- notes_mail_refs.sql — E01 (#998, ARCH-045) zero-copy live-authorized mail
+-- references and quick-notes mail workflows.
+--
+-- public.notes_page_email_refs stores ONLY (id, owner_user_id, page_id,
+-- source_mailbox_id, source_message_id, source_received_at, created_at) — no
+-- copied subject, body, sender, snippet, or digest, and no FK to mailboxes or
+-- messages. Every read resolves live authorization through the two worker-owned
+-- SECURITY DEFINER STABLE helpers below (pinned search_path, no PUBLIC EXECUTE,
+-- explicit EXECUTE to setjoin_app and setjoin_worker).
+--
+-- Global lock order (extends notes_pages.sql):
+--   ① advisory lock (owner, operation_id) + receipt replay
+--   ①b advisory lock (owner, mailbox_id, message_id, received_at)
+--   → live notes_mail_ref_can_read (BZ334 on false; zero side effects)
+--   → ② notes_quick_ensure (quick create path only)
+--   → ④ section row FOR UPDATE
+--   → ⑤ page row FOR UPDATE
+--   → ⑥ insert/delete/receipt/audit/notify
+-- audit: EXEMPT mutations audit via notes_audit_write in the same transaction.
+
+CREATE OR REPLACE FUNCTION public.notes_mail_ref_can_read(
+  p_user_id     BIGINT,
+  p_mailbox_id  BIGINT,
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ
+)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc BIGINT;
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RETURN false;
+  END IF;
+  IF p_mailbox_id IS NULL OR p_message_id IS NULL OR p_received_at IS NULL THEN
+    RETURN false;
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RETURN false;
+  END IF;
+  IF public.check_user_app_entitlement(p_user_id, 'mail') IS DISTINCT FROM true THEN
+    RETURN false;
+  END IF;
+  RETURN EXISTS (
+    SELECT 1
+      FROM public.mailboxes m
+      JOIN public.messages msg
+        ON msg.mailbox_id = m.id
+     WHERE m.id = p_mailbox_id
+       AND m.enabled
+       AND public.mailbox_lifecycle_access_allowed(m.id)
+       AND (
+         m.user_id = p_user_id
+         OR EXISTS (
+           SELECT 1
+             FROM public.mailbox_delegates md
+            WHERE md.mailbox_id = m.id
+              AND md.user_id = p_user_id
+              AND md.permission IN ('read', 'send_as', 'send_on_behalf', 'full_access')
+         )
+       )
+       AND msg.id = p_message_id
+       AND msg.received_at = p_received_at
+       AND msg.deleted_at IS NULL
+       AND NOT msg.is_deleted
+       AND NOT EXISTS (
+         SELECT 1
+           FROM public.quarantined_messages qm
+          WHERE qm.mailbox_id = msg.mailbox_id
+            AND qm.message_id = msg.id
+            AND qm.released_at IS NULL
+            AND qm.rejected_at IS NULL
+       )
+       AND NOT EXISTS (
+         SELECT 1
+           FROM public.message_tags mt
+           JOIN public.tags t
+             ON t.id = mt.tag_id
+            AND t.mailbox_id = msg.mailbox_id
+          WHERE mt.message_id = msg.id
+            AND mt.received_at = msg.received_at
+            AND t.exclusive_group = 'quarantine'
+       )
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_mail_ref_resolve_one(
+  p_ref_id      UUID,
+  p_user_id     BIGINT,
+  p_mailbox_id  BIGINT,
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc BIGINT;
+  v_out jsonb;
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RETURN jsonb_build_object('id', p_ref_id, 'state', 'inaccessible');
+  END IF;
+  IF p_mailbox_id IS NULL OR p_message_id IS NULL OR p_received_at IS NULL THEN
+    RETURN jsonb_build_object('id', p_ref_id, 'state', 'inaccessible');
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RETURN jsonb_build_object('id', p_ref_id, 'state', 'inaccessible');
+  END IF;
+  IF public.check_user_app_entitlement(p_user_id, 'mail') IS DISTINCT FROM true THEN
+    RETURN jsonb_build_object('id', p_ref_id, 'state', 'inaccessible');
+  END IF;
+
+  SELECT jsonb_build_object(
+           'id', p_ref_id,
+           'state', 'available',
+           'mailboxId', msg.mailbox_id,
+           'messageId', msg.id,
+           'receivedAt', public.notes_iso_utc(msg.received_at),
+           'subject', msg.subject,
+           'fromAddr', msg.from_addr,
+           'fromName', msg.from_name,
+           'snippet', left(COALESCE(msg.body_text, ''), 160)
+         )
+    INTO v_out
+    FROM public.mailboxes m
+    JOIN public.messages msg
+      ON msg.mailbox_id = m.id
+   WHERE m.id = p_mailbox_id
+     AND m.enabled
+     AND public.mailbox_lifecycle_access_allowed(m.id)
+     AND (
+       m.user_id = p_user_id
+       OR EXISTS (
+         SELECT 1
+           FROM public.mailbox_delegates md
+          WHERE md.mailbox_id = m.id
+            AND md.user_id = p_user_id
+            AND md.permission IN ('read', 'send_as', 'send_on_behalf', 'full_access')
+       )
+     )
+     AND msg.id = p_message_id
+     AND msg.received_at = p_received_at
+     AND msg.deleted_at IS NULL
+     AND NOT msg.is_deleted
+     AND NOT EXISTS (
+       SELECT 1
+         FROM public.quarantined_messages qm
+        WHERE qm.mailbox_id = msg.mailbox_id
+          AND qm.message_id = msg.id
+          AND qm.released_at IS NULL
+          AND qm.rejected_at IS NULL
+     )
+     AND NOT EXISTS (
+       SELECT 1
+         FROM public.message_tags mt
+         JOIN public.tags t
+           ON t.id = mt.tag_id
+          AND t.mailbox_id = msg.mailbox_id
+        WHERE mt.message_id = msg.id
+          AND mt.received_at = msg.received_at
+          AND t.exclusive_group = 'quarantine'
+     );
+
+  RETURN COALESCE(v_out, jsonb_build_object('id', p_ref_id, 'state', 'inaccessible'));
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_page_mail_refs_json(
+  p_user_id BIGINT,
+  p_page_id UUID
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc BIGINT;
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  RETURN COALESCE((
+    SELECT jsonb_agg(
+             public.notes_mail_ref_resolve_one(
+               r.id,
+               p_user_id,
+               r.source_mailbox_id,
+               r.source_message_id,
+               r.source_received_at
+             )
+             ORDER BY r.created_at ASC, r.id ASC
+           )
+      FROM public.notes_page_email_refs r
+     WHERE r.owner_user_id = p_user_id
+       AND r.page_id = p_page_id
+  ), '[]'::jsonb);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_quick_page_from_mail(
+  p_user_id        BIGINT,
+  p_mailbox_id     BIGINT,
+  p_message_id     BIGINT,
+  p_received_at    TIMESTAMPTZ,
+  p_title          TEXT,
+  p_content        JSONB,
+  p_categories     TEXT[],
+  p_color          TEXT,
+  p_operation_id   UUID,
+  p_request_digest TEXT,
+  p_request_id     TEXT DEFAULT NULL,
+  p_ip             INET DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc            BIGINT;
+  v_replay         jsonb;
+  v_existing_ref   UUID;
+  v_existing_page  UUID;
+  v_notebook_id    UUID;
+  v_section_id     UUID;
+  v_parent_page_id UUID;
+  v_position       BIGINT;
+  v_revision       BIGINT;
+  v_tree_version   BIGINT;
+  v_title          TEXT;
+  v_content        JSONB;
+  v_categories     TEXT[];
+  v_color          TEXT;
+  v_search_text    TEXT;
+  v_page_id        UUID;
+  v_ref_id         UUID;
+  v_now            TIMESTAMPTZ := now();
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  -- Lock order ①: (owner, operation_id) advisory xact lock, then receipt replay.
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
+  );
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'quick_page_from_mail', p_request_digest,
+    jsonb_build_object('mailbox', p_mailbox_id, 'message', p_message_id, 'received', p_received_at)
+  );
+  IF v_replay IS NOT NULL THEN
+    RETURN v_replay;
+  END IF;
+
+  IF p_mailbox_id IS NULL OR p_mailbox_id < 1
+     OR p_message_id IS NULL OR p_message_id < 1
+     OR p_received_at IS NULL THEN
+    RAISE EXCEPTION 'notes mail source is invalid'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+
+  -- Lock order ①b: (owner, mail) advisory xact lock.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      'notes_mail_ref:' || p_user_id::text || ':' || p_mailbox_id::text || ':' ||
+      p_message_id::text || ':' || public.notes_iso_utc(p_received_at),
+      0
+    )
+  );
+
+  -- Live mail authorization check BEFORE any side-effect notebook creation.
+  IF public.notes_mail_ref_can_read(p_user_id, p_mailbox_id, p_message_id, p_received_at) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  v_title := public.notes_title_normalize(COALESCE(p_title, ''));
+  v_content := COALESCE(p_content, '{"type":"doc","content":[]}'::jsonb);
+  PERFORM public.notes_content_validate(v_content);
+  v_search_text := public.notes_content_search_text(v_content);
+  v_categories := public.notes_categories_normalize(p_categories);
+  v_color := public.notes_color_validate(p_color);
+
+  -- Check if this owner already has a live page linked to this mail.
+  SELECT r.id, r.page_id, p.notebook_id, p.section_id
+    INTO v_existing_ref, v_existing_page, v_notebook_id, v_section_id
+    FROM public.notes_page_email_refs r
+    JOIN public.notes_pages p
+      ON p.id = r.page_id
+     AND p.owner_user_id = p_user_id
+   WHERE r.owner_user_id = p_user_id
+     AND r.source_mailbox_id = p_mailbox_id
+     AND r.source_message_id = p_message_id
+     AND r.source_received_at = p_received_at
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+
+  IF v_existing_page IS NOT NULL THEN
+    -- Lock order ④ -> ⑤ on the existing page's actual section/page.
+    SELECT s.tree_version
+      INTO v_tree_version
+      FROM public.notes_sections s
+     WHERE s.id = v_section_id
+       AND s.notebook_id = v_notebook_id
+       AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+     FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'notes conflict'
+        USING ERRCODE = 'BZ338',
+              HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+    END IF;
+
+    SELECT p.parent_page_id, p.position, p.revision
+      INTO v_parent_page_id, v_position, v_revision
+      FROM public.notes_pages p
+     WHERE p.id = v_existing_page
+       AND p.owner_user_id = p_user_id
+       AND p.notebook_id = v_notebook_id
+       AND p.section_id = v_section_id
+       AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+     FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'notes conflict'
+        USING ERRCODE = 'BZ338',
+              HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+    END IF;
+    PERFORM 1
+      FROM public.notes_page_email_refs r
+     WHERE r.id = v_existing_ref
+       AND r.page_id = v_existing_page
+       AND r.owner_user_id = p_user_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'notes conflict'
+        USING ERRCODE = 'BZ338',
+              HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+    END IF;
+
+    INSERT INTO public.notes_operation_receipts (
+      owner_user_id, operation_id, operation_kind, request_digest,
+      result_outcome, result_page_id, result_ref_id, result_revision,
+      result_notebook_id, result_section_id, result_parent_page_id, result_position,
+      result_source_tree_version, result_target_tree_version, created_at
+    ) VALUES (
+      p_user_id, p_operation_id, 'quick_page_from_mail', p_request_digest,
+      'existing', v_existing_page, v_existing_ref, v_revision,
+      v_notebook_id, v_section_id, v_parent_page_id, v_position,
+      v_tree_version, v_tree_version, v_now
+    );
+
+    RETURN jsonb_build_object(
+      'outcome', 'existing',
+      'id', v_existing_page,
+      'pageId', v_existing_page,
+      'refId', v_existing_ref,
+      'notebookId', v_notebook_id,
+      'sectionId', v_section_id,
+      'parentPageId', v_parent_page_id,
+      'position', v_position,
+      'revision', v_revision,
+      'sourceTreeVersion', v_tree_version,
+      'targetTreeVersion', v_tree_version
+    );
+  END IF;
+
+  -- Lock order ②: quick notes container ensure.
+  SELECT e.notebook_id, e.section_id
+    INTO v_notebook_id, v_section_id
+    FROM public.notes_quick_notes_ensure(p_user_id) AS e;
+
+  -- Lock order ④: section row FOR UPDATE.
+  PERFORM 1 FROM public.notes_sections s
+   WHERE s.id = v_section_id
+     AND s.notebook_id = v_notebook_id
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  SELECT COALESCE(MAX(p.position), 0) + 1024 INTO v_position
+    FROM public.notes_pages p
+   WHERE p.section_id = v_section_id
+     AND p.parent_page_id IS NULL
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+
+  -- Lock order ⑤/⑥: insert page, zero-copy mail ref, tree_version bump,
+  -- receipt, audit, and notify in one transaction.
+  INSERT INTO public.notes_pages (
+    owner_user_id, notebook_id, section_id, parent_page_id, position,
+    title, content, content_schema_version, search_text, revision,
+    categories, color, updated_by_user_id, created_at, updated_at
+  ) VALUES (
+    p_user_id, v_notebook_id, v_section_id, NULL, v_position,
+    v_title, v_content, 1, v_search_text, 1,
+    v_categories, v_color, p_user_id, v_now, v_now
+  )
+  RETURNING id INTO v_page_id;
+
+  INSERT INTO public.notes_page_email_refs (
+    owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at, created_at
+  ) VALUES (
+    p_user_id, v_page_id, p_mailbox_id, p_message_id, p_received_at, v_now
+  )
+  RETURNING id INTO v_ref_id;
+
+  UPDATE public.notes_sections s
+     SET tree_version = s.tree_version + 1,
+         updated_at = v_now
+   WHERE s.id = v_section_id
+     AND s.notebook_id = v_notebook_id
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+  RETURNING s.tree_version INTO v_tree_version;
+  IF v_tree_version IS NULL THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  INSERT INTO public.notes_operation_receipts (
+    owner_user_id, operation_id, operation_kind, request_digest,
+    result_outcome, result_page_id, result_ref_id, result_revision,
+    result_notebook_id, result_section_id, result_parent_page_id, result_position,
+    result_source_tree_version, result_target_tree_version, created_at
+  ) VALUES (
+    p_user_id, p_operation_id, 'quick_page_from_mail', p_request_digest,
+    'created', v_page_id, v_ref_id, 1,
+    v_notebook_id, v_section_id, NULL, v_position,
+    v_tree_version, v_tree_version, v_now
+  );
+
+  PERFORM public.notes_audit_write(
+    p_user_id, v_notebook_id, 'page.create', 'page', v_page_id,
+    p_request_id, p_operation_id, 'success', p_ip
+  );
+  PERFORM public.notes_audit_write(
+    p_user_id, v_notebook_id, 'page.mail_ref_attach', 'page', v_page_id,
+    p_request_id, p_operation_id, 'success', p_ip
+  );
+  PERFORM public.app_notify(
+    'notes:' || p_user_id::text,
+    jsonb_build_object(
+      'event', 'page.created',
+      'pageId', v_page_id,
+      'refId', v_ref_id,
+      'notebookId', v_notebook_id,
+      'sectionId', v_section_id,
+      'revision', 1,
+      'treeVersion', v_tree_version
+    )::text
+  );
+
+  RETURN jsonb_build_object(
+    'outcome', 'created',
+    'id', v_page_id,
+    'pageId', v_page_id,
+    'refId', v_ref_id,
+    'notebookId', v_notebook_id,
+    'sectionId', v_section_id,
+    'parentPageId', NULL,
+    'position', v_position,
+    'revision', 1,
+    'sourceTreeVersion', v_tree_version,
+    'targetTreeVersion', v_tree_version
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_page_mail_ref_attach(
+  p_user_id        BIGINT,
+  p_page_id        UUID,
+  p_mailbox_id     BIGINT,
+  p_message_id     BIGINT,
+  p_received_at    TIMESTAMPTZ,
+  p_operation_id   UUID,
+  p_request_digest TEXT,
+  p_request_id     TEXT DEFAULT NULL,
+  p_ip             INET DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc           BIGINT;
+  v_replay        jsonb;
+  v_notebook_id   UUID;
+  v_section_id    UUID;
+  v_revision      BIGINT;
+  v_existing_ref  UUID;
+  v_existing_page UUID;
+  v_ref_count     BIGINT;
+  v_ref_id        UUID;
+  v_now           TIMESTAMPTZ := now();
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  -- Lock order ①: (owner, operation_id) advisory xact lock, then receipt replay.
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
+  );
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_mail_ref_attach', p_request_digest,
+    jsonb_build_object('mailbox', p_mailbox_id, 'message', p_message_id, 'received', p_received_at, 'pageId', p_page_id)
+  );
+  IF v_replay IS NOT NULL THEN
+    RETURN v_replay;
+  END IF;
+
+  IF p_page_id IS NULL
+     OR p_mailbox_id IS NULL OR p_mailbox_id < 1
+     OR p_message_id IS NULL OR p_message_id < 1
+     OR p_received_at IS NULL THEN
+    RAISE EXCEPTION 'notes mail ref attach argument is invalid'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+
+  -- Lock order ①b: (owner, mail) advisory xact lock.
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended(
+      'notes_mail_ref:' || p_user_id::text || ':' || p_mailbox_id::text || ':' ||
+      p_message_id::text || ':' || public.notes_iso_utc(p_received_at),
+      0
+    )
+  );
+
+  IF public.notes_mail_ref_can_read(p_user_id, p_mailbox_id, p_message_id, p_received_at) IS DISTINCT FROM true THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  SELECT p.notebook_id, p.section_id
+    INTO v_notebook_id, v_section_id
+    FROM public.notes_pages p
+   WHERE p.id = p_page_id
+     AND p.owner_user_id = p_user_id
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  -- Lock order ④ -> ⑤.
+  PERFORM 1 FROM public.notes_sections s
+   WHERE s.id = v_section_id
+     AND s.notebook_id = v_notebook_id
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes conflict'
+      USING ERRCODE = 'BZ338',
+            HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+  END IF;
+
+  SELECT p.revision
+    INTO v_revision
+    FROM public.notes_pages p
+   WHERE p.id = p_page_id
+     AND p.owner_user_id = p_user_id
+     AND p.notebook_id = v_notebook_id
+     AND p.section_id = v_section_id
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes conflict'
+      USING ERRCODE = 'BZ338',
+            HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+  END IF;
+
+  SELECT r.id, r.page_id
+    INTO v_existing_ref, v_existing_page
+    FROM public.notes_page_email_refs r
+   WHERE r.owner_user_id = p_user_id
+     AND r.source_mailbox_id = p_mailbox_id
+     AND r.source_message_id = p_message_id
+     AND r.source_received_at = p_received_at;
+
+  IF v_existing_ref IS NOT NULL THEN
+    IF v_existing_page = p_page_id THEN
+      INSERT INTO public.notes_operation_receipts (
+        owner_user_id, operation_id, operation_kind, request_digest,
+        result_outcome, result_page_id, result_ref_id, result_revision,
+        result_notebook_id, result_section_id, created_at
+      ) VALUES (
+        p_user_id, p_operation_id, 'page_mail_ref_attach', p_request_digest,
+        'unchanged', p_page_id, v_existing_ref, v_revision,
+        v_notebook_id, v_section_id, v_now
+      );
+      RETURN jsonb_build_object(
+        'outcome', 'unchanged',
+        'id', v_existing_ref,
+        'refId', v_existing_ref,
+        'pageId', p_page_id,
+        'notebookId', v_notebook_id,
+        'sectionId', v_section_id,
+        'revision', v_revision
+      );
+    END IF;
+    RAISE EXCEPTION 'mail reference is already attached to another page'
+      USING ERRCODE = 'BZ338',
+            HINT = '{"type":"conflict","slug":"notes_mail_ref_conflict"}';
+  END IF;
+
+  SELECT count(*) INTO v_ref_count
+    FROM public.notes_page_email_refs r
+   WHERE r.owner_user_id = p_user_id
+     AND r.page_id = p_page_id;
+  IF v_ref_count >= 50 THEN
+    RAISE EXCEPTION 'notes page mail reference limit exceeded'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_mail_ref_limit"}';
+  END IF;
+
+  INSERT INTO public.notes_page_email_refs (
+    owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at, created_at
+  ) VALUES (
+    p_user_id, p_page_id, p_mailbox_id, p_message_id, p_received_at, v_now
+  )
+  RETURNING id INTO v_ref_id;
+
+  INSERT INTO public.notes_operation_receipts (
+    owner_user_id, operation_id, operation_kind, request_digest,
+    result_outcome, result_page_id, result_ref_id, result_revision,
+    result_notebook_id, result_section_id, created_at
+  ) VALUES (
+    p_user_id, p_operation_id, 'page_mail_ref_attach', p_request_digest,
+    'attached', p_page_id, v_ref_id, v_revision,
+    v_notebook_id, v_section_id, v_now
+  );
+
+  PERFORM public.notes_audit_write(
+    p_user_id, v_notebook_id, 'page.mail_ref_attach', 'page', p_page_id,
+    p_request_id, p_operation_id, 'success', p_ip
+  );
+  PERFORM public.app_notify(
+    'notes:' || p_user_id::text,
+    jsonb_build_object(
+      'event', 'page.mail_ref_attached',
+      'pageId', p_page_id,
+      'refId', v_ref_id,
+      'notebookId', v_notebook_id,
+      'sectionId', v_section_id
+    )::text
+  );
+
+  RETURN jsonb_build_object(
+    'outcome', 'attached',
+    'id', v_ref_id,
+    'refId', v_ref_id,
+    'pageId', p_page_id,
+    'notebookId', v_notebook_id,
+    'sectionId', v_section_id,
+    'revision', v_revision
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_page_mail_ref_detach(
+  p_user_id        BIGINT,
+  p_page_id        UUID,
+  p_ref_id         UUID,
+  p_operation_id   UUID,
+  p_request_digest TEXT,
+  p_request_id     TEXT DEFAULT NULL,
+  p_ip             INET DEFAULT NULL
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+VOLATILE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc         BIGINT;
+  v_replay      jsonb;
+  v_notebook_id UUID;
+  v_section_id  UUID;
+  v_revision    BIGINT;
+  v_now         TIMESTAMPTZ := now();
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  -- Lock order ①: (owner, operation_id) advisory xact lock, then receipt replay.
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'notes operation id is required'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+  PERFORM pg_advisory_xact_lock(
+    hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
+  );
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'page_mail_ref_detach', p_request_digest,
+    jsonb_build_object('pageId', p_page_id, 'refId', p_ref_id)
+  );
+  IF v_replay IS NOT NULL THEN
+    RETURN v_replay;
+  END IF;
+
+  IF p_page_id IS NULL OR p_ref_id IS NULL THEN
+    RAISE EXCEPTION 'notes mail ref detach argument is invalid'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
+  END IF;
+
+  SELECT p.notebook_id, p.section_id
+    INTO v_notebook_id, v_section_id
+    FROM public.notes_pages p
+   WHERE p.id = p_page_id
+     AND p.owner_user_id = p_user_id
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner';
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  -- Lock order ④ -> ⑤.
+  PERFORM 1 FROM public.notes_sections s
+   WHERE s.id = v_section_id
+     AND s.notebook_id = v_notebook_id
+     AND public.notes_notebook_role(p_user_id, s.notebook_id) = 'owner'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes conflict'
+      USING ERRCODE = 'BZ338',
+            HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+  END IF;
+
+  SELECT p.revision
+    INTO v_revision
+    FROM public.notes_pages p
+   WHERE p.id = p_page_id
+     AND p.owner_user_id = p_user_id
+     AND p.notebook_id = v_notebook_id
+     AND p.section_id = v_section_id
+     AND public.notes_notebook_role(p_user_id, p.notebook_id) = 'owner'
+   FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes conflict'
+      USING ERRCODE = 'BZ338',
+            HINT = '{"type":"conflict","slug":"notes_tree_conflict"}';
+  END IF;
+
+  -- Lock order ⑥: R3 ownership in DELETE WHERE; absent ref returns BZ334.
+  DELETE FROM public.notes_page_email_refs r
+   WHERE r.id = p_ref_id
+     AND r.page_id = p_page_id
+     AND r.owner_user_id = p_user_id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334',
+            HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+
+  INSERT INTO public.notes_operation_receipts (
+    owner_user_id, operation_id, operation_kind, request_digest,
+    result_outcome, result_page_id, result_ref_id, result_revision,
+    result_notebook_id, result_section_id, created_at
+  ) VALUES (
+    p_user_id, p_operation_id, 'page_mail_ref_detach', p_request_digest,
+    'detached', p_page_id, p_ref_id, v_revision,
+    v_notebook_id, v_section_id, v_now
+  );
+
+  PERFORM public.notes_audit_write(
+    p_user_id, v_notebook_id, 'page.mail_ref_detach', 'page', p_page_id,
+    p_request_id, p_operation_id, 'success', p_ip
+  );
+  PERFORM public.app_notify(
+    'notes:' || p_user_id::text,
+    jsonb_build_object(
+      'event', 'page.mail_ref_detached',
+      'pageId', p_page_id,
+      'refId', p_ref_id,
+      'notebookId', v_notebook_id,
+      'sectionId', v_section_id
+    )::text
+  );
+
+  RETURN jsonb_build_object(
+    'outcome', 'detached',
+    'id', p_ref_id,
+    'refId', p_ref_id,
+    'pageId', p_page_id,
+    'notebookId', v_notebook_id,
+    'sectionId', v_section_id,
+    'revision', v_revision
+  );
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.notes_page_get_by_mail(
+  p_user_id     BIGINT,
+  p_mailbox_id  BIGINT,
+  p_message_id  BIGINT,
+  p_received_at TIMESTAMPTZ
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  v_guc     BIGINT;
+  v_page_id UUID;
+BEGIN
+  v_guc := NULLIF(current_setting('app.current_user_id', true), '')::BIGINT;
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM v_guc THEN
+    RAISE EXCEPTION 'notes actor does not match authenticated context'
+      USING ERRCODE = '42501';
+  END IF;
+  IF p_mailbox_id IS NULL OR p_message_id IS NULL OR p_received_at IS NULL THEN
+    RETURN NULL;
+  END IF;
+  IF public.notes_mail_ref_can_read(p_user_id, p_mailbox_id, p_message_id, p_received_at) IS DISTINCT FROM true THEN
+    RETURN NULL;
+  END IF;
+  SELECT r.page_id
+    INTO v_page_id
+    FROM public.notes_page_email_refs r
+   WHERE r.owner_user_id = p_user_id
+     AND r.source_mailbox_id = p_mailbox_id
+     AND r.source_message_id = p_message_id
+     AND r.source_received_at = p_received_at;
+  IF v_page_id IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN public.notes_page_get(p_user_id, v_page_id);
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION public.notes_quick_list(
   p_user_id  BIGINT,
   p_category TEXT DEFAULT NULL,
@@ -1581,6 +3522,39 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.notes_mail_ref_can_read(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.notes_mail_ref_resolve_one(UUID, BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) FROM PUBLIC;
+DO $notes_mail_ref_ownership$
+DECLARE
+  v_had_create boolean := false;
+BEGIN
+  SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.notes_mail_ref_can_read(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) OWNER TO setjoin_worker;
+  ALTER FUNCTION public.notes_mail_ref_resolve_one(UUID, BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$notes_mail_ref_ownership$;
+GRANT EXECUTE ON FUNCTION public.notes_mail_ref_can_read(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) TO setjoin_app, setjoin_worker;
+GRANT EXECUTE ON FUNCTION public.notes_mail_ref_resolve_one(UUID, BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) TO setjoin_app, setjoin_worker;
+
+REVOKE ALL ON FUNCTION public.notes_page_mail_refs_json(BIGINT, UUID) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_page_mail_refs_json(BIGINT, UUID) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_quick_page_from_mail(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ, TEXT, JSONB, TEXT[], TEXT, UUID, TEXT, TEXT, INET) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_quick_page_from_mail(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ, TEXT, JSONB, TEXT[], TEXT, UUID, TEXT, TEXT, INET) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_page_mail_ref_attach(BIGINT, UUID, BIGINT, BIGINT, TIMESTAMPTZ, UUID, TEXT, TEXT, INET) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_page_mail_ref_attach(BIGINT, UUID, BIGINT, BIGINT, TIMESTAMPTZ, UUID, TEXT, TEXT, INET) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_page_mail_ref_detach(BIGINT, UUID, UUID, UUID, TEXT, TEXT, INET) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_page_mail_ref_detach(BIGINT, UUID, UUID, UUID, TEXT, TEXT, INET) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_page_get_by_mail(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_page_get_by_mail(BIGINT, BIGINT, BIGINT, TIMESTAMPTZ) TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_quick_list(BIGINT, TEXT, INTEGER, TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_quick_list(BIGINT, TEXT, INTEGER, TEXT) TO setjoin_app, setjoin_worker;
+
 REVOKE ALL ON FUNCTION public.notes_import_check_json(jsonb, integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_import_check_json(jsonb, integer) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.notes_import_normalize(jsonb) FROM PUBLIC;
@@ -1629,7 +3603,9 @@ BEGIN
          AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE')) <> 3
      OR has_function_privilege('setjoin_app','public.notes_prune_import_batches(integer)','EXECUTE')
      OR NOT has_function_privilege('setjoin_worker','public.notes_prune_import_batches(integer)','EXECUTE')
-     OR cardinality(public.notes_audit_actions()) <> 19 THEN
+     OR pg_catalog.has_function_privilege('setjoin_app','public.notes_receipt_replay(bigint,uuid,text,text)','EXECUTE')
+     OR NOT pg_catalog.has_function_privilege('setjoin_app','public.notes_authorized_replay(bigint,uuid,text,text,jsonb)','EXECUTE')
+     OR cardinality(public.notes_audit_actions()) <> 27 THEN
     RAISE EXCEPTION 'V021 Notes posture mismatch';
   END IF;
 END;

@@ -104,9 +104,9 @@ SELECT is(
     '2026-07-06 00:00+00', '2026-07-07 00:00+00')->0->'intervals'),
   1, 'ON: Leads viewer still gets Alice''s busy block');
 SELECT is(
-  jsonb_array_length(calendar_free_busy(95356, ARRAY[95351]::bigint[],
-    '2026-07-06 00:00+00', '2026-07-07 00:00+00')->0->'intervals'),
-  0, 'ON: a none-resolved viewer gets an EMPTY interval list for Alice (shape preserved)');
+  calendar_free_busy(95356, ARRAY[95351]::bigint[],
+    '2026-07-06 00:00+00', '2026-07-07 00:00+00')->0,
+  '{"state":"unknown","intervals":null}'::jsonb, 'ON: a none-resolved viewer gets no evidence of free time');
 
 -- and Bob's explicit grant keeps free/busy open for him
 SELECT is(

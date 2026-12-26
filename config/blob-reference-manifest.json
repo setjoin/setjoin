@@ -3,6 +3,24 @@
   "description": "Exhaustive classification of all blob, SHA-256, and object-reference columns across sql/dbschema/V*.sql (Issue #550).",
   "live_roots": [
     {
+      "table": "notes_page_attachments",
+      "column": "blob_sha256",
+      "predicate": "npa.blob_sha256 = p_sha256",
+      "notes": "Independent committed Notes attachment roots survive membership changes and uploader erasure."
+    },
+    {
+      "table": "scheduled_actions",
+      "column": "payload",
+      "predicate": "sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing') AND sa.payload->>'prepared_raw_ref' = p_sha256",
+      "notes": "Prepared wire for a pending delegated submission. The editable source remains independently live."
+    },
+    {
+      "table": "approval_requests",
+      "column": "payload",
+      "predicate": "ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref' = p_sha256",
+      "notes": "Prepared wire for a pending delegated submission. The editable source remains independently live."
+    },
+    {
       "table": "message_attachments",
       "column": "blob_sha256",
       "predicate": "ma.blob_sha256 = p_sha256",

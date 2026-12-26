@@ -650,7 +650,8 @@ async fn tenant(owner: &Client, label: &str) -> Tenant {
         .query_one(
             "INSERT INTO messages (mailbox_id, folder_id, imap_uid, message_id, subject, from_addr, \
              to_addrs, cc_addrs, size_bytes, thread_id, raw_ref, received_at, is_read) \
-             VALUES ($1, $2, 1, $3, 'subject', 'sender@ext.test', '[]'::jsonb, '[]'::jsonb, 10, \
+             VALUES ($1, $2, 1, $3, 'subject', (SELECT email FROM mailboxes WHERE id=$1), \
+             '[{\"email\":\"recipient@outside.test\"}]'::jsonb, '[]'::jsonb, 10, \
              'thr-' || $3, 'raw-' || $3, now(), FALSE) RETURNING id, received_at::text",
             &[&mailbox, &tag, &hdr],
         )

@@ -412,6 +412,11 @@ impl EventSourceRoute {
                         Some((g, c, w, e)) => (Some(g), Some(c), Some(w), Some(e)),
                         None => (None, None, None, None),
                     };
+                if let Some(guard) = &hub_guard {
+                    if !guard.initialize_notes().await {
+                        return;
+                    }
+                }
                 if auth.is_guest() {
                     if let Some(hc) = hub_guard.as_ref() {
                         let _ = hc.attach_guest_default_scopes().await;

@@ -34,10 +34,10 @@ Policies restrict app reads/writes through `notes_account_active(bigint)`,
 `notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
 branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
 an active Notes account). Helpers
-live in `sql/reducers/notes_*.sql`. Embed changed definitions verbatim in a
-forward migration. Preserve V012 and V015. The same transaction performs data mutation,
+live in `sql/reducers/notes_*.sql`. Deliver each change verbatim in a new
+forward migration. V012, V015 and V018 are immutable. The same transaction performs data mutation,
 `tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
-`pg_notify('notes_changed', payload)`; receipts make idempotent replays return
+`app_notify` on the affected Notes channels; receipts make idempotent replays return
 the first committed response shape and reject digest reuse with BZ339.
 
 Account deletion hooks: `rust_admin_user_delete` and `scim_delete_user`
@@ -60,7 +60,7 @@ retention sweep is `notes_prune_operation_receipts(integer)`.
   slug; BZ336 document/search ceiling; BZ337 import revision conflict;
   BZ338 tree version conflict with current version hints; BZ339 idempotency
   digest conflict; BZ340/BZ341 non-empty container; BZ342 quick-notes
-  protection; BZ343 depth/subtree limit. See
+  protection; BZ343 depth/subtree limit; BZ344 stale precondition; BZ345 unavailable attachment. See
   [reducer error codes](../../../../docs/reducer-error-codes.md#BZ334).
 
 ## Domain crate
@@ -76,13 +76,14 @@ proptest, 256 cases, fixed seed).
 
 ## HTTP routes
 
-Family 23 has 29 user-scoped registrations under `/api/notes`. E03 provides
+Family 23 has 37 user-scoped registrations under `/api/notes`. E03 provides
 `GET|POST /notebooks`, `PATCH|DELETE /notebooks/{id}`,
 `POST /notebooks/{id}/sections`, `GET /notebooks/{id}/tree`,
 `PATCH|DELETE /sections/{id}`, `POST /sections/{id}/pages`,
 `GET /search`, `GET|PATCH|DELETE /{pageId}`,
 `POST /{pageId}/move`, `POST /{pageId}/copy`. Writes require an
-`Idempotency-Key` UUID header. Command envelopes are strict JSON objects with a 512 KiB limit except for import creation (2 MiB). Errors are RFC 9457 Problem
+`Idempotency-Key` UUID header. JSON commands have a 512 KiB limit except for
+import creation (2 MiB). Multipart uploads have separate limits below. Errors are RFC 9457 Problem
 Details with `cache-control: no-store`: 404 `notes_not_found` (uniform for
 missing/foreign), 400 slugs from the hint, 413 `notes_document_too_large`, 409
 `notes_revision_conflict`/`notes_tree_conflict`/`notes_idempotency_conflict`
@@ -97,7 +98,7 @@ the Notes operations.
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
 - PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
-  assertions), `sql/tests/rls_notes.pg` (64 assertions, live RLS denial/allow
+  assertions), `sql/tests/rls_notes.pg` (69 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).
 - Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):
@@ -168,8 +169,57 @@ Native Outlook Classic parity remains unverified.
 
 Only the owner sees `importOrigin` on page detail and Quick Notes cards.
 Search and tree omit it. Operation receipts replay the original metadata even
-after retention. Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
+after retention. V021 keeps raw replay worker-only. The authorized replay
+function checks import receipts against the active owner, operation kind and
+request digest. Shared editors cannot import into another owner’s notebook.
+Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
 HTTP suite and the import race in `reducer_concurrency.rs`.
+
+## Shared notebooks and attachments (V018, #1037)
+
+V018 expanded family 23 to 29 registrations. A standard notebook can start shared through
+`isShared` on creation. Only its owner may manage members and structure.
+Viewers can read and search. Editors can save and create conflict copies
+owned by the notebook owner. Each response uses current permissions. Author
+labels require a real reference and directory visibility. Hidden or deleted
+authors have no label. Private pages and mail remain independent. Copying
+across the shared boundary requires explicit confirmation, source revision,
+target ACL revision and selected attachment IDs. The destination has no
+source pointer or mail references.
+
+Membership and file lists require distinct grants. Only an owner or an
+authorized editor can upload, and editors can remove only their own files.
+Each effective change rotates the generation checked during download and
+receipt replay. After revocation a retry fails with BZ334. When authorized
+under a new grant the old key is obsolete (BZ339). Supply a new operation
+only after a fresh decision. BZ344 means a stale precondition (412).
+BZ345 means the canonical object is unavailable (503).
+
+The [adapter](../../http-adapters/DOX.md) measures and hashes each private
+spool, checks authorized replay before durable storage, promotes through
+F16, and verifies live object size. One reducer publishes the page and all
+references after locking blob and GC state. A failed batch creates no page.
+The download handler resolves again after registration and before headers.
+Session loss or a membership reduction interrupts pending object reads.
+
+## Freeform canvas (E07, #1111)
+
+`src/canvas.rs` reopens a trusted in-memory layout containing document
+coordinates, layers, links, viewport and source IDs. Never send a snapshot
+to a reader. Keyboard traversal, screen readers and export use top, left,
+then block ID. Painting uses layer then ID. Search locates text, one-based
+table cells, image descriptions or supplied recognition text, and one-based
+printout pages including blank pages in the numbering.
+
+Bind `Access` to the verified viewer on every operation. Check the containing
+page, resolve each private original, shared copy and email reference separately,
+and deny on failure. Mail requires both Notes and mail access. Keep distinct
+sources in separate blocks. Hidden blocks and links to inaccessible targets
+are omitted. Export returns a fresh filtered projection.
+
+`tests/e07_canvas.rs` uses synthetic inputs only. Live authorization, storage,
+UI and assistive technology, file rendering and native OneNote comparison
+remain unverified. No runtime wiring or change to `feature.notes`.
 
 ## E08 Ink and recognition (#1148)
 
@@ -187,6 +237,41 @@ resolver and must check both Notes and mail access for references.
 
 `tests/e08_ink.rs` covers this in-memory contract. A live OCR engine, canvas
 UI, SQL persistence and native OneNote ink parity remain pending.
+
+## Recording bookmarks (E09, #1112)
+
+`src/audio_marks.rs` models a synthetic recording in memory. The caller
+supplies current access decisions through `Access`. Consent defaults to denied.
+Start, resume and every captured chunk check recording consent. A media-only
+share plan checks separate sharing consent and carries no note content.
+
+Each note anchor keeps one offset in captured milliseconds. Seeking pauses
+capture, resume appends at the end, and reopen starts paused at zero.
+The caller resolves visible text separately for private originals, shared
+copies and mail references on each read. Missing or revoked media blocks
+playback and sharing while visible notes retain their offsets and show
+`Missing` or `Revoked`.
+
+`tests/e09_audio_marks.rs` uses synthetic inputs only. Live authorization,
+device capture, playback, sharing, persistence and isolated OneNote comparison
+remain pending. No SQL or runtime wiring is added. `feature.notes` stays OFF.
+
+## Page recovery and protected sections (E10, #1113)
+
+`src/recovery.rs` models one page in memory. Load trusted revisions in
+increasing order, including retained content for deleted versions. Supply
+fresh actor, section lock, page grants, policy and independent mail grants
+on every call. Private originals are owner-only. Shared copies have separate
+grants. Title, preview, search text, attachments and cache hits use the same
+read check. Compare checks both versions and hides unauthorized mail IDs.
+
+Restore requires the expected head, edit rights on both versions and live
+access to every source mail reference. It rejects broader grants, retention
+and legal holds. Success appends a live revision with current grants and
+keeps all previous content. `tests/e10_recovery.rs` uses synthetic fixtures.
+Live authorization, persistence, index and cache invalidation, server-side
+preservation and native OneNote comparison remain pending. No runtime wiring
+or change to `feature.notes`.
 
 ## OneNote preflight and import plan (E11, #1114)
 
@@ -220,7 +305,28 @@ Fixtures are synthetic. A real OneNote format parser, native parity (E12,
 #1149), durable receipts and live server, blob storage and SQL wiring remain
 pending. The module has no runtime entry point and leaves `feature.notes` OFF.
 
+## Quick capture and task links (E13, #1038)
+
+`src/capture.rs` and `tests/e13_capture.rs` model synthetic captures in memory.
+Bind `Access` to the verified caller and supply fresh grants on every call.
+Preview the destination and copy scope before confirming. Quick text and
+selected web text are plain text only. The trusted clipper binds a selection
+ID to text and an HTTP(S) URL with an ASCII DNS host and simple path.
+Markup, credentials, ports, queries, fragments and percent escapes are rejected.
+Render as text. A changed or inaccessible selection hides the entire clip.
+
+File, mail and task references copy no content. A note can create a task
+with a link to a private original or shared copy. Check each source separately
+from the result, including mail access. Lost access hides the source and
+editors can detach it. Actor-scoped operation IDs distinguish duplicates
+from changed requests. `offline_failed` tracks retries until success within
+the ledger lifetime. Retries cannot reattach a detached link.
+
+Live authorization, browser clipping, durable offline storage, SQL and task
+writes, UI and native OneNote/Outlook Classic comparison remain pending.
+`feature.notes` stays OFF.
+
 ## Out of scope (W2+)
 
-Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release
+Tier-2 external search and release
 registry compatibility digests.

@@ -1,6 +1,6 @@
 -- E02 (#1036). Synthetic Outlook records, rolled back with all fixtures.
 BEGIN;
-SELECT plan(52);
+SELECT plan(56);
 SELECT mk_account('notesE02') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id = :mb \gset
 UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
@@ -154,5 +154,32 @@ SELECT notes_import_batch_run(:u,:'full_batch',1,50,gen_random_uuid(),:'sha') AS
 SELECT id AS small_item FROM notes_import_items WHERE batch_id = :'full_batch' AND ordinal = 9 \gset
 SELECT throws_ok(format($$ SELECT notes_import_item_correct(%s,%L,%L,2,jsonb_build_object('title',repeat('x',30000)),
   gen_random_uuid(),%L) $$,:u,:'full_batch',:'small_item',:'sha'),'BZ336',NULL,'correction cannot inflate cumulative bytes');
+
+-- V018 access to a page is independent of V021 access to its source.
+SELECT mk_account('notesE02Editor') AS editor_mb \gset
+SELECT user_id AS editor FROM mailboxes WHERE id = :editor_mb \gset
+INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES (:editor,'notes',true)
+ON CONFLICT (user_id,app) DO UPDATE SET enabled = true;
+SELECT set_config('app.current_mailbox_id', :mb::text, true);
+SELECT notes_shared_notebook_create(:u,'Shared import',gen_random_uuid(),:'sha')->>'id' AS shared_nb \gset
+SELECT notes_section_create(:u,:'shared_nb','Shared section',gen_random_uuid(),:'sha')->>'id' AS shared_sec \gset
+SELECT notes_member_set(:u,:'shared_nb',:editor,'editor',true,0,gen_random_uuid(),:'sha') AS granted \gset
+SELECT jsonb_build_object('targetMode','section','targetNotebookId',:'shared_nb'::text,
+  'targetSectionId',:'shared_sec'::text,'items',jsonb_build_array(:'rec'::jsonb ||
+  '{"sourceItemId":"shared-import"}')) AS shared_pkg \gset
+SELECT notes_import_batch_create(:u,:'shared_pkg',:'sha',gen_random_uuid(),:'sha')->>'batchId' AS shared_batch \gset
+SELECT notes_import_batch_run(:u,:'shared_batch',1,50,gen_random_uuid(),:'sha') AS shared_run \gset
+SELECT page_id AS shared_page FROM notes_import_items WHERE batch_id = :'shared_batch' AND owner_user_id = :u \gset
+SELECT ok(notes_page_get(:u,:'shared_page') ?& ARRAY['importOrigin','createdBy','permissions'],
+          'owner sees provenance alongside shared-page authorship and permissions');
+SELECT set_config('app.current_user_id', :editor::text, true), set_config('app.current_mailbox_id', :editor_mb::text, true);
+SELECT ok(notes_page_get(:editor,:'shared_page') @> '{"role":"editor","permissions":{"canEdit":true}}'
+          AND NOT (notes_page_get(:editor,:'shared_page') ? 'importOrigin'),
+          'editor can edit the shared page without viewing source metadata');
+SELECT throws_ok(format($$ SELECT notes_import_batch_get(%s,%L) $$,:editor,:'shared_batch'),
+          'BZ334',NULL,'shared editor cannot read the owner import batch');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,gen_random_uuid(),%L) $$,
+          :editor,:'shared_pkg',:'sha',:'sha'),'BZ334',NULL,'shared editor cannot import into the owner section');
+
 SELECT * FROM finish();
 ROLLBACK;

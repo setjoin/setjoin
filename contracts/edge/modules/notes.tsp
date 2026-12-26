@@ -6,8 +6,120 @@ using SetjoinEdge.Common;
 
 namespace SetjoinEdge.Notes;
 
-@doc("One Notes notebook owned by the authenticated user.")
+enum NoteRole {
+  owner,
+  editor,
+  viewer,
+}
+
+model NotePermissions {
+  canEdit: boolean;
+  canManage: boolean;
+  canDownloadAttachments: boolean;
+  canAddAttachments: boolean;
+}
+
+model NoteAccess {
+  role: NoteRole;
+  isShared: boolean;
+  permissions: NotePermissions;
+  memberScopeId: string | null;
+  aclVersion: string;
+}
+
+model NoteAuthor {
+  displayName: string;
+  isMe: boolean;
+}
+
+model NoteAttribution {
+  createdBy: NoteAuthor | null;
+  updatedBy: NoteAuthor | null;
+}
+
+model NoteMember {
+  userId: string;
+  displayName: string | null;
+  role: "viewer" | "editor";
+  canDownloadAttachments: boolean;
+}
+
+model NoteMemberList {
+  members: NoteMember[];
+  aclVersion: string;
+  @doc("Strong If-Match value including quotes, acl-N.")
+  etag: string;
+}
+
+model SetNoteMemberRequest {
+  userId: string;
+  role: "viewer" | "editor";
+  canDownloadAttachments: boolean;
+  expectedAclVersion: string;
+}
+
+model NoteAttachment {
+  id: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: int64;
+  uploadedBy: NoteAuthor | null;
+  canRemove: boolean;
+  @doc("Caller-specific path selector. Every download also requires current authorization.")
+  generation: string;
+}
+
+model NoteAttachmentList {
+  attachments: NoteAttachment[];
+  revision: int64;
+  @doc("Strong If-Match value including quotes, page-N.")
+  etag: string;
+}
+
+model NoteShareConfirmation {
+  confirmed: true;
+  sourceRevision: int64;
+  expectedAclVersion: string;
+  attachmentIds: string[];
+}
+
+model CreateAttachedPageRequest {
+  metadata: HttpPart<{ title: string; content: Record<unknown> }>;
+  files: HttpPart<bytes>[];
+}
+
+model AddNoteAttachmentsRequest {
+  metadata: HttpPart<{baseRevision: int64}>;
+  files: HttpPart<bytes>[];
+}
+
+model NoteDownload {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/octet-stream";
+  @header("cache-control") cacheControl: string;
+  @header("content-disposition") contentDisposition: string;
+  @body body: bytes;
+}
+
+@doc("Single octet-stream range or multipart/byteranges with a server-generated boundary.")
+model NotePartialDownload {
+  @statusCode statusCode: 206;
+  @header("content-type") contentType: "*/*";
+  @header("cache-control") cacheControl: string;
+  @header("content-range") contentRange?: string;
+  @body body: bytes;
+}
+
+@error
+model NoteInvalidRange {
+  @statusCode statusCode: 416;
+  @header("cache-control") cacheControl: string;
+  @header("content-range") contentRange: string;
+}
+
+@doc("One standard notebook accessible to the authenticated user.")
 model NoteNotebook {
+  ...NoteAccess;
   id: string;
   title: string;
   kind: string;
@@ -21,12 +133,27 @@ model NoteNotebookList {
 
 @doc("Notebook/section/page tree projection. Sections carry pages in server order.")
 model NoteTree {
-  notebook: Record<unknown>;
-  sections: Record<unknown>[];
+  notebook: { ...NoteAccess; id: string; title: string; kind: string; };
+  sections: NoteTreeSection[];
+}
+
+model NoteTreeSection {
+  id: string;
+  title: string;
+  treeVersion: int64;
+  pages: NoteTreePage[];
+}
+
+model NoteTreePage {
+  ...NoteAttribution;
+  id: string;
+  title: string;
+  revision: int64;
 }
 
 @doc("Search hit summary. Contains no mail source data.")
 model NotePageSummary {
+  ...NoteAccess;
   pageId: string;
   notebookId: string;
   sectionId: string;
@@ -87,6 +214,8 @@ model NoteSearchResult {
 
 @doc("Full page projection including canonical v1 content.")
 model NotePage {
+  ...NoteAccess;
+  ...NoteAttribution;
   id: string;
   notebookId: string;
   sectionId: string;
@@ -111,6 +240,9 @@ model NotePage {
 
 @doc("Reducer outcome payload for Notes mutations and conflict copies.")
 model NoteMutation {
+  aclVersion?: string;
+  memberScopeId?: string;
+  attachmentIds?: string[];
   outcome: string;
   id?: string;
   pageId?: string;
@@ -153,6 +285,7 @@ model NoContentResponse {
 }
 
 model CreateNotebookRequest {
+  isShared?: boolean;
   title: string;
 }
 
@@ -187,6 +320,7 @@ model MovePageRequest {
 }
 
 model CopyPageRequest {
+  share?: NoteShareConfirmation;
   targetSectionId: string;
   targetParentPageId?: string | null;
   title?: string | null;
@@ -320,6 +454,77 @@ model ImportItemList {
 @tag("Notes")
 @route("/api/notes")
 interface NotesOperations {
+  @get @route("/notebooks/{id}/members")
+  listMembers(@path id: string):
+    | NoteMemberList | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @post @route("/notebooks/{id}/members")
+  setMember(
+    @path id: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @body body: SetNoteMemberRequest,
+  ):
+    | NoteMutationResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | ConflictProblem | PreconditionFailedProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @delete @route("/notebooks/{id}/members/{userId}")
+  revokeMember(
+    @path id: string, @path userId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @header("If-Match") ifMatch: string,
+  ):
+    | NoContentResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | ConflictProblem | PreconditionFailedProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @get @route("/{pageId}/attachments")
+  listAttachments(@path pageId: string):
+    | NoteAttachmentList | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @doc("Add one to eight files, 100 MiB total, in one page revision.")
+  @post @route("/{pageId}/attachments")
+  addAttachments(
+    @path pageId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @multipartBody body: AddNoteAttachmentsRequest,
+  ):
+    | NoteMutationResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | ConflictProblem | PreconditionFailedProblem | PayloadTooLargeProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @delete @route("/{pageId}/attachments/{attachmentId}")
+  removeAttachment(
+    @path pageId: string, @path attachmentId: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @header("If-Match") ifMatch: string,
+  ):
+    | NoContentResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | ConflictProblem | PreconditionFailedProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @get @route("/{pageId}/attachments/{attachmentId}/content/{generation}")
+  downloadAttachment(
+    @path pageId: string, @path attachmentId: string, @path generation: string,
+    @header("Range") range?: string,
+  ):
+    | NoteDownload | NotePartialDownload | NoteInvalidRange
+    | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem | NotFoundProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
+  @doc("Publish a complete page with one to eight files, 100 MiB total.")
+  @post @route("/sections/{id}/pages-with-attachments")
+  createAttachedPage(
+    @path id: string,
+    @header("Idempotency-Key") idempotencyKey: string,
+    @multipartBody body: CreateAttachedPageRequest,
+  ):
+    | NoteCreatedResponse | BadRequestProblem | UnauthorizedProblem | ForbiddenProblem
+    | NotFoundProblem | ConflictProblem | PayloadTooLargeProblem
+    | TooManyRequestsProblem | InternalServerProblem | ServiceUnavailableProblem;
+
   @post
   @route("/imports")
   importBatchCreate(
@@ -794,6 +999,7 @@ interface NotesOperations {
     @header("Idempotency-Key") idempotencyKey: string,
     @body body: CopyPageRequest,
   ):
+    | PreconditionFailedProblem
     | NoteCreatedResponse
     | BadRequestProblem
     | UnauthorizedProblem

@@ -10,6 +10,7 @@ pub struct Fx {
     pub f: Option<Account>,
     /// Seeded extra messages by name.
     pub extra: BTreeMap<&'static str, i64>,
+    pub schedule_evidence: BTreeMap<i64, (String, String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -948,7 +949,12 @@ pub async fn fixture(c: &Client, spec: &Spec) -> Result<Fx, BoxError> {
             .await?;
         extra.insert(key, rows[0].get::<_, i64>(0));
     }
-    Ok(Fx { a, f, extra })
+    Ok(Fx {
+        a,
+        f,
+        extra,
+        schedule_evidence: BTreeMap::new(),
+    })
 }
 
 pub async fn seed(c: &Client, fx: &mut Fx, seed: Seed) -> Result<(), BoxError> {

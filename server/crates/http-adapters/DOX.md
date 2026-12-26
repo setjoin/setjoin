@@ -15,16 +15,24 @@ and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
 
-[Notes](src/notes.rs) serves the 29 `/api/notes/*` routes (family 23) behind
+[Notes](src/notes.rs) serves the 37 `/api/notes/*` routes (family 23) behind
 `feature.notes` (missing/off -> 404) and the explicit fail-closed `notes`
 entitlement (403 + best-effort `app_blocked` audit; a lookup error returns
 503 without an audit). Writes require exactly one nonzero
-`Idempotency-Key` UUID and strict bounded JSON. Errors use no-store RFC 9457
-Problem Details with uniform 404 `notes_not_found`, the BZ334–BZ343 mapping and
+`Idempotency-Key` UUID and strict bounded JSON; errors use no-store RFC 9457
+Problem Details with uniform 404 `notes_not_found`, the BZ334–BZ345 mapping and
 unexpected privilege errors mapped to 500. Cross-section moves require an
 explicit target tree version; page creation reads the section id from
 `/api/notes/sections/{id}/pages`.
-Only POST `/api/notes/imports` accepts 2 MiB. Other Notes commands retain the 512 KiB cap.
+Membership and attachment DELETE require one strong `If-Match` tag
+(`"acl-12"` or `"page-7"`). Attachment POST and pages-with-attachments
+accept multipart data with strict JSON `metadata` and up to eight `files`
+totalling at most 100 MiB. The caller needs live access before upload and
+again at publication. Downloads check the current generation even for
+HEAD, Range and conditional requests. Cancellation before headers returns
+404. Storage failures return 503. All download responses use
+`Cache-Control: private, no-store`.
+JSON bodies use a 512 KiB cap except POST `/api/notes/imports` (2 MiB).
 See [Outlook imports](../domains/notes/DOX.md#outlook-imports) and the [Notes contract](../domains/notes/DOX.md).
 
 The [CardDAV directory](../domains/calendar/carddav.DOX.md#global-address-list)
@@ -51,3 +59,11 @@ broken Drive chunk returns 500 and an oversized chunk returns 413.
 The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
+
+## JMAP calendar delivery
+
+[The adapter](src/jmap/imip.rs) preserves the verified sender check before
+upload. It passes revision identifiers to the [queue reducer](../../../sql/reducers/calendar_enqueue_imip.sql)
+under a fresh user transaction. The verified actor mailbox scopes the queue
+lookup. A downgraded shared writer cannot enqueue. Errors log the rejection category and SQLSTATE when available.
+Agent Access keeps its existing queue path. Booking mail is separate.

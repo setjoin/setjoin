@@ -198,6 +198,7 @@ fn extract_creation_blob_ids(raw: &str) -> Option<Vec<String>> {
 pub(super) async fn gate_attachment_blob_ownership(
     worker: Option<&Worker>,
     actor: i64,
+    source_mailbox: i64,
     raw_create: &str,
 ) -> Result<GatedCreate, ()> {
     let creates: BTreeMap<String, Box<RawValue>> =
@@ -232,7 +233,7 @@ pub(super) async fn gate_attachment_blob_ownership(
         let rows = super::worker_read_contract(
             worker,
             &crate::sql::EMAIL_SET_OWNED_BLOBS,
-            &[&unique, &actor],
+            &[&unique, &actor, &source_mailbox],
         )
         .await
         .map_err(|_| ())?;

@@ -15,11 +15,13 @@ CREATE OR REPLACE FUNCTION public.notes_receipt_replay(
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
-SECURITY INVOKER
+SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_row RECORD;
+  v_role text;
+  v_grant uuid;
   v_out jsonb;
   v_title text;
   v_copied_from uuid;
@@ -29,7 +31,8 @@ BEGIN
     RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
   END IF;
   IF public.notes_account_active(p_owner_user_id) IS DISTINCT FROM 'active' THEN
-    RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
   IF p_operation_id IS NULL THEN
     RAISE EXCEPTION 'notes operation id is required'
@@ -48,23 +51,69 @@ BEGIN
   IF NOT FOUND THEN
     RETURN NULL;
   END IF;
-  IF v_row.operation_kind IS DISTINCT FROM p_operation_kind
+  -- Import receipts belong to the active owner and carry no notebook grant.
+  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
+                               'import_item_correct','import_item_resolve') THEN
+    IF v_row.operation_kind IS DISTINCT FROM p_operation_kind
+       OR v_row.request_digest IS DISTINCT FROM p_request_digest
+       OR v_row.actor_grant_id IS NOT NULL THEN
+      RAISE EXCEPTION 'notes idempotency key reused with different request'
+        USING ERRCODE = 'BZ339', HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
+    END IF;
+    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
+    RETURN jsonb_strip_nulls(jsonb_build_object(
+      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
+      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
+      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
+      'pageId', v_row.result_page_id
+    ));
+  END IF;
+  v_role := public.notes_notebook_role(p_owner_user_id, v_row.result_notebook_id);
+  IF v_role IS NULL OR (v_role <> 'owner' AND (
+      v_role <> 'editor' OR v_row.operation_kind NOT IN ('page_save','attachment_add','attachment_remove')
+      OR (v_row.operation_kind <> 'page_save'
+          AND NOT public.notes_attachment_access(p_owner_user_id, v_row.result_notebook_id))
+  )) THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF v_role = 'editor' THEN
+    SELECT m.grant_id INTO v_grant FROM public.notes_notebook_members m
+     WHERE m.member_user_id = p_owner_user_id AND m.notebook_id = v_row.result_notebook_id;
+  END IF;
+  IF v_row.result_page_id IS NOT NULL AND v_row.operation_kind <> 'page_delete' AND NOT EXISTS (
+    SELECT 1 FROM public.notes_pages p
+     WHERE p.id = v_row.result_page_id AND p.notebook_id = v_row.result_notebook_id
+       AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role
+  ) THEN
+    RAISE EXCEPTION 'notes not found'
+      USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF (v_role = 'editor' AND v_grant IS NULL)
+     OR (v_row.operation_kind IN ('page_save','attachment_add','attachment_remove','page_create_attached',
+                                  'page_share_copy','page_create','page_move','page_copy','quick_page_create',
+                                  'quick_page_from_mail','page_mail_ref_attach','page_mail_ref_detach')
+         AND (v_row.result_page_id IS NULL OR v_row.result_revision IS NULL))
+     OR (v_row.result_outcome = 'conflict_copy' AND NOT EXISTS (
+       SELECT 1 FROM public.notes_pages p WHERE p.id = v_row.result_conflict_page_id
+         AND p.notebook_id = v_row.result_notebook_id AND p.conflict_of_page_id = v_row.result_page_id
+         AND public.notes_notebook_role(p_owner_user_id,p.notebook_id) = v_role
+     ))
+     OR v_row.actor_grant_id IS DISTINCT FROM v_grant OR v_row.operation_kind IS DISTINCT FROM p_operation_kind
      OR v_row.request_digest IS DISTINCT FROM p_request_digest THEN
     RAISE EXCEPTION 'notes idempotency key reused with different request'
       USING ERRCODE = 'BZ339',
             HINT = '{"type":"conflict","slug":"notes_idempotency_conflict"}';
   END IF;
 
-  IF v_row.operation_kind IN ('import_batch_create','import_batch_run','import_batch_cancel',
-                               'import_item_correct','import_item_resolve') THEN
-    -- Never reconstruct an earlier response from mutable (or pruned) batch rows.
-    v_out := jsonb_strip_nulls(jsonb_build_object(
-      'batchId', v_row.result_batch_id, 'revision', v_row.result_revision,
-      'status', v_row.result_batch_status, 'outcome', v_row.result_outcome,
-      'itemId', v_row.result_item_id, 'itemRevision', v_row.result_item_revision,
-      'pageId', v_row.result_page_id
-    ));
-  ELSIF v_row.operation_kind IN ('notebook_create', 'notebook_rename') THEN
+  IF v_row.operation_kind IN ('member_set','member_revoke') THEN
+    RETURN jsonb_build_object('outcome', v_row.result_outcome, 'notebookId', v_row.result_notebook_id,
+      'aclVersion', v_row.result_acl_version::text, 'memberScopeId', v_row.result_member_scope_id::text);
+  ELSIF v_row.operation_kind IN ('page_share_copy','page_create_attached','attachment_add','attachment_remove') THEN
+    RETURN jsonb_build_object('outcome', v_row.result_outcome, 'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id, 'sectionId', v_row.result_section_id,
+      'revision', v_row.result_revision, 'attachmentIds', coalesce(v_row.result_attachment_ids, ARRAY[]::uuid[]));
+  ELSIF v_row.operation_kind IN ('notebook_create', 'notebook_rename', 'shared_notebook_create') THEN
     SELECT n.title INTO v_title
       FROM public.notes_notebooks n
      WHERE n.id = v_row.result_notebook_id
@@ -76,6 +125,9 @@ BEGIN
       'title', COALESCE(v_title, ''),
       'kind', 'standard'
     );
+    IF v_row.operation_kind = 'shared_notebook_create' THEN
+      v_out := v_out || jsonb_build_object('isShared', true, 'aclVersion', '0');
+    END IF;
   ELSIF v_row.operation_kind = 'notebook_delete' THEN
     v_out := jsonb_build_object(
       'outcome', v_row.result_outcome,
@@ -133,7 +185,7 @@ BEGIN
       SELECT p.conflict_base_revision INTO v_conflict_base
         FROM public.notes_pages p
        WHERE p.id = v_row.result_conflict_page_id
-         AND p.owner_user_id = p_owner_user_id;
+         AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role;
       v_out := jsonb_build_object(
         'outcome', v_row.result_outcome,
         'pageId', v_row.result_page_id,
@@ -163,7 +215,7 @@ BEGIN
                             (SELECT public.notes_iso_utc(p.updated_at)
                                FROM public.notes_pages p
                               WHERE p.id = v_row.result_page_id
-                                AND p.owner_user_id = p_owner_user_id),
+                                AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role),
                             public.notes_iso_utc(v_row.created_at))
                      END,
         'sourceTreeVersion', v_row.result_source_tree_version,
@@ -190,7 +242,7 @@ BEGIN
     SELECT p.copied_from_page_id INTO v_copied_from
       FROM public.notes_pages p
      WHERE p.id = v_row.result_page_id
-       AND p.owner_user_id = p_owner_user_id;
+       AND p.notebook_id = v_row.result_notebook_id AND public.notes_notebook_role(p_owner_user_id, p.notebook_id) = v_role;
     v_out := jsonb_build_object(
       'outcome', v_row.result_outcome,
       'id', v_row.result_page_id,

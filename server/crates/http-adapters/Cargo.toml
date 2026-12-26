@@ -25,6 +25,7 @@ ipnet = "=2.12.2"
 jiff = "=0.2.39"
 libc = "=0.2.191"
 mailparse = "=0.16.1"
+multer = "=3.1.0"
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
 rand = "=0.10.3"
 regex = "=1.13.1"
@@ -67,6 +68,7 @@ setjoin-tls = { path = "../tls" }
 setjoin-worker-adapters = { path = "../worker-adapters" }
 setjoin-workqueue = { path = "../workqueue" }
 sha2 = "=0.10.9"
+tempfile = "=3.27.0"
 tokio = { version = "=1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tokio-util = { version = "=0.7.20", default-features = false }

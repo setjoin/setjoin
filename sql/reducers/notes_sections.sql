@@ -42,8 +42,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'section_create', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'section_create', p_request_digest,
+    jsonb_build_object('notebookId', p_notebook_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -158,8 +159,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'section_rename', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'section_rename', p_request_digest,
+    jsonb_build_object('sectionId', p_section_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
@@ -269,8 +271,9 @@ BEGIN
   PERFORM pg_advisory_xact_lock(
     hashtextextended('notes:' || p_user_id::text || ':' || p_operation_id::text, 0)
   );
-  v_replay := public.notes_receipt_replay(
-    p_user_id, p_operation_id, 'section_delete', p_request_digest
+  v_replay := public.notes_authorized_replay(
+    p_user_id, p_operation_id, 'section_delete', p_request_digest,
+    jsonb_build_object('sectionId', p_section_id)
   );
   IF v_replay IS NOT NULL THEN
     RETURN v_replay;
