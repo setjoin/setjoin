@@ -24,16 +24,25 @@
 		return Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
 	}
 
+	function stripControls(value: string) {
+		return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+	}
+
 	function readSummary(input: XlsxSparklineBudgetSummary | null) {
-		if (!input || typeof input !== 'object' || Array.isArray(input) || !isCount(input.refusedExternalFormulaCount)) return null;
-		if (!Array.isArray(input.groups) || input.groups.length > maxDisplayedGroups) return null;
-		const source: XlsxSparklineBudgetSummary['groups'] = input.groups;
+		if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+		if (!Object.hasOwn(input, 'groups') || !Object.hasOwn(input, 'refusedExternalFormulaCount')) return null;
+		const { groups: source, refusedExternalFormulaCount: refused } = input;
+		if (!isCount(refused) || !Array.isArray(source) || source.length > maxDisplayedGroups) return null;
 		const groups = [];
 		let exceeded = false;
-		for (const group of source) {
+		for (let i = 0; i < source.length; i++) {
+			if (!Object.hasOwn(source, i)) return null;
+			const group: XlsxSparklineBudgetSummary['groups'][number] = source[i];
 			if (!group || typeof group !== 'object' || Array.isArray(group)) return null;
+			if (!Object.hasOwn(group, 'kind') || !Object.hasOwn(group, 'sparklineCount')
+				|| !Object.hasOwn(group, 'pointCount') || !Object.hasOwn(group, 'largestSparklinePoints')) return null;
 			if (typeof group.kind !== 'string' || group.kind.length > 32) return null;
-			const key = group.kind.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+			const key = stripControls(group.kind);
 			const kind = kinds.find(value => value === key);
 			const { sparklineCount, pointCount, largestSparklinePoints } = group;
 			if (!kind || !isCount(sparklineCount) || !isCount(pointCount) || !isCount(largestSparklinePoints)) return null;
@@ -44,7 +53,7 @@
 				|| largestSparklinePoints > maxLinePoints;
 			groups.push({ kind, sparklineCount, pointCount, largestSparklinePoints });
 		}
-		return { groups, refused: input.refusedExternalFormulaCount, exceeded };
+		return { groups, refused, exceeded };
 	}
 
 	const copy = {
@@ -100,6 +109,10 @@
 	const hasIssues = $derived(report && (report.refused > 0 || report.exceeded));
 	let heading: HTMLHeadingElement;
 
+	function formatCount(value: number) {
+		return stripControls(numbers.format(value));
+	}
+
 	// Keep late completions scoped to the report that opened the review.
 	function reviewState() {
 		const state = $state<{ result: 'idle' | 'pending' | 'failed' }>({ result: 'idle' });
@@ -129,7 +142,7 @@
 	<div class="sparkline-usage">
 		<dt {id}>{label}</dt>
 		<dd>
-			<bdi dir="auto">{numbers.format(used)} / {numbers.format(limit)}</bdi>
+			<bdi dir="auto">{formatCount(used)} / {formatCount(limit)}</bdi>
 			{#if used > limit}<strong>{labels.exceeded}</strong>{/if}
 		</dd>
 	</div>
@@ -139,7 +152,7 @@
 	<h2 id="{uid}-title" tabindex="-1" bind:this={heading}>{labels.title}</h2>
 	<p role="status" aria-live="polite" aria-atomic="true">
 		{#if report}
-			{labels.groups} <strong><bdi dir="auto">{numbers.format(report.groups.length)}</bdi></strong>
+			{labels.groups} <strong><bdi dir="auto">{formatCount(report.groups.length)}</bdi></strong>
 			{#if pending}{labels.pending}{:else if review?.result === 'failed'}{labels.failed}{/if}
 		{:else}
 			{labels.unavailable}
@@ -149,7 +162,7 @@
 		{#if hasIssues}
 			<div class="sparkline-alert" role="alert" aria-atomic="true">
 				{#if report.refused}
-					<p>{labels.refused} <strong><bdi dir="auto">{numbers.format(report.refused)}</bdi></strong></p>
+					<p>{labels.refused} <strong><bdi dir="auto">{formatCount(report.refused)}</bdi></strong></p>
 					<p>{labels.advice}</p>
 				{/if}
 				{#if report.exceeded}<p>{labels.exceeded}</p>{/if}
@@ -162,7 +175,7 @@
 		{#if report.groups.length}
 			<p class="sparkline-hint">{labels.hint}</p>
 			{#each report.groups as group, index (index)}
-				{@const utilization = percent.format(group.pointCount / maxGroupPoints)}
+				{@const utilization = stripControls(percent.format(group.pointCount / maxGroupPoints))}
 				<div class="sparkline-group">
 					<h3 id="{uid}-group-{index}">{labels.group} {index + 1} · <bdi dir="auto">{labels[group.kind]}</bdi></h3>
 					<dl aria-labelledby="{uid}-group-{index}">
@@ -241,6 +254,14 @@
 	}
 
 	@media (forced-colors: none) {
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]),
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]:hover),
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]:active) {
+			cursor: not-allowed;
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
+		}
 		h2:focus-visible, .sparkline-budget :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
@@ -254,7 +275,10 @@
 		}
 		.sparkline-budget, .sparkline-hint, dt, .sparkline-alert, dd strong { color: CanvasText; }
 		.sparkline-alert p:first-child::before { border: 1px solid CanvasText; }
-		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]) {
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]),
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]:hover),
+		.sparkline-budget :global(button.sj-btn[aria-disabled="true"]:active) {
+			background: ButtonFace;
 			color: GrayText;
 			border-color: GrayText;
 			opacity: 1;
