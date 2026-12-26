@@ -25,6 +25,7 @@ pub mod assist;
 pub mod attachment;
 pub mod autodiscover_handler;
 pub mod autodiscover_scp_adapter;
+pub mod autodiscover_srv_adapter;
 pub mod blobs;
 pub mod booking_mail;
 pub mod caldav;
