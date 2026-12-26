@@ -20,6 +20,7 @@ pub mod http;
 pub mod ical_uid_dedup;
 mod ical_wire;
 pub mod imip;
+pub mod invite_flood_guard;
 pub mod meeting_series_exceptions;
 pub mod org_freebusy;
 pub mod recurrence_dst;

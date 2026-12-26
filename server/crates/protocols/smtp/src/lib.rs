@@ -19,6 +19,7 @@ mod message;
 pub mod mta_sts_policy_guard;
 mod oauth;
 pub mod outbound;
+pub mod queue_fairness_plan;
 pub mod receive_connector;
 pub mod received_header_privacy;
 mod reducer_reply;

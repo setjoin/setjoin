@@ -11,6 +11,7 @@ pub mod live_caption_policy;
 pub mod livekit;
 pub mod lobby_guest_policy;
 pub mod lobby_rate_guard;
+pub mod record_quorum_gate;
 pub mod rtc;
 pub mod rtc_session_policy;
 pub mod screen_share_office_policy;

@@ -151,10 +151,14 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		expect(due).toHaveAttribute('aria-invalid', 'true');
 		expect(due).toHaveAccessibleDescription('Enter a valid date and time.');
 		due.setCustomValidity('');
-		await fireEvent.input(due, { target: { value: '2024-06-15T11:00' } });
+		const localDue = '2024-06-15T11:00';
+		await fireEvent.input(due, { target: { value: localDue } });
 		expect(due).not.toHaveAttribute('aria-invalid');
 		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
-		expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ status: 'needs-action', dueAt: '2024-06-15T11:00' }));
+		expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({
+			status: 'needs-action',
+			dueAt: new Date(localDue).toISOString(),
+		}));
 	});
 
 	it('U09-02 focuses the next surviving row and announces one confirmed completion across re-renders', async () => {
