@@ -2127,6 +2127,24 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Agent rule proposals and grant review (#770)
+
+[`mcpRuleProposalBridge.ts`](src/lib/rules/mcpRuleProposalBridge.ts) is a pure,
+synthetic Stage-0 model. The bridge defaults OFF independently of the default-ON
+`agent_access` switch. Fixtures supply PolicyGate decisions and Inbox matches
+for flat personal rules. `rules_list` and `rules_preview` require `mail:read`.
+`rules_propose` requires `mail:act` and stages a frozen creation diff with
+90-day counts and overlapping HURT reasons for human review. Approval rechecks
+policy and rule caps. No rule runs and no agent memory is stored.
+
+The Connected Agents and Admin Agent Access model follows the
+[grant evidence contract](../server/crates/domains/agent/DOX.md#grant-review-evidence).
+Two distinct scope-specific BZ330 denials or human rejections trigger review.
+Only scopes unused for 14 days can be removed. A nonempty subset requires
+fresh human step-up. Live MCP, REST and CLI wiring, atomic single-use decisions,
+grant writes, both UIs, Rust replay, server integration and Playwright E2E
+verification remain pending.
+
 ### Admin console (`src/routes/admin/`)
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
