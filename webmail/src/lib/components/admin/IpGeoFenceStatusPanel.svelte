@@ -17,14 +17,18 @@
 	const fields = [...events, 'rulesUsed', 'ruleCap'] as const;
 
 	function snapshot(report: IpGeoFenceReport | null) {
-		if (!report || typeof report !== 'object' || Array.isArray(report)
-			|| !fields.every(key => Object.hasOwn(report, key))) return null;
-		// Read only the six aggregates, once. Never pass through identity or location metadata.
-		const { cidrDenyHits, proxyBlocks, torBlocks, impossibleTravelAlerts, rulesUsed, ruleCap } = report;
-		const counts = { cidrDenyHits, proxyBlocks, torBlocks, impossibleTravelAlerts, rulesUsed, ruleCap };
-		if (fields.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0)
-			|| ruleCap === 0 || rulesUsed > ruleCap) return null;
-		return counts;
+		try {
+			if (!report || typeof report !== 'object' || Array.isArray(report)
+				|| !fields.every(key => Object.hasOwn(report, key))) return null;
+			// Read only the six aggregates, once. Never pass through identity or location metadata.
+			const { cidrDenyHits, proxyBlocks, torBlocks, impossibleTravelAlerts, rulesUsed, ruleCap } = report;
+			const counts = { cidrDenyHits, proxyBlocks, torBlocks, impossibleTravelAlerts, rulesUsed, ruleCap };
+			if (fields.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0)
+				|| ruleCap === 0 || rulesUsed > ruleCap) return null;
+			return counts;
+		} catch {
+			return null;
+		}
 	}
 
 	const en = {

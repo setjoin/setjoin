@@ -71,7 +71,8 @@ describe('IP and location access counts', () => {
 		const status = screen.getByRole('status');
 		const invalid: unknown[] = [
 			null, {}, Object.assign([], report), Object.create(report), 'private',
-			{ ...report, rulesUsed: 0, ruleCap: 0 }, { ...report, rulesUsed: 9 }
+			{ ...report, rulesUsed: 0, ruleCap: 0 }, { ...report, rulesUsed: 9 },
+			{ ...report, get cidrDenyHits() { throw new Error('private'); } }
 		];
 		for (const key of Object.keys(report)) {
 			const inherited = { ...report };
