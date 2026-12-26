@@ -230,7 +230,8 @@ impl DeviceState {
         })
     }
 
-    /// Explicit recovery after Status 3. Pass None for the folder hierarchy.
+    /// Pass `Some(id)` after Sync Status 3 for a collection or `None` after
+    /// FolderSync Status 9 for the folder hierarchy.
     /// The next request in this scope must present zero.
     pub fn reset_sync_key(&mut self, collection_id: Option<&str>) {
         match collection_id {
@@ -408,9 +409,12 @@ mod tests {
             .unwrap()
             .sync_key;
         assert!(fresh.0 > inbox.0);
-        assert!(device.folder_sync(ACTIVE, folder).is_ok());
+        let current = device.folder_sync(ACTIVE, folder).unwrap();
+        assert!(current.0 > fresh.0);
         device.reset_sync_key(None);
-        assert!(device.folder_sync(ACTIVE, SyncKey(0)).unwrap().0 > fresh.0);
+        let stale = device.folder_sync(ACTIVE, current).unwrap_err();
+        assert_eq!(stale.status(), Some(9));
+        assert!(device.folder_sync(ACTIVE, SyncKey(0)).unwrap().0 > current.0);
         assert!(device.sync(ACTIVE, "inbox", fresh, 1).is_ok());
     }
 
