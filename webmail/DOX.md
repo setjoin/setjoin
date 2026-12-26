@@ -456,6 +456,20 @@ distinguish overlapping addresses. Learned recipients belong to the signed-in
 owner and selected mailbox. An alias within a mailbox shares its history.
 See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
 
+#### Mail security checks (#982, A16)
+
+[Security checks](src/lib/mail/securityChecks.ts) is a pure evaluator for
+[synthetic metadata](src/lib/mail/securityChecks.test.ts). It returns frozen
+decisions without message content or identifiers. Missing attachment evidence,
+denied access, blocked scans, damaged parts and MIME conflicts withhold the
+body. S/MIME, DKIM, DMARC and ARC verdicts stay separate. Sender warnings or
+inconclusive authentication require manual consent before sending a receipt.
+Requests, local refusal, delivery reports and reported display stay distinct.
+
+Live server evidence and enforcement, UI and device wiring, and isolated
+Outlook Classic comparisons with test certificates and attachment digests
+remain pending. This helper performs no scanning, verification or delivery.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
