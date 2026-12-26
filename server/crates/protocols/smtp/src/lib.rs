@@ -11,6 +11,7 @@ mod oauth;
 pub mod outbound;
 mod reducer_reply;
 pub mod smime;
+pub mod smime_policy;
 pub mod submission;
 mod tls;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
