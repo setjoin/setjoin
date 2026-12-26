@@ -2459,6 +2459,17 @@ Audit references model outcome evidence. The contract makes no requests or write
 Live server authorization and audit verification, UI integration, keyboard
 and narrow-screen checks, and E2E verification remain pending.
 
+### Domains, delivery policy and statistics (W21, #911)
+
+The [pure TypeScript Stage-0 contract](src/lib/acceptance/webmail21DeliveryStats.ts)
+and [synthetic tests](src/lib/acceptance/webmail21DeliveryStats.test.ts) are default OFF.
+They scope DNS checks to the current domain and report reads to the selected
+period. Chart and table cells share verified counts. Unknown values stay
+distinct from zero. Fixtures also cover policy conflicts, byte readback,
+DMARC refresh targets, rule and filter changes, trust lists and TLS restart guidance.
+No routes, permissions, timers or services change. Live server checks, UI integration,
+responsive and forced-colors accessibility checks and browser E2E remain pending.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
