@@ -146,6 +146,7 @@ pub mod print_area_cap;
 pub mod print_pdf;
 mod recalc;
 mod receipt;
+pub mod shared_strings_budget_cap;
 pub mod sheet_move_guard;
 pub mod sheet_protection_lock_guard;
 pub mod sheet_protection_policy;
