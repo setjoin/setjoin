@@ -65,7 +65,7 @@ pub(crate) const MAX_NAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const ERR_DIV0: &str = "#DIV/0!";
 pub(crate) const ERR_VALUE: &str = "#VALUE!";
 const ERR_REF: &str = "#REF!";
-pub(crate) const ERR_NAME: &str = "#NAME?";
+pub(crate) pub(crate) const ERR_NAME: &str = "#NAME?";
 const ERR_NA: &str = "#N/A";
 pub(crate) const ERR_NUM: &str = "#NUM!";
 const ERR_SPILL: &str = "#SPILL!";
@@ -1186,7 +1186,7 @@ impl EvalContext<'_> {
         allowed
     }
 
-    fn charge_text(&mut self, text: &str) -> bool {
+    pub(crate) fn charge_text(&mut self, text: &str) -> bool {
         self.charge(text.len().max(1))
     }
 
@@ -2684,126 +2684,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Text(output)
         }
-        "LEN" => {
-            if args.len() != 1 {
-                return Value::error(ERR_VALUE);
-            }
-            let Some(value) = args.into_iter().next() else {
-                return Value::error(ERR_VALUE);
-            };
-            match value.coerce_text() {
-                Ok(text) => {
-                    if !ctx.charge_text(&text) {
-                        return Value::error(ERR_VALUE);
-                    }
-                    Value::Number(text.chars().count() as f64)
-                }
-                Err(literal) => Value::Error(literal),
-            }
-        }
-        "UPPER" | "LOWER" | "TRIM" => {
-            if args.len() != 1 {
-                return Value::error(ERR_VALUE);
-            }
-            let Some(value) = args.into_iter().next() else {
-                return Value::error(ERR_VALUE);
-            };
-            match value.coerce_text() {
-                Ok(text) => {
-                    if !ctx.charge_text(&text) {
-                        return Value::error(ERR_VALUE);
-                    }
-                    let converted = match name {
-                        "UPPER" => text.to_uppercase(),
-                        "LOWER" => text.to_lowercase(),
-                        _ => text.split_whitespace().collect::<Vec<_>>().join(" "),
-                    };
-                    if !ctx.charge_text(&converted) {
-                        return Value::error(ERR_VALUE);
-                    }
-                    if converted.encode_utf16().count() > MAX_TEXT_UNITS {
-                        Value::error(ERR_VALUE)
-                    } else {
-                        Value::Text(converted)
-                    }
-                }
-                Err(literal) => Value::Error(literal),
-            }
-        }
-        "LEFT" | "RIGHT" => {
-            if args.len() != 2 {
-                return Value::error(ERR_VALUE);
-            }
-            let mut iter = args.into_iter();
-            let Some(text_value) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let Some(count_value) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let text = match text_value.coerce_text() {
-                Ok(text) => text,
-                Err(literal) => return Value::Error(literal),
-            };
-            if !ctx.charge_text(&text) {
-                return Value::error(ERR_VALUE);
-            }
-            let count = match count_value.coerce_number() {
-                Ok(number) => number.trunc(),
-                Err(literal) => return Value::Error(literal),
-            };
-            if count < 0.0 {
-                return Value::error(ERR_VALUE);
-            }
-            let count = count as usize;
-            let chars: Vec<char> = text.chars().collect();
-            let selected: String = if name == "LEFT" {
-                chars.into_iter().take(count).collect()
-            } else {
-                chars
-                    .into_iter()
-                    .rev()
-                    .take(count)
-                    .collect::<Vec<char>>()
-                    .into_iter()
-                    .rev()
-                    .collect()
-            };
-            Value::Text(selected)
-        }
-        "MID" => {
-            if args.len() != 3 {
-                return Value::error(ERR_VALUE);
-            }
-            let mut iter = args.into_iter();
-            let (Some(text_value), Some(start_value), Some(count_value)) =
-                (iter.next(), iter.next(), iter.next())
-            else {
-                return Value::error(ERR_VALUE);
-            };
-            let text = match text_value.coerce_text() {
-                Ok(text) => text,
-                Err(literal) => return Value::Error(literal),
-            };
-            if !ctx.charge_text(&text) {
-                return Value::error(ERR_VALUE);
-            }
-            let start = match start_value.coerce_number() {
-                Ok(number) => number.trunc(),
-                Err(literal) => return Value::Error(literal),
-            };
-            let count = match count_value.coerce_number() {
-                Ok(number) => number.trunc(),
-                Err(literal) => return Value::Error(literal),
-            };
-            if start < 1.0 || count < 0.0 {
-                return Value::error(ERR_VALUE);
-            }
-            let start = start as usize - 1;
-            let count = count as usize;
-            let selected: String = text.chars().skip(start).take(count).collect();
-            Value::Text(selected)
-        }
         "VALUE" => {
             if args.len() != 1 {
                 return Value::error(ERR_VALUE);
@@ -2823,6 +2703,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE" | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error),
         _ if array_shape::arity(name).is_some() => {
             array_result(array_shape::evaluate(name, args, ctx))
         }
@@ -3065,7 +2946,8 @@ pub(crate) fn finalize_value(value: Value) -> CellValue {
             }
         }
         Value::Text(text) => {
-            if text.encode_utf16().count() > MAX_TEXT_UNITS {
+            // Control characters can occur inside CLEAN(CHAR(...)), but a final cache must be valid XML.
+            if crate::value::validate_text(&text).is_err() {
                 CellValue::Error(ERR_VALUE.to_owned())
             } else {
                 CellValue::Text(text)
@@ -4643,7 +4525,7 @@ mod tests {
             ("LOWER()", CellValue::Error(ERR_VALUE.to_owned())),
             ("LOWER(#N/A)", CellValue::Error(ERR_NA.to_owned())),
             ("TRIM(\"  a   b  \")", CellValue::Text("a b".to_owned())),
-            ("LEFT(\"abc\")", CellValue::Error(ERR_VALUE.to_owned())),
+            ("LEFT(\"abc\")", CellValue::Text("a".to_owned())),
             ("LEFT(#N/A,1)", CellValue::Error(ERR_NA.to_owned())),
             ("LEFT(\"abc\",#N/A)", CellValue::Error(ERR_NA.to_owned())),
             ("LEFT(\"abc\",-1)", CellValue::Error(ERR_VALUE.to_owned())),

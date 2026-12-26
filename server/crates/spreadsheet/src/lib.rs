@@ -99,6 +99,7 @@ mod formula;
 mod functions_x02;
 mod functions_x03;
 mod functions_x04;
+mod functions_x11;
 mod grid;
 mod limits;
 mod model;
