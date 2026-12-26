@@ -37,7 +37,7 @@ pub(super) fn evaluate(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) ->
     };
     let confidence = if name == "FORECAST.ETS.CONFINT" {
         let level = option(&mut args, 0.95)?;
-        if !(0.0..1.0).contains(&level) {
+        if !(level > 0.0 && level < 1.0) {
             return Err(Value::error(ERR_NUM));
         }
         Some(level)

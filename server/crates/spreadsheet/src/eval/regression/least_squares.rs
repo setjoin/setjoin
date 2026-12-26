@@ -105,7 +105,13 @@ pub(super) fn evaluate(name: &str, mut args: Args, ctx: &mut EvalContext<'_>) ->
                 let predicted = fit.mean.origin + (fit.mean.offset + fit.fitted(&inputs, i));
                 fit.transform(predicted)
             })
-            .collect::<Calc<_>>()?;
+            .collect::<Calc<Vec<_>>>()?;
+        if rows == 1 && cols == 1 {
+            return values
+                .into_iter()
+                .next()
+                .ok_or_else(|| Value::error(ERR_VALUE));
+        }
         Ok(Value::Array {
             rows,
             cols,

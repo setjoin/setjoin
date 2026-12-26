@@ -1001,8 +1001,9 @@ predictor dimensions give `#N/A`, and non-finite arithmetic gives `#NUM!`.
   within (32 × f64 epsilon)² times the total are treated as zero.
 - `TREND` and `GROWTH` predict at known x by default. Single-predictor
   predictions preserve the supplied new x shape. Multiple predictors produce
-  one result per observation along the original response axis. C04 handles
-  spill placement, obstruction, recovery, follower invalidation and XLSX save.
+  one result per observation along the original response axis. A single
+  prediction returns a scalar. C04 handles multi-cell spill placement,
+  obstruction, recovery, follower invalidation and XLSX save.
 
 ### Additive exponential smoothing
 
@@ -1041,7 +1042,7 @@ error, additive trend, additive seasonality model across `FORECAST.ETS`,
 5. Forecast h positive steps ahead as final level + h × trend + the
    corresponding seasonal offset. Fractional steps interpolate offsets.
    Horizons within 1e−7 of a positive integer snap to it. `CONFINT` returns
-   a two-sided radius for confidence c in [0, 1), default 0.95. Multiply
+   a two-sided radius for confidence c in (0, 1), default 0.95. Multiply
    RMSE by Φ⁻¹((1+c)/2) and by the square root of
    1 + Σ(α + jβ + γ × I[p divides j])² for j from 1 to ceil(h)−1.
    The sum uses closed-form arithmetic. `ets/normal.rs` implements the

@@ -1,7 +1,10 @@
 //! Synthetic X16 workbooks. Every formula goes through the public recalc and spill paths.
 mod support;
 
-use setjoin_spreadsheet::{CellAddr, CellValue, Error, Workbook};
+use setjoin_spreadsheet::{
+    CellAddr, CellValue, DataValidationRule, Error, ValidationErrorStyle, ValidationOperator,
+    ValidationType, Workbook,
+};
 use support::{a1, replace_part_text};
 
 fn book() -> Workbook {
@@ -208,6 +211,43 @@ fn predictions_follow_orientation_and_log_model() {
 }
 
 #[test]
+fn single_predictions_work_in_scalar_formulas() {
+    close(scalar("ROUND(TREND({1,2,4},,4),2)"), 5.33);
+    close(scalar("IF(GROWTH({2,4,8},,4)>15,1,0)"), 1.0);
+    assert_eq!(
+        value(&calculate("ISERROR(TREND({1,2,3},,4))"), "A1"),
+        &CellValue::Boolean(false)
+    );
+}
+
+#[test]
+fn single_predictions_set_data_validation_bounds() {
+    let mut wb = book();
+    wb.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(a1("A1"), a1("A1"))],
+            kind: ValidationType::Decimal,
+            operator: ValidationOperator::Between,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some("=TREND({1,2,3},,4)".into()),
+            formula2: Some("=GROWTH({2,4,8},,4)".into()),
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        },
+    )
+    .unwrap();
+    for (input, allowed) in [(3.0, false), (10.0, true), (17.0, false)] {
+        let result = wb
+            .validate_cell_input(0, a1("A1"), &CellValue::Number(input))
+            .unwrap();
+        assert_eq!(result.is_allowed(), allowed, "input {input}");
+    }
+}
+
+#[test]
 fn ets_regularization_aggregation_and_seasonality() {
     let series = "{11,8,14,15,12,18,19,16,22},{1,2,3,4,5,6,7,8,9}";
     close(scalar(&format!("FORECAST.ETS.SEASONALITY({series})")), 3.0);
@@ -264,7 +304,11 @@ fn ets_metrics_and_confidence_have_known_scale() {
         scalar(&format!("FORECAST.ETS.CONFINT(10,{series},0.5,0)")),
         0.6744897501960817 * (2.0_f64 * (1.0 + 0.25 * 0.25)).sqrt(),
     );
-    close(scalar(&format!("FORECAST.ETS.CONFINT(8,{series},0)")), 0.0);
+    error(&format!("FORECAST.ETS.CONFINT(8,{series},0)"), "#NUM!");
+    close(
+        scalar(&format!("FORECAST.ETS.CONFINT(8,{series},0.99,0)")),
+        2.5758293035489004 * 2.0_f64.sqrt(),
+    );
     let noisy = "{10,20,12,23,14,25,17,28,19,31},{1,2,3,4,5,6,7,8,9,10}";
     let metric = |i| scalar(&format!("FORECAST.ETS.STAT({noisy},{i},2)"));
     let (a, b, g) = (metric(1), metric(2), metric(3));
