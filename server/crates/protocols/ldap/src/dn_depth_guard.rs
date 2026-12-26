@@ -62,9 +62,10 @@ pub fn validate_dn(dn: &str) -> Result<(), DnError> {
             }
             input = rest.chars();
             match read_value(&mut input, &mut decoded, &mut escapes_left)? {
+                Boundary::End => return Ok(()),
+                _ if input.as_str().is_empty() => return Err(DnError::InvalidSyntax),
                 Boundary::NextAva => continue,
                 Boundary::NextRdn => break,
-                Boundary::End => return Ok(()),
             }
         }
     }
@@ -224,6 +225,8 @@ mod tests {
     fn only_unescaped_commas_increase_depth() {
         let full = [r"ou=a\,b\2Cz+cn=c"; MAX_RDNS].join(",");
         assert_eq!(validate_dn(&full), Ok(()));
+        assert_eq!(validate_dn(&format!("{full},")), Err(InvalidSyntax));
+        assert_eq!(validate_dn(&format!(r"{full}\,")), Ok(()));
         assert_eq!(validate_dn(&format!(r"{full}\\,dc=x")), Err(TooDeep));
     }
 
@@ -231,6 +234,8 @@ mod tests {
     fn counts_repeated_avas_and_resets_only_at_rdn_boundaries() {
         let full = [r"cn=x\+y\2b"; MAX_AVAS_PER_RDN].join("+");
         assert_eq!(validate_dn(&format!("{full},{full}")), Ok(()));
+        assert_eq!(validate_dn(&format!("{full}+")), Err(InvalidSyntax));
+        assert_eq!(validate_dn(&format!(r"{full}\+")), Ok(()));
         for extra in [r"+cn=x", r"\\+uid=x", r"\,+2.5.4.3=x"] {
             assert_eq!(
                 validate_dn(&format!("ou=a,{full}{extra}")),
