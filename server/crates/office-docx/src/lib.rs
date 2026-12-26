@@ -154,6 +154,7 @@ pub mod references;
 pub mod review;
 mod save;
 pub mod templates;
+pub mod three_way_merge;
 pub mod toc;
 mod wordml;
 
