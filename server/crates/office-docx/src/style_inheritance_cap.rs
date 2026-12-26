@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
 use roxmltree::{Document, Node, ParsingOptions};
 
 use crate::package::WML_NS as W;
@@ -61,9 +63,9 @@ pub struct Report {
 /// Validate all definitions, including disconnected components and forward
 /// references. No IDs, parser diagnostics or partial results escape on error.
 pub fn validate(xml: &str) -> Result<Report> {
-    preflight(xml)?;
+    let input = preflight(xml)?;
     let doc = Document::parse_with_options(
-        xml,
+        &input,
         ParsingOptions {
             allow_dtd: false,
             nodes_limit: MAX_NODES,
@@ -124,7 +126,7 @@ fn unsafe_char(c: char) -> bool {
 
 // roxmltree reserves from delimiter counts and parses elements recursively.
 // Bound those costs before entering the parser, even for malformed input.
-fn preflight(xml: &str) -> Result<()> {
+fn preflight(xml: &str) -> Result<Cow<'_, str>> {
     if xml.len() > MAX_XML_BYTES
         || xml.matches('<').count() > MAX_NODES as usize
         || xml.matches('=').count() > MAX_ATTRIBUTES
@@ -139,13 +141,31 @@ fn preflight(xml: &str) -> Result<()> {
     {
         return Err(Error::InvalidXml);
     }
-    if let Some(declaration) = rest.strip_prefix("<?xml ") {
-        let (header, tail) = declaration.split_once("?>").ok_or(Error::InvalidXml)?;
+    let mut input = Cow::Borrowed(xml);
+    if let Some(declaration) = rest.strip_prefix("<?xml") {
+        let body = declaration
+            .strip_prefix([' ', '\t', '\r', '\n'])
+            .ok_or(Error::InvalidXml)?;
+        let (header, tail) = body.split_once("?>").ok_or(Error::InvalidXml)?;
         if header.contains(['<', '&']) {
             return Err(Error::InvalidXml);
         }
         check_raw_values(header)?;
         rest = tail;
+        // roxmltree 0.21 recognizes only "<?xml ". Normalize one XML S byte
+        // so it validates the declaration and all source offsets stay intact.
+        if !declaration.starts_with(' ') {
+            let mut normalized = String::new();
+            normalized
+                .try_reserve_exact(xml.len())
+                .map_err(|_| Error::Allocation)?;
+            if xml.starts_with('\u{feff}') {
+                normalized.push('\u{feff}');
+            }
+            normalized.push_str("<?xml ");
+            normalized.push_str(body);
+            input = Cow::Owned(normalized);
+        }
     }
     let mut depth = 0usize;
     while let Some((_, tag)) = rest.split_once('<') {
@@ -177,7 +197,7 @@ fn preflight(xml: &str) -> Result<()> {
     if depth != 0 {
         return Err(Error::InvalidXml);
     }
-    Ok(())
+    Ok(input)
 }
 
 // XML normalizes literal tabs and line breaks in attributes to spaces. Check
@@ -217,6 +237,10 @@ fn check_node(node: Node<'_, '_>, root: Node<'_, '_>) -> Result<()> {
     }
     if !node.is_element() {
         return Ok(());
+    }
+    // ancestors() includes this element. Exclude the synthetic document root.
+    if node.ancestors().filter(Node::is_element).count() > MAX_XML_DEPTH {
+        return Err(Error::XmlLimit);
     }
     let tag = node.tag_name();
     if tag.namespace() != Some(W) || tag.name().len() > 128 {
@@ -577,6 +601,62 @@ mod tests {
         ] {
             assert!(validate(&sheet(body)).is_err());
         }
+    }
+
+    #[test]
+    fn declaration_accepts_only_xml_whitespace_and_still_requires_version() {
+        let xml = sheet("");
+        for space in [" ", "\t", "\r", "\n", "\r\n\t "] {
+            for bom in ["", "\u{feff}"] {
+                let input = format!("{bom}<?xml{space}version='1.0'?>{xml}");
+                assert_eq!(validate(&input), Ok(Report::default()));
+            }
+        }
+        for bad in [
+            "<?xmlversion='1.0'?>",
+            "<?xml\u{a0}version='1.0'?>",
+            "<?xml\t?>",
+            "<?xml-stylesheet?>",
+        ] {
+            assert_eq!(validate(&format!("{bad}{xml}")), Err(Error::InvalidXml));
+        }
+    }
+
+    #[test]
+    fn scanner_and_parsed_tree_count_root_and_empty_leaf_at_depth_64_and_65() -> Result<()> {
+        for (depth, expected) in [(64, Ok(())), (65, Err(Error::XmlLimit))] {
+            // styles, docDefaults, nested properties and a self-closing leaf.
+            let xml = sheet(&format!(
+                "<w:docDefaults>{}<w:b/>{}</w:docDefaults>",
+                "<w:rPr>".repeat(depth - 3),
+                "</w:rPr>".repeat(depth - 3)
+            ));
+            assert_eq!(preflight(&xml).map(|_| ()), expected);
+            assert_eq!(validate(&xml).map(|_| ()), expected);
+            let doc = Document::parse(&xml).map_err(|_| Error::InvalidXml)?;
+            let root = doc.root_element();
+            assert_eq!(
+                doc.descendants()
+                    .try_for_each(|node| check_node(node, root)),
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn comment_openers_cannot_supply_the_terminator_or_hide_excess_depth() {
+        for incomplete in ["<!-->", "<!--->"] {
+            assert_eq!(preflight(&sheet(incomplete)), Err(Error::InvalidXml));
+        }
+        assert!(validate(&sheet("<!-->-->")).is_ok());
+        let open = "<w:rPr>".repeat(32);
+        let close = "</w:rPr>".repeat(32);
+        let xml = sheet(&format!(
+            "{open}<!-->{close}-->{open}{close}<!-->{open}-->{close}"
+        ));
+        assert_eq!(preflight(&xml), Err(Error::XmlLimit));
+        assert_eq!(validate(&xml), Err(Error::XmlLimit));
     }
 
     #[test]
