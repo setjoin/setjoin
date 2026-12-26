@@ -13,6 +13,7 @@ pub mod import_export;
 pub mod lifecycle;
 pub mod mailboxes;
 pub mod migration;
+pub mod migration_batch_scheduler;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod sql;
