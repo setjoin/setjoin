@@ -2973,6 +2973,26 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP workbench entry scope (T32)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpWorkbenchEntryScope.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic cases](src/lib/erp/erpWorkbenchEntryScope.test.ts) cover Web and
+online Electron with the same catalog order, keyboard actions and focus recovery.
+The model uses the shell's drawer below 768 CSS pixels and rail otherwise. It
+distinguishes missing company selection, no permission, one entry and multiple
+entries. Only eligible apps can prompt an upgrade. Fixtures support app and
+contract version 1 and one effective T05 entry decision per app and selection.
+
+Supply a fresh snapshot for each intent. History and deep links start a new
+load. Completion rechecks the subject, device, company, membership and catalog
+revisions, authentication, selection and revocation generations, route and
+unexpired grant receipt. A rejected reference discards content and restores
+focus to the shell trigger. Only detached, frozen presentation data leaves the
+model. T05 owns authorization. Search and application operations stay outside
+T32. No live server, UI, database, Odoo or migration execution occurs. Same-build
+journey verification on both hosts remains pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
