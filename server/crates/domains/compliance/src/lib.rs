@@ -6,6 +6,7 @@ pub mod chat_export;
 pub mod content;
 pub mod custodian_bundle;
 pub mod dlp_exchange_policy;
+pub mod ediscovery_hold;
 pub mod export;
 pub mod kql;
 pub mod mailbox_audit_query;
