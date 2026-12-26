@@ -1617,6 +1617,20 @@ blocks both sources and old links. These roles have no live Meet API mapping.
 Server enforcement and eviction, UI, second-device checks and approved
 Teams comparison in isolation remain pending.
 
+
+### Collaboration message search and follow-up (G12, #1180)
+
+[`messageSearchFollowup.ts`](src/lib/collab/messageSearchFollowup.ts) is a pure
+Stage 0 model for [synthetic fixtures](src/lib/collab/messageSearchFollowup.test.ts).
+G12 stays OFF by default. Replace the whole view on access changes. Viewer,
+session, membership, history and parent checks precede literal highlighting
+and counts. Jumps recheck references. Personal flags belong to the viewer,
+and channel pin changes require current pin permission. Neither intent writes data.
+Live server enforcement and search parity, UI wiring, second-device revocation
+and an authorized isolated Teams comparison remain unverified.
+
+---
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
