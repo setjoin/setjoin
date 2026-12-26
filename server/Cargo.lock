@@ -6314,6 +6314,7 @@ dependencies = [
  "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
+ "setjoin-mime",
  "setjoin-office-docx",
  "setjoin-pg",
  "setjoin-presentation-format",
@@ -6556,6 +6557,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "proptest",
+ "regex",
  "roxmltree",
  "tempfile",
  "zip",

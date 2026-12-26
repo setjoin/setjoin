@@ -10,6 +10,8 @@
 #![forbid(unsafe_code)]
 
 pub mod canonical;
+pub mod ink;
+pub mod onenote_import;
 #[cfg(test)]
 mod proptest_test;
 pub mod sql;

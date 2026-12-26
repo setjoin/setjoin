@@ -139,6 +139,55 @@ Additional HTTP routes (family 23, now 21 registrations):
 `DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
 cross-page attach conflicts return `notes_mail_ref_conflict`.
 
+## E08 Ink and recognition (#1148)
+
+`src/ink.rs` replays strokes in strictly increasing sequence with finite
+coordinates and pressure in [0, 1]. A drawing admits 4,096 IDs including
+erased strokes, 8,192 points per stroke and 131,072 active points. Erase
+requires an ID or a unique exact bounding box.
+
+Recognition freezes the strokes or image bytes and their SHA-256 digest.
+Corrections override machine text across retries. Errors and timeouts set
+`RecognitionFailed` without losing the source. Each search checks the caller's
+live access to each private original, shared copy or email reference before
+matching, returning only authorized target IDs. The caller supplies the
+resolver and must check both Notes and mail access for references.
+
+`tests/e08_ink.rs` covers this in-memory contract. A live OCR engine, canvas
+UI, SQL persistence and native OneNote ink parity remain pending.
+
+## OneNote preflight and import plan (E11, #1114)
+
+`src/onenote_import.rs` operates on one decoded notebook inventory in memory.
+Supply opaque, notebook-unique item IDs, explicit parent IDs and placeholders
+for missing or inaccessible items. Keep page text separate from quotations.
+Supply fresh, trusted grants for private originals, shared copies and email
+references independently. A denied quotation contributes only its item ID,
+kind and diagnostic. Even an authorized email reference carries only its
+message ID. Resolve it under live permissions when reading.
+
+`preflight` classifies the root and every item before any writes. It orders
+siblings by source ID, maps nested groups, sections and pages to stable target
+IDs, and resolves links after both endpoints are available. Revision history
+stays at source. `left_at_source()` lists every loss and reason, including
+unavailable descendants, broken links and ambiguous IDs. A blocked root
+yields `Blocked` and no writes. Any other loss yields `Partial`. `Complete`
+means the plan covers every item, including matching receipts. It makes no
+claim that pending writes have committed.
+
+Keep one `ImportLedger` per destination account. One SHA-256 blob can back
+multiple named page attachments. Record successful uploads with
+`record_blob_committed` if they commit separately. Process `pending` in
+order and call `record_committed` only after each item and its blob commit.
+Replan with that ledger and current grants on retry. Matching receipts
+suppress duplicate work. A changed payload under the same source identity
+stays at source with `SourceChanged`.
+
+Run `cargo test --locked --offline --manifest-path server/Cargo.toml -p setjoin-notes --test e11_onenote_import`.
+Fixtures are synthetic. A real OneNote format parser, native parity (E12,
+#1149), durable receipts and live server, blob storage and SQL wiring remain
+pending. The module has no runtime entry point and leaves `feature.notes` OFF.
+
 ## Out of scope (W2+)
 
 Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release

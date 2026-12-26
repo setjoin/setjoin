@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, I01)
+# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, X31, I01–I02)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -23,7 +23,7 @@ in this worktree; see [Unverified and next owners](#unverified-and-next-owners).
 
 ## Supported profile (v1)
 
-Runtime dependencies are only `zip`, `roxmltree` and the pure-Rust `flate2`
+Runtime dependencies are `zip`, `roxmltree`, `regex` and the pure-Rust `flate2`
 backend that `zip`'s `deflate-flate2` feature leaves to the graph when this
 crate is built alone (`proptest`/`tempfile` are dev-only). No workspace
 database, auth, HTTP or protocol crate is linked; see `cargo tree -p
@@ -605,7 +605,7 @@ the true result. Only a workbook's first calculation is always full (its
 `has_calculated` state starts false on open), so stale file caches cannot
 satisfy dependencies during incremental work either.
 
-- Clean saves preserve caches and `calcPr`. X28 replaces impossible success
+- Clean saves preserve caches and `calcPr`. X28 and X31 replace impossible success
   caches on directly blocked external calls during import.
 - Active-sheet changes preserve caches. Formatting marks the styled cell
   dirty. Sheet layout changes invalidate `SHEET`, `SHEETS` and `INFO`, including
@@ -698,7 +698,7 @@ coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
-C04–C09, C11–C14, C16, X01–X29 and I01 suites under 	ests/) and deterministic proptest
+C04–C09, C11–C14, C16, X01–X29, X31 and I01–I02 suites under `tests/`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
@@ -1146,6 +1146,43 @@ SQL or runtime integration. Live server wiring and native Excel LTSC 2024
 and Outlook Classic parity remain **pending**. Run
 `cargo test --locked -p setjoin-spreadsheet --test i01_monthly_report`
 from `server/` for the synthetic poisoned-cache, PDF and lifecycle cases.
+
+## Monthly report recovery (I02, #1185)
+
+[`monthly_report_recovery`](src/monthly_report_recovery.rs) splits I01
+generation into four steps. Use `RunInputs::start` to bind a run in the
+personal `MonthlyReportStore`. Keep that store and the returned run ID across
+interruptions. The ID is also the final draft key. It binds I01's workbook
+SHA-256 and revision, day, ordered recipients, layout, totals and pages to
+the initiating actor, policy revision, one PDF and one personal draft.
+An optional lowercase `expected_pdf_sha256` pins the exact export. Changed
+inputs return `NewRunRequired` on recovery. Only an explicit start can create
+a run. Identical starts preserve the existing record. I01's one-call
+`prepare` uses a separate key and cannot resume an I02 run.
+
+Supply fresh caller-verified `Access` on every operation. Stale credentials,
+expired tokens, revoked permissions and B11/B12 batch approvals stop the
+operation before lookup. The caller owns authentication and live policy
+checks. The library retains no credentials.
+
+After a timeout, `read_back` inspects the committed output without advancing.
+`resume` reads that same record and performs at most one missing step.
+
+| Stored state | What the next successful resume does |
+| --- | --- |
+| `Bound` | Open the pinned XLSX under I01 limits and refresh calculations. |
+| `SourceAdmitted` | Export and verify the PDF, including any digest pin. |
+| `PdfExported` | Attach those bytes to a private message for all recipients. |
+| `ArtifactAttached` | Publish the single personal draft with `send_allowed: false`. |
+| `Confirmed` | Return the same stored draft without rebuilding it. |
+
+Failed steps keep their previous output. Taking edit access blocks replay
+with `DraftModified`. Deleted and sent tombstones also block recreation.
+Recovery is in memory only. Losing the store loses its checkpoints. There
+is no SQL, transport or send operation. Live server wiring and native Excel
+LTSC 2024 and Outlook Classic parity remain **pending**.
+Run `cargo test --locked -p setjoin-spreadsheet --test i02_monthly_report_recovery`
+from `server/` for interruption, refusal and replay coverage.
 
 ## Worksheet functions
 
@@ -3001,6 +3038,75 @@ strings. The evaluator checks input types without parsing or executing MDX.
 functions. It checks fresh evaluation, full and incremental replacement,
 dirty propagation after editing A1, saved error caches and reopen. Imported
 caches remain untrusted until recalculation under the usual C02 contract.
+
+### Microsoft 365 increment (X31, #1140)
+
+`src/functions_x31.rs` registers ten Microsoft 365 names separately from
+the Excel LTSC 2024 baseline. All accept case-insensitive names and the
+OOXML `_xlfn.` prefix. Eight have local implementations. **DETECTLANGUAGE
+and TRANSLATE remain unavailable for live service use.** Native Microsoft
+365 comparison is pending. These tests establish no LTSC coverage.
+
+- `TRIMRANGE(range, [rows], [columns])` trims outer blank lines on each
+  axis independently. Modes 0, 1, 2 and 3 mean neither, leading, trailing
+  and both (default). Zero, FALSE, errors and empty text count as occupied.
+  Sparse references are trimmed before dense reads. Empty results and
+  rectangles over 65,536 cells return `#CALC!`.
+- `PERCENTOF(subset, all)` divides the two worksheet SUM results. Reference
+  and array text, blanks and booleans are ignored. Input errors propagate,
+  a zero divisor gives `#DIV/0!` and non-finite arithmetic gives `#NUM!`.
+- `GROUPBY(row_fields, values, function, [field_headers], [total_depth],
+  [sort_order], [filter_array])` accepts multiple key and value columns.
+  `PIVOTBY(row_fields, col_fields, values, function, [field_headers],
+  [row_total_depth], [row_sort_order], [col_total_depth], [col_sort_order],
+  [filter_array])` supports one column field and one measure. The first
+  output row contains column keys. Absent intersections have empty text.
+  Both require equal input heights and an optional one-column mask of that
+  height. No selected records or a result over 65,536 cells gives `#CALC!`.
+  - Each group accepts SUM, COUNT, COUNTA, AVERAGE, MIN, MAX, MEDIAN or
+    PRODUCT as a bare name or text, or a one-argument LAMBDA producing a
+    scalar. Totals aggregate the selected source records. Keys use X07
+    case-insensitive comparisons and preserve the first spelling.
+  - Header modes 0–3 mean absent, present but hidden, generate names, and
+    present and displayed. Omission chooses 3 when the first measure starts
+    with text followed by a number, otherwise 0. A single signed one-based
+    sort index selects a key or following aggregate, negative for descending,
+    default 1. Depth 0 suppresses totals, 1 (default) appends a total and
+    −1 prepends it. Row depths ±2 also subtotal by the first key with
+    multiple row fields and sort index ±1. Multiple callbacks, sort vectors
+    and deeper hierarchies are outside this profile.
+- `REGEXTEST(text, pattern, [case])`, `REGEXEXTRACT(text, pattern, [mode],
+  [case])` and `REGEXREPLACE(text, pattern, replacement, [occurrence],
+  [case])` use Rust regex syntax. Case 0 is sensitive (default), 1 ignores
+  case. Extraction returns the first match (0), all matches (1), or the
+  first match's capture groups (2). Arrays spill horizontally. No match or
+  no requested groups gives `#N/A`. Replacement handles all matches (0),
+  one from the start (positive) or end (negative), numeric `$n` captures
+  and literal `$$`. Missing occurrences leave the input unchanged.
+  - Searches use the non-backtracking regex engine. Limits are 512 pattern
+    bytes, nesting 32, 32 capture groups, 128 KiB compiled size, 256 KiB
+    DFA cache and 32,767 input bytes. Iteration caps matches at 1,024 and
+    cumulative search suffixes at 2 MiB. Replacement checks the cell limit
+    before each append. Invalid syntax, lookaround, pattern backreferences
+    and local limit violations give `#VALUE!`. C02 work limits still apply.
+- `FORMATNUMBER(value, format, [locale])` uses X12 decimal rounding with
+  invariant en-US separators. Masks up to 64 bytes support General, zeros
+  with optional leading # placeholders, grouping via `#,##0`, fractional
+  zeros followed by optional # placeholders, and a dollar prefix or percent
+  suffix. Other locales, dates, sections and unknown tokens give `#VALUE!`.
+- `DETECTLANGUAGE(text)` and `TRANSLATE(text, [source], [target])` require
+  nonblank text. Valid calls default to `CellValue::Error("#BLOCKED!")`.
+  The import guard replaces success caches on direct calls.
+  `Workbook::evaluate_cell_with_language_stub` accepts exact `LanguageRequest`
+  responses for one full evaluation of a disposable clone. Omitted codes
+  stay distinct from explicit codes. A missing approval gives `#BLOCKED!`.
+  No command, provider or network runs. Fixtures and results never enter
+  the caller's workbook or saved caches.
+
+`tests/x31_m365_increment.rs` checks spills, errors, work bounds, offline
+fixtures, refusal and forged XLSX caches across full and incremental
+calculation, edits, save and reopen. Fixture and refusal checks provide
+no evidence of live detection or translation.
 
 ## Controlled external data and Power Query preview (C11, #1134)
 

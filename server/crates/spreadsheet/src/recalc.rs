@@ -73,6 +73,8 @@ impl RecalcReport {
 /// Calculation state carried by a [`Workbook`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CalcState {
+    /// Only set on a disposable evaluation clone. Never loaded or saved.
+    pub(crate) language_stub: BTreeMap<crate::LanguageRequest, String>,
     pub(crate) mode: Option<CalcMode>,
     pub(crate) last_report: Option<RecalcReport>,
     pub(crate) iteration: Option<IterationSettings>,
