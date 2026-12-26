@@ -4,12 +4,14 @@ use crate::eval::Value;
 
 const RECIPROCAL_LIMIT: f64 = (1 << 27) as f64;
 
+pub(crate) enum Function {
+    Unary(fn(f64) -> f64),
+    Atan2,
+}
+
 /// Names arrive uppercased. Excel stores the eight newer functions with
 /// an OOXML future-function prefix. Keep other prefixed names unknown.
-pub(crate) fn evaluate(
-    name: &str,
-    mut args: impl ExactSizeIterator<Item = Result<f64, String>>,
-) -> Option<Value> {
+pub(crate) fn lookup(name: &str) -> Option<Function> {
     let name = match name.strip_prefix("_XLFN.") {
         Some(n @ ("ACOT" | "ACOTH" | "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH")) => n,
         _ => name,
@@ -22,7 +24,7 @@ pub(crate) fn evaluate(
         "ASIN" => f64::asin,
         "ASINH" => f64::asinh,
         "ATAN" => f64::atan,
-        "ATAN2" => return Some(atan2(args)),
+        "ATAN2" => return Some(Function::Atan2),
         // The negative branch of atanh loses precision near -1 on Windows.
         "ATANH" => |x| x.abs().atanh().copysign(x),
         "COS" => f64::cos,
@@ -41,21 +43,35 @@ pub(crate) fn evaluate(
         "TANH" => f64::tanh,
         _ => return None,
     };
-    if args.len() != 1 {
-        return Some(Value::Error("#VALUE!".into()));
-    }
-    let x = match args.next()? {
-        Ok(x) if x.is_finite() => x,
-        Ok(_) => return Some(Value::Error("#NUM!".into())),
-        Err(error) => return Some(Value::Error(error)),
-    };
-    Some(match name {
-        "COT" | "COTH" | "CSC" | "CSCH" if x == 0.0 => Value::Error("#DIV/0!".into()),
-        "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" if x.abs() >= RECIPROCAL_LIMIT => {
-            Value::Error("#NUM!".into())
+    Some(Function::Unary(unary))
+}
+
+impl Function {
+    pub(crate) fn evaluate(
+        self,
+        name: &str,
+        mut args: impl ExactSizeIterator<Item = Result<f64, String>>,
+    ) -> Value {
+        let Self::Unary(unary) = self else {
+            return atan2(args);
+        };
+        if args.len() != 1 {
+            return Value::Error("#VALUE!".into());
         }
-        _ => finite(unary(x)),
-    })
+        let x = match args.next() {
+            Some(Ok(x)) if x.is_finite() => x,
+            Some(Ok(_)) => return Value::Error("#NUM!".into()),
+            Some(Err(error)) => return Value::Error(error),
+            None => return Value::Error("#VALUE!".into()),
+        };
+        match name.strip_prefix("_XLFN.").unwrap_or(name) {
+            "COT" | "COTH" | "CSC" | "CSCH" if x == 0.0 => Value::Error("#DIV/0!".into()),
+            "COT" | "COTH" | "CSC" | "CSCH" | "SEC" | "SECH" if x.abs() >= RECIPROCAL_LIMIT => {
+                Value::Error("#NUM!".into())
+            }
+            _ => finite(unary(x)),
+        }
+    }
 }
 
 fn atan2(mut args: impl ExactSizeIterator<Item = Result<f64, String>>) -> Value {

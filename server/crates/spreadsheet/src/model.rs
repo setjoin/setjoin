@@ -586,6 +586,9 @@ impl Workbook {
     /// worksheet follows the same sheet object when it shifts. Inserting at
     /// the active index places the new sheet before it.
     pub fn insert_sheet(&mut self, index: usize, name: &str) -> Result<usize> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.insert_sheet(index, name));
+        }
         self.structure_edits_blocked()?;
         if index > self.sheets.len() {
             return Err(Error::Conflict(format!(
@@ -860,6 +863,9 @@ impl Workbook {
         self.ensure_sheet_index(to)?;
         if from == to {
             return Ok(to);
+        }
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.move_sheet(from, to));
         }
         let sheet = self.sheets.remove(from);
         self.sheets.insert(to, sheet);
@@ -2981,7 +2987,7 @@ impl Workbook {
     /// Formula cache and calculation hints as they would be written now.
     pub(crate) fn write_hints(&self) -> (bool, bool) {
         // An imported workbook can be edited and saved before its first
-        // graph build. Conservatively omit caches for metadata consumers.
+        // graph build. Manual mode retains stale display values for these readers.
         if !self.drop_caches_on_save && (self.calc.sheet_layout_changed || self.calc.format_changed)
         {
             let affected = |formula: &str| {
@@ -3001,7 +3007,7 @@ impl Workbook {
                     .all_defined_names()
                     .map_or(true, |names| names.iter().any(|n| affected(&n.formula)))
             {
-                return (true, true);
+                return (self.calc.mode != Some(crate::CalcMode::Manual), true);
             }
         }
         (

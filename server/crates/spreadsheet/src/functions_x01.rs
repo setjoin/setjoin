@@ -2,7 +2,7 @@
 //! including for sparse whole columns and table references.
 
 use super::{
-    evaluate_function, parse_formula, parse_number_text, CellAddr, EvalContext, Expr, RangeOrigin,
+    parse_formula, parse_number_text, CellAddr, EagerFunction, EvalContext, Expr, RangeOrigin,
     RefShape, Value, ERR_DIV0, ERR_NA, ERR_NUM, ERR_REF, ERR_VALUE,
 };
 use std::cmp::Ordering;
@@ -686,6 +686,7 @@ fn nested(expr: &Expr) -> bool {
         Expr::Unary { operand, .. } | Expr::ImplicitIntersect(operand) | Expr::Percent(operand) => {
             nested(operand)
         }
+        Expr::Invoke { callee, args } => nested(callee) || args.iter().any(nested),
         Expr::Binary { left, right, .. } => nested(left) || nested(right),
         Expr::Array { values, .. } => values.iter().any(nested),
         _ => false,
@@ -853,7 +854,7 @@ fn aggregate_result(
         _ => None,
     };
     if let Some(func) = base {
-        return Ok(evaluate_function(
+        return Ok(EagerFunction::lookup(func).ok_or_else(invalid)?.evaluate(
             func,
             vec![Value::Range(kept)],
             sheet_index,

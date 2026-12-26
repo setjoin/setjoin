@@ -67,15 +67,8 @@ pub(super) fn bind_call(name: String, args: Vec<Expr>) -> Expr {
     Expr::Call { name, args }
 }
 
-pub(super) fn evaluate<'a>(
-    name: &str,
-    args: &'a [Expr],
-    sheet: usize,
-    ctx: &mut EvalContext<'a>,
-    depth: usize,
-) -> Option<Value> {
-    let name = canonical(name);
-    let arity = match name {
+pub(super) fn arity(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
+    Some(match canonical(name) {
         "GETPIVOTDATA" => 2..=254,
         "HLOOKUP" | "VLOOKUP" => 3..=4,
         "LOOKUP" | "MATCH" => 2..=3,
@@ -88,16 +81,26 @@ pub(super) fn evaluate<'a>(
         "INDIRECT" | "HYPERLINK" => 1..=2,
         "OFFSET" => 3..=5,
         _ => return None,
-    };
+    })
+}
+
+pub(super) fn evaluate<'a>(
+    name: &str,
+    arity: std::ops::RangeInclusive<usize>,
+    args: &'a [Expr],
+    sheet: usize,
+    ctx: &mut EvalContext<'a>,
+    depth: usize,
+) -> Value {
     if !arity.contains(&args.len()) || (name == "GETPIVOTDATA" && !args.len().is_multiple_of(2)) {
-        return Some(malformed_arity_error(args, sheet, ctx, depth));
+        return malformed_arity_error(args, sheet, ctx, depth);
     }
     let mut call = Call {
         sheet,
         ctx,
         depth: depth + 1,
     };
-    Some(call.run(name, args).unwrap_or_else(Value::Error))
+    call.run(name, args).unwrap_or_else(Value::Error)
 }
 
 struct Call<'a, 'b> {

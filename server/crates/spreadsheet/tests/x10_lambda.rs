@@ -76,7 +76,7 @@ fn lexical_scope_returns_closures_and_passes_functions_as_values() {
 #[test]
 fn recursive_names_are_callable_and_ordinary_cycles_still_block() {
     let mut book = Workbook::new();
-    book.set_defined_name("Fact", "LAMBDA(n,IF(n<=1,1,n*Fact(n-1)))")
+    book.set_defined_name("RecursiveFact", "LAMBDA(n,IF(n<=1,1,n*RecursiveFact(n-1)))")
         .unwrap();
     book.set_defined_name("Forever", "LAMBDA(n,Forever(n+1))")
         .unwrap();
@@ -84,9 +84,9 @@ fn recursive_names_are_callable_and_ordinary_cycles_still_block() {
     book.set_defined_name("plusX", "LAMBDA(y,x+y)").unwrap();
     book.set_cell_value(0, a1("A1"), CellValue::Number(7.))
         .unwrap();
-    formula(&mut book, "B1", "Fact(6)");
+    formula(&mut book, "B1", "RecursiveFact(6)");
     formula(&mut book, "B2", "IFERROR(Forever(0),42)");
-    formula(&mut book, "B3", "Fact(100000)");
+    formula(&mut book, "B3", "RecursiveFact(100000)");
     formula(&mut book, "B4", "LET(x,5,plusX(x))");
     formula(&mut book, "B5", "LAMBDA(f,f(f))(LAMBDA(f,f(f)))");
     assert!(!book.recalculate().unwrap().has_cycles());
@@ -428,5 +428,104 @@ fn clean_and_poisoned_xlsx_recalculate_from_source_and_round_trip_prefixes() {
             .unwrap();
         reopened.recalculate_incremental().unwrap();
         verify_pipeline(&reopened, 1.);
+    }
+}
+
+#[test]
+fn worksheet_calls_ignore_cyclic_names_across_function_families() -> setjoin_spreadsheet::Result<()>
+{
+    use setjoin_spreadsheet::{ExcelDate, VolatileContext};
+    use CellValue::{Error, Number, Text};
+    let mut book = Workbook::new();
+    book.set_volatile_context(VolatileContext::fixed(ExcelDate::from_ymd(2024, 6, 15)?, 7))?;
+    for (addr, value) in [
+        ("A1", Number(1.)),
+        ("A2", Number(2.)),
+        ("B1", Text("Score".into())),
+        ("B2", Number(1.)),
+        ("B3", Number(2.)),
+        ("C1", Text("Score".into())),
+        ("C2", Text(">1".into())),
+    ] {
+        book.set_cell_value(0, a1(addr), value)?;
+    }
+    // Each expression must resolve to its worksheet function. Looking up its
+    // callee as a defined name would make the graph report a self-cycle.
+    let cases = [
+        ("TODAY()", Number(45458.)),
+        ("SUMSQ(2,3)", Number(13.)),
+        ("_xlfn.QUOTIENT(7,2)", Number(3.)),
+        ("SIN(0)", Number(0.)),
+        ("FACT(4)", Number(24.)),
+        ("RANDBETWEEN(2,2)", Number(2.)),
+        ("Index(A1:A5,2)", Number(2.)),
+        ("_xlfn._xlws.FILTER(A1:A2,A1:A2=2)", Number(2.)),
+        ("TAKE(A1:A2,1)", Number(1.)),
+        ("_xlfn.IFNA(#N/A,3)", Number(3.)),
+        ("LET(x,3,x+1)", Number(4.)),
+        ("EXACT(1,1)", CellValue::Boolean(true)),
+        (r#"TEXT(3,"0.00")"#, Text("3.00".into())),
+        ("YEAR(1)", Number(1900.)),
+        ("MEDIAN(1,3)", Number(2.)),
+        ("LARGE(A1:A2,1)", Number(2.)),
+        ("SLOPE(A1:A2,A1:A2)", Number(1.)),
+        ("NORM.S.DIST(0,TRUE)", Number(0.5)),
+        ("T.DIST(0,2,TRUE)", Number(0.5)),
+        ("BINOM.DIST(2,2,0.5,FALSE)", Number(0.25)),
+        ("Rate(1,-110,100)", Number(0.1)),
+        ("TBILLPRICE(45000,45090,0.1)", Number(97.5)),
+        ("SLN(20,5,3)", Number(5.)),
+        ("DELTA(2,2)", Number(1.)),
+        (r#"IMREAL("3+4i")"#, Number(3.)),
+        ("ERROR.TYPE(#N/A)", Number(7.)),
+        ("DSUM(B1:B3,1,C1:C2)", Number(2.)),
+        ("MODE(2,2,3)", Number(2.)),
+        (r#"ENCODEURL("a b")"#, Text("a%20b".into())),
+        (r#"CUBEVALUE("c","m")"#, Error("#N/A".into())),
+    ];
+    for (i, (call, _)) in cases.iter().enumerate() {
+        let (name, _) = call.split_once('(').expect("function");
+        book.set_defined_name(name, name)?;
+        formula(&mut book, &format!("D{}", i + 1), call);
+    }
+    book.set_defined_name("IFNA", "IFNA")?;
+    let report = book.recalculate()?;
+    assert!(!report.has_cycles(), "{report:?}");
+    for (i, (call, expected)) in cases.into_iter().enumerate() {
+        let actual = book.effective_value(0, a1(&format!("D{}", i + 1)));
+        match (actual, &expected) {
+            (Some(Number(n)), Number(want)) => {
+                assert!((n - want).abs() < 1e-10, "{call}: {actual:?}")
+            }
+            _ => assert_eq!(actual, Some(&expected), "{call}"),
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn local_bindings_only_intercept_user_calls() {
+    use CellValue::{Number, Text};
+    scalar("LET(filter,2,FILTER({1;2},{FALSE;TRUE}))", Number(2.));
+    scalar(r#"LET(text,42,TEXT(text,"0.00"))"#, Text("42.00".into()));
+    scalar("LET(ifna,42,_xlfn.IFNA(#N/A,7))", Number(7.));
+    scalar(
+        "LET(rate,LAMBDA(x,9),ROUND(RATE(1,-110,100),2))",
+        Number(0.1),
+    );
+    scalar("LET(cubeCustom,LAMBDA(x,x+1),cubeCustom(2))", Number(3.));
+}
+
+#[test]
+fn error_handlers_preserve_array_shape_inside_callbacks() {
+    for handler in ["IFERROR", "IFNA"] {
+        scalar(
+            &format!("BYROW({{1,2}},LAMBDA(row,SUM({handler}(row,0))))"),
+            CellValue::Number(3.),
+        );
+        error(
+            &format!("BYROW({{1,2}},LAMBDA(row,{handler}(row,0)))"),
+            "#CALC!",
+        );
     }
 }

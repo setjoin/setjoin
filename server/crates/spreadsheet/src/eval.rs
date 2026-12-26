@@ -2271,6 +2271,10 @@ fn evaluate_branch<'a>(
     depth: usize,
 ) -> Value {
     let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
+    branch_value(value, ctx)
+}
+
+fn branch_value(value: Value, ctx: &EvalContext<'_>) -> Value {
     // A lambda callback validates the shape of its own result.
     if ctx.lambdas.in_callback() {
         value.dereference()
@@ -2282,55 +2286,34 @@ fn evaluate_branch<'a>(
 /// Keep ordinary function calls independent of similarly spelled workbook
 /// names. The graph and evaluator must make the same resolution decision.
 pub(crate) fn is_builtin(upper: &str) -> bool {
-    matches!(
-        upper,
-        "SUM"
-            | "PRODUCT"
-            | "AVERAGE"
-            | "MIN"
-            | "MAX"
-            | "COUNT"
-            | "COUNTA"
-            | "SUBTOTAL"
-            | "AND"
-            | "OR"
-            | "NOT"
-            | "ABS"
-            | "INT"
-            | "SQRT"
-            | "LOG10"
-            | "LN"
-            | "POWER"
-            | "MOD"
-            | "ROUND"
-            | "CONCAT"
-            | "CONCATENATE"
-            | "LEN"
-            | "UPPER"
-            | "LOWER"
-            | "TRIM"
-            | "LEFT"
-            | "RIGHT"
-            | "MID"
-            | "VALUE"
-            | "TRUE"
-            | "FALSE"
-            | "IF"
-            | "IFERROR"
-            | "IFNA"
-            | "ISERROR"
-            | "ISNA"
-            | "ISBLANK"
-            | "LET"
-            | "LAMBDA"
-            | "ISOMITTED"
-            | "BYCOL"
-            | "BYROW"
-            | "MAKEARRAY"
-            | "MAP"
-            | "REDUCE"
-            | "SCAN"
-    )
+    resolve_call(upper).is_some()
+}
+
+enum Builtin {
+    Reference(std::ops::RangeInclusive<usize>),
+    Lambda,
+    Filter,
+    Conditional,
+    ErrorHandler,
+    Generate(Generator),
+    Eager(EagerFunction),
+}
+
+fn resolve_call(upper: &str) -> Option<Builtin> {
+    let canonical = upper.strip_prefix("_XLFN.").unwrap_or(upper);
+    if let Some(arity) = functions_x06::arity(upper) {
+        return Some(Builtin::Reference(arity));
+    }
+    Some(match upper {
+        _ if lambda::is_function(canonical) => Builtin::Lambda,
+        "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => Builtin::Filter,
+        "IF" | "IFS" | "SWITCH" | "_XLFN.IFS" | "_XLFN.SWITCH" => Builtin::Conditional,
+        "IFERROR" | "IFNA" | "_XLFN.IFNA" => Builtin::ErrorHandler,
+        _ => match Generator::parse(upper) {
+            Some(generator) => Builtin::Generate(generator),
+            None => Builtin::Eager(EagerFunction::lookup(upper)?),
+        },
+    })
 }
 
 fn evaluate_call<'a>(
@@ -2347,37 +2330,25 @@ fn evaluate_call<'a>(
         return Value::error(ERR_VALUE);
     }
     let upper = name.to_ascii_uppercase();
-    if let Some(value) = functions_x06::evaluate(&upper, args, sheet_index, ctx, depth) {
-        return value;
-    }
-    // Excel stores these newer functions with a compatibility prefix in XLSX.
-    let name = match upper.strip_prefix("_XLFN.") {
-        Some(function @ ("IFNA" | "IFS" | "SWITCH" | "XOR")) => function,
-        _ => upper.as_str(),
-    };
-    match name {
-        "LET" | "LAMBDA" | "ISOMITTED" | "BYCOL" | "BYROW" | "MAKEARRAY" | "MAP" | "REDUCE"
-        | "SCAN" => {
+    let name = upper.as_str();
+    let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
+    let call = resolve_call(name);
+    match call {
+        Some(Builtin::Reference(arity)) => {
+            return functions_x06::evaluate(canonical, arity, args, sheet_index, ctx, depth);
+        }
+        Some(Builtin::Lambda) => {
             if !ctx.lambdas.enter(depth) {
                 return Value::error(ERR_NUM);
             }
-            return lambda::evaluate(&upper, args, sheet_index, ctx, depth)
+            return lambda::evaluate(canonical, args, sheet_index, ctx, depth)
                 .unwrap_or_else(|error| error);
         }
-        _ if !is_builtin(&upper) && lambda::is_bound(name, sheet_index, ctx) => {
-            if !ctx.lambdas.enter(depth) {
-                return Value::error(ERR_NUM);
-            }
-            let function = evaluate_name(name, sheet_index, ctx, depth);
-            return lambda::apply(function, args, sheet_index, ctx, depth);
+        Some(Builtin::Filter) => return filter_sort::filter(args, sheet_index, ctx, depth),
+        Some(Builtin::Conditional) => {
+            return evaluate_conditional(canonical, args, sheet_index, ctx, depth)
         }
-        "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => {
-            return filter_sort::filter(args, sheet_index, ctx, depth);
-        }
-        "IF" | "IFS" | "SWITCH" => {
-            return evaluate_conditional(name, args, sheet_index, ctx, depth);
-        }
-        "IFERROR" | "IFNA" => {
+        Some(Builtin::ErrorHandler) => {
             if args.len() != 2 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
             }
@@ -2400,15 +2371,21 @@ fn evaluate_call<'a>(
                 if ctx.boundary_overflow.is_none() {
                     ctx.boundary_overflow = saved_boundary;
                 }
-                return value.scalar().unwrap_or_else(Value::Error);
+                return branch_value(value, ctx);
             }
             // The boundary error was caught; do not leak it onto fallback results.
             ctx.boundary_overflow = saved_boundary;
             return evaluate_branch(fallback, sheet_index, ctx, depth);
         }
+        None if lambda::is_bound(name, sheet_index, ctx) => {
+            if !ctx.lambdas.enter(depth) {
+                return Value::error(ERR_NUM);
+            }
+            let function = evaluate_name(name, sheet_index, ctx, depth);
+            return lambda::apply(function, args, sheet_index, ctx, depth);
+        }
         _ => {}
     }
-    let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
     if (matches!(
         canonical,
         "ERROR.TYPE"
@@ -2452,12 +2429,12 @@ fn evaluate_call<'a>(
         }
         evaluated.push(value);
     }
-    let result = if let Some(generator) = Generator::parse(&upper) {
-        generator
+    let result = match call {
+        Some(Builtin::Generate(generator)) => generator
             .evaluate(args, evaluated, ctx)
-            .unwrap_or_else(Value::Error)
-    } else {
-        evaluate_function(name, evaluated, sheet_index, ctx)
+            .unwrap_or_else(Value::Error),
+        Some(Builtin::Eager(function)) => function.evaluate(name, evaluated, sheet_index, ctx),
+        _ => Value::error(ERR_NAME),
     };
     // Information predicates can consume an intermediate #SPILL!. A later
     // unrelated error must not inherit that array's boundary diagnostic.
@@ -2491,332 +2468,141 @@ fn malformed_arity_error<'a>(
     Value::error(ERR_VALUE)
 }
 
-fn evaluate_function(
-    name: &str,
-    args: Vec<Value>,
-    sheet_index: usize,
-    ctx: &mut EvalContext<'_>,
-) -> Value {
-    if let Some(function) = stats_var::Function::lookup(name) {
-        return function.evaluate(args, ctx);
-    }
-    if let Some(function) = crate::functions_x04::lookup(name) {
-        return match function(args, ctx) {
-            Ok(value) | Err(value) => value,
-        };
-    }
-    let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
-    // Array builders use Result to short-circuit on a worksheet error.
-    // Either outcome is a value to the rest of the evaluator.
-    let array_result = |result| match result {
-        Ok(value) | Err(value) => value,
-    };
-    match name {
-        name if name.starts_with("CUBE") || name.starts_with("_XLFN.CUBE") => {
-            cube::evaluate(name, args)
+// Resolve eager worksheet calls before reading any arguments. The graph uses
+// this same dispatch table, including each family's accepted OOXML aliases.
+enum EagerFunction {
+    Cube,
+    Database,
+    Depreciation,
+    Unique,
+    Sort,
+    SortBy,
+    ConditionalSum,
+    SumProduct,
+    Rounding,
+    Aggregate,
+    Sum,
+    ConditionalStats,
+    DescriptiveStats,
+    Count,
+    CountA,
+    Logical,
+    Not,
+    Boolean,
+    External,
+    Legacy,
+    Information,
+    Complex,
+    Engineering,
+    Bonds,
+    Finance,
+    Discrete,
+    Statistics,
+    Continuous,
+    Regression,
+    Calendar,
+    TextFormat,
+    Text,
+    ArrayShape,
+    Math,
+    Trig(crate::functions_x03::Function),
+    Matrix(crate::functions_x04::Function),
+    Variance(stats_var::Function),
+}
+
+impl EagerFunction {
+    fn lookup(name: &str) -> Option<Self> {
+        if let Some(function) = crate::functions_x03::lookup(name) {
+            return Some(Self::Trig(function));
         }
-        "DCOUNT" | "DCOUNTA" | "DGET" | "DAVERAGE" | "DMAX" | "DMIN" | "DSUM" | "DPRODUCT"
-        | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => match database::evaluate(name, args, ctx) {
-            Ok(value) | Err(value) => value,
-        },
-        "SLN" | "SYD" | "DB" | "DDB" | "VDB" | "AMORLINC" | "AMORDEGRC" | "DOLLARDE"
-        | "DOLLARFR" | "EUROCONVERT" => financial::evaluate(name, args, ctx),
-        "UNIQUE" | "_XLFN.UNIQUE" => array_result(filter_sort::unique(args, ctx)),
-        "SORT" | "_XLFN._XLWS.SORT" | "_XLFN.SORT" => array_result(filter_sort::sort(args, ctx)),
-        "SORTBY" | "_XLFN.SORTBY" => array_result(filter_sort::sort_by(args, ctx)),
-        "SUMIF" | "SUMIFS" => functions_x01::conditional_sum(name, args, ctx),
-        "SUMPRODUCT" => functions_x01::sumproduct(args, ctx),
-        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MROUND" => functions_x01::round(name, args),
-        "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE" => {
-            functions_x01::aggregate(name, args, sheet_index, ctx)
+        if let Some(function) = stats_var::Function::lookup(name) {
+            return Some(Self::Variance(function));
         }
-        "SUM" | "SUMSQ" => {
-            if args.is_empty() || args.len() > 255 {
-                return Value::error(ERR_VALUE);
+        if let Some(function) = crate::functions_x04::lookup(name) {
+            return Some(Self::Matrix(function));
+        }
+        Some(match name {
+            "DCOUNT" | "DCOUNTA" | "DGET" | "DAVERAGE" | "DMAX" | "DMIN" | "DSUM" | "DPRODUCT"
+            | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => Self::Database,
+            "SLN" | "SYD" | "DB" | "DDB" | "VDB" | "AMORLINC" | "AMORDEGRC" | "DOLLARDE"
+            | "DOLLARFR" | "EUROCONVERT" => Self::Depreciation,
+            "UNIQUE" | "_XLFN.UNIQUE" => Self::Unique,
+            "SORT" | "_XLFN._XLWS.SORT" | "_XLFN.SORT" => Self::Sort,
+            "SORTBY" | "_XLFN.SORTBY" => Self::SortBy,
+            "SUMIF" | "SUMIFS" => Self::ConditionalSum,
+            "SUMPRODUCT" => Self::SumProduct,
+            "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MROUND" => Self::Rounding,
+            "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE" => Self::Aggregate,
+            "SUM" | "SUMSQ" => Self::Sum,
+            "COUNTBLANK" | "COUNTIF" | "COUNTIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MAXIFS"
+            | "MINIFS" | "_XLFN.MAXIFS" | "_XLFN.MINIFS" => Self::ConditionalStats,
+            "AVERAGE" | "AVERAGEA" | "MIN" | "MINA" | "MAX" | "MAXA" | "GEOMEAN" | "HARMEAN"
+            | "TRIMMEAN" | "AVEDEV" | "DEVSQ" | "MEDIAN" | "MODE.MULT" | "MODE.SNGL"
+            | "_XLFN.MODE.MULT" | "_XLFN.MODE.SNGL" => Self::DescriptiveStats,
+            "COUNT" => Self::Count,
+            "COUNTA" => Self::CountA,
+            "AND" | "OR" | "XOR" | "_XLFN.XOR" => Self::Logical,
+            "NOT" => Self::Not,
+            "TRUE" | "FALSE" => Self::Boolean,
+            "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "PERCENTILE" | "PERCENTRANK"
+            | "QUARTILE" | "RANK" | "COVAR" | "FTEST" | "CHITEST" | "TTEST" | "ZTEST"
+            | "NORMSDIST" | "NORMSINV" | "CEILING" | "FLOOR" | "CHIDIST" | "CHIINV" | "TINV"
+            | "CRITBINOM" | "EXPONDIST" | "GAMMAINV" | "NEGBINOMDIST" | "POISSON" | "LOGINV"
+            | "LOGNORMDIST" | "NORMINV" | "CONFIDENCE" | "FDIST" | "FINV" | "TDIST"
+            | "BINOMDIST" | "GAMMADIST" | "HYPGEOMDIST" | "NORMDIST" | "WEIBULL" | "BETADIST"
+            | "BETAINV" => Self::Legacy,
+            "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD"
+            | "PRICE" | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD"
+            | "ODDLPRICE" | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE"
+            | "RECEIVED" | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ"
+            | "TBILLPRICE" | "TBILLYIELD" => Self::Bonds,
+            "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
+            | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
+            | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {
+                Self::Finance
             }
-            let mut total = 0.0;
-            for arg in args {
-                match collect_numbers(arg, &mut total, |sum, value| {
-                    *sum += if name == "SUMSQ" {
-                        value * value
-                    } else {
-                        value
-                    };
-                    Ok(())
-                }) {
-                    Ok(()) => {}
-                    Err(value) => return value,
+            "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE"
+            | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT"
+            | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC"
+            | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => Self::Text,
+            _ if array_shape::arity(name).is_some() => Self::ArrayShape,
+            _ => match name.strip_prefix("_XLFN.").unwrap_or(name) {
+                "ABS" | "ARABIC" | "BASE" | "CEILING.MATH" | "FLOOR.MATH" | "CEILING.PRECISE"
+                | "FLOOR.PRECISE" | "ISO.CEILING" | "DECIMAL" | "EVEN" | "ODD" | "EXP" | "INT"
+                | "LN" | "LOG" | "LOG10" | "MOD" | "QUOTIENT" | "PI" | "POWER" | "PRODUCT"
+                | "ROMAN" | "SIGN" | "SQRT" | "SQRTPI" | "TRUNC" => Self::Math,
+                "CUBEMEMBER" | "CUBEMEMBERPROPERTY" | "CUBEKPIMEMBER" | "CUBERANKEDMEMBER"
+                | "CUBESET" | "CUBESETCOUNT" | "CUBEVALUE" => Self::Cube,
+                "CALL" | "REGISTER.ID" | "WEBSERVICE" | "RTD" | "IMAGE" | "STOCKHISTORY"
+                | "ENCODEURL" | "FILTERXML" => Self::External,
+                "INFO" | "ISREF" | "ISFORMULA" | "SHEET" | "SHEETS" | "TYPE" | "ERROR.TYPE"
+                | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT"
+                | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD" | "N" | "CELL" | "NA" => {
+                    Self::Information
                 }
-            }
-            if total.is_finite() {
-                Value::Number(total)
-            } else {
-                Value::error(ERR_NUM)
-            }
-        }
-        "COUNTBLANK" | "COUNTIF" | "COUNTIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MAXIFS"
-        | "MINIFS" | "_XLFN.MAXIFS" | "_XLFN.MINIFS" => {
-            functions_x14::conditional(name.trim_start_matches("_XLFN."), &args, ctx)
-                .unwrap_or_else(|error| error)
-        }
-        "AVERAGE" | "AVERAGEA" | "MIN" | "MINA" | "MAX" | "MAXA" | "GEOMEAN" | "HARMEAN"
-        | "TRIMMEAN" | "AVEDEV" | "DEVSQ" | "MEDIAN" | "MODE.MULT" | "MODE.SNGL"
-        | "_XLFN.MODE.MULT" | "_XLFN.MODE.SNGL" => {
-            functions_x14::statistic(name.trim_start_matches("_XLFN."), args, ctx)
-        }
-        "COUNT" | "COUNTA" if args.len() > 255 => Value::error(ERR_VALUE),
-        "COUNT" => {
-            let mut count = 0usize;
-            for arg in args {
-                match count_numbers(arg) {
-                    Ok(value) => count += value,
-                    Err(value) => return value,
+                "ERF" | "ERF.PRECISE" | "ERFC" | "ERFC.PRECISE" | "BESSELI" | "BESSELJ"
+                | "BESSELK" | "BESSELY" | "COMPLEX" | "IMSUM" | "IMPRODUCT" | "IMSUB" | "IMDIV"
+                | "IMPOWER" | "IMABS" | "IMAGINARY" | "IMARGUMENT" | "IMCONJUGATE" | "IMREAL"
+                | "IMEXP" | "IMLN" | "IMLOG10" | "IMLOG2" | "IMSQRT" | "IMCOS" | "IMCOSH"
+                | "IMCOT" | "IMCSC" | "IMCSCH" | "IMSEC" | "IMSECH" | "IMSIN" | "IMSINH"
+                | "IMTAN" => Self::Complex,
+                "CONVERT" | "DELTA" | "GESTEP" | "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT"
+                | "BITRSHIFT" | "BIN2OCT" | "BIN2DEC" | "BIN2HEX" | "OCT2BIN" | "OCT2DEC"
+                | "OCT2HEX" | "DEC2BIN" | "DEC2OCT" | "DEC2HEX" | "HEX2BIN" | "HEX2OCT"
+                | "HEX2DEC" => Self::Engineering,
+                "BINOM.DIST" | "BINOM.DIST.RANGE" | "BINOM.INV" | "POISSON.DIST"
+                | "NEGBINOM.DIST" | "HYPGEOM.DIST" | "PERMUT" | "PERMUTATIONA" | "PROB" => {
+                    Self::Discrete
                 }
-            }
-            Value::Number(count as f64)
-        }
-        "COUNTA" => {
-            let mut count = 0usize;
-            for arg in args {
-                if contains_cycle_error(&arg) {
-                    return Value::error(ERR_CYCLE);
-                }
-                count += count_non_empty(arg);
-            }
-            Value::Number(count as f64)
-        }
-        "AND" | "OR" | "XOR" => {
-            if !(1..=255).contains(&args.len()) {
-                return Value::error(ERR_VALUE);
-            }
-            let mut result = name == "AND";
-            let mut seen = false;
-            for arg in args {
-                let mut booleans = Vec::new();
-                if let Err(value) = collect_booleans(arg, &mut booleans) {
-                    return value;
-                }
-                for flag in booleans {
-                    seen = true;
-                    result = match name {
-                        "AND" => result && flag,
-                        "OR" => result || flag,
-                        _ => result ^ flag,
-                    };
-                }
-            }
-            if seen {
-                Value::Bool(result)
-            } else {
-                Value::error(ERR_VALUE)
-            }
-        }
-        "NOT" => {
-            if args.len() != 1 {
-                return Value::error(ERR_VALUE);
-            }
-            match args.into_iter().next().map(Value::coerce_bool) {
-                Some(Ok(flag)) => Value::Bool(!flag),
-                Some(Err(literal)) => Value::Error(literal),
-                None => Value::error(ERR_VALUE),
-            }
-        }
-        "TRUE" | "FALSE" if args.is_empty() => Value::Bool(name == "TRUE"),
-        "TRUE" | "FALSE" => Value::error(ERR_VALUE),
-        _ if matches!(
-            canonical,
-            "CALL"
-                | "REGISTER.ID"
-                | "WEBSERVICE"
-                | "RTD"
-                | "IMAGE"
-                | "STOCKHISTORY"
-                | "ENCODEURL"
-                | "FILTERXML"
-        ) =>
-        {
-            external::evaluate(name, args, ctx)
-        }
-        "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "PERCENTILE" | "PERCENTRANK"
-        | "QUARTILE" | "RANK" | "COVAR" | "FTEST" | "CHITEST" | "TTEST" | "ZTEST" | "NORMSDIST"
-        | "NORMSINV" | "CEILING" | "FLOOR" | "CHIDIST" | "CHIINV" | "TINV" | "CRITBINOM"
-        | "EXPONDIST" | "GAMMAINV" | "NEGBINOMDIST" | "POISSON" | "LOGINV" | "LOGNORMDIST"
-        | "NORMINV" | "CONFIDENCE" | "FDIST" | "FINV" | "TDIST" | "BINOMDIST" | "GAMMADIST"
-        | "HYPGEOMDIST" | "NORMDIST" | "WEIBULL" | "BETADIST" | "BETAINV" => {
-            legacy::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "INFO"
-                | "ISREF"
-                | "ISFORMULA"
-                | "SHEET"
-                | "SHEETS"
-                | "TYPE"
-                | "ERROR.TYPE"
-                | "ISERR"
-                | "ISERROR"
-                | "ISNA"
-                | "ISBLANK"
-                | "ISLOGICAL"
-                | "ISNONTEXT"
-                | "ISNUMBER"
-                | "ISTEXT"
-                | "ISEVEN"
-                | "ISODD"
-                | "N"
-                | "CELL"
-                | "NA"
-        ) =>
-        {
-            info::evaluate(name, args, sheet_index, ctx)
-        }
-        "PI" if args.is_empty() => Value::Number(std::f64::consts::PI),
-        "PI" => Value::error(ERR_VALUE),
-        _ if matches!(
-            canonical,
-            "ERF"
-                | "ERF.PRECISE"
-                | "ERFC"
-                | "ERFC.PRECISE"
-                | "BESSELI"
-                | "BESSELJ"
-                | "BESSELK"
-                | "BESSELY"
-                | "COMPLEX"
-                | "IMSUM"
-                | "IMPRODUCT"
-                | "IMSUB"
-                | "IMDIV"
-                | "IMPOWER"
-                | "IMABS"
-                | "IMAGINARY"
-                | "IMARGUMENT"
-                | "IMCONJUGATE"
-                | "IMREAL"
-                | "IMEXP"
-                | "IMLN"
-                | "IMLOG10"
-                | "IMLOG2"
-                | "IMSQRT"
-                | "IMCOS"
-                | "IMCOSH"
-                | "IMCOT"
-                | "IMCSC"
-                | "IMCSCH"
-                | "IMSEC"
-                | "IMSECH"
-                | "IMSIN"
-                | "IMSINH"
-                | "IMTAN"
-        ) =>
-        {
-            engineering::evaluate_complex(name, args, ctx).unwrap_or_else(Value::Error)
-        }
-        _ if matches!(
-            canonical,
-            "CONVERT"
-                | "DELTA"
-                | "GESTEP"
-                | "BITAND"
-                | "BITOR"
-                | "BITXOR"
-                | "BITLSHIFT"
-                | "BITRSHIFT"
-                | "BIN2OCT"
-                | "BIN2DEC"
-                | "BIN2HEX"
-                | "OCT2BIN"
-                | "OCT2DEC"
-                | "OCT2HEX"
-                | "DEC2BIN"
-                | "DEC2OCT"
-                | "DEC2HEX"
-                | "HEX2BIN"
-                | "HEX2OCT"
-                | "HEX2DEC"
-        ) =>
-        {
-            engineering::evaluate(name, args).unwrap_or_else(Value::Error)
-        }
-        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "PRICE"
-        | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE"
-        | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE" | "RECEIVED"
-        | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ" | "TBILLPRICE"
-        | "TBILLYIELD" => bonds::evaluate(name, args, ctx),
-        "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
-        | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
-        | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {
-            finance::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "BINOM.DIST"
-                | "BINOM.DIST.RANGE"
-                | "BINOM.INV"
-                | "POISSON.DIST"
-                | "NEGBINOM.DIST"
-                | "HYPGEOM.DIST"
-                | "PERMUT"
-                | "PERMUTATIONA"
-                | "PROB"
-        ) =>
-        {
-            discrete::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "CHISQ.TEST"
-                | "F.TEST"
-                | "T.TEST"
-                | "Z.TEST"
-                | "CONFIDENCE.NORM"
-                | "CONFIDENCE.T"
-                | "CHISQ.DIST"
-                | "CHISQ.DIST.RT"
-                | "CHISQ.INV"
-                | "CHISQ.INV.RT"
-                | "F.DIST"
-                | "F.DIST.RT"
-                | "F.INV"
-                | "F.INV.RT"
-                | "T.DIST"
-                | "T.DIST.RT"
-                | "T.DIST.2T"
-                | "T.INV"
-                | "T.INV.2T"
-        ) =>
-        {
-            statistics::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "BETA.DIST"
-                | "BETA.INV"
-                | "GAMMA"
-                | "GAMMALN"
-                | "GAMMALN.PRECISE"
-                | "GAMMA.DIST"
-                | "GAMMA.INV"
-                | "WEIBULL.DIST"
-                | "NORM.DIST"
-                | "LOGNORM.DIST"
-                | "NORM.S.DIST"
-                | "NORM.INV"
-                | "LOGNORM.INV"
-                | "NORM.S.INV"
-                | "PHI"
-                | "GAUSS"
-                | "EXPON.DIST"
-                | "FISHER"
-                | "FISHERINV"
-        ) =>
-        {
-            continuous::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "CORREL"
+                "CHISQ.TEST" | "F.TEST" | "T.TEST" | "Z.TEST" | "CONFIDENCE.NORM"
+                | "CONFIDENCE.T" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV"
+                | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST"
+                | "T.DIST.RT" | "T.DIST.2T" | "T.INV" | "T.INV.2T" => Self::Statistics,
+                "BETA.DIST" | "BETA.INV" | "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE"
+                | "GAMMA.DIST" | "GAMMA.INV" | "WEIBULL.DIST" | "NORM.DIST" | "LOGNORM.DIST"
+                | "NORM.S.DIST" | "NORM.INV" | "LOGNORM.INV" | "NORM.S.INV" | "PHI" | "GAUSS"
+                | "EXPON.DIST" | "FISHER" | "FISHERINV" => Self::Continuous,
+                "CORREL"
                 | "COVARIANCE.P"
                 | "COVARIANCE.S"
                 | "PEARSON"
@@ -2833,77 +2619,161 @@ fn evaluate_function(
                 | "FORECAST.ETS"
                 | "FORECAST.ETS.STAT"
                 | "FORECAST.ETS.CONFINT"
-                | "FORECAST.ETS.SEASONALITY"
-        ) =>
-        {
-            regression::evaluate(name, args, ctx).unwrap_or_else(|error| error)
+                | "FORECAST.ETS.SEASONALITY" => Self::Regression,
+                "TODAY" | "NOW" | "DAY" | "MONTH" | "YEAR" | "DATEVALUE" | "HOUR" | "MINUTE"
+                | "SECOND" | "TIMEVALUE" | "ISOWEEKNUM" | "WEEKDAY" | "WEEKNUM" | "DAYS"
+                | "EDATE" | "EOMONTH" | "DAYS360" | "YEARFRAC" | "NETWORKDAYS" | "WORKDAY"
+                | "NETWORKDAYS.INTL" | "WORKDAY.INTL" | "DATE" | "TIME" | "DATEDIF" => {
+                    Self::Calendar
+                }
+                "T" | "BAHTTEXT" | "VALUE" | "ARRAYTOTEXT" | "VALUETOTEXT" | "DOLLAR" | "FIXED"
+                | "NUMBERVALUE" | "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "TEXTAFTER"
+                | "TEXTBEFORE" | "TEXTSPLIT" | "REPLACE" | "REPLACEB" | "SUBSTITUTE" | "REPT"
+                | "TEXT" => Self::TextFormat,
+                _ => return None,
+            },
+        })
+    }
+
+    fn evaluate(
+        self,
+        name: &str,
+        args: Vec<Value>,
+        sheet_index: usize,
+        ctx: &mut EvalContext<'_>,
+    ) -> Value {
+        let array_result = |result| match result {
+            Ok(value) | Err(value) => value,
+        };
+        match self {
+            Self::Matrix(function) => array_result(function(args, ctx)),
+            Self::Variance(function) => function.evaluate(args, ctx),
+            Self::Math => crate::functions_x02::evaluate(name, args),
+            Self::Trig(function) => {
+                function.evaluate(name, args.into_iter().map(Value::coerce_number))
+            }
+            Self::Cube => cube::evaluate(name, args),
+            Self::Database => match database::evaluate(name, args, ctx) {
+                Ok(value) | Err(value) => value,
+            },
+            Self::Depreciation => financial::evaluate(name, args, ctx),
+            Self::Unique => array_result(filter_sort::unique(args, ctx)),
+            Self::Sort => array_result(filter_sort::sort(args, ctx)),
+            Self::SortBy => array_result(filter_sort::sort_by(args, ctx)),
+            Self::ConditionalSum => functions_x01::conditional_sum(name, args, ctx),
+            Self::SumProduct => functions_x01::sumproduct(args, ctx),
+            Self::Rounding => functions_x01::round(name, args),
+            Self::Aggregate => functions_x01::aggregate(name, args, sheet_index, ctx),
+            Self::Sum => {
+                if args.is_empty() || args.len() > 255 {
+                    return Value::error(ERR_VALUE);
+                }
+                let mut total = 0.0;
+                for arg in args {
+                    match collect_numbers(arg, &mut total, |sum, value| {
+                        *sum += if name == "SUMSQ" {
+                            value * value
+                        } else {
+                            value
+                        };
+                        Ok(())
+                    }) {
+                        Ok(()) => {}
+                        Err(value) => return value,
+                    }
+                }
+                if total.is_finite() {
+                    Value::Number(total)
+                } else {
+                    Value::error(ERR_NUM)
+                }
+            }
+            Self::ConditionalStats => {
+                functions_x14::conditional(name.trim_start_matches("_XLFN."), &args, ctx)
+                    .unwrap_or_else(|error| error)
+            }
+            Self::DescriptiveStats => {
+                functions_x14::statistic(name.trim_start_matches("_XLFN."), args, ctx)
+            }
+            Self::Count | Self::CountA if args.len() > 255 => Value::error(ERR_VALUE),
+            Self::Count => {
+                let mut count = 0usize;
+                for arg in args {
+                    match count_numbers(arg) {
+                        Ok(value) => count += value,
+                        Err(value) => return value,
+                    }
+                }
+                Value::Number(count as f64)
+            }
+            Self::CountA => {
+                let mut count = 0usize;
+                for arg in args {
+                    if contains_cycle_error(&arg) {
+                        return Value::error(ERR_CYCLE);
+                    }
+                    count += count_non_empty(arg);
+                }
+                Value::Number(count as f64)
+            }
+            Self::Logical => {
+                if !(1..=255).contains(&args.len()) {
+                    return Value::error(ERR_VALUE);
+                }
+                let mut result = name == "AND";
+                let mut seen = false;
+                for arg in args {
+                    let mut booleans = Vec::new();
+                    if let Err(value) = collect_booleans(arg, &mut booleans) {
+                        return value;
+                    }
+                    for flag in booleans {
+                        seen = true;
+                        result = match name {
+                            "AND" => result && flag,
+                            "OR" => result || flag,
+                            _ => result ^ flag,
+                        };
+                    }
+                }
+                if seen {
+                    Value::Bool(result)
+                } else {
+                    Value::error(ERR_VALUE)
+                }
+            }
+            Self::Not => {
+                if args.len() != 1 {
+                    return Value::error(ERR_VALUE);
+                }
+                match args.into_iter().next().map(Value::coerce_bool) {
+                    Some(Ok(flag)) => Value::Bool(!flag),
+                    Some(Err(literal)) => Value::Error(literal),
+                    None => Value::error(ERR_VALUE),
+                }
+            }
+            Self::Boolean if args.is_empty() => Value::Bool(name == "TRUE"),
+            Self::Boolean => Value::error(ERR_VALUE),
+            Self::External => external::evaluate(name, args, ctx),
+            Self::Legacy => legacy::evaluate(name, args, ctx),
+            Self::Information => info::evaluate(name, args, sheet_index, ctx),
+            Self::Complex => {
+                engineering::evaluate_complex(name, args, ctx).unwrap_or_else(Value::Error)
+            }
+            Self::Engineering => engineering::evaluate(name, args).unwrap_or_else(Value::Error),
+            Self::Bonds => bonds::evaluate(name, args, ctx),
+            Self::Finance => finance::evaluate(name, args, ctx),
+            Self::Discrete => discrete::evaluate(name, args, ctx),
+            Self::Statistics => statistics::evaluate(name, args, ctx),
+            Self::Continuous => continuous::evaluate(name, args, ctx),
+            Self::Regression => regression::evaluate(name, args, ctx).unwrap_or_else(|error| error),
+            Self::Calendar => functions_x13::evaluate(name, args, ctx),
+            Self::TextFormat => functions_x12::evaluate(name, args, ctx),
+            Self::Text => {
+                crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error)
+            }
+            Self::ArrayShape => array_result(array_shape::evaluate(name, args, ctx)),
         }
-        _ if matches!(
-            canonical,
-            "TODAY"
-                | "NOW"
-                | "DAY"
-                | "MONTH"
-                | "YEAR"
-                | "DATEVALUE"
-                | "HOUR"
-                | "MINUTE"
-                | "SECOND"
-                | "TIMEVALUE"
-                | "ISOWEEKNUM"
-                | "WEEKDAY"
-                | "WEEKNUM"
-                | "DAYS"
-                | "EDATE"
-                | "EOMONTH"
-                | "DAYS360"
-                | "YEARFRAC"
-                | "NETWORKDAYS"
-                | "WORKDAY"
-                | "NETWORKDAYS.INTL"
-                | "WORKDAY.INTL"
-                | "DATE"
-                | "TIME"
-                | "DATEDIF"
-        ) =>
-        {
-            functions_x13::evaluate(name, args, ctx)
-        }
-        _ if matches!(
-            canonical,
-            "T" | "BAHTTEXT"
-                | "VALUE"
-                | "ARRAYTOTEXT"
-                | "VALUETOTEXT"
-                | "DOLLAR"
-                | "FIXED"
-                | "NUMBERVALUE"
-                | "CONCAT"
-                | "CONCATENATE"
-                | "TEXTJOIN"
-                | "TEXTAFTER"
-                | "TEXTBEFORE"
-                | "TEXTSPLIT"
-                | "REPLACE"
-                | "REPLACEB"
-                | "SUBSTITUTE"
-                | "REPT"
-                | "TEXT"
-        ) =>
-        {
-            functions_x12::evaluate(name, args, ctx)
-        }
-        "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE"
-        | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT"
-        | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS"
-        | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => {
-            crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error)
-        }
-        _ if array_shape::arity(name).is_some() => {
-            array_result(array_shape::evaluate(name, args, ctx))
-        }
-        _ => crate::functions_x03::evaluate(name, args.iter().cloned().map(Value::coerce_number))
-            .unwrap_or_else(|| crate::functions_x02::evaluate(name, args)),
     }
 }
 

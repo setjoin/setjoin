@@ -278,13 +278,7 @@ fn info(key: Value, ctx: &EvalContext<'_>) -> Value {
     match key.as_str() {
         "numfile" => Value::Number(ctx.workbook.sheet_count() as f64),
         "recalc" => {
-            let manual = ctx
-                .workbook
-                .meta
-                .calc_pr
-                .iter()
-                .flatten()
-                .any(|(key, value)| key == "calcMode" && value == "manual");
+            let manual = ctx.workbook.calc_mode() == crate::CalcMode::Manual;
             Value::Text(if manual { "Manual" } else { "Automatic" }.to_owned())
         }
         _ => Value::error(ERR_VALUE),

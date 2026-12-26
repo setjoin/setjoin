@@ -54,6 +54,21 @@ impl State<'_> {
     }
 }
 
+pub(super) fn is_function(upper: &str) -> bool {
+    matches!(
+        upper,
+        "LET"
+            | "LAMBDA"
+            | "ISOMITTED"
+            | "BYCOL"
+            | "BYROW"
+            | "MAKEARRAY"
+            | "MAP"
+            | "REDUCE"
+            | "SCAN"
+    )
+}
+
 // Strip Excel's storage prefixes only in the parsed representation. The
 // workbook retains the original formula text, including its spelling.
 pub(super) fn identifier(text: &str, call: bool) -> String {
@@ -61,18 +76,7 @@ pub(super) fn identifier(text: &str, call: bool) -> String {
         if prefix.eq_ignore_ascii_case("_xlpm.")
             || (call
                 && prefix.eq_ignore_ascii_case("_xlfn.")
-                && matches!(
-                    text[6..].to_ascii_uppercase().as_str(),
-                    "LET"
-                        | "LAMBDA"
-                        | "ISOMITTED"
-                        | "BYCOL"
-                        | "BYROW"
-                        | "MAKEARRAY"
-                        | "MAP"
-                        | "REDUCE"
-                        | "SCAN"
-                ))
+                && is_function(&text[6..].to_ascii_uppercase()))
         {
             return text[6..].to_owned();
         }

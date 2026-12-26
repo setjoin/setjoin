@@ -802,3 +802,42 @@ fn chart_xml_limit_is_enforced_while_writing_and_before_inflating() -> Result<()
     assert!(matches!(b.to_bytes(), Err(Error::LimitExceeded(_))));
     Ok(())
 }
+
+#[test]
+fn automatic_visibility_and_sheet_edits_publish_current_charts() -> Result<()> {
+    use setjoin_spreadsheet::CalcMode;
+    for mode in [CalcMode::Automatic, CalcMode::AutomaticExceptTables] {
+        let mut book = data()?;
+        book.add_chart(standard()?)?;
+        for (addr, expr) in [
+            ("E1", "SUBTOTAL(109,D2:D5)"),
+            ("E2", "SHEET()"),
+            ("E3", "SHEETS()"),
+        ] {
+            book.set_formula(0, a1(addr), expr)?;
+        }
+        book.set_calc_mode(mode)?;
+        let version = current(&book, "Revenue").version;
+        assert_eq!(book.effective_value(0, a1("E1")), Some(&Number(10.)));
+        book.set_row_hidden(0, 2, true)?;
+        assert_eq!(book.effective_value(0, a1("E1")), Some(&Number(9.)));
+        let snapshot = current(&book, "Revenue");
+        assert!(snapshot.version > version);
+        assert!(snapshot.series[0]
+            .points
+            .iter()
+            .all(|point| point.index != 0));
+        book.to_bytes()?;
+        book.add_sheet("Last")?;
+        assert_eq!(book.effective_value(0, a1("E3")), Some(&Number(2.)));
+        book.insert_sheet(0, "First")?;
+        assert_eq!(book.effective_value(1, a1("E2")), Some(&Number(2.)));
+        assert_eq!(book.effective_value(1, a1("E3")), Some(&Number(3.)));
+        let inserted = current(&book, "Revenue").version;
+        book.move_sheet(1, 0)?;
+        assert_eq!(book.effective_value(0, a1("E2")), Some(&Number(1.)));
+        assert!(current(&book, "Revenue").version > inserted);
+        book.to_bytes()?;
+    }
+    Ok(())
+}

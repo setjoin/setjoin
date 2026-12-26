@@ -518,12 +518,17 @@ are not represented by `cell_format` and are not set by `CellFormat`.
 ## Calculation modes (C03, #1075)
 
 `src/calc_mode.rs` owns the policy and limits. `Workbook::set_calc_mode`
-selects a mode that also survives save and reopen.
+selects a mode that also survives save and reopen. Switching between manual
+and automatic calculation refreshes `INFO("recalc")` and its dependents
+before publishing the change.
 
 - `Automatic` (`auto`) and `AutomaticExceptTables` (`autoNoTable`) calculate
   immediately on selection and on subsequent cell, formula, name, table,
-  format, date system and grid edits. The exception applies to Excel what-if data tables, which the
-  reader still refuses. Ordinary C05 structured references recalculate in both.
+  format, date system, visibility and grid edits. Sheet insertion and movement
+  refresh position and count formulas. Hiding rows refreshes visibility-aware
+  totals and current chart projections. The exception applies to Excel
+  what-if data tables, which the reader still refuses. Ordinary C05 structured
+  references recalculate in both.
   An unsuccessful mode switch or automatic calculation leaves the previous
   workbook, diagnostics and random stream intact.
 - `Manual` (`manual`) leaves the previous formula and spill display values
@@ -531,7 +536,8 @@ selects a mode that also survives save and reopen.
   `dirty_cells()` once for a whole view. The graph expands pending edits
   through names, ranges, cross-sheet references, known spill followers and
   their consumers. A formula can be stale without a prior display value.
-  Manual saves retain display caches and request recalculation on edits.
+  Manual saves retain display caches and request recalculation on edits,
+  including changes to sheet order, sheet count or referenced formats.
   Stale spill extents collapse to the anchor so an authored blocker survives
   follower cleanup. On reopen every imported formula cache is unverified.
 - New workbooks and packages without explicit `calcMode` keep C02 batch
@@ -603,7 +609,7 @@ satisfy dependencies during incremental work either.
   dirty. Sheet layout changes invalidate `SHEET`, `SHEETS` and `INFO`, including
   consumers in defined names. Before recalculation, `write_hints` detects
   potential `CELL` calls after formatting and sheet metadata calls after
-  layout changes. It omits affected caches and requests recalculation.
+  layout changes. In batch mode it omits caches and requests recalculation.
   C03 manual edits retain stale display values as described above.
 - In batch mode, `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite causes every
   cached result to be omitted on save and `fullCalcOnLoad="1"` is set/added in
@@ -1118,7 +1124,8 @@ Windows Excel LTSC 2024 comparison remains unverified.
   multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
   Remainders use the shortest decimal representation of the f64 inputs.
 - `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
-  them. Both skip filtered rows and nested totals. Only codes 1–11 need
+  them. Both skip filtered rows and nested totals, including totals inside
+  invoked lambda expressions and their arguments. Only codes 1–11 need
   filter-column values to distinguish the two kinds of hidden rows.
   Saved table value lists and custom comparisons treat blanks as distinct
   from zero. A hidden row passing the filter counts as manually hidden.
@@ -1355,15 +1362,18 @@ wildcard retries and cell reads consume the C02 budget.
 `recalc.rs` tracks computed addresses and pivot reads through the parsed
 expressions and expanded names. Incremental runs seed those formulas and
 their dependents even without a cell edit. Literal A1 targets enter the
-graph during parsing. Direct geometry arguments, including qualified areas,
+graph during parsing. Grid edits recalculate `ROW()` and `COLUMN()` at the
+new caller position. Direct geometry arguments, including qualified areas,
 retain sheet validation without creating value dependencies.
 
 When a computed address is active, the scheduler runs ready static formulas
 first and retains all non-cycle formula results under the cache byte budget.
 This includes final spill errors and clean results from a previous valid
 calculation. A consumer that reads an unpublished formula waits for its
-producer and retries under the remaining per-cell and run budgets. No recursive target evaluation
-is needed. Dynamic chains over `MAX_FORMULA_DEPTH` fail the run atomically.
+producer and retries under the remaining per-cell and run budgets. Iterative
+components release waiting consumers after publishing their final sweep to
+the calculation overlay. This also covers lookups of downstream cells.
+Dynamic chains over `MAX_FORMULA_DEPTH` fail the run atomically.
 Unresolved cycles and their dependents give `#VALUE!` and appear in
 `cycle_cells`. For spill children of other computed-address formulas, use
 explicit references so C04 can order those anchors.
@@ -1533,8 +1543,10 @@ preserves the authored spelling. Invalid argument counts yield `#VALUE!`.
   The fallback runs only on a caught error and its own errors propagate.
   Both return paths dereference single cells. A multi-cell range or array
   (even a one-element array) yields `#VALUE!` without spilling. This scalar
-  check happens after fallback selection. An input expression that already
-  raised a boundary `#SPILL!` retains its diagnostic through `IFNA`.
+  check happens after fallback selection. Inside a lambda callback, either
+  branch can pass an array to its caller for further computation or shape
+  validation. An input expression that already raised a boundary `#SPILL!`
+  retains its diagnostic through `IFNA`.
   Internal cycles and resource limits remain outside both handlers.
 - `TRUE()` and `FALSE()` take no arguments. `NOT` takes one. Scalar tests
   and `NOT` treat blanks and zero as false, nonzero numbers as true and
@@ -1561,12 +1573,17 @@ work budget and cover every supported error and the argument limits.
 accepts immediate and chained application such as
 `LAMBDA(x,LAMBDA(y,x+y))(2)(3)`. A closure captures its lexical bindings at
 construction. It can be passed, called by name or returned by another call.
-Returning an unapplied closure to a cell gives `#CALC!`.
+Returning an unapplied closure to a cell gives `#CALC!`. C09 counts each
+invocation toward call depth and checks the callee and arguments against
+the same grid and argument limits as ordinary functions.
 
 - `LET` takes 1–126 name/value pairs and a final expression. It evaluates
   each value once in order. Bindings are case-insensitive and shadow earlier
   ones. A defined name starts with a fresh lexical scope on the caller's
-  sheet. Built-in calls retain priority over workbook names.
+  sheet. The graph and evaluator share one lookup for worksheet calls,
+  including accepted OOXML prefixes. Built-ins take precedence over local
+  bindings and defined names in call position. Ordinary value references
+  continue to use lexical scope.
 - `LAMBDA` takes 0–253 distinct parameters and a body. Both binders use the
   defined-name validator and reject R1C1 identifiers. A cell reference such
   as `A1` in a declaration, duplicate parameters and arity errors yield
@@ -2657,7 +2674,7 @@ Imported formula caches remain untrusted until recalculation.
   selectors and non-reference arguments give `#VALUE!`. A broken reference
   gives `#REF!`.
 - `INFO("numfile")` counts worksheets in this workbook alone.
-  `INFO("recalc")` returns `Manual` for workbook `calcMode="manual"` and
+  `INFO("recalc")` returns `Manual` for the active manual mode and
   `Automatic` otherwise. All other selectors, including `directory`, `origin`,
   `osversion`, `release`, `system`, `memavail`, `memused` and `totmem`, give
   `#VALUE!`. No host fallback exists.

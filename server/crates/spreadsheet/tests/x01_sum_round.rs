@@ -727,3 +727,17 @@ fn poisoned_error_caches_are_replaced_and_error_types_survive_reopen() {
     reopened.recalculate().unwrap();
     check(&reopened, "#N/A");
 }
+
+#[test]
+fn subtotal_skips_totals_in_invoked_lambda_bodies_and_arguments() {
+    let mut book = Workbook::new();
+    put(&mut book, "A1", CellValue::Number(5.));
+    for (addr, expr) in [
+        ("A2", "LAMBDA(x,SUBTOTAL(9,A1))(0)"),
+        ("A3", "LAMBDA(x,x)(AGGREGATE(9,4,A1))"),
+    ] {
+        book.set_formula(0, a1(addr), expr).unwrap();
+    }
+    exact(&mut book, "SUM(A1:A3)", 15.);
+    exact(&mut book, "SUBTOTAL(9,A1:A3)", 5.);
+}

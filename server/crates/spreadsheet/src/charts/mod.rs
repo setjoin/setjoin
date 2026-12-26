@@ -351,6 +351,9 @@ impl Workbook {
 
     /// XLSX stores manual hiding and materialized filter results on the row.
     pub fn set_row_hidden(&mut self, sheet: usize, row: u32, hidden: bool) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.set_row_hidden(sheet, row, hidden));
+        }
         CellAddr::new(row, 1)?;
         let data = self
             .sheets

@@ -326,15 +326,9 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
     let alternate = replace_part_text(&base, "xl/workbook.xml", |xml| {
         xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
     });
-    assert!(Workbook::from_bytes(&alternate)
-        .expect("1904 workbook")
-        .date_1904());
-    let mac = replace_part_text(&base, "xl/workbook.xml", |xml| {
-        xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
-    });
-    assert!(Workbook::from_bytes(&mac)
-        .expect("1904 workbook")
-        .date1904());
+    let alternate = Workbook::from_bytes(&alternate).expect("1904 workbook");
+    assert!(alternate.date_1904());
+    assert!(alternate.date1904());
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
             xml.replace("name=\"First\"", "name=\"First\" state=\"hidden\"")

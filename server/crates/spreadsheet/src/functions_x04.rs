@@ -5,7 +5,7 @@ use crate::eval::{materialize_value_to_array, EvalContext, Value};
 use crate::spill::MAX_SPILL_CELLS;
 
 type Calc<T> = Result<T, Value>;
-type Function = fn(Vec<Value>, &mut EvalContext<'_>) -> Calc<Value>;
+pub(crate) type Function = fn(Vec<Value>, &mut EvalContext<'_>) -> Calc<Value>;
 
 pub(crate) fn lookup(name: &str) -> Option<Function> {
     Some(match name {

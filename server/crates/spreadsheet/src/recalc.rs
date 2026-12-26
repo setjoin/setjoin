@@ -867,10 +867,10 @@ impl ExpansionContext<'_> {
         depth: usize,
         output: &mut Collected,
     ) -> Result<()> {
-        if !crate::eval::is_builtin(&name.to_ascii_uppercase()) {
+        let upper = name.to_ascii_uppercase();
+        if !crate::eval::is_builtin(&upper) {
             self.collect_name(name, context_sheet, depth, output)?;
         }
-        let upper = name.to_ascii_uppercase();
         let name = functions_x06::canonical(&upper);
         match name {
             "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
@@ -888,7 +888,8 @@ impl ExpansionContext<'_> {
             _ => {}
         }
         output.uses_sheet_layout |= crate::eval::uses_sheet_layout(name);
-        output.uses_caller_cell |= args.len() == 1 && name.eq_ignore_ascii_case("CELL");
+        output.uses_caller_cell |= (args.len() == 1 && name == "CELL")
+            || (args.is_empty() && matches!(name, "ROW" | "COLUMN"));
         output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
         output.volatile |= crate::eval::functions_x13::volatile_function(name);
         // Only the arguments of this aggregate can introduce implicit
@@ -1811,12 +1812,7 @@ fn discover_ghost_edges(
 /// the clock, advancing the generator or trusting a file cache.
 pub(crate) fn stale_cells(workbook: &Workbook) -> Result<BTreeSet<CellLocation>> {
     let state = &workbook.calc;
-    if state.has_calculated
-        && !state.dirty_all
-        && state.dirty_cells.is_empty()
-        && state.dirty_names.is_empty()
-        && state.dirty_tables.is_empty()
-    {
+    if state.is_clean() {
         return Ok(BTreeSet::new());
     }
     let graph = DependencyGraph::build(workbook, &mut RecalcRun::default())?;
@@ -2293,6 +2289,9 @@ fn calculate(
                             limits.total_cache_bytes,
                         )?;
                         assignments.push((key, value.clone()));
+                        if let Some(consumers) = waiting.remove(&member) {
+                            ready.extend(consumers.into_iter().map(priority));
+                        }
                     }
                     continue;
                 }
@@ -2322,7 +2321,7 @@ fn calculate(
                 // the same path as statically blocked nodes below.
                 if let Some(target) = node_budget.pending_target.take() {
                     if let Some(&producer) = graph.node_by_cell.get(&target) {
-                        if active_dirty.contains(&producer) {
+                        if consumers_needed.contains(&producer) && !evaluated.contains(&producer) {
                             waiting.entry(producer).or_default().push(id);
                             suspended.insert(id, node_budget);
                         }

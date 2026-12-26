@@ -254,6 +254,7 @@ fn invalid_settings_and_oversize_scc_fail_without_publishing() -> Result<()> {
     }
     book.set_calc_mode(CalcMode::Manual)?;
     book.set_formula(0, a1("B1"), "7")?;
+    book.set_formula(0, a1("C1"), r#"INFO("recalc")"#)?;
     book.calculate_now()?;
     book.set_formula(0, a1("B1"), "8")?;
     book.set_iteration_settings(settings(MAX_ITERATIONS, 0.0))?;
@@ -267,10 +268,18 @@ fn invalid_settings_and_oversize_scc_fail_without_publishing() -> Result<()> {
     ));
     assert_eq!(book.calc_mode(), CalcMode::Manual);
     assert_eq!(number(&book, 0, "B1"), 7.0);
+    assert_eq!(
+        book.effective_value(0, a1("C1")),
+        Some(&CellValue::Text("Manual".into()))
+    );
     assert!(book.is_stale(0, a1("B1")));
     book.set_iteration_settings(IterationSettings::default())?;
     book.set_calc_mode(CalcMode::Automatic)?;
     assert_eq!(number(&book, 0, "B1"), 8.0);
+    assert_eq!(
+        book.effective_value(0, a1("C1")),
+        Some(&CellValue::Text("Automatic".into()))
+    );
     assert!(book.set_iteration_settings(settings(10, 0.0)).is_err());
     assert_eq!(book.iteration_settings(), IterationSettings::default());
     assert!(book.dirty_cells()?.is_empty());
@@ -651,5 +660,143 @@ fn manual_save_does_not_erase_a_new_literal_inside_a_stale_spill() -> Result<()>
         Some(&CellValue::Error("#SPILL!".into()))
     );
     assert_eq!(number(&copy, 0, "B1"), 17.0);
+    Ok(())
+}
+
+#[test]
+fn info_uses_the_mode_being_published_in_both_directions() -> Result<()> {
+    let mut book = Workbook::new();
+    book.set_formula(0, a1("A1"), r#"INFO("recalc")"#)?;
+    book.set_formula(0, a1("B1"), "A1")?;
+    book.recalculate()?;
+    for (mode, expected) in [
+        (CalcMode::Manual, "Manual"),
+        (CalcMode::Automatic, "Automatic"),
+        (CalcMode::Manual, "Manual"),
+        (CalcMode::AutomaticExceptTables, "Automatic"),
+    ] {
+        book.set_calc_mode(mode)?;
+        for addr in ["A1", "B1"] {
+            assert_eq!(
+                book.effective_value(0, a1(addr)),
+                Some(&CellValue::Text(expected.into()))
+            );
+            assert!(!book.is_stale(0, a1(addr)));
+        }
+        // On the next pass the imported calcPr still describes this pass.
+        book = Workbook::from_bytes(&book.to_bytes()?)?;
+        book.calculate_now()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn manual_metadata_edits_keep_display_caches_and_mark_dependents_stale() -> Result<()> {
+    let mut book = Workbook::new();
+    book.set_calc_mode(CalcMode::Manual)?;
+    book.set_cell_value(0, a1("A1"), CellValue::Number(1.))?;
+    for (address, expr) in [
+        ("B1", r#"CELL("format",A1)"#),
+        ("C1", "SHEET()"),
+        ("D1", "SHEETS()"),
+        ("E1", r#"INFO("numfile")"#),
+        ("F1", "C1+D1"),
+    ] {
+        book.set_formula(0, a1(address), expr)?;
+    }
+    book.calculate_now()?;
+    book.add_sheet("Extra")?;
+    assert!(book.is_stale(0, a1("D1")));
+    assert!(book.is_stale(0, a1("F1")));
+    book.calculate_now()?;
+    book.insert_sheet(0, "First")?;
+    assert!(book.is_stale(1, a1("C1")));
+    assert!(book.is_stale(1, a1("E1")));
+    book.calculate_now()?;
+    book.move_sheet(1, 2)?;
+    assert!(book.is_stale(2, a1("C1")));
+    assert!(book.is_stale(2, a1("F1")));
+    book.add_sheet("Last")?;
+    book.set_number_format(2, a1("A1"), "0.00%")?;
+    assert!(book.is_stale(2, a1("B1")));
+    let bytes = book.to_bytes()?;
+    let parts = xlsx_entries(&bytes);
+    assert!(std::str::from_utf8(&parts["xl/workbook.xml"])
+        .expect("xml")
+        .contains("fullCalcOnLoad=\"1\""));
+    let mut copy = Workbook::from_bytes(&bytes)?;
+    for (address, value) in [
+        ("B1", CellValue::Text("G".into())),
+        ("C1", CellValue::Number(2.)),
+        ("D1", CellValue::Number(3.)),
+        ("E1", CellValue::Number(3.)),
+        ("F1", CellValue::Number(5.)),
+    ] {
+        assert_eq!(
+            copy.cell(2, a1(address)).and_then(|c| c.cached.as_ref()),
+            Some(&value),
+            "{address}"
+        );
+    }
+    copy.calculate_now()?;
+    assert_eq!(
+        copy.effective_value(2, a1("B1")),
+        Some(&CellValue::Text("P2".into()))
+    );
+    assert_eq!(number(&copy, 2, "F1"), 7.);
+    assert_eq!(number(&copy, 2, "E1"), 4.);
+    Ok(())
+}
+
+#[test]
+fn computed_addresses_wait_for_iterative_components_and_their_consumers() -> Result<()> {
+    let mut book = Workbook::new();
+    book.set_iteration_settings(settings(80, 0.0))?;
+    book.set_formula(0, a1("A1"), "(A1+B1)/2")?;
+    book.set_formula(0, a1("A2"), "A1*2")?;
+    for (addr, expr) in [
+        ("C1", r#"INDIRECT("A"&1)"#),
+        ("C2", r#"INDIRECT("A"&2)"#),
+        ("D1", "OFFSET(B1,0,-1)"),
+        ("D2", "OFFSET(B1,1,-1)"),
+        ("E1", "C1+D2"),
+    ] {
+        book.set_formula(0, a1(addr), expr)?;
+    }
+    for input in [8., 16.] {
+        book.set_cell_value(0, a1("B1"), CellValue::Number(input))?;
+        let report = book.recalculate_incremental()?;
+        assert_eq!(report.cycle_cells, [location(0, "A1")]);
+        assert!(report.iterations[0].converged);
+        for (addr, multiplier) in [("C1", 1.), ("D1", 1.), ("C2", 2.), ("D2", 2.), ("E1", 3.)] {
+            assert_eq!(number(&book, 0, addr), multiplier * input, "{addr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grid_edits_recalculate_zero_argument_geometry_at_the_new_caller() -> Result<()> {
+    for mode in [CalcMode::Manual, CalcMode::Automatic] {
+        let mut book = Workbook::new();
+        book.set_formula(0, a1("A1"), "rOw()")?;
+        book.set_formula(0, a1("B1"), "CoLuMn()")?;
+        book.set_defined_name("Place", "ROW()*100+COLUMN()")?;
+        book.set_formula(0, a1("C1"), "Place")?;
+        book.set_calc_mode(mode)?;
+        book.insert_rows(0, 1, 2)?;
+        if mode == CalcMode::Manual {
+            assert!(book.is_stale(0, a1("A3")));
+            book.recalculate_incremental()?;
+        }
+        assert_eq!(number(&book, 0, "A3"), 3.);
+        book.insert_columns(0, 1, 3)?;
+        if mode == CalcMode::Manual {
+            assert!(book.is_stale(0, a1("E3")));
+            book.recalculate_incremental()?;
+        }
+        assert_eq!(number(&book, 0, "E3"), 5.);
+        assert_eq!(number(&book, 0, "F3"), 306.);
+    }
     Ok(())
 }
