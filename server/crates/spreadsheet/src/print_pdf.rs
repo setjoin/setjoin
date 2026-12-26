@@ -31,14 +31,13 @@
 //! trigger this error because they are not printed.
 
 use std::collections::BTreeSet;
-
-pub(crate) use crate::date::parse_iso_date;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::address::CellAddr;
-use crate::date::{parse_iso_date, ExcelDate};
+use crate::date::ExcelDate;
+pub(crate) use crate::date::parse_iso_date;
 use crate::format::HorizontalAlignment;
 use crate::model::{Sheet, Workbook};
 use crate::receipt::{hex_lower, Sha256};
