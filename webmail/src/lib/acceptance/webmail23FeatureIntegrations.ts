@@ -28,6 +28,7 @@ function fixtureUrl(value: string) {
 	try {
 		const url = new URL(value);
 		return url.protocol === 'https:' && url.hostname.endsWith('.test') &&
+			url.hostname.split('.').every(label => label.length > 0) &&
 			!url.username && !url.password && !url.search && !url.hash;
 	} catch {
 		return false;
@@ -58,9 +59,10 @@ function featureRow(row: Feature) {
 }
 
 export function registry(result: ReadResult<Feature>, permissions: readonly Permission[] = []) {
-	const rows = Object.freeze(typeof result === 'string' ? [] : result.map(featureRow));
+	const features = typeof result === 'string' ? [] : result;
 	const status = typeof result === 'string' ? result
-		: unique(rows.map(row => row.key)) ? 'ready' : 'failed';
+		: unique(features.map(row => row.key)) ? 'ready' : 'failed';
+	const rows = Object.freeze(status === 'ready' ? features.map(featureRow) : []);
 	const canEdit = status === 'ready' && permissions.includes('system.config');
 	return Object.freeze({ status, rows, canEdit, canRetry: status === 'failed',
 		canEnforce: canEdit && !rows.some(row => row.category === 'unknown') });
