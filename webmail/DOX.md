@@ -2655,6 +2655,23 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### Standard client mail exchange (A14, #981)
+
+The [pure TypeScript contract](src/lib/mail/standardClientMailExchange.ts) and
+[synthetic tests](src/lib/mail/standardClientMailExchange.test.ts) are Stage 0,
+default OFF. They compare supplied attachment fingerprints and separate SMTP
+submission, receipt, bounce and Sent copies. IMAP and JMAP reconnect checks need
+folder counts, subscription readback and flags. IMAP command acknowledgement
+alone leaves persistence pending. POP retrieval and deletion are comparison
+targets only, with no identified listener or admin switch and no two-way sync.
+
+Live server, UI, standard client and second-device runs and isolated Outlook
+Classic comparison await approval. No equivalence is established. Use independent
+copies of the same synthetic sample and identical steps. Record sample ID and
+digest, builds, role, language, region, configuration and redacted reference and
+observed values per operation. Keep missing evidence pending and block unexplained
+differences. Cite the approved decision for each intentional difference.
+
 #### Collaboration acceptance evidence (#1122)
 
 `src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
