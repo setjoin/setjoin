@@ -1,4 +1,4 @@
-# Office DOCX slice (#993 B01, #1024 B02 pagination)
+# Office DOCX slices
 
 `crates/office-docx` (`setjoin-office-docx`) is the first pure, independently
 testable slice of the native Office engine direction in accepted ADR-043
@@ -9,11 +9,9 @@ compression primitives (`zip`, `flate2`, `roxmltree`); there is no
 authentication, database, migration, network, or filesystem authority beyond
 Save As to an explicit new path.
 
-The crate has two pure layers: the B01 DOCX package/body slice below, and the
-separate B02 deterministic fixed-font pagination layout engine
-[`pagination`](#b02-deterministic-cjklatin-pagination-engine-1024). B02 does
-not change B01's package edit/read-only contract and is not wired into any
-runtime surface.
+The B01 DOCX package/body slice below retains its own edit/read-only contract.
+The [B02 layout engine](#b02-deterministic-cjklatin-pagination-engine-1024)
+also supplies pagination for [B05 heading navigation and TOCs](#b05-heading-navigation-and-tocs-1070).
 
 ## Contract
 
@@ -487,6 +485,53 @@ per batch (at most 16,384 entries and 2 MiB), counting fixed diagnostic slots
 plus cloned text; diagnostics beyond the budget are omitted (their headers or
 formulas are never cloned) and folded into one `DiagnosticsTruncated`
 summary per affected row, which still blocks the row.
+
+## B05 heading navigation and TOCs (#1070)
+
+[`toc::Engine`](src/toc/mod.rs) operates on immutable DOCX bytes. Use
+`inspect` to read the outline and cached fields, `insert` to prepend a TOC
+with a Word instruction, and `refresh` after editing the source DOCX. The
+last two return an independent `Refreshed.docx` and the final `report`.
+The B01 `Document` editor still treats fields and bookmarks as read-only.
+The TOC path reuses B01 ZIP and package protection checks, includes
+`word/styles.xml` in the shared decompression budget when present, and
+replaces only `word/document.xml`.
+
+- Headings use paragraph style IDs or names (`Heading1` through `Heading9`),
+  style and direct `w:outlineLvl` (0 through 8, with 9 meaning body text),
+  and `Engine.custom_styles`. A field's `\t "Custom Title,1,SubTitle,2"`
+  selects additional styles and overrides their entry levels. `\o "1-3"`
+  restricts the style range, `\u` uses direct outline levels, `\h` adds
+  hyperlinks and `\z` is retained for Word web view. A lone style list
+  selects only those styles. All generated entries have a nested PAGEREF
+  with a cached decimal number and a TOC1 through TOC9 paragraph style.
+- `Report::at(section, paragraph)` uses zero-based section and global XML
+  paragraph indices, including TOC paragraphs. `by_bookmark` resolves
+  paired, unambiguous `_Toc` bookmarks. Refresh installs missing targets
+  in document order, reserving names still referenced by old entries.
+  Each heading carries a physical page index and a displayed page number.
+  Missing, broken, conflicting or stale results identify the field,
+  paragraph and XML byte offset. `input_diagnostics` preserves original
+  locations even after a deleted chapter disappears from the saved TOC.
+- B02 measures actual result paragraphs, direct paragraph/run formatting,
+  manual page breaks, next-page section boundaries, page size, margins and
+  decimal numbering restarts. Refresh repeats until the measured XML and
+  regenerated XML match. It clears dirty on rebuilt fields. A lock on any
+  field marker, including a nested PAGEREF, preserves the entire enclosing
+  TOC verbatim and emits `Problem::Locked`. Failures return no partial copy.
+- Bounds include 8 MiB per document or style part, XML body depth 64,
+  50,000 paragraphs, 1,000,000 layout text bytes, 10,000 headings,
+  32 TOCs, 20,000 total entries, levels 1 through 9, 4,096 instruction
+  bytes per field, 256 caller mappings and eight pagination passes.
+  Complex TOCs must occupy dedicated consecutive paragraphs, optionally
+  inside a block content control. Unsupported switches, unrelated complex
+  fields, tables and unsupported section breaks fail closed. Style
+  inheritance, theme formatting and native Word layout remain unverified.
+
+`tests/toc_b05.rs` exercises synthetic DOCX edits, reflow of a multi-page
+TOC, locked and deleted results, section restarts, custom styles, bounded
+failures, idempotence and save/reopen. Word LTSC 2024 comparison remains
+pending separate approval and an isolated reference environment.
 
 ## Verification
 

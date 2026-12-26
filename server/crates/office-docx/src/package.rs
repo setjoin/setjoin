@@ -76,6 +76,7 @@ const ALLOWED_PARTS: &[&str] = &[
 pub(crate) struct PackageInspection {
     pub(crate) reasons: Vec<ReadOnlyReason>,
     pub(crate) document_xml: Option<Vec<u8>>,
+    pub(crate) styles_xml: Option<Vec<u8>>,
 }
 
 /// Parse an XML part with DTDs disabled and a node limit.
@@ -220,7 +221,11 @@ impl DecompressionBudget {
 }
 
 /// Inspect a DOCX package and decide whether it is inside the supported slice.
-pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection, OpenError> {
+pub(crate) fn inspect(
+    bytes: &[u8],
+    limits: &Limits,
+    read_styles: bool,
+) -> Result<PackageInspection, OpenError> {
     if bytes.len() > limits.max_package_bytes {
         return Err(OpenError::PackageTooLarge {
             bytes: bytes.len(),
@@ -333,9 +338,19 @@ pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection
     } else {
         None
     };
+    let styles_xml = if read_styles && reasons.is_empty() {
+        budget.read_part(
+            &mut archive,
+            "word/styles.xml",
+            limits.max_document_xml_bytes,
+        )?
+    } else {
+        None
+    };
     Ok(PackageInspection {
         reasons,
         document_xml,
+        styles_xml,
     })
 }
 
