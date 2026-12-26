@@ -54,7 +54,7 @@ pub(super) fn calculate(name: &str, args: Vec<Value>) -> Numeric {
                 mass(log_choose(n, k), b, k, n - k)
             }
         }
-        "CRITBINOM" if probability(a) && b > 0.0 && b < 1.0 => {
+        "CRITBINOM" if a > 0.0 && a < 1.0 && b > 0.0 && b < 1.0 => {
             let mut lo = 0_u64;
             let mut hi = count(x)? as u64;
             for _ in 0..53 {
@@ -181,7 +181,7 @@ fn df(x: f64) -> Numeric {
 
 // All intermediate count increments must still be distinguishable.
 fn count(x: f64) -> Numeric {
-    if (0.0..=9_007_199_254_740_991.0).contains(&x.trunc()) {
+    if x >= 0.0 && x.trunc() <= 9_007_199_254_740_991.0 {
         Ok(x.trunc())
     } else {
         Err(num())
@@ -209,9 +209,15 @@ fn mass(log_coefficient: f64, p: f64, success: f64, failure: f64) -> Numeric {
 }
 
 fn binomial_cdf(k: f64, n: f64, p: f64) -> Numeric {
+    // Switch to incomplete beta before a power at the cutoff loses
+    // precision or vanishes prior to multiplication by its coefficient.
+    const MIN_POWER: f64 = 1e-290;
     if k == n || p == 0.0 {
         Ok(1.0)
-    } else if n <= 53.0 {
+    } else if n <= 53.0
+        && p.powi(k as i32) >= MIN_POWER
+        && (1.0 - p).powi((n - k) as i32) >= MIN_POWER
+    {
         // Keep small, exactly representable binomial coefficients out of
         // log space. A one-ulp error at a CDF step can change CRITBINOM.
         let mut coefficient = 1_u64;

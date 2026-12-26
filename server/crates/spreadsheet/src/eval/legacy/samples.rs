@@ -73,6 +73,9 @@ pub(super) fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>)
                 return percent_rank(&values, x, optional(args.next(), 3.0)?.trunc());
             }
             let p = if name == "QUARTILE" {
+                if x < 0.0 {
+                    return Err(num());
+                }
                 x.trunc() / 4.0
             } else {
                 x
@@ -93,15 +96,21 @@ pub(super) fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>)
             }
             let sample = Moments::of(&data)?;
             let sigma = match args.next() {
-                Some(Value::Empty) | None => sample.variance(true)?.sqrt(),
-                Some(v) => number(v)?,
+                Some(Value::Empty) | None => {
+                    let sd = sample.variance(true)?.sqrt();
+                    if sd == 0.0 {
+                        return Err(div0());
+                    }
+                    sd
+                }
+                Some(v) => {
+                    let sd = number(v)?;
+                    if sd <= 0.0 {
+                        return Err(num());
+                    }
+                    sd
+                }
             };
-            if sigma == 0.0 {
-                return Err(div0());
-            }
-            if sigma < 0.0 {
-                return Err(num());
-            }
             math::normal((x - sample.mean) / sigma * sample.n.sqrt())
         }
         "FTEST" => {
@@ -159,6 +168,9 @@ pub(super) fn calculate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>)
         }
         "CHITEST" => {
             let pairs = paired(first, second, true, ctx)?;
+            if pairs.values.is_empty() {
+                return Err(div0());
+            }
             let df = if pairs.rows == 1 || pairs.cols == 1 {
                 pairs.rows.max(pairs.cols) - 1
             } else {

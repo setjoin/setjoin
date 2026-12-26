@@ -219,18 +219,34 @@ pub(super) fn normal_pdf(z: f64, sd: f64) -> f64 {
     (-0.5 * z * z - LOG_SQRT_TAU - sd.ln()).exp()
 }
 
-fn ratio_tail(r: f64, a: f64, b: f64) -> Numeric {
-    if r < 1.0 {
-        beta_tail(r / (1.0 + r), b, a, true)
-    } else {
-        beta(1.0 / (1.0 + r), a, b)
+// I_z(a,b) for z = 1/(1+r). Keep the ratio in log space even during
+// inverse searches, whose probes can be close to f64::MAX.
+fn ratio_tail(log_r: f64, a: f64, b: f64) -> Numeric {
+    if log_r < 0.0 {
+        let r = log_r.exp();
+        return beta_tail(r / (1.0 + r), b, a, true);
     }
+    // When (a+b)/r <= epsilon the leading term r^-a / (a B(a,b))
+    // suffices. Forming z first could round it to zero even when z^a
+    // is representable, particularly for one degree of freedom.
+    if log_r >= (a + b).ln() - f64::EPSILON.ln() {
+        let log_p = -a * log_r - log_beta(a, b) - a.ln();
+        return Ok(finite(log_p.exp())?.clamp(0.0, 1.0));
+    }
+    let reciprocal = (-log_r).exp();
+    beta(reciprocal / (1.0 + reciprocal), a, b)
 }
 
 pub(super) fn f_tail(x: f64, d1: f64, d2: f64) -> Numeric {
-    ratio_tail(x * (d1 / d2), d2 * 0.5, d1 * 0.5)
+    if x == 0.0 {
+        return Ok(1.0);
+    }
+    ratio_tail(x.ln() + d1.ln() - d2.ln(), d2 * 0.5, d1 * 0.5)
 }
 
 pub(super) fn t_two_tail(x: f64, df: f64) -> Numeric {
-    ratio_tail(x * x / df, df * 0.5, 0.5)
+    if x == 0.0 {
+        return Ok(1.0);
+    }
+    ratio_tail(2.0 * x.ln() - df.ln(), df * 0.5, 0.5)
 }

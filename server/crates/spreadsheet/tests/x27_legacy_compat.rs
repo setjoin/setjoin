@@ -83,12 +83,14 @@ fn check_number(formula: &str, value: &CellValue, expected: f64) {
     };
     let tolerance = if expected == 0.0 {
         1e-14
+    } else if expected.abs() < 1e-100 || expected.abs() > 1e100 {
+        1e-12 * expected.abs()
     } else {
         2e-11 * expected.abs()
     };
     assert!(
         (n - expected).abs() <= tolerance,
-        "{formula}: got {n}, expected {expected}"
+        "{formula}: got {n:e}, expected {expected:e}"
     );
 }
 
@@ -325,6 +327,100 @@ fn small_probabilities_and_discrete_quantile_boundaries() {
             ("CRITBINOM(4,0.5,0.312500001)", 2.0),
         ],
         &[],
+    );
+}
+
+#[test]
+fn negative_fractions_are_rejected_before_truncation() {
+    cases(
+        &[("QUARTILE({1,2,3},1.9)", 1.5)],
+        &[
+            ("BINOMDIST(-0.5,4,0.5,TRUE)", "#NUM!"),
+            ("BINOMDIST(0,-0.5,0.5,TRUE)", "#NUM!"),
+            ("CRITBINOM(-0.5,0.5,0.5)", "#NUM!"),
+            ("HYPGEOMDIST(-0.5,2,3,6)", "#NUM!"),
+            ("NEGBINOMDIST(-0.5,2,0.5)", "#NUM!"),
+            ("POISSON(-0.5,1,TRUE)", "#NUM!"),
+            ("QUARTILE({1,2,3},-0.5)", "#NUM!"),
+        ],
+    );
+}
+
+#[test]
+fn extreme_t_and_f_tails_and_quantiles_stay_representable() {
+    // With one degree of freedom Student's t is Cauchy. For F(d,1)
+    // the leading tail coefficient is sqrt(2/pi) * (1 - 1/(4d) + O(d^-2)).
+    let c = (2.0 / std::f64::consts::PI).sqrt() * (1.0 - 1.0 / 4e10);
+    cases(
+        &[
+            ("TDIST(0,1,2)", 1.0),
+            ("FDIST(0,2,1)", 1.0),
+            ("TDIST(1e160,1,2)", std::f64::consts::FRAC_2_PI * 1e-160),
+            ("TINV(1e-160,1)", std::f64::consts::FRAC_2_PI * 1e160),
+            ("FDIST(1e308,2,1)", std::f64::consts::FRAC_1_SQRT_2 * 1e-154),
+            ("FDIST(1e305,1e10,1)", c / 1e305_f64.sqrt()),
+            ("FINV(1e-150,1e10,1)", c * c * 1e300),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn subnormal_binomial_cdf_includes_the_mass_at_the_cutoff() {
+    // For p = 1 - 2^-40, sum C(53,i) * (2^40-1)^i / 2^2120 for i=0..26.
+    cases(
+        &[
+            ("BINOMDIST(26,53,1-2^-40,TRUE)", 7.5149678494116e-311),
+            ("BINOMDIST(26,53,1-2^-40,FALSE)", 7.5149678494053e-311),
+            (
+                "IF(BINOMDIST(26,53,1-2^-40,TRUE)>=BINOMDIST(26,53,1-2^-40,FALSE),1,0)",
+                1.0,
+            ),
+            ("CRITBINOM(53,1-2^-40,1e-311)", 26.0),
+            ("CRITBINOM(53,1-1e-12,1e-310)", 26.0),
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn critbinom_requires_interior_probabilities() {
+    cases(
+        &[
+            ("BINOMDIST(0,4,0,TRUE)", 1.0),
+            ("BINOMDIST(4,4,1,TRUE)", 1.0),
+        ],
+        &[
+            ("CRITBINOM(4,0,0.5)", "#NUM!"),
+            ("CRITBINOM(4,1,0.5)", "#NUM!"),
+            ("CRITBINOM(4,0.5,0)", "#NUM!"),
+            ("CRITBINOM(4,0.5,1)", "#NUM!"),
+        ],
+    );
+}
+
+#[test]
+fn ztest_distinguishes_explicit_sigma_from_sample_deviation() {
+    cases(
+        &[("ZTEST({2},2,1)", 0.5)],
+        &[
+            ("ZTEST({1,2,3},2,0)", "#NUM!"),
+            ("ZTEST({1,2,3},2,-1)", "#NUM!"),
+            ("ZTEST({2,2,2},2)", "#DIV/0!"),
+            ("ZTEST({2},2)", "#DIV/0!"),
+        ],
+    );
+}
+
+#[test]
+fn chitest_requires_numeric_pairs() {
+    cases(
+        &[("CHITEST({1,2},{1,2})", 1.0)],
+        &[
+            ("CHITEST(A1:A3,B1:B3)", "#DIV/0!"),
+            (r#"CHITEST({"a",TRUE},{FALSE,"b"})"#, "#DIV/0!"),
+            (r#"CHITEST({1,"a"},{"b",2})"#, "#DIV/0!"),
+        ],
     );
 }
 

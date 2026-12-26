@@ -393,7 +393,7 @@ The implementation does not require those functions to exist on this branch.
 | `BETADIST(x,alpha,beta,[A],[B])` | `BETA.DIST` with cumulative fixed to TRUE. Arguments four and five are bounds, defaulting to 0 and 1. There is no PDF flag. |
 | `BETAINV(p,alpha,beta,[A],[B])` | `BETA.INV` on the same optional interval. |
 | `BINOMDIST(k,n,p,cumulative)` | `BINOM.DIST` with integer successes and trials. FALSE selects mass and TRUE selects cumulative probability. |
-| `CRITBINOM(n,p,alpha)` | `BINOM.INV`, the smallest success count whose CDF reaches alpha. |
+| `CRITBINOM(n,p,alpha)` | `BINOM.INV`, the smallest success count whose CDF reaches alpha. Both p and alpha must be strictly between 0 and 1 or the result is `#NUM!`. |
 | `EXPONDIST(x,lambda,cumulative)` | `EXPON.DIST` with rate lambda and a required density/CDF flag. |
 | `GAMMADIST(x,alpha,beta,cumulative)`, `GAMMAINV(p,alpha,beta)` | `GAMMA.DIST` and `GAMMA.INV` with shape alpha and scale beta. Only the forward call takes a density/CDF flag. |
 | `HYPGEOMDIST(sample_s,number_sample,pop_s,number_pop)` | Four arguments only. `HYPGEOM.DIST` with cumulative fixed to FALSE (mass). |
@@ -408,9 +408,9 @@ The implementation does not require those functions to exist on this branch.
 | `TDIST(x,df,tails)` | Negative x gives `#NUM!`. One tail means `T.DIST.RT`, two means `T.DIST.2T`. |
 | `TINV(p,df)` | `T.INV.2T`, with `0 < p <= 1` and nonnegative result. `T.INV` uses a different tail. |
 | `CONFIDENCE(alpha,sd,size)` | `CONFIDENCE.NORM`, the normal interval half-width using population SD. |
-| `CHITEST(actual,expected)`, `FTEST(a,b)` | `CHISQ.TEST` uses rectangular dimensions for degrees of freedom. `F.TEST` compares sample variances with a two-sided probability. |
+| `CHITEST(actual,expected)`, `FTEST(a,b)` | `CHISQ.TEST` uses rectangular dimensions for degrees of freedom. Matching ranges with no numeric pairs give `#DIV/0!`. `F.TEST` compares sample variances with a two-sided probability. |
 | `TTEST(a,b,tails,type)` | `T.TEST` with one or two tails. Types 1, 2 and 3 select paired, pooled and Welch tests respectively. |
-| `ZTEST(array,x,[sigma])` | `Z.TEST` gives a one-sided upper-tail probability and defaults to sample SD. |
+| `ZTEST(array,x,[sigma])` | `Z.TEST` gives a one-sided upper-tail probability. Explicit sigma ≤ 0 gives `#NUM!`. Omitting sigma uses sample SD, so a singleton or zero sample variance gives `#DIV/0!`. An empty sample gives `#N/A`. |
 | `COVAR(a,b)` | `COVARIANCE.P` divides by the number of numeric pairs. |
 | `MODE(values...)` | `MODE.SNGL` returns the first tied mode or `#N/A` without repeats. |
 | `PERCENTILE(array,k)`, `QUARTILE(array,quart)` | `PERCENTILE.INC` and `QUARTILE.INC` interpolate with both endpoints included. |
@@ -426,11 +426,19 @@ For nonzero numbers, zero significance gives zero for `CEILING` and
 `#NUM!`. For −3 and +2, ceiling gives −2 and floor gives −4. For −3 and
 −2, ceiling gives −4 and floor gives −2.
 
-Counts and worksheet degrees of freedom truncate toward zero. Array
+Negative counts and negative `QUARTILE` indices give `#NUM!` before
+truncation, including fractions between −1 and 0. Nonnegative counts,
+quartile indices and worksheet degrees of freedom truncate toward zero. Array
 statistics use the evaluator's numeric reference filtering. Paired operations
 materialize both rectangles under the existing array limits to retain blank
 positions. The incomplete beta and gamma routines have a 4,096-step limit.
-Inverse searches bisect ordered positive floats in at most 63 steps.
+`BINOMDIST` and `CRITBINOM` use incomplete beta for the CDF when either
+power at the cutoff falls below 1e-290, even for 53 or fewer trials. This
+preserves subnormal probabilities when a power alone would underflow.
+Student t and F right tails use log ratios and evaluate the leading
+incomplete beta term in log space when the correction is below machine
+precision. `TINV` and `FINV` use the same tails across the full finite
+positive range. Inverse searches bisect ordered floats in at most 63 steps.
 Nonconvergence and nonfinite results give `#NUM!`. After X14–X20 merge,
 consolidate shared numerical kernels and sample handling with their owners
 while preserving these signature and tail checks.
@@ -674,7 +682,8 @@ formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
 coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+`tests/formula_recalc.rs`, `tests/safety.rs`, `tests/x27_legacy_compat.rs`)
+and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The X27 tests exercise all 40 legacy names. Round-trip tests assert
