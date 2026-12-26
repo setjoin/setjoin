@@ -29,6 +29,7 @@ pub mod ews_sync_hierarchy;
 pub mod input;
 pub mod mapi_freebusy;
 pub mod mapi_http;
+pub mod mapi_ics_sync_state;
 pub mod mapi_notification;
 pub mod mapi_nspi;
 pub mod mapi_rop;
