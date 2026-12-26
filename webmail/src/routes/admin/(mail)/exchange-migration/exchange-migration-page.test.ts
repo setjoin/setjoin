@@ -139,12 +139,15 @@ describe('Exchange migration admin page', () => {
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Exchange 迁移');
 		expect(tab('迁移批次')).toHaveAttribute('aria-selected', 'true');
+		expect(screen.getByRole('heading', { name: 'Migration batches' }).closest('[lang]')).toHaveAttribute('lang', 'en');
+		expect(screen.getByRole('alert')).toHaveAttribute('lang', 'zh');
 		expect(screen.getByRole('alert')).toHaveTextContent('此处无法查看批次状态或执行批次操作。');
 		expect(screen.getByText('日历可见性')).toBeInTheDocument();
 		setLocale('de');
 		await tick();
 		expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Exchange-Migration');
 		expect(tab('Migrationsbatches')).toHaveAttribute('aria-selected', 'true');
+		expect(screen.getByRole('alert')).toHaveAttribute('lang', 'de');
 		expect(screen.getByRole('alert')).toHaveTextContent('Batchstatus und Aktionen sind hier nicht verfügbar.');
 		expect(request).toHaveBeenCalledTimes(2);
 	});

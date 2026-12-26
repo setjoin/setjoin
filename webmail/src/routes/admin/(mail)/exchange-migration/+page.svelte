@@ -18,25 +18,26 @@
 
 	const copy = {
 		en: {
-			title: 'Exchange migration', readiness: 'Readiness', connector: 'Send connector', batches: 'Migration batches',
+			readiness: 'Readiness', connector: 'Send connector', batches: 'Migration batches',
 			drafts: 'Version rules are drafts only. They are discarded when you leave this page.',
 			defaults: 'Live connector settings are unavailable. The form shows read-only defaults.',
 			unavailable: 'Batch status and actions are unavailable here.'
 		},
 		zh: {
-			title: 'Exchange 迁移', readiness: '就绪评估', connector: '发送连接器', batches: '迁移批次',
+			readiness: '就绪评估', connector: '发送连接器', batches: '迁移批次',
 			drafts: '版本规则仅为草稿，离开此页面后将丢弃。',
 			defaults: '无法获取当前连接器设置。表单仅显示只读的默认值。',
 			unavailable: '此处无法查看批次状态或执行批次操作。'
 		},
 		de: {
-			title: 'Exchange-Migration', readiness: 'Bereitschaft', connector: 'Sendeconnector', batches: 'Migrationsbatches',
+			readiness: 'Bereitschaft', connector: 'Sendeconnector', batches: 'Migrationsbatches',
 			drafts: 'Versionsregeln sind Entwürfe. Beim Verlassen dieser Seite werden sie verworfen.',
 			defaults: 'Die aktuellen Connectoreinstellungen sind nicht verfügbar. Das Formular zeigt schreibgeschützte Standardwerte.',
 			unavailable: 'Batchstatus und Aktionen sind hier nicht verfügbar.'
 		}
 	};
 	const labels = $derived(copy[$locale]);
+	const title = $derived(t('shell.page.admin_exchange_migration'));
 	const uid = $props.id();
 	const sections = ['readiness', 'connector', 'batches'] as const;
 	type Section = typeof sections[number];
@@ -111,10 +112,8 @@
 	}
 </script>
 
-<svelte:head><title>{labels.title} · Setjoin</title></svelte:head>
-
 <div class="migration">
-	<h1>{labels.title}</h1>
+	<h1>{title}</h1>
 	{#if $authInitializing || ($authenticated && !$sessionResolved) || view.status === 'loading'}
 		<ListSkeleton rows={3} label={t('loading.admin')} />
 	{:else if view.status === 'denied'}
@@ -124,7 +123,7 @@
 	{:else if view.status === 'service-unavailable'}
 		<AdminUnavailableState kind="service-unavailable" error={view.error} onRetry={retry} />
 	{:else if view.status === 'ready' && scope}
-		<div class="tabs" role="tablist" aria-label={labels.title}>
+		<div class="tabs" role="tablist" aria-label={title}>
 			{#each tabs as tab, index (tab)}
 				<button type="button" role="tab" bind:this={buttons[index]}
 					id="{uid}-{tab}" aria-controls="{uid}-{tab}-panel"
@@ -155,7 +154,7 @@
 					<div lang="en"><SendConnectorEditor readOnly onsave={rejectSave} /></div>
 				</div>
 				<div role="tabpanel" id="{uid}-batches-panel" aria-labelledby="{uid}-batches" hidden={active !== 'batches'}>
-					<MigrationBatchConsole batches={[]} readOnly error={labels.unavailable} />
+					<div lang="en"><MigrationBatchConsole batches={[]} readOnly error={labels.unavailable} /></div>
 					<a href="/admin/migration">{t('admin.migration.subtitle')}</a>
 				</div>
 			{/if}

@@ -1,6 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { Badge, Button, Radio, Select, Textarea } from '$lib/components/ui';
 	import type { DriveBranch, DriveVersion } from '$lib/drive/api';
 	import { locale, type Locale } from '$lib/i18n';
@@ -185,8 +186,11 @@
 			this.picks = conflicts.map(({ id }) => ({ id, text: '' }));
 		}
 	}
-	// Keep responses and manual text scoped to the exact comparison they came from.
-	const draft = $derived(valid && preview && canWrite && onMerge ? new Draft(preview.conflicts) : null);
+	// Polls can replace both the preview and callback without changing the comparison.
+	const draftKey = $derived(valid && preview && canWrite && onMerge
+		? JSON.stringify([preview.branchId, preview.baseVersionId, preview.oursVersionId, preview.theirsVersionId, preview.conflicts])
+		: null);
+	const draft = $derived(draftKey ? untrack(() => new Draft(preview!.conflicts)) : null);
 	const locked = $derived(draft?.status === 'saving' || draft?.status === 'saved');
 	const resolutions = $derived(draft?.picks.flatMap<Resolution>(({ id, choice, text }) => {
 		if (!choice) return [];
@@ -448,13 +452,14 @@
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		.choices :global(label), section :global(select) {
+		.choices :global(label), section :global(select), section :global(.sj-btn) {
 			min-height: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: active) {
 		.dot {
+			forced-color-adjust: none;
 			border-color: CanvasText;
 			background: CanvasText;
 		}

@@ -44,7 +44,6 @@ afterEach(() => {
 
 describe('Outlook import batches', () => {
 	it.each([
-		['pending', 'Pending', 'Start import'],
 		['staged', 'Pending', 'Start import'],
 		['running', 'Running', 'Continue import']
 	])('runs a %s batch with its batch revision', async (status, label, action) => {

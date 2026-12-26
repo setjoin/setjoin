@@ -45,7 +45,7 @@
 	let request = $state.raw<OutlookImportRequest>();
 	let phase = $state<'idle' | 'sending' | 'failed' | 'sent'>('idle');
 	const locked = $derived(phase !== 'idle');
-	const active = $derived(['pending', 'staged', 'running', 'paused'].includes(batch.status));
+	const active = $derived(['staged', 'running', 'paused'].includes(batch.status));
 	const canRun = $derived(active && batch.pendingCount > 0 && validRevision(batch.revision));
 	const conflicts = $derived(active && batch.conflictCount > 0
 		? items.filter(item => item.state === 'conflict_diff') : []);
@@ -67,8 +67,7 @@
 
 	const status = $derived.by(() => {
 		switch (batch.status) {
-			case 'staged':
-			case 'pending': return msg('Pending', '等待导入', 'Ausstehend');
+			case 'staged': return msg('Pending', '等待导入', 'Ausstehend');
 			case 'running': return msg('Running', '导入中', 'Läuft');
 			case 'paused': return msg('Paused', '已暂停', 'Pausiert');
 			case 'completed': return msg('Completed', '已完成', 'Abgeschlossen');
@@ -307,16 +306,21 @@
 		}
 	}
 
-	@media (max-width: 30rem) {
+	@media (pointer: coarse), (max-width: 767px) {
+		.actions :global(.sj-btn), section :global(select) {
+			min-height: var(--touch-target-min);
+		}
 		.actions :global(.sj-btn) {
 			height: auto;
-			min-height: calc(var(--control-height-lg) + var(--space-1));
 			white-space: normal;
 		}
 	}
 
 	@media (forced-colors: active) {
 		section { border-color: ButtonBorder; }
-		.status::before { background: CanvasText; }
+		.status::before {
+			forced-color-adjust: none;
+			background: CanvasText;
+		}
 	}
 </style>

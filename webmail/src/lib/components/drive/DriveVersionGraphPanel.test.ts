@@ -152,6 +152,34 @@ describe('DriveVersionGraphPanel', () => {
 		expect(mergeButton()).toBeDisabled();
 	});
 
+	it('keeps manual edits and merge status when polling replaces an equivalent preview and callback', async () => {
+		const pending = Promise.withResolvers<void>();
+		const onMerge = vi.fn(() => pending.promise);
+		const preview = { ...refs, conflicts: [conflicts[0]] };
+		const { rerender } = render(DriveVersionGraphPanel, {
+			...props, canWrite: true, onMerge: vi.fn(), mergePreviews: [preview],
+		});
+		await fireEvent.click(choice('Heading', 'Manual'));
+		await fireEvent.input(screen.getByRole('textbox'), { target: { value: 'Combined' } });
+		await rerender({ mergePreviews: [structuredClone(preview)], onMerge });
+		expect(screen.getByRole('textbox')).toHaveValue('Combined');
+		await fireEvent.click(mergeButton());
+		expect(onMerge).toHaveBeenCalledWith({ ...refs, resolutions: [{ id: 'a', choice: 'manual', text: 'Combined' }] });
+
+		await rerender({ mergePreviews: [structuredClone(preview)], onMerge: vi.fn() });
+		expect(screen.getByRole('status')).toHaveTextContent('Merging…');
+		expect(mergeButton()).toBeDisabled();
+		pending.resolve();
+		await screen.findByText('Merge complete.');
+		await rerender({ mergePreviews: [structuredClone(preview)] });
+		expect(screen.getByRole('status')).toHaveTextContent('Merge complete.');
+		expect(mergeButton()).toBeDisabled();
+
+		await rerender({ mergePreviews: [{ ...refs, conflicts: [{ ...conflicts[0], theirs: 'Revised' }] }] });
+		expect(screen.queryByRole('textbox')).toBeNull();
+		expect(screen.getByRole('status')).toHaveTextContent('Unresolved conflicts · 1');
+	});
+
 	it('preserves choices for a retry and excludes discarded manual text from the request', async () => {
 		const onMerge = vi.fn().mockRejectedValueOnce(new Error('internal detail')).mockResolvedValueOnce(undefined);
 		render(DriveVersionGraphPanel, {
