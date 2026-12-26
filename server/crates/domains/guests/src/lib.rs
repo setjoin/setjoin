@@ -1,6 +1,7 @@
 //! Guests (F11): verified actors and canonical reducer authority.
 #![forbid(unsafe_code)]
 
+pub mod guest_invite_expiry_guard;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 
