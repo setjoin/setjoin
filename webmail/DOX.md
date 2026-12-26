@@ -709,6 +709,20 @@ SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
 byte verification, UI and device wiring, and isolated Outlook Classic comparison
 remain pending. This helper performs no mail changes, downloads or PST moves.
 
+### Mail governance review (#983)
+
+The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
+separate visible, archived, trashed and recoverable mail from policy expiry.
+An active hold overrides expiry. Incomplete evidence preserves originals.
+Dates include both UTC boundary days. Export review requires a distinct
+authorized approver, an active case, the approved scope and ordered items,
+and permission and audit evidence for each item. The restricted review receipt
+records redactions and withheld exemptions. Logs contain only counts or refusal
+codes. Recheck the receipt against fresh evidence after permission or case changes.
+
+This model performs no deletion or export. Live server evidence, admin UI and
+device integration, and isolated Outlook Classic comparison remain unverified.
+
 ---
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
