@@ -52,6 +52,26 @@ grant limits the mailbox data types. Pending Agent Access requests wake
 only the primary mailbox owner. Saturating the priority control queue
 forces a restart. Ordinary wakeups coalesce separately.
 
+### Notes controls and downloads (E04, V018)
+
+[Notes delivery](src/sync_hub/notes.rs) shares this hub and its lazy listener
+with Notes HTTP downloads. Only revocation frames accept `notes`. Attach,
+detach and ordinary wakeup scopes remain mailbox, space and channel.
+Non-guest registrations take a worker snapshot before processing traffic.
+The connection ID fences asynchronous results. The user's membership
+versions take precedence over journal order for known grants, including
+role changes that retain access. A new membership uses a different scope.
+Reconcile current authority and the targeted journal on resync. A crossed
+pruning floor, missing interval or unavailable snapshot forces restart.
+
+Downloads register by user and observed membership version independently
+of WS/SSE. Hold the registration through the final body poll and recheck
+authority after registering. Cancel older matching transfers on committed
+controls and cancel outstanding transfers on listener loss or shutdown.
+The registry admits up to 2,048 concurrent transfers. Exercise the hub
+unit tests and the [live sync suite](../../../bins/setjoind/tests/sync_wakeup_hub.rs)
+for replay, guest exclusion and independent HTTP cancellation.
+
 The table ownership manifest records read-only use of chat channel
 membership for guest presence, sender and recipient S/MIME certificates,
 and the revocation registries. Private key reads always filter by the

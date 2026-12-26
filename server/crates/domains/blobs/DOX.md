@@ -182,3 +182,14 @@ or failed delete defers that key for retry. While the lease and time budget
 permit, cleanup continues with other keys and orphaned extracted text before
 reporting the deferred count to the supervisor. Cancellation stops new work.
 See `bins/setjoind/tests/blob_mark_and_sweep_gc.rs` and `tests/garbage_collection.rs`.
+
+## Notes attachment transfer (V018, #1037)
+
+[Notes](../notes/DOX.md) supplies a measured private spool to
+`publish_spool`. The staged object follows F16 accounting, retention and
+promotion. Preserve staging on unknown accounting or pending recovery.
+A committed `notes_page_attachments.blob_sha256` is an independent GC root.
+Membership loss never removes that reference. The adapter obtains a fresh
+canonical size and uses `serve_live_ranges` without the small-object cache.
+Its cancellation token interrupts each pending frame, including a lazy
+multipart part open. Dropping the response releases the registration.

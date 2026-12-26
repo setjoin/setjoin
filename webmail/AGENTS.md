@@ -37,6 +37,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte), [mail sensitivity](DOX.md#mail-sensitivity), [protected mail](DOX.md#protected-and-encrypted-mail-1022), [sent copy](src/lib/mail/sentCopy.svelte.ts), [organization templates](DOX.md#organization-templates) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — initial address book selection, contact editing, merge and deletion receipts
+  - [Notes sharing](DOX.md#notes-sharing) covers capability gating, ephemeral editor state, independent attachments and live revocation.
   - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — scope filters, editor guards, confirmed reads, exact receipts and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)

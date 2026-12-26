@@ -79,6 +79,26 @@ def extract_functions(cleaned: str):
 
 checked = 0
 problems = []
+# Membership cascades also fire this worker-owned trigger. A second call from
+# an ordinary reducer would journal a duplicate transition.
+membership = reducers_dir / "notes_membership_revoked.sql"
+if membership.exists() or (reducers_dir / "notes_member_set.sql").exists():
+    schema = reducers_dir.parent / "dbschema" / "V018__notes_shared_members_attachments.sql"
+    migration = strip_comments(schema.read_text()) if schema.exists() else ""
+    trigger = strip_comments(membership.read_text()) if membership.exists() else ""
+    if len(re.findall(
+        r"CREATE\s+TRIGGER\s+\w+\s+AFTER\s+UPDATE\s+OR\s+DELETE\s+ON\s+public\.notes_notebook_members"
+        r"\s+FOR\s+EACH\s+ROW\s+EXECUTE\s+FUNCTION\s+public\.notes_membership_revoked\(\)",
+        migration, re.I,
+    )) != 1:
+        problems.append("notes membership requires one UPDATE/DELETE revocation trigger")
+    if len(EMIT_RE.findall(trigger)) != 1 or not all(term in trigger for term in (
+        "SECURITY DEFINER", "NEW.grant_id = OLD.grant_id", "NEW.acl_version <= OLD.acl_version",
+        "'notes_member_revoked'", "'notes_role_changed'", "'notes_attachment_revoked'",
+    )):
+        problems.append("notes revocation trigger lacks a single protected, reason-bound emission")
+    if not re.search(r"ALTER FUNCTION public\.notes_membership_revoked\(\) OWNER TO setjoin_worker", migration):
+        problems.append("notes revocation trigger must be worker owned")
 
 for path in sorted(reducers_dir.glob("*.sql")):
     cleaned = strip_comments(path.read_text())
@@ -93,6 +113,9 @@ for path in sorted(reducers_dir.glob("*.sql")):
             )
         continue
     for func_name, body in funcs:
+        if re.search(r"\b(?:DELETE\s+FROM|UPDATE)\s+(?:public\.)?notes_notebook_members\b", body, re.I):
+            if EMIT_RE.search(body) or func_name not in {"notes_member_set", "notes_member_revoke", "notes_purge_user"}:
+                problems.append(f"{path.name}:{func_name}: unexpected membership writer or duplicate emission")
         hits = sorted({m.group(1).lower() for m in DELETE_RE.finditer(body)})
         if not hits:
             continue
@@ -174,6 +197,27 @@ SQL
     echo "self-test FAILED: uncovered function in multi-function file was not caught" >&2
     exit 1
   fi
+
+  mkdir -p "$tmp/notes/reducers" "$tmp/notes/dbschema"
+  notes="$tmp/notes/reducers"
+  migration="$tmp/notes/dbschema/V018__notes_shared_members_attachments.sql"
+  cp "$ROOT/sql/reducers/notes_membership_revoked.sql" "$ROOT/sql/reducers/notes_member_set.sql" "$notes/"
+  cp "$ROOT/sql/dbschema/V018__notes_shared_members_attachments.sql" "$migration"
+  run_check "$notes" ""
+  for defect in trigger duplicate reason generation; do
+    case "$defect" in
+      trigger) sed -i 's/AFTER UPDATE OR DELETE/AFTER DELETE/' "$migration" ;;
+      duplicate) sed -i '/UPDATE public.notes_notebook_members/i      PERFORM public.emit_scope_revoked(NULL, NULL, NULL);' "$notes/notes_member_set.sql" ;;
+      reason) sed -i 's/notes_role_changed/incorrect/' "$notes/notes_membership_revoked.sql" ;;
+      generation) sed -i 's/NEW.grant_id = OLD.grant_id/false/' "$notes/notes_membership_revoked.sql" ;;
+    esac
+    if run_check "$notes" "" >/dev/null 2>&1; then
+      echo "self-test FAILED: accepted Notes $defect defect" >&2
+      exit 1
+    fi
+    cp "$ROOT/sql/reducers/notes_membership_revoked.sql" "$ROOT/sql/reducers/notes_member_set.sql" "$notes/"
+    cp "$ROOT/sql/dbschema/V018__notes_shared_members_attachments.sql" "$migration"
+  done
 
   echo "scope-revocation-coverage guard self-test: PASS"
   exit 0

@@ -434,6 +434,9 @@ BEGIN
     END IF;
 
     RETURN EXISTS (
+        SELECT 1 FROM public.notes_page_attachments npa
+         WHERE npa.blob_sha256 = p_sha256
+    ) OR EXISTS (
         SELECT 1 FROM public.message_attachments ma
          WHERE ma.blob_sha256 = p_sha256
     ) OR EXISTS (
@@ -503,6 +506,8 @@ SECURITY DEFINER
 SET search_path = pg_catalog, public
 AS $$
     WITH live_shas(sha256) AS (
+        SELECT npa.blob_sha256 FROM public.notes_page_attachments npa
+        UNION
         SELECT ma.blob_sha256 FROM public.message_attachments ma
         UNION
         SELECT ar.blob_sha256 FROM public.retired_approval_records ar
@@ -597,6 +602,9 @@ BEGIN
         RETURN v_sources;
     END IF;
 
+    IF EXISTS (SELECT 1 FROM public.notes_page_attachments npa WHERE npa.blob_sha256 = p_sha256) THEN
+        v_sources := array_append(v_sources, 'notes_page_attachments.blob_sha256');
+    END IF;
     IF EXISTS (SELECT 1 FROM public.message_attachments ma WHERE ma.blob_sha256 = p_sha256) THEN
         v_sources := array_append(v_sources, 'message_attachments.blob_sha256');
     END IF;

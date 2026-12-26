@@ -14,6 +14,7 @@ pub mod ink;
 pub mod onenote_import;
 #[cfg(test)]
 mod proptest_test;
+pub mod sharing;
 pub mod sql;
 #[cfg(test)]
 mod tests;
@@ -39,7 +40,7 @@ use std::time::{Duration, Instant};
 
 pub const FEATURE_KEY: &str = "feature.notes";
 /// Closed audit action catalogue mirrored by `notes_audit_actions()`.
-pub const AUDIT_ACTIONS: [&str; 14] = [
+pub const AUDIT_ACTIONS: [&str; 22] = [
     "notebook.create",
     "notebook.rename",
     "notebook.delete",
@@ -54,9 +55,17 @@ pub const AUDIT_ACTIONS: [&str; 14] = [
     "page.delete",
     "page.mail_ref_attach",
     "page.mail_ref_detach",
+    "notebook.shared_create",
+    "member.set",
+    "member.revoke",
+    "page.share_copy",
+    "page.create_attached",
+    "attachment.add",
+    "attachment.remove",
+    "attachment.download",
 ];
 /// Closed idempotency receipt operation kinds mirrored by the receipt CHECK.
-pub const OPERATION_KINDS: [&str; 15] = [
+pub const OPERATION_KINDS: [&str; 22] = [
     "notebook_create",
     "notebook_rename",
     "notebook_delete",
@@ -72,9 +81,16 @@ pub const OPERATION_KINDS: [&str; 15] = [
     "quick_page_from_mail",
     "page_mail_ref_attach",
     "page_mail_ref_detach",
+    "shared_notebook_create",
+    "member_set",
+    "member_revoke",
+    "page_share_copy",
+    "page_create_attached",
+    "attachment_add",
+    "attachment_remove",
 ];
 /// Closed receipt outcome vocabulary mirrored by the receipt CHECK.
-pub const RECEIPT_OUTCOMES: [&str; 11] = [
+pub const RECEIPT_OUTCOMES: [&str; 14] = [
     "created",
     "renamed",
     "deleted",
@@ -86,6 +102,9 @@ pub const RECEIPT_OUTCOMES: [&str; 11] = [
     "existing",
     "attached",
     "detached",
+    "granted",
+    "changed",
+    "revoked",
 ];
 
 fn invalid() -> StatementFailure {

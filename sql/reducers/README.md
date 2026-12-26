@@ -58,7 +58,7 @@ with live organization-wide `system.upgrade`. The server supplies the actor.
 V012 embeds the `notes_*.sql` reducers below and adds canonical v1 Notes tables
 with FORCE RLS. All writes require `p_user_id` matching the transaction GUC,
 check the explicit fail-closed `notes` entitlement plus `feature.notes`, and
-commit data, state bump, `notes_audit_write` audit row and `pg_notify('notes_changed', ...)`
+commit data, state bump, `notes_audit_write` audit row and `app_notify` on the affected Notes channels
 together. Read helpers are `SECURITY INVOKER` and filter by owner/role; BZ334 is
 the uniform no-oracle notFound.
 
@@ -76,6 +76,22 @@ the uniform no-oracle notFound.
 | `notes_audit_write` | notes_audit_write.sql | Worker-owned SECURITY DEFINER append-only audit writer (actor GUC check, closed actions, no content) | actor, notebook/target/request/operation, action/outcome/IP | inserts `notes_audit_log` |
 | `notes_purge_user` | notes_purge_user.sql | Worker-only account purge before user deletion; retains append-only audit log | user | deletes notes rows/receipts |
 | `notes_prune_operation_receipts` | notes_prune_operation_receipts.sql | Bounded worker-only receipt retention sweep (`notes_operation_receipts_retain_days`, default 30) | batch size | deletes old receipts |
+
+### Notes sharing (E04 / V018)
+
+The V018 source markers identify the canonical signature of each function.
+Public mutations bind the actor GUC, operation UUID, digest and request
+metadata. Worker-owned definers pin their search path. Provisioning keeps
+internal helpers inaccessible to the app role.
+
+| Entry points | Inputs and authority | Effects |
+|---|---|---|
+| `notes_shared_notebook_create`, `notes_members_list`, `notes_member_set`, `notes_member_revoke` | Owner, notebook, visible member, role, download decision, expected ACL | Shared standard notebooks only. Writes record receipts and audit. The membership trigger is the sole revocation emitter. |
+| `notes_page_save`, `notes_authorized_replay` | Owner or authorized editor, live target and closed operation selectors | Private `notes_receipt_replay` checks physical rows and current grant. Saved content and conflicts notify owner and actor. |
+| `notes_page_create_attached`, `notes_attachment_add`, `notes_attachment_remove`, `notes_page_share_copy` | Section or page, verified uploads or selected locked IDs, revisions and explicit copy confirmation | Private `notes_publish` and `notes_lock_blobs` commit page, references, version, audit, receipt and notifications together. |
+| `notes_attachments_list`, `notes_attachment_resolve` | Actor, page, independent file permission and current generation for a download | Safe list or internal descriptor. Only the final `notes_attachment_download` check audits authorization. |
+| `notes_author_projection`, `notes_permissions`, `notes_attachment_access` | Authenticated actor, notebook and referenced identity when applicable | Directory-safe attribution and caller-specific rights. |
+| `notes_sync_snapshot` | Worker only, connection user | Journal bounds and current membership versions without content or grant IDs. |
 
 ### Account provisioning (identity lifecycle)
 

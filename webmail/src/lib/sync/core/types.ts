@@ -27,14 +27,22 @@ export interface SyncWakeup {
 	readonly reason?: string;
 }
 
-export interface ScopeRevokedEvent {
+export type RevocationScopeKind = ScopeKind | 'notes';
+
+export type ScopeRevokedEvent = {
+	readonly scopeKind: 'notes';
+	readonly scopeId: string;
+	readonly aclVersion: string;
+	readonly subtreeAnchorId?: never;
+	readonly reason: 'notes_member_revoked' | 'notes_role_changed' | 'notes_attachment_revoked';
+} | {
 	readonly scopeKind: ScopeKind;
 	readonly scopeId: string;
 	/** Optional Drive subtree anchor node id; when set, the space stays attached
 	 *  and runs server-authoritative `fullVisibilityReconcile()` (ARCH-020). */
 	readonly subtreeAnchorId?: string;
 	readonly reason?: string;
-}
+};
 
 export interface OfflineWipeEvent {
 	readonly appKey?: NativeDbAppKey;

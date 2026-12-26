@@ -1,0 +1,127 @@
+-- E04 / V018. The role matrix separately exercises direct application DML.
+BEGIN;
+SELECT plan(36);
+SELECT mk_account('notesShareA') AS ma, mk_account('notesShareB') AS mb \gset
+SELECT user_id AS ua FROM mailboxes WHERE id = :ma \gset
+SELECT user_id AS ub FROM mailboxes WHERE id = :mb \gset
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+UPDATE users SET display_name = 'Author A' WHERE id = :ua;
+INSERT INTO user_app_entitlements(user_id, app, enabled) VALUES (:ua,'notes',true), (:ub,'notes',true)
+  ON CONFLICT (user_id,app) DO UPDATE SET enabled = true;
+SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
+
+SELECT is((SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace
+  AND relname IN ('notes_notebook_members','notes_page_attachments') AND relrowsecurity AND relforcerowsecurity),
+  2::bigint, 'both new tables force RLS');
+SELECT ok(NOT has_column_privilege('setjoin_app','notes_notebook_members','grant_id','SELECT')
+  AND NOT has_column_privilege('setjoin_app','notes_page_attachments','blob_sha256','SELECT'),
+  'membership generations and storage digests have no direct app grant');
+SELECT ok(NOT has_function_privilege('setjoin_app','notes_receipt_replay(bigint,uuid,text,text)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','notes_account_active_internal(bigint)','EXECUTE')
+  AND NOT has_function_privilege('setjoin_app','notes_publish(bigint,text,uuid,uuid,jsonb,jsonb,uuid[],bigint,bigint,uuid,text,text,inet)','EXECUTE'),
+  'no direct app replay, eligibility probe or publication primitive');
+SELECT ok((SELECT prosecdef AND proowner = 'setjoin_worker'::regrole
+  AND proconfig = ARRAY['search_path=pg_catalog, public'] FROM pg_proc
+  WHERE oid = 'notes_membership_revoked()'::regprocedure), 'worker executes the cascade trigger');
+
+SELECT notes_shared_notebook_create(:ua,'Shared',gen_random_uuid(),repeat('a',64))->>'id' AS nb \gset
+SELECT notes_section_create(:ua,:'nb','Section',gen_random_uuid(),repeat('b',64),NULL,NULL)->>'id' AS sec \gset
+SELECT notes_page_create(:ua,:'sec','Needle','{"type":"doc","content":[]}',NULL,NULL,NULL,
+  gen_random_uuid(),repeat('c',64),NULL,NULL)->>'id' AS pg \gset
+SELECT notes_member_set(:ua,:'nb',:ub,'viewer',false,0,gen_random_uuid(),repeat('d',64))->>'memberScopeId' AS sc \gset
+SELECT is(notes_member_set(:ua,:'nb',:ub,'viewer',false,1,gen_random_uuid(),repeat('d',64))->>'aclVersion',
+  '1','no-op keeps ACL version');
+SELECT is((SELECT count(*) FROM scope_revocations WHERE scope_kind = 'notes' AND scope_id = :sc),
+  0::bigint,'insertion and no-op emit nothing');
+SELECT throws_ok(format($q$SELECT notes_member_revoke(%s,%L,%s,0,gen_random_uuid(),repeat('a',64))$q$,
+  :ua,:'nb',:ub),'BZ344',NULL,'stale DELETE fails');
+SELECT set_config('app.current_user_id', :ub::text, true), set_config('app.current_mailbox_id', :mb::text, true);
+SELECT is(notes_page_get(:ub,:'pg')->>'role','viewer','viewer can read');
+SELECT is(notes_search(:ub,'Needle')->'items'->0->>'memberScopeId',:'sc','search carries scope');
+SELECT is(notes_page_get(:ub,:'pg')->'createdBy'->>'displayName','Author A','visible author label');
+SELECT is(notes_author_projection(:ub,:'nb',:ub),NULL::jsonb,'membership alone cannot project an author');
+UPDATE mailboxes SET hidden_from_gal = true WHERE id = :ma;
+SELECT is(notes_author_projection(:ub,:'nb',:ua),NULL::jsonb,'hidden author is unavailable');
+UPDATE mailboxes SET hidden_from_gal = false WHERE id = :ma;
+SELECT throws_ok(format('SELECT notes_attachments_list(%s,%L)',:ub,:'pg'),'BZ334',NULL,'independent attachment grant');
+SELECT gen_random_uuid() AS op \gset
+SELECT format($q$SELECT notes_page_save(%s,%L,1,'Needle revised','{"type":"doc","content":[]}',
+  ARRAY[]::text[],NULL,%L,repeat('a',64),NULL,NULL)$q$,:ub,:'pg',:'op') AS save_sql \gset
+SELECT throws_ok(:'save_sql','BZ334',NULL,'viewer cannot save');
+
+SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
+SELECT notes_member_set(:ua,:'nb',:ub,'editor',true,1,gen_random_uuid(),repeat('e',64));
+SELECT is((SELECT count(*) FROM scope_revocations WHERE scope_kind = 'notes' AND scope_id = :sc
+  AND reason = 'notes_role_changed' AND notes_acl_version = 2),1::bigint,'one role change');
+SELECT set_config('app.current_user_id', :ub::text, true), set_config('app.current_mailbox_id', :mb::text, true);
+SELECT lives_ok(:'save_sql','editor saves');
+SELECT lives_ok(:'save_sql','same generation replay');
+SELECT notes_page_save(:ub,:'pg',2,'Needle revised','{"type":"doc","content":[]}',ARRAY[]::text[],
+  NULL,gen_random_uuid(),repeat('2',64),NULL,NULL);
+SELECT notes_page_save(:ub,:'pg',1,'Conflict','{"type":"doc","content":[]}',ARRAY[]::text[],
+  NULL,gen_random_uuid(),repeat('3',64),NULL,NULL)->>'conflictCopyId' AS cc \gset
+SELECT ok((SELECT owner_user_id = :ua AND created_by_user_id = :ub FROM notes_pages WHERE id = :'cc'),
+  'conflict page belongs to notebook owner and credits editor');
+SELECT is((SELECT count(*) FROM notes_operation_receipts r JOIN notes_notebook_members m
+  ON m.grant_id = r.actor_grant_id WHERE m.scope_id = :sc AND r.operation_kind = 'page_save'),
+  3::bigint,'saved, unchanged and conflict receipts carry the grant');
+
+SELECT repeat('e',64) AS sha \gset
+INSERT INTO blobs(sha256,minio_ref,size_bytes) VALUES (:'sha','notes/test',7);
+INSERT INTO blob_user_charges(user_id,blob_sha256,size_bytes) VALUES (:ub,:'sha',7);
+SELECT jsonb_build_array(jsonb_build_object('filename','a.txt','contentType','text/plain',
+  'sizeBytes',7,'sha256',:'sha'))::text AS files \gset
+SELECT notes_attachment_add(:ub,:'pg',2,:'files',gen_random_uuid(),repeat('a',64))->'attachmentIds'->>0 AS att \gset
+SELECT notes_attachments_list(:ub,:'pg')->'attachments'->0->>'generation' AS generation \gset
+SELECT ok(blob_has_live_reference(:'sha') AND 'notes_page_attachments.blob_sha256' = ANY(blob_gc_live_sources(:'sha'))
+  AND EXISTS (SELECT 1 FROM blob_live_catalog() WHERE sha256 = :'sha'), 'GC and backup see the attachment');
+SELECT is(notes_attachment_resolve(:ub,:'pg',:'att',:'generation')->>'sizeBytes','7','current grant resolves');
+SELECT notes_attachment_download(:ub,:'pg',:'att',:'generation') IS NOT NULL AS authorized \gset
+SELECT is((SELECT count(*) FROM notes_audit_log WHERE actor_user_id = :ub AND target_id = :'att'
+  AND action = 'attachment.download'),1::bigint,'only the final download check audits authorization');
+SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
+SELECT notes_shared_notebook_create(:ua,'Destination',gen_random_uuid(),repeat('f',64))->>'id' AS dest \gset
+SELECT notes_section_create(:ua,:'dest','Copy',gen_random_uuid(),repeat('f',64),NULL,NULL)->>'id' AS dst \gset
+SELECT throws_ok(format($q$SELECT notes_page_share_copy(%s,%L,%L,3,0,false,ARRAY[%L::uuid],
+  gen_random_uuid(),repeat('e',64))$q$,:ua,:'pg',:'dst',:'att'),'BZ335',NULL,'confirmation required');
+SELECT notes_page_share_copy(:ua,:'pg',:'dst',3,0,true,ARRAY[:'att'::uuid],gen_random_uuid(),repeat('b',64))
+  ->>'pageId' AS copy \gset
+SELECT ok((SELECT p.copied_from_page_id IS NULL AND a.uploaded_by_user_id IS NULL AND a.id <> :'att'
+  FROM notes_pages p JOIN notes_page_attachments a ON a.page_id = p.id WHERE p.id = :'copy'),
+  'owner copies an editor upload without disclosing provenance');
+UPDATE blob_gc_state SET gc_state = 'purging', purging_at = now(), reclaim_eligible_at = now() WHERE blob_sha256 = :'sha';
+SELECT throws_ok(format($q$SELECT notes_page_share_copy(%s,%L,%L,3,0,true,ARRAY[%L::uuid],
+  gen_random_uuid(),repeat('e',64))$q$,:ua,:'pg',:'dst',:'att'),'BZ345',NULL,'purging blocks copy');
+SELECT throws_ok(format($q$SELECT notes_page_create_attached(%s,%L,'{"title":"Shell","content":{"type":"doc","content":[]}}',
+  %L,gen_random_uuid(),repeat('b',64))$q$,:ua,:'dst',:'files'),'BZ345',NULL,'failed upload aborts page creation');
+SELECT is((SELECT count(*) FROM notes_pages WHERE section_id = :'dst'),1::bigint,'no shell or extra copy');
+UPDATE blob_gc_state SET gc_state = 'active', purging_at = NULL, reclaim_eligible_at = NULL WHERE blob_sha256 = :'sha';
+SELECT notes_member_revoke(:ua,:'nb',:ub,2,gen_random_uuid(),repeat('1',64));
+SELECT set_config('app.current_user_id', :ub::text, true), set_config('app.current_mailbox_id', :mb::text, true);
+SELECT throws_ok(:'save_sql','BZ334',NULL,'revocation overrides replay');
+SELECT ok(notes_page_get(:ub,:'pg') IS NULL AND notes_search(:ub,'Needle')->'items' = '[]'::jsonb,
+  'page and snippet disappear together');
+SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
+SELECT notes_member_set(:ua,:'nb',:ub,'editor',true,3,gen_random_uuid(),repeat('e',64))->>'memberScopeId' AS sc2 \gset
+SELECT isnt(:'sc2',:'sc','reinvitation receives new scope');
+SELECT set_config('app.current_user_id', :ub::text, true), set_config('app.current_mailbox_id', :mb::text, true);
+SELECT throws_ok(:'save_sql','BZ339',NULL,'old operation cannot be reinserted');
+SELECT throws_ok(format('SELECT notes_attachment_resolve(%s,%L,%L,%L)',:ub,:'pg',:'att',:'generation'),
+  'BZ334',NULL,'old download generation is invalid');
+SELECT notes_purge_user(:ub);
+SELECT ok((SELECT created_by_user_id IS NULL FROM notes_pages WHERE id = :'cc')
+  AND (SELECT uploaded_by_user_id IS NULL FROM notes_page_attachments WHERE id = :'att')
+  AND blob_has_live_reference(:'sha'),'editor purge clears attribution and retains references');
+SELECT is((SELECT count(*) FROM scope_revocations WHERE scope_kind = 'notes' AND scope_id = :sc2),
+  1::bigint,'purge emits exactly once');
+SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
+SELECT notes_shared_notebook_create(:ua,'Cascade',gen_random_uuid(),repeat('a',64))->>'id' AS doomed \gset
+SELECT notes_member_set(:ua,:'doomed',:ub,'editor',true,0,gen_random_uuid(),repeat('c',64))->>'memberScopeId' AS terminal \gset
+SELECT notes_member_set(:ua,:'doomed',:ub,'viewer',false,1,gen_random_uuid(),repeat('c',64));
+SELECT is((SELECT count(*) FROM scope_revocations WHERE scope_kind = 'notes' AND scope_id = :terminal
+  AND reason = 'notes_attachment_revoked'),1::bigint,'simultaneous downgrade prefers attachment invalidation');
+DELETE FROM notes_notebooks WHERE id = :'doomed' AND owner_user_id = :ua;
+SELECT is((SELECT array_agg(notes_acl_version ORDER BY id) FROM scope_revocations
+  WHERE scope_kind = 'notes' AND scope_id = :terminal),ARRAY[2,3]::bigint[],'cascade emits one terminal version');
+SELECT * FROM finish();
+ROLLBACK;

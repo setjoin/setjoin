@@ -620,6 +620,18 @@ BEGIN
     GRANT SELECT, INSERT ON TABLE public.notes_operation_receipts TO setjoin_app;
     GRANT SELECT, INSERT, DELETE ON TABLE public.notes_operation_receipts TO setjoin_worker;
   END IF;
+  IF to_regclass('public.notes_notebook_members') IS NOT NULL THEN
+    ALTER TABLE public.notes_notebook_members OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_page_attachments OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_notebook_members, public.notes_page_attachments FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.notes_notebook_members, public.notes_page_attachments TO setjoin_worker;
+    GRANT SELECT (scope_id, notebook_id, member_user_id, role, can_download_attachments, acl_version, created_at, updated_at)
+        ON TABLE public.notes_notebook_members TO setjoin_app;
+    GRANT SELECT (id, page_id, notebook_id, filename, content_type, size_bytes, created_at)
+        ON TABLE public.notes_page_attachments TO setjoin_app;
+    REVOKE ALL ON SEQUENCE public.notes_notebook_members_scope_id_seq FROM PUBLIC, setjoin_app;
+    GRANT USAGE, SELECT ON SEQUENCE public.notes_notebook_members_scope_id_seq TO setjoin_worker;
+  END IF;
   IF to_regclass('public.notes_audit_log') IS NOT NULL THEN
     ALTER TABLE public.notes_audit_log OWNER TO setjoin_owner;
     REVOKE ALL ON TABLE public.notes_audit_log FROM PUBLIC, setjoin_app, setjoin_worker;
@@ -656,6 +668,45 @@ BEGIN
         EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_sig);
       END IF;
     END LOOP;
+    IF to_regclass('public.notes_notebook_members') IS NOT NULL THEN
+      FOREACH v_sig IN ARRAY ARRAY[
+        'public.notes_attachment_access(bigint,uuid)',
+        'public.notes_author_projection(bigint,uuid,bigint)',
+        'public.notes_permissions(bigint,uuid)',
+        'public.notes_receipt_visible(bigint,uuid,uuid)',
+        'public.notes_authorized_replay(bigint,uuid,text,text,jsonb)',
+        'public.notes_shared_notebook_create(bigint,text,uuid,text,text,inet)',
+        'public.notes_members_list(bigint,uuid)',
+        'public.notes_member_set(bigint,uuid,bigint,text,boolean,bigint,uuid,text,text,inet)',
+        'public.notes_member_revoke(bigint,uuid,bigint,bigint,uuid,text,text,inet)',
+        'public.notes_attachments_list(bigint,uuid)',
+        'public.notes_attachment_resolve(bigint,uuid,uuid,text)',
+        'public.notes_attachment_download(bigint,uuid,uuid,text)',
+        'public.notes_page_create_attached(bigint,uuid,jsonb,jsonb,uuid,text,text,inet)',
+        'public.notes_attachment_add(bigint,uuid,bigint,jsonb,uuid,text,text,inet)',
+        'public.notes_attachment_remove(bigint,uuid,uuid,bigint,uuid,text,text,inet)',
+        'public.notes_page_share_copy(bigint,uuid,uuid,bigint,bigint,boolean,uuid[],uuid,text,text,inet)',
+        'public.notes_page_save(bigint,uuid,bigint,text,jsonb,text[],text,uuid,text,text,inet)'
+      ] LOOP
+        EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', v_sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_app, setjoin_worker', v_sig);
+      END LOOP;
+      FOREACH v_sig IN ARRAY ARRAY[
+        'public.notes_account_active_internal(bigint)',
+        'public.notes_receipt_replay(bigint,uuid,text,text)',
+        'public.notes_notify_edit(bigint,bigint,text)',
+        'public.emit_scope_revoked(public.notes_notebook_members,bigint,text)',
+        'public.notes_membership_revoked()',
+        'public.notes_sync_snapshot(bigint)',
+        'public.notes_lock_blobs(bigint,jsonb,boolean)',
+        'public.notes_publish(bigint,text,uuid,uuid,jsonb,jsonb,uuid[],bigint,bigint,uuid,text,text,inet)'
+      ] LOOP
+        EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);
+        EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, setjoin_app', v_sig);
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO setjoin_worker', v_sig);
+      END LOOP;
+    END IF;
     IF NOT v_had_create THEN
       REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
     END IF;

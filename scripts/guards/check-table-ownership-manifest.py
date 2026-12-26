@@ -93,6 +93,7 @@ BASE_SCOPE_TOKENS: set[str] = {
     "drive_runtime_has_space_capability",
     "chat_is_member",
     "notes_notebook_role",
+    "notes_attachment_access",
     "notes_account_active",
     "current_setting",
 }

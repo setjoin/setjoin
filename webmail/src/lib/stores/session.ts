@@ -89,7 +89,9 @@ export const effectiveCaps = derived([jmapSession], ([$s]): EffectiveCapabilitie
 		};
 	}
 	return {
-		enabledApps: payload.apps ? explicitlyEnabledApps(payload) : ([] as AppId[]),
+		enabledApps: payload.apps
+			? explicitlyEnabledApps(payload).filter(app => app !== 'notes' || !$s?.isGuest)
+			: ([] as AppId[]),
 		deviceLockdown: payload.features?.device_lockdown ?? false,
 		externalLabels: payload.features?.external_labels === true,
 		guestAccounts: payload.features?.guest_accounts === true,

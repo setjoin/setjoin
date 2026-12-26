@@ -912,6 +912,26 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 
 ---
 
+### Notes sharing
+
+The [Notes route](src/routes/notes/+page.svelte) requires explicit Notes access in
+the current member session. Each discovery generation owns a new in-memory
+[store](src/lib/notes/store.svelte.ts). No Notes data enters offline storage.
+Owners create shared notebooks, select visible directory members and confirm an
+independent copy against the displayed audience and source revision. Copying
+excludes mail references. Editors preserve existing formatted text segments
+and may save conflict copies. Download access is independent of page access.
+The [client](src/lib/notes/api.ts) sends strong revision tags on removal and
+uses one multipart request for an attached page. An unknown write outcome
+retains the same request and operation key for explicit retry.
+
+A Notes revocation carries decimal membership and ACL numbers. Notes never
+attaches as a sync scope. The coordinator synchronously invalidates all mixed
+search hits, drafts, attachment state and pending operations on a Notes control
+or reconnect. The route reloads current permissions, including on restoration
+from the browser back-forward cache. Check the Notes store and sync validation
+tests and exercise owner, reader and editor in separate browser contexts.
+
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
 Task reads and updates remain tied to the login that sent them. A late

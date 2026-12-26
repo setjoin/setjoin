@@ -34,11 +34,10 @@ Policies restrict app reads/writes through `notes_account_active(bigint)`,
 `notes_notebook_role(bigint, uuid)` and row ownership predicates (owner direct
 branch on `notes_notebooks_select` for `INSERT ... RETURNING`; receipts require
 an active Notes account). Helpers
-live in `sql/reducers/notes_*.sql` and are embedded verbatim into V012 by the
-repository generator; edit the reducer files and regenerate V012 rather than
-patching generated SQL. The same transaction performs data mutation,
+live in `sql/reducers/notes_*.sql`. Deliver each change verbatim in a new
+forward migration. V012 and V015 are immutable. The same transaction performs data mutation,
 `tree_version`/`revision` bumps, audit append (`notes_audit_write`) and
-`pg_notify('notes_changed', payload)`; receipts make idempotent replays return
+`app_notify` on the affected Notes channels; receipts make idempotent replays return
 the first committed response shape and reject digest reuse with BZ339.
 
 Account deletion hooks: `rust_admin_user_delete` and `scim_delete_user`
@@ -77,7 +76,7 @@ proptest, 256 cases, fixed seed).
 
 ## HTTP routes
 
-All routes are `User` scope under `/api/notes` (family 23, 15 registrations):
+The original 15 V012 routes use `User` scope under `/api/notes` (family 23).
 `GET|POST /notebooks`, `PATCH|DELETE /notebooks/{id}`,
 `POST /notebooks/{id}/sections`, `GET /notebooks/{id}/tree`,
 `PATCH|DELETE /sections/{id}`, `POST /sections/{id}/pages`,
@@ -90,7 +89,7 @@ missing/foreign), 400 slugs from the hint, 413 `notes_document_too_large`, 409
 `notes_revision_conflict`/`notes_tree_conflict`/`notes_idempotency_conflict`
 etc., 503 `notes_outcome_unknown` for unacknowledged commits. The OpenAPI
 contract is `contracts/edge/modules/notes.tsp`; the edge route ratchet covers
-all 15 operations.
+the original operations and later additions.
 
 ## Verification
 
@@ -132,12 +131,39 @@ absence of active quarantine. Both `available` and `inaccessible` states carry
 note-side `id` so tombstones remain detachable while omitting all mail metadata
 when inaccessible.
 
-Additional HTTP routes (family 23, now 21 registrations):
+Additional HTTP routes (family 23, 21 registrations at V015):
 `GET /api/notes/quick`, `POST /api/notes/quick`,
 `POST /api/notes/quick/from-mail`, `GET /api/notes/by-mail`,
 `POST /api/notes/{pageId}/mail-refs`, and
 `DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
 cross-page attach conflicts return `notes_mail_ref_conflict`.
+
+## Shared notebooks and attachments (V018, #1037)
+
+Family 23 has 29 registrations. A standard notebook can start shared through
+`isShared` on creation. Only its owner may manage members and structure.
+Viewers can read and search. Editors can save and create conflict copies
+owned by the notebook owner. Each response uses current permissions. Author
+labels require a real reference and directory visibility. Hidden or deleted
+authors have no label. Private pages and mail remain independent. Copying
+across the shared boundary requires explicit confirmation, source revision,
+target ACL revision and selected attachment IDs. The destination has no
+source pointer or mail references.
+
+Membership and file lists require distinct grants. Only an owner or an
+authorized editor can upload, and editors can remove only their own files.
+Each effective change rotates the generation checked during download and
+receipt replay. After revocation a retry fails with BZ334. When authorized
+under a new grant the old key is obsolete (BZ339). Supply a new operation
+only after a fresh decision. BZ344 means a stale precondition (412).
+BZ345 means the canonical object is unavailable (503).
+
+The [adapter](../../http-adapters/DOX.md) measures and hashes each private
+spool, checks authorized replay before durable storage, promotes through
+F16, and verifies live object size. One reducer publishes the page and all
+references after locking blob and GC state. A failed batch creates no page.
+The download handler resolves again after registration and before headers.
+Session loss or a membership reduction interrupts pending object reads.
 
 ## E08 Ink and recognition (#1148)
 
@@ -190,5 +216,5 @@ pending. The module has no runtime entry point and leaves `feature.notes` OFF.
 
 ## Out of scope (W2+)
 
-Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release
+Tier-2 external search and release
 registry compatibility digests.
