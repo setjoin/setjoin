@@ -2973,6 +2973,28 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Formal service quotations (T38)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT38.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [scenarios](src/lib/erp/erpCardT38.test.ts) assume four same-scope cases
+with separate T22 and T23 receipts, product scope, original G1 approval, both
+owner acknowledgements and explicit T38 permission. The fixture compares approved
+and installed extensions for a single-company, non-demo `home(sale)` configuration
+in USD and `en_US`. Scale work still requires G2 approval.
+
+Each step takes the latest synthetic quote and current salesperson grant. Quotes
+use permitted customer relationships and services invoiced on ordered quantity.
+Whole-unit conversions and basis-point discounts round once per line to USD
+cents. Changed terms require review. A pending confirmation locks the quote
+until one receipt matches its scope, company, seller, quote, draft revision and
+request. A negative result returns a new draft revision. Cancellation requires
+a complete current downstream snapshot with no active documents.
+
+Fixtures supply all evidence and state. There is no live server, UI, database,
+Odoo or migration execution, inventory requirement or physical picking. Original
+approvals, T22/T36/T37 integration and live acceptance remain unverified.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
