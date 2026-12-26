@@ -130,6 +130,7 @@ pub mod power_query;
 pub mod print_pdf;
 mod recalc;
 mod receipt;
+pub mod sheet_protection_policy;
 mod spill;
 pub mod spill_dependency_guard;
 mod styles;

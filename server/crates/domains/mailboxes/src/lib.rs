@@ -35,6 +35,7 @@ pub mod private_policy;
 pub mod pst_header;
 pub mod recoverable_items;
 pub mod sent_copy_policy;
+pub mod shared_mailbox_automap;
 pub mod sql;
 pub mod three_way_reconcile;
 pub mod write_fence;
