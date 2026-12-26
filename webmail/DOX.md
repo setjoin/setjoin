@@ -954,6 +954,18 @@ keep a way back to the tree. See the [directory tests](src/routes/directory/dire
 - Standalone directory browser; org-chart + member list view of the company directory.
 - Uses `DirectorySidebar` + `DirectoryMemberList` components and `src/lib/stores/directory.ts`.
 
+#### Outlook Classic directory and delegation (#1057)
+
+`src/lib/mail/classicDirectoryContract.ts` is a pure model for synthetic
+fixtures. Select visible GAL matches by mailbox ID within the organization.
+Check the actor, login and grant revision on each use. Revocation and
+regrant must advance the revision. Mailbox read, send as, send on behalf,
+calendar management and calendar visibility are separate. Free/busy exposes
+only merged intervals from complete windows of expanded occurrences.
+Live server enforcement, UI wiring and approved Windows Outlook Classic
+device checks remain pending, including recipient identities, room and
+recurrence behavior, and rejection of old sessions.
+
 ---
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
