@@ -1,5 +1,5 @@
-//! B09 (#1026): pure-library mail-merge data tables, mapping and isolated
-//! per-recipient previews.
+//! In-memory mail merge from data tables and isolated previews (B09) through
+//! per-recipient generation (B10) and batch approval (B11).
 //!
 //! This module reads a caller-supplied CSV or XLSX data table (explicit
 //! encoding/version/sheet provenance), maps columns to template placeholders
@@ -26,6 +26,7 @@
 //! * Substitution is single-pass: values inserted into the template are never
 //!   scanned again as placeholders.
 
+mod approval;
 mod csv;
 mod generate;
 mod preview;
@@ -33,6 +34,10 @@ mod xlsx;
 
 use std::fmt;
 
+pub use approval::{
+    ApprovalContext, ApprovalDecision, ApprovalError, ApprovalPolicy, ApprovalSnapshot,
+    ApprovalStatus, BatchApproval,
+};
 pub use csv::{parse_csv, CsvOptions};
 pub use generate::{
     apply_user_draft_edit, compute_data_table_content_sha256, generate_batch, retry_failed_rows,

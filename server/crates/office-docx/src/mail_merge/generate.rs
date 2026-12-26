@@ -47,8 +47,8 @@ use crate::review::ReviewDocument;
 use crate::Document;
 
 const WML_NS: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
-const MAX_FILENAME_BYTES: usize = 255;
-const MAX_CONTENT_TYPE_BYTES: usize = 255;
+pub(super) const MAX_FILENAME_BYTES: usize = 255;
+pub(super) const MAX_CONTENT_TYPE_BYTES: usize = 255;
 
 /// Default bounded output limits for one per-recipient generation batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2057,7 +2057,7 @@ fn compute_source_content_sha256(table: &DataTable) -> String {
     sha256_hex(&buf)
 }
 
-fn compute_item_artifact_digest(item: &GeneratedRecipientItem) -> String {
+pub(super) fn compute_item_artifact_digest(item: &GeneratedRecipientItem) -> String {
     let mut buf = Vec::new();
     buf.extend_from_slice(&(item.row_index as u64).to_be_bytes());
     push_lp_str(&mut buf, &item.recipient_email);
@@ -2124,7 +2124,7 @@ fn push_attachment_spec_digest(buf: &mut Vec<u8>, spec: &MailMergeAttachmentSpec
     }
 }
 
-fn compute_batch_state_sha256(
+pub(super) fn compute_batch_state_sha256(
     template_sha256: &str,
     data_source_sha256: &str,
     source_content_sha256: &str,
@@ -2160,7 +2160,7 @@ fn compute_batch_state_sha256(
     sha256_hex(&buf)
 }
 
-fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
+pub(super) fn item_byte_size(item: &GeneratedRecipientItem) -> usize {
     let attachment_meta_bytes = item.draft.attachments.iter().fold(0usize, |acc, att| {
         acc.saturating_add(att.filename.len())
             .saturating_add(att.content_type.len())
@@ -2372,7 +2372,7 @@ fn flush_xml_text_run_bounded(
     Ok(())
 }
 
-fn push_lp_str(out: &mut Vec<u8>, value: &str) {
+pub(super) fn push_lp_str(out: &mut Vec<u8>, value: &str) {
     out.extend_from_slice(&(value.len() as u64).to_be_bytes());
     out.extend_from_slice(value.as_bytes());
 }
@@ -2421,7 +2421,7 @@ fn validate_content_type(content_type: &str) -> Result<(), BatchConfigError> {
     Ok(())
 }
 
-fn validate_sha256_hex(digest: &str, label: &str) -> Result<(), BatchConfigError> {
+pub(super) fn validate_sha256_hex(digest: &str, label: &str) -> Result<(), BatchConfigError> {
     if digest.len() != 64
         || !digest
             .bytes()
@@ -2434,7 +2434,7 @@ fn validate_sha256_hex(digest: &str, label: &str) -> Result<(), BatchConfigError
     Ok(())
 }
 
-fn validate_subject_line(subject: &str) -> Result<(), BatchConfigError> {
+pub(super) fn validate_subject_line(subject: &str) -> Result<(), BatchConfigError> {
     if subject.chars().any(|ch| matches!(ch, '\r' | '\n' | '\0')) {
         return Err(BatchConfigError::InvalidConfig(
             "email subject must not contain CR, LF, or NUL".to_string(),
@@ -2443,7 +2443,9 @@ fn validate_subject_line(subject: &str) -> Result<(), BatchConfigError> {
     Ok(())
 }
 
-fn validate_attachment_list(attachments: &[MailMergeAttachment]) -> Result<(), BatchConfigError> {
+pub(super) fn validate_attachment_list(
+    attachments: &[MailMergeAttachment],
+) -> Result<(), BatchConfigError> {
     let mut seen = BTreeSet::new();
     for attachment in attachments {
         validate_attachment_filename(&attachment.filename)?;

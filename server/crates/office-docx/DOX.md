@@ -488,6 +488,33 @@ plus cloned text; diagnostics beyond the budget are omitted (their headers or
 formulas are never cloned) and folded into one `DiagnosticsTruncated`
 summary per affected row, which still blocks the row.
 
+## Mail merge approval (B11 / #1160)
+
+`mail_merge::BatchApproval` starts with a complete B10 batch and a trusted
+`ApprovalContext`. Show the snapshot context, current status and the batch
+verified by `check_current` to the operator. `SelfConfirm` requires the
+initiator's confirmation. `DualReview` then requires approval from the
+designated, distinct reviewer. Missing grants, unknown policy and zero
+versions fail closed. Rejection, revocation and detected drift permanently
+close that gate. Start a new review to regain approval.
+
+Every decision and `check_release` revalidates the current inputs within
+default `BatchOutputLimits`, including actual DOCX/PDF bytes and edited draft
+sizes. The v1 SHA-256 snapshot binds batch ID and revision, initiator, sender
+ID and address, send permission, reviewer, permissions revision, policy mode
+and version, the ordered B10 generation seal and each ordered draft digest
+(including version, subject, body and attachment metadata and hashes).
+Numeric fields use fixed-width big-endian encoding and strings have u64
+byte-length prefixes.
+
+The caller supplies authenticated IDs and current grants, keeps one gate per
+batch and advances revisions on every upstream change, including reversions.
+The gate is in memory only. Restart requires fresh approval. B10 provides
+attachment metadata only, so any future delivery must verify payload bytes
+against those digests. `tests/mail_merge_b11.rs` uses synthetic batches.
+Native Word comparison, isolated approval service and B12 delivery remain
+unverified. This slice sends no mail.
+
 ## Verification
 
 ```text
@@ -670,7 +697,7 @@ refusal.
   **NOT RUN** (separately approved isolation required).
 - B09 (#1026): native Microsoft Word/Excel LTSC 2024 comparative verification
   of mail-merge templates/workbooks is **UNVERIFIED / NOT RUN**; downstream UI
-  wiring and B11-B12 delivery/version wiring remain open on `#1026`. This
+  wiring and delivery integration remain open on `#1026`. This
   slice is library-only: no UI, no outbound mail sending, no SMTP/network, no
   database/auth/Drive/runtime integration, and no change outside
   `server/crates/office-docx/`.
@@ -711,7 +738,7 @@ refusal.
   revisions, comments, authors, and timestamps before DOCX and `CleanCopy` PDF
   emission. Native Microsoft Word,
   Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and
-  B11/B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
+  B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
   SMTP/network, DB, or runtime wiring is included.
 - B08 (#1072): native Microsoft Word LTSC 2024 + host PDF reader visual
   comparison (page count, fonts, clickable links, selection order, CleanCopy vs
