@@ -22,6 +22,7 @@ pub(crate) mod linebreak;
 mod section;
 
 pub use diagnostics::{LayoutDiagnostic, MissingFont};
+pub(crate) use document::apply_properties;
 pub use document::{
     Alignment, DocumentEditError, LayoutDocument, LayoutParagraph, LayoutRun, LineSpacing,
 };

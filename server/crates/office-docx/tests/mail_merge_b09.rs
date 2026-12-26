@@ -169,10 +169,10 @@ fn csv_utf8_bom_preserves_unicode_leading_zeros_dates_and_quoted_content() {
     let mut input = vec![0xef, 0xbb, 0xbf];
     input.extend_from_slice(b"email,name,code,date,note\r\n");
     input.extend_from_slice(
-        "alice@example.com,\"张三\",\"00123\",2026-12-23,\"Doe, Jane\"\r\n".as_bytes(),
+        "alice@example.com,\"张三\",\"00123\",2024-06-15,\"Doe, Jane\"\r\n".as_bytes(),
     );
     input.extend_from_slice(
-        b"bob@example.com,\"Bob \"\"B\"\"\",010-1234,2026-12-24,\"line1\nline2\"\r\n",
+        b"bob@example.com,\"Bob \"\"B\"\"\",010-1234,2024-06-16,\"line1\nline2\"\r\n",
     );
     let table = parse_csv(&input, &CsvOptions::with_encoding(SourceEncoding::Utf8Bom))
         .expect("valid UTF-8 BOM CSV parses");
@@ -201,7 +201,7 @@ fn csv_utf8_bom_preserves_unicode_leading_zeros_dates_and_quoted_content() {
     );
     assert_eq!(
         table.rows[0].cells[3].display_text().as_deref(),
-        Some("2026-12-23")
+        Some("2024-06-15")
     );
     assert_eq!(
         table.rows[0].cells[4].display_text().as_deref(),
@@ -217,7 +217,7 @@ fn csv_utf8_bom_preserves_unicode_leading_zeros_dates_and_quoted_content() {
     );
     assert_eq!(
         table.rows[1].cells[3].display_text().as_deref(),
-        Some("2026-12-24")
+        Some("2024-06-16")
     );
     assert_eq!(
         table.rows[1].cells[4].display_text().as_deref(),
@@ -410,7 +410,7 @@ fn csv_headers_reject_empty_and_duplicate_names_and_ragged_rows_are_preserved() 
 
     let table = parse_csv(
         csv_bytes(
-            "email,name,code,date\nalice@example.com,Alice\nbob@example.com,Bob,00123,2026-12-23,extra\n",
+            "email,name,code,date\nalice@example.com,Alice\nbob@example.com,Bob,00123,2024-06-15,extra\n",
         )
         .as_slice(),
         &CsvOptions::default(),
@@ -687,9 +687,9 @@ fn xlsx_1900_and_1904_date_serials_keep_serial_and_iso() {
             2,
             &[
                 inline_cell("A2", "alice@example.com"),
-                "<c r=\"B2\" s=\"1\"><v>46379</v></c>".to_string(),
-                "<c r=\"C2\" s=\"1\"><v>46379.520833333336</v></c>".to_string(),
-                "<c r=\"D2\" s=\"2\"><v>46379</v></c>".to_string(),
+                "<c r=\"B2\" s=\"1\"><v>45458</v></c>".to_string(),
+                "<c r=\"C2\" s=\"1\"><v>45458.520833333336</v></c>".to_string(),
+                "<c r=\"D2\" s=\"2\"><v>45458</v></c>".to_string(),
             ],
         ),
     ];
@@ -700,30 +700,30 @@ fn xlsx_1900_and_1904_date_serials_keep_serial_and_iso() {
     assert_eq!(
         table_1900.rows[0].cells[1].value,
         CellValue::Date {
-            serial: Some("46379".to_string()),
-            iso: "2026-12-23".to_string(),
+            serial: Some("45458".to_string()),
+            iso: "2024-06-15".to_string(),
             system: Some(DateSystem::Excel1900),
         }
     );
     assert_eq!(
         table_1900.rows[0].cells[2].value,
         CellValue::Date {
-            serial: Some("46379.520833333336".to_string()),
-            iso: "2026-12-23T12:30:00".to_string(),
+            serial: Some("45458.520833333336".to_string()),
+            iso: "2024-06-15T12:30:00".to_string(),
             system: Some(DateSystem::Excel1900),
         }
     );
     assert_eq!(
         table_1900.rows[0].cells[3].value,
         CellValue::Date {
-            serial: Some("46379".to_string()),
-            iso: "2026-12-23".to_string(),
+            serial: Some("45458".to_string()),
+            iso: "2024-06-15".to_string(),
             system: Some(DateSystem::Excel1900),
         }
     );
     assert_eq!(
         table_1900.rows[0].cells[1].display_text().as_deref(),
-        Some("2026-12-23")
+        Some("2024-06-15")
     );
 
     let rows_1904 = [
@@ -732,7 +732,7 @@ fn xlsx_1900_and_1904_date_serials_keep_serial_and_iso() {
             2,
             &[
                 inline_cell("A2", "alice@example.com"),
-                "<c r=\"B2\" s=\"1\"><v>44917</v></c>".to_string(),
+                "<c r=\"B2\" s=\"1\"><v>43996</v></c>".to_string(),
             ],
         ),
     ];
@@ -743,8 +743,8 @@ fn xlsx_1900_and_1904_date_serials_keep_serial_and_iso() {
     assert_eq!(
         table_1904.rows[0].cells[1].value,
         CellValue::Date {
-            serial: Some("44917".to_string()),
-            iso: "2026-12-23".to_string(),
+            serial: Some("43996".to_string()),
+            iso: "2024-06-15".to_string(),
             system: Some(DateSystem::Excel1904),
         }
     );
@@ -942,8 +942,8 @@ fn xlsx_formula_cell_ca_flag_marks_cached_value_unconfirmed_and_blocks_row() {
             2,
             &[
                 inline_cell("A2", "alice@example.com"),
-                "<c r=\"B2\"><f ca=\"1\">TODAY()</f><v>46379</v></c>".to_string(),
-                "<c r=\"C2\"><f ca=\"true\">NOW()</f><v>46379.5</v></c>".to_string(),
+                "<c r=\"B2\"><f ca=\"1\">TODAY()</f><v>45458</v></c>".to_string(),
+                "<c r=\"C2\"><f ca=\"true\">NOW()</f><v>45458.5</v></c>".to_string(),
             ],
         ),
     ];
@@ -1045,7 +1045,7 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
                 "<c r=\"C2\" s=\"2\"><v>0.5</v></c>".to_string(),
                 "<c r=\"D2\" s=\"3\"><v>1.5</v></c>".to_string(),
                 "<c r=\"E2\" s=\"1\"><v>0.999999</v></c>".to_string(),
-                "<c r=\"F2\" s=\"2\"><v>46379.5</v></c>".to_string(),
+                "<c r=\"F2\" s=\"2\"><v>45458.5</v></c>".to_string(),
             ],
         ),
     ];
@@ -1096,7 +1096,7 @@ fn xlsx_time_and_duration_formats_do_not_fabricate_dates() {
     assert_eq!(
         table_1900.rows[0].cells[5].value,
         CellValue::Date {
-            serial: Some("46379.5".to_string()),
+            serial: Some("45458.5".to_string()),
             iso: "12:00:00".to_string(),
             system: Some(DateSystem::Excel1900),
         }
@@ -1332,7 +1332,7 @@ fn same_mapping_produces_identical_preview_across_csv_and_xlsx() {
     .expect("valid mapping");
 
     let csv = parse_csv(
-        csv_bytes("email,name,code,date\nalice@example.com,张三,00123,2026-12-23\n").as_slice(),
+        csv_bytes("email,name,code,date\nalice@example.com,张三,00123,2024-06-15\n").as_slice(),
         &CsvOptions::default(),
     )
     .expect("CSV parses");
@@ -1355,7 +1355,7 @@ fn same_mapping_produces_identical_preview_across_csv_and_xlsx() {
                 inline_cell("A2", "alice@example.com"),
                 "<c r=\"B2\" t=\"s\"><v>0</v></c>".to_string(),
                 "<c r=\"C2\" t=\"s\"><v>1</v></c>".to_string(),
-                "<c r=\"D2\" s=\"1\"><v>46379</v></c>".to_string(),
+                "<c r=\"D2\" s=\"1\"><v>45458</v></c>".to_string(),
             ],
         ),
     ];
@@ -1379,7 +1379,7 @@ fn same_mapping_produces_identical_preview_across_csv_and_xlsx() {
     assert_eq!(xlsx_preview.recipient, csv_preview.recipient);
     assert_eq!(
         csv_preview.rendered,
-        "Dear 张三 <alice@example.com>: code=00123, date=2026-12-23."
+        "Dear 张三 <alice@example.com>: code=00123, date=2024-06-15."
     );
     assert_eq!(xlsx_preview.rendered, csv_preview.rendered);
     assert_eq!(xlsx_preview.fields, csv_preview.fields);
@@ -1890,10 +1890,10 @@ fn xlsx_formula_cached_text_number_and_iso_date_are_strictly_validated() {
             &[
                 inline_cell("A2", "alice@example.com"),
                 "<c r=\"B2\" s=\"1\"><f>1+2</f><v>00123</v></c>".to_string(),
-                "<c r=\"C2\" t=\"d\"><f>TODAY()</f><v>2026-12-23</v></c>".to_string(),
-                "<c r=\"D2\" t=\"d\"><f>NOW()</f><v>2026-12-23T12:30:45</v></c>".to_string(),
+                "<c r=\"C2\" t=\"d\"><f>TODAY()</f><v>2024-06-15</v></c>".to_string(),
+                "<c r=\"D2\" t=\"d\"><f>NOW()</f><v>2024-06-15T12:30:45</v></c>".to_string(),
                 "<c r=\"E2\" t=\"d\"><f>NOW()</f><v>2024-02-29T12:30:45.123Z</v></c>".to_string(),
-                "<c r=\"F2\" t=\"d\"><f>NOW()</f><v>2026-12-23T12:30:45+08:00</v></c>".to_string(),
+                "<c r=\"F2\" t=\"d\"><f>NOW()</f><v>2024-06-15T12:30:45+08:00</v></c>".to_string(),
             ],
         ),
     ];
@@ -1913,10 +1913,10 @@ fn xlsx_formula_cached_text_number_and_iso_date_are_strictly_validated() {
         }
     );
     for (index, expected_iso) in [
-        (2usize, "2026-12-23"),
-        (3, "2026-12-23T12:30:45"),
+        (2usize, "2024-06-15"),
+        (3, "2024-06-15T12:30:45"),
         (4, "2024-02-29T12:30:45.123Z"),
-        (5, "2026-12-23T12:30:45+08:00"),
+        (5, "2024-06-15T12:30:45+08:00"),
     ] {
         assert_eq!(
             table.rows[0].cells[index].value,
@@ -1955,21 +1955,21 @@ fn xlsx_formula_cached_text_number_and_iso_date_are_strictly_validated() {
 
     for bad_date in [
         "not-a-date",
-        "2026-12-23T",
-        "2026-13-01",
-        "2026-02-30",
-        "2025-02-29",
+        "2024-06-15T",
+        "2024-13-01",
+        "2024-02-30",
+        "2023-02-29",
         "0000-01-01",
-        "2026-1-1",
-        "2026-12-23 12:00:00",
-        "2026-12-23Z",
-        "2026-12-23T24:00:00",
-        "2026-12-23T12:60:00",
-        "2026-12-23T12:00:60",
-        "2026-12-23T12:00:00.",
-        "2026-12-23T12:00:00+24:00",
-        "2026-12-23T12:00:00+08:60",
-        "2026-12-23T12:00:00z",
+        "2024-1-1",
+        "2024-06-15 12:00:00",
+        "2024-06-15Z",
+        "2024-06-15T24:00:00",
+        "2024-06-15T12:60:00",
+        "2024-06-15T12:00:60",
+        "2024-06-15T12:00:00.",
+        "2024-06-15T12:00:00+24:00",
+        "2024-06-15T12:00:00+08:60",
+        "2024-06-15T12:00:00z",
     ] {
         let rows = [
             row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "when")]),
@@ -1991,7 +1991,7 @@ fn xlsx_formula_cached_text_number_and_iso_date_are_strictly_validated() {
         );
     }
 
-    for bad_literal_date in ["not-a-date", "2026-02-30"] {
+    for bad_literal_date in ["not-a-date", "2024-02-30"] {
         let rows = [
             row_xml(1, &[inline_cell("A1", "email"), inline_cell("B1", "when")]),
             row_xml(
@@ -2758,8 +2758,8 @@ fn xlsx_reused_long_custom_num_fmt_across_many_cell_xfs_parses_cleanly() {
             2,
             &[
                 inline_cell("A2", "alice@example.com"),
-                "<c r=\"B2\" s=\"1\"><v>46379</v></c>".to_string(),
-                format!("<c r=\"C2\" s=\"{}\"><v>46380</v></c>", XF_COUNT - 1),
+                "<c r=\"B2\" s=\"1\"><v>45458</v></c>".to_string(),
+                format!("<c r=\"C2\" s=\"{}\"><v>45459</v></c>", XF_COUNT - 1),
             ],
         ),
     ];
@@ -2775,16 +2775,16 @@ fn xlsx_reused_long_custom_num_fmt_across_many_cell_xfs_parses_cleanly() {
     assert_eq!(
         table.rows[0].cells[1].value,
         CellValue::Date {
-            serial: Some("46379".to_string()),
-            iso: "2026-12-23".to_string(),
+            serial: Some("45458".to_string()),
+            iso: "2024-06-15".to_string(),
             system: Some(DateSystem::Excel1900),
         }
     );
     assert_eq!(
         table.rows[0].cells[2].value,
         CellValue::Date {
-            serial: Some("46380".to_string()),
-            iso: "2026-12-24".to_string(),
+            serial: Some("45459".to_string()),
+            iso: "2024-06-16".to_string(),
             system: Some(DateSystem::Excel1900),
         }
     );
@@ -3150,7 +3150,7 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
             &[
                 inline_cell("A2", "alice@example.com"),
                 "<c r=\"B2\" t=\"s\"><v>0</v></c>".to_string(),
-                "<c r=\"C2\" s=\"1\"><v>46379</v></c>".to_string(),
+                "<c r=\"C2\" s=\"1\"><v>45458</v></c>".to_string(),
             ],
         ),
     ];
@@ -3185,7 +3185,7 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
     );
     assert_eq!(
         table.rows[0].cells[2].display_text().as_deref(),
-        Some("2026-12-23")
+        Some("2024-06-15")
     );
 
     // 2. Strict OOXML relationship URIs also resolve.
@@ -3211,7 +3211,7 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
     );
     assert_eq!(
         strict_table.rows[0].cells[2].display_text().as_deref(),
-        Some("2026-12-23")
+        Some("2024-06-15")
     );
 
     // 3. Missing declared relationship target fails closed even if default path exists.
@@ -3317,7 +3317,7 @@ fn xlsx_resolves_shared_strings_and_styles_via_workbook_relationships() {
             2,
             &[
                 inline_cell("A2", "alice@example.com"),
-                "<c r=\"B2\" s=\"1\"><v>46379</v></c>".to_string(),
+                "<c r=\"B2\" s=\"1\"><v>45458</v></c>".to_string(),
             ],
         ),
     ];

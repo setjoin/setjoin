@@ -21,18 +21,20 @@ pub(crate) const PACKAGE_RELS_PART: &str = "_rels/.rels";
 pub(crate) const DOCUMENT_RELS_PART: &str = "word/_rels/document.xml.rels";
 pub(crate) const SETTINGS_PART: &str = "word/settings.xml";
 
-const CONTENT_TYPES_NS: &str = "http://schemas.openxmlformats.org/package/2006/content-types";
-const PACKAGE_RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
-const NORMAL_DOCUMENT_TYPE: &str =
+pub(crate) const CONTENT_TYPES_NS: &str =
+    "http://schemas.openxmlformats.org/package/2006/content-types";
+pub(crate) const PACKAGE_RELS_NS: &str =
+    "http://schemas.openxmlformats.org/package/2006/relationships";
+pub(crate) const NORMAL_DOCUMENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 
-const OFFICE_DOCUMENT_REL: &str =
+pub(crate) const OFFICE_DOCUMENT_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
-const CORE_PROPERTIES_REL: &str =
+pub(crate) const CORE_PROPERTIES_REL: &str =
     "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
-const EXTENDED_PROPERTIES_REL: &str =
+pub(crate) const EXTENDED_PROPERTIES_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties";
-const CUSTOM_PROPERTIES_REL: &str =
+pub(crate) const CUSTOM_PROPERTIES_REL: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties";
 
 const PACKAGE_REL_TYPES: &[&str] = &[
@@ -42,7 +44,7 @@ const PACKAGE_REL_TYPES: &[&str] = &[
     CUSTOM_PROPERTIES_REL,
 ];
 
-const DOCUMENT_REL_TYPES: &[&str] = &[
+pub(crate) const DOCUMENT_REL_TYPES: &[&str] = &[
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/stylesWithEffects",
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings",
@@ -76,6 +78,7 @@ const ALLOWED_PARTS: &[&str] = &[
 pub(crate) struct PackageInspection {
     pub(crate) reasons: Vec<ReadOnlyReason>,
     pub(crate) document_xml: Option<Vec<u8>>,
+    pub(crate) styles_xml: Option<Vec<u8>>,
 }
 
 /// Parse an XML part with DTDs disabled and a node limit.
@@ -106,7 +109,7 @@ fn zip_error(error: ZipError) -> String {
 /// before the ZIP reader allocates its entry table. A ZIP64 marker (`0xFFFF`)
 /// is treated as over the limit because any package that needs ZIP64 entry
 /// counts is far outside this slice.
-fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     let start = bytes.len().saturating_sub(65_557);
     let mut pos = bytes.len();
     while pos > start {
@@ -119,7 +122,7 @@ fn declared_entry_count(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-fn validate_entry_name(name: &str) -> Result<(), OpenError> {
+pub(crate) fn validate_entry_name(name: &str) -> Result<(), OpenError> {
     if name.is_empty()
         || name.len() > 512
         || name.contains('\0')
@@ -134,11 +137,18 @@ fn validate_entry_name(name: &str) -> Result<(), OpenError> {
     Ok(())
 }
 
-fn is_allowed_entry(name: &str) -> bool {
+pub(crate) fn is_allowed_entry(name: &str) -> bool {
     if ALLOWED_PARTS.contains(&name) {
         return true;
     }
     name.ends_with('/') && ALLOWED_PARTS.iter().any(|part| part.starts_with(name))
+}
+
+pub(crate) fn vba_part(lower: &str) -> bool {
+    lower.contains("vbaproject")
+        || lower.contains("vbadata")
+        || lower.contains("/vba")
+        || lower.starts_with("vba")
 }
 
 fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
@@ -146,12 +156,7 @@ fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
         return None;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("vbaproject")
-        || lower.contains("vbadata")
-        || lower.contains("activex")
-        || lower.contains("/vba")
-        || lower.starts_with("vba")
-    {
+    if vba_part(&lower) || lower.contains("activex") {
         return Some(ReadOnlyReason::MacroEnabled(name.to_string()));
     }
     Some(ReadOnlyReason::UnsupportedPart(name.to_string()))
@@ -160,13 +165,13 @@ fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
 /// Shared actual-decompressed-bytes budget for every part read during one
 /// package inspection. Central-directory sizes can be forged, so each bounded
 /// read consumes its real decompressed length from the same package budget.
-struct DecompressionBudget {
+pub(crate) struct DecompressionBudget {
     remaining: u64,
     limit: u64,
 }
 
 impl DecompressionBudget {
-    fn new(limit: usize) -> Self {
+    pub(crate) fn new(limit: usize) -> Self {
         let limit = limit as u64;
         Self {
             remaining: limit,
@@ -174,7 +179,7 @@ impl DecompressionBudget {
         }
     }
 
-    fn read_part(
+    pub(crate) fn read_part(
         &mut self,
         archive: &mut ZipArchive<Cursor<&[u8]>>,
         name: &str,
@@ -219,9 +224,11 @@ impl DecompressionBudget {
     }
 }
 
-/// Inspect a DOCX package and decide whether it is inside the supported slice.
-pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection, OpenError> {
-    inspect_parts(bytes, limits, None)
+/// Keep image admission and style reads exclusive to the editors that need them.
+pub(crate) enum InspectionMode<'a> {
+    Body,
+    Toc,
+    Flow(&'a mut BTreeSet<String>),
 }
 
 fn image_part(name: &str) -> bool {
@@ -237,12 +244,10 @@ fn image_part(name: &str) -> bool {
     })
 }
 
-/// Only the mixed-body editor opts in to internal raster image relationships.
-pub(crate) fn inspect_parts(
-    bytes: &[u8],
+pub(crate) fn open_archive<'a>(
+    bytes: &'a [u8],
     limits: &Limits,
-    images: Option<&mut BTreeSet<String>>,
-) -> Result<PackageInspection, OpenError> {
+) -> Result<ZipArchive<Cursor<&'a [u8]>>, OpenError> {
     if bytes.len() > limits.max_package_bytes {
         return Err(OpenError::PackageTooLarge {
             bytes: bytes.len(),
@@ -257,7 +262,7 @@ pub(crate) fn inspect_parts(
             });
         }
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    let archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
     // `ZipArchive`'s index keeps one entry per name, so check the raw central
     // directory flag explicitly instead of relying on the index loop below.
@@ -273,8 +278,18 @@ pub(crate) fn inspect_parts(
         });
     }
 
+    Ok(archive)
+}
+
+pub(crate) type CheckedArchive<'a> = (ZipArchive<Cursor<&'a [u8]>>, BTreeSet<String>);
+
+/// Validate the ZIP envelope before applying an editor's part policy.
+pub(crate) fn checked_archive<'a>(
+    bytes: &'a [u8],
+    limits: &Limits,
+) -> Result<CheckedArchive<'a>, OpenError> {
+    let mut archive = open_archive(bytes, limits)?;
     let mut names = BTreeSet::new();
-    let mut reasons: Vec<ReadOnlyReason> = Vec::new();
     let mut declared_total: u64 = 0;
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(|error| {
@@ -302,17 +317,37 @@ pub(crate) fn inspect_parts(
                 limit: limits.max_total_uncompressed_bytes as u64,
             });
         }
-        if images.is_some() && (name == "word/media/" || image_part(&name)) {
-            continue;
-        }
-        if let Some(reason) = entry_read_only_reason(&name) {
-            push_reason(&mut reasons, reason);
-        }
     }
 
     for required in [CONTENT_TYPES_PART, PACKAGE_RELS_PART, DOCUMENT_PART] {
         if !names.contains(required) {
             return Err(OpenError::MissingPart(required.to_string()));
+        }
+    }
+
+    Ok((archive, names))
+}
+
+/// Only the mixed-body editor opts in to internal raster image relationships.
+pub(crate) fn inspect(
+    bytes: &[u8],
+    limits: &Limits,
+    mode: InspectionMode<'_>,
+) -> Result<PackageInspection, OpenError> {
+    let read_styles = matches!(mode, InspectionMode::Toc);
+    let images = match mode {
+        InspectionMode::Flow(images) => Some(images),
+        _ => None,
+    };
+    let (mut archive, names) = checked_archive(bytes, limits)?;
+    let mut reasons = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if images.is_some() && (name == "word/media/" || image_part(&name)) {
+            continue;
+        }
+        if let Some(reason) = entry_read_only_reason(&name) {
+            push_reason(&mut reasons, reason);
         }
     }
 
@@ -323,7 +358,11 @@ pub(crate) fn inspect_parts(
         let content_types = budget
             .read_part(&mut archive, CONTENT_TYPES_PART, usize::MAX)?
             .ok_or_else(|| OpenError::MissingPart(CONTENT_TYPES_PART.to_string()))?;
-        inspect_content_types(part_text(CONTENT_TYPES_PART, &content_types)?, &mut reasons)?;
+        let doc = parse_xml(
+            CONTENT_TYPES_PART,
+            part_text(CONTENT_TYPES_PART, &content_types)?,
+        )?;
+        inspect_content_types(&doc, &mut reasons)?;
     }
 
     {
@@ -352,7 +391,8 @@ pub(crate) fn inspect_parts(
     }
 
     if let Some(settings) = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)? {
-        inspect_settings(part_text(SETTINGS_PART, &settings)?, &mut reasons)?;
+        let doc = parse_xml(SETTINGS_PART, part_text(SETTINGS_PART, &settings)?)?;
+        inspect_settings(&doc, &mut reasons)?;
     }
 
     let document_xml = if reasons.is_empty() {
@@ -360,14 +400,26 @@ pub(crate) fn inspect_parts(
     } else {
         None
     };
+    let styles_xml = if read_styles && reasons.is_empty() {
+        budget.read_part(
+            &mut archive,
+            "word/styles.xml",
+            limits.max_document_xml_bytes,
+        )?
+    } else {
+        None
+    };
     Ok(PackageInspection {
         reasons,
         document_xml,
+        styles_xml,
     })
 }
 
-fn inspect_content_types(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
-    let document = parse_xml(CONTENT_TYPES_PART, text)?;
+pub(crate) fn inspect_content_types(
+    document: &XmlDocument<'_>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(CONTENT_TYPES_NS) || root.tag_name().name() != "Types" {
         return Err(OpenError::InvalidXml {
@@ -554,17 +606,42 @@ fn inspect_relationships(
     Ok(())
 }
 
-fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+/// An OPC relationship part names its source directory and file. Only the
+/// package itself has an empty source filename.
+pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
+    if part == PACKAGE_RELS_PART {
+        return Some(("", ""));
+    }
+    let (dir, file) = if let Some(file) = part.strip_prefix("_rels/") {
+        ("", file)
+    } else {
+        let (dir, file) = part.rsplit_once("/_rels/")?;
+        if dir
+            .split('/')
+            .any(|s| s.is_empty() || s.eq_ignore_ascii_case("_rels"))
+        {
+            return None;
+        }
+        (dir, file)
+    };
+    let name = file.strip_suffix(".rels")?;
+    if name.is_empty() || name.contains('/') || name.to_ascii_lowercase().ends_with(".rels") {
+        return None;
+    }
+    Some((dir, name))
+}
+
+pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+    let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
     if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {
         stripped.to_string()
-    } else if rels_part == PACKAGE_RELS_PART {
-        target.trim_start_matches("./").to_string()
+    } else if base.is_empty() {
+        target.to_string()
     } else {
-        let base = rels_part.split("/_rels/").next()?;
         format!("{base}/{target}")
     };
     let mut components: Vec<&str> = Vec::new();
@@ -583,8 +660,10 @@ fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> 
     Some(components.join("/"))
 }
 
-fn inspect_settings(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
-    let document = parse_xml(SETTINGS_PART, text)?;
+pub(crate) fn inspect_settings(
+    document: &XmlDocument<'_>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "settings" {
         return Err(OpenError::InvalidXml {
@@ -656,7 +735,25 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    use super::{DecompressionBudget, OpenError};
+    use super::{resolve_relationship_target, DecompressionBudget, OpenError};
+
+    #[test]
+    fn relationship_targets_use_the_source_directory() {
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "media/a.png").as_deref(),
+            Some("media/a.png")
+        );
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "../a"),
+            None
+        );
+        for target in ["media/a.png", "/media/a.png"] {
+            assert_eq!(
+                resolve_relationship_target("word/document.xml.rels", target),
+                None
+            );
+        }
+    }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());

@@ -3407,7 +3407,7 @@ mod tests {
                     cell_type: Some("d".to_string()),
                     style_index: 0,
                     formula: None,
-                    cached: Some("2026-12-23".to_string()),
+                    cached: Some("2024-06-15".to_string()),
                     inline: None,
                 },
                 &mut ctx,
@@ -3416,7 +3416,7 @@ mod tests {
             .value,
             CellValue::Date {
                 serial: None,
-                iso: "2026-12-23".to_string(),
+                iso: "2024-06-15".to_string(),
                 system: None,
             }
         );
@@ -3428,7 +3428,7 @@ mod tests {
                 cell_type: Some("d".to_string()),
                 style_index: 0,
                 formula: None,
-                cached: Some("2026-99-99".to_string()),
+                cached: Some("2024-99-99".to_string()),
                 inline: None,
             },
             &mut ctx,
@@ -3630,23 +3630,23 @@ mod tests {
     #[test]
     fn iso_date_and_excel_serial_helpers_edge_cases() {
         assert!(!is_valid_iso_date_or_datetime("abcd-01-01"));
-        assert!(!is_valid_iso_date_or_datetime("2026-ab-01"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-ab"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01Taa:00:00"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:aa:00"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:aa"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00."));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00+aa:00"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00+00:aa"));
-        assert!(!is_valid_iso_date_or_datetime("2026-01-01T00:00:00X"));
+        assert!(!is_valid_iso_date_or_datetime("2024-ab-01"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-ab"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01Taa:00:00"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:aa:00"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:00:aa"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:00:00."));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:00:00+aa:00"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:00:00+00:aa"));
+        assert!(!is_valid_iso_date_or_datetime("2024-01-01T00:00:00X"));
         assert!(is_valid_iso_date_or_datetime(
-            "2026-04-30T12:34:56.78+02:00"
+            "2024-04-30T12:34:56.78+02:00"
         ));
 
         assert_eq!(parse_two_digits(b"a1", 0), None);
         assert_eq!(parse_four_digits(b"12a4", 0), None);
-        assert_eq!(days_in_month(2026, 4), 30);
-        assert_eq!(days_in_month(2026, 13), 0);
+        assert_eq!(days_in_month(2024, 4), 30);
+        assert_eq!(days_in_month(2024, 13), 0);
 
         let limits = TableLimits::default();
         assert!(matches!(
