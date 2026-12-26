@@ -8,10 +8,10 @@
 //! literal cells and formulas with explicit Excel-style coercion and error
 //! propagation rules.
 //!
-//! Dynamic arrays, structured/external/3D references and functions outside the
-//! small built-in set in this module are outside the C02 profile: unsupported
-//! references are refused by the C01 scanner/reader and an unknown function
-//! evaluates to `#NAME?`.
+//! Dynamic array functions use the same dense range reads and budgets as
+//! element-wise operators. Unknown functions evaluate to `#NAME?`.
+
+mod filter_sort;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -2218,6 +2218,9 @@ fn evaluate_call(
     }
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
+        "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => {
+            return filter_sort::filter(args, sheet_index, ctx, depth);
+        }
         "IF" => {
             if args.len() != 2 && args.len() != 3 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
@@ -2432,7 +2435,15 @@ fn malformed_arity_error(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    // Array builders use Result to short-circuit on a worksheet error.
+    // Either outcome is a value to the rest of the evaluator.
+    let array_result = |result| match result {
+        Ok(value) | Err(value) => value,
+    };
     match name {
+        "UNIQUE" | "_XLFN.UNIQUE" => array_result(filter_sort::unique(args, ctx)),
+        "SORT" | "_XLFN._XLWS.SORT" | "_XLFN.SORT" => array_result(filter_sort::sort(args, ctx)),
+        "SORTBY" | "_XLFN.SORTBY" => array_result(filter_sort::sort_by(args, ctx)),
         "SUM" => {
             let mut total = 0.0;
             for arg in args {

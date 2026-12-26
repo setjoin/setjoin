@@ -1,8 +1,8 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X07)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
-workspace; that ADR is a read-only reference and is not part of this baseline):
+spreadsheet work (ARCH-043 direction, accepted in the root workspace,
+available as a read-only reference outside this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
 authentication, database, migration, network or runtime-switch dependencies and
@@ -64,8 +64,9 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   evaluate the supported expression profile described under [Formula evaluation
   and recalculation](#formula-evaluation-and-recalculation-c02-1028) and
   [Dynamic array spill and `#SPILL!` recovery
-  (C04, #1076)](#dynamic-array-spill-and-spill-recovery-c04-1076); cached `<v>`
-  values from a file are never authoritative calculation inputs.
+  (C04, #1076)](#dynamic-array-spill-and-spill-recovery-c04-1076) plus
+  [X07](#dynamic-filter-sort-and-unique-x07-1136). Cached `<v>` values
+  from a file are never authoritative calculation inputs.
 - Workbook-scoped `definedNames` are preserved verbatim (raw XML) for
   non-grid edits unless the explicit defined-name API rewrites them. A
   row/column edit rewrites explicitly sheet-qualified cell and range
@@ -235,8 +236,8 @@ the model, source file or existing destinations.
   - string literals, error literals (including an existing `#REF!`), function
     names that look like addresses (`LOG10`) and defined-name-like identifiers
     (`Rate`, `A1_total`) keep their bytes;
-  - dynamic-array spill postfix references (`A1#`) and R1C1-shaped tokens are
-    outside the translation profile and refuse the edit (`Unsupported`).
+  - single-cell spill references (`A1#`) translate with their anchor.
+    Range spill references and R1C1-shaped tokens refuse the edit (`Unsupported`).
 - **Merged ranges** follow the range rules: insertion at/before a merge moves
   it, insertion strictly inside grows it, deletion shrinks or removes it, and
   a merge that collapses to one cell is dropped. The `mergeCells` fragment is
@@ -336,11 +337,10 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+Each result cell holds a finite `Number`, `Text`, `Boolean` or `Error`.
+An empty reference result becomes `Number(0)` at the top level. C04 spills
+multi-cell results. Scalar coercion rejects multi-cell ranges with `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -379,9 +379,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. C05 adds `SUBTOTAL` and X07 adds `FILTER`, `UNIQUE`,
+`SORT` and `SORTBY`. Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -620,9 +619,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The C04, C05, C06, C08 and X07 sections describe additional
+integration coverage. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -807,6 +805,63 @@ Run the same crate commands listed under Verification.
   formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
   formulas and non-anchor `ref` ranges return `Error::Unsupported`.
 
+## Dynamic filter, sort and unique (X07, #1136)
+
+`src/eval/filter_sort.rs` accepts ranges, array expressions, spill references
+and scalars. The evaluator recognizes bare function names case-insensitively,
+`_xlfn.` forms and the `_xlfn._xlws.FILTER` and `_xlfn._xlws.SORT` spellings.
+Saving preserves the formula spelling. C04 handles placement, blockers,
+recovery and ghost dependencies. A one-cell result is scalar. An empty source
+array produces `#CALC!`. Omitted optional positions use their defaults.
+
+- `FILTER(array, include, [if_empty])` selects whole rows with an R×1 mask
+  or whole columns with a 1×C mask for an R×C source. TRUE and nonzero
+  numbers select a row or column. FALSE, zero and blanks skip it. Text and
+  mismatched shapes give `#VALUE!`. An error in the mask propagates. Only
+  selected data cells carry their errors into the output. With no matches,
+  `FILTER` evaluates `if_empty` (including array results) or returns
+  `#CALC!` when omitted. A match leaves the fallback unevaluated.
+- `UNIQUE(array, [by_col], [exactly_once])` defaults both flags to FALSE.
+  It compares complete rows or, with `by_col=TRUE`, complete columns. First
+  occurrences retain their order and original casing. Numbers, text, logicals,
+  error codes and blanks compare by type and value. Signed zeros compare
+  equal. Blanks form one group distinct from zero and empty text, and display
+  as zero on output. `exactly_once=TRUE` removes all occurrences of repeated
+  records and returns `#CALC!` if none remain.
+- `SORT(array, [sort_index], [sort_order], [by_col])` defaults to column 1
+  ascending, moving rows. With `by_col=TRUE` it moves columns using a row
+  index. The index must be an integer from 1 through the number of columns
+  or, when moving columns, the number of rows. Invalid indices give `#VALUE!`.
+- `SORTBY(array, by_array1, [sort_order1], ...)` takes one or more key
+  vectors in priority order. All must be R×1 to move rows or all 1×C to move
+  columns. Missing keys, mixed axes and mismatches give `#VALUE!`. Each
+  key can have its own ascending or descending order.
+
+Both sorts use stable ordering. Each order defaults to 1 (ascending) and
+accepts only 1 or −1 (descending) after numeric coercion, else `#VALUE!`.
+Ascending rank is numbers, text, logicals (FALSE before TRUE), then errors.
+Errors within a key vector tie regardless of code. Scalar argument errors
+propagate. Descending reverses the nonblank order. **Blanks sort last in
+both directions** at each key. Ties advance to the next key and complete ties
+preserve input order. Sorting and uniqueness use the evaluator's Unicode
+lowercase comparison without locale-specific collation.
+
+Dense reads use C04's 65,536-cell cap. Output cells and normalized keys
+charge the evaluator's element budget. `UNIQUE` hashes each record once
+and emits retained indices in source order. Sorting precharges every key
+element and its text/error bytes for `1 + ceil(log2(record count))` passes,
+then stably sorts indices. Work or element budget exhaustion aborts
+recalculation with `Error::LimitExceeded` before cache changes, even under
+`IFERROR`.
+
+`tests/x07_filter_sort.rs` checks both axes, empty matches, typed duplicates,
+ties, invalid arguments, budget failures, spill obstruction and recovery.
+It exercises a chain of all four functions on clean XLSX and on a copy with
+poisoned formula caches and a forged follower. It checks incremental and
+full results after editing A1, then saves, reopens and shrinks the spills.
+**Native Windows Excel LTSC 2024 parity is pending**, including collation,
+blank and error behavior, spill metadata and recalculation on reopen.
+
 ## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
 
 C05 adds pure workbook-level table, scope, validation, formatting-priority and
@@ -967,12 +1022,10 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  Array results, implicit intersection and built-ins follow the limited
+  profiles above. Volatile functions, locale/date formatting parity, Excel's
+  General-format text rendering for numbers and complex-currency/accounting
+  rounding are not implemented. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
