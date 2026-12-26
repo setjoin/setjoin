@@ -1,0 +1,257 @@
+<svelte:options runes={true} />
+
+<script module lang="ts">
+	import type { AvailabilityInterval, CalendarResource } from '$lib/types/jmap';
+
+	export interface BookingResource extends Omit<CalendarResource, 'email'> {
+		/** Local working hours for display in the resource's time zone. */
+		workingHours: string;
+		timeZone: string;
+		minimumLeadMinutes: number;
+	}
+
+	export interface BookingSlot extends AvailabilityInterval {
+		/** Unique within this resource. Start and end are ISO instants with offsets. */
+		id: string;
+		conflictPercentage: number;
+		declined?: boolean;
+		approvalRequired?: boolean;
+		tentative?: boolean;
+	}
+
+	export type BookingStatus = 'available' | 'tentative' | 'conflict' | 'approval_required' | 'declined';
+
+	// Preview only. Selecting a time never authorizes or submits a booking.
+	function statusFor(slot: BookingSlot, policy: CalendarResource['bookingPolicy']): BookingStatus {
+		if (slot.declined) return 'declined';
+		if (slot.conflictPercentage > 0) {
+			return policy === 'decline-conflict' ? 'declined' : 'conflict';
+		}
+		if (policy === 'manual' || slot.approvalRequired) return 'approval_required';
+		return slot.tentative ? 'tentative' : 'available';
+	}
+</script>
+
+<script lang="ts">
+	import { Badge, Card } from '$lib/components/ui';
+	import { formatNumber, locale, localeCode, t } from '$lib/i18n';
+
+	let { resource, slots, nowMs, onSelect }: {
+		resource: BookingResource;
+		slots: readonly BookingSlot[];
+		/** Snapshot time supplied by the caller, in epoch milliseconds. */
+		nowMs: number;
+		onSelect: (slot: BookingSlot) => void;
+	} = $props();
+
+	const uid = $props.id();
+	let card: HTMLElement;
+
+	// Card-specific strings follow the room picker's live locale.
+	function label(en: string, zh: string, de: string) {
+		return { en, zh, de }[$locale];
+	}
+
+	const policies = $derived({
+		'auto-accept': label('Auto-accept', '自动接受', 'Automatische Zusage'),
+		manual: label('Delegate approval', '代理人审批', 'Freigabe durch Vertretung'),
+		'decline-conflict': label('Decline on conflict', '冲突时拒绝', 'Bei Konflikt ablehnen')
+	});
+	const statuses = $derived({
+		available: label('Available', '可用', 'Verfügbar'),
+		tentative: t('calendar.roster.tentative'),
+		conflict: label('Conflict', '冲突', 'Konflikt'),
+		approval_required: label('Approval required', '需要审批', 'Freigabe erforderlich'),
+		declined: t('calendar.roster.declined')
+	});
+	const warning = $derived.by(() => {
+		const minutes = formatNumber(resource.minimumLeadMinutes);
+		return label(
+			`Short notice. Book at least ${minutes} min in advance.`,
+			`预约时间过近。请至少提前 ${minutes} 分钟预约。`,
+			`Zu kurzfristig. Bitte mindestens ${minutes} Min. im Voraus buchen.`
+		);
+	});
+
+	const rows = $derived.by(() => {
+		void $locale;
+		const { timeZone, bookingPolicy, minimumLeadMinutes } = resource;
+		const day = new Intl.DateTimeFormat(localeCode(), { timeZone, dateStyle: 'medium' });
+		const clock = new Intl.DateTimeFormat(localeCode(), {
+			timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
+		});
+		const percent = new Intl.NumberFormat(localeCode(), { style: 'percent', maximumSignificantDigits: 4 });
+
+		function timeRange(start: number, end: number) {
+			const startDay = day.format(start);
+			const endDay = day.format(end);
+			const from = clock.formatToParts(start);
+			const until = clock.formatToParts(end);
+			// Keep both offsets when a clock change falls inside the slot.
+			const offset = (part: Intl.DateTimeFormatPart) => part.type === 'timeZoneName';
+			const sameOffset = from.find(offset)?.value === until.find(offset)?.value;
+			const startTime = from.filter((part) => !sameOffset || !offset(part))
+				.map((part) => part.value).join('').trim();
+			return `${startDay} · ${startTime} – ${startDay === endDay ? '' : endDay + ' '}${clock.format(end)}`;
+		}
+
+		return slots.map((slot) => {
+			const start = Date.parse(slot.start);
+			const end = Date.parse(slot.end);
+			const amount = slot.conflictPercentage;
+			const validTime = Number.isFinite(start) && Number.isFinite(end) && start < end;
+			const validAmount = Number.isFinite(amount) && amount >= 0 && amount <= 100;
+			const status = validTime && validAmount ? statusFor(slot, bookingPolicy) : null;
+			const disabled = !status || status === 'conflict' || status === 'declined';
+			return {
+				slot, status, disabled,
+				// Retire the native checked state if a refresh replaces or blocks this interval.
+				key: JSON.stringify([resource.id, slot.id, slot.start, slot.end, disabled]),
+				time: validTime ? timeRange(start, end) : label('Invalid time', '时间无效', 'Ungültige Zeit'),
+				percentage: validAmount ? percent.format(amount / 100) : null,
+				shortNotice: validTime && start - nowMs < minimumLeadMinutes * 60_000
+			};
+		});
+	});
+
+	$effect.pre(() => {
+		const current = rows;
+		const focused = document.activeElement;
+		if (focused instanceof HTMLInputElement && card?.contains(focused)
+			&& !current.some((row) => row.key === focused.dataset.slotKey)) {
+			card.focus();
+		}
+	});
+</script>
+
+<section aria-label={resource.name} lang={$locale} bind:this={card} tabindex="-1">
+	<Card title={resource.name}>
+		<div class="details">
+			<span>{resource.resourceType === 'room' ? label('Room', '会议室', 'Raum') : label('Equipment', '设备', 'Gerät')}</span>
+			<Badge variant="accent" label={policies[resource.bookingPolicy]} />
+			<span>{t('calendar.rooms.capacity_label')} {resource.capacity ?? t('calendar.roster.status_unknown')}</span>
+			<span>{t('calendar.scheduling.working_hours')} {resource.workingHours} ({resource.timeZone})</span>
+		</div>
+		{#if rows.length}
+			<fieldset>
+				<legend>{label('Choose a time', '选择时段', 'Zeit auswählen')}</legend>
+				{#each rows as row, index (row.key)}
+					{@const id = `${uid}-slot-${index}`}
+					<div class="slot" data-status={row.status}>
+						<input
+							type="radio" {id} name={uid} value={row.slot.id} data-slot-key={row.key} disabled={row.disabled}
+							onchange={row.disabled ? undefined : () => onSelect(row.slot)}
+						/>
+						<label for={id}>
+							<span class="time">{row.time}</span>
+							<span class="status">{row.status ? statuses[row.status] : t('calendar.roster.status_unknown')}</span>
+							<span id="{id}-conflicts">
+								{label('Conflicts', '冲突比例', 'Konflikte')} {row.percentage ?? t('calendar.roster.status_unknown')}
+							</span>
+							{#if row.shortNotice}<span class="warning">{warning}</span>{/if}
+						</label>
+						{#if row.percentage}
+							<meter min="0" max="100" low="0" high="0" optimum="0"
+								value={row.slot.conflictPercentage} aria-labelledby="{id}-conflicts"></meter>
+						{/if}
+					</div>
+				{/each}
+			</fieldset>
+		{:else}
+			<p role="status">{label('No time slots found.', '没有可选时段。', 'Keine Zeitfenster gefunden.')}</p>
+		{/if}
+	</Card>
+</section>
+
+<style>
+	section {
+		min-width: 0;
+		color: var(--text-primary);
+		font-size: var(--text-sm);
+		font-variant-numeric: tabular-nums;
+		overflow-wrap: anywhere;
+	}
+	.details, label {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-1) var(--space-3);
+		color: var(--text-secondary);
+	}
+	fieldset, p {
+		margin: var(--space-4) 0 0;
+		padding: 0;
+		border: 0;
+		min-width: 0;
+	}
+	legend, .time {
+		padding: 0;
+		color: var(--text-primary);
+		font-weight: var(--weight-semibold);
+	}
+	.slot {
+		position: relative;
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		min-height: var(--touch-target-min);
+		padding: var(--space-2);
+		margin-top: var(--space-2);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-sm);
+	}
+	input {
+		margin: 0;
+		accent-color: var(--accent);
+	}
+	label {
+		flex: 1;
+		min-width: 0;
+		cursor: pointer;
+	}
+	label::after {
+		content: '';
+		position: absolute;
+		inset: 0;
+	}
+	.time, .warning { flex-basis: 100%; }
+	.warning { font-weight: var(--weight-semibold); }
+	meter { width: min(20%, var(--space-16)); }
+	.status {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+	}
+	.status::before {
+		content: '';
+		flex: none;
+		width: var(--badge-dot-size);
+		height: var(--badge-dot-size);
+		background: var(--text-secondary);
+		border-radius: var(--radius-full);
+	}
+	[data-status='available'] .status::before { background: var(--success-solid); }
+	[data-status='tentative'] .status::before { background: var(--warning-solid); }
+	[data-status='approval_required'] .status::before { background: var(--info-solid); }
+	[data-status='conflict'] .status::before,
+	[data-status='declined'] .status::before { background: var(--danger-solid); }
+	input:disabled + label { cursor: not-allowed; }
+	.slot:has(:enabled):hover { background: var(--surface-hover); }
+	.slot:has(:enabled):active { background: var(--surface-pressed); }
+	.slot:has(:checked) {
+		background: var(--surface-selected);
+		border-color: var(--accent);
+	}
+	input:focus-visible { outline: none; }
+	section:focus-visible, .slot:has(:focus-visible) { box-shadow: var(--focus-ring); }
+
+	@media (forced-colors: active) {
+		.slot { border-color: ButtonBorder; }
+		.slot:has(:disabled) { border-color: GrayText; }
+		.slot:has(:checked) { border-color: Highlight; }
+		section:focus-visible, .slot:has(:focus-visible) {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
+</style>
