@@ -1114,6 +1114,18 @@ A fresh list summary can withdraw one list and restore another together.
 - **Container-responsive**: extracts to `<TasksApp>` for split-view slot (M6).
 - **Shared/team task lists (Phase 1, plan `2026-07-08-shared-team-task-lists.md`)**: available within the existing Tasks route. The service enforces current membership and role for each operation. `src/lib/stores/taskLists.ts` owns the lists array (`taskLists`), the active-view discriminated union (`activeView`: `personal`|`assigned`|`list{listId}`, switched via `setActiveView`), the assigned-to-me rows (`assignedTasks`), and the on-screen list's tasks (`listTasks`/`listState`) — a monotonic load-token guard (the `stores/tasks.ts` pin, ported) protects `loadActiveView` from an out-of-order response. **The existing kanban/list board is reused, not forked**: `TasksApp.svelte`'s `boardTasks` derived picks `$listTasks` vs `$tasks`; its coordinator adapter selects list-scoped `TaskList/taskSet` or personal `Task/set` from the captured target, never from the post-await current view. The assignee field in the create/edit form swaps to a member-roster `<Select>` when a list is active (assignment must land on a member, BZ133 server-side) — the personal view keeps the free-email GAL picker. **Assigned-to-me** (`$activeView.kind === 'assigned'`) is a separate list-mode-only render (no kanban — the only legal mutation is status) with a status `<select>` wired to `setAssignedStatus` (optimistic update; a failed status change rolls back and is announced once by its `role="alert"` banner, no toast). Sidebar nav: My Tasks / Assigned to me (open-count badge) / Shared lists (color dot + openCount + owner-only kebab — Rename/Members/Delete via the `Menu` primitive) / + New list. List creation and rename use a focused `Dialog`. A separate list deletion dialog confirms revoking members' access and returning tasks to personal lists. `TaskListMembersDialog.svelte` (new component) owns roster management: owner-only add-by-email row, self-leave/owner-remove buttons gated identically to the reducer's own authz (compares the roster row's email against `loadSession()`'s `username`). The Tasks SyncCoordinator refresh handler also calls `onTaskListPush(null)` — the shared-list seam (`notify_task_list_state`) rides the SAME `task:{mailbox_id}` channel, and the push framework abstracts it to the generic "Task changed" signal with no per-list id, so `onTaskListPush` refetches whatever's on screen rather than risk missing an update. i18n: `tasks.lists.*`/`tasks.assigned.*`/`tasks.assignee`/`tasks.unassigned`/`tasks.createdBy` (en/de/zh — zh reviewed against the Feishu 任务 vocabulary: 清单/成员/负责人). Tests: `stores/taskLists.test.ts` (view switching, monotonic-token races, captured-target refresh, push refetch scoping, optimistic-status rollback).
 
+#### Single-submit board refresh (#945)
+
+`src/lib/tasks/singleSubmitRefreshStability.ts` and its synthetic tests model
+one task creation in pure TypeScript (Stage-0, default OFF). A local idempotency
+token suppresses repeat submits. The check requires an in-flight duplicate
+attempt, exactly one observed `Task/set` POST and one card for the receipt ID
+on the latest refresh. It retains that ID for cleanup even if rendering fails.
+
+Live server, UI and [E2E verification](e2e/DOX.md#single-task-submit-945)
+remain pending. Count the hosted isolated scenario separately from setup and
+teardown, then run the unchanged strict browser workflow. No W0 promotion.
+
 #### Native My Day planner (U07, #1020)
 
 `src/lib/tasks/myDayPlanner.ts` is a pure, in-memory model with synthetic cases in
