@@ -16,6 +16,7 @@ pub mod ink;
 pub mod onenote_import;
 #[cfg(test)]
 mod proptest_test;
+pub mod recovery;
 pub mod sql;
 #[cfg(test)]
 mod tests;

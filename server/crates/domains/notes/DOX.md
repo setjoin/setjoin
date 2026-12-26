@@ -193,6 +193,23 @@ playback and sharing while visible notes retain their offsets and show
 device capture, playback, sharing, persistence and isolated OneNote comparison
 remain pending. No SQL or runtime wiring is added. `feature.notes` stays OFF.
 
+## Page recovery and protected sections (E10, #1113)
+
+`src/recovery.rs` models one page in memory. Load trusted revisions in
+increasing order, including retained content for deleted versions. Supply
+fresh actor, section lock, page grants, policy and independent mail grants
+on every call. Private originals are owner-only. Shared copies have separate
+grants. Title, preview, search text, attachments and cache hits use the same
+read check. Compare checks both versions and hides unauthorized mail IDs.
+
+Restore requires the expected head, edit rights on both versions and live
+access to every source mail reference. It rejects broader grants, retention
+and legal holds. Success appends a live revision with current grants and
+keeps all previous content. `tests/e10_recovery.rs` uses synthetic fixtures.
+Live authorization, persistence, index and cache invalidation, server-side
+preservation and native OneNote comparison remain pending. No runtime wiring
+or change to `feature.notes`.
+
 ## OneNote preflight and import plan (E11, #1114)
 
 `src/onenote_import.rs` operates on one decoded notebook inventory in memory.
