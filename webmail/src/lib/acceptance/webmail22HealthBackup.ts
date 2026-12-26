@@ -182,7 +182,8 @@ function validId(id: number | null): id is number {
 export function receiveRuns(previous: RunList, sequence: number, at: string, event: RunEvent): RunList {
 	if (event.type === 'restricted') {
 		return Object.freeze({
-			...emptyRuns(previous.kind), state: 'restricted', sequence: Math.max(sequence, previous.sequence)
+			...emptyRuns(previous.kind), state: 'restricted',
+			sequence: validId(sequence) ? Math.max(sequence, previous.sequence) : previous.sequence
 		});
 	}
 	if (!validId(sequence) || sequence <= previous.sequence || !Number.isFinite(instant(at))) return previous;
@@ -229,7 +230,8 @@ export function receiveRuns(previous: RunList, sequence: number, at: string, eve
 	return Object.freeze({
 		...next, rows, trackedId, interrupted: awaiting,
 		state: event.type === 'list' ? 'ready' : previous.state,
-		start: running.length ? 'idle' : previous.start
+		start: running.length > 0 || (event.type === 'list' && previous.start === 'unconfirmed')
+			? 'idle' : previous.start
 	});
 }
 

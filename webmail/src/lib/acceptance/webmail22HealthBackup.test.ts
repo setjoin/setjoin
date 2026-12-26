@@ -143,14 +143,42 @@ describe('T59 and T64 – run receipts', () => {
 		expect(runView(denied, 12, true, context)).toMatchObject({ history: [], selected: null, empty: false });
 	});
 
+	it('hides restricted runs without letting invalid sequences block later reads', () => {
+		const loaded = receiveRuns(emptyRuns('scan'), 2, first, { type: 'list', rows: [scan] });
+		for (const sequence of [NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 2.5]) {
+			const denied = receiveRuns(loaded, sequence, later, { type: 'restricted' });
+			expect(denied).toMatchObject({ state: 'restricted', sequence: 2, rows: [], trackedId: null });
+			expect(receiveRuns(denied, 2, first, { type: 'list', rows: [scan] })).toBe(denied);
+			expect(receiveRuns(denied, 3, later, { type: 'list', rows: [scan] }))
+				.toMatchObject({ state: 'ready', trackedId: 12 });
+		}
+	});
+
+	it('releases an unconfirmed start only after a fresh matching list succeeds', () => {
+		const ready = receiveRuns(emptyRuns('backup'), 1, first, { type: 'list', rows: [] });
+		const unknown = receiveRuns(ready, 2, first, { type: 'accepted', id: null });
+		expect(runView(unknown, null, true, context)).toMatchObject({
+			start: 'unconfirmed', busy: true, canStart: false, pollId: null, recheck: true
+		});
+		expect(receiveRuns(unknown, 1, first, { type: 'list', rows: [] })).toBe(unknown);
+		const failed = receiveRuns(unknown, 3, later, { type: 'list-failed' });
+		expect(failed.start).toBe('unconfirmed');
+		const mismatched = receiveRuns(failed, 4, later, { type: 'list', rows: [scan] });
+		expect(mismatched.start).toBe('unconfirmed');
+		for (const rows of [[], [{ ...backup, status: 'completed' }]] as const) {
+			const refreshed = receiveRuns(mismatched, 5, later, { type: 'list', rows });
+			expect(runView(refreshed, null, true, context)).toMatchObject({
+				start: 'idle', busy: false, canStart: true, recheck: false, empty: rows.length === 0
+			});
+		}
+	});
+
 	it('releases failed starts and waits for the accepted backup id beyond 15 seconds', () => {
 		const initial = emptyRuns('backup');
 		expect(runView(initial, null, true, context)).toMatchObject({ state: 'loading', empty: false });
 		const ready = receiveRuns(initial, 1, first, { type: 'list', rows: [] });
 		const rejected = receiveRuns(ready, 2, first, { type: 'start-failed' });
 		expect(runView(rejected, null, true, context)).toMatchObject({ busy: false, canStart: true, start: 'failed' });
-		const unknown = receiveRuns(ready, 2, first, { type: 'accepted', id: null });
-		expect(runView(unknown, null, true, context)).toMatchObject({ canStart: false, pollId: null, recheck: true });
 		const accepted = receiveRuns(rejected, 3, first, { type: 'accepted', id: 16 });
 		const running = receiveRuns(accepted, 4, later, { type: 'list', rows: [backup] });
 		const failed = receiveRuns(running, 5, later, { type: 'list-failed' });
