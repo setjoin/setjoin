@@ -1765,6 +1765,18 @@ verification and approved isolated Teams comparison remain pending.
 
 ---
 
+### Meeting recording, transcription and live captions (G16 #1188)
+
+The [pure model](src/lib/collab/recordingTranscriptConsent.ts) and
+[synthetic cases](src/lib/collab/recordingTranscriptConsent.test.ts) cover Stage 0
+only. All three capabilities default OFF. Each needs its own SP-C approval,
+unanimous consent and confirmed audience and expiry. Withdrawal blocks capture
+and access immediately. Stop and deletion require separate confirmation, and
+a legal hold blocks deletion. Hosting confers no investigation rights. External
+transfer stays disabled. Live server enforcement and admin readback, participant
+UI, media and second-device checks, and an approved isolated Teams comparison
+remain pending. No rollout or live authorization is implied.
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
