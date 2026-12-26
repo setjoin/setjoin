@@ -13,6 +13,7 @@ mod hooks;
 mod idle;
 pub mod idle_notify;
 mod messages;
+pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_plan;
 pub mod quota_move;
