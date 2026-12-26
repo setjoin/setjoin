@@ -111,15 +111,15 @@ fn validate_lines(body: &str, limit: usize) -> Result<(), PolicyError> {
 }
 
 // Cap visible tokens independently of the ID list. A selected mention normally
-// appears in both. Ignore a single embedded email separator, but never skip
-// a chain of adjacent mentions just because the first one follows a word.
+// appears in both. Only treat a single @ after an ASCII prefix as email.
+// A mention can immediately follow text in scripts without word spaces.
 fn validate_mentions(body: &str, limit: usize, can_broadcast: bool) -> Result<(), PolicyError> {
     let mut remaining = limit;
     for token in body.split(|c: char| c != '@' && c != '_' && !c.is_alphanumeric()) {
         let Some((prefix, names)) = token.split_once('@') else {
             continue;
         };
-        if !prefix.is_empty() && !names.contains('@') {
+        if !prefix.is_empty() && prefix.is_ascii() && !names.contains('@') {
             continue;
         }
         for name in names.split('@').filter(|name| !name.is_empty()) {
@@ -152,15 +152,6 @@ pub struct MessageRateGuard {
 }
 
 impl MessageRateGuard {
-    fn next_full_at(&self, key: Key, now_ms: u64, cost_ms: u64) -> Result<u64, PolicyError> {
-        self.full_at
-            .get(&key)
-            .copied()
-            .unwrap_or(now_ms)
-            .checked_add(cost_ms)
-            .ok_or(PolicyError::InvalidTime)
-    }
-
     /// Charge both buckets on admission, even if a subsequent write fails.
     /// Rejections spend no tokens. The retry delay assumes no intervening sends.
     pub fn admit(
@@ -193,12 +184,24 @@ impl MessageRateGuard {
         } else {
             USER_COST_MS
         };
-        let user_until = self.next_full_at(user, now_ms, user_cost)?;
-        let channel_until = self.next_full_at(channel, now_ms, CHANNEL_COST_MS)?;
-        let retry_after_ms = user_until.max(channel_until).saturating_sub(limit);
+        // Compare costs with available credit before adding them to absolute
+        // deadlines. A rejected send could otherwise overflow a valid clock.
+        let user_start = self.full_at.get(&user).copied().unwrap_or(now_ms);
+        let channel_start = self.full_at.get(&channel).copied().unwrap_or(now_ms);
+        let user_credit = limit.saturating_sub(user_start);
+        let channel_credit = limit.saturating_sub(channel_start);
+        let retry_after_ms = user_cost
+            .saturating_sub(user_credit)
+            .max(CHANNEL_COST_MS.saturating_sub(channel_credit));
         if retry_after_ms > 0 {
             return Err(PolicyError::RateLimited { retry_after_ms });
         }
+        let user_until = user_start
+            .checked_add(user_cost)
+            .ok_or(PolicyError::InvalidTime)?;
+        let channel_until = channel_start
+            .checked_add(CHANNEL_COST_MS)
+            .ok_or(PolicyError::InvalidTime)?;
         let new_keys = [user, channel]
             .iter()
             .filter(|key| !self.full_at.contains_key(key))
@@ -411,6 +414,14 @@ mod tests {
                 body: "user@@channel",
                 ..TEXT
             },
+            Message {
+                body: "请通知@all",
+                ..TEXT
+            },
+            Message {
+                body: "連絡@Channel!",
+                ..TEXT
+            },
         ] {
             assert_eq!(message.validate(USER, Some(MEMBER)), Err(Denied));
             assert_eq!(message.validate(GUEST, Some(MODERATOR)), Err(Denied));
@@ -566,7 +577,16 @@ mod tests {
             Err(RateLimited { retry_after_ms: 1 })
         );
         send(&mut guard, GUEST, 3, 5_100)?;
-        send(&mut guard, GUEST, 3, u64::MAX - REFILL_MS)
+        let last = u64::MAX - REFILL_MS;
+        send(&mut guard, GUEST, 3, last)?;
+        send(&mut guard, GUEST, 3, last)?;
+        assert_eq!(
+            send(&mut guard, GUEST, 3, last),
+            Err(RateLimited {
+                retry_after_ms: GUEST_COST_MS
+            })
+        );
+        Ok(())
     }
 
     #[test]
