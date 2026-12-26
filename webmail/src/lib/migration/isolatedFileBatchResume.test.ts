@@ -1,3 +1,5 @@
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex, utf8ToBytes } from '@noble/hashes/utils.js';
 import { describe, expect, it } from 'vitest';
 import {
 	approveFileBatch,
@@ -33,6 +35,11 @@ function approvalFor(preview: FileBatchPreview) {
 	} as const;
 }
 
+function withMatchingDigest({ scope, rows, bindings }: FileBatchPreview): FileBatchPreview {
+	const reportSha256 = bytesToHex(sha256(utf8ToBytes(JSON.stringify([scope, rows, bindings]))));
+	return { scope, rows, bindings, reportSha256 };
+}
+
 function start(versions: readonly FileVersion[] = [first], receipts: readonly FileReceipt[] = []) {
 	const preview = dryRunFileBatch(scope, versions, receipts);
 	return approveFileBatch(preview, approvalFor(preview));
@@ -64,11 +71,72 @@ describe('H05 synthetic isolated file preview', () => {
 		expect(preview.rows.map((row) => row.difference)).toEqual(['matched', 'missing']);
 		expect(preview.rows[0].source.name).toBe(first.name);
 		expect(preview.rows[0].existing?.targetVersionId).toBe('staged-0');
+		expect(preview.bindings).toEqual([{ targetVersionId: 'staged-0', key: receipt.key, conflicted: false }]);
 		expect(preview).not.toHaveProperty('write');
 		expect(preview.reportSha256).toMatch(/^[a-f0-9]{64}$/);
 		for (const value of [preview, preview.scope, preview.rows, preview.rows[0],
-			preview.rows[0].source, preview.rows[0].existing]) {
+			preview.rows[0].source, preview.rows[0].existing, preview.bindings, preview.bindings[0]]) {
 			expect(Object.isFrozen(value)).toBe(true);
+		}
+	});
+
+	it('revalidates isolation at approval even with a matching report digest', () => {
+		const preview = dryRunFileBatch(scope, [first]);
+		expect(withMatchingDigest(preview).reportSha256).toBe(preview.reportSha256);
+		for (const patch of [{ synthetic: false }, { hidden: false }, { sourceId: scope.stagingId },
+			{ pageSize: 0 }, { pageSize: 1.5 }, { batchId: '' }]) {
+			const crafted = withMatchingDigest({ ...preview, scope: { ...scope, ...patch } });
+			expect(() => approveFileBatch(crafted, approvalFor(crafted))).toThrow('Invalid isolated batch scope');
+		}
+	});
+
+	it('rejects inconsistent rows and target bindings even when rehashed', () => {
+		const receipt = receiptFor(start(), 0);
+		const preview = dryRunFileBatch(scope, [first], [receipt]);
+		const [row] = preview.rows;
+		const [binding] = preview.bindings;
+		for (const patch of [
+			{ rows: [row, row] },
+			{ rows: [{ ...row, key: 'unrelated' }] },
+			{ rows: [{ ...row, source: { ...first, sha256: 'invalid' } }] },
+			{ rows: [{ ...row, existing: { ...receipt, permissionRevision: 'changed' } }] },
+			{ rows: [{ ...row, difference: 'missing' as const, existing: null }] },
+			{ bindings: [] },
+			{ bindings: [binding, binding] },
+			{ bindings: [binding, { ...binding, key: 'outside', targetVersionId: 'a\0b' }] },
+			{ bindings: [{ ...binding, conflicted: true }] },
+			{ bindings: [binding, { ...binding, key: 'outside' }] },
+			{ bindings: [binding, { ...binding, targetVersionId: 'another' }] },
+		]) {
+			const crafted = withMatchingDigest({ ...preview, ...patch });
+			expect(() => approveFileBatch(crafted, approvalFor(crafted))).toThrow(RangeError);
+		}
+	});
+
+	it('detaches and freezes checkpoint payloads from a mutable preview', () => {
+		const receipt = receiptFor(start(), 0);
+		const preview = structuredClone(dryRunFileBatch(scope, [first], [receipt]));
+		const batch = approveFileBatch(preview, approvalFor(preview));
+		const [item] = batch.items;
+		expect(batch.scope).not.toBe(preview.scope);
+		expect(item.source).not.toBe(preview.rows[0].source);
+		expect(item.existing).not.toBe(preview.rows[0].existing);
+		expect(batch.bindings).not.toBe(preview.bindings);
+		expect(batch.bindings[0]).not.toBe(preview.bindings[0]);
+		for (const value of [batch.scope, item.source, item.existing, batch.bindings, batch.bindings[0]]) {
+			expect(Object.isFrozen(value)).toBe(true);
+		}
+	});
+
+	it('rejects embedded controls in identifiers', () => {
+		const preview = dryRunFileBatch(scope, [first]);
+		for (const code of [0, 9, 10, 13, 31, 127]) {
+			const id = `a${String.fromCharCode(code)}b`;
+			expect(() => dryRunFileBatch({ ...scope, sourceId: id }, [first])).toThrow();
+			expect(() => dryRunFileBatch(scope, [{ ...first, versionId: id }])).toThrow();
+			expect(() => approveFileBatch(preview, {
+				...approvalFor(preview), approvedReadOnlyLocationId: id,
+			})).toThrow();
 		}
 	});
 
@@ -198,6 +266,54 @@ describe('H05 file and version checkpoints', () => {
 		expect(failed.checkpoint.cursor).toBe(0);
 		expect(step(failed.checkpoint, 0, { type: 'retry' }).checkpoint).toBe(failed.checkpoint);
 		expect(confirm(failed.checkpoint, 0)).toBe(failed.checkpoint);
+	});
+
+	it('keeps all conflicting target IDs unavailable to a missing sibling', () => {
+		const receipt = receiptFor(start(), 0);
+		const receipts = [receipt, { ...receipt, targetVersionId: 'staged-1' }, { ...receipt, key: 'outside' }];
+		const preview = dryRunFileBatch(scope, [first, other], receipts);
+		expect(preview.rows.map((row) => row.difference)).toEqual(['conflict', 'missing']);
+		expect(preview.bindings).toHaveLength(3);
+		expect(preview.bindings.every((binding) => binding.conflicted)).toBe(true);
+		expect(dryRunFileBatch(scope, [first, other], [...receipts].reverse()).reportSha256).toBe(preview.reportSha256);
+		const collisionOnly = dryRunFileBatch(scope, [first, other], [receipts[0], receipts[2]]);
+		expect(collisionOnly.rows).toEqual(preview.rows);
+		expect(collisionOnly.reportSha256).not.toBe(preview.reportSha256);
+		const batch = approveFileBatch(preview, approvalFor(preview));
+		expect(batch.items[0].state.status).toBe('quarantined');
+		for (const targetVersionId of ['staged-0', 'staged-1']) {
+			const { checkpoint } = step(batch, 1, {
+				type: 'lookup', receipt: { ...receiptFor(batch, 1), targetVersionId },
+			});
+			expect(checkpoint.items[1].state).toEqual({ status: 'quarantined', reason: 'receipt-conflict' });
+			expect(checkpoint.cursor).toBe(0);
+		}
+	});
+
+	it('binds out-of-batch observations to the report and blocks reuse across resume', () => {
+		const outside = receiptFor(start([other]), 0);
+		const preview = dryRunFileBatch(scope, [first], [outside]);
+		const empty = dryRunFileBatch(scope, [first]);
+		expect(preview.rows).toEqual(empty.rows);
+		expect(preview.reportSha256).not.toBe(empty.reportSha256);
+		expect(() => approveFileBatch({ ...preview, bindings: [] }, approvalFor(preview))).toThrow();
+		const batch = approveFileBatch(preview, approvalFor(preview));
+		const resumed = setFileBatchPaused(setFileBatchPaused(batch, true), false);
+		const blocked = confirm(resumed, 0);
+		expect(blocked.items[0].state).toEqual({ status: 'quarantined', reason: 'receipt-conflict' });
+		expect(blocked.cursor).toBe(0);
+	});
+
+	it('remembers a conflicted lookup even when the reply claims a sibling or malformed key', () => {
+		const batch = start([first, other]);
+		const sibling = receiptFor(batch, 1);
+		for (const key of [sibling.key, '']) {
+			const rejected = step(batch, 0, { type: 'lookup', receipt: { ...sibling, key } }).checkpoint;
+			expect(rejected.items[0].state.status).toBe('quarantined');
+			const blocked = confirm(rejected, 1);
+			expect(blocked.items[1].state.status).toBe('quarantined');
+			expect(blocked.cursor).toBe(0);
+		}
 	});
 
 	it('blocks missing, conflicting, misbound and reused target receipts', () => {
