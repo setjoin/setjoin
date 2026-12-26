@@ -359,6 +359,7 @@ describe('DriveApp', () => {
 		await fireEvent.keyDown(heading, { key: 'Escape' });
 		expect(heading).not.toBeInTheDocument();
 		expect(row).not.toHaveFocus();
+		expect(search).toHaveFocus();
 	});
 
 	it('on narrow viewports (<=1279px), opens VersionDrawer as overlay and opens BranchPanel on demand with stacked Escape', async () => {

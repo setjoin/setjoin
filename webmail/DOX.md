@@ -885,21 +885,32 @@ conflict branches and replays separately. A timeout or an unknown commit
 outcome triggers a refresh without resubmitting the change. Keep these
 behaviors covered by DriveApp, VersionDrawer, CompareView and versionSave tests.
 
-In Drive, activate the file button to enter version history. The inline
-drawer focuses the file heading. Overlay drawers and nested prompts use the
-shared focus stack. Escape dismisses the innermost field or prompt first.
-Closing version history returns focus to the file button. Keep that keyed
-button mounted during version and label refreshes.
+In Drive, Enter or Space on a file opens version history. The inline drawer
+focuses the file heading. Overlay drawers and nested prompts use the shared
+focus stack. Tab and Shift+Tab reach the editor choices, save actions and
+version controls. Check out and Check in share one button to preserve focus.
+Escape dismisses the innermost field or prompt first. Cancelling a change
+note or branch prompt returns to Save. A refused launch leaves the editor
+button available for retry. Closing history returns to the keyed file
+button, or to Search or Back when the original result has disappeared.
+If a session or access failure removes the row, focus the alert's Close
+button. Keep the file button mounted during version and label refreshes.
 
-Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file
-and whether editing opens a tab or a desktop app. Provider discovery and
-launch still depend on existing grants. The drawer announces Drive version
-saves and submitted change notes politely, and failures and conflicts
-assertively. The upload tray handles errors after the author leaves the
-file. Typing stays quiet. External editor saves and document comments
-are outside the current handoff API. OfficeEntry.test.ts covers the three
-Drive paths separately. Native editor and OS screen-reader comparison
-requires a separate isolated run for each family.
+Word (DOCX), Excel (XLSX) and PowerPoint (PPTX) controls describe the file,
+the web or desktop destination and applicable restrictions. Provider discovery
+and launch still depend on existing grants. Keep focus outlines visible in
+forced colors and wrap actions and scroll short dialogs at high zoom.
+The drawer announces save receipts and recoverable conflicts politely.
+Blocking refusals and failures use an alert linked to the affected control.
+Typing and save progress stay quiet. Drive announces closure of its editing
+options after the drawer unmounts. The upload tray handles errors after the
+author leaves. The handoff API cannot observe external editor closure,
+external saves or document comments.
+
+`OfficeEntry.test.ts` covers keyboard and announcement behavior in Drive
+with mocked handoffs. Cross-family parity verification with native Windows
+Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
+pending for Word, Excel and PowerPoint (#1064).
 
 ### Guest G4 Drive view-only behavior
 

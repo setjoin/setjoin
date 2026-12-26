@@ -126,6 +126,7 @@
 	}
 
 	function handleSessionExpired() {
+		if (selectedFile) void focusAccessError();
 		fileTrigger = null;
 		listingGen += 1;
 		fileVersionGen += 1;
@@ -289,9 +290,7 @@
 			});
 			if (!current()) return;
 			const receipt = versionReceipt(result, 'drive.version.restored');
-			const message = t(receipt.message);
-			if (receipt.urgent) bannerError = message;
-			else bannerNotice = message;
+			bannerNotice = t(receipt.message);
 			if (result.wormPending) bannerNotice = [bannerNotice, t('drive.version.wormPendingBanner')].filter(Boolean).join(' ');
 			exitAsOf();
 			await loadListing();
@@ -328,6 +327,9 @@
 	// reload, and the shared version/banner state.
 	let versionStatus = $state<VersionStatus>();
 	let fileTrigger: HTMLButtonElement | null = null;
+	let closedEntry = $state('');
+	let errorBanner = $state<HTMLDivElement>();
+	const errorId = $props.id();
 	const versionSave = new VersionSaveFlow({
 		getSpaceId: () => selectedSpaceId,
 		getSelectedFile: () => selectedFile,
@@ -345,7 +347,7 @@
 		refreshSelectedFile,
 		onWormPending: surfaceWormPending,
 		onStatus: (status) => (versionStatus = status),
-		onError: (message) => (versionStatus = { message, urgent: true }),
+		onError: (message) => (versionStatus = { message, urgent: message !== 'drive.office.conflict' }),
 	});
 
 	async function loadSpaces() {
@@ -690,7 +692,14 @@
 		void loadListing();
 	}
 
+	// Revocation removes the triggering row. Wait until the drawer trap releases.
+	async function focusAccessError() {
+		await tick();
+		if (!selectedFile) errorBanner?.querySelector('button')?.focus();
+	}
+
 	function clearFileAccess(error: unknown) {
+		if (selectedFile) void focusAccessError();
 		fileVersionGen++;
 		listingGen++;
 		listingLoading = false;
@@ -706,6 +715,7 @@
 	}
 
 	async function selectFile(node: DriveNode) {
+		closedEntry = '';
 		const gen = ++fileVersionGen;
 		const targetNodeId = node.id;
 		const targetSpaceId = selectedSpaceId;
@@ -733,21 +743,25 @@
 	async function closeVersionDrawer() {
 		const trigger = fileTrigger;
 		const nodeId = selectedFile?.id;
+		const name = selectedFile?.name;
 		const gen = ++fileVersionGen;
 		fileTrigger = null;
 		selectedFile = null;
 		versions = [];
 		versionsError = '';
 		branchDrawerOpen = false;
-		if (!trigger || nodeId == null) return;
+		if (nodeId == null) return;
 
 		// A responsive overlay can have replaced the inline heading it captured.
 		// Wait for its focus trap to release before returning to the file list.
 		await tick();
 		if (gen !== fileVersionGen) return;
-		const button = trigger.isConnected ? trigger
-			: document.querySelector<HTMLButtonElement>(`[data-drive-node-id="${nodeId}"]`);
-		if (button && document.activeElement !== button) button.focus();
+		const button = trigger?.isConnected ? trigger
+			: trigger && document.querySelector<HTMLButtonElement>(`[data-drive-node-id="${nodeId}"]`);
+		// A search result or shared-item button disappears on navigation.
+		const target = button ?? document.querySelector<HTMLElement>('[data-drive-back], .drive-app__search input');
+		if (target && document.activeElement !== target) target.focus();
+		if (name && /\.(docx|xlsx|pptx)$/i.test(name)) closedEntry = t('drive.office.closed', { name });
 	}
 
 	function retryVersions() {
@@ -1198,12 +1212,13 @@
 
 <div class="drive-app">
 	<h1 class="sr-only">{t('app.drive')}</h1>
-	<div class="drive-app__banner" aria-live="polite">
+	<div class="sr-only" aria-live="polite" aria-atomic="true">{closedEntry}</div>
+	<div class="drive-app__banner">
 		{#if bannerError}
-			<div class="drive-app__error" role="alert">
+			<div class="drive-app__error" bind:this={errorBanner}>
 				<Icon name="AlertTriangle" size={14} />
-				<span>{bannerError}</span>
-				<Button variant="ghost" size="sm" onclick={() => (bannerError = '')}>{t('common.close')}</Button>
+				<span id={errorId} role="alert">{bannerError}</span>
+				<Button variant="ghost" size="sm" aria-describedby={errorId} onclick={() => (bannerError = '')}>{t('common.close')}</Button>
 			</div>
 		{/if}
 		{#if bannerNotice}
@@ -1230,7 +1245,7 @@
 				<div class="drive-app__main">
 					<div class="drive-app__toolbar">
 						<span class="drive-app__space-name">{quickView ? t(`drive.quick.${quickView}`) : virtualAnchor ? `${t('drive.quick.shared')} › ${virtualAnchor.name}` : selectedSpace.name}</span>
-						{#if virtualAnchor}<Button variant="ghost" size="sm" onclick={() => selectQuickView(virtualAnchor?.kind === 'share' ? 'shares' : 'shared')}><Icon name="ArrowLeft" size={14} />{t('drive.quick.back')}</Button>{/if}
+						{#if virtualAnchor}<Button data-drive-back variant="ghost" size="sm" onclick={() => selectQuickView(virtualAnchor?.kind === 'share' ? 'shares' : 'shared')}><Icon name="ArrowLeft" size={14} />{t('drive.quick.back')}</Button>{/if}
 						{#if !quickView}<div class="drive-app__search">
 							<Input
 								type="search"
@@ -1570,10 +1585,12 @@
 		title={t('drive.lock.saveAsBranch')}
 		onClose={() => versionSave.dismissSaveAsBranch()}
 	>
-		<p>{t('drive.lock.saveAsBranchPrompt', { name: versionSave.saveAsBranchPrompt.holderLabel })}</p>
+		<p id={errorId + '-branch'}>{t('drive.lock.saveAsBranchPrompt', { name: versionSave.saveAsBranchPrompt.holderLabel || t('drive.office.anotherUser') })}</p>
 		{#snippet footer()}
-			<Button variant="primary" onclick={() => versionSave.confirmSaveAsBranch()}>{t('drive.lock.saveAsBranch')}</Button>
-			<Button variant="secondary" onclick={() => versionSave.dismissSaveAsBranch()}>{t('common.cancel')}</Button>
+			<div class="drive-save-actions">
+				<Button variant="primary" aria-describedby={errorId + '-branch'} onclick={() => versionSave.confirmSaveAsBranch()}>{t('drive.lock.saveAsBranch')}</Button>
+				<Button variant="secondary" onclick={() => versionSave.dismissSaveAsBranch()}>{t('common.cancel')}</Button>
+			</div>
 		{/snippet}
 	</Dialog>
 {/if}
@@ -1636,6 +1653,41 @@
 		height: 100%;
 		overflow: hidden;
 	}
+	:global(.drive-save-actions) {
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: flex-end;
+		gap: var(--space-2);
+		min-width: 0;
+	}
+	:global(.drive-save-actions .sj-btn) {
+		max-width: 100%;
+		height: auto;
+		min-height: var(--control-height);
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		:global(.drive-save-actions .sj-btn) {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	/* At high zoom a pinned footer can leave no space for the note. */
+	@media (max-height: 480px) {
+		:global(.sj-dialog:has(.drive-save-actions)) {
+			display: block;
+			overflow-y: auto;
+		}
+	}
+
+	@media (forced-colors: active) {
+		:global(.sj-dialog:has(.drive-save-actions) :focus-visible) {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+		}
+	}
 	.drive-app__banner:empty {
 		display: none;
 	}
@@ -1650,6 +1702,7 @@
 	}
 	.drive-app__error span {
 		flex: 1;
+		overflow-wrap: anywhere;
 	}
 	.drive-app__notice {
 		display: flex;

@@ -161,6 +161,25 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(document.querySelector('form[action="https://office.test/browser/editor.html"]')).toBeNull();
 	});
 
+	it('explains why editing is unavailable without a head or a write grant', async () => {
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		officeChoices.mockResolvedValue({ choices: [{ providerId: 'Writer', available: true }] });
+		const { rerender } = render(VersionDrawer, {
+			node: node({ headVersionId: undefined }), versions: [], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		const launch = await screen.findByRole('button', { name: 'Edit in Writer' });
+		expect(launch).toHaveAttribute('aria-disabled', 'true');
+		expect(launch).toHaveAccessibleDescription(/Online editing requires a saved version/);
+		await fireEvent.click(launch);
+		expect(officeLaunch).not.toHaveBeenCalled();
+		await rerender({ canWrite: false });
+		expect(launch).not.toBeInTheDocument();
+		expect(screen.getByRole('heading', { level: 2 })).toHaveAccessibleDescription(/View only/);
+		expect(screen.queryByRole('alert')).toBeNull();
+	});
+
 	it('surfaces web launch errors and keeps the existing version actions available', async () => {
 		listBranches.mockResolvedValue([]);
 		officeChoices.mockResolvedValue({
@@ -356,7 +375,9 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(openForEdit).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check out' }));
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkout);
 		expect(checkOut).toHaveBeenCalled();
 	});
 
@@ -388,7 +409,9 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 			onView: noop,
 		});
 		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
-		await fireEvent.click(screen.getByRole('button', { name: 'Check in' }));
+		const checkin = screen.getByRole('button', { name: 'Check in' });
+		await vi.waitFor(() => expect(checkin).toHaveAttribute('aria-disabled', 'false'));
+		await fireEvent.click(checkin);
 		expect(closeLock).toHaveBeenCalled();
 	});
 

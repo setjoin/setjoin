@@ -14,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage, editorErrorKey, isUnauthorizedError, isAccessLostError } from '$lib/drive/errors';
+	import { editorErrorKey, isUnauthorizedError, isAccessLostError } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -74,7 +74,9 @@
 	const fileId = $derived(node.id);
 	const family = $derived(node.name.match(/\.(docx|xlsx|pptx)$/i)?.[1].toLowerCase());
 	const context = $derived(family ? t(`drive.office.${family}`) + ' · ' + node.name : node.name);
-	let notice = $state<VersionStatus>();
+	// A save belongs to the version controls. Other failures describe only
+	// the action that failed, even when several editors are offered.
+	let notice = $state<VersionStatus & { action?: string }>();
 	const message = $derived(notice ? t(notice.message) : '');
 	$effect(() => {
 		void fileId;
@@ -96,8 +98,17 @@
 		return { destroy: () => document.removeEventListener('keydown', handleKey) };
 	}
 
-	function reject(error: unknown, fallback?: string) {
-		notice = { message: editorErrorKey(error, fallback), urgent: true };
+	function reject(action: string, error: unknown, fallback?: string) {
+		notice = { action, message: editorErrorKey(error, fallback), urgent: true };
+	}
+
+	function description(action: string, hint?: string) {
+		return [
+			uid,
+			hint && uid + '-' + hint,
+			node.lock && uid + '-presence',
+			notice && (notice.action ?? 'save') === action && uid + '-notice',
+		].filter(Boolean).join(' ');
 	}
 	let officeRequestSeq = 0;
 
@@ -154,7 +165,7 @@
 				form.remove();
 			}
 		} catch (e) {
-			if (request === officeRequestSeq) reject(e);
+			if (request === officeRequestSeq) reject('online-' + choice.providerId, e);
 		} finally {
 			if (request === officeRequestSeq) officeLoading = false;
 		}
@@ -170,14 +181,18 @@
 			await mirror.openOffice(spaceId, node.id, appId);
 			if (request === officeRequestSeq) notice = undefined;
 		} catch (e) {
-			if (request === officeRequestSeq) reject(e, 'drive.office.open_failed');
+			if (request === officeRequestSeq) reject('local-' + appId, e, 'drive.office.open_failed');
 		} finally {
 			if (request === officeRequestSeq) officeLoading = false;
 		}
 	}
 
-	function pickFile() {
-		if (!versionStatus?.saving) fileInput?.click();
+	function pickFile(trigger: HTMLButtonElement) {
+		if (versionStatus?.saving) return;
+		// The native picker and any subsequent note/branch dialog must
+		// return to the visible button, including on picker cancellation.
+		trigger.focus();
+		fileInput?.click();
 	}
 
 	function handleFileChange(e: Event) {
@@ -400,7 +415,7 @@
 					if (isUnauthorizedError(e)) onSessionExpired?.();
 					else onAccessLost?.(e);
 				} else {
-					historyError = driveErrorMessage(e, 'drive.history.loadFailed');
+					historyError = t(editorErrorKey(e, 'drive.history.loadFailed'));
 				}
 			}
 		} finally {
@@ -454,10 +469,10 @@
 			await api.setLabel(versionId, label);
 			if (target !== node.id) return;
 			if (addingLabelFor === versionId) await finishLabel();
-			notice = { message: 'drive.office.labelSaved' };
+			notice = { action: 'label', message: 'drive.office.labelSaved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject(e);
+			if (target === node.id) reject('label-' + versionId, e);
 		} finally {
 			labelBusy = false;
 		}
@@ -471,10 +486,10 @@
 			if (document.activeElement === trigger) {
 				trigger.closest('.vd__labels')?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
 			}
-			notice = { message: 'drive.office.labelRemoved' };
+			notice = { action: 'label', message: 'drive.office.labelRemoved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			if (target === node.id) reject(e);
+			if (target === node.id) reject('label-' + versionId, e);
 		}
 	}
 
@@ -496,14 +511,34 @@
 	// depend only on node/canWrite, never on driveLocks' internals.
 	// Keep the checkout through listing and head refreshes of the same file.
 	const checkoutId = $derived(canWrite ? fileId : null);
+	let checkoutBusy = $state(false);
 	$effect(() => {
 		const id = checkoutId;
+		checkoutBusy = false;
 		if (id === null) return;
-		untrack(() => void driveLocks.openForEdit(id, {
-			name: node.name, versionId: node.headVersionId ?? null, branchId: null,
-		}));
+		untrack(() => void acquireLock(id, false));
 		return () => untrack(() => driveLocks.close());
 	});
+
+	async function acquireLock(id: number, hard: boolean) {
+		if (checkoutBusy) return;
+		checkoutBusy = true;
+		try {
+			// Check-in releases the store's file identity as well as the lock.
+			if (hard && driveLocks.nodeId !== null) await driveLocks.checkOut();
+			else await driveLocks.openForEdit(id, {
+				name: node.name, versionId: node.headVersionId ?? null, branchId: null,
+				...(hard && { hardRequired: true }),
+			});
+			if (id !== checkoutId) return;
+			if (hard && driveLocks.presence) notice = { action: 'lock', message: 'drive.errors.BZ145', urgent: true };
+			else if (notice?.action === 'lock') notice = undefined;
+		} catch (error) {
+			if (id === checkoutId) reject('lock', error);
+		} finally {
+			if (id === checkoutId) checkoutBusy = false;
+		}
+	}
 
 	// ── P4 Task 14 / P6 Task 12 / Task 13: watch toggle ───────────────────────
 	// `watching` reads the shared driveWatches store (§5.6) so a toggle from
@@ -517,7 +552,7 @@
 		try {
 			await driveWatches.toggle(node.id);
 		} catch (e) {
-			reject(e);
+			reject('watch', e);
 		}
 	}
 </script>
@@ -533,11 +568,16 @@
 >
 	{#snippet headerActions()}
 		{#if canWrite}
-			{#if driveLocks.mode === 'hard'}
-				<Button variant="ghost" size="sm" onclick={() => driveLocks.close()}>{t('drive.lock.checkIn')}</Button>
-			{:else}
-				<Button variant="ghost" size="sm" onclick={() => driveLocks.checkOut()}>{t('drive.lock.checkOut')}</Button>
-			{/if}
+			<Button
+				variant="ghost" size="sm"
+				aria-disabled={checkoutBusy}
+				aria-describedby={description('lock')}
+				onclick={() => {
+					if (checkoutBusy) return;
+					if (driveLocks.mode === 'hard') driveLocks.close();
+					else void acquireLock(fileId, true);
+				}}
+			>{t(driveLocks.mode === 'hard' ? 'drive.lock.checkIn' : 'drive.lock.checkOut')}</Button>
 		{/if}
 		{#if onOpenBranches}
 			<IconButton label={t('drive.branch.panel')} size="sm" onclick={onOpenBranches}>
@@ -549,6 +589,7 @@
 			size="sm"
 			active={watching}
 			aria-pressed={watching}
+			aria-describedby={description('watch')}
 			onclick={toggleWatch}
 		>
 			<Icon name={watching ? 'BellRing' : 'Bell'} size={16} />
@@ -556,17 +597,23 @@
 	{/snippet}
 
 	{#key node.id}
-		<h2 class="vd__context" tabindex="-1" use:enterDrawer id={uid}>{context}</h2>
+		<h2 class="vd__context" tabindex="-1" use:enterDrawer id={uid} aria-describedby={family ? uid + '-hint' : undefined}>{context}</h2>
 	{/key}
+	{#if family}
+		<p class="vd__hint" id={uid + '-hint'}>
+			{#if !canWrite}{t('drive.history.current.viewOnly')} · {/if}
+			{t('drive.office.keyboard')}
+		</p>
+	{/if}
 	{#if node.lock}
-		<span class="vd__presence" aria-live="polite">
+		<span class="vd__presence" id={uid + '-presence'}>
 			<Icon name="Lock" size={12} />
 			{t('drive.lock.editingSince', { name: node.lock.holderName, time: formatDateTime(node.lock.acquiredAt) })}
 		</span>
 	{/if}
 
 	{#if canWrite}
-		<div class="vd__upload">
+		<div class="vd__upload" role="group" aria-labelledby={uid}>
 			<input
 				bind:this={fileInput}
 				type="file"
@@ -575,34 +622,47 @@
 				aria-hidden="true"
 				tabindex="-1"
 			/>
-			{#if officeChoices.length}<span class="sr-only" id={uid + "-online"}>{t('drive.office.online')}</span>{/if}
+			{#if officeChoices.length}
+				<span class:sr-only={!!node.headVersionId} id={uid + '-online'}>
+					{t(node.headVersionId ? 'drive.office.online' : 'drive.office.noVersion')}
+				</span>
+			{/if}
 			{#if localOfficeChoices.length}<span class="sr-only" id={uid + "-local"}>{t('drive.office.local')}</span>{/if}
 			{#each officeChoices as choice (choice.providerId)}
-				<Button variant="secondary" size="sm" onclick={() => openOnline(choice)} aria-disabled={officeLoading || !node.headVersionId} aria-describedby={uid + ' ' + uid + '-online'}>
+				<Button variant="secondary" size="sm" onclick={() => openOnline(choice)} aria-disabled={officeLoading || !node.headVersionId} aria-describedby={description('online-' + choice.providerId, 'online')}>
 					{t('drive.office.edit_online', { provider: choice.providerId })}
 				</Button>
 			{/each}
 			{#each localOfficeChoices as app (app.id)}
-				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)} aria-disabled={officeLoading} aria-describedby={uid + ' ' + uid + '-local'}>
+				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)} aria-disabled={officeLoading} aria-describedby={description('local-' + app.id, 'local')}>
 					{t('drive.office.open_local', { app: app.label })}
 				</Button>
 			{/each}
-			<Button variant="secondary" size="sm" onclick={pickFile} aria-disabled={versionStatus?.saving} aria-describedby={uid}>
+			{#if classification === 'gxp'}
+				<span class="sr-only" id={uid + '-note'}>{t('drive.version.changeNotePrompt')}</span>
+			{/if}
+			<Button variant="secondary" size="sm" onclick={(event) => pickFile(event.currentTarget)} aria-disabled={versionStatus?.saving} aria-describedby={description('save', classification === 'gxp' ? 'note' : undefined)}>
 				{family ? t('drive.office.upload') : t('drive.upload.drop')}
 			</Button>
 		</div>
 	{/if}
-	<div aria-live="polite" aria-atomic="true">{notice?.urgent ? '' : message}</div>
-	<div class:vd__error={notice?.urgent} aria-live="assertive" aria-atomic="true">{notice?.urgent ? message : ''}</div>
+	<div id={uid + '-notice'}>
+		<div role="status" aria-live="polite" aria-atomic="true">{!notice?.urgent && !notice?.saving && !notice?.action ? message : ''}</div>
+		{#if notice?.urgent}
+			<div class="vd__error" role="alert">{message}</div>
+		{:else if notice?.saving || notice?.action}
+			{message}
+		{/if}
+	</div>
 
 	{#if loading}
 		<div class="vd__loading"><Spinner /></div>
 	{:else}
 		{#if versionsError}
 			<div class="vd__versions-error" role="alert">
-				<p class="vd__error">{versionsError}</p>
+				<p class="vd__error" id={uid + '-load'}>{versionsError}</p>
 				{#if onRetryVersions}
-					<Button variant="secondary" size="sm" onclick={onRetryVersions}>{t('common.retry')}</Button>
+					<Button variant="secondary" size="sm" aria-describedby={uid + '-load'} onclick={onRetryVersions}>{t('common.retry')}</Button>
 				{/if}
 			</div>
 		{/if}
@@ -620,7 +680,7 @@
 					<dl class="vd__facts">
 						<div>
 							<dt>{t('drive.history.current.version')}</dt>
-							<dd>{currentVersion ? `v${currentVersion.id}` : t('drive.history.current.none')}</dd>
+							<dd>{currentVersion ? t('drive.office.version', { id: currentVersion.id }) : t('drive.history.current.none')}</dd>
 						</div>
 						<div>
 							<dt>{t('drive.history.current.saved')}</dt>
@@ -643,7 +703,6 @@
 							class:vd__coverage--warning={freshnessLevel(historyCoverage.freshnessSeconds) === 'warning'}
 							class:vd__coverage--stale={freshnessLevel(historyCoverage.freshnessSeconds) === 'stale'}
 							class="vd__coverage"
-							role={freshnessLevel(historyCoverage.freshnessSeconds) === 'stale' ? 'alert' : 'status'}
 						>
 							<strong>{historyFreshnessLabel()}</strong>
 							<span>{historyCoverageLabel()}</span>
@@ -734,8 +793,8 @@
 			{/if}
 		{:else if historyStatus === 'error'}
 			<div class="vd__history-error" role="alert">
-				<span>{historyError}</span>
-				<Button variant="ghost" size="sm" onclick={retryHistory}>{t('drive.history.retry')}</Button>
+				<span id={uid + '-history'}>{historyError}</span>
+				<Button variant="ghost" size="sm" aria-describedby={uid + '-history'} onclick={retryHistory}>{t('drive.history.retry')}</Button>
 			</div>
 		{/if}
 
@@ -781,6 +840,7 @@
 													type="button"
 													class="vd__label-remove"
 													aria-label={t('drive.label.remove', { label })}
+													aria-describedby={description('label-' + version.id)}
 													onclick={(event) => removeVersionLabel(version.id, label, event.currentTarget)}
 												>
 													<Icon name="X" size={10} />
@@ -795,13 +855,18 @@
 												readonly={labelBusy}
 												use:focusInput
 												aria-label={t('drive.label.add') + ' · ' + t('drive.office.version', { id: String(version.id) })}
+												aria-describedby={description('label-' + version.id, 'label-help')}
 												bind:value={labelValue}
 												placeholder={t('drive.label.placeholder')}
 												onblur={() => {
 													if (!labelValue.trim()) addingLabelFor = null;
 												}}
 												onkeydown={(e) => {
-													if (e.key === 'Enter') submitLabel(version.id);
+													if (e.isComposing) {
+														e.stopPropagation();
+														return;
+													}
+													if (e.key === 'Enter') void submitLabel(version.id);
 													if (e.key === 'Escape') {
 														e.preventDefault();
 														e.stopPropagation();
@@ -809,6 +874,7 @@
 													}
 												}}
 											/>
+											<span class="vd__hint" id={uid + '-label-help'}>{t('drive.office.labelKeys')}</span>
 										{:else}
 											<span class="vd__add">
 												<IconButton
@@ -848,7 +914,7 @@
 									</Button>
 								{/if}
 								{#if canWrite && !isCurrent}
-									<Button variant="ghost" size="sm" aria-disabled={versionStatus?.saving} onclick={() => !versionStatus?.saving && onRestoreAsNew(version)}>
+									<Button variant="ghost" size="sm" aria-describedby={description('save')} aria-disabled={versionStatus?.saving} onclick={() => !versionStatus?.saving && onRestoreAsNew(version)}>
 										{t('drive.version.restoreAsNew')}
 									</Button>
 								{/if}
@@ -884,7 +950,20 @@
 		margin: var(--space-1) 0;
 		overflow-wrap: anywhere;
 	}
+	.vd__hint {
+		margin: 0 0 var(--space-2);
+		color: var(--text-caption);
+		font-size: var(--text-sm);
+	}
+	:global(.version-drawer .sj-drawer__head-actions) {
+		flex-shrink: 1;
+		justify-content: flex-end;
+	}
+	:global(.version-drawer .sj-drawer__title) {
+		flex-shrink: 2;
+	}
 	:global(.version-drawer .sj-drawer__head-actions),
+	.vd__history-error,
 	.vd__row-head,
 	.vd__row-actions,
 	.vd__history-row-head,
@@ -899,6 +978,10 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
+	:global(.version-drawer:focus-visible) {
+		outline: var(--space-0-5) solid var(--accent);
+		outline-offset: calc(-1 * var(--space-0-5));
+	}
 	:global(.version-drawer :focus-visible) {
 		outline: var(--space-0-5) solid transparent;
 		box-shadow: var(--focus-ring);
@@ -912,8 +995,12 @@
 	}
 
 	@media (forced-colors: active) {
+		:global(.version-drawer:focus-visible),
 		:global(.version-drawer :focus-visible) {
-			outline-color: Highlight;
+			outline: var(--space-0-5) solid Highlight;
+		}
+		.vd__error {
+			border: 1px solid CanvasText;
 		}
 		.vd__row, .vd__label-input, .vd__upload {
 			border-color: CanvasText;
@@ -932,7 +1019,7 @@
 		display: inline-flex;
 		align-items: center;
 		gap: var(--space-1);
-		font-size: var(--text-xs);
+		font-size: var(--text-sm);
 		color: var(--text-caption);
 		width: 100%;
 		padding-bottom: var(--space-2);
@@ -1111,6 +1198,8 @@
 	}
 	.vd__label-chip {
 		display: inline-flex;
+		max-width: 100%;
+		overflow-wrap: anywhere;
 		align-items: center;
 		gap: 4px;
 		font-size: var(--text-xs);
@@ -1128,7 +1217,8 @@
 		cursor: pointer;
 	}
 	.vd__label-input {
-		font-size: var(--text-xs);
+		max-width: 100%;
+		font-size: var(--text-sm);
 		border: 1px solid var(--border-accent);
 		border-radius: var(--radius-xs);
 		padding: 1px 6px;
