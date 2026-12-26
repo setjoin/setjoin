@@ -6,6 +6,7 @@ pub mod conflict;
 pub mod drive;
 pub mod migrations;
 pub mod on_demand;
+pub mod restore;
 pub mod schema;
 pub mod store;
 

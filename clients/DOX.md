@@ -185,6 +185,10 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 - **Encryption** — SQLCipher whole-DB page-level: AES-256 default; **国密 SM4 (SM4-GCM/SM4-XTS, never raw CBC)** via a **C/Rust** custom-cipher provider wired with `SQLCIPHER_CRYPTO_CUSTOM` — RustCrypto `sm4` or GmSSL/Tongsuo C, **NOT** Go `emmansun/gmsm` (server-side only; cannot link into the Rust+C crate) — validated against GM/T 0002/0003/0004 KATs in CI (offline #3); PQ deferred. Pure-software caps at GM/T 0028 安全二级; SKF/SDF build variant for 等保三级. See [ARCH-015](../docs/adr/ARCH-015-platform-crypto-sm4-key-custody.md).
 - **Explicitly NOT the deleted mail-core** — mail-core carried a Rust sync engine + a JMAP client. offline-core has none of that; the sync engines are TS. See `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 
+##### Drive restore recovery (F06, #1117)
+
+[`offline-core::restore`](rust/offline-core/src/restore.rs) checks explicit approval against the scoped object, target path, source version and SHA-256, head, restore epoch and live rights. Trash recovery keeps the head. History recovery appends a version. Both advance the epoch. The caller must persist it with the object and retain each delete’s original epoch and head across reconnects. [Local tests](rust/offline-core/tests/f06_restore.rs) cover the pure transitions and typed refusals. Server wiring and real two-device sync parity remain pending.
+
 ##### F03 Drive conflict preservation (#1116)
 
 [`offline-core::conflict`](rust/offline-core/src/conflict.rs) compares base, local and remote snapshots by account, space and object ID. Pin both versions and persist `Pending` before exclusive copy creation. On recovery, check the copy ID and destination. Verify the copy and both heads at confirmation, then persist `Committed` before dispatching a conditional version append keyed by conflict ID. [Recovery tests](rust/offline-core/tests/f03_conflict.rs) exercise the pure model. Storage integration, server wiring and real two-Windows-device sync parity (F07 #1150) remain pending.
@@ -262,5 +266,5 @@ Folded the eng-review **electron-native security-hardening** dimension into the 
 ## Child DOX Index
 
 - `rust/capability-session/` — one pure Rust guard/offline session authority: lock generation, secure KV, profile normalization, store lifecycle, wipe, and verified attachment caching. No MAM lifecycle, shell UI, OS capability, or bridge IDL ownership.
-- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives and [F03 conflict preservation](#f03-drive-conflict-preservation-1116). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
+- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives, [F03 conflict preservation](#f03-drive-conflict-preservation-1116), and [F06 restore recovery](#drive-restore-recovery-f06-1117). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 - `rust/setjoin-agent/` — cross-platform Agent Access Door CLI (`login`, `<domain> <cmd> --json`, `action-status`, `mcp-stdio`, `skill`) and bundled `< 500`-line `SKILL.md` + 1-level `references/`. See [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md).
