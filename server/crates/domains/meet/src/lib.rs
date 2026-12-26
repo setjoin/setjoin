@@ -22,6 +22,7 @@ pub mod screen_share_guard;
 pub mod screen_share_office_policy;
 pub mod sql;
 pub mod waiting_room_guard;
+pub mod whiteboard_op_guard;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 
