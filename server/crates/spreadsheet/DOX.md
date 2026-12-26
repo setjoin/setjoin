@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X14)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -336,11 +336,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+A scalar formula result is a finite `Number`, `Text`, `Boolean` or `Error`.
+An empty reference becomes `Number(0)` at the top level. C04 spills multi-cell
+results and supports explicit intersection with `@`. Passing an entire range
+where a scalar is required yields `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins include `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,61 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### Descriptive statistics and conditional counts (X14, #1088)
+
+`src/eval.rs` retains reference types and sparse cell coordinates, including
+live spill followers. `src/criteria.rs` adapts the X01 `SUMIF`/`SUMIFS` matcher
+from revision `86c51dfd2`. `src/functions_x14.rs` evaluates the conditional
+aggregates and statistics. This profile adds no workbook API or runtime
+dependency.
+
+- `COUNT` counts numbers and date serials in references and arrays. It
+  ignores referenced errors and counts direct logical values and numeric
+  text. `COUNTA` counts every non-empty value, including errors and `""`.
+  `COUNTBLANK` counts absent cells, explicit blanks and `""`. The two counts
+  therefore overlap on empty strings.
+- `AVERAGE`, `MIN`, `MAX`, `MEDIAN`, `GEOMEAN`, `HARMEAN`, `TRIMMEAN`, `AVEDEV`,
+  `DEVSQ`, `MODE.SNGL` and `MODE.MULT` skip referenced or array text,
+  logicals and blanks. They coerce direct numeric text and logicals and
+  propagate sample errors. `AVERAGEA`, `MINA` and `MAXA` skip blanks, count
+  referenced text as zero and use 1/0 for true/false. Direct numeric text
+  converts to its number and other direct text contributes zero to these
+  three functions. Variadic calls accept up to 255 arguments.
+- `COUNTIF`, `COUNTIFS`, `AVERAGEIF`, `AVERAGEIFS`, `MAXIFS` and `MINIFS`
+  align references by relative row and column. All ranges must have the
+  same shape, including an explicit `AVERAGEIF` result range. Bad shapes or
+  argument lists give `#VALUE!`. The plural forms combine 1–127 range and
+  criterion pairs with AND. Only selected numeric results contribute, and
+  a selected result error propagates. Without a separate result range,
+  `AVERAGEIF` averages its matching criteria cells.
+- Criteria support `=`, `<>`, `<`, `<=`, `>` and `>=`. Text matching ignores
+  case. Equality and inequality accept `*` for any sequence, `?` for one
+  character and `~` to escape `*`, `?` or `~`. Numeric equality also compares
+  numeric text. A blank criterion cell supplies zero. An empty string or
+  `"="` matches blanks and empty strings, while `"<>"` excludes both.
+  Whole-column counts include implicit blanks without materializing them.
+  Wildcard retries consume the evaluation work budget.
+- `GEOMEAN` averages logarithms and `HARMEAN` scales reciprocals by the
+  minimum. Either returns `#NUM!` for any nonpositive sample. `AVEDEV` and
+  `DEVSQ` shift and scale inputs before measuring absolute and squared
+  deviations from the mean. Sums use compensation. Nonfinite statistics
+  return `#NUM!`. `TRIMMEAN` removes `floor(n * percent / 2)` sorted values
+  from each end and returns `#NUM!` unless `0 <= percent < 1`.
+- Empty numeric samples give zero for all extrema and `#DIV/0!` for
+  `AVERAGE`, `AVERAGEA`, `AVERAGEIF` and `AVERAGEIFS`. They give `#NUM!` for
+  `GEOMEAN`, `HARMEAN`, `TRIMMEAN`, `MEDIAN`, `AVEDEV` and `DEVSQ`.
+- Both modes return `#N/A` without repeats. `MODE.SNGL` chooses the smallest
+  tied mode. `MODE.MULT` returns distinct tied modes in ascending order in
+  one column through C04. One mode produces a scalar. The evaluator accepts
+  the OOXML `_xlfn.` prefix on both modes and on `MINIFS` and `MAXIFS`.
+
+Run `cargo test -p setjoin-spreadsheet --test x14_stats_desc` from `server/`.
+The synthetic suite checks all 23 functions with clean and poisoned XLSX
+caches, incremental A1 edits, full calculation, spill recovery and save/reopen.
+**Native Windows Excel LTSC 2024 parity is pending**, including per-function
+empty-sample errors, tie order, criteria coercion and spilled XLSX results.
 
 ### Defined-name API
 
@@ -620,9 +672,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Additional suites cover spills, structured tables, internal pivots,
+PDF output and X14 statistics. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -966,13 +1017,11 @@ same operations remains pending in an authorized isolated environment.
   insert/delete is implemented from the documented rules here and is not
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
-  C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  The evaluator covers the synthetic-tested core, C04 arrays and X14
+  statistics documented above. Remaining gaps include volatile functions,
+  locale/date formatting parity, Excel's General-format text rendering for
+  numbers and complex-currency/accounting rounding.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
