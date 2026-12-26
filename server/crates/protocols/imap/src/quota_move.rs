@@ -231,6 +231,9 @@ pub struct MovePlan {
 
 fn endpoint(token: &str, last: u32, kind: MoveKind) -> Result<u32, Error> {
     if token == "*" {
+        if kind == MoveKind::Move && last == 0 {
+            return Err(Error::InvalidSequenceSet);
+        }
         return Ok(last);
     }
     if token.starts_with('0') || !token.bytes().all(|b| b.is_ascii_digit()) {
@@ -647,6 +650,18 @@ mod tests {
         assert_eq!(none.encode_responses(), "");
         let empty = plan_move(MoveKind::UidMove, "1:*", &[], destination(&[])).unwrap();
         assert_eq!(none, empty);
+    }
+
+    #[test]
+    fn empty_mailbox_has_no_last_sequence_number_but_uid_move_can_match_nothing() {
+        for set in ["*", "*:*"] {
+            assert_eq!(
+                plan_move(MoveKind::Move, set, &[], destination(&[])),
+                Err(Error::InvalidSequenceSet)
+            );
+            let plan = plan_move(MoveKind::UidMove, set, &[], destination(&[])).unwrap();
+            assert!(plan.entries().is_empty());
+        }
     }
 
     #[test]

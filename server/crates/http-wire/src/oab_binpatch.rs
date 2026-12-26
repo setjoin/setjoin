@@ -309,7 +309,7 @@ fn verify_envelope(file: &File<'_>, base: Revision, mut input: &[u8]) -> Result<
         let decoded = word(&mut input)?;
         let source = word(&mut input)?;
         let _target_block_crc = word(&mut input)?;
-        if encoded > MAX_BLOCK_BYTES || decoded > block_max || source > MAX_BLOCK_BYTES {
+        if encoded > MAX_BLOCK_BYTES || decoded > block_max || source > block_max {
             return Err(Error::InvalidBlock);
         }
         // Charge only patch payload, never header, padding or reference data.
@@ -649,6 +649,17 @@ mod tests {
             bad[word] = value;
             assert_eq!(verify_envelope(&diff(), BASE, &words(&bad)), Err(expected));
         }
+    }
+
+    #[test]
+    fn source_must_fit_each_declared_block_even_when_totals_match() {
+        let exact = words(&[3, 2, 8, 12, 16, 11, 22, 4, 8, 4, 0, 1, 4, 8, 8, 0, 2]);
+        assert!(verify_envelope(&diff(), BASE, &exact).is_ok());
+        let oversized = words(&[3, 2, 8, 12, 16, 11, 22, 4, 8, 3, 0, 1, 4, 8, 9, 0, 2]);
+        assert_eq!(
+            verify_envelope(&diff(), BASE, &oversized),
+            Err(Error::InvalidBlock)
+        );
     }
 
     #[test]

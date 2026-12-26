@@ -165,11 +165,25 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
+    fn validate(&self) -> Result<(), Error> {
+        if self.tenant_id <= 0 || self.mailbox_id <= 0 || self.actor_user_id <= 0 {
+            return Err(Error::InvalidIdentity);
+        }
+        if self.occurred_at_us < 0 {
+            return Err(Error::InvalidTimestamp);
+        }
+        if self.message_id.is_some_and(|id| id <= 0) {
+            return Err(Error::InvalidMessageId);
+        }
+        Ok(())
+    }
+
     /// Attach the assigned audit ID for the mailbox audit query projector.
     pub fn into_row(self, id: i64) -> Result<AuditRow<'static>, Error> {
         if id <= 0 {
             return Err(Error::InvalidEventId);
         }
+        self.validate()?;
         Ok(AuditRow {
             key: Cursor {
                 occurred_at_us: self.occurred_at_us,
@@ -201,50 +215,41 @@ impl AuditPolicy {
     /// Validate before suppression. With auditing enabled, surface an admin
     /// bypass match even when the action was omitted from the selected set.
     pub fn evaluate(&self, access: MailboxAccess, bypass: &BypassList) -> Result<Decision, Error> {
-        if access.tenant_id <= 0
-            || access.mailbox_id <= 0
-            || access.owner_user_id <= 0
-            || access.actor_user_id <= 0
-        {
+        if access.owner_user_id <= 0 {
             return Err(Error::InvalidIdentity);
         }
-        if access.occurred_at_us < 0 {
-            return Err(Error::InvalidTimestamp);
-        }
-        if access.message_id.is_some_and(|id| id <= 0) {
-            return Err(Error::InvalidMessageId);
-        }
+        let event = AuditEvent {
+            tenant_id: access.tenant_id,
+            mailbox_id: access.mailbox_id,
+            actor_user_id: access.actor_user_id,
+            logon_type: access.logon_type(),
+            action: access.action,
+            message_id: access.message_id,
+            occurred_at_us: access.occurred_at_us,
+        };
+        event.validate()?;
         if !self.enabled {
             return Ok(Decision::Disabled);
         }
-        let logon_type = access.logon_type();
         if bypass
             .identities
-            .contains(&(access.tenant_id, access.actor_user_id))
+            .contains(&(event.tenant_id, event.actor_user_id))
         {
-            return Ok(if logon_type == LogonType::Admin {
+            return Ok(if event.logon_type == LogonType::Admin {
                 Decision::AdminBypassWarning
             } else {
                 Decision::Bypassed
             });
         }
-        let selected = match logon_type {
+        let selected = match event.logon_type {
             LogonType::Owner => &self.owner,
             LogonType::Delegate => &self.delegate,
             LogonType::Admin => &self.admin,
         };
-        if !selected.contains(&access.action) {
+        if !selected.contains(&event.action) {
             return Ok(Decision::NotSelected);
         }
-        Ok(Decision::Audit(AuditEvent {
-            tenant_id: access.tenant_id,
-            mailbox_id: access.mailbox_id,
-            actor_user_id: access.actor_user_id,
-            logon_type,
-            action: access.action,
-            message_id: access.message_id,
-            occurred_at_us: access.occurred_at_us,
-        }))
+        Ok(Decision::Audit(event))
     }
 }
 
@@ -440,6 +445,46 @@ mod tests {
             policy.evaluate(bad_message, &bypass),
             Err(Error::InvalidMessageId)
         );
+    }
+
+    #[test]
+    fn into_row_revalidates_public_event_fields() {
+        let event = AuditEvent {
+            tenant_id: 7,
+            mailbox_id: 31,
+            actor_user_id: 93,
+            logon_type: Delegate,
+            action: SendAs,
+            message_id: None,
+            occurred_at_us: 0,
+        };
+        assert!(event.into_row(1).is_ok());
+        for invalid in [
+            AuditEvent {
+                tenant_id: 0,
+                ..event
+            },
+            AuditEvent {
+                mailbox_id: -1,
+                ..event
+            },
+            AuditEvent {
+                actor_user_id: 0,
+                ..event
+            },
+        ] {
+            assert_eq!(invalid.into_row(1).err(), Some(Error::InvalidIdentity));
+        }
+        let bad_time = AuditEvent {
+            occurred_at_us: -1,
+            ..event
+        };
+        let bad_message = AuditEvent {
+            message_id: Some(0),
+            ..event
+        };
+        assert_eq!(bad_time.into_row(1).err(), Some(Error::InvalidTimestamp));
+        assert_eq!(bad_message.into_row(1).err(), Some(Error::InvalidMessageId));
     }
 
     #[test]
