@@ -771,6 +771,20 @@ caption round trips and original package preservation on synthetic PPTX
 exports. Native PowerPoint LTSC 2024 parity, capture hardware, online
 captioning, rendered PDF comparison and video playback remain **unverified**.
 
+## Microsoft 365 and legacy playback (D19, #1035)
+
+`compat_365::Catalog::compare(M365)` compares synthetic in-memory observations
+against an independent `LTSC_2024` fixture. `group` separates `Added`, `Changed`,
+`Preview` and `LegacyPlayOnly` across fonts, media, object animations and exact
+slide transition variants. Only explicit baseline absence can establish an
+addition. Missing observations stay pending in `rows` and duplicate keys fail
+the comparison. Playback alone grants neither selection nor re-editing.
+
+`tests/d19_compat_365.rs` pins the baseline across candidate revisions. These
+fixtures do not change package admission or playback. Live wiring, complete
+build inventories, approved legacy decks and isolated LTSC 2024 versus 365
+operation, keyframe and timing checks remain **未验 / NOT RUN**.
+
 ## Verification
 
 ```powershell

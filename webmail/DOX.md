@@ -1035,6 +1035,23 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Legacy macro and add-in inventory (#1007)
+
+[`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
+synthetic descriptions of macros, VBA modules, XLM, Office Scripts, COM, VSTO,
+Office.js, connectors and workflows with separate static reviews. Supply
+plain data and record automatic triggers in `events`. A denial blocks the
+item. Missing evidence, approval, capabilities or an exact sample match
+leaves review pending. A reviewed null action means no native equivalent.
+Events, permissions, external dependencies or side effects require separate
+approval before a mapped workflow can be a native rebuild candidate.
+
+The [synthetic tests](src/lib/extensions/macroInventory.test.ts) cover these
+decisions and English, Chinese and German summaries. Retaining originals
+inactive is a recommendation. Original compatibility remains unverified.
+The pure model opens no files, loads no add-ins and executes or migrates
+nothing. Live inventory, approval and UI wiring and host validation remain pending.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
@@ -1055,6 +1072,37 @@ invalidate the session and require fresh approval, even for a version-only
 change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
+
+### Self-hosted extension approval (#1050)
+
+[`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
+in-memory model for the trusted shell. Each frozen review binds organization,
+account, extension ID, HTTPS source, host, version and requested permissions.
+Admins select scopes for reading or editing documents and sending content.
+Users can consent only within that selection. Manifest replacement invalidates
+both decisions. Organization denial persists until a new admin decision.
+
+Bind work to its scope's abort signal. Revocation removes access before abort
+listeners run. Call `changeIdentity` on organization or account changes and
+pass `null` on sign-out to retire the instance. [Tests](src/lib/extensions/extensionApproval.test.ts)
+use synthetic inputs only. Rollout remains off. Live policy and identity
+checks, gateway enforcement, host integration and product acceptance are pending.
+
+### Assist and external processing (#1008)
+
+[`prepareAssist`](src/lib/extensions/assistGovernance.ts) builds a local preview
+of the action, object revision, exact text range, processor, location, retention
+and exit mechanism. Explicit consent to that preview releases only the scoped
+payload. The host assigns a unique request ID and supplies fresh identity,
+approval, access, time and connectivity at each step. Authorize immediately
+before handoff. Offline, expired, revoked or mismatched requests have no fallback.
+Writeback requires confirmation of the exact plain-text result and retains its
+request, approval and result trace.
+
+[Synthetic tests](src/lib/extensions/assistGovernance.test.ts) target the pure
+module. It performs no transport, storage or edits. Existing Assist callers
+do not use this flow yet. Server enforcement, human review UI and live egress
+verification remain pending. This work does not enable rollout.
 
 ### Guest G4 Drive view-only behavior
 
