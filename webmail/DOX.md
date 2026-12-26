@@ -1263,6 +1263,18 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appFor
 
 ---
 
+### Private chat meetings (G09, #1177)
+
+[Model](src/lib/collab/privateChatMeeting.ts) and [tests](src/lib/collab/privateChatMeeting.test.ts)
+cover pure Stage 0 synthetic scenarios only. G09 remains **default OFF** and
+disconnected from the existing Start call flow. Either member of a verified
+two-person DM can start a meeting and invite specific users. A forwarded link
+grants nothing. Invitations grant no chat, file download or recording rights.
+Revocation returns all affected media session IDs with the updated roster.
+Leaving ends one session and preserves chat membership and invitations.
+Live server enforcement, media eviction, UI and second-device checks, and
+isolated Skype for Business and Teams comparisons remain pending.
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
