@@ -72,6 +72,14 @@ impl RecordQuorumGate {
         })
     }
 
+    pub(crate) fn meeting_id(&self) -> i64 {
+        self.scope.meeting_id
+    }
+
+    pub(crate) fn room(&self) -> RoomId {
+        self.scope.room
+    }
+
     pub fn state(&self) -> State {
         self.state
     }
