@@ -22,6 +22,8 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { loadGroups } from '$lib/stores/contactGroups';
 	import { mentionsAttachment } from '$lib/utils/attachmentReminder';
+	import SensitivityPicker from './mail/SensitivityPicker.svelte';
+	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import type { EmailAddress } from '$lib/types/jmap';
 	import { t, formatDate, formatDateTime } from '$lib/i18n';
 	import Icon from './Icon.svelte';
@@ -104,6 +106,7 @@
 		return compose.pendingDelivery;
 	});
 	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState);
+	const sensitivityBlocked = $derived(!!compose.sensitivityRefusal);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
 	let sent = $state(false);
@@ -548,7 +551,7 @@
 		if (opts.isRecoveredSnapshot) {
 			showToast(t('compose.draftRestored'));
 		} else {
-			if (opts.replyTo) {
+			if (opts.replyTo && !opts.omitReplyQuote) {
 				loadReplyContext(opts.replyTo);
 			}
 			if (opts.draftId) {
@@ -770,7 +773,7 @@
 		compose.sharedDraftReadOnly || compose.sharedDraftConflict ||
 		(compose.sharedAccountId !== null && !sharedAccounts.some((a) => a.id === compose.sharedAccountId))
 	);
-	const exitRetryBlocked = $derived(exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
+	const exitRetryBlocked = $derived(sensitivityBlocked || exitSaveForbidden || compose.uploading || compose.failedUploads.length > 0 || writeBlocked);
 
 	async function attemptExitSave() {
 		if (exitSaveBusy || !session || closed) return;
@@ -1049,6 +1052,7 @@
 			const [email] = await emailGet([replyToId], FULL_EMAIL_PROPS, undefined, compose.sharedAccountId);
 			if (email) {
 				if (!compose.to) compose.to = email.from?.[0]?.email || '';
+				if (blocks(messagePolicy(email), 'forward')) return;
 				const replyBodyHTML = email.bodyHTML || '';
 				const replyBodyText = email.bodyText || email.preview || '';
 				if (editorRef) {
@@ -1086,7 +1090,8 @@
 				compose.replyTo = email.replyTo?.[0]?.email || '';
 				compose.subject = email.subject || '';
 				compose.priority = email.priority === 1 ? 'high' : email.priority === -1 ? 'low' : 'normal';
-				compose.sensitivity = (email.sensitivity as typeof compose.sensitivity) || 'normal';
+				const policy = messagePolicy(email);
+				compose.sensitivity = policy.kind === 'advisory' ? policy.label : 'restricted';
 				compose.readReceipt = email.readReceiptRequested || false;
 				compose.scheduledAt = email.scheduledAt ? new Date(email.scheduledAt).toISOString().slice(0, 16) : '';
 				if (email.voteOptions?.length) { compose.useVoting = true; compose.voteOptions = email.voteOptions; }
@@ -1148,7 +1153,7 @@
 	async function saveDraft(current = captureEditor()): Promise<DraftOutcome | undefined> {
 		// buildMsg omits incomplete attachments. A receipt for that partial
 		// payload must never mark the editor as safe to close.
-		if (writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
+		if (sensitivityBlocked || writeBlocked || !current() || compose.uploading || compose.failedUploads.length > 0) return undefined;
 		const edit = revision;
 		const snapshot = draftFingerprint();
 		const write = beginWrite('saving');
@@ -1175,7 +1180,7 @@
 	}
 
 	async function handleSend() {
-		if (writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -1930,13 +1935,15 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={!compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={sensitivityBlocked || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />
 						{sending || writeState === 'sending' ? t('compose.sending') : compose.scheduledAt ? t('compose.scheduleSend') : t('compose.send')}
 					</Button>
-					{#if compose.uploading && compose.batchTotal > 0}
+					{#if sensitivityBlocked}
+						<span class="send-upload-gate" role="status">{t('sensitivity.refused')}</span>
+					{:else if compose.uploading && compose.batchTotal > 0}
 						<span class="send-upload-gate" role="status">
 							{t('compose.uploadingOf', {
 								n: String(Math.min(compose.batchDone + 1, compose.batchTotal)),
@@ -2029,6 +2036,7 @@
 					</div>
 				{/if}
 				<Switch label={t('compose.read_receipt')} checked={compose.readReceipt} onchange={() => (compose.readReceipt = !compose.readReceipt)} />
+				<SensitivityPicker {compose} disabled={writeBlocked || exitSaveBusy} />
 
 				<!-- Task 6: Meeting -->
 				<h3 class="cp-section-head">{t('compose.meeting')}</h3>
@@ -2086,10 +2094,6 @@
 							options={[{ value: 'high', label: 'High' }, { value: 'normal', label: 'Normal' }, { value: 'low', label: 'Low' }]}
 							value={compose.priority}
 							onchange={(e) => { compose.priority = (e.target as HTMLSelectElement).value as 'high' | 'normal' | 'low'; }} />
-						<Select label={t('compose.sensitivity')}
-							options={[{ value: 'normal', label: 'Normal' }, { value: 'personal', label: 'Personal' }, { value: 'private', label: 'Private' }, { value: 'confidential', label: 'Confidential' }]}
-							value={compose.sensitivity}
-							onchange={(e) => { compose.sensitivity = (e.target as HTMLSelectElement).value as 'normal' | 'personal' | 'private' | 'confidential'; }} />
 						<Switch label={t('compose.votingButtons')} checked={compose.useVoting} onchange={() => (compose.useVoting = !compose.useVoting)} />
 	{#if compose.useVoting}
 		<div class="cp-voting">
@@ -2165,7 +2169,9 @@
 	onClose={keepEditing}
 >
 	<p>{t('compose.exit_reason')}</p>
-	{#if exitSaveBusy}
+	{#if sensitivityBlocked}
+		<p role="alert">{t('sensitivity.unavailable')}</p>
+	{:else if exitSaveBusy}
 		<p role="status">{t('compose.exit_saving')}</p>
 	{:else if exitSaveOutcome !== 'idle'}
 		<p class="compose-error-text" role="alert">
@@ -2176,7 +2182,7 @@
 	{/if}
 	{#snippet footer()}
 		<div class="draft-exit-actions">
-		<Button variant="primary" size="sm" disabled={exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
+		<Button variant="primary" size="sm" disabled={sensitivityBlocked || exitSaveBusy || exitSaveOutcome !== 'idle' || writeBlocked || compose.uploading} onclick={() => { void attemptExitSave(); }}>
 			{t('compose.exit_saveAndClose')}
 		</Button>
 		{#if exitSaveOutcome === 'failed' && !exitRetryBlocked}

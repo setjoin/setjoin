@@ -142,6 +142,66 @@ describe('ComposeScreen', () => {
 		endMailLogin();
 		user.set(null);
 	});
+	describe('sensitivity', () => {
+		beforeEach(() => {
+			emailSetMock.mockClear();
+			emailSubmissionSetMock.mockClear();
+		});
+
+		it('refuses protection, including keyboard send, until explicit reselection', async () => {
+			openCompose({ to: 'a@example.test', cc: 'b@example.test', bcc: 'c@example.test', subject: 'Plan' });
+			render(ComposeScreen);
+			const picker = screen.getByRole('combobox', { name: 'Sensitivity' });
+			const send = screen.getByRole('button', { name: 'Send' });
+			await fireEvent.change(picker, { target: { value: 'restricted' } });
+			expect(picker).toHaveValue('restricted');
+			expect(picker).toHaveAccessibleDescription(/Restrictions not applied/);
+			expect(screen.getByRole('alert')).toHaveTextContent('Server enforcement is unavailable');
+			expect(screen.getByRole('alert')).toHaveTextContent('Recipient authorization could not be verified');
+			expect(screen.getByRole('alert')).toHaveTextContent('Purview and OME');
+			expect(send).toBeDisabled();
+			await fireEvent.click(send);
+			await fireEvent.keyDown(picker, { key: 'Enter', ctrlKey: true });
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			await fireEvent.change(picker, { target: { value: 'confidential' } });
+			expect(picker).toHaveAccessibleDescription(/Label only/);
+			expect(send).toBeEnabled();
+			await fireEvent.click(send);
+			await waitFor(() => expect(emailSubmissionSetMock).toHaveBeenCalledOnce());
+			expect(lastEmailCreatePayload()).toMatchObject({ sensitivity: 'confidential' });
+		});
+
+		it('omits restricted original content from the editable reply', async () => {
+			vi.mocked(emailGet).mockResolvedValueOnce([{
+				id: 'original', mailboxIds: {}, from: [{ email: 'author@example.test' }],
+				bodyText: 'Restricted text', bodyHTML: '<p>Restricted markup</p>',
+				sensitivityPolicy: { kind: 'enforceable', blocked: ['forward'] },
+			}]);
+			openCompose({ replyTo: 'original' });
+			const view = render(ComposeScreen);
+			await waitFor(() => expect(composeStore.collectLiveSnapshots()[0].to).toBe('author@example.test'));
+			expect(view.container.querySelector('.tiptap-editor')).not.toHaveTextContent('Restricted');
+		});
+
+		it('prevents a late draft load and scheduled submission from clearing the refusal', async () => {
+			const editor = new ComposeStore();
+			editor.to = 'a@example.test';
+			editor.scheduledAt = '2024-06-15T10:00';
+			const ticket = editor.beginHydration();
+			editor.sensitivity = 'restricted';
+			expect(editor.applyHydration(ticket, () => { editor.sensitivity = 'normal'; })).toBeNull();
+			expect(editor.sensitivity).toBe('restricted');
+			expect(() => editor.buildMsg(null)).toThrow();
+			expect(() => editor.buildSubmission('id', '', 'custom', 30)).toThrow();
+			expect(await editor.saveDraft(null)).toBe('skipped');
+			await expect(editor.createAndSubmit(null, '', 'custom', 30)).rejects.toMatchObject({ reason: 'unavailable' });
+			expect(emailSetMock).not.toHaveBeenCalled();
+			expect(emailSubmissionSetMock).not.toHaveBeenCalled();
+			expect(new ComposeStore().sensitivityRefusal).toBeNull();
+		});
+	});
+
 	describe('dirty draft exit', () => {
 		const originalSet = emailSetMock.getMockImplementation()!;
 		const originalSubmit = emailSubmissionSetMock.getMockImplementation()!;

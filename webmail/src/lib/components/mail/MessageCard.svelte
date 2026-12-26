@@ -15,6 +15,8 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
+	import SensitivityNotice from './SensitivityNotice.svelte';
+	import { blocks, messagePolicy } from '$lib/mail/sensitivity';
 	import SenderCard from './SenderCard.svelte';
 	import { formatBytes } from '$lib/utils/display';
 	import { renderEmailBodyHTML, hasRemoteImages } from '$lib/sanitize';
@@ -51,6 +53,7 @@
 		onReply: () => void;
 		onReplyAll?: () => void;
 		onForward: () => void;
+		contextForwardBlocked?: boolean;
 		/** Resend after NDR/bounce — surfaced by this card's DeliveryPanel only when bounced>0. */
 		onResend?: () => void;
 		onVoteResponse?: (option: string) => void;
@@ -69,6 +72,7 @@
 		onReply,
 		onReplyAll,
 		onForward,
+		contextForwardBlocked = false,
 		onResend,
 		onVoteResponse,
 		composeDisabled = false,
@@ -85,6 +89,12 @@
 	let showDelivery = $state(false);
 	// The attachment currently open in the inline preview dialog (image/PDF only).
 	let previewAtt = $state<Attachment | null>(null);
+	const policy = $derived(messagePolicy(email));
+	const forwardBlocked = $derived(contextForwardBlocked || blocks(policy, 'forward'));
+	const downloadBlocked = $derived(blocks(policy, 'download'));
+	$effect(() => {
+		if (downloadBlocked) previewAtt = null;
+	});
 	// Quoted-tail visibility (WAVE-5 #6). Per-card; the pill toggles it.
 	let showQuoted = $state(false);
 	// #11 inline "Add to Contacts": which attachment (by blobId) is mid-import,
@@ -154,7 +164,7 @@
 	// unchanged otherwise. Row identity is the opaque transfer key (account +
 	// blob), never the filename; row STATE arrives from the E3/E4 controller
 	// through e5ui — this card can never invent a completion.
-	const e5TransfersActive = $derived(e5ui.active && e5ui.durableTransferAvailable);
+	const e5TransfersActive = $derived(!downloadBlocked && e5ui.active && e5ui.durableTransferAvailable);
 	function transferKey(blobId: string): string {
 		return `${accountId}:${blobId}`;
 	}
@@ -171,6 +181,7 @@
 		for (const id of ids) e5ui.setTransferRow(id, { state: 'queued' });
 	}
 	function transferAction(key: string, action: 'resume' | 'cancel' | 'retry'): void {
+		if (downloadBlocked) return;
 		e5ui.transferAction(key, action);
 	}
 	function saveAllCancel(): void {
@@ -185,6 +196,7 @@
 		e5ui.announceSaveAllGroup(email.id);
 	}
 	function saveAllRetry(): void {
+		if (downloadBlocked) return;
 		const ids = e5ui.retrySaveAll(email.id);
 		for (const id of ids) {
 			// Re-queued under CURRENT authorization by the coordinator seam.
@@ -342,7 +354,8 @@
 	}
 </script>
 
-<div class="sj-msg-card" class:sj-msg-card--expanded={expanded}>
+<div class="sj-msg-card" class:sj-msg-card--expanded={expanded} class:no-print={blocks(policy, 'print')}>
+	<SensitivityNotice {policy} />
 	{#if expanded}
 		<!-- Sender block. The avatar is its OWN trigger (SenderCard people-pane); the
 		     name/date area is the collapse toggle — siblings, never nested (a button
@@ -426,8 +439,8 @@
 				<IconButton
 					label={composeDisabled ? composeDisabledReason : t('inbox.forward')}
 					size="sm"
-					disabled={composeDisabled}
-					onclick={onForward}
+					disabled={composeDisabled || forwardBlocked}
+					onclick={() => { if (!composeDisabled && !forwardBlocked) onForward(); }}
 				>
 					<Icon name="Forward" size={15} strokeWidth={1.75} />
 				</IconButton>
@@ -542,7 +555,7 @@
 		     connectivity-aware program is active with a proven durable-transfer
 		     capability, attachments with a durable transfer row show that row's
 		     state/bytes/actions instead of a bare anchor. -->
-		{#if visibleAttachments.length > 0}
+		{#if visibleAttachments.length > 0 && !downloadBlocked}
 			<div class="sj-reading-body__attachments" aria-label="Attachments">
 				{#each visibleAttachments as att (att.blobId)}
 					{@const e5row = e5RowFor(att.blobId)}
@@ -683,9 +696,9 @@
 {#if showDelivery}
 	<DeliveryPanel
 		emailId={email.id}
-		rawUrl={`/api/messages/${email.id}/download`}
+		rawUrl={downloadBlocked ? undefined : `/api/messages/${email.id}/download`}
 		open
-		{onResend}
+		onResend={forwardBlocked ? undefined : onResend}
 		onClose={() => (showDelivery = false)}
 	/>
 {/if}
@@ -694,7 +707,7 @@
      same-origin <iframe> (frame-src 'self') kept sandbox="" as defence-in-depth —
      object-src is 'none', so never <embed>/<object>. Download stays reachable in
      the footer so the preview never removes the download path. -->
-{#if previewAtt}
+{#if previewAtt && !downloadBlocked}
 	{@const att = previewAtt}
 	<Dialog
 		open
@@ -727,6 +740,9 @@
 {/if}
 
 <style>
+	@media print {
+		.sj-msg-card.no-print { display: none; }
+	}
 	.sj-msg-card {
 		border: 1px solid var(--border-subtle);
 		border-radius: var(--radius-md);

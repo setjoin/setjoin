@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import ReadingPane from './ReadingPane.svelte';
 import type { Email } from '$lib/types/jmap';
+import { messageTrace } from '$lib/api/delivery';
 
 // Mock the delivery API so the panel doesn't make real HTTP calls.
 vi.mock('$lib/api/delivery', () => ({
@@ -76,6 +77,25 @@ const baseHandlers = {
 };
 
 describe('ReadingPane — "Inspect delivery" overflow menu trigger', () => {
+	it('keeps delivery inspection without raw message tabs or bounced resend under restrictions', async () => {
+		vi.mocked(messageTrace).mockResolvedValueOnce({
+			direction: 'outbound', recipients: [{
+				email: 'a@example.test', status: 'bounced', attempts: [], deliveredAt: null,
+				mxHost: null, nextAttemptAt: null, lastSmtpCode: 550, lastSmtpText: null,
+			}],
+		});
+		const view = render(ReadingPane, {
+			...baseHandlers, actions: { ...baseHandlers.actions, onResend: vi.fn() },
+			email: makeEmail({ receivedAt: '2024-06-15', sensitivityPolicy: { kind: 'enforceable', blocked: ['forward', 'download'] } }),
+		});
+		await fireEvent.click(view.getByRole('button', { name: 'More actions' }));
+		await fireEvent.click(view.getByText('Inspect delivery'));
+		expect(await view.findByText('1 bounced')).toBeVisible();
+		expect(view.queryByText('Raw')).toBeNull();
+		expect(view.queryByText('Headers')).toBeNull();
+		expect(view.queryByRole('button', { name: 'Resend' })).toBeNull();
+	});
+
 	it('renders a "More actions" menu trigger button', () => {
 		const { container } = render(ReadingPane, {
 			email: makeEmail(),

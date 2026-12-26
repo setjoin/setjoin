@@ -25,7 +25,7 @@
 		onClose,
 	}: {
 		emailId: string;
-		rawUrl: string;
+		rawUrl?: string;
 		open: boolean;
 		/** Resend after NDR — fresh compose seeded from the original message. Shown only when a recipient bounced. */
 		onResend?: () => void;
@@ -61,7 +61,7 @@
 	let rawText = $state<string | null>(null);
 
 	async function ensureRaw() {
-		if (rawText !== null || rawLoading) return;
+		if (!rawUrl || rawText !== null || rawLoading) return;
 		rawLoading = true;
 		rawError = null;
 		try {
@@ -84,9 +84,12 @@
 			count: trace?.direction === 'outbound' ? (trace?.recipients?.length ?? undefined) : (trace?.hopCount ?? undefined),
 		},
 		{ id: 'auth', label: 'Auth' },
-		{ id: 'headers', label: 'Headers' },
-		{ id: 'raw', label: 'Raw' },
+		...(rawUrl ? [{ id: 'headers', label: 'Headers' }, { id: 'raw', label: 'Raw' }] : []),
 	]);
+
+	$effect(() => {
+		if (!rawUrl && (activeTab === 'headers' || activeTab === 'raw')) activeTab = 'flow';
+	});
 
 	function handleTabChange(id: string) {
 		activeTab = id as typeof activeTab;
@@ -290,7 +293,7 @@
 					{/if}
 				{:else if activeTab === 'auth'}
 					<AuthResults auth={trace?.auth} />
-				{:else if activeTab === 'headers'}
+				{:else if rawUrl && activeTab === 'headers'}
 					{#if rawLoading}
 						<div class="dp__center">
 							<Spinner label="Loading headers…" />
@@ -304,7 +307,7 @@
 							<Spinner label="Loading headers…" />
 						</div>
 					{/if}
-				{:else if activeTab === 'raw'}
+				{:else if rawUrl && activeTab === 'raw'}
 					{#if rawLoading}
 						<div class="dp__center">
 							<Spinner label="Loading raw message…" />

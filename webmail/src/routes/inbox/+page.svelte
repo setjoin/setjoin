@@ -21,6 +21,7 @@
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
 	import { selectionFromUrl, replyAllRecipients, resendPrefill } from '$lib/stores/inboxModel';
+	import { blocks, messagePolicy, threadContext, withKnownSensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -340,6 +341,9 @@
 		);
 	});
 
+	const noForward = $derived(!!store.selectedEmail &&
+		blocks(messagePolicy(threadContext(store.selectedEmail, store.threadEmails)), 'forward'));
+
 	// The SINGLE compose-open gate: every compose entry point (Compose button,
 	// reply/reply-all/forward/resend/schedule-reply/vote, the 'c'/'r'/'a'/'f'
 	// keyboard shortcuts) routes through this function, so the read-only DANGER
@@ -348,6 +352,9 @@
 	// bypass a merely-disabled toolbar button).
 	function openComposeInContext(opts: ComposeOpts = {}) {
 		if (sharedReadOnly) return;
+		if (opts.replyTo && store.selectedEmail?.id === opts.replyTo && noForward) {
+			opts = { ...opts, omitReplyQuote: true };
+		}
 		// Multi-compose cap (QoL #18): open() returns null when 3 windows are already
 		// open — toast and ask the user to close one rather than silently no-op.
 		const id =
@@ -545,7 +552,7 @@
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
 		try {
 			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, undefined, store.accountOverride);
-			if (full && current()) store.selectedEmail = full;
+			if (full && current()) store.selectedEmail = withKnownSensitivity(full, email);
 		} catch { /* keep the list item on fetch failure */ }
 		// Conversation-view depth: stack the whole thread as collapsible cards.
 		if (current()) store.loadThread(email);
@@ -769,8 +776,14 @@
 		});
 	}
 
+	function forwardBlocked(): boolean {
+		if (!noForward) return false;
+		showToast(t('sensitivity.noForward'));
+		return true;
+	}
+
 	function forwardEmail() {
-		if (!store.selectedEmail) return;
+		if (!store.selectedEmail || forwardBlocked()) return;
 		openComposeInContext({
 			subject: 'Fwd: ' + (store.selectedEmail.subject || ''),
 			body: store.selectedEmail.preview || '',
@@ -781,7 +794,7 @@
 	// recipients/subject/body (resendPrefill carries no id — brand-new submission,
 	// never a reuse of the immutable bounced queue row / its Message-ID).
 	function resendEmail() {
-		if (!store.selectedEmail) return;
+		if (!store.selectedEmail || forwardBlocked()) return;
 		openComposeInContext(resendPrefill(store.selectedEmail));
 	}
 
@@ -838,7 +851,7 @@
 	// Apply a Quick Step macro to the selected message (A2). Plain confirmation
 	// toast (no undo) — a macro runs multiple actions, so a partial revert misleads.
 	async function applyQuickStepTo(id: string) {
-		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep) return;
+		if (!guardMutate() || inSharedContext || !store.selectedEmail || store.applyingQuickStep || forwardBlocked()) return;
 		const current = workspace();
 		if (!current()) return;
 		store.applyingQuickStep = id;

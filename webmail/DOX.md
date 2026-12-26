@@ -685,7 +685,7 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 - **Delivery**: `Select` "Send now"/"Custom…"; selecting "Custom…" reveals an inline M1 `DateTimePicker` that writes `scheduledAt`. `Switch` read receipt.
 - **Meeting**: `Switch` "Include meeting invite" → date/time/duration selects for iTIP/iMIP booking.
 - **Tag on send**: top-level tag chips (multi-select, outline treatment); wired to B3 `onSuccessUpdateEmail` in submission.
-- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Sensitivity select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled Go-side in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the Go handler runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. A second `cp-smime-hint` shows when Encrypt is on and `encryptNoCertRecipients` is non-empty (populated by the future recipient cert-presence API; the send-time check is the authoritative gate).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
+- **More disclosure** (`ChevronDown`/`ChevronUp`): Priority select, Voting buttons Switch, S/MIME **Encrypt** Switch, S/MIME **Sign** Switch (A1; per-message `smimeSign` flag → `signSMIME: true` in the submission create map → signing handled Go-side in `EmailSubmission/set` before the reducer; D5 compose UX: sign failures surface as per-creationId `notCreated[*].type` markers mapped to human copy — `smime_no_cert` → "Add an S/MIME certificate in Settings → Security to sign mail." + Settings link, `smime_no_matching_cert` → "Can't sign as {From} — there's no certificate for that address.", `smime_sign_failed` → "Couldn't sign this message. Try again."; draft is PRESERVED on all three; raw marker codes are never shown. Toggle-time no-cert hint: when Sign is turned on and `hasDefaultCert` is false, a `cp-smime-hint` paragraph is shown immediately — before Send — so the user isn't surprised at send time. **S/MIME Encrypt (SP1 Phase 4):** the Encrypt switch sets `encryptSMIME: true` on the submission create so the Go handler runs the fail-closed cert-availability check; its three `notCreated[*].type` markers map the same way — `smime_encrypt_no_cert` → "Can't encrypt to {addresses} …" listing EVERY recipient without a usable cert (from the entry's `addresses` array; falls back to a localized "some recipients"), `smime_encrypt_no_sender_cert` → "Add your own S/MIME certificate in Settings → Security …", `smime_encrypt_no_journal_cert` → "… contact your admin" (never blames the user); unknown encrypt markers fall through to the generic `compose.send_failed`. A second `cp-smime-hint` shows when Encrypt is on and `encryptNoCertRecipients` is non-empty (populated by the future recipient cert-presence API; the send-time check is the authoritative gate).), **Plain text only** Switch (A1; drops the HTML body part in `buildMsg()` so recipients get text only), Categories chip input.
 - **Attachment reminder** (A1): on Send, `mentionsAttachment(subject, body, locale)` (`$lib/utils/attachmentReminder.ts`) scans subject+body (EN/ZH/DE keyword sets, URLs stripped to avoid `…/attachments/…` false positives); with zero attachments it warns once (sets `error`) and a second Send goes through. Re-armed whenever the attachment set changes.
 - **Assist panel** (gated on `effectiveCaps.features.assist`): 4 action buttons (Draft it/Polish/Translate/Shorten) → `POST /assist/complete` (B4); result writes into TipTap body.
 
@@ -693,7 +693,28 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
 
 **Minimize** places a session in `ComposeDock`. Selecting its title restores only that session through `composeStore.restore(id)`.
 
-**Reply/forward:** Reply context loaded from `emailGet`; prepopulates To/subject/body with quoted content. Forward prepopulates body + attachments.
+**Reply/forward.** Reply context comes from `emailGet`. The inbox seeds a forward with the subject and preview. See [mail sensitivity](#mail-sensitivity) for restrictions on reuse.
+
+#### Mail sensitivity
+
+The Delivery picker uses [mail sensitivity policy](src/lib/mail/sensitivity.ts).
+Normal leaves the wire field unset. Personal, Private and Confidential use
+the existing advisory `sensitivity` field and restrict no actions.
+Requesting restrictions keeps a refused selection in that editor and its
+identity-fenced local recovery snapshot. Webmail has no recipient grants or
+protected submission transport. It treats To, Cc and Bcc grants as unknown
+and blocks draft writes, scheduling and sending until explicit reselection.
+The request never enters an ordinary JMAP payload or offline queue.
+
+The reader accepts optional structured `Email.sensitivityPolicy` metadata.
+No current server integration supplies or enforces this policy. Unreadable
+policy metadata blocks all three actions. Per-message controls cover
+forwarding and resend, attachment and raw downloads, and printing. The
+forward shortcut checks the selected message. Combine restrictions across
+projections of the same message ID. When forwarding is blocked, omit reply
+quotes and withhold Quick Steps because a macro can forward mail and change
+after loading. These local controls provide no DRM, Purview or OME
+guarantees and cannot protect copies outside webmail.
 
 ---
 
