@@ -102,7 +102,7 @@ REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.notes_notebook_role(BIGINT, UUID) FROM PUBLIC;
 DO $notes_scope_ownership$
 DECLARE
-  v_had_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
 BEGIN
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;

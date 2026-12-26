@@ -1013,7 +1013,7 @@ DO $notes_mail_ref_ownership$
 DECLARE
   v_had_create boolean := false;
 BEGIN
-  SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
+  SELECT pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;
   END IF;

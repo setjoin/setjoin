@@ -5963,7 +5963,7 @@ export interface components {
             resolution: "keep_existing" | "apply_update" | "save_as_copy";
             /**
              * Format: int64
-             * @description Required for apply_update.
+             * @description Required for apply_update. Omit for keep_existing and save_as_copy.
              */
             expectedPageRevision?: number;
         };

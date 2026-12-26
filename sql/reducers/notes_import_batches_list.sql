@@ -4,6 +4,9 @@ DECLARE
   v_after timestamptz;
   v_result jsonb;
 BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
   IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 100 THEN
     RAISE EXCEPTION 'invalid query' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_query"}';
   END IF;

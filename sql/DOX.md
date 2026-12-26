@@ -524,13 +524,17 @@ guard makes them immutable. The runner drops it in the same transaction.
 The preflight takes mailctl's (21322, 21840) operator lock and the V021
 secondary lock (21322, 21850). Only an isolated migration owner or a direct
 bootstrap login with unrestricted visibility of its empty users and mailboxes
-can proceed. The worker must have BYPASSRLS without superuser privileges.
+can proceed. The migration login requires USAGE and SET on the worker role.
+The worker must have BYPASSRLS without superuser privileges and must lack
+CREATE on the public schema before and after the migration.
 The app must lack superuser, BYPASSRLS and role creation.
 
 Keep the three owner-scoped tables under mandatory FORCE RLS. Only the active
 owner can see the batch, items or page source. The app has SELECT, INSERT and
 UPDATE. The worker has SELECT and DELETE. Account erasure removes items, batches
-and sources before pages.
+and sources before pages. The package SHA-256 identifies request bytes and
+never participates in blob retention. Invoker page reads require both runtime
+roles to have EXECUTE on `notes_import_origin`.
 
 Each write locks the operation before the batch. Creation serializes quota
 admission per owner. Runs lock distinct source hashes in ascending order before
@@ -540,7 +544,8 @@ locking the page. A deleted target fails closed. The owner, source account key
 and source item ID identify a single page. The SHA-256 digest covers normalized
 title, canonical v1 content, normalized categories and color. Timestamp drift
 alone is a duplicate. A changed digest requires explicit resolution in either
-time direction. Copies inherit neither provenance nor mail references.
+time direction. Copies inherit neither provenance nor mail references. A copy
+entering a different shared notebook also omits the original page ID.
 
 Only canonical v1 content can become a page. Unsupported fields, HTML bodies,
 tag-like markup, attachment references and file paths quarantine the record.
@@ -550,10 +555,10 @@ leaves the quarantined record unchanged.
 Raw JSONB text is limited to 256 KiB per item and 2 MiB per batch, including
 corrections. Terminal states erase raw payloads. Batch counters, revisions,
 receipt metadata, audit and notifications commit together. Invoker reducers call
-`notes_authorized_replay` with an empty target and the digest binding the import
-command. After actor and entitlement checks the worker-only replay helper checks
-the receipt kind and digest before returning import metadata, including after
-pruning. Notebook operations retain V018 role, attachment and grant checks.
+`notes_authorized_replay` with the request batch ID and, for item commands,
+the item ID. Creation alone has an empty target. Replay checks those IDs
+against the receipt in addition to actor, entitlement, kind and digest, even
+after pruning. Notebook operations retain V018 role, attachment and grant checks.
 Worker-only
 `notes_prune_import_batches` uses `notes_import_batches_retain_days` (default 30)
 and removes terminal batches only. Source links clear the batch ID on pruning

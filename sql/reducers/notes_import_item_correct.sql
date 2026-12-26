@@ -7,7 +7,7 @@ DECLARE
   v_item public.notes_import_items;
   v_bytes integer;
 BEGIN
-  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_correct',p_request_digest,p_batch_id);
+  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_correct',p_request_digest,p_batch_id,p_item_id);
   IF v_result IS NOT NULL THEN RETURN v_result; END IF;
   v_item := public.notes_import_item_open(p_user_id,p_batch_id,p_item_id,p_expected_revision);
   SELECT raw_bytes_total INTO v_bytes FROM public.notes_import_batches WHERE owner_user_id = p_user_id AND id = p_batch_id;

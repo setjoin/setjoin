@@ -21835,7 +21835,8 @@ components:
         expectedPageRevision:
           type: integer
           format: int64
-          description: Required for apply_update.
+          minimum: 1
+          description: Required for apply_update. Omit for keep_existing and save_as_copy.
     Notes.ImportResult:
       type: object
       required:

@@ -28,6 +28,8 @@ BEGIN
        OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker'
                         AND rolbypassrls AND NOT rolsuper)
        OR NOT pg_catalog.pg_has_role(current_user, 'setjoin_worker', 'USAGE')
+       OR NOT pg_catalog.pg_has_role(current_user, 'setjoin_worker', 'SET')
+       OR pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_worker', 'MEMBER')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_owner', 'MEMBER') THEN
         RAISE EXCEPTION 'V021 isolated runtime roles required';
@@ -333,7 +335,7 @@ REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.notes_notebook_role(BIGINT, UUID) FROM PUBLIC;
 DO $notes_scope_ownership$
 DECLARE
-  v_had_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
 BEGIN
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;
@@ -1063,7 +1065,7 @@ $$;
 REVOKE ALL ON FUNCTION public.notes_audit_write(BIGINT, UUID, TEXT, TEXT, UUID, TEXT, UUID, TEXT, INET) FROM PUBLIC;
 DO $ownership$
 DECLARE
-  v_had_create boolean := has_schema_privilege('setjoin_worker','public','CREATE');
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
 BEGIN
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;
@@ -1417,13 +1419,12 @@ BEGIN
     RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
   END IF;
   v_keys := CASE p_kind
-    -- Import commands bind the target IDs and package bytes in the request
-    -- digest. Their owner-only metadata can outlive both batch and page.
+    -- Check import targets against receipt IDs even after the batch is pruned.
     WHEN 'import_batch_create' THEN ARRAY[]::text[]
-    WHEN 'import_batch_run' THEN ARRAY[]::text[]
-    WHEN 'import_batch_cancel' THEN ARRAY[]::text[]
-    WHEN 'import_item_correct' THEN ARRAY[]::text[]
-    WHEN 'import_item_resolve' THEN ARRAY[]::text[]
+    WHEN 'import_batch_run' THEN ARRAY['batchId']::text[]
+    WHEN 'import_batch_cancel' THEN ARRAY['batchId']::text[]
+    WHEN 'import_item_correct' THEN ARRAY['batchId','itemId']::text[]
+    WHEN 'import_item_resolve' THEN ARRAY['batchId','itemId']::text[]
     WHEN 'notebook_create' THEN ARRAY[]::text[]
     WHEN 'notebook_rename' THEN ARRAY['notebookId']::text[]
     WHEN 'notebook_delete' THEN ARRAY['notebookId']::text[]
@@ -1513,7 +1514,9 @@ BEGIN
   END IF;
   v_replay := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
   IF v_replay IS NOT NULL AND (
-      (v_page IS NOT NULL AND p_kind <> 'page_copy' AND (v_replay->>'pageId')::uuid IS DISTINCT FROM v_page)
+      (p_target ? 'batchId' AND v_replay->>'batchId' IS DISTINCT FROM p_target->>'batchId')
+      OR (p_target ? 'itemId' AND v_replay->>'itemId' IS DISTINCT FROM p_target->>'itemId')
+      OR (v_page IS NOT NULL AND p_kind <> 'page_copy' AND (v_replay->>'pageId')::uuid IS DISTINCT FROM v_page)
       OR (v_section IS NOT NULL AND (v_replay->>'sectionId')::uuid IS DISTINCT FROM v_section)
       OR (v_notebook IS NOT NULL AND (v_replay->>'notebookId')::uuid IS DISTINCT FROM v_notebook)
       OR (p_kind = 'page_copy' AND (v_replay->>'copiedFromPageId')::uuid IS DISTINCT FROM v_page)
@@ -1742,7 +1745,8 @@ $$;
 -- From sql/reducers/notes_import_begin.sql
 -- Serialize replays before the batch or quota lock. No row lock before page locks.
 CREATE OR REPLACE FUNCTION public.notes_import_begin(
-  p_user_id bigint, p_operation_id uuid, p_kind text, p_digest text, p_batch_id uuid
+  p_user_id bigint, p_operation_id uuid, p_kind text, p_digest text, p_batch_id uuid,
+  p_item_id uuid DEFAULT NULL
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, public AS $$
 DECLARE
   v_result jsonb;
@@ -1758,7 +1762,8 @@ BEGIN
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('notes:' || p_user_id || ':' || p_operation_id, 0));
-  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest, '{}'::jsonb);
+  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest,
+    jsonb_strip_nulls(jsonb_build_object('batchId', p_batch_id, 'itemId', p_item_id)));
   IF v_result IS NULL THEN
     PERFORM pg_advisory_xact_lock(hashtextextended('notes_import_batch:' || p_user_id || ':' ||
       coalesce(p_batch_id::text, 'quota'), 0));
@@ -1865,7 +1870,11 @@ BEGIN
     coalesce(p_item_id,p_batch_id),p_request_id,p_operation_id,v_outcome,p_ip);
   PERFORM public.app_notify('notes:' || p_user_id, jsonb_build_object(
     'event',v_action,'batchId',p_batch_id,'revision',v_batch.revision,'status',v_batch.status)::text);
-  RETURN public.notes_authorized_replay(p_user_id,p_operation_id,p_kind,p_digest,'{}'::jsonb);
+  -- Only creation returns a new batch ID without a corresponding path ID.
+  RETURN public.notes_authorized_replay(p_user_id,p_operation_id,p_kind,p_digest,
+    jsonb_strip_nulls(jsonb_build_object(
+      'batchId', CASE WHEN p_kind <> 'import_batch_create' THEN p_batch_id END,
+      'itemId', p_item_id)));
 END;
 $$;
 
@@ -2128,7 +2137,7 @@ DECLARE
   v_item public.notes_import_items;
   v_bytes integer;
 BEGIN
-  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_correct',p_request_digest,p_batch_id);
+  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_correct',p_request_digest,p_batch_id,p_item_id);
   IF v_result IS NOT NULL THEN RETURN v_result; END IF;
   v_item := public.notes_import_item_open(p_user_id,p_batch_id,p_item_id,p_expected_revision);
   SELECT raw_bytes_total INTO v_bytes FROM public.notes_import_batches WHERE owner_user_id = p_user_id AND id = p_batch_id;
@@ -2161,8 +2170,9 @@ DECLARE
   v_notebook uuid;
   v_payload jsonb;
   v_state text;
+  v_copy_of uuid;
 BEGIN
-  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_resolve',p_request_digest,p_batch_id);
+  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_resolve',p_request_digest,p_batch_id,p_item_id);
   IF v_result IS NOT NULL THEN RETURN v_result; END IF;
   v_item := public.notes_import_item_open(p_user_id,p_batch_id,p_item_id,p_expected_revision);
   IF v_item.state <> 'conflict_diff' OR p_resolution IS NULL
@@ -2213,7 +2223,15 @@ BEGIN
      WHERE owner_user_id = p_user_id AND page_id = v_page.id;
     v_state := 'resolved_updated';
   ELSIF p_resolution = 'save_as_copy' THEN
-    v_page.id := public.notes_import_insert_page(p_user_id,v_notebook,v_section,v_payload,v_page.id);
+    -- Shared notebooks cannot reference pages outside their own notebook.
+    v_copy_of := v_page.id;
+    IF v_page.notebook_id <> v_notebook AND EXISTS (
+      SELECT 1 FROM public.notes_notebooks n
+       WHERE n.id = v_notebook AND n.owner_user_id = p_user_id AND n.is_shared
+    ) THEN
+      v_copy_of := NULL;
+    END IF;
+    v_page.id := public.notes_import_insert_page(p_user_id,v_notebook,v_section,v_payload,v_copy_of);
     v_page.revision := 1;
     v_state := 'resolved_copied';
   ELSE
@@ -2248,6 +2266,9 @@ RETURNS jsonb LANGUAGE plpgsql STABLE SET search_path = pg_catalog, public AS $$
 DECLARE
   v_result jsonb;
 BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
   SELECT public.notes_import_batch_json(b) INTO v_result FROM public.notes_import_batches b
    WHERE owner_user_id = p_user_id AND id = p_batch_id
      AND p_user_id = NULLIF(current_setting('app.current_user_id', true),'')::bigint
@@ -2266,6 +2287,9 @@ DECLARE
   v_after timestamptz;
   v_result jsonb;
 BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
   IF p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 100 THEN
     RAISE EXCEPTION 'invalid query' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_query"}';
   END IF;
@@ -3528,7 +3552,7 @@ DO $notes_mail_ref_ownership$
 DECLARE
   v_had_create boolean := false;
 BEGIN
-  SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
+  SELECT pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;
   END IF;
@@ -3561,8 +3585,8 @@ REVOKE ALL ON FUNCTION public.notes_import_normalize(jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_import_normalize(jsonb) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.notes_import_source_lock(bigint, jsonb) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_import_source_lock(bigint, jsonb) TO setjoin_app;
-REVOKE ALL ON FUNCTION public.notes_import_begin(bigint, uuid, text, text, uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.notes_import_begin(bigint, uuid, text, text, uuid) TO setjoin_app;
+REVOKE ALL ON FUNCTION public.notes_import_begin(bigint, uuid, text, text, uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.notes_import_begin(bigint, uuid, text, text, uuid, uuid) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.notes_import_batch_open(bigint, uuid, bigint) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_import_batch_open(bigint, uuid, bigint) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.notes_import_item_open(bigint, uuid, uuid, bigint) FROM PUBLIC;
@@ -3592,21 +3616,88 @@ GRANT EXECUTE ON FUNCTION public.notes_import_batches_list(bigint, integer, uuid
 REVOKE ALL ON FUNCTION public.notes_import_items_list(bigint, uuid, text, integer, integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.notes_import_items_list(bigint, uuid, text, integer, integer) TO setjoin_app;
 REVOKE ALL ON FUNCTION public.notes_import_origin(bigint, uuid) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.notes_import_origin(bigint, uuid) TO setjoin_app;
+GRANT EXECUTE ON FUNCTION public.notes_import_origin(bigint, uuid) TO setjoin_app, setjoin_worker;
 
 DO $postcondition$
+DECLARE
+  v_definers oid[] := ARRAY[
+    'public.notes_account_active(bigint)'::regprocedure,
+    'public.notes_notebook_role(bigint,uuid)'::regprocedure,
+    'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)'::regprocedure,
+    'public.notes_receipt_replay(bigint,uuid,text,text)'::regprocedure,
+    'public.notes_authorized_replay(bigint,uuid,text,text,jsonb)'::regprocedure,
+    'public.notes_mail_ref_can_read(bigint,bigint,bigint,timestamptz)'::regprocedure,
+    'public.notes_mail_ref_resolve_one(uuid,bigint,bigint,bigint,timestamptz)'::regprocedure
+  ];
+  v_maintenance oid[] := ARRAY[
+    'public.notes_purge_user(bigint)'::regprocedure,
+    'public.notes_prune_import_batches(integer)'::regprocedure
+  ];
+  v_imports oid[];
 BEGIN
-  IF (SELECT count(*) FROM pg_catalog.pg_class
-       WHERE oid IN ('public.notes_import_batches'::regclass,'public.notes_import_items'::regclass,
-                     'public.notes_page_import_sources'::regclass)
-         AND relowner = current_user::regrole AND relrowsecurity AND relforcerowsecurity
-         AND NOT has_table_privilege('setjoin_app',oid,'DELETE,TRUNCATE')) <> 3
-     OR has_function_privilege('setjoin_app','public.notes_prune_import_batches(integer)','EXECUTE')
-     OR NOT has_function_privilege('setjoin_worker','public.notes_prune_import_batches(integer)','EXECUTE')
+  IF pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE')
      OR pg_catalog.has_function_privilege('setjoin_app','public.notes_receipt_replay(bigint,uuid,text,text)','EXECUTE')
      OR NOT pg_catalog.has_function_privilege('setjoin_app','public.notes_authorized_replay(bigint,uuid,text,text,jsonb)','EXECUTE')
+     OR NOT pg_catalog.has_function_privilege('setjoin_worker','public.notes_import_origin(bigint,uuid)','EXECUTE')
      OR cardinality(public.notes_audit_actions()) <> 27 THEN
     RAISE EXCEPTION 'V021 Notes posture mismatch';
+  END IF;
+
+  IF (SELECT count(*) FROM pg_catalog.pg_proc p
+       WHERE p.oid = ANY(v_definers) AND p.prosecdef
+         AND p.proowner = 'setjoin_worker'::regrole
+         AND p.proconfig = ARRAY['search_path=pg_catalog, public']) <> 7 THEN
+    RAISE EXCEPTION 'V021 Notes definer ownership or search path mismatch';
+  END IF;
+  IF (SELECT count(*) FROM pg_catalog.pg_proc p
+       WHERE p.oid = ANY(v_maintenance)
+         AND NOT pg_catalog.has_function_privilege('setjoin_app',p.oid,'EXECUTE')
+         AND pg_catalog.has_function_privilege('setjoin_worker',p.oid,'EXECUTE')) <> 2 THEN
+    RAISE EXCEPTION 'V021 Notes maintenance privileges mismatch';
+  END IF;
+
+  SELECT array_agg(p.oid) INTO v_imports FROM pg_catalog.pg_proc p
+   WHERE p.pronamespace = 'public'::regnamespace AND p.proname ~ '^notes_import_';
+  IF cardinality(v_imports) IS DISTINCT FROM 19 OR EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+     WHERE p.oid = ANY(v_imports) AND (p.prosecdef
+       OR NOT pg_catalog.has_function_privilege('setjoin_app',p.oid,'EXECUTE'))
+  ) THEN
+    RAISE EXCEPTION 'V021 import invoker privileges mismatch';
+  END IF;
+  -- A NULL proacl implicitly grants EXECUTE to PUBLIC.
+  IF EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+      CROSS JOIN LATERAL pg_catalog.aclexplode(
+        coalesce(p.proacl, pg_catalog.acldefault('f',p.proowner))) a
+     WHERE p.oid = ANY(v_definers || v_maintenance || v_imports)
+       AND a.grantee = 0 AND a.privilege_type = 'EXECUTE'
+  ) THEN
+    RAISE EXCEPTION 'V021 PUBLIC function execution must be revoked';
+  END IF;
+
+  -- Check each effective privilege independently (a comma list tests ANY).
+  -- Enumerating the owner default includes every privilege on this PG version.
+  IF (SELECT count(*) FROM pg_catalog.pg_class c
+       WHERE c.oid IN ('public.notes_import_batches'::regclass,'public.notes_import_items'::regclass,
+                       'public.notes_page_import_sources'::regclass)
+         AND c.relkind = 'r' AND c.relowner = current_user::regrole
+         AND c.relrowsecurity AND c.relforcerowsecurity
+         AND NOT EXISTS (
+           SELECT 1 FROM pg_catalog.aclexplode(pg_catalog.acldefault('r',c.relowner)) a
+            WHERE a.grantee = c.relowner AND (
+              pg_catalog.has_table_privilege('setjoin_app',c.oid,a.privilege_type)
+                IS DISTINCT FROM (a.privilege_type IN ('SELECT','INSERT','UPDATE'))
+              OR pg_catalog.has_table_privilege('setjoin_worker',c.oid,a.privilege_type)
+                IS DISTINCT FROM (a.privilege_type IN ('SELECT','DELETE'))
+            )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM pg_catalog.aclexplode(c.relacl) a
+            WHERE a.grantee = 0 OR (a.is_grantable AND
+              a.grantee IN ('setjoin_app'::regrole,'setjoin_worker'::regrole))
+         )) <> 3 THEN
+    RAISE EXCEPTION 'V021 Notes import table privileges or RLS mismatch';
   END IF;
 END;
 $postcondition$;

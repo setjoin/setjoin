@@ -128,14 +128,13 @@ fn validate(action: Action, raw: &[u8]) -> Result<Value, NotesError> {
             &["expectedRevision", "record"]
         }
         ItemResolve => {
-            if !matches!(
+            match (
                 body["resolution"].as_str(),
-                Some("apply_update" | "keep_existing" | "save_as_copy")
-            ) || body
-                .get("expectedPageRevision")
-                .is_some_and(|r| !r.as_i64().is_some_and(|n| n > 0))
-            {
-                return Err(NotesError::InvalidRequest);
+                body.get("expectedPageRevision"),
+            ) {
+                (Some("apply_update"), Some(value)) if value.as_i64().is_some_and(|n| n > 0) => {}
+                (Some("keep_existing" | "save_as_copy"), None) => {}
+                _ => return Err(NotesError::InvalidRequest),
             }
             &["expectedRevision", "resolution", "expectedPageRevision"]
         }
@@ -159,6 +158,10 @@ pub struct Query<'a> {
     pub state: Option<&'a str>,
 }
 
+fn batch_cursor(cursor: Option<&str>) -> Result<Option<String>, NotesError> {
+    parse_optional_uuid(cursor).map_err(|_| NotesError::InvalidQuery)
+}
+
 pub async fn read(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -168,7 +171,7 @@ pub async fn read(
     let batch = parse_optional_uuid(query.batch).map_err(failed)?;
     let rows = match query.action {
         Action::BatchesList => {
-            let cursor = parse_optional_uuid(query.cursor).map_err(failed)?;
+            let cursor = batch_cursor(query.cursor).map_err(failed)?;
             factory
                 .run_user_read_contract(
                     user,
@@ -297,6 +300,46 @@ pub async fn write(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn page_revision_is_required_only_for_apply_update() {
+        for resolution in ["apply_update", "keep_existing", "save_as_copy"] {
+            let mut body = json!({"expectedRevision": 1, "resolution": resolution});
+            let check = |body: &Value| validate(Action::ItemResolve, body.to_string().as_bytes());
+            if resolution == "apply_update" {
+                assert_eq!(check(&body), Err(NotesError::InvalidRequest));
+            } else {
+                assert!(check(&body).is_ok());
+            }
+            for invalid in [
+                json!(null),
+                json!(0),
+                json!(-1),
+                json!(1.5),
+                json!("1"),
+                json!(u64::MAX),
+            ] {
+                body["expectedPageRevision"] = invalid;
+                assert_eq!(check(&body), Err(NotesError::InvalidRequest));
+            }
+            body["expectedPageRevision"] = json!(i64::MAX);
+            if resolution == "apply_update" {
+                assert!(check(&body).is_ok());
+            } else {
+                assert_eq!(check(&body), Err(NotesError::InvalidRequest));
+            }
+        }
+    }
+
+    #[test]
+    fn batches_cursor_uses_query_errors() {
+        assert_eq!(batch_cursor(None), Ok(None));
+        let id = "91000100-0000-4000-8000-000000000301";
+        assert_eq!(batch_cursor(Some(id)), Ok(Some(id.to_string())));
+        for bad in ["", "bad", "00000000-0000-0000-0000-000000000000"] {
+            assert_eq!(batch_cursor(Some(bad)), Err(NotesError::InvalidQuery));
+        }
+    }
 
     #[test]
     fn bounded_recoverable_packages_and_strict_corrections() {

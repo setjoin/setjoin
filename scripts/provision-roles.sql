@@ -657,6 +657,10 @@ BEGIN
     REVOKE ALL ON TABLE public.notes_page_email_refs FROM PUBLIC, setjoin_app, setjoin_worker;
     GRANT SELECT, INSERT, DELETE ON TABLE public.notes_page_email_refs TO setjoin_app, setjoin_worker;
   END IF;
+  IF to_regprocedure('public.notes_import_origin(bigint,uuid)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.notes_import_origin(bigint,uuid) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.notes_import_origin(bigint,uuid) TO setjoin_app, setjoin_worker;
+  END IF;
   IF to_regclass('public.notes_import_batches') IS NOT NULL THEN
     ALTER TABLE public.notes_import_batches OWNER TO setjoin_owner;
     ALTER TABLE public.notes_page_import_sources OWNER TO setjoin_owner;

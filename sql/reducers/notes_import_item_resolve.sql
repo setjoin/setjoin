@@ -12,8 +12,9 @@ DECLARE
   v_notebook uuid;
   v_payload jsonb;
   v_state text;
+  v_copy_of uuid;
 BEGIN
-  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_resolve',p_request_digest,p_batch_id);
+  v_result := public.notes_import_begin(p_user_id,p_operation_id,'import_item_resolve',p_request_digest,p_batch_id,p_item_id);
   IF v_result IS NOT NULL THEN RETURN v_result; END IF;
   v_item := public.notes_import_item_open(p_user_id,p_batch_id,p_item_id,p_expected_revision);
   IF v_item.state <> 'conflict_diff' OR p_resolution IS NULL
@@ -64,7 +65,15 @@ BEGIN
      WHERE owner_user_id = p_user_id AND page_id = v_page.id;
     v_state := 'resolved_updated';
   ELSIF p_resolution = 'save_as_copy' THEN
-    v_page.id := public.notes_import_insert_page(p_user_id,v_notebook,v_section,v_payload,v_page.id);
+    -- Shared notebooks cannot reference pages outside their own notebook.
+    v_copy_of := v_page.id;
+    IF v_page.notebook_id <> v_notebook AND EXISTS (
+      SELECT 1 FROM public.notes_notebooks n
+       WHERE n.id = v_notebook AND n.owner_user_id = p_user_id AND n.is_shared
+    ) THEN
+      v_copy_of := NULL;
+    END IF;
+    v_page.id := public.notes_import_insert_page(p_user_id,v_notebook,v_section,v_payload,v_copy_of);
     v_page.revision := 1;
     v_state := 'resolved_copied';
   ELSE

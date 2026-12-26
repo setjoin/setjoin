@@ -1,6 +1,7 @@
 -- Serialize replays before the batch or quota lock. No row lock before page locks.
 CREATE OR REPLACE FUNCTION public.notes_import_begin(
-  p_user_id bigint, p_operation_id uuid, p_kind text, p_digest text, p_batch_id uuid
+  p_user_id bigint, p_operation_id uuid, p_kind text, p_digest text, p_batch_id uuid,
+  p_item_id uuid DEFAULT NULL
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, public AS $$
 DECLARE
   v_result jsonb;
@@ -16,7 +17,8 @@ BEGIN
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('notes:' || p_user_id || ':' || p_operation_id, 0));
-  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest, '{}'::jsonb);
+  v_result := public.notes_authorized_replay(p_user_id, p_operation_id, p_kind, p_digest,
+    jsonb_strip_nulls(jsonb_build_object('batchId', p_batch_id, 'itemId', p_item_id)));
   IF v_result IS NULL THEN
     PERFORM pg_advisory_xact_lock(hashtextextended('notes_import_batch:' || p_user_id || ':' ||
       coalesce(p_batch_id::text, 'quota'), 0));

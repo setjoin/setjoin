@@ -3332,6 +3332,19 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     )
                     .await;
                     assert_delete_denied(app, probe, "import owner").await;
+                    let destructive: bool = app
+                        .query_one(
+                            "SELECT pg_catalog.has_table_privilege('public.' || $1::text, 'DELETE,TRUNCATE')",
+                            &[&probe.table],
+                        )
+                        .await
+                        .expect("inspect Notes import grants")
+                        .get(0);
+                    assert!(
+                        !destructive,
+                        "{} must deny DELETE and TRUNCATE",
+                        probe.table
+                    );
                 }
                 if probe.table == "notes_page_email_refs" {
                     // Owner allowed operations: SELECT (already asserted = 1 above), INSERT, DELETE;

@@ -165,13 +165,15 @@ Native Outlook Classic parity remains unverified.
   and a valid replacement `record` requeues a missing or invalid record for the
   next run. Embedded mail references are quarantined. POST to the same item’s
   `/resolve` suffix with its revision and a resolution of `keep_existing`,
-  `save_as_copy` or `apply_update`. Applying requires `expectedPageRevision`.
+  `save_as_copy` or `apply_update`. Only `apply_update` accepts and requires a
+  positive `expectedPageRevision`. Other resolutions must omit the field.
+  Copies into a different shared notebook omit the original page ID.
 
 Only the owner sees `importOrigin` on page detail and Quick Notes cards.
 Search and tree omit it. Operation receipts replay the original metadata even
 after retention. V021 keeps raw replay worker-only. The authorized replay
-function checks import receipts against the active owner, operation kind and
-request digest. Shared editors cannot import into another owner’s notebook.
+function checks the active owner, operation kind, request digest and any
+batch and item IDs from the path. Shared editors cannot import into another owner’s notebook.
 Test with `notes_e02.pg`, `rls_notes.pg`, the `notes_e02`
 HTTP suite and the import race in `reducer_concurrency.rs`.
 

@@ -389,7 +389,8 @@ model ImportCorrection {
 model ImportResolution {
   expectedRevision: int64;
   resolution: "keep_existing" | "apply_update" | "save_as_copy";
-  @doc("Required for apply_update.")
+  @doc("Required for apply_update. Omit for keep_existing and save_as_copy.")
+  @minValue(1)
   expectedPageRevision?: int64;
 }
 

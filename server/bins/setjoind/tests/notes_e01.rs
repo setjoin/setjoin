@@ -458,7 +458,7 @@ async fn notes_e01_quick_notes_and_zero_copy_mail_refs_end_to_end() {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_else(|e| e.into_inner().clone());
-    let cleanup_errors = cleanup_e01(
+    let cleanup_errors = cleanup_notes(
         &owner,
         &alice,
         &bob,
