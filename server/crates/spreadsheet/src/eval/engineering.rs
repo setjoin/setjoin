@@ -117,7 +117,10 @@ impl Base {
         if self == Self::Decimal {
             return Ok(number(input)?.trunc() as i64);
         }
-        let digits = input.coerce_text()?;
+        let digits = match input.scalar()? {
+            Value::Empty => return Ok(0),
+            value => value.coerce_text()?,
+        };
         // from_str_radix accepts a leading sign, which isn't a digit.
         if digits.len() > 10 || digits.starts_with(['+', '-']) {
             return Err(ERR_NUM.into());
@@ -132,13 +135,14 @@ impl Base {
     }
 
     fn encode(self, value: i64, places: Option<Value>) -> Result<Value, String> {
+        let places = places.map(Value::scalar).transpose()?;
         let modulus = self.modulus();
         if !(-modulus / 2..modulus / 2).contains(&value) {
             return Err(ERR_NUM.into());
         }
         let width = match places {
             Some(arg) if value >= 0 => {
-                let n = number(arg)?;
+                let n = number(arg)?.trunc();
                 if !(1.0..=10.0).contains(&n) {
                     return Err(ERR_NUM.into());
                 }

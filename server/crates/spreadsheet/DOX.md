@@ -396,13 +396,17 @@ and multi-cell scalar arguments give `#VALUE!`.
 | Hexadecimal | `HEX2BIN HEX2DEC HEX2OCT` | −549755813888 through 549755813887 |
 | Decimal | `DEC2BIN DEC2HEX DEC2OCT` | Truncate toward zero, then enforce the destination range |
 
+For binary, octal and hexadecimal inputs, blank cell references count as zero
+and explicit empty text gives `#NUM!`.
 Base strings take one through ten digits, including leading zeros. Hex input
 accepts either case. The sign bit belongs to the full 10-, 30- or 40-bit
 word. Invalid digits, length or narrowing give `#NUM!`. Decimal results are
-numbers. Other results are uppercase text. Negative results always use ten
-two's-complement digits and ignore `places`. For zero or positive results,
-optional `places` must be in 1 through 10. Its integer part sets the zero-padded
-width. A width outside that range or too small for the result gives `#NUM!`.
+numbers. Other results are uppercase text. Errors in `places` propagate and
+multi-cell ranges give `#VALUE!` even for negative results. Negative results
+always use ten two's-complement digits regardless of the scalar width.
+For zero or positive results, `places` truncates toward zero before validation.
+The zero-padded width must be 1 through 10 and fit all digits or the result
+is `#NUM!`.
 
 `BITAND BITOR BITXOR BITLSHIFT BITRSHIFT` take unsigned integers from 0
 through 281474976710655. Shift counts are integers from −53 through 53.
@@ -432,7 +436,7 @@ names each reference scale used by `src/eval/engineering/units.rs`.
 | Energy (J) | `J e c cal eV ev Wh wh` | `HPh hh flb BTU btu` |
 | Power (W) | `W w` | `HP h PS` |
 | Magnetism (T) | `T ga` | |
-| Temperature (C) | `K kel` | `C cel F fah Rank Reau` |
+| Temperature (K) | `K kel` | `C cel F fah Rank Reau` |
 | Volume (m³) | `l L lt` and cubes of `m ang ly` | `tsp tspm tbs oz cup pt us_pt uk_pt qt uk_qt gal uk_gal barrel bushel` and cubes of `ft in mi Nmi Picapt Pica pica yd` |
 | Area (m²) | `ar` and squares of `m ang ly` | `uk_acre us_acre ha Morgen` and squares of `ft in mi Nmi Picapt Pica pica yd` |
 | Information (bit) | `bit byte` | |
@@ -453,8 +457,9 @@ Use at most one prefix. Decimal prefixes in descending powers of ten are
 
 Run `cargo test -p setjoin-spreadsheet --test x23_eng_conv` from `server/`.
 The suite checks reference values and nested inverse conversions with
-absolute error at most `1e-12 * max(1, abs(expected))`. This tolerance applies
-only to floating-point conversion tests. Base text, integer results, errors
+absolute error at most `1e-12 * max(1, abs(expected))`. Tests near absolute
+zero use a relative error limit of `1e-12` for nonzero Kelvin and Rankine
+conversions so rounding to zero fails. Base text, integer results, errors
 and workbook cache comparisons are exact. All 20 functions run against clean
 and deliberately poisoned XLSX caches, an A1 edit, incremental and full
 recalculation, and save/reopen. Native Windows Excel LTSC 2024 parity remains

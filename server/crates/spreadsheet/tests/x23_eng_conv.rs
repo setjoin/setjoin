@@ -108,6 +108,36 @@ fn signed_widths_padding_and_narrowing() {
 }
 
 #[test]
+fn negative_results_still_propagate_places_errors() {
+    check(&[
+        ("DEC2BIN(-1,1/0)", error("#DIV/0!")),
+        ("DEC2HEX(-549755813888,#N/A)", error("#N/A")),
+        ("BIN2HEX(\"1000000000\",#REF!)", error("#REF!")),
+        ("DEC2BIN(-1,A1:A2)", error("#VALUE!")),
+    ]);
+}
+
+#[test]
+fn places_truncates_before_width_validation() {
+    check(&[
+        ("DEC2BIN(5,10.9)", text("0000000101")),
+        ("DEC2HEX(1,10.5)", text("0000000001")),
+    ]);
+}
+
+#[test]
+fn blank_base_inputs_are_zero_but_empty_text_is_invalid() {
+    check(&[
+        ("BIN2DEC(A1)", Number(0.0)),
+        ("OCT2DEC(A1)", Number(0.0)),
+        ("HEX2DEC(A1)", Number(0.0)),
+        ("BIN2HEX(A1)", text("0")),
+        ("HEX2BIN(A1,4)", text("0000")),
+        ("BIN2DEC(\"\")", error("#NUM!")),
+    ]);
+}
+
+#[test]
 fn bit_limits_direction_and_thresholds() {
     check(&[
         ("BITAND(281474976710655,10)", Number(10.0)),
@@ -177,6 +207,26 @@ fn close(formula: &str, expected: f64) {
         (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
         "{formula} gave {actual}, expected {expected}"
     );
+}
+
+#[test]
+fn convert_preserves_small_absolute_temperatures() {
+    for (formula, expected) in [
+        ("CONVERT(1,\"fK\",\"K\")", 1e-15),
+        ("CONVERT(CONVERT(1,\"fK\",\"K\"),\"K\",\"fK\")", 1.0),
+        ("CONVERT(1,\"pK\",\"K\")", 1e-12),
+        ("CONVERT(1e-15,\"Rank\",\"K\")", 1e-15 * 5.0 / 9.0),
+    ] {
+        let result = eval(formula);
+        let Number(actual) = result else {
+            panic!("{formula} returned {result:?}");
+        };
+        // An absolute tolerance of 1e-12 would accept zero for these tiny readings.
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected,
+            "{formula} gave {actual}, expected {expected}"
+        );
+    }
 }
 
 #[test]

@@ -204,11 +204,12 @@ fn exact(symbol: &str) -> Option<Unit> {
         "T" => Magnetism.unit(1.0).prefixes(1),
         "ga" => Magnetism.unit(1e-4).prefixes(1),
 
-        "C" | "cel" => Temperature.unit(1.0),
-        "F" | "fah" => Temperature.unit(5.0 / 9.0).at_zero(32.0),
-        "K" | "kel" => Temperature.unit(1.0).at_zero(273.15).prefixes(1),
-        "Rank" => Temperature.unit(5.0 / 9.0).at_zero(491.67),
-        "Reau" => Temperature.unit(1.25),
+        // Absolute zero keeps tiny Kelvin and Rankine readings free of offset cancellation.
+        "C" | "cel" => Temperature.unit(1.0).at_zero(-273.15),
+        "F" | "fah" => Temperature.unit(5.0 / 9.0).at_zero(-459.67),
+        "K" | "kel" => Temperature.unit(1.0).prefixes(1),
+        "Rank" => Temperature.unit(5.0 / 9.0),
+        "Reau" => Temperature.unit(1.25).at_zero(-218.52),
 
         "tsp" => Volume.unit(GALLON / 768.0),
         "tspm" => Volume.unit(5e-6),
