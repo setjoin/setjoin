@@ -52,10 +52,35 @@ mod fuzz_regressions {
 proptest! {
     #![proptest_config(cfg())]
 
+    #[test]
+    fn snapshot_plan_and_cache_reject_malformed_input_safely(
+        text in "\\PC{0,160}",
+        bytes in proptest::collection::vec(any::<u8>(), 0..2048)
+    ) {
+        use crate::power_query::{Policy, Query};
+        let plan = format!("Target\tData\tA1:A5\nSource\tCsv\thttps://a.test\tteam\tPrivate\t3\nColumn\td\tDate\nTable.SelectRows\td\t=\t{text}");
+        let _ = Query::parse(&plan);
+        prop_assert!(Query::reopen(&bytes, &Policy::default()).is_err());
+    }
+
     /// Arbitrary package bytes must fail as a `Result`, never panic.
     #[test]
     fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = Workbook::from_bytes_with_limits(&raw, &tight_limits());
+        let source = crate::exchange::inspect(&raw)?;
+        prop_assert!(source.verify_original(&raw));
+        prop_assert_eq!(source.original(), raw.as_slice());
+        if let Err(refusal) = crate::data_model::open_xlsx(&raw) {
+            prop_assert_eq!(refusal.original(), raw.as_slice());
+        }
+    }
+
+    #[test]
+    fn arbitrary_measure_source_is_closed(text in "\\PC{0,256}") {
+        match crate::data_model::parse_dax(&text) {
+            Ok(expr) => prop_assert!(matches!(expr, crate::data_model::Expr::Aggregate(..))),
+            Err(refusal) => prop_assert_eq!(refusal.original(), text.as_bytes()),
+        }
     }
 
     /// Arbitrary formula text must scan without panicking.
@@ -222,6 +247,32 @@ proptest! {
             let _ = date.to_ymd_hms();
             let _ = date.has_time();
         }
+    }
+
+    /// Annotation text and reply order must survive XML escapes and line endings.
+    #[test]
+    fn annotations_round_trip(
+        text in "[a-zA-Z0-9 &<>\\r\\n\\t]{0,64}",
+        resolved in any::<bool>(),
+        row in 1u32..=CellAddr::MAX_ROW,
+        column in 1u32..=CellAddr::MAX_COLUMN,
+    ) {
+        use crate::collab::{LegacyNote, Message, ThreadedComment};
+        let mut book = Workbook::new();
+        let at = CellAddr::new(row, column)?;
+        let body = Message {
+            author: "A & B".into(),
+            timestamp: "2024-06-15".into(),
+            text: format!("x{text}"),
+        };
+        let thread = ThreadedComment { root: body.clone(), replies: vec![body.clone()], resolved };
+        let note = LegacyNote { body };
+        prop_assert!(book.set_threaded_comment(0, at, Some(thread.clone())).is_ok());
+        prop_assert!(book.set_legacy_note(0, at, Some(note.clone())).is_ok());
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let sheet = &reopened.sheets()[0];
+        prop_assert_eq!(sheet.threaded_comments().get(&at), Some(&thread));
+        prop_assert_eq!(sheet.legacy_notes().get(&at), Some(&note));
     }
 
     /// Small workbooks with text/numbers/dates survive a write/reopen cycle.
