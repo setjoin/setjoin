@@ -14,12 +14,13 @@ const first = uuid(1);
 const second = uuid(2);
 const body = "private message";
 
-function fixture(accountId = "account-a") {
+function fixture(accountId = "account-a", maxTombstones?: number) {
 	let time = 100;
 	const session = new AbortController();
 	const events: MailOutboxEvent[] = [];
 	const queue = createMailOutbox({
 		accountId,
+		maxTombstones,
 		signal: session.signal,
 		now: () => time,
 		onEvent: (event) => events.push(event),
@@ -122,6 +123,56 @@ describe("session mail outbox", () => {
 		expect(queue.enqueue(uuid(MAX_PENDING_MAIL + 1), body)).toBe(true);
 	});
 
+	it("evicts by completion order without refreshing replays or evicting pending keys", () => {
+		const { queue } = fixture("account-a", 2);
+		const delayed = uuid(3);
+		const sent = uuid(4);
+		const cancelled = uuid(5);
+		const newest = uuid(6);
+		for (const id of [first, second, delayed, sent, cancelled, newest]) queue.enqueue(id, body);
+		const sending = queue.markSending(second)!;
+		queue.markRetry(queue.markSending(delayed)!);
+
+		expect(queue.cancel(cancelled)).toBe(true);
+		expect(queue.markSent(queue.markSending(sent)!)).toBe(true);
+		expect(queue.enqueue(cancelled, body)).toBe(false);
+		expect(queue.cancel(newest)).toBe(true);
+
+		for (const id of [first, second, delayed, sent, newest]) {
+			expect(queue.enqueue(id, body)).toBe(false);
+			expect(() => queue.enqueue(id, "changed")).toThrow("mail client UUID conflict");
+		}
+		expect(queue.enqueue(cancelled, body)).toBe(true);
+		expect(queue.markSent(sending)).toBe(true);
+		expect(queue.enqueue(sent, body)).toBe(true);
+		expect(queue.enqueue(newest, body)).toBe(false);
+	});
+
+	it("keeps completed history local to each account", () => {
+		const a = fixture("account-a", 1).queue;
+		const b = fixture("account-b", 1).queue;
+		a.enqueue(first, body);
+		a.cancel(first);
+		expect(b.enqueue(first, "another message")).toBe(true);
+		b.cancel(first);
+		a.enqueue(second, body);
+		a.cancel(second);
+		expect(a.enqueue(first, body)).toBe(true);
+		a.purgeAccount();
+		expect(b.enqueue(first, "another message")).toBe(false);
+	});
+
+	it("allows zero completed history while rejecting invalid limits", () => {
+		for (const limit of [-1, 0.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => fixture("account-a", limit)).toThrow("invalid mail tombstone limit");
+		}
+		const { queue } = fixture("account-a", 0);
+		expect(queue.enqueue(first, body)).toBe(true);
+		expect(queue.enqueue(first, body)).toBe(false);
+		expect(queue.cancel(first)).toBe(true);
+		expect(queue.enqueue(first, body)).toBe(true);
+	});
+
 	it("validates IDs and bounds UTF-8 bytes before retaining a message", () => {
 		const { queue, events } = fixture();
 		const exact = "é".repeat(MAX_MAIL_BODY_BYTES / 2);
@@ -189,16 +240,33 @@ describe("session mail outbox", () => {
 		expect(() => createMailOutbox(options).enqueue(first, body)).toThrow("mail account inactive");
 	});
 
-	it("blocks dispatch even from a session listener registered before the purge hook", () => {
+	it("blocks reads and transitions from a session listener registered before the purge hook", () => {
 		const session = new AbortController();
-		let dispatched = false;
+		const events: MailOutboxEvent[] = [];
+		const results: unknown[] = [];
 		session.signal.addEventListener("abort", () => {
-			dispatched = queue.markSending(first) !== null;
+			results.push(
+				queue.peekDue(),
+				queue.markSending(first),
+				queue.markSent(sending),
+				queue.markRetry(retrying),
+				queue.cancel(first),
+			);
 		});
-		const queue = createMailOutbox({ accountId: "account-a", signal: session.signal });
+		const queue = createMailOutbox({
+			accountId: "account-a",
+			signal: session.signal,
+			onEvent: (event) => events.push(event),
+		});
 		queue.enqueue(first, body);
+		queue.enqueue(second, body);
+		queue.enqueue(uuid(3), body);
+		const sending = queue.markSending(second)!;
+		const retrying = queue.markSending(uuid(3))!;
+		const beforeAbort = events.length;
 		session.abort();
-		expect(dispatched).toBe(false);
+		expect(results).toEqual([null, null, false, null, false]);
+		expect(events.slice(beforeAbort)).toEqual([{ type: "status", state: "purged", pending: 0 }]);
 		expect(queue.peekDue()).toBeNull();
 	});
 
