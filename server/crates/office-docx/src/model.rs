@@ -629,7 +629,7 @@ pub(crate) fn push_escaped_attr(out: &mut String, text: &str) {
 /// Values this slice writes into XML attributes must survive XML attribute
 /// normalization unchanged: non-empty, no surrounding whitespace, no
 /// tab/newline/CR and only XML 1.0 characters.
-fn is_attr_safe(value: &str) -> bool {
+pub(crate) fn is_attr_safe(value: &str) -> bool {
     !value.is_empty()
         && value.trim() == value
         && value.chars().all(|character| {

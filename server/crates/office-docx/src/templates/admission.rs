@@ -190,7 +190,7 @@ impl Parts {
             }
             if path == SETTINGS_PART {
                 let mut reasons = Vec::new();
-                inspect_settings(&text, &mut reasons).map_err(Error::Open)?;
+                inspect_settings(&doc, &mut reasons).map_err(Error::Open)?;
                 if !reasons.is_empty() {
                     return Err(Error::Locked);
                 }

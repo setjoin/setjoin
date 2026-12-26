@@ -1,6 +1,6 @@
 //! First narrow, independently verifiable Setjoin DOCX slice (B01 / #993).
 //!
-//! The B01 editor supports the explicitly described body subset
+//! B01 [`Document`] edits **only** the explicitly supported body subset described
 //! below. It is a pure library: no authentication, database, migrations,
 //! Drive authority, feature toggle, deployment or runtime wiring. The accepted
 //! direction is ADR-043: Setjoin owns document semantics, generic libraries
@@ -68,6 +68,8 @@
 //! an existing paragraph's properties or an existing run's formatting (replace
 //! runs with explicit or kept formatting instead), and non-body parts remain
 //! outside this slice. The opt-in [`flow`] editor handles tables and images.
+//! [`complex_objects`] inventories complex objects and permits bounded
+//! label and text edits on independently verified DOCX copies.
 //! For B01 [`Document`], tables, images/drawings, headers/footers,
 //! footnotes/endnotes, comments, hyperlinks, fields, content controls,
 //! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
@@ -138,6 +140,7 @@
 
 pub mod branch_merge;
 pub mod captions;
+pub mod complex_objects;
 mod error;
 pub mod export_pdf;
 pub mod flow;

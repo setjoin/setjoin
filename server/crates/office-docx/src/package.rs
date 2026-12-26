@@ -144,17 +144,19 @@ pub(crate) fn is_allowed_entry(name: &str) -> bool {
     name.ends_with('/') && ALLOWED_PARTS.iter().any(|part| part.starts_with(name))
 }
 
+pub(crate) fn vba_part(lower: &str) -> bool {
+    lower.contains("vbaproject")
+        || lower.contains("vbadata")
+        || lower.contains("/vba")
+        || lower.starts_with("vba")
+}
+
 fn entry_read_only_reason(name: &str) -> Option<ReadOnlyReason> {
     if is_allowed_entry(name) {
         return None;
     }
     let lower = name.to_ascii_lowercase();
-    if lower.contains("vbaproject")
-        || lower.contains("vbadata")
-        || lower.contains("activex")
-        || lower.contains("/vba")
-        || lower.starts_with("vba")
-    {
+    if vba_part(&lower) || lower.contains("activex") {
         return Some(ReadOnlyReason::MacroEnabled(name.to_string()));
     }
     Some(ReadOnlyReason::UnsupportedPart(name.to_string()))
@@ -279,20 +281,15 @@ pub(crate) fn open_archive<'a>(
     Ok(archive)
 }
 
-/// Only the mixed-body editor opts in to internal raster image relationships.
-pub(crate) fn inspect(
-    bytes: &[u8],
+pub(crate) type CheckedArchive<'a> = (ZipArchive<Cursor<&'a [u8]>>, BTreeSet<String>);
+
+/// Validate the ZIP envelope before applying an editor's part policy.
+pub(crate) fn checked_archive<'a>(
+    bytes: &'a [u8],
     limits: &Limits,
-    mode: InspectionMode<'_>,
-) -> Result<PackageInspection, OpenError> {
-    let read_styles = matches!(mode, InspectionMode::Toc);
-    let images = match mode {
-        InspectionMode::Flow(images) => Some(images),
-        _ => None,
-    };
+) -> Result<CheckedArchive<'a>, OpenError> {
     let mut archive = open_archive(bytes, limits)?;
     let mut names = BTreeSet::new();
-    let mut reasons: Vec<ReadOnlyReason> = Vec::new();
     let mut declared_total: u64 = 0;
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).map_err(|error| {
@@ -320,17 +317,37 @@ pub(crate) fn inspect(
                 limit: limits.max_total_uncompressed_bytes as u64,
             });
         }
-        if images.is_some() && (name == "word/media/" || image_part(&name)) {
-            continue;
-        }
-        if let Some(reason) = entry_read_only_reason(&name) {
-            push_reason(&mut reasons, reason);
-        }
     }
 
     for required in [CONTENT_TYPES_PART, PACKAGE_RELS_PART, DOCUMENT_PART] {
         if !names.contains(required) {
             return Err(OpenError::MissingPart(required.to_string()));
+        }
+    }
+
+    Ok((archive, names))
+}
+
+/// Only the mixed-body editor opts in to internal raster image relationships.
+pub(crate) fn inspect(
+    bytes: &[u8],
+    limits: &Limits,
+    mode: InspectionMode<'_>,
+) -> Result<PackageInspection, OpenError> {
+    let read_styles = matches!(mode, InspectionMode::Toc);
+    let images = match mode {
+        InspectionMode::Flow(images) => Some(images),
+        _ => None,
+    };
+    let (mut archive, names) = checked_archive(bytes, limits)?;
+    let mut reasons = Vec::new();
+    for name in archive.file_names() {
+        let name = name.map_err(|error| OpenError::InvalidZip(zip_error(error)))?;
+        if images.is_some() && (name == "word/media/" || image_part(&name)) {
+            continue;
+        }
+        if let Some(reason) = entry_read_only_reason(&name) {
+            push_reason(&mut reasons, reason);
         }
     }
 
@@ -341,7 +358,11 @@ pub(crate) fn inspect(
         let content_types = budget
             .read_part(&mut archive, CONTENT_TYPES_PART, usize::MAX)?
             .ok_or_else(|| OpenError::MissingPart(CONTENT_TYPES_PART.to_string()))?;
-        inspect_content_types(part_text(CONTENT_TYPES_PART, &content_types)?, &mut reasons)?;
+        let doc = parse_xml(
+            CONTENT_TYPES_PART,
+            part_text(CONTENT_TYPES_PART, &content_types)?,
+        )?;
+        inspect_content_types(&doc, &mut reasons)?;
     }
 
     {
@@ -370,7 +391,8 @@ pub(crate) fn inspect(
     }
 
     if let Some(settings) = budget.read_part(&mut archive, SETTINGS_PART, usize::MAX)? {
-        inspect_settings(part_text(SETTINGS_PART, &settings)?, &mut reasons)?;
+        let doc = parse_xml(SETTINGS_PART, part_text(SETTINGS_PART, &settings)?)?;
+        inspect_settings(&doc, &mut reasons)?;
     }
 
     let document_xml = if reasons.is_empty() {
@@ -394,8 +416,10 @@ pub(crate) fn inspect(
     })
 }
 
-fn inspect_content_types(text: &str, reasons: &mut Vec<ReadOnlyReason>) -> Result<(), OpenError> {
-    let document = parse_xml(CONTENT_TYPES_PART, text)?;
+pub(crate) fn inspect_content_types(
+    document: &XmlDocument<'_>,
+    reasons: &mut Vec<ReadOnlyReason>,
+) -> Result<(), OpenError> {
     let root = document.root_element();
     if root.tag_name().namespace() != Some(CONTENT_TYPES_NS) || root.tag_name().name() != "Types" {
         return Err(OpenError::InvalidXml {
@@ -582,17 +606,42 @@ fn inspect_relationships(
     Ok(())
 }
 
-fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+/// An OPC relationship part names its source directory and file. Only the
+/// package itself has an empty source filename.
+pub(crate) fn relationship_source(part: &str) -> Option<(&str, &str)> {
+    if part == PACKAGE_RELS_PART {
+        return Some(("", ""));
+    }
+    let (dir, file) = if let Some(file) = part.strip_prefix("_rels/") {
+        ("", file)
+    } else {
+        let (dir, file) = part.rsplit_once("/_rels/")?;
+        if dir
+            .split('/')
+            .any(|s| s.is_empty() || s.eq_ignore_ascii_case("_rels"))
+        {
+            return None;
+        }
+        (dir, file)
+    };
+    let name = file.strip_suffix(".rels")?;
+    if name.is_empty() || name.contains('/') || name.to_ascii_lowercase().ends_with(".rels") {
+        return None;
+    }
+    Some((dir, name))
+}
+
+pub(crate) fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> {
+    let (base, _) = relationship_source(rels_part)?;
     let target = target.trim();
     if target.is_empty() || target.contains('\\') || target.contains(':') || target.contains('#') {
         return None;
     }
     let relative = if let Some(stripped) = target.strip_prefix('/') {
         stripped.to_string()
-    } else if rels_part == PACKAGE_RELS_PART {
-        target.trim_start_matches("./").to_string()
+    } else if base.is_empty() {
+        target.to_string()
     } else {
-        let base = rels_part.split("/_rels/").next()?;
         format!("{base}/{target}")
     };
     let mut components: Vec<&str> = Vec::new();
@@ -612,10 +661,9 @@ fn resolve_relationship_target(rels_part: &str, target: &str) -> Option<String> 
 }
 
 pub(crate) fn inspect_settings(
-    text: &str,
+    document: &XmlDocument<'_>,
     reasons: &mut Vec<ReadOnlyReason>,
 ) -> Result<(), OpenError> {
-    let document = parse_xml(SETTINGS_PART, text)?;
     let root = document.root_element();
     if root.tag_name().namespace() != Some(WML_NS) || root.tag_name().name() != "settings" {
         return Err(OpenError::InvalidXml {
@@ -687,7 +735,25 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
 
-    use super::{DecompressionBudget, OpenError};
+    use super::{resolve_relationship_target, DecompressionBudget, OpenError};
+
+    #[test]
+    fn relationship_targets_use_the_source_directory() {
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "media/a.png").as_deref(),
+            Some("media/a.png")
+        );
+        assert_eq!(
+            resolve_relationship_target("_rels/custom.xml.rels", "../a"),
+            None
+        );
+        for target in ["media/a.png", "/media/a.png"] {
+            assert_eq!(
+                resolve_relationship_target("word/document.xml.rels", target),
+                None
+            );
+        }
+    }
 
     fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());

@@ -63,6 +63,7 @@ proptest! {
         let _ = Document::open(&raw);
         let _ = crate::flow::FlowDocument::open(&raw);
         let _ = crate::templates::TemplateDocument::open(&raw);
+        let _ = crate::complex_objects::ObjectDocument::open(&raw);
     }
 
     #[test]
@@ -101,6 +102,9 @@ proptest! {
         }
         let _ = Document::open(&bytes);
         let _ = crate::templates::TemplateDocument::open(&bytes);
+        if let Ok(doc) = crate::complex_objects::ObjectDocument::open(&bytes) {
+            prop_assert_eq!(doc.save(), bytes);
+        }
     }
 
     #[test]
