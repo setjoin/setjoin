@@ -49,7 +49,7 @@ fn every_registration_has_one_listener_and_owner() {
         (22, Root, LocalRust, 2),
         (22, Outer, LocalRust, 23),
         (22, Endpoint, LocalRust, 46),
-        (23, Nested(Notes), LocalRust, 15),
+        (23, Nested(Notes), LocalRust, 21),
     ] {
         let before = routes.len();
         routes.retain(|r| (r.family, r.scope, r.target) != (family, scope, target));
@@ -254,6 +254,25 @@ fn meet_routes_resolve_to_their_owner() {
             ("POST", "/meet/{id}/lock"),
             ("POST", "/meet/{id}/settings"),
             ("POST", "/meet/{id}/role"),
+        ],
+    );
+}
+
+#[test]
+fn notes_routes_resolve_to_their_owner() {
+    assert_public(
+        23,
+        Scope::Nested(App::Notes),
+        &[
+            ("GET", "/notes/notebooks"),
+            ("GET", "/notes/search"),
+            ("GET", "/notes/quick"),
+            ("POST", "/notes/quick"),
+            ("POST", "/notes/quick/from-mail"),
+            ("GET", "/notes/by-mail"),
+            ("POST", "/notes/{pageId}/mail-refs"),
+            ("DELETE", "/notes/{pageId}/mail-refs/{refId}"),
+            ("GET", "/notes/{pageId}"),
         ],
     );
 }
