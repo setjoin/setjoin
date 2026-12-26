@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { tick } from 'svelte';
+	import { tick, untrack } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 	import { Button, Dialog, Input, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
 	import { isEmail } from '$lib/validation';
@@ -75,22 +76,26 @@
 	let addForm = $state<HTMLFormElement>();
 	let feedback: HTMLDivElement;
 
-	const savedRoles = $derived(Object.fromEntries(baseline.map(entry => [entry.email, entry.role])));
+	const savedRoles = $derived(new SvelteMap(baseline.map(entry => [entry.email, entry.role] as const)));
 	const dirty = $derived(
-		draft.length !== baseline.length || draft.some(entry => savedRoles[entry.email] !== entry.role)
+		draft.length !== baseline.length || draft.some(entry => savedRoles.get(entry.email) !== entry.role)
 	);
 	const editable = $derived(open && canManage && !saving && !removal && !discarding);
 	const emailError = $derived(issue === 'duplicate' ? copy.duplicate
 		: issue === 'invalid' ? t('contacts.editor.emailError') : '');
 
-	// A late save must never replace another calendar's draft or a reopened dialog.
-	const session = $derived({
-		calendarName, canManage,
-		initial: open ? entries.map(entry => ({ ...entry })) : []
-	});
+	// Parent updates to entries, including during onSave, belong to the same session.
+	let session: { open: boolean; calendarName: string; canManage: boolean } | undefined;
 	$effect(() => {
-		baseline = session.initial;
-		draft = session.initial;
+		const starting = !session || session.open !== open
+			|| session.calendarName !== calendarName || session.canManage !== canManage;
+		const incoming = open ? entries.map(entry => ({ ...entry })) : [];
+		// Refresh clean rows without replaying parent data when a save finishes.
+		if (!starting && untrack(() => dirty || saving || removal || discarding)) return;
+		baseline = incoming;
+		draft = incoming;
+		if (!starting) return;
+		session = { open, calendarName, canManage };
 		email = '';
 		newRole = 'free_busy';
 		issue = null;
@@ -150,6 +155,12 @@
 		if (saving) return;
 		if (canManage && dirty) discarding = true;
 		else onClose();
+	}
+
+	async function confirmDiscard() {
+		discarding = false;
+		await tick();
+		onClose();
 	}
 
 	async function save() {
@@ -267,7 +278,7 @@
 	{t('templates.unsaved_message')}
 	{#snippet footer()}
 		<Button variant="secondary" onclick={() => (discarding = false)}>{t('calendar.editor.keep')}</Button>
-		<Button variant="danger" onclick={onClose}>{t('common.unsaved_leave')}</Button>
+		<Button variant="danger" onclick={confirmDiscard}>{t('common.unsaved_leave')}</Button>
 	{/snippet}
 </Dialog>
 
