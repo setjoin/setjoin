@@ -2,8 +2,7 @@
 
 `setjoin-presentation-format` is the pure OOXML PresentationML seam for the
 first independently verifiable slice of `#996`, following the accepted
-ARCH-043 direction (2026-12-23; that ADR is in the orchestrator's root working
-tree, not this baseline worktree). It has no database, authentication,
+ARCH-043 direction. It has no database, authentication,
 migration, runtime, network or file-system dependency and is not wired into
 `setjoind`, Drive, WOPI or any feature flag.
 
@@ -21,8 +20,9 @@ compatibility emission and deterministic keyframe/occlusion/black-frame
 compositing model (`src/transition_render.rs`), the D07 (#1142) pattern
 catalog and mask compositor, the D08 (#1143) spatial transition
 catalog, preflight and CPU compositor, the D09 (#1144)
-[complex transitions and gap inventory](#complex-transitions-and-gap-inventory-1144)
-and the D12 (#1106) object animation editor and virtual clock are implemented and tested
+[complex transitions and gap inventory](#complex-transitions-and-gap-inventory-1144),
+the D12 (#1106) object animation editor and virtual clock, and the D13 (#1107)
+[embedded media inspector and player](#embedded-media-1107) are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -400,7 +400,7 @@ Unknown presets, invalid inversions, extra attributes and mismatched fallbacks
 remain verbatim. Pattern parameters are limited to 32 bytes each, with up to
 three attributes for presets (`prst`, `invX`, `invY`) and two otherwise.
 
-Fracture, crush and curtains appear in both catalogs. To preserve the renderer
+Fracture, crush and curtains appear in D07, D08 and D09. To preserve the renderer
 on reopening, the pattern writer omits both inversion attributes and the
 spatial writer always emits both as numeric flags. For these three presets,
 either enabled inversion or the explicit pair `invX="0" invY="0"` selects
@@ -497,7 +497,7 @@ The D07 and D09 catalogs share 26 choices with identical OOXML. `SlideTransition
 and the reader use `TransitionEffect::Texture` or `TransitionEffect::Newsflash`
 for these choices. `TransitionEffect::as_complex()` recovers the D09 parameters
 from either representation. Shared frames support both `composite_pattern`
-and `complex_frame()` during playback. The six D09-only variants use the RGB
+and `complex_frame()` during playback. The six variants without a D07 mask use the RGB
 sampler and `composite_pattern` returns false without writing.
 
 | XML | Options |
@@ -600,6 +600,42 @@ The standalone D03 model can check both with `validate_objects`.
 and controller. `src/animation/animation_tests.rs` covers synthetic PPTX revisions,
 save/reopen and duplication. Native LTSC 2024 comparison, device start
 times, pixel rendering and UI integration remain unverified.
+
+## Embedded media (#1107)
+
+`media::inspect(&bytes)` is a separate read-only path. The editor's `open`
+gate still refuses media decks. Show `diagnostics()` before starting a
+controller. A structural error blocks the deck. A clip error identifies its
+slide and object and excludes that clip from playback. `original_bytes()`
+always borrows the complete original ZIP. `payload(id)` supplies the exact
+decompressed part for an admitted clip. No save, fetch or transcoding occurs.
+
+- Inspection follows presentation order, slide-local relationships and
+  content-type overrides/defaults. A `p14:media` or `a:wavAudioFile` embed
+  must resolve to a local file directly under `ppt/media/`. An accompanying
+  compatibility link must resolve to the same internal part. Linked-only
+  media and external MP4 data references are refused.
+- The bounded metadata check admits mono/stereo PCM WAV and a narrow
+  nonfragmented MP4 subset with H.264 (`avc1`) and optional AAC-LC, or
+  AAC-LC audio alone. It checks codec configuration, duration, sample tables
+  and chunk bounds. It cannot establish that every frame decodes on a host.
+  The archive/XML limits above apply, plus 256 media items, 16 MiB per
+  admitted part and 24 hours per playback window.
+- `p14:trim` and in-memory `set_trim` use absolute source milliseconds in
+  `[st, end)`. `p:cMediaNode` binds volume, mute, slide span, indefinite
+  repeat and direct start conditions. Entering a slide or clicking a slide
+  or shape triggers all matching clips together. A missing timing node
+  defaults to clicking the media shape. The controller's `advance` uses
+  caller-supplied elapsed milliseconds. Pause, resume and seek operate on
+  active positions. Use `enter_slide` directly for sequential continuation
+  within the span, including the origin slide. Jumps and re-entry reset
+  playback. Explicit exit, stop-all and close discard all active positions.
+
+`tests/media_d13.rs` uses in-memory synthetic packages and a virtual clock.
+The inspector reads only media timing in a mixed tree. Transitions, object
+animations and shape triggers remain in the unchanged original package.
+Media authoring, arbitrary animation command sequences, device decoding,
+native PowerPoint timing and host integration remain unverified.
 
 ## Verification
 

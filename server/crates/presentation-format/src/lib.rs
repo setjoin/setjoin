@@ -20,6 +20,7 @@
 //! with the **unchanged original bytes**, their SHA-256, and one or more
 //! [`ReadOnlyReason`]s. A caller therefore cannot reach a write path for an
 //! unsupported original, and the original is always recoverable.
+//! [Embedded media inspection](media::inspect) uses a separate read-only path.
 //!
 //! The editable slice deliberately covers a small, auditable subset of a
 //! macro-free `.pptx` package:
@@ -93,6 +94,7 @@ mod document;
 pub mod master_layout;
 mod master_package;
 pub mod master_theme;
+pub mod media;
 mod model;
 pub mod objects;
 mod ooxml;
