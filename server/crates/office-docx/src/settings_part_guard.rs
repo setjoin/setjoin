@@ -799,18 +799,42 @@ mod tests {
 
     #[test]
     fn refuses_duplicate_xml_and_prefixed_xmlns_and_invalid_char_refs() {
-        for bad in [
-            format!("<w:settings xmlns:w='{W}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"),
-            format!("<w:settings xmlns:w='{W}' w:xmlns='urn:spoof'/>"),
-            settings("<w:zoom w:percent='100' w:xmlns='urn:spoof'/>"),
-            settings("<w:defaultTabStop w:val='&#xd800;'/>"),
-            settings("<w:defaultTabStop w:val='&#x110000;'/>"),
-            format!("<w:settings xmlns:w='{W}' xmlns:x=''/>"),
-            format!("<w:settings xmlns:w='{W}' xmlns=''/>"),
-            format!("<w:settings xmlns:w='{W}' xmlns:xmlns='urn:spoof'/>"),
-            settings("<!-- \u{202e}hidden -->"),
+        for (bad, expected) in [
+            (
+                format!("<w:settings xmlns:w='{W}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"),
+                Error::InvalidXml,
+            ),
+            (
+                format!("<w:settings xmlns:w='{W}' w:xmlns='urn:spoof'/>"),
+                Error::InvalidXml,
+            ),
+            (
+                settings("<w:zoom w:percent='100' w:xmlns='urn:spoof'/>"),
+                Error::InvalidXml,
+            ),
+            (
+                settings("<w:defaultTabStop w:val='&#xd800;'/>"),
+                Error::InvalidMarkup,
+            ),
+            (
+                settings("<w:defaultTabStop w:val='&#x110000;'/>"),
+                Error::InvalidMarkup,
+            ),
+            (
+                format!("<w:settings xmlns:w='{W}' xmlns:x=''/>"),
+                Error::InvalidMarkup,
+            ),
+            (
+                format!("<w:settings xmlns:w='{W}' xmlns=''/>"),
+                Error::InvalidMarkup,
+            ),
+            (
+                format!("<w:settings xmlns:w='{W}' xmlns:xmlns='urn:spoof'/>"),
+                Error::InvalidXml,
+            ),
+            (settings("<!-- \u{202e}hidden -->"), Error::InvalidXml),
         ] {
-            assert_eq!(validate(&bad), Err(Error::InvalidXml), "{bad}");
+            assert_eq!(validate(&bad), Err(expected), "{bad}");
         }
     }
 
