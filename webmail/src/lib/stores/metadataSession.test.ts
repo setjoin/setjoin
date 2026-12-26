@@ -79,7 +79,7 @@ describe('same-origin cursor discovery', () => {
 		await loadSessionStore();
 		const proof = get(metadataSession)!;
 		expect(request).toHaveBeenCalledWith('/.well-known/jmap', {
-			cache: 'no-store', loginRedirect: null, stillCurrent: expect.any(Function)
+			cache: 'no-store', loginRedirect: null, signal: expect.any(AbortSignal), stillCurrent: expect.any(Function)
 		});
 		expect(proof.current()).toBe(true);
 		expect(proof.session).toBe(data);

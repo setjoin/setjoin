@@ -1030,7 +1030,7 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 		await s.loadThread(opened);
 
-		expect(threadGet).toHaveBeenCalledWith(['t1'], null);
+		expect(threadGet).toHaveBeenCalledWith(['t1'], null, expect.any(AbortSignal));
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['a', 'b', 'c']);
 	});
 
@@ -1068,7 +1068,7 @@ describe('InboxStore.loadThread — conversation-view depth', () => {
 
 		await s.loadThread(opened);
 
-		expect(threadGet).toHaveBeenCalledWith(['solo'], null);
+		expect(threadGet).toHaveBeenCalledWith(['solo'], null, expect.any(AbortSignal));
 		expect(s.threadEmails.map((e) => e.id)).toEqual(['solo']);
 	});
 

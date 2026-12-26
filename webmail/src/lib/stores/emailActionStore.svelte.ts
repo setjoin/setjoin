@@ -19,6 +19,7 @@ import { checkAccount, confirmedEdit, createdItem, MailWriteIssue, pendingEdit, 
 import { isJmapMethodError, loadSession, emailSubmissionCancel, setMessageFocus } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { applyQuickStep } from '$lib/jmap/quicksteps';
+import { messagePolicy } from '$lib/mail/sensitivity';
 import { stripLocationTags } from '$lib/stores/tagHelpers';
 
 /** Reactive thread bucket shape the host exposes (mirrors InboxStore.InboxThread). */
@@ -598,8 +599,11 @@ export class EmailActionStore {
 
 		await loadSession();
 		requireCurrent(preparing);
+		// Inline replies contain only the author's new text, never a source quote.
+		const policy = messagePolicy(email);
 		const msg: Partial<Email> & Record<string, unknown> = {
 			mailboxIds: draftsMb ? { [draftsMb.id]: true } : {},
+			...(policy.kind === 'advisory' && policy.label !== 'normal' ? { sensitivity: policy.label } : {}),
 			...(selfEmail ? { from: [{ email: selfEmail }] } : {}),
 			to: toAddr ? [{ email: toAddr }] : [],
 			subject,

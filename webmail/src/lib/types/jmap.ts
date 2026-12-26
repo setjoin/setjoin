@@ -255,6 +255,8 @@ export interface JmapMethodResponse {
   id?: string;
   /** QuickStep/apply echoes the applied quick-step id. */
   applied?: string;
+  /** EmailSubmission/cancel can succeed at the method level without cancelling delivery. */
+  cancelled?: boolean;
   /** TaskList/get — the caller's owned + member lists. */
   lists?: unknown[];
   /** TaskList/tasks — the per-list sync token (task_lists.state_seq). */
@@ -320,6 +322,8 @@ export interface Email {
   textBody?: { partId: string; type: string }[];
   priority?: number;
   sensitivity?: string;
+  /** Optional local action policy. No server enforcement is implied. */
+  sensitivityPolicy?: import('$lib/mail/sensitivity').SensitivityPolicy;
   readReceiptRequested?: boolean;
   deliveryReceiptRequested?: boolean;
   voteOptions?: string[];

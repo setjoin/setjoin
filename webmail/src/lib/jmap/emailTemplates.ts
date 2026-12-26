@@ -6,6 +6,7 @@
 // call and surfaces the method-level error envelope as a thrown Error. IDs come
 // back as strings from the reducer; we re-String() defensively.
 
+import { mailLoginSignal } from '$lib/offline/mailLogin';
 import { jmapCall, getAccountId } from './client';
 import type {
 	JmapMethodResponse,
@@ -33,7 +34,9 @@ function normalize(row: EmailTemplate): EmailTemplate {
 
 /** List the account's compose templates, ordered by name. */
 export async function emailTemplateList(): Promise<EmailTemplate[]> {
+	const login = mailLoginSignal();
 	const accountId = await getAccountId();
+	login.throwIfAborted();
 	const data = await jmapCall([['EmailTemplate/list', { accountId }, '0']]);
 	const resp = assertOk(data.methodResponses[0][1] as JmapMethodResponse);
 	return ((resp.list as EmailTemplate[]) ?? []).map(normalize);

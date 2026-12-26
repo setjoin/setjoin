@@ -41,14 +41,16 @@
 // store carries no editor lifecycle.
 
 import { get } from 'svelte/store';
+import { requestedPolicy, submissionRefusal, type SensitivityChoice } from '$lib/mail/sensitivity';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
-import { captureMailLogin } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { mailDraftOpen, mailDraftReplace, type MailDraftSession } from '$lib/mail/mailDraft';
+import { SentCopy, SentCopyUnavailable } from '$lib/mail/sentCopy.svelte';
 import {
 	suggestRecipients,
 	removeRecipient,
@@ -160,6 +162,39 @@ export class SubmissionMarkerError extends Error {
 }
 
 export class ComposeStore {
+	#login = mailLoginSignal();
+	#mailbox = new AbortController();
+	get mailboxSignal() { return this.#mailbox.signal; }
+
+	constructor() {
+		this.#login.addEventListener('abort', this.#retire, { once: true });
+	}
+
+	#retire = () => {
+		this.teardown();
+		this.resetOwnedState();
+		this.mailboxes = [];
+		this.fromEmail = '';
+		this.signature = '';
+		this.signatures = [];
+		this.localDomains = [];
+	};
+
+	// A deliberate From change in a new message keeps the user's text.
+	// Its folder IDs and suggestion provenance belong to the old mailbox.
+	switchSenderMailbox(account: string | null) {
+		if (this.#closed || this.sharedAccountId === account) return;
+		this.#mailbox.abort();
+		this.#mailbox = new AbortController();
+		this.sharedAccountId = account;
+		// A restriction follows the retained text until explicit reselection.
+		if (!this.sensitivityRefusal) this.sensitivity = 'normal';
+		this.mailboxes = [];
+		this.sendTags = [];
+		this.invalidateHydration();
+		this.#clearSuggestions();
+	}
+
 	#hydrationGeneration = 0;
 	// ── Draft-content $state (the addressing/subject/body group formerly in
 	//    ComposeScreen.svelte) ──
@@ -184,7 +219,18 @@ export class ComposeStore {
 	voteResponse = $state('');
 	useVoting = $state(false);
 	priority = $state<ComposePriority>('normal');
-	sensitivity = $state<'normal' | 'personal' | 'private' | 'confidential'>('normal');
+	sensitivity = $state<SensitivityChoice>('normal');
+	get sensitivityRefusal() {
+		const policy = requestedPolicy(this.sensitivity);
+		if (policy.kind === 'advisory') return null;
+		// Neither GAL membership nor S/MIME availability grants usage rights.
+		return submissionRefusal(policy, [this.to, this.cc, this.bcc].flatMap((raw) => this.parseAddrList(raw)));
+	}
+	#checkSensitivity() {
+		if (this.sensitivityRefusal) {
+			throw new MailWriteIssue('unavailable', 'Protected submission is unavailable', 'sensitivity');
+		}
+	}
 	sendTags = $state<string[]>([]);
 	plainTextOnly = $state(false);
 	smimeEncrypt = $state(false);
@@ -194,6 +240,7 @@ export class ComposeStore {
 	 *  composing FROM a shared-mailbox workspace (compose.ts opts.accountId).
 	 *  Null = personal (the module-singleton accountId in jmap/client.ts). */
 	sharedAccountId = $state<string | null>(null);
+	sentCopy = $derived(new SentCopy(this.sharedAccountId, this.mailboxSignal));
 	sharedDraftsEnabled = $state(false);
 
 	// ── GAL / recipient autocomplete + mailtips (slice 4) ──
@@ -310,6 +357,7 @@ export class ComposeStore {
 	// store); it is only the `from`-address fallback when `fromEmail` is empty, so
 	// it stays a parameter rather than coupling the store to the auth store.
 	buildMsg(editor: EditorHandle | null, userEmail = ''): Record<string, unknown> {
+		this.#checkSensitivity();
 		const bodyTextVal = this.getBodyText(editor);
 		let bodyHTMLVal = this.getBodyHTML(editor);
 		const draftsId = this.getDraftsId();
@@ -401,6 +449,7 @@ export class ComposeStore {
 		scheduleMode: string,
 		undoWindowSeconds: number
 	): Record<string, unknown> {
+		this.#checkSensitivity();
 		void userEmail;
 		const sub: Record<string, unknown> = {
 			emailId,
@@ -494,9 +543,16 @@ export class ComposeStore {
 		undoWindowSeconds: number,
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
-	): Promise<{ emailId: string; held: boolean } | { emailId: string; queued: true }> {
-		if (this.#activeWrite || this.draftSaving || this.pendingDelivery) throw new MailWriteIssue('busy');
-		const { ticket, current, account, draft, shared, setDraft } = this.#captureWrite(allowed);
+	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
+		this.#checkSensitivity();
+		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
+		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
+			throw new SentCopyUnavailable();
+		}
+		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
+		const account = copy?.accountId ?? sender;
+		const options = copy ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
 		try {
 			await loadSession();
@@ -509,7 +565,7 @@ export class ComposeStore {
 				setDraft(next.messageId, next);
 				emailId = next.messageId;
 			} else {
-				const created = await emailSet({ 'email-1': msg }, null, null, account, { current });
+				const created = await emailSet({ 'email-1': msg }, null, null, account, options);
 				// A late ambiguous receipt must still block a retry. Verify the
 				// receipt first, then recheck the editor before any side effects.
 				if (created.kind === 'queued' && created.operation === 'create') {
@@ -529,8 +585,9 @@ export class ComposeStore {
 			const submission = this.buildSubmission(emailId, userEmail, scheduleMode, undoWindowSeconds);
 			let held = false;
 			try {
+				if (copy) await copy.verify(current);
 				requireCurrent(current);
-				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, { current });
+				const sent = await emailSubmissionSet({ 'sub-1': submission }, account, options);
 				if (sent.kind === 'queued' && sent.operation === 'submission') {
 					if (!current()) throw new MailWriteIssue('unknown');
 					this.pendingStageId = emailId;
@@ -545,8 +602,13 @@ export class ComposeStore {
 				if (receipt.emailId !== undefined && receipt.emailId !== emailId) throw new MailWriteIssue('unknown');
 				requireCurrent(current);
 				held = receipt.heldForApproval === true;
+				if (!held && copy?.custom) {
+					// Setjoin returns the new Sent message as id, and the staged draft as emailId.
+					if (receipt.id === emailId || sent.response.accountId !== account) throw new MailWriteIssue('unknown');
+					copy.accept(receipt.id);
+				}
 			} catch (error) {
-				if (staged && current() && (error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
+				if (staged && current() && (error instanceof SentCopyUnavailable || error instanceof SubmissionMarkerError || isJmapMethodError(error))) {
 					await this.#cleanup(staged, account, current, 2);
 				}
 				throw error;
@@ -561,12 +623,12 @@ export class ComposeStore {
 			const recordAddr = (addr: EmailAddress) => {
 				const norm = addr.email.toLowerCase().trim();
 				const tracked = this.#recipientSources.get(norm);
-				recordSend(addr.email, addr.name, tracked);
+				recordSend(addr.email, addr.name, tracked, sender);
 			};
 			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
 			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);
 			if (msg.bcc) for (const addr of msg.bcc as EmailAddress[]) recordAddr(addr);
-			return { emailId, held };
+			return copy?.sent ? { emailId, held, copy } : { emailId, held };
 		} catch (error) {
 			if (current() && error instanceof MailWriteIssue && (error.reason === 'unknown' || error.reason === 'draft')) {
 				this.pendingDelivery = error.reason;
@@ -668,6 +730,8 @@ export class ComposeStore {
 		this.galQuery = val;
 		this.galActive = -1;
 		this.#pruneFieldMeta(target, val);
+		const signal = this.mailboxSignal;
+		if (signal.aborted) return;
 		const seq = ++this.#galSeq;
 		if (this.#galTimer) clearTimeout(this.#galTimer);
 		// Any query change clears prior remote results and invalidates the previous
@@ -691,11 +755,11 @@ export class ComposeStore {
 		this.#galTimer = setTimeout(() => {
 			void (async () => {
 				const [galRes, personalRes] = await Promise.allSettled([
-					galSearch(q, 10),
+					galSearch(q, 10, signal),
 					(async () => {
-						const queryRes = await contactQuery({ text: q }, null, 0, 10);
+						const queryRes = await contactQuery({ text: q }, null, 0, 10, signal);
 						if (this.#closed || seq !== this.#galSeq || !queryRes.ids || queryRes.ids.length === 0) return [] as ContactCard[];
-						return contactGet(queryRes.ids);
+						return contactGet(queryRes.ids, undefined, signal);
 					})()
 				]);
 				if (this.#closed || seq !== this.#galSeq) return;
@@ -761,7 +825,7 @@ export class ComposeStore {
 			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
 		);
 		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
-		const raw = suggestRecipients(q, 5);
+		const raw = suggestRecipients(q, 5, this.sharedAccountId);
 		this.cacheSuggestions = raw.filter((s) => {
 			const norm = s.email.toLowerCase().trim();
 			if (requiresDirectoryValidation(s, localDomains)) {
@@ -868,7 +932,7 @@ export class ComposeStore {
 	// Forget a cached recipient (the per-row X) and refresh the dropdown in place.
 	forgetSuggestion(email: string, e: Event) {
 		e.stopPropagation();
-		removeRecipient(email);
+		removeRecipient(email, this.sharedAccountId);
 		this.refreshLocalSuggestions(this.galQuery.trim());
 		this.galShow = this.suggestionCount() > 0;
 		this.galActive = -1;
@@ -930,6 +994,7 @@ export class ComposeStore {
 	}
 
 	async fetchMailTips() {
+		const signal = this.mailboxSignal;
 		const allRecipients = [this.to, this.cc, this.bcc].filter(Boolean).join(',');
 		if (!allRecipients && !this.fromEmail) return;
 		const params = new URLSearchParams();
@@ -938,11 +1003,12 @@ export class ComposeStore {
 		try {
 			const data = await typedFetch<{ warnings?: any[] }>(
 				`/auth/me/mailtips?${params.toString()}`,
-				{ loginRedirect: null },
+				{ loginRedirect: null, signal },
 			);
+			if (signal.aborted) return;
 			this.mailtipsWarnings = data.warnings ?? [];
 		} catch {
-			this.mailtipsWarnings = [];
+			if (!signal.aborted) this.mailtipsWarnings = [];
 		}
 	}
 
@@ -975,6 +1041,7 @@ export class ComposeStore {
 				action?: string;
 				reasonKind?: string;
 			}>('/auth/me/dlp-check', {
+				signal: this.mailboxSignal,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -1217,7 +1284,17 @@ export class ComposeStore {
 		this.sharedDraftReadOnly = false;
 		this.sharedDraftConflict = false;
 		this.sharedAccountId = null;
+		this.sentCopy = new SentCopy(null, this.mailboxSignal);
 		this.draftSaveError = false;
+		this.#clearSuggestions();
+		this.batchDone = 0;
+		this.batchTotal = 0;
+	}
+
+	#clearSuggestions() {
+		this.mailtipsWarnings = [];
+		this.#dlpSeq++;
+		this.dlpTip = { violated: false };
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;
@@ -1238,8 +1315,6 @@ export class ComposeStore {
 		this.#observedOrgDomains.clear();
 		this.#recipientSources.clear();
 		this.#recipientMeta.clear();
-		this.batchDone = 0;
-		this.batchTotal = 0;
 	}
 
 	/** Starts one guarded async draft hydration. The fingerprint covers edits
@@ -1323,6 +1398,7 @@ export class ComposeStore {
 		allowed: Current = () => true,
 		trackDraft?: (id: string) => void,
 	): Promise<DraftOutcome> {
+		if (this.sensitivityRefusal) return 'skipped';
 		// The reopen path restores bodyText. A recipient or subject cannot
 		// make a body consisting only of non-text content recoverable.
 		if (!this.getBodyText(editor).trim()) {
@@ -1398,9 +1474,16 @@ export class ComposeStore {
 	// calls this so they never fire after unmount.
 	teardown() {
 		this.#closed = true;
+		this.#login.removeEventListener('abort', this.#retire);
+		this.#mailbox.abort();
+		this.#dlpSeq++;
+		this.invalidateHydration();
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		this.draftSaveError = false;
-		for (const a of this.attachments) this.#revokeInlinePreview(a);
+		for (const a of [...this.attachments]) {
+			if (a.uploadId) this.cancelUpload(a.uploadId);
+			else this.#revokeInlinePreview(a);
+		}
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;

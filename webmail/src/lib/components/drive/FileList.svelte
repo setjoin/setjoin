@@ -245,6 +245,12 @@
 		flex-shrink: 0;
 	}
 
+	@media (max-width: 767px), (pointer: coarse) {
+		.fl-row__main {
+			min-height: var(--touch-target-min);
+		}
+	}
+
 	@media (max-width: 768px), (hover: none), (pointer: coarse) {
 		.fl-row__actions {
 			visibility: visible;

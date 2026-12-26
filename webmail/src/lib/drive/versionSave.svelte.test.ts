@@ -155,7 +155,7 @@ describe('VersionSaveFlow', () => {
 		expect(uploadOrchestratorRemove).toHaveBeenCalledWith('u1');
 		expect(flow.saveAsBranchPrompt).toEqual({ file: f, nodeId: 42, holderLabel: '#9' });
 		expect(deps.onError).not.toHaveBeenCalled();
-		expect(deps.onStatus).toHaveBeenLastCalledWith({ message: 'drive.office.conflict', urgent: true });
+		expect(deps.onStatus).toHaveBeenLastCalledWith({ message: 'drive.office.conflict' });
 	});
 
 	it('handleUploadNewVersion: a non-BZ149 failure surfaces the mapped error banner, no branch offer', async () => {
@@ -187,7 +187,7 @@ describe('VersionSaveFlow', () => {
 		await new VersionSaveFlow(deps).handleUploadNewVersion(file('Budget.xlsx'));
 		expect(deps.onStatus).toHaveBeenCalledTimes(2);
 		expect(deps.onStatus).toHaveBeenNthCalledWith(1, { message: 'drive.office.saving', saving: true });
-		expect(deps.onStatus).toHaveBeenNthCalledWith(2, { message: 'drive.office.fork', urgent: true });
+		expect(deps.onStatus).toHaveBeenNthCalledWith(2, { message: 'drive.office.fork' });
 	});
 
 	it.each([false, true])('uses the main head for a replay (conflict %s)', async (conflict) => {
@@ -202,7 +202,7 @@ describe('VersionSaveFlow', () => {
 		} });
 		await flow.handleUploadNewVersion(file('Draft.docx'));
 		expect(deps.onStatus).toHaveBeenLastCalledWith(conflict
-			? { message: 'drive.version.conflictReplay', urgent: true }
+			? { message: 'drive.version.conflictReplay' }
 			: { message: 'drive.version.replayed' });
 		await flow.handleUploadNewVersion(file('Draft.docx'));
 		expect(uploadOrchestratorStart.mock.calls[1][3].baseVersionId).toBe(9);

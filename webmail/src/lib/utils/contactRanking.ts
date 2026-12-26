@@ -1,3 +1,4 @@
+import { mailLoginGeneration } from '$lib/offline/personalSession';
 import { user, registerAuthSessionTeardown, type AuthUser } from '$lib/stores/auth';
 
 const STORAGE_KEY_PREFIX = 'setjoin-contact-frequencies';
@@ -48,7 +49,10 @@ function accountIdentity(u: AuthUser | null): string | null {
   return u.userId != null ? `user:${u.userId}` : `email:${u.email.toLowerCase()}`;
 }
 
-function storageKey(): string | null {
+function storageKey(mailbox: string | null): string | null {
+  if (currentAccountId && mailbox !== null) {
+    return STORAGE_KEY_PREFIX + ":shared:" + JSON.stringify([currentAccountId, mailbox]);
+  }
   return currentAccountId ? `${STORAGE_KEY_PREFIX}:${currentAccountId}` : null;
 }
 
@@ -77,9 +81,9 @@ function prune(map: FrequencyMap): FrequencyMap {
   return kept;
 }
 
-function load(): FrequencyMap {
-  const key = storageKey();
-  if (!key) return prune(ephemeralMap);
+function load(mailbox: string | null = null): FrequencyMap {
+  const key = storageKey(mailbox);
+  if (!key) return mailbox === null ? prune(ephemeralMap) : {};
   try {
     const raw = localStorage.getItem(key);
     return raw ? prune(JSON.parse(raw) as FrequencyMap) : {};
@@ -88,12 +92,12 @@ function load(): FrequencyMap {
   }
 }
 
-function save(map: FrequencyMap): void {
+function save(map: FrequencyMap, mailbox: string | null): void {
   const bounded = prune(map);
-  const key = storageKey();
+  const key = storageKey(mailbox);
   if (!key) {
     // Usable for the rest of this page, but never persisted unattributed.
-    ephemeralMap = bounded;
+    if (mailbox === null) ephemeralMap = bounded;
     return;
   }
   try {
@@ -298,10 +302,10 @@ export function requiresDirectoryValidation(
  * and remembers the latest non-empty display name and validated source (used by
  * the auto-complete cache). Call this after every successful EmailSubmission.
  */
-export function recordSend(email: string, name?: string, source?: RecipientCacheSource): void {
+export function recordSend(email: string, name?: string, source?: RecipientCacheSource, mailbox: string | null = null): void {
   const norm = normalizeEmail(email);
   if (!norm) return;
-  const map = load();
+  const map = load(mailbox);
   const prev = map[norm];
   const count = entryCount(prev) + 1;
   const resolvedName = (name && name.trim()) || entryName(prev);
@@ -320,7 +324,7 @@ export function recordSend(email: string, name?: string, source?: RecipientCache
   if (resolvedName) next.name = resolvedName;
   if (resolvedSource) next.source = resolvedSource;
   map[norm] = next;
-  save(map);
+  save(map, mailbox);
 }
 
 /**
@@ -358,9 +362,9 @@ export interface RecipientSuggestion {
  * email OR display name), ranked by send frequency. An empty query returns the most
  * frequent recipients. Used by the compose recipient auto-complete alongside the GAL.
  */
-export function suggestRecipients(query: string, limit = 5): RecipientSuggestion[] {
+export function suggestRecipients(query: string, limit = 5, mailbox: string | null = null): RecipientSuggestion[] {
   const q = query.toLowerCase().trim();
-  const map = load();
+  const map = load(mailbox);
   return Object.entries(map)
     .map(([email, v]) => {
       const source = entrySource(v);
@@ -381,15 +385,16 @@ export function suggestRecipients(query: string, limit = 5): RecipientSuggestion
  * Forget a cached recipient so it no longer appears in suggestions (the per-entry X
  * in the compose autocomplete).
  */
-export function removeRecipient(email: string): void {
-  const map = load();
+export function removeRecipient(email: string, mailbox: string | null = null): void {
+  const map = load(mailbox);
   delete map[normalizeEmail(email)];
-  save(map);
+  save(map, mailbox);
 }
 
 // --- auth teardown wiring ----------------------------------------------------
 
 registerAuthSessionTeardown(purgeContactFrequencies);
+mailLoginGeneration.subscribe(purgeContactFrequencies);
 
 user.subscribe((u) => {
   const next = accountIdentity(u);

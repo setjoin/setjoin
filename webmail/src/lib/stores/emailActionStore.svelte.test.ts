@@ -448,6 +448,20 @@ describe('EmailActionStore.dispatch — recall', () => {
 });
 
 describe('EmailActionStore.dispatch — sendReply', () => {
+	it('preserves advisory sensitivity on inline replies without copying the original body', async () => {
+		const target = em('e1', {
+			sensitivityPolicy: { kind: 'advisory', label: 'confidential' },
+			from: [{ email: 'author@example.test' }], bodyText: 'Original',
+		});
+		emailSet.mockResolvedValueOnce({ kind: 'queued', offline: true, operation: 'create' });
+		const store = new EmailActionStore(makeHost({ selectedEmail: target }));
+		await store.dispatch({ type: 'sendReply', email: target, text: 'Thanks', selfEmail: 'me@example.test' });
+		const draft = emailSet.mock.calls[0][0]['reply-1'];
+		expect(draft.sensitivity).toBe('confidential');
+		expect(draft.bodyValues.text.value).toBe('Thanks');
+		expect(() => assertQueueInput(draft)).not.toThrow();
+	});
+
 	it('creates a reply draft and submits it with a 5s undo window, returning the submission id', async () => {
 		emailSet.mockResolvedValueOnce({ kind: 'online', response: { created: { 'reply-1': { id: 'eReply' } } } });
 		const target = em('e1', { subject: 'Hi', from: [{ email: 'alice@example.com' }] });
