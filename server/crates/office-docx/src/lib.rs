@@ -181,6 +181,7 @@ pub mod styles_part_guard;
 pub mod table_cell_merge;
 pub mod table_nesting_guard;
 pub mod templates;
+pub mod theme_part_guard;
 pub mod three_way_merge;
 pub mod toc;
 pub mod toc_footnote_plan;
