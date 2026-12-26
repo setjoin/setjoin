@@ -3275,29 +3275,43 @@ describe('ComposeScreen — organization templates', () => {
 		expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('remote.test'))).toBe(false);
 	});
 
-	it('keeps edits and a late plain-text quote after insertion, including literal markup and hard breaks', async () => {
+	it('keeps edits and a plain-text quote across insertion (literal markup and hard breaks), and drops late quotes after edits per U01', async () => {
 		const quote = deferred<Awaited<ReturnType<typeof emailGet>>>();
 		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
 		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
 		render(ComposeScreen);
 		await fireEvent.click(await screen.findByText('More'));
 		await fireEvent.click(screen.getByText('Plain text only'));
+		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
+		quote.resolve([draftEmail('original', 'Update', 'One <two>\nThree')]);
+		await waitFor(() => expect(editor).toHaveTextContent('One <two>'));
 		const dialog = await openPicker();
 		expect(within(dialog).getByRole('switch')).toBeChecked();
 		expect(dialog).toHaveTextContent('Example & Co');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
-		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
 		const paragraph = document.createElement('p');
 		paragraph.textContent = 'Additional notes';
 		editor.append(paragraph);
 		await fireEvent.input(editor);
-		quote.resolve([draftEmail('original', 'Update', 'One <two>\nThree')]);
-		await waitFor(() => expect(editor).toHaveTextContent('One <two>'));
 		await fireEvent.click(screen.getByText('Send'));
 		await waitFor(() => expect(lastEmailCreatePayload()).toBeDefined());
 		expect(lastEmailCreatePayload()?.bodyValues).toEqual({
-			text: { partId: 'text', value: followUp + '\nAdditional notes\n\n--- Original message ---\nOne <two>\nThree' },
+			text: { partId: 'text', value: followUp + '\n\n--- Original message ---\nOne <two>\nThree\nAdditional notes' },
 		});
+	});
+
+	it('drops a late plain-text quote arriving after an organization template edit (U01 isolation)', async () => {
+		const quote = deferred<Awaited<ReturnType<typeof emailGet>>>();
+		vi.mocked(emailGet).mockImplementationOnce(() => quote.promise);
+		openCompose({ replyTo: 'original', to: 'x@corp.test', subject: 'Re: Update' });
+		render(ComposeScreen);
+		const dialog = await openPicker();
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Insert at start' }));
+		const editor = document.querySelector<HTMLElement>('.ProseMirror')!;
+		quote.resolve([draftEmail('original', 'Update', 'Stale late quote')]);
+		await quote.promise;
+		await tick();
+		expect(editor).not.toHaveTextContent('Stale late quote');
 	});
 
 	it('switches a templated reply to plain text with the complete signature and quote in reading order', async () => {
