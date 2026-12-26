@@ -2973,6 +2973,23 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP revocation convergence (T05.b, AC3)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpRevocationConvergence.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each matrix uses one app and employee snapshot at delivery time. Fixtures supply
+the catalog, dependencies, switch outcome, membership, grant and surface inventory.
+Upstream revisions must advance on disablement, reopening, withdrawal and regrant.
+The model issues no switch commands and makes no domain permission decisions.
+
+The [synthetic regression cases](src/lib/erp/erpRevocationConvergence.test.ts)
+cover navigation, open pages, history, direct links, queries, lists, search,
+exports, attachments, files, downloads, subscriptions and late responses.
+Only a current, matching receipt can return simulated new content. Invalidation
+applies only to the projected scope. A second app serves as an independent control.
+Absent surfaces remain gaps. Host observations and product checks for T28 and
+T32–T34 remain pending. No live server, UI, database, Odoo or migration runs here.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
