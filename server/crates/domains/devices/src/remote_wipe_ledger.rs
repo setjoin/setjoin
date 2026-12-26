@@ -42,15 +42,42 @@ pub struct Admin {
     target: Wipe,
 }
 
+// Keep the production implementation sealed to the live RBAC principal.
+mod sealed {
+    use super::*;
+
+    pub trait Principal {
+        fn domain_scope(&self) -> Option<i64>;
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId>;
+    }
+
+    impl Principal for AdminPrincipal {
+        fn domain_scope(&self) -> Option<i64> {
+            self.enforced_domain_scope()
+        }
+
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId> {
+            self.require_global_permission(required)
+                .ok()
+                .map(|proof| proof.actor())
+        }
+    }
+}
+
 impl Admin {
-    pub fn for_target(principal: &AdminPrincipal, target: Wipe) -> Result<Self, Denial> {
-        let proof = principal
-            .require_any_permission(&crate::MAM_WRITE)
-            .map_err(|_| Denial::Forbidden)?;
-        Ok(Self {
-            actor: proof.actor(),
-            target,
-        })
+    /// A tenant ID alone cannot prove domain or OU reach. Require an
+    /// unrestricted assignment for mam.write itself, even for mixed roles.
+    pub fn for_target(principal: &impl sealed::Principal, target: Wipe) -> Result<Self, Denial> {
+        if !target.valid() {
+            return Err(Denial::InvalidCommand);
+        }
+        if principal.domain_scope().is_some() {
+            return Err(Denial::Forbidden);
+        }
+        let actor = principal
+            .global_actor(&crate::MAM_WRITE)
+            .ok_or(Denial::Forbidden)?;
+        Ok(Self { actor, target })
     }
 }
 
@@ -396,15 +423,84 @@ mod tests {
         }
     }
 
-    fn admin() -> Admin {
-        Admin {
-            actor: ActorId::new(51).unwrap(),
-            target: command(),
+    // Live principals require a database. Supply domain and grant facts
+    // independently so a global grant cannot mask an enforced restriction.
+    struct Principal {
+        domain: Option<i64>,
+        grants: &'static [(&'static str, Option<&'static str>)],
+    }
+
+    impl sealed::Principal for Principal {
+        fn domain_scope(&self) -> Option<i64> {
+            self.domain
+        }
+
+        fn global_actor(&self, required: &[&str]) -> Option<ActorId> {
+            self.grants
+                .iter()
+                .any(|(permission, ou)| ou.is_none() && required.contains(permission))
+                .then(|| ActorId::new(51).unwrap())
         }
     }
 
+    const GLOBAL: Principal = Principal {
+        domain: None,
+        grants: &[("mam.write", None)],
+    };
+
+    #[test]
+    fn for_target_requires_mam_write() {
+        let reader = Principal {
+            grants: &[("mam.read", None)],
+            ..GLOBAL
+        };
+        assert_eq!(
+            Admin::for_target(&reader, command()).err(),
+            Some(Denial::Forbidden)
+        );
+    }
+
+    #[test]
+    fn for_target_rejects_foreign_and_matching_domain_restrictions() {
+        let target = command();
+        for domain in [12, target.binding.tenant_id] {
+            let scoped = Principal {
+                domain: Some(domain),
+                ..GLOBAL
+            };
+            assert_eq!(
+                Admin::for_target(&scoped, target).err(),
+                Some(Denial::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn for_target_rejects_ou_only_write_even_with_global_read() {
+        const WRITE: (&str, Option<&str>) = ("mam.write", Some("sales"));
+        for grants in [[WRITE].as_slice(), [WRITE, ("mam.read", None)].as_slice()] {
+            let confined = Principal { grants, ..GLOBAL };
+            assert_eq!(
+                Admin::for_target(&confined, command()).err(),
+                Some(Denial::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn for_target_binds_global_writer_to_exact_command() {
+        let target = command();
+        let admin = Admin::for_target(&GLOBAL, target).unwrap();
+        assert_eq!(admin.actor, ActorId::new(51).unwrap());
+        assert!(admin.target == target);
+    }
+
+    fn admin() -> Admin {
+        Admin::for_target(&GLOBAL, command()).unwrap()
+    }
+
     fn issue(store: &mut Store, target: Wipe, now: i64) -> Result<Outcome, Denial> {
-        let event = Event::Issue(Admin { target, ..admin() });
+        let event = Event::Issue(Admin::for_target(&GLOBAL, target)?);
         apply(store, target.binding, target, event, now)
     }
 
@@ -646,6 +742,10 @@ mod tests {
                 ..wipe
             },
         ] {
+            assert_eq!(
+                Admin::for_target(&GLOBAL, bad).err(),
+                Some(Denial::InvalidCommand)
+            );
             assert_eq!(
                 apply(&mut store, bad.binding, bad, ACK, 12),
                 Err(Denial::InvalidCommand)

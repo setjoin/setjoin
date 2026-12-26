@@ -38,7 +38,7 @@ pub struct AccountSnapshot {
     pub computed_user_account_control: u32,
     /// lockoutTime, zero when clear. A past lockout can survive auto-unlock.
     pub lockout_time: i64,
-    /// lockoutDuration, negative for auto-unlock or zero for manual unlock.
+    /// lockoutDuration, zero or i64::MIN for manual unlock, otherwise negative.
     pub lockout_duration: i64,
     /// pwdLastSet, zero requires a password change even with an age exemption.
     pub pwd_last_set: i64,
@@ -82,9 +82,9 @@ fn eligible(account: Option<AccountSnapshot>, now: i64) -> bool {
         & (row.lockout_duration < 0)
         & valid_time(unlock_at)
         & (now >= unlock_at);
-    let unlocked = (row.lockout_duration <= 0)
-        & (row.lockout_duration >= -LAST_FILETIME)
-        & ((row.lockout_time == 0) | auto_unlocked);
+    let valid_duration = (row.lockout_duration == i64::MIN)
+        | ((row.lockout_duration <= 0) & (row.lockout_duration >= -LAST_FILETIME));
+    let unlocked = valid_duration & ((row.lockout_time == 0) | auto_unlocked);
 
     let expires_at = row.pwd_last_set.checked_sub(row.max_pwd_age).unwrap_or(0);
     let within_age = (row.max_pwd_age < 0)
@@ -201,15 +201,30 @@ mod tests {
             computed_user_account_control: 0x10,
             ..locked
         }));
-        refused(Some(AccountSnapshot {
-            lockout_duration: 0,
-            ..locked
-        }));
-        let clear = AccountSnapshot {
-            lockout_duration: 0,
-            ..USER
-        };
-        assert_eq!(evaluate_account(Some(clear), NOW), Ok(()));
+    }
+
+    #[test]
+    fn manual_unlock_sentinels_require_a_clear_lockout_time() {
+        for lockout_duration in [0, i64::MIN] {
+            let clear = AccountSnapshot {
+                lockout_duration,
+                max_pwd_age: i64::MIN,
+                ..USER
+            };
+            let locked = AccountSnapshot {
+                lockout_time: NOW,
+                ..clear
+            };
+            for now in [NOW, LAST_FILETIME] {
+                assert_eq!(evaluate_account(Some(clear), now), Ok(()));
+                assert_eq!(evaluate_sync_batch(&[Some(clear)], now), Ok(()));
+                assert_eq!(evaluate_account(Some(locked), now), Err(InvalidCredentials));
+                assert_eq!(
+                    evaluate_sync_batch(&[Some(locked)], now),
+                    Err(InvalidCredentials)
+                );
+            }
+        }
     }
 
     #[test]
@@ -285,7 +300,7 @@ mod tests {
                 ..USER
             }));
         }
-        for lockout_duration in [i64::MIN, -LAST_FILETIME - 1, 1, i64::MAX] {
+        for lockout_duration in [i64::MIN + 1, -LAST_FILETIME - 1, 1, i64::MAX] {
             refused(Some(AccountSnapshot {
                 lockout_duration,
                 ..USER
