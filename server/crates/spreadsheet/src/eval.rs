@@ -13,6 +13,8 @@
 //! references are refused by the C01 scanner/reader and an unknown function
 //! evaluates to `#NAME?`.
 
+mod financial;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2433,6 +2435,8 @@ fn malformed_arity_error(
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
     match name {
+        "SLN" | "SYD" | "DB" | "DDB" | "VDB" | "AMORLINC" | "AMORDEGRC" | "DOLLARDE"
+        | "DOLLARFR" | "EUROCONVERT" => financial::evaluate(name, args, ctx),
         "SUM" => {
             let mut total = 0.0;
             for arg in args {

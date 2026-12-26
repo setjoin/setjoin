@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X22)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -379,9 +379,82 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. [X22](#depreciation-and-currency-conversion-x22-1096)
+adds ten scalar financial functions. Unknown functions return `#NAME?`.
+
+### Depreciation and currency conversion (X22, #1096)
+
+`src/eval/financial.rs` and `src/eval/financial/french.rs` use the existing
+scalar conversions, error propagation and dependency graph. Calls with invalid
+arity, multi-cell arguments or failed coercion return `#VALUE!`. Non-finite
+results return `#NUM!`. Omitted optional parameters take their defaults.
+Each iterative VDB or AMORDEGRC step consumes evaluation work. Exceeding the
+budget aborts recalculation before any cache is committed.
+
+- `SLN(cost,salvage,life)` divides the depreciable amount by life, with
+  `#DIV/0!` for zero life. `SYD(cost,salvage,life,per)` weights that amount
+  by `2*(life-per+1)/(life*(life+1))`. Nonpositive life or period and
+  periods past life return `#NUM!` for SYD.
+- DB, DDB and VDB require nonnegative cost and salvage and positive life.
+  Invalid schedules and nonpositive factors return `#NUM!`.
+  `DB(cost,salvage,life,period,[month])` rounds
+  `1-(salvage/cost)^(1/life)` to three decimals before applying it to book
+  value. Zero cost returns zero. Period and month truncate to integers.
+  Month defaults to 12 and must be 1 through 12. Period 1 uses month/12.
+  Only a partial first year permits the extra period through life + 1,
+  which uses (12-month)/12.
+- `DDB(cost,salvage,life,period,[factor])` uses the opening book value for
+  period 1 through life times the lesser of factor/life and 1, limited to
+  the nonnegative balance above salvage. Factor defaults to 2 here and in
+  `VDB(cost,salvage,life,start,end,[factor],[no_switch])`. VDB uses
+  `0 <= start <= end <= life`, prorates each period by its overlap with
+  the interval and carries the full charge into the next period. Unless
+  no_switch is true, the first higher straight-line charge fixes the
+  remaining schedule at the balance above salvage divided by remaining life.
+- `AMORLINC(cost,purchase,first_close,salvage,period,rate,[basis])` and
+  `AMORDEGRC` with the same arguments take whole workbook serial days.
+  Invalid dates, reversed dates, salvage outside zero through cost, negative
+  periods, nonpositive rates and unsupported bases or coefficient tiers
+  return `#NUM!`. Period and basis truncate to integers. Period 0 uses
+  the fraction from purchase to first close. Bases are US 30/360 (0,
+  default), actual/actual (1), actual/360 (2), actual/365 (3) and European
+  30/360 (4). Actual/actual uses calendar year length, leap-day inclusion
+  across a year boundary or mean year length for spans over a year.
+  Changing `date1904` dirties all formulas and drops caches on save until
+  recalculation.
+- AMORLINC uses cost times rate, retaining fractional amounts and limiting
+  the last charge to the residual above salvage. AMORDEGRC multiplies rate
+  by 1.5 for lives of 3 through 4, 2 for 5 through 6 and 2.5 above 6,
+  using life = 1/rate. It rounds charges to whole units before updating
+  book value, capped at the remaining depreciable amount. The period before
+  ceiling(life) uses half the opening book and the last clears the residual.
+- `DOLLARDE(amount,fraction)` and `DOLLARFR(amount,fraction)` keep the
+  integer part and rescale the signed remainder between the truncated
+  denominator and the smallest power of ten at least that large. Negative
+  fractions give `#NUM!` and a truncated zero gives `#DIV/0!`.
+- `EUROCONVERT(amount,source,target,[full_precision],[triangulation_precision])`
+  uses case-insensitive codes and fixed units per EUR under EC 2866/98
+  and subsequent accessions. The table in `currency` covers EUR, DEM, FRF,
+  ITL, ESP, NLG, BEF, ATS, PTE, FIM, IEP, LUF, GRD, SIT, CYP, MTL, SKK, EEK,
+  LVL, LTL and HRK. Unknown codes or a supplied precision other than an
+  integer of at least 3 give `#VALUE!`. Equal codes preserve the amount.
+  Divide by the source rate, then multiply by the target rate. Only between
+  two non-EUR currencies does a supplied precision round the intermediate
+  EUR amount to that many decimal places. By default the intermediate stays
+  unrounded. Full precision skips final rounding only. Otherwise round to
+  whole units for BEF, LUF, ITL, ESP and GRD and two decimals for all others.
+  Rounding uses nearest with ties away from zero.
+
+`tests/x22_deprec_currency.rs` compares numbers within
+`max(1e-10, abs(expected)*1e-12)` and checks formula text, value types and
+error literals exactly. It covers monetary identities, all fixed rates,
+clean and forged XLSX caches, A1 edits, incremental and full recalculation,
+save/reopen and work limits. **Native Windows Excel LTSC 2024 parity remains
+pending** on the isolated reference host, including French terminal periods,
+day-count edge cases, fractional schedules and triangulation. Excel may
+require the Euro Currency Tools add-in for EUROCONVERT. Its activation and
+supported code list can vary by installation. Setjoin evaluates the plain
+function locally without loading an add-in or fetching rates.
 
 ### Defined-name API
 
@@ -620,9 +693,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The [X22 suite](#depreciation-and-currency-conversion-x22-1096)
+adds financial formula and cache checks. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -971,7 +1043,7 @@ same operations remains pending in an authorized isolated environment.
   range in scalar context is `#VALUE!`); the built-in function set is a small
   core subset and the X series owns full per-function semantics; volatile
   functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
+  rendering for numbers, accounting formats beyond the X22 calculations and array
   results are not implemented. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
