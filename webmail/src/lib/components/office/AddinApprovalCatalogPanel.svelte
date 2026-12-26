@@ -301,9 +301,11 @@
 	svg { flex: none; }
 	[role="alert"] { color: var(--danger-fg); }
 	.catalog > [role="status"]:not(:empty), [role="alert"] { margin-bottom: var(--space-3); }
+
 	@media (pointer: coarse), (max-width: 767px) {
 		input, select, .catalog :global(.sj-btn), .line :global(.sj-btn) { min-height: var(--touch-target-min); }
 	}
+
 	@media (forced-colors: active) {
 		.catalog, .warning, .input { border: 1px solid ButtonBorder; }
 		.input:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
