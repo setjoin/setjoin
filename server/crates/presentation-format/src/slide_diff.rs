@@ -23,6 +23,8 @@ pub const MAX_SLIDES: usize = 1_000;
 pub const MAX_ELEMENTS_PER_SLIDE: usize = 512;
 /// Drawing objects across slides, slide masters and notes pages.
 pub const MAX_ELEMENTS: usize = 16_384;
+/// Total SHA-256 input across all parts, including expanded XML and framing.
+const MAX_HASHED_BYTES: usize = 64 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, ReadOnlyReason>;
 type Fingerprint = [u8; 32];
@@ -414,15 +416,47 @@ fn binding<'a>(rels: &'a Relations, kind: &str) -> Result<Option<&'a str>> {
     Ok(part)
 }
 
-// Hash framed tokens, not serialized XML. Prefixes, attribute order, pretty
-// printing and relationship ID renumbering do not change a part's identity.
-fn token(hash: &mut Sha256, value: &str) {
-    hash.update((value.len() as u64).to_be_bytes());
-    hash.update(value.as_bytes());
+struct DeckBudget {
+    drawings_left: usize,
+    hash_bytes_left: usize,
+}
+
+impl DeckBudget {
+    // Each part has an independent digest but spends the same deck allowance.
+    fn start_hash(&mut self) -> PartHash<'_> {
+        PartHash {
+            digest: Sha256::new(),
+            remaining: &mut self.hash_bytes_left,
+        }
+    }
+}
+
+struct PartHash<'a> {
+    digest: Sha256,
+    remaining: &'a mut usize,
+}
+
+impl PartHash<'_> {
+    fn update(&mut self, bytes: &[u8]) -> Result<()> {
+        *self.remaining = self.remaining.checked_sub(bytes.len()).ok_or_else(limit)?;
+        self.digest.update(bytes);
+        Ok(())
+    }
+
+    // Hash framed tokens, not serialized XML. Prefixes, attribute order, pretty
+    // printing and relationship ID renumbering do not change a part's identity.
+    fn token(&mut self, value: &str) -> Result<()> {
+        self.update(&(value.len() as u64).to_be_bytes())?;
+        self.update(value.as_bytes())
+    }
+
+    fn finish(self) -> Fingerprint {
+        self.digest.finalize().into()
+    }
 }
 
 fn hash_xml(
-    hash: &mut Sha256,
+    hash: &mut PartHash<'_>,
     node: Node<'_, '_>,
     rels: &Relations,
     skip: &BTreeSet<u32>,
@@ -439,21 +473,21 @@ fn hash_xml(
     {
         return Err(limit());
     }
-    hash.update([1]);
-    token(hash, name.namespace().unwrap_or_default());
-    token(hash, name.name());
+    hash.update(&[1])?;
+    hash.token(name.namespace().unwrap_or_default())?;
+    hash.token(name.name())?;
     let mut attrs: Vec<_> = node.attributes().collect();
     attrs.sort_unstable_by_key(|a| (a.namespace(), a.name()));
     for attr in attrs {
-        hash.update([2]);
-        token(hash, attr.namespace().unwrap_or_default());
-        token(hash, attr.name());
+        hash.update(&[2])?;
+        hash.token(attr.namespace().unwrap_or_default())?;
+        hash.token(attr.name())?;
         if attr.namespace() == Some(R_NS) && !attr.value().is_empty() {
             let rel = rels.get(attr.value()).ok_or_else(invalid)?;
-            token(hash, &rel.kind);
-            token(hash, &rel.part);
+            hash.token(&rel.kind)?;
+            hash.token(&rel.part)?;
         } else {
-            token(hash, attr.value());
+            hash.token(attr.value())?;
         }
     }
     for item in node.children() {
@@ -461,19 +495,22 @@ fn hash_xml(
             hash_xml(hash, item, rels, skip)?;
         } else if let Some(text) = item.text() {
             if name.name() == "t" || !text.trim().is_empty() {
-                hash.update([3]);
-                token(hash, text);
+                hash.update(&[3])?;
+                hash.token(text)?;
             }
         }
     }
-    hash.update([0]);
-    Ok(())
+    hash.update(&[0])
 }
 
-fn fingerprint(node: Node<'_, '_>, rels: &Relations) -> Result<Fingerprint> {
-    let mut hash = Sha256::new();
+fn fingerprint(
+    node: Node<'_, '_>,
+    rels: &Relations,
+    budget: &mut DeckBudget,
+) -> Result<Fingerprint> {
+    let mut hash = budget.start_hash();
     hash_xml(&mut hash, node, rels, &BTreeSet::new())?;
-    Ok(hash.finalize().into())
+    Ok(hash.finish())
 }
 
 fn drawing(node: Node<'_, '_>) -> bool {
@@ -503,12 +540,12 @@ fn read_slide(
     entries: &Entries,
     part: &str,
     id: SlideId,
-    remaining: &mut usize,
+    budget: &mut DeckBudget,
     used: &mut BTreeSet<String>,
 ) -> Result<Slide> {
     let doc = xml(entries, part, PM_NS, "sld")?;
     let root = doc.root_element();
-    if count_drawings(root, remaining)? > MAX_ELEMENTS_PER_SLIDE {
+    if count_drawings(root, &mut budget.drawings_left)? > MAX_ELEMENTS_PER_SLIDE {
         return Err(limit());
     }
     let rels = relations(entries, part)?;
@@ -524,7 +561,7 @@ fn read_slide(
         let key = Target::Element(id, object_id);
         if slide
             .parts
-            .insert(key, fingerprint(object, &rels)?)
+            .insert(key, fingerprint(object, &rels, budget)?)
             .is_some()
         {
             return Err(invalid());
@@ -539,7 +576,7 @@ fn read_slide(
         {
             if slide
                 .parts
-                .insert(Target::Transition(id), fingerprint(n, &rels)?)
+                .insert(Target::Transition(id), fingerprint(n, &rels, budget)?)
                 .is_some()
             {
                 return Err(invalid());
@@ -552,25 +589,21 @@ fn read_slide(
             return Err(invalid());
         }
         let page = xml(entries, notes, PM_NS, "notes")?;
-        count_drawings(page.root_element(), remaining)?;
-        let digest = fingerprint(page.root_element(), &relations(entries, notes)?)?;
+        count_drawings(page.root_element(), &mut budget.drawings_left)?;
+        let digest = fingerprint(page.root_element(), &relations(entries, notes)?, budget)?;
         slide.parts.insert(Target::SpeakerNotes(id), digest);
     }
-    let mut hash = Sha256::new();
+    let mut hash = budget.start_hash();
     hash_xml(&mut hash, root, &rels, &skip)?;
-    token(
-        &mut hash,
-        binding(&rels, RT_SLIDE_LAYOUT)?.unwrap_or_default(),
-    );
-    slide
-        .parts
-        .insert(Target::Slide(id), hash.finalize().into());
+    hash.token(binding(&rels, RT_SLIDE_LAYOUT)?.unwrap_or_default())?;
+    slide.parts.insert(Target::Slide(id), hash.finish());
     Ok(slide)
 }
 
 impl Deck {
     /// Inspect the standard presentation part and its local relationships.
-    /// Existing archive and XML bounds apply in addition to the object caps.
+    /// Archive, XML and object bounds apply alongside a 64 MiB deck-wide
+    /// limit on hashed bytes, including expanded namespaces and relationships.
     /// Ambiguous IDs, broken references and over-budget inputs fail as a unit.
     pub fn from_pptx(bytes: &[u8]) -> Result<Self> {
         let entries = read_archive(bytes)?;
@@ -578,7 +611,10 @@ impl Deck {
         let rels = relations(&entries, PRESENTATION)?;
         let mut deck = Self::default();
         let mut used = BTreeSet::new();
-        let mut remaining = MAX_ELEMENTS;
+        let mut budget = DeckBudget {
+            drawings_left: MAX_ELEMENTS,
+            hash_bytes_left: MAX_HASHED_BYTES,
+        };
         for (list, item, kind) in [
             ("sldMasterIdLst", "sldMasterId", RT_SLIDE_MASTER),
             ("sldIdLst", "sldId", RT_SLIDE),
@@ -613,21 +649,21 @@ impl Deck {
                 }
                 if kind == RT_SLIDE {
                     let id = SlideId(id);
-                    let slide = read_slide(&entries, &rel.part, id, &mut remaining, &mut used)?;
+                    let slide = read_slide(&entries, &rel.part, id, &mut budget, &mut used)?;
                     if deck.slides.insert(id, slide).is_some() {
                         return Err(invalid());
                     }
                     deck.order.push(id);
                 } else {
                     let master = xml(&entries, &rel.part, PM_NS, "sldMaster")?;
-                    count_drawings(master.root_element(), &mut remaining)?;
+                    count_drawings(master.root_element(), &mut budget.drawings_left)?;
                     let links = relations(&entries, &rel.part)?;
-                    let mut hash = Sha256::new();
+                    let mut hash = budget.start_hash();
                     hash_xml(&mut hash, master.root_element(), &links, &BTreeSet::new())?;
-                    token(&mut hash, binding(&links, RT_THEME)?.unwrap_or_default());
+                    hash.token(binding(&links, RT_THEME)?.unwrap_or_default())?;
                     if deck
                         .shared
-                        .insert(Target::Master(id), hash.finalize().into())
+                        .insert(Target::Master(id), hash.finish())
                         .is_some()
                     {
                         return Err(invalid());
@@ -638,8 +674,10 @@ impl Deck {
         }
         for (part, data) in &entries {
             if part.starts_with("ppt/media/") && !part.ends_with(".rels") {
+                let mut hash = budget.start_hash();
+                hash.update(data)?;
                 deck.shared
-                    .insert(Target::Media(part.clone()), Sha256::digest(data).into());
+                    .insert(Target::Media(part.clone()), hash.finish());
             }
         }
         Ok(deck)
@@ -947,21 +985,61 @@ mod tests {
     }
 
     #[test]
+    fn hash_budget_counts_framing_and_each_resolved_relationship() {
+        let xml = format!(r#"<a xmlns:r="{R_NS}" r:id="x" r:embed="x"/>"#);
+        let doc = Document::parse(&xml).unwrap();
+        let rel = Relationship {
+            kind: "urn:image".into(),
+            part: MEDIA.into(),
+        };
+        // Two element markers, two attribute markers, and ten framed tokens.
+        let expanded = R_NS.len() + rel.kind.len() + rel.part.len();
+        let exact = 4 + 10 * 8 + "a".len() + "id".len() + "embed".len() + 2 * expanded;
+        let rels = Relations::from([("x".into(), rel)]);
+        let mut budget = DeckBudget {
+            drawings_left: 0,
+            hash_bytes_left: exact,
+        };
+        fingerprint(doc.root_element(), &rels, &mut budget).unwrap();
+        assert_eq!(budget.hash_bytes_left, 0);
+        budget.hash_bytes_left = exact - 1;
+        assert_eq!(
+            fingerprint(doc.root_element(), &rels, &mut budget)
+                .unwrap_err()
+                .code,
+            ReadOnlyCode::LimitExceeded
+        );
+    }
+
+    #[test]
+    fn repeated_namespace_expansion_exhausts_the_deck_hash_budget() {
+        // Each slide expands to 32 MiB of namespace bytes alone. Vary the
+        // attribute so the archive's compression ratio guard doesn't fire.
+        let ns = format!("urn:{}", "x".repeat(1020));
+        let nodes: String = (0..32_768).map(|i| format!(r#"<x:a n="{i}"/>"#)).collect();
+        let slide = format!(
+            r#"<p:sld xmlns:p="{PM_NS}" xmlns:x="{ns}"><p:cSld><p:spTree>{nodes}</p:spTree></p:cSld></p:sld>"#
+        );
+        let mut f = ordered(&[256, 257]);
+        f.set(SLIDE, slide.as_bytes());
+        assert!(Deck::from_pptx(&f.bytes()).is_ok());
+        f.set("ppt/slides/slide2.xml", slide);
+        assert_eq!(Deck::from_pptx(&f.bytes()).unwrap_err(), limit());
+    }
+
+    #[test]
     fn budgets_fail_without_truncating_results() {
         let mut f = ordered(&[256]);
         f.set(SLIDE, objects(MAX_ELEMENTS_PER_SLIDE));
         assert_eq!(deck(&f).slides[&FIRST].order.len(), MAX_ELEMENTS_PER_SLIDE);
-        let mut remaining = MAX_ELEMENTS_PER_SLIDE - 1;
+        let mut budget = DeckBudget {
+            drawings_left: MAX_ELEMENTS_PER_SLIDE - 1,
+            hash_bytes_left: MAX_HASHED_BYTES,
+        };
         assert_eq!(
-            read_slide(
-                &f.entries,
-                SLIDE,
-                FIRST,
-                &mut remaining,
-                &mut BTreeSet::new()
-            )
-            .unwrap_err()
-            .code,
+            read_slide(&f.entries, SLIDE, FIRST, &mut budget, &mut BTreeSet::new())
+                .unwrap_err()
+                .code,
             ReadOnlyCode::LimitExceeded
         );
         f.set(SLIDE, objects(MAX_ELEMENTS_PER_SLIDE + 1));
