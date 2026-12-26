@@ -1,7 +1,7 @@
 //! Worksheet cells within the OOXML location are a *display cache*. Keep
 //! them outside the calculation graph. Only project them into a save copy.
 use super::*;
-use crate::Cell;
+use crate::{Cell, DEFAULT_DATE_FORMAT};
 
 fn intersects(a: CellAddr, b: CellAddr, c: CellAddr, d: CellAddr) -> bool {
     a.row() <= d.row() && b.row() >= c.row() && a.column() <= d.column() && b.column() >= c.column()
@@ -100,6 +100,18 @@ pub(crate) fn stage(book: &Workbook) -> Result<Workbook> {
             if cell.is_formula() || !cell.value.is_empty() {
                 return Err(invalid("occupied pivot location"));
             }
+            // Quarantine retains formatting. Reconcile it only on the save copy.
+            cell.style = match v {
+                CellValue::Number(_) if staged.styles.is_date_style(cell.style) => {
+                    Some(staged.styles.derive_number_format(cell.style, "General")?)
+                }
+                CellValue::Date(_) if !staged.styles.is_date_style(cell.style) => Some(
+                    staged
+                        .styles
+                        .derive_number_format(cell.style, DEFAULT_DATE_FORMAT)?,
+                ),
+                _ => cell.style,
+            };
             cell.value = v.clone();
         }
     }

@@ -83,7 +83,14 @@ impl Item {
     }
 
     fn raw(value: CellValue) -> Self {
-        Self(Arc::new(value))
+        // total_cmp distinguishes signed zeros. Normalize dictionary and axis keys alike.
+        Self(Arc::new(match value {
+            CellValue::Number(0.0) => CellValue::Number(0.0),
+            CellValue::Date(d) if d.serial() == 0.0 => {
+                CellValue::Date(ExcelDate::from_serial(0.0).unwrap_or(d))
+            }
+            other => other,
+        }))
     }
 
     pub fn value(&self) -> &CellValue {

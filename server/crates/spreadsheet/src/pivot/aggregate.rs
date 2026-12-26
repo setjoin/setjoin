@@ -95,7 +95,7 @@ pub(super) fn group(book: &Workbook, v: &CellValue, group: Option<&Grouping>) ->
         Grouping::Day => format!("{year}-{month:02}-{day:02}"),
         Grouping::Hour => format!(
             "{year}-{month:02}-{day:02} {:02}",
-            (n.fract() * 24.0 + 1e-9).floor().min(23.) as u32
+            ((n.fract() * 86_400.0).round() as u32 % 86_400) / 3600
         ),
         Grouping::Numeric { .. } => return Err(invalid("numeric grouping")),
     };
@@ -210,6 +210,7 @@ impl Rollup<'_> {
 // arithmetic, so a non-linear expression is evaluated once per intersection.
 struct Items {
     axis: usize,
+    has_visible_item: bool,
     formulas: BTreeMap<String, String>,
     peers: BTreeMap<Vec<Item>, BTreeMap<String, Vec<Acc>>>,
 }
@@ -231,6 +232,7 @@ impl Items {
             .position(|n| n == &first.field)
             .ok_or_else(|| invalid("unplaced calculated item"))?;
         let mut formulas = BTreeMap::new();
+        let mut has_visible_item = false;
         for item in &def.calculated_items {
             if first.field != item.field
                 || formulas
@@ -239,9 +241,14 @@ impl Items {
             {
                 return Err(invalid("ambiguous calculated item"));
             }
+            has_visible_item |= def.allows(
+                &first.field,
+                &Item::new(CellValue::Text(item.name.clone()))?,
+            );
         }
         Ok(Some(Self {
             axis,
+            has_visible_item,
             formulas,
             peers: BTreeMap::new(),
         }))
@@ -361,6 +368,16 @@ pub(super) fn populate(
             }
             key.push(item);
         }
+        if hidden.is_empty() {
+            roll.push(&key, row)?;
+        }
+        // Each text peer also contributes to every selected calculated item.
+        // Account for that alternative before page fields leave the tuple.
+        if let Some(calc) = &items {
+            if calc.has_visible_item && matches!(key[calc.axis].value(), CellValue::Text(_)) {
+                hidden.retain(|&axis| axis != calc.axis);
+            }
+        }
         for (axis, (name, _)) in axes.iter().enumerate() {
             if hidden.is_empty() || hidden == [axis] {
                 snapshot
@@ -369,9 +386,6 @@ pub(super) fn populate(
                     .or_default()
                     .insert(key[axis].clone());
             }
-        }
-        if hidden.is_empty() {
-            roll.push(&key, row)?;
         }
         if let Some(calc) = &mut items {
             if hidden.is_empty() || hidden == [calc.axis] {

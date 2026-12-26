@@ -334,6 +334,74 @@ fn date_systems_and_numeric_bins() -> Result<()> {
 }
 
 #[test]
+fn signed_zero_items_and_rounded_hour_buckets() -> Result<()> {
+    for zero in [Number(-0.0), Date(ExcelDate::from_serial(-0.0)?)] {
+        let positive = match zero {
+            Date(_) => Date(ExcelDate::from_serial(0.0)?),
+            _ => Number(0.0),
+        };
+        let key = Item::new(zero)?;
+        assert_eq!(key, Item::new(positive)?);
+        assert_eq!(key.caption(), "0");
+    }
+    let (mut b, mut d) = ledger()?;
+    d.groups.insert("When".into(), Grouping::Hour);
+    let noon = ExcelDate::from_ymd_hms(2024, 6, 15, 12, 0, 0)?.serial();
+    for (row, seconds) in [(2, 0.25), (3, 0.75)] {
+        b.set_cell_value(0, CellAddr::new(row, 2)?, Number(noon - seconds / 86_400.0))?;
+    }
+    b.add_pivot(d)?;
+    refresh(&mut b)?;
+    assert_eq!(
+        current(&b).grid[&(vec![], vec![item("2024-06-15 12")])],
+        [Number(12.25)]
+    );
+    assert_eq!(
+        current(&b).grid[&(vec![], vec![item("2024-06-15 11")])],
+        [Number(10.75)]
+    );
+    Ok(())
+}
+
+#[test]
+fn calculated_item_selection_cross_filters_rows_columns_and_pages() -> Result<()> {
+    let (mut b, mut d) = ledger()?;
+    d.calculated_items.push(CalculatedItem {
+        field: "Dept".into(),
+        name: "Delta".into(),
+        formula: "West-East".into(),
+    });
+    d.slicers
+        .insert("Dept".into(), Selection::Include([item("Delta")].into()));
+    b.add_pivot(d.clone())?;
+    refresh(&mut b)?;
+    let regions = [item("A"), item("B")].into();
+    assert_eq!(current(&b).available["Region"], regions);
+    assert_eq!(total(&b), [Number(20.)]);
+
+    d.filters
+        .insert("Region".into(), Selection::Include([item("A")].into()));
+    b.update_pivot(d.clone())?;
+    refresh(&mut b)?;
+    let s = current(&b);
+    assert_eq!(s.available["Region"], regions);
+    assert_eq!(s.available["When"], [item("2024-06")].into());
+    assert_eq!(s.available["Live"], [Item::new(Boolean(true))?].into());
+    assert_eq!(total(&b), [Number(12.25)]);
+
+    d.filters.insert(
+        "Live".into(),
+        Selection::Include([Item::new(Boolean(false))?].into()),
+    );
+    b.update_pivot(d)?;
+    refresh(&mut b)?;
+    assert_eq!(current(&b).available["Region"], [item("B")].into());
+    assert!(current(&b).available["When"].is_empty());
+    assert_eq!(total(&b), [Number(0.)]);
+    Ok(())
+}
+
+#[test]
 fn calculations_are_linked_validated_and_recomputed_at_each_total() -> Result<()> {
     let (mut b, mut d) = ledger()?;
     d.rows = vec!["Dept".into()];
@@ -502,6 +570,49 @@ fn malformed_package_graph_and_cache_are_refused() -> Result<()> {
     let mut entries = xlsx_entries(&bytes);
     entries.remove(RECORDS);
     assert!(Workbook::from_bytes(&zip_bytes(&entries, false)).is_err());
+    Ok(())
+}
+
+#[test]
+fn numeric_total_replaces_blank_date_format_on_save() -> Result<()> {
+    let mut b = start()?;
+    let last = current(&b).end;
+    b.set_number_format(1, last, "yyyy-mm-dd")?;
+    refresh(&mut b)?;
+    let reopened = Workbook::from_bytes(&b.to_bytes()?)?;
+    assert_eq!(report(&reopened).imported_display()[&last], Number(24.));
+    assert_eq!(
+        b.cell_format(1, last)
+            .expect("original style")
+            .number_format,
+        "yyyy-mm-dd"
+    );
+    Ok(())
+}
+
+#[test]
+fn numeric_total_replaces_quarantined_date_style_on_save() -> Result<()> {
+    let b = start()?;
+    let last = current(&b).end;
+    let style = b
+        .cell(0, a1("B2"))
+        .and_then(|c| c.style)
+        .expect("date style");
+    let bytes = replace_part_text(&b.to_bytes()?, "xl/worksheets/sheet2.xml", |xml| {
+        xml.replace(
+            &format!(r#"<c r="{last}">"#),
+            &format!(r#"<c r="{last}" s="{style}">"#),
+        )
+    });
+    let mut imported = Workbook::from_bytes(&bytes)?;
+    assert!(matches!(
+        report(&imported).imported_display()[&last],
+        Date(_)
+    ));
+    imported.set_cell_value(0, a1("C4"), Number(4.))?;
+    refresh(&mut imported)?;
+    let reopened = Workbook::from_bytes(&imported.to_bytes()?)?;
+    assert_eq!(report(&reopened).imported_display()[&last], Number(25.));
     Ok(())
 }
 
