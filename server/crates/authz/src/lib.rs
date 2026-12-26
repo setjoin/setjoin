@@ -28,6 +28,7 @@ pub mod policy_runtime;
 pub mod principals;
 pub mod profile_jwt;
 pub mod push;
+pub mod scope_token_binding_guard;
 pub mod session_denylist;
 pub mod signing_keys;
 pub mod token;
