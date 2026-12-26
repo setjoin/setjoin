@@ -16,6 +16,8 @@ type ActiveProject = Readonly<{
 	targetWrites: false;
 }>;
 
+const issuedProjects = new WeakSet<ActiveProject>();
+
 export type MigrationProject = ActiveProject | Readonly<{
 	status: 'disabled' | 'denied' | 'invalid' | 'cancelled';
 	targetWrites: false;
@@ -62,6 +64,10 @@ function validId(id: string): boolean {
 		!id.includes('*') && !/\p{Cc}/u.test(id);
 }
 
+function validProjectIds(project: ActiveProject): boolean {
+	return [project.projectId, project.sourceId, project.organizationId, project.ownerId].every(validId);
+}
+
 function validTime(ms: number): boolean {
 	return Number.isSafeInteger(ms) && ms >= 0 && ms <= 8_640_000_000_000_000;
 }
@@ -73,12 +79,12 @@ export function createMigrationProject(request: ProjectRequest): MigrationProjec
 	if (actor?.isOrganizationAdmin !== true || actor.organizationId !== organizationId) {
 		return Object.freeze({ status: 'denied', targetWrites: false });
 	}
-	if (![projectId, sourceId, organizationId, actor.id].every(validId)) {
-		return Object.freeze({ status: 'invalid', targetWrites: false });
-	}
-	return Object.freeze({
+	const project: ActiveProject = Object.freeze({
 		status: 'active', projectId, sourceId, organizationId, ownerId: actor.id, targetWrites: false,
 	});
+	if (!validProjectIds(project)) return Object.freeze({ status: 'invalid', targetWrites: false });
+	issuedProjects.add(project);
+	return project;
 }
 
 export function cancelMigrationProject(project: MigrationProject): MigrationProject {
@@ -115,6 +121,8 @@ export function reviewMigrationInventory(
 	}
 
 	if (project.status !== 'active') return view(project.status);
+	if (!issuedProjects.has(project)) return view('denied');
+	if (!validProjectIds(project)) return view('invalid');
 	if (
 		(scope !== 'files' && scope !== 'teams') || grant?.kind !== 'inventory' ||
 		grant.project !== project || grant.scope !== scope || !validId(grant.grantId)
@@ -124,10 +132,10 @@ export function reviewMigrationInventory(
 	if (grant.status !== 'active' || !validTime(nowMs) || !validTime(expiresAtMs)) {
 		return view('invalid');
 	}
-	if (nowMs >= expiresAtMs) return view('expired', expiresAtMs);
-
 	const coverage = snapshotIds(grant.coveredObjectIds);
 	if (!coverage?.length) return view('denied');
+	if (nowMs >= expiresAtMs) return view('expired', expiresAtMs);
+
 	if (!result) return view('incomplete', expiresAtMs, coverage);
 	if (result.project !== project || result.scope !== scope || result.grantId !== grant.grantId) {
 		return view('stale', expiresAtMs, coverage);
