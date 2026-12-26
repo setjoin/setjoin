@@ -20,6 +20,7 @@ pub mod session;
 pub mod set_seen;
 pub mod sql;
 pub mod submission;
+pub mod submission_rate_guard;
 pub mod sync_hub;
 
 pub use email_batch::{email_batch, nudge_dismiss, read_paged, BatchOp, EmailBatch, Paged};
