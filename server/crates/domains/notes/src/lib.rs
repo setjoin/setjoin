@@ -22,6 +22,7 @@ pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_merge;
 pub mod page_tag_acl_index;
+pub mod print_layout_plan;
 #[cfg(test)]
 mod proptest_test;
 pub mod quick_capture_parser;
