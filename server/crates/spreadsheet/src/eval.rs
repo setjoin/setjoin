@@ -13,6 +13,9 @@
 //! references are refused by the C01 scanner/reader and an unknown function
 //! evaluates to `#NAME?`.
 
+#[path = "functions_x01.rs"]
+pub(crate) mod functions_x01;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -673,6 +676,9 @@ impl<'a> Parser<'a> {
                 _ => return Err("expected ',' or ')' in function call".to_owned()),
             }
         }
+        if name.eq_ignore_ascii_case("SUMIF") {
+            functions_x01::align_sum_range(&mut args);
+        }
         Ok(Expr::Call { name, args })
     }
 
@@ -877,6 +883,8 @@ pub(crate) enum Value {
     /// contexts can inspect or materialize the 2D shape.
     RangeRef {
         origin: RangeOrigin,
+        // Entries are sparse, in worksheet order, including any spill followers.
+        addresses: Vec<CellAddr>,
         items: Vec<Value>,
     },
     /// Rectangular 2D dynamic array stored row-major (`rows * cols == values.len()`).
@@ -890,7 +898,7 @@ pub(crate) enum Value {
     /// functions dereference it, while aggregate functions preserve reference
     /// semantics (ignoring empty/text/boolean items for SUM/AVERAGE/COUNT and
     /// not coercing direct literals the same way).
-    Reference(Box<Value>),
+    Reference(Box<Value>, usize, CellAddr),
 }
 
 /// Top-level result of evaluating a formula cell for the recalculation engine.
@@ -919,14 +927,14 @@ impl Value {
     fn error_literal(&self) -> Option<&str> {
         match self {
             Self::Error(literal) => Some(literal),
-            Self::Reference(inner) => inner.error_literal(),
+            Self::Reference(inner, ..) => inner.error_literal(),
             _ => None,
         }
     }
 
     fn dereference(self) -> Self {
         match self {
-            Self::Reference(inner) => *inner,
+            Self::Reference(inner, ..) => *inner,
             other => other,
         }
     }
@@ -951,7 +959,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(inner) => inner.scalar(),
+            Self::Reference(inner, ..) => inner.scalar(),
             other => Ok(other),
         }
     }
@@ -966,7 +974,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(..) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -980,7 +988,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(..) => Err(ERR_VALUE.to_owned()),
         }
     }
 
@@ -994,7 +1002,7 @@ impl Value {
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
                 Err(ERR_VALUE.to_owned())
             }
-            Self::Reference(_) => Err(ERR_VALUE.to_owned()),
+            Self::Reference(..) => Err(ERR_VALUE.to_owned()),
         }
     }
 }
@@ -1063,7 +1071,7 @@ fn coerce_empty_for_comparison(value: Value, other: &Value) -> Value {
         | Value::Range(_)
         | Value::RangeRef { .. }
         | Value::Array { .. }
-        | Value::Reference(_) => value,
+        | Value::Reference(..) => value,
     }
 }
 
@@ -1075,7 +1083,7 @@ fn type_rank(value: &Value) -> std::result::Result<u8, String> {
         Value::Empty => Ok(0),
         Value::Error(literal) => Err(literal.clone()),
         Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } => Err(ERR_VALUE.to_owned()),
-        Value::Reference(_) => Err(ERR_VALUE.to_owned()),
+        Value::Reference(..) => Err(ERR_VALUE.to_owned()),
     }
 }
 
@@ -1254,7 +1262,7 @@ fn value_work_units(value: &Value) -> usize {
         Value::Array { values, .. } => values.iter().fold(1usize, |total, item| {
             total.saturating_add(value_work_units(item))
         }),
-        Value::Reference(inner) => 1usize.saturating_add(value_work_units(inner)),
+        Value::Reference(inner, ..) => 1usize.saturating_add(value_work_units(inner)),
         Value::Empty | Value::Number(_) | Value::Bool(_) => 1,
     }
 }
@@ -1263,7 +1271,7 @@ fn value_range_elements(value: &Value) -> usize {
     match value {
         Value::Range(items) | Value::RangeRef { items, .. } => items.len(),
         Value::Array { values, .. } => values.len(),
-        Value::Reference(inner) => value_range_elements(inner),
+        Value::Reference(inner, ..) => value_range_elements(inner),
         _ => 0,
     }
 }
@@ -1271,7 +1279,11 @@ fn value_range_elements(value: &Value) -> usize {
 /// Retained bytes for one cached defined-name value: exact text/error payload
 /// bytes plus per-value overhead for every scalar, range item and wrapper.
 fn value_cache_bytes(value: &Value) -> usize {
-    let overhead = std::mem::size_of::<Value>();
+    let overhead = std::mem::size_of::<Value>()
+        + match value {
+            Value::RangeRef { addresses, .. } => std::mem::size_of_val(addresses.as_slice()),
+            _ => 0,
+        };
     match value {
         Value::Text(text) => overhead.saturating_add(text.len()),
         Value::Error(literal) => overhead.saturating_add(literal.len()),
@@ -1283,7 +1295,7 @@ fn value_cache_bytes(value: &Value) -> usize {
         Value::Array { values, .. } => values.iter().fold(overhead, |total, item| {
             total.saturating_add(value_cache_bytes(item))
         }),
-        Value::Reference(inner) => overhead.saturating_add(value_cache_bytes(inner)),
+        Value::Reference(inner, ..) => overhead.saturating_add(value_cache_bytes(inner)),
         Value::Empty | Value::Number(_) | Value::Bool(_) => overhead,
     }
 }
@@ -1510,14 +1522,14 @@ fn evaluate_binary(op: BinaryOp, left: Value, right: Value, ctx: &mut EvalContex
                 if !ctx.charge_text(left_text) || !ctx.charge_text(right_text) {
                     return Value::error(ERR_VALUE);
                 }
-            } else if let Value::Reference(inner) = &left {
+            } else if let Value::Reference(inner, ..) = &left {
                 if let Value::Text(left_text) = inner.as_ref() {
                     if !ctx.charge_text(left_text) {
                         return Value::error(ERR_VALUE);
                     }
                 }
             }
-            if let Value::Reference(inner) = &right {
+            if let Value::Reference(inner, ..) = &right {
                 if let Value::Text(right_text) = inner.as_ref() {
                     if !ctx.charge_text(right_text) {
                         return Value::error(ERR_VALUE);
@@ -1660,7 +1672,7 @@ fn evaluate_reference(
         if !ctx.charge(cost) {
             return Value::error(ERR_VALUE);
         }
-        return Value::Reference(Box::new(value));
+        return Value::Reference(Box::new(value), target_sheet, address);
     }
     let Some(sheet) = workbook.sheet(target_sheet) else {
         return Value::error(ERR_REF);
@@ -1692,6 +1704,7 @@ fn evaluate_reference(
         }
     }
     let mut values = Vec::new();
+    let mut addresses = Vec::new();
     if overlapping_spills.is_empty() {
         for (row_index, row) in sheet.rows.range(row_start..=row_end) {
             if !ctx.charge(1) {
@@ -1709,11 +1722,12 @@ fn evaluate_reference(
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
                 }
+                addresses.push(address);
                 values.push(value);
             }
         }
     } else {
-        let mut merged: BTreeMap<(u32, u32), Value> = BTreeMap::new();
+        let mut merged: BTreeMap<CellAddr, Value> = BTreeMap::new();
         for (row_index, row) in sheet.rows.range(row_start..=row_end) {
             if !ctx.charge(1) {
                 return Value::error(ERR_VALUE);
@@ -1730,7 +1744,7 @@ fn evaluate_reference(
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
                 }
-                merged.insert((*row_index, *column), value);
+                merged.insert(address, value);
             }
         }
         for range in overlapping_spills {
@@ -1746,7 +1760,8 @@ fn evaluate_reference(
                     let Ok(address) = CellAddr::new(r, c) else {
                         continue;
                     };
-                    if let std::collections::btree_map::Entry::Vacant(slot) = merged.entry((r, c)) {
+                    if let std::collections::btree_map::Entry::Vacant(slot) = merged.entry(address)
+                    {
                         if !ctx.charge_range_elements(1) {
                             return Value::error(ERR_VALUE);
                         }
@@ -1756,7 +1771,7 @@ fn evaluate_reference(
                             return Value::error(ERR_VALUE);
                         }
                         slot.insert(value);
-                    } else if let Some(existing) = merged.get(&(r, c)) {
+                    } else if let Some(existing) = merged.get(&address) {
                         // A ghost cell shadows an explicit styled blank cell.
                         if matches!(existing, Value::Empty) {
                             let value = read_cell_value(workbook, overlay, target_sheet, address);
@@ -1764,13 +1779,13 @@ fn evaluate_reference(
                             if !ctx.charge(cost) {
                                 return Value::error(ERR_VALUE);
                             }
-                            merged.insert((r, c), value);
+                            merged.insert(address, value);
                         }
                     }
                 }
             }
         }
-        values.extend(merged.into_values());
+        (addresses, values) = merged.into_iter().unzip();
     }
     Value::RangeRef {
         origin: RangeOrigin {
@@ -1780,6 +1795,7 @@ fn evaluate_reference(
             column_start,
             column_end,
         },
+        addresses,
         items: values,
     }
 }
@@ -2082,12 +2098,16 @@ fn intersect_origin_with_caller(
         let Ok(addr) = CellAddr::new(origin.row_start, origin.column_start) else {
             return Value::error(ERR_REF);
         };
-        return Value::Reference(Box::new(read_cell_value(
-            ctx.workbook,
-            ctx.overlay,
+        return Value::Reference(
+            Box::new(read_cell_value(
+                ctx.workbook,
+                ctx.overlay,
+                origin.sheet,
+                addr,
+            )),
             origin.sheet,
             addr,
-        )));
+        );
     }
     let Some((_caller_sheet, caller)) = current_cell else {
         return Value::error(ERR_VALUE);
@@ -2097,12 +2117,16 @@ fn intersect_origin_with_caller(
             let Ok(addr) = CellAddr::new(origin.row_start, caller.column()) else {
                 return Value::error(ERR_REF);
             };
-            return Value::Reference(Box::new(read_cell_value(
-                ctx.workbook,
-                ctx.overlay,
+            return Value::Reference(
+                Box::new(read_cell_value(
+                    ctx.workbook,
+                    ctx.overlay,
+                    origin.sheet,
+                    addr,
+                )),
                 origin.sheet,
                 addr,
-            )));
+            );
         }
         return Value::error(ERR_VALUE);
     }
@@ -2111,12 +2135,16 @@ fn intersect_origin_with_caller(
             let Ok(addr) = CellAddr::new(caller.row(), origin.column_start) else {
                 return Value::error(ERR_REF);
             };
-            return Value::Reference(Box::new(read_cell_value(
-                ctx.workbook,
-                ctx.overlay,
+            return Value::Reference(
+                Box::new(read_cell_value(
+                    ctx.workbook,
+                    ctx.overlay,
+                    origin.sheet,
+                    addr,
+                )),
                 origin.sheet,
                 addr,
-            )));
+            );
         }
         return Value::error(ERR_VALUE);
     }
@@ -2282,55 +2310,6 @@ fn evaluate_call(
             }
             return fallback.scalar().unwrap_or_else(Value::Error);
         }
-        "SUBTOTAL" => {
-            if args.len() < 2 {
-                return malformed_arity_error(args, sheet_index, ctx, depth);
-            }
-            let code_val = evaluate_expr(&args[0], sheet_index, ctx, depth + 1);
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            if contains_cycle_error(&code_val) {
-                return Value::error(ERR_CYCLE);
-            }
-            let code = match code_val.coerce_number() {
-                Ok(n) if n.is_finite() && n.fract() == 0.0 => n as i64,
-                Ok(_) => return Value::error(ERR_VALUE),
-                Err(lit) => return Value::Error(lit),
-            };
-            let (exclude_hidden, base_fn) = match code {
-                1 => (false, "AVERAGE"),
-                2 => (false, "COUNT"),
-                3 => (false, "COUNTA"),
-                4 => (false, "MAX"),
-                5 => (false, "MIN"),
-                9 => (false, "SUM"),
-                101 => (true, "AVERAGE"),
-                102 => (true, "COUNT"),
-                103 => (true, "COUNTA"),
-                104 => (true, "MAX"),
-                105 => (true, "MIN"),
-                109 => (true, "SUM"),
-                _ => return Value::error(ERR_VALUE),
-            };
-            let mut filtered_args = Vec::with_capacity(args.len() - 1);
-            for arg in &args[1..] {
-                let evaluated = evaluate_expr(arg, sheet_index, ctx, depth + 1);
-                if ctx.truncated {
-                    return Value::error(ERR_VALUE);
-                }
-                if contains_cycle_error(&evaluated) {
-                    return Value::error(ERR_CYCLE);
-                }
-                let val = if exclude_hidden {
-                    filter_hidden_rows_from_value(evaluated, ctx.workbook)
-                } else {
-                    evaluated
-                };
-                filtered_args.push(val);
-            }
-            return evaluate_function(base_fn, filtered_args, ctx);
-        }
         "ISERROR" | "ISNA" => {
             if args.len() != 1 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
@@ -2402,6 +2381,14 @@ fn evaluate_call(
         if contains_cycle_error(&value) {
             return Value::error(ERR_CYCLE);
         }
+        let mut value = value;
+        if matches!(upper.as_str(), "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE")
+            && functions_x01::calculated_array(argument)
+        {
+            if let Value::Array { origin, .. } = &mut value {
+                *origin = None;
+            }
+        }
         evaluated.push(value);
     }
     evaluate_function(&upper, evaluated, ctx)
@@ -2433,11 +2420,22 @@ fn malformed_arity_error(
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
     match name {
-        "SUM" => {
+        "SUMIF" | "SUMIFS" => functions_x01::conditional_sum(name, args, ctx),
+        "SUMPRODUCT" => functions_x01::sumproduct(args, ctx),
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MROUND" => functions_x01::round(name, args),
+        "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE" => functions_x01::aggregate(name, args, ctx),
+        "SUM" | "SUMSQ" => {
+            if args.is_empty() || args.len() > 255 {
+                return Value::error(ERR_VALUE);
+            }
             let mut total = 0.0;
             for arg in args {
                 match collect_numbers(arg, &mut total, |sum, value| {
-                    *sum += value;
+                    *sum += if name == "SUMSQ" {
+                        value * value
+                    } else {
+                        value
+                    };
                     Ok(())
                 }) {
                     Ok(()) => {}
@@ -2619,36 +2617,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             let result = left_number - right_number * (left_number / right_number).floor();
             if result.is_finite() {
                 Value::Number(result)
-            } else {
-                Value::error(ERR_NUM)
-            }
-        }
-        "ROUND" => {
-            if args.len() != 2 {
-                return Value::error(ERR_VALUE);
-            }
-            let mut iter = args.into_iter();
-            let Some(value) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let Some(digits) = iter.next() else {
-                return Value::error(ERR_VALUE);
-            };
-            let value = match value.coerce_number() {
-                Ok(number) => number,
-                Err(literal) => return Value::Error(literal),
-            };
-            let digits = match digits.coerce_number() {
-                Ok(number) => number.trunc() as i32,
-                Err(literal) => return Value::Error(literal),
-            };
-            if !(-15..=15).contains(&digits) {
-                return Value::error(ERR_NUM);
-            }
-            let factor = 10f64.powi(digits);
-            let rounded = (value * factor).round() / factor;
-            if rounded.is_finite() {
-                Value::Number(rounded)
             } else {
                 Value::error(ERR_NUM)
             }
@@ -2841,7 +2809,7 @@ fn collect_numbers(
             }
             Ok(())
         }
-        Value::Reference(inner) => collect_reference_number(*inner, state, &mut apply),
+        Value::Reference(inner, ..) => collect_reference_number(*inner, state, &mut apply),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let number = other.coerce_number().map_err(Value::Error)?;
@@ -2859,7 +2827,7 @@ fn collect_reference_number(
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Number(number) => apply(state, number),
         Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
-        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(_) => {
+        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(..) => {
             Err(Value::error(ERR_VALUE))
         }
     }
@@ -2879,7 +2847,7 @@ fn collect_plain_numbers(value: Value, output: &mut Vec<f64>) -> std::result::Re
             }
             Ok(())
         }
-        Value::Reference(inner) => collect_reference_plain_number(*inner, output),
+        Value::Reference(inner, ..) => collect_reference_plain_number(*inner, output),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let number = other.coerce_number().map_err(Value::Error)?;
@@ -2900,7 +2868,7 @@ fn collect_reference_plain_number(
             Ok(())
         }
         Value::Empty | Value::Text(_) | Value::Bool(_) => Ok(()),
-        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(_) => {
+        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(..) => {
             Err(Value::error(ERR_VALUE))
         }
     }
@@ -2916,7 +2884,7 @@ fn count_numbers(value: Value) -> std::result::Result<usize, Value> {
             .into_iter()
             .filter(|item| matches!(item, Value::Number(_)))
             .count()),
-        Value::Reference(inner) => Ok(usize::from(matches!(*inner, Value::Number(_)))),
+        Value::Reference(inner, ..) => Ok(usize::from(matches!(*inner, Value::Number(_)))),
         Value::Error(literal) => Err(Value::Error(literal)),
         Value::Number(_) => Ok(1),
         Value::Text(ref text) if parse_number_text(text).is_some() => Ok(1),
@@ -2935,7 +2903,7 @@ fn count_non_empty(value: Value) -> usize {
             .into_iter()
             .filter(|item| !matches!(item, Value::Empty))
             .count(),
-        Value::Reference(inner) => usize::from(!matches!(*inner, Value::Empty)),
+        Value::Reference(inner, ..) => usize::from(!matches!(*inner, Value::Empty)),
         Value::Empty => 0,
         _ => 1,
     }
@@ -2944,7 +2912,7 @@ fn count_non_empty(value: Value) -> usize {
 fn contains_cycle_error(value: &Value) -> bool {
     match value {
         Value::Error(literal) => literal == ERR_CYCLE,
-        Value::Reference(inner) => contains_cycle_error(inner),
+        Value::Reference(inner, ..) => contains_cycle_error(inner),
         Value::Range(items) | Value::RangeRef { items, .. } => {
             items.iter().any(contains_cycle_error)
         }
@@ -2967,7 +2935,7 @@ fn collect_booleans(value: Value, output: &mut Vec<bool>) -> std::result::Result
             }
             Ok(())
         }
-        Value::Reference(inner) => collect_reference_boolean(*inner, output),
+        Value::Reference(inner, ..) => collect_reference_boolean(*inner, output),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => {
             let flag = other.coerce_bool().map_err(Value::Error)?;
@@ -2992,7 +2960,7 @@ fn collect_reference_boolean(
             Ok(())
         }
         Value::Empty | Value::Text(_) => Ok(()),
-        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(_) => {
+        Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } | Value::Reference(..) => {
             Err(Value::error(ERR_VALUE))
         }
     }
@@ -3022,7 +2990,7 @@ fn flatten_text(value: Value) -> std::result::Result<String, Value> {
             }
             Ok(output)
         }
-        Value::Reference(inner) => flatten_text(*inner),
+        Value::Reference(inner, ..) => flatten_text(*inner),
         Value::Error(literal) => Err(Value::Error(literal)),
         other => other.coerce_text().map_err(Value::Error),
     }
@@ -3069,7 +3037,7 @@ pub(crate) fn finalize_value(value: Value) -> CellValue {
         Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } => {
             CellValue::Error(ERR_VALUE.to_owned())
         }
-        Value::Reference(inner) => finalize_value(*inner),
+        Value::Reference(inner, ..) => finalize_value(*inner),
     }
 }
 
@@ -3229,61 +3197,6 @@ pub(crate) fn parse_defined_name_expressions(
         parsed.insert((*scope, name.to_lowercase()), parse_formula(formula).ok());
     }
     parsed
-}
-
-/// True when a preserved `<row ...>` start tag marks the row as hidden.
-fn row_is_hidden(open: &str) -> bool {
-    let lower = open.to_ascii_lowercase();
-    lower.contains("hidden=\"1\"")
-        || lower.contains("hidden=\"true\"")
-        || lower.contains("hidden='1'")
-        || lower.contains("hidden='true'")
-}
-
-/// Remove values originating on hidden rows for `SUBTOTAL(10x, ...)`.
-fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
-    match value {
-        Value::RangeRef { items, origin } => {
-            let Some(sheet) = workbook.sheet(origin.sheet) else {
-                return Value::RangeRef { items, origin };
-            };
-            let row_count = origin.row_end.saturating_sub(origin.row_start) + 1;
-            let col_count = origin.column_end.saturating_sub(origin.column_start) + 1;
-            let dense_len = (row_count as usize).saturating_mul(col_count as usize);
-            if items.len() == dense_len {
-                let cols = col_count as usize;
-                let mut kept = Vec::with_capacity(items.len());
-                for (idx, item) in items.into_iter().enumerate() {
-                    let row_num = origin.row_start + (idx / cols) as u32;
-                    let hidden = sheet
-                        .rows
-                        .get(&row_num)
-                        .is_some_and(|r| row_is_hidden(&r.open));
-                    if !hidden {
-                        kept.push(item);
-                    }
-                }
-                return Value::Range(kept);
-            }
-            // Sparse range: walk matching row/cell coordinates in exact order.
-            let mut kept = Vec::with_capacity(items.len());
-            let mut iter = items.into_iter();
-            for (_row_num, row) in sheet.rows.range(origin.row_start..=origin.row_end) {
-                let hidden = row_is_hidden(&row.open);
-                for _ in row.cells.range(origin.column_start..=origin.column_end) {
-                    if let Some(item) = iter.next() {
-                        if !hidden {
-                            kept.push(item);
-                        }
-                    }
-                }
-            }
-            // Preserve any remaining spilled items appended after authored cells.
-            kept.extend(iter);
-            Value::Range(kept)
-        }
-        other => other,
-    }
 }
 
 /// True when `workbook` has valid, up-to-date calculated caches and spill state.
@@ -3455,7 +3368,7 @@ pub(crate) fn evaluate_list_source(
                 push_scalar(item, &mut items);
             }
         }
-        Value::Reference(inner) => push_scalar(*inner, &mut items),
+        Value::Reference(inner, ..) => push_scalar(*inner, &mut items),
         other => push_scalar(other, &mut items),
     }
     Ok(items)
@@ -4372,7 +4285,7 @@ mod tests {
             assert!(value.clone().coerce_text().is_err());
             assert!(value.coerce_bool().is_err());
         }
-        let wrapped = Value::Reference(Box::new(Value::Number(1.0)));
+        let wrapped = Value::Reference(Box::new(Value::Number(1.0)), 0, addr("A1"));
         assert_eq!(wrapped.clone().coerce_number(), Ok(1.0));
         assert_eq!(wrapped.clone().coerce_text(), Ok("1".to_owned()));
         assert_eq!(wrapped.coerce_bool(), Ok(true));
@@ -4396,10 +4309,10 @@ mod tests {
         );
         assert!(type_rank(&Value::Error(ERR_NA.to_owned())).is_err());
         assert!(type_rank(&Value::Range(vec![])).is_err());
-        assert!(type_rank(&Value::Reference(Box::new(Value::Empty))).is_err());
+        assert!(type_rank(&Value::Reference(Box::new(Value::Empty), 0, addr("A1"))).is_err());
 
         assert!(value_work_units(&Value::Range(vec![Value::Number(1.0)])) >= 2);
-        assert!(value_work_units(&Value::Reference(Box::new(Value::Empty))) >= 2);
+        assert!(value_work_units(&Value::Reference(Box::new(Value::Empty), 0, addr("A1"))) >= 2);
         assert!(value_cache_bytes(&Value::Error(ERR_NA.to_owned())) > 0);
         assert_eq!(
             finalize_value(Value::Number(f64::INFINITY)),
@@ -4422,7 +4335,11 @@ mod tests {
         assert_eq!(count_non_empty(Value::Number(1.0)), 1);
         assert!(flatten_text(Value::Error(ERR_NA.to_owned())).is_err());
         assert_eq!(
-            flatten_text(Value::Reference(Box::new(Value::Text("ok".to_owned())))),
+            flatten_text(Value::Reference(
+                Box::new(Value::Text("ok".to_owned())),
+                0,
+                addr("A1")
+            )),
             Ok("ok".to_owned())
         );
     }

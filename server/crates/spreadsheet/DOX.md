@@ -368,7 +368,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins include `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -378,9 +378,42 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions return `#NAME?`.
+
+### Conditional sums, rounding and aggregation (X01)
+
+The per-function matrix and synthetic ledger in [x01_sum_round.rs](tests/x01_sum_round.rs)
+cover scalar finite numbers and native error literals. The suite checks all
+eleven functions after an edit, full and incremental recalculation, XLSX save
+and reopen, including deliberately wrong numeric and error caches in the
+inputs and outputs. It checks rounded currency and integer examples exactly
+and uses absolute or relative tolerance 1e-12 for other floating comparisons.
+Windows Excel LTSC 2024 comparison remains unverified.
+
+- `SUM` and `SUMSQ` follow the reference and literal coercions above.
+  `SUMPRODUCT` requires equal dimensions and treats nonnumeric array entries
+  as zero. Sparse ranges retain positions, including spill followers.
+- `SUMIF` and `SUMIFS` support numeric and text comparisons, case-insensitive
+  `*`, `?` and `~` escapes. Only selected amounts contribute errors.
+  Direct A1 `SUMIF` sum ranges use the criteria shape from their top-left
+  cell in both evaluation and dependency collection. Other range sources
+  and all `SUMIFS` pairs require matching dimensions.
+- `ROUND`, `ROUNDDOWN` and `ROUNDUP` truncate the digit argument and keep
+  the C02 limit of -15 through 15, returning `#NUM!` for unsupported precision
+  or scaling overflow. They round ties away from zero, truncate toward zero
+  and round away from zero respectively. `MROUND` rounds to a same-sign
+  multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
+  Remainders use the shortest decimal representation of the f64 inputs.
+- `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
+  them. Both skip filtered rows and nested totals. `AGGREGATE` (also
+  `_xlfn.AGGREGATE`) implements selectors 1–19. Options 0–3 skip nested
+  totals and 4–7 retain them. Odd options omit manually hidden rows and
+  2, 3, 6 and 7 omit errors. Direct calculated arrays lose row visibility.
+  For saved table filters, a hidden row rejected by a value list or custom
+  comparison counts as filtered. Hidden rows passing the predicate count as
+  manual. Filter-column inputs participate in recalculation. The engine
+  does not reapply filters to visible rows or implement worksheet-level
+  AutoFilter, color, icon or dynamic filters.
 
 ### Defined-name API
 
@@ -617,9 +650,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). [X01 coverage](#conditional-sums-rounding-and-aggregation-x01)
+adds per-function checks in `tests/x01_sum_round.rs`. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
