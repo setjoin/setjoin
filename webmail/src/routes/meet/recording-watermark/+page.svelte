@@ -110,9 +110,13 @@
 	}
 
 	@media (forced-colors: active) {
-		a { border: 1px solid ButtonBorder; box-shadow: none; }
+		a {
+			padding-inline: var(--space-1);
+			border: 1px solid ButtonBorder;
+			box-shadow: none;
+		}
 		h1:focus-visible, a:focus-visible {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

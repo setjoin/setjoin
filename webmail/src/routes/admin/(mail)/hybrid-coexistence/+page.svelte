@@ -94,6 +94,7 @@
 		position: static;
 		width: auto;
 		height: auto;
+		overflow: visible;
 		clip-path: none;
 		margin: 0 0 var(--space-3);
 		font-size: var(--text-xl);
@@ -119,9 +120,13 @@
 	}
 
 	@media (forced-colors: active) {
-		a { border: 1px solid ButtonBorder; box-shadow: none; }
+		a {
+			padding-inline: var(--space-1);
+			border: 1px solid ButtonBorder;
+			box-shadow: none;
+		}
 		h1:focus-visible, a:focus-visible {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

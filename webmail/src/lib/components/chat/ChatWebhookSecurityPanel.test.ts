@@ -1,7 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
+import panelSource from './ChatWebhookSecurityPanel.svelte?raw';
 import ChatWebhookSecurityPanel, { type ChatWebhookSecurityState } from './ChatWebhookSecurityPanel.svelte';
 
 const state: ChatWebhookSecurityState = {
@@ -27,6 +31,42 @@ afterEach(() => {
 });
 
 describe('ChatWebhookSecurityPanel', () => {
+	it('keeps 44px touch targets, wrapping labels and visible focus in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		const spacing = join(dirname(fileURLToPath(import.meta.url)), '../../theme/spacing.css');
+		sheet.replaceSync(readFileSync(spacing, 'utf8'));
+		const root = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === ':root');
+		expect(root?.style.getPropertyValue('--touch-target-min').trim()).toBe('44px');
+
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const media = Array.from(sheet.cssRules).filter(rule => rule instanceof CSSMediaRule);
+		function style(selector: string, query?: string) {
+			const rules = query ? media.find(rule => rule.conditionText === query)?.cssRules : sheet.cssRules;
+			return Array.from(rules ?? []).filter(rule => rule instanceof CSSStyleRule)
+				.find(rule => rule.selectorText.split(/,\s*/).includes(selector))?.style;
+		}
+		const button = 'header :global(button.sj-btn)';
+		expect(style(button)).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		const forced = '(forced-colors: active)';
+		for (const selector of ['h2:focus-visible', 'header :global(button.sj-btn:focus-visible)']) {
+			expect(style(selector, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
+			expect(style(selector, forced)).toMatchObject({
+				outline: '2px solid Highlight', outlineOffset: '2px', boxShadow: 'none'
+			});
+		}
+		expect(style(button, forced)?.borderColor).toMatch(/^ButtonBorder$/i);
+		const disabled = style("header :global(button.sj-btn[aria-disabled='true']:hover)", forced);
+		expect(disabled?.color).toMatch(/^GrayText$/i);
+		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
+		expect(style('strong::before', forced)?.border).toMatch(/^1px solid CanvasText$/i);
+	});
+
 	it('separates replay rejections from tenant rate limits and displays only the supplied summary', () => {
 		const extra = { signingSecret: 'private-key-marker', payload: 'private-body-marker', nonce: 'private-nonce-marker' };
 		const snapshot = { ...state, ...extra, tenantRateRejections: state.tenantRateRejections.map(row => ({ ...row, ...extra })) };
@@ -59,6 +99,17 @@ describe('ChatWebhookSecurityPanel', () => {
 		expect(screen.getByText('1 second')).toBeVisible();
 		expect(screen.getByText('0 / 1,024')).toBeVisible();
 		expect(screen.queryByText('Full')).toBeNull();
+	});
+
+	it('formats negative zero as zero for every metric that permits zero', () => {
+		render(ChatWebhookSecurityPanel, { state: {
+			...state, replayProtection: 'disabled', replayWindowSeconds: -0, replayRejections: -0,
+			nonceCacheUsed: -0, tenantRateRejections: [{ tenant: 'North', rejected: -0 }],
+		} });
+		expect(screen.getByText('Replay window').nextElementSibling).toHaveTextContent(/^0 seconds$/);
+		expect(screen.getByText('Replays rejected').nextElementSibling).toHaveTextContent(/^0$/);
+		expect(screen.getByText('Nonce cache usage').nextElementSibling).toHaveTextContent(/^0 \/ 1,024$/);
+		expect(screen.getByText('North').closest('dt')?.nextElementSibling).toHaveTextContent(/^0$/);
 	});
 
 	it('isolates stripped tenant labels and escapes markup', () => {
@@ -114,6 +165,7 @@ describe('ChatWebhookSecurityPanel', () => {
 		await tick();
 		expect(onRefresh).toHaveBeenCalledExactlyOnceWith();
 		expect(button).toBeDisabled();
+		expect(button).toHaveAttribute('aria-disabled', 'true');
 		expect(screen.getByRole('heading', { name: 'Chat webhook security' })).toHaveFocus();
 		expect(screen.getByRole('status')).toHaveTextContent('Refreshing status');
 		rejectRequest(new Error('private-error-marker'));
@@ -153,14 +205,18 @@ describe('ChatWebhookSecurityPanel', () => {
 
 	it('switches languages in place and uses formal unavailable copy', async () => {
 		const { rerender } = render(ChatWebhookSecurityPanel, { state, onRefresh: vi.fn() });
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		refreshButton().focus();
 		setLocale('de');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'de');
 		expect(screen.getByRole('button', { name: 'Status aktualisieren' })).toHaveFocus();
 		expect(screen.getByText('300 Sekunden')).toBeVisible();
 		expect(screen.getByText('1.234')).toBeVisible();
 		setLocale('zh');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'zh');
 		expect(screen.getByRole('button', { name: '刷新状态' })).toHaveFocus();
 		expect(screen.getByText('HMAC 密钥轮换').nextElementSibling).toHaveTextContent('轮换中');
 		await rerender({ state: null });

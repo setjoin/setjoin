@@ -78,17 +78,21 @@
 		return formatNumber(n || 0).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 	}
 
-	// Keep duplicate protection across count updates, but drop pending work on revocation.
-	const canRefresh = $derived(counts !== null && typeof onRefresh === 'function');
-	function createRequest() {
-		const state = $state({ pending: false });
+	// Count updates keep the same request. Revocation or a new callback retires it.
+	const callback = $derived(counts !== null ? onRefresh : null);
+	function createRequest(run: () => void | Promise<void>) {
+		const state = $state({ run, pending: false });
 		return state;
 	}
-	const request = $derived(canRefresh ? createRequest() : null);
+	const request = $derived(typeof callback === 'function' ? createRequest(callback) : null);
 	let failedFor = $state.raw<NotesSearchIndexStatus | null>(null);
 
 	$effect.pre(() => {
-		if (!request) failedFor = null;
+		void request;
+		failedFor = null;
+	});
+
+	$effect.pre(() => {
 		if ((!request || request.pending) && header?.contains(document.activeElement)
 			&& document.activeElement !== heading) heading.focus();
 	});
@@ -96,11 +100,11 @@
 	async function refresh() {
 		const current = request;
 		const snapshot = counts;
-		if (!current || current.pending || !snapshot || typeof onRefresh !== 'function') return;
+		if (!current || current.pending || !snapshot) return;
 		current.pending = true;
 		failedFor = null;
 		try {
-			await onRefresh();
+			await current.run();
 		} catch {
 			if (current === request && snapshot === counts) failedFor = snapshot;
 		} finally {
@@ -109,30 +113,29 @@
 	}
 </script>
 
-<section aria-labelledby="{uid}-heading">
+<section aria-labelledby="{uid}-heading" lang={$locale}>
 	<header bind:this={header}>
 		<h2 id="{uid}-heading" bind:this={heading} tabindex="-1">{text.title}</h2>
 		{#if request}
-			<Button variant="secondary" disabled={request.pending} onclick={() => void refresh()}>
+			<Button variant="secondary" disabled={request.pending} aria-disabled={request.pending}
+				onclick={() => void refresh()}>
 				{text.refresh}
 			</Button>
 		{/if}
 	</header>
-	<div role="status" aria-atomic="true">
-		{#if counts}
-			<dl>
-				{#each fields as field (field)}
-					<div>
-						<dt>{text[field]}</dt>
-						<dd><bdi dir="auto">{displayCount(counts[field])}</bdi></dd>
-					</div>
-				{/each}
-			</dl>
-			{#if request?.pending}<p>{text.busy}</p>{/if}
-		{:else}
-			<p>{text.unavailable}</p>
-		{/if}
-	</div>
+	{#if counts}
+		<dl>
+			{#each fields as field (field)}
+				<div>
+					<dt>{text[field]}</dt>
+					<dd><bdi dir="auto">{displayCount(counts[field])}</bdi></dd>
+				</div>
+			{/each}
+		</dl>
+	{/if}
+	<p role="status" aria-atomic="true">
+		{#if !counts}{text.unavailable}{:else if request?.pending}{text.busy}{/if}
+	</p>
 	{#if request && counts && failedFor === counts}
 		<p role="alert">{text.failed}</p>
 	{/if}
@@ -167,34 +170,49 @@
 		font-weight: var(--weight-semibold);
 		font-variant-numeric: tabular-nums;
 	}
-	p { margin-top: var(--space-2); }
+	p:not(:empty) { margin-top: var(--space-2); }
 	p[role="alert"] { color: var(--danger-fg); }
-	header :global(.sj-btn) {
+	header :global(button.sj-btn) {
 		min-height: var(--control-height);
 		max-width: 100%;
 		height: auto;
+		padding-block: var(--space-1);
 		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	header :global(button.sj-btn[aria-disabled='true']),
+	header :global(button.sj-btn[aria-disabled='true']:hover) {
+		background: var(--surface-sunken);
+		border-color: var(--text-caption);
+		color: var(--text-secondary);
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
-		header :global(.sj-btn) {
+		header :global(button.sj-btn) {
 			min-width: var(--touch-target-min);
 			min-height: var(--touch-target-min);
 		}
 	}
 
 	@media (forced-colors: none) {
-		h2:focus-visible, header :global(.sj-btn:focus-visible) {
+		h2:focus-visible, header :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
 	}
 
 	@media (forced-colors: active) {
-		section, dl > div, header :global(.sj-btn) { border-color: ButtonBorder; box-shadow: none; }
-		header :global(.sj-btn:disabled) { color: GrayText; border-color: GrayText; opacity: 1; }
-		h2:focus-visible, header :global(.sj-btn:focus-visible) {
-			outline: 2px solid CanvasText;
+		section, dl > div, header :global(button.sj-btn) { border-color: ButtonBorder; box-shadow: none; }
+		section, dt, p, p[role="alert"] { color: CanvasText; }
+		header :global(button.sj-btn[aria-disabled='true']),
+		header :global(button.sj-btn[aria-disabled='true']:hover) {
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+			opacity: 1;
+		}
+		h2:focus-visible, header :global(button.sj-btn:focus-visible) {
+			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;
 		}
