@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import type { Locale } from '$lib/i18n';
+
 	// The refusal subset of office_docx::exchange::Finding, one entry per kind.
 	const kinds = ['Vba', 'ActiveX', 'EmbeddedObject', 'ExternalTemplate'] as const;
 	export type DocxMacroFinding = typeof kinds[number];
@@ -24,18 +26,19 @@
 		return { name, blocked, safePreviewAvailable: scan.safePreviewAvailable };
 	}
 
+	const en = {
+		title: 'Word document security',
+		blocked: 'Blocked content',
+		Vba: 'VBA macro', ActiveX: 'ActiveX control', EmbeddedObject: 'OLE package',
+		ExternalTemplate: 'External attached template',
+		unavailable: 'Security scan unavailable. You can’t preview this document.',
+		readOnly: 'You can preview the document in read-only mode. Blocked content stays inactive.',
+		noPreview: 'A safe preview is unavailable. Ask the sender for a copy without the blocked content.',
+		preview: 'Open read-only preview', pending: 'Opening preview…', opened: 'Read-only preview opened.',
+		failed: 'Could not open the preview. Please try again.'
+	};
 	const copy = {
-		en: {
-			title: 'Word document security',
-			blocked: 'Blocked content',
-			Vba: 'VBA macro', ActiveX: 'ActiveX control', EmbeddedObject: 'OLE package',
-			ExternalTemplate: 'External attached template',
-			unavailable: 'Security scan unavailable. You can’t preview this document.',
-			readOnly: 'You can preview the document in read-only mode. Blocked content stays inactive.',
-			noPreview: 'A safe preview is unavailable. Ask the sender for a copy without the blocked content.',
-			preview: 'Open read-only preview', pending: 'Opening preview…', opened: 'Read-only preview opened.',
-			failed: 'Could not open the preview. Please try again.'
-		},
+		en,
 		zh: {
 			title: 'Word 文档安全性',
 			blocked: '已阻止的内容',
@@ -59,7 +62,7 @@
 			opened: 'Schreibgeschützte Vorschau geöffnet.',
 			failed: 'Die Vorschau konnte nicht geöffnet werden. Versuchen Sie es erneut.'
 		}
-	};
+	} satisfies Record<Locale, typeof en>;
 </script>
 
 <script lang="ts">
@@ -75,15 +78,15 @@
 	const uid = $props.id();
 	const labels = $derived(copy[$locale]);
 	const report = $derived(readScan(scan));
-	const canPreview = $derived(report?.safePreviewAvailable === true && typeof onPreview === 'function');
 	let heading: HTMLHeadingElement;
 
-	// Keep late callback results attached to the report that initiated them.
+	// Each report and handler pair owns its own results, including late completions.
 	function previewState() {
 		const state = $state<{ result: 'idle' | 'pending' | 'opened' | 'failed' }>({ result: 'idle' });
 		return state;
 	}
-	const preview = $derived(report && canPreview ? previewState() : null);
+	const preview = $derived(report?.safePreviewAvailable && typeof onPreview === 'function' ? previewState() : null);
+	const canPreview = $derived(preview !== null);
 	const pending = $derived(preview?.result === 'pending');
 
 	$effect.pre(() => {
@@ -201,6 +204,7 @@
 		.security, .security :global(button.sj-btn) { border: 1px solid ButtonBorder; }
 		.warning::before { border: 1px solid CanvasText; }
 		.security :global(button.sj-btn[aria-disabled="true"]) {
+			forced-color-adjust: auto;
 			color: GrayText;
 			background: ButtonFace;
 			border-color: GrayText;

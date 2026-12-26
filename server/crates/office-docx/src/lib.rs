@@ -151,6 +151,7 @@ pub mod export_pdf;
 pub mod flow;
 pub mod footnote_integrity_guard;
 pub mod footnote_ref_integrity;
+pub mod header_footer_guard;
 pub mod header_footer_sections;
 pub mod macro_activex_guard;
 pub mod mail_merge;

@@ -96,17 +96,17 @@ fn preflight(xml: &str) -> Result<(), Error> {
     let mut rest = xml;
     let mut depth = 0usize;
     while let Some((_, tag)) = rest.split_once('<') {
-        let terminator = if tag.starts_with("!--") {
-            Some("-->")
-        } else if tag.starts_with("![CDATA[") {
-            Some("]]>")
-        } else if tag.starts_with('?') {
-            Some("?>")
-        } else {
-            None
-        };
-        if let Some(end) = terminator {
-            rest = tag.split_once(end).ok_or(Error::InvalidXml)?.1;
+        // Opening delimiters cannot also supply bytes of the terminator.
+        if let Some(comment) = tag.strip_prefix("!--") {
+            rest = comment.split_once("-->").ok_or(Error::InvalidXml)?.1;
+            continue;
+        }
+        if let Some(cdata) = tag.strip_prefix("![CDATA[") {
+            rest = cdata.split_once("]]>").ok_or(Error::InvalidXml)?.1;
+            continue;
+        }
+        if let Some(instruction) = tag.strip_prefix('?') {
+            rest = instruction.split_once("?>").ok_or(Error::InvalidXml)?.1;
             continue;
         }
         if tag.starts_with('!') {
@@ -175,6 +175,22 @@ fn inspect(xml: &str, actor: Option<&str>) -> Result<Report, Error> {
             | "moveTo" | "conflictIns" | "conflictDel" | "cellIns" | "cellDel" | "cellMerge" => {
                 return Err(Error::UnsupportedMarkup)
             }
+            "moveFromRangeStart"
+            | "moveFromRangeEnd"
+            | "moveToRangeStart"
+            | "moveToRangeEnd"
+            | "customXmlInsRangeStart"
+            | "customXmlInsRangeEnd"
+            | "customXmlDelRangeStart"
+            | "customXmlDelRangeEnd"
+            | "customXmlMoveFromRangeStart"
+            | "customXmlMoveFromRangeEnd"
+            | "customXmlMoveToRangeStart"
+            | "customXmlMoveToRangeEnd"
+            | "customXmlConflictInsertionRangeStart"
+            | "customXmlConflictInsertionRangeEnd"
+            | "customXmlConflictDeletionRangeStart"
+            | "customXmlConflictDeletionRangeEnd" => return Err(Error::UnsupportedMarkup),
             name if name.ends_with("Change") || node.has_attribute((W, "author")) => {
                 return Err(Error::UnsupportedMarkup);
             }
@@ -415,6 +431,35 @@ mod tests {
         ] {
             assert!(validate(&xml).is_err());
         }
+    }
+
+    #[test]
+    fn revision_range_markers_are_unsupported_even_without_an_author() {
+        for kind in [
+            "moveFrom",
+            "moveTo",
+            "customXmlIns",
+            "customXmlDel",
+            "customXmlMoveFrom",
+            "customXmlMoveTo",
+            "customXmlConflictInsertion",
+            "customXmlConflictDeletion",
+        ] {
+            for edge in ["Start", "End"] {
+                let marker = format!(r#"<w:{kind}Range{edge} w:id="1"/>"#);
+                assert_eq!(validate(&body(&marker)), Err(Error::UnsupportedMarkup));
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_requires_distinct_opening_and_closing_delimiters() {
+        for incomplete in ["<!-->", "<!--->", "<?>"] {
+            assert_eq!(preflight(&body(incomplete)), Err(Error::InvalidXml));
+        }
+        let comment = body("<!--><w:ins>-->");
+        assert_eq!(validate(&comment), Ok(Report::default()));
+        assert_eq!(preflight(&body("<?target <w:ins>?>")), Ok(()));
     }
 
     #[test]
