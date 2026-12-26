@@ -359,6 +359,7 @@ describe('DriveApp', () => {
 		await fireEvent.keyDown(heading, { key: 'Escape' });
 		expect(heading).not.toBeInTheDocument();
 		expect(row).not.toHaveFocus();
+		expect(search).toHaveFocus();
 	});
 
 	it('on narrow viewports (<=1279px), opens VersionDrawer as overlay and opens BranchPanel on demand with stacked Escape', async () => {
@@ -409,6 +410,20 @@ describe('DriveApp', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Trash' }));
 		await vi.waitFor(() => expect(screen.queryByRole('button', { name: 'New folder' })).toBeNull());
 		expect(screen.queryByRole('button', { name: 'Upload' })).toBeNull();
+	});
+
+	it.each(['refresh', 'navigation'])('focuses the error Close button when a folder %s removes the drawer', async (path) => {
+		const { DriveError } = await import('$lib/drive/api');
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockResolvedValue({ versionId: 22, headVersionId: 22, conflict: false });
+		render(DriveApp);
+		await fireEvent.click(await screen.findByRole('button', { name: /Roadmap.docx/ }));
+		const restore = await screen.findByRole('button', { name: 'Restore as new version' });
+		h.tree.mockRejectedValueOnce(new DriveError({ status: 403, code: 'BZ140', detail: 'forbidden' }));
+		await fireEvent.click(path === 'refresh' ? restore : screen.getAllByRole('button', { name: /Plans/ })[0]);
+		await vi.waitFor(() => expect(restore).not.toBeInTheDocument());
+		expect(document.activeElement).toHaveAccessibleName('Close');
+		expect(document.activeElement).toHaveAccessibleDescription(/permission/);
 	});
 
 	it('fails closed on 401 session expiry by clearing listing and write abilities', async () => {
