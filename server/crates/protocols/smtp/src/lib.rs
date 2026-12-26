@@ -9,6 +9,7 @@ pub mod mail_auth;
 mod message;
 mod oauth;
 pub mod outbound;
+pub mod receive_connector;
 mod reducer_reply;
 pub mod smime;
 pub mod submission;
