@@ -30,6 +30,7 @@ pub mod metadata_annot_guard;
 pub mod move_batch_guard;
 pub mod multiappend_batch_plan;
 pub mod namespace_acl_guard;
+pub mod namespace_prefix_cap_guard;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_modseq_fence;
