@@ -50,6 +50,19 @@ function validHash(sha256: string): boolean {
 	return typeof sha256 === "string" && sha256.length === 64 && /^[0-9a-f]{64}$/.test(sha256);
 }
 
+function liveSignal(signal: AbortSignal): boolean {
+	try {
+		// The native getter checks internal state even if a forged signal shadows aborted.
+		return (
+			!types.isProxy(signal) &&
+			signal instanceof AbortSignal &&
+			Reflect.get(AbortSignal.prototype, "aborted", signal) === false
+		);
+	} catch {
+		return false;
+	}
+}
+
 function digest(bytes: Uint8Array): string {
 	return createHash("sha256").update(bytes).digest("hex");
 }
@@ -130,8 +143,7 @@ export function createOfflineAttachmentCacheGuard(
 			!validId(accountId) ||
 			!Number.isSafeInteger(Number(accountId)) ||
 			!validId(mailboxId) ||
-			!(signal instanceof AbortSignal) ||
-			signal.aborted
+			!liveSignal(signal)
 		) {
 			return null;
 		}
@@ -139,7 +151,7 @@ export function createOfflineAttachmentCacheGuard(
 		if (!account) return null;
 		const { maxFileBytes, maxTotalBytes } = policy;
 		// A late download must stay fenced even after the same account signs back in.
-		const active = () => !signal.aborted && accounts.get(accountId) === account;
+		const active = () => liveSignal(signal) && accounts.get(accountId) === account;
 
 		const put = (...args: [sha256: string, bytes: Uint8Array, mime: string]): boolean => {
 			const [sha256, bytes, mime] = args;

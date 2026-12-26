@@ -144,9 +144,6 @@ async fn authenticated<'a>(
     dispatch: impl AsyncFnOnce(&FolderId, Operation<'_>) -> std::result::Result<String, DispatchError>,
 ) -> Response<Body> {
     let reject = |status| response::empty_response(status, ctx.identity.proto, request_id);
-    if request.headers().contains_key(header::CONTENT_ENCODING) {
-        return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
     if request.method() != Method::POST {
         let mut reply = reject(StatusCode::METHOD_NOT_ALLOWED);
         reply
@@ -154,7 +151,9 @@ async fn authenticated<'a>(
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         return reply;
     }
-    if !soap_content_type(request.headers()) {
+    if request.headers().contains_key(header::CONTENT_ENCODING)
+        || !soap_content_type(request.headers())
+    {
         return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let body = match input::read_body(&mut request, ews_soap::MAX_BODY_BYTES).await {
@@ -619,6 +618,9 @@ mod tests {
         )
         .await;
         assert_eq!(reply.status(), expected);
+        if expected == StatusCode::METHOD_NOT_ALLOWED {
+            assert_eq!(reply.headers()[header::ALLOW], "POST");
+        }
         assert_eq!(reply.headers()[header::CACHE_CONTROL], "no-store");
         assert!(reply
             .into_body()
@@ -643,9 +645,23 @@ mod tests {
             .headers_mut()
             .append(header::CONTENT_TYPE, HeaderValue::from_static("text/xml"));
         refused(request, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
-        let mut request = unreadable();
-        *request.method_mut() = Method::GET;
-        refused(request, StatusCode::METHOD_NOT_ALLOWED).await;
+    }
+
+    #[tokio::test]
+    async fn method_precedes_media_checks_without_reading_the_body() {
+        for (missing_type, encoded) in [(false, false), (true, false), (true, true)] {
+            let mut request = unreadable();
+            *request.method_mut() = Method::GET;
+            if missing_type {
+                request.headers_mut().remove(header::CONTENT_TYPE);
+            }
+            if encoded {
+                request
+                    .headers_mut()
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            refused(request, StatusCode::METHOD_NOT_ALLOWED).await;
+        }
     }
 
     #[tokio::test]
