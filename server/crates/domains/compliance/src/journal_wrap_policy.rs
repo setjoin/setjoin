@@ -226,7 +226,7 @@ fn check_headers(original: &[u8]) -> Result<(), Denial> {
         if line.len() > 998
             || std::str::from_utf8(line)
                 .map_err(|_| invalid)?
-                .contains(forbidden_char)
+                .contains(|c| c != '\t' && forbidden_char(c))
         {
             return Err(invalid);
         }
@@ -547,20 +547,24 @@ mod tests {
     #[test]
     fn rejects_header_and_metadata_controls_without_scanning_the_body() {
         for control in [
-            "\0", "\t", "\r", "\n", "\u{061c}", "\u{200f}", "\u{2028}", "\u{2029}", "\u{202e}",
-            "\u{2066}",
+            "\0", "\t", "\r\n\t", "\r", "\n", "\u{061c}", "\u{200f}", "\u{2028}", "\u{2029}",
+            "\u{202e}", "\u{2066}",
         ] {
             let text = format!("private{control}name");
-            let raw = format!("Subject: {text}\r\n\r\nbody");
+            let raw = format!("Subject: {text}\r\n\r\nbody\0");
             let mut input = envelope();
-            assert!(wrap(
-                POLICY,
-                Message {
-                    original: raw.as_bytes(),
-                    ..message(&input)
-                }
-            )
-            .is_err());
+            let mut msg = message(&input);
+            msg.original = raw.as_bytes();
+            let result = wrap(POLICY, msg);
+            if matches!(control, "\t" | "\r\n\t") {
+                assert!(result.is_ok(), "header whitespace {control:?}");
+            } else {
+                assert_eq!(
+                    result.err(),
+                    Some(Denial::Envelope(JournalError::InvalidHeaders)),
+                    "header control {control:?}"
+                );
+            }
             let files = [Attachment {
                 name: &text,
                 ..FILE
