@@ -7,6 +7,7 @@ pub mod attachment_filename_guard;
 mod bytes;
 mod date;
 pub mod header_folding_abuse_guard;
+pub mod inline_image_svg_guard;
 pub mod journal_envelope;
 mod media;
 pub mod nested_multipart_depth_guard;
