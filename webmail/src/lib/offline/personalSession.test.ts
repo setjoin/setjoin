@@ -8,7 +8,7 @@ import {
 	acceptsPersonalDiscovery, allowsDelegatedMail, beginPersonalOperation, captureMailLogin, captureMailRequest,
 	controlLogin, endMailLogin, mailAuthorityRevision, mailLoginGeneration, onlineMailPrimary, pairedDiscovery, personalLease,
 	publishMailPolicy, registerPersonalMailbox, rotateMailCredentials, setMailLock,
-	readPersonalIssues, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
+	readPersonalIssues, reminderSessionKey, resolvePersonalIssue, setPersonalIssueView, updateMailIdentity, verifyPersonalLease
 } from './personalSession';
 
 const origin = 'https://mail.example.test';
@@ -534,12 +534,28 @@ describe('personal mailbox admission', () => {
 	});
 });
 
-it('preserves the last login generation across a module reload', async () => {
-	endMailLogin();
-	const last = get(mailLoginGeneration);
+it('keeps seen reminders through a same-user reload and removes them on logout', async () => {
+	const key = 'setjoin.reminders.seen.19';
+	const seen = JSON.stringify(['42:2030-02-03T10:30:00Z']);
+	expect(reminderSessionKey()).toBe(key);
+	sessionStorage.setItem(key, seen);
+
 	vi.resetModules();
 	const reloaded = await import('./personalSession');
-	expect(get(reloaded.mailLoginGeneration)).toBe(last);
+	expect(reloaded.reminderSessionKey()).toBeNull();
 	reloaded.endMailLogin();
-	expect(get(reloaded.mailLoginGeneration)).toBe(last + 1);
+	reloaded.updateMailIdentity(member, true, false);
+	expect(reloaded.reminderSessionKey()).toBe(key);
+	expect(sessionStorage.getItem(key)).toBe(seen);
+
+	reloaded.endMailLogin();
+	expect(sessionStorage.getItem(key)).toBeNull();
+});
+
+it('clears the previous user’s reminder keys on an account switch', () => {
+	const previous = reminderSessionKey()!;
+	sessionStorage.setItem(previous, '["42:2030-02-03T10:30:00Z"]');
+	updateMailIdentity({ ...member, userId: 20, email: 'other@example.test' }, true, false);
+	expect(sessionStorage.getItem(previous)).toBeNull();
+	expect(reminderSessionKey()).toBe('setjoin.reminders.seen.20');
 });

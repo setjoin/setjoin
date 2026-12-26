@@ -11,7 +11,7 @@ import { parsePreviewProjection } from './e5AdminPreview';
 import { MAIL_SCHEMA_VERSION } from './migrations';
 import { metadataHostCurrent, metadataOnlyHost } from './metadataBridge';
 
-import { rotateLoginActivity, savedLoginGeneration } from './mailLogin';
+import { rotateLoginActivity } from './mailLogin';
 export { mailLoginGeneration, mailLoginSignal } from './mailLogin';
 
 const MAIL = 'urn:ietf:params:jmap:mail';
@@ -49,7 +49,7 @@ function loginHistory() {
 }
 let pairing = loginHistory();
 
-let generation = savedLoginGeneration();
+let generation = 0;
 
 let credentials = 0;
 let readGeneration = 0;
@@ -173,7 +173,7 @@ export function revokeMailPolicy(): void {
 // Only opaque reminder IDs and firing instants are persisted in this tab.
 export function reminderSessionKey(): string | null {
 	return principal?.userId && !principal.impersonating
-		? `setjoin.reminders.seen.${principal.userId}.${generation}` : null;
+		? `setjoin.reminders.seen.${principal.userId}` : null;
 }
 
 export function endMailLogin(): void {
