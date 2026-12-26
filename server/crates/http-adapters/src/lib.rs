@@ -43,6 +43,7 @@ pub mod dav_auth;
 pub mod deny;
 pub mod drive;
 pub mod drive_native;
+pub mod eas_handler;
 pub mod exchange;
 pub mod exchange_deletion;
 pub mod f15;
