@@ -34,6 +34,7 @@ pub mod task_dependency_dag;
 pub mod vcard_merge;
 pub mod vtimezone_validator;
 pub mod worker;
+pub mod working_hours_plan;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{CalendarCapability, TxFactory, UserPrincipal};

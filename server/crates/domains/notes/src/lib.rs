@@ -13,6 +13,7 @@ pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
 pub mod capture;
+pub mod conflict_merge_plan;
 pub mod hierarchy_cycle_guard;
 pub mod ink;
 pub mod ink_pdf_export_plan;

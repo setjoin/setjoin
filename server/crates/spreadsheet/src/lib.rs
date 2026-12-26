@@ -109,6 +109,7 @@ pub mod data_validation_eval;
 mod date;
 mod error;
 mod eval;
+pub mod eval_step_budget;
 pub mod exchange;
 mod format;
 mod formula;

@@ -139,6 +139,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bookmark_ref_integrity;
 pub mod branch_merge;
 pub mod captions;
 pub mod comment_threads;

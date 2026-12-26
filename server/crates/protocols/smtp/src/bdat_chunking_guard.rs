@@ -29,6 +29,7 @@ pub enum State {
 pub enum Error {
     Syntax,
     TooLarge,
+    BareCr,
     BareLf,
     BadSequence,
     Truncated,
@@ -117,6 +118,10 @@ impl BdatChunkingGuard {
                 return self.close(Error::TooLarge);
             }
             self.state = if size == 0 {
+                // A zero-length LAST cannot complete a split CRLF.
+                if matches!(self.line, Line::Cr { .. }) {
+                    return self.close(Error::BareCr);
+                }
                 State::Complete
             } else {
                 State::Reading {
@@ -151,6 +156,9 @@ impl BdatChunkingGuard {
         };
         if let Err(error) = self.check_lines(payload) {
             return self.close(error);
+        }
+        if last && left == 0 && matches!(self.line, Line::Cr { .. }) {
+            return self.close(Error::BareCr);
         }
         *input = tail;
         self.received = total;
@@ -187,6 +195,7 @@ impl BdatChunkingGuard {
                 (Line::BinaryBody, _) => break,
                 (Line::Cr { empty: true }, b'\n') if self.binary_mime => Line::BinaryBody,
                 (Line::Cr { .. }, b'\n') => Line::Start,
+                (Line::Cr { .. }, _) => return Err(Error::BareCr),
                 (_, b'\n') => return Err(Error::BareLf),
                 (line, b'\r') => Line::Cr {
                     empty: matches!(line, Line::Start),
@@ -383,6 +392,50 @@ mod tests {
         let mut guard = BdatChunkingGuard::new(None, false);
         guard.command(b"BDAT 1 LAST\r\n").unwrap();
         assert_eq!(guard.consume(&mut b"".as_slice()), Err(Error::Truncated));
+    }
+
+    #[test]
+    fn bare_cr_closes_before_completion_even_across_chunk_boundaries() -> Result<(), Error> {
+        for binary in [false, true] {
+            for payload in [b"x\ry".as_slice(), b"\r\r\n", b"ab\r"] {
+                let mut guard = BdatChunkingGuard::new(None, binary);
+                guard.command(b"BDAT 3 LAST\r\n")?;
+                let mut input = payload;
+                assert_eq!(guard.consume(&mut input), Err(Error::BareCr));
+                assert_eq!(input, payload);
+                assert_eq!(guard.received(), 0);
+                assert_eq!(guard.state(), State::Closed);
+            }
+            for size in [0, 1] {
+                let mut guard = BdatChunkingGuard::new(None, binary);
+                guard.command(b"BDAT 2\r\n")?;
+                guard.consume(&mut b"x\r".as_slice())?;
+                if size == 0 {
+                    assert_eq!(guard.command(b"BDAT 0 LAST\r\n"), Err(Error::BareCr));
+                } else {
+                    guard.command(b"BDAT 1 LAST\r\n")?;
+                    assert_eq!(guard.consume(&mut b"y".as_slice()), Err(Error::BareCr));
+                }
+                assert_eq!(guard.state(), State::Closed);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_binary_body_can_contain_or_end_in_bare_cr() -> Result<(), Error> {
+        for binary in [false, true] {
+            let mut guard = BdatChunkingGuard::new(None, binary);
+            guard.command(b"BDAT 5 LAST\r\n")?;
+            let mut input = b"\r\n\rx\r".as_slice();
+            if binary {
+                assert_eq!(guard.consume(&mut input)?, b"\r\n\rx\r");
+                assert_eq!(guard.state(), State::Complete);
+            } else {
+                assert_eq!(guard.consume(&mut input), Err(Error::BareCr));
+            }
+        }
+        Ok(())
     }
 
     #[test]

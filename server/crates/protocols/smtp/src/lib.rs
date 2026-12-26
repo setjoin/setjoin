@@ -3,6 +3,7 @@
 mod admission;
 pub mod bdat_chunking_guard;
 mod delivery;
+pub mod dmarc_alignment_eval;
 mod envelope;
 pub mod dsn_delivery_status;
 pub mod dsn_generator;

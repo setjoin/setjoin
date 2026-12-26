@@ -4,6 +4,7 @@
 pub mod channel_federation_policy;
 pub mod channels;
 pub mod chat_lifecycle_facade;
+pub mod guest_invite_fence;
 pub mod members;
 pub mod message_edit_ledger;
 pub mod offline_sync;
