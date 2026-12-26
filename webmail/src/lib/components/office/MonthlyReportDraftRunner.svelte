@@ -123,6 +123,7 @@
 				: 'Generation was interrupted. A draft may already exist.');
 		}
 
+		if (current.phase === 'uncertain' || current.phase === 'conflict') current.expanded = true;
 		await tick();
 		if (run !== current || document.activeElement !== announcement) return;
 		if (canGenerate) generate?.focus();
@@ -248,7 +249,7 @@
 		width: var(--space-2);
 		height: var(--space-2);
 		border-radius: var(--radius-full);
-		background: currentColor;
+		background: currentcolor;
 	}
 	[aria-current], [role="status"] { color: var(--text-primary); font-weight: var(--weight-medium); }
 	[aria-current]::before { background: var(--accent); }
