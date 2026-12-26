@@ -30,6 +30,9 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+#[path = "functions_x06.rs"]
+pub(crate) mod functions_x06;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -479,7 +482,7 @@ impl<'a> Parser<'a> {
         match character {
             '(' => {
                 self.pos += 1;
-                let inner = self.parse_comparison()?;
+                let inner = functions_x06::parenthesized(self)?;
                 self.skip_whitespace();
                 if self.peek() != Some(')') {
                     return Err("missing closing parenthesis".to_owned());
@@ -673,7 +676,7 @@ impl<'a> Parser<'a> {
                 _ => return Err("expected ',' or ')' in function call".to_owned()),
             }
         }
-        Ok(Expr::Call { name, args })
+        Ok(functions_x06::bind_call(name, args))
     }
 
     fn parse_reference_or_name(&mut self, run_end: usize) -> std::result::Result<Expr, String> {
@@ -1091,6 +1094,7 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// Shared evaluation work budget. A single cell evaluation gets its own
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
+    dynamic_reads: Vec<(usize, CellAddr)>,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1109,6 +1113,7 @@ impl EvalBudget {
 
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
+            dynamic_reads: Vec::new(),
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -1298,7 +1303,7 @@ fn evaluate_expr(
     if ctx.truncated {
         return Value::error(ERR_VALUE);
     }
-    if depth > MAX_FORMULA_DEPTH {
+    if depth > MAX_FORMULA_DEPTH || functions_x06::dynamic_depth_exceeded(ctx.budget, depth) {
         ctx.truncated = true;
         ctx.budget.mark_truncated();
         return Value::error(ERR_VALUE);
@@ -1655,7 +1660,7 @@ fn evaluate_reference(
         let Some(address) = CellAddr::new(row_start, column_start).ok() else {
             return Value::error(ERR_REF);
         };
-        let value = read_cell_value(workbook, overlay, target_sheet, address);
+        let value = functions_x06::read(ctx, target_sheet, address);
         let cost = value_work_units(&value);
         if !ctx.charge(cost) {
             return Value::error(ERR_VALUE);
@@ -1704,7 +1709,7 @@ fn evaluate_reference(
                 if !ctx.charge_range_elements(1) {
                     return Value::error(ERR_VALUE);
                 }
-                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let value = functions_x06::read(ctx, target_sheet, address);
                 let cost = value_work_units(&value);
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
@@ -1725,7 +1730,7 @@ fn evaluate_reference(
                 if !ctx.charge_range_elements(1) {
                     return Value::error(ERR_VALUE);
                 }
-                let value = read_cell_value(workbook, overlay, target_sheet, address);
+                let value = functions_x06::read(ctx, target_sheet, address);
                 let cost = value_work_units(&value);
                 if !ctx.charge(cost) {
                     return Value::error(ERR_VALUE);
@@ -1835,7 +1840,7 @@ fn materialize_origin_dense(
                 values.push(Value::error(ERR_REF));
                 continue;
             };
-            let cell_val = read_cell_value(ctx.workbook, ctx.overlay, origin.sheet, address);
+            let cell_val = functions_x06::read(ctx, origin.sheet, address);
             if contains_cycle_error(&cell_val) {
                 return Err(Value::error(ERR_CYCLE));
             }
@@ -2217,6 +2222,9 @@ fn evaluate_call(
         return Value::error(ERR_VALUE);
     }
     let upper = name.to_ascii_uppercase();
+    if let Some(value) = functions_x06::evaluate(&upper, args, sheet_index, ctx, depth) {
+        return value;
+    }
     match upper.as_str() {
         "IF" => {
             if args.len() != 2 && args.len() != 3 {

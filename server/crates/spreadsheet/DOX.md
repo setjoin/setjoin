@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X06)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -338,9 +338,8 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. A multi-cell range in scalar context is `#VALUE!`. C04 handles array
+results and explicit implicit intersection. Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -379,9 +378,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See also [X06 lookup and reference functions](#lookup-and-reference-functions-x06-1164).
+Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -467,11 +465,12 @@ cannot fit after a grid edit the engine falls back to a full recalculation.
 `recalculate_incremental` propagates seeds forward through formula dependents
 and evaluates only the dirty closure in Kahn topological order; clean formula
 cells keep their previously computed results. Evaluation reads formula-cell
-values only from the run overlay: dirty results are inserted as they are
+values from the run overlay. Dirty results are inserted as they are
 computed and, only for a workbook with `has_calculated` set, clean non-dirty
 formula caches from the prior valid calculation are pre-seeded explicitly.
-`read_cell_value` never falls back to `Cell.cached`, so a missing overlay entry
-fails closed as `#VALUE!` instead of reading an imported `<v>`. A workbook that
+`read_cell_value` never falls back to `Cell.cached`. A missing formula entry
+fails closed as `#VALUE!` unless X06 can evaluate a dynamic target directly
+under the caller's budget. A workbook that
 has not yet been calculated (including every workbook opened from XLSX) treats
 every formula as dirty on the first run, so stale file caches can never satisfy
 a dependency. `recalculate` always marks every formula cell dirty. Nodes that
@@ -956,6 +955,63 @@ from `server/` for the synthetic departmental ledger, edit and reopen cases,
 forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
 same operations remains pending in an authorized isolated environment.
 
+## Lookup and reference functions (X06, #1164)
+
+`src/functions_x06.rs` owns the following synthetic worksheet profile.
+`tests/x06_lookup.rs` compares exact types, numbers, text, error literals and
+spill coordinates on fresh calculation, altered XLSX formula caches, source
+edits, incremental and full calculation, and save/reopen. The numeric samples
+use exactly representable integers. Run `cargo test --locked --offline -p
+setjoin-spreadsheet --test x06_lookup` from `server/`. Windows Excel LTSC
+2024 comparison remains pending.
+
+| Function | Result and boundary |
+| --- | --- |
+| GETPIVOTDATA | C06 measure or aggregate error at the visible grid intersection. Missing, ambiguous or stale data gives `#REF!`. |
+| HLOOKUP | First row keys, one-based result row. An excessive row gives `#REF!`. |
+| VLOOKUP | First column keys, one-based result column. A nonpositive column gives `#VALUE!`. |
+| LOOKUP | Approximate vector or last row/column result. Incompatible vectors give `#N/A`. |
+| MATCH | One-based position, exact or sorted ascending/descending approximation. A miss gives `#N/A`. |
+| XMATCH | One-based position. Invalid search modes give `#VALUE!`. |
+| XLOOKUP | Selected value, row or column. Only a miss selects the optional fallback. |
+| ADDRESS | A1 or R1C1 text with four anchor styles and sheet quoting. Invalid coordinates give `#VALUE!`. |
+| AREAS | Reference count for a single reference or parenthesized union of up to 255 areas. |
+| ROW | First row of a reference or caller row. |
+| COLUMN | First column of a reference or caller column. |
+| ROWS | Height of a reference or rectangular array, including whole columns. |
+| COLUMNS | Width of a reference or rectangular array, including whole rows. |
+| CHOOSE | Selected argument only. Index outside the candidates gives `#VALUE!`. |
+| FORMULATEXT | Stored top-left formula prefixed by `=`. Other cells give `#N/A`. |
+| HYPERLINK | Display value only for HTTP(S), mailto or local fragment targets. Other schemes give `#VALUE!`. No execution, network request or link relationship. |
+| INDEX | One-based element or area. Zero preserves an axis. Out-of-range coordinates give `#REF!`. |
+| INDIRECT | Single internal A1 reference, direct reference name or absolute/relative R1C1 cell rectangle. Invalid or external text gives `#REF!`. |
+| OFFSET | Shifted reference. Nonpositive dimensions give `#VALUE!` and grid overflow gives `#REF!`. |
+
+The evaluator keeps worksheet bounds and probes individual cells, preserving
+blank positions without expanding whole rows or columns. Classic sorted
+lookups select the last matching duplicate. Exact searches respect scan
+direction. XLOOKUP and XMATCH support exact, next smaller, next larger and
+wildcard modes (`*`, `?`, `~` escape). Binary searches require sorted keys
+in the requested direction and can return any equal probe. Wildcard retries
+and cell reads consume the C02 budget. C04 controls returned arrays.
+
+The `lib.rs` recalculation entry point seeds OFFSET, INDIRECT and GETPIVOTDATA
+on incremental runs, including after pivot refresh. Dynamic defined names
+require full calculation. Literal A1 targets enter the graph during parsing.
+Computed addresses may read formulas absent from the overlay by evaluating
+their stored expressions under the same budget, with at most eight active
+cells and a 32-level X06 expression bound. Dynamic cycles give `#VALUE!`.
+Only graph-visible cycles appear in `cycle_cells`. Computed addresses do
+not create C04 spill edges, so use explicit references for ordering reads
+of newly generated spill children.
+
+Refresh the pivot and then recalculate its consumers. GETPIVOTDATA locates
+the report by its worksheet rectangle and reads only `current().grid`.
+Measure names and C06 aggregate captions are accepted. Field/item pairs
+select row and column prefixes in any order. Page filters already constrain
+the grid. Unsupported selectors and missing intersections give `#REF!`.
+Imported previews and previous revisions are never lookup inputs.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -967,12 +1023,9 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 and X06 specify the supported array and reference behavior. Locale/date
+  formatting parity, Excel's General-format text rendering for numbers and
+  complex-currency/accounting rounding remain unverified. Static circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
