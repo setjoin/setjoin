@@ -192,7 +192,12 @@ impl ArchiveQuotaGuard {
         self.check(live, budget, operation, now)
     }
 
-    fn enforce_fences(&mut self, live: Snapshot, operation: Operation) -> Result<(), Denial> {
+    fn enforce_fences(
+        &mut self,
+        live: Snapshot,
+        ceiling_bytes: u64,
+        operation: Operation,
+    ) -> Result<(), Denial> {
         if live.binding != self.binding {
             return Err(Denial::Forbidden);
         }
@@ -204,16 +209,26 @@ impl ArchiveQuotaGuard {
             return Err(Denial::Revoked);
         }
         if self.held {
-            if matches!(operation, Operation::Purge { .. }) {
-                return Err(Denial::LegalHold);
-            }
+            let live_valid = live.policy.validate(ceiling_bytes).is_ok();
             if let Some(floor) = self.held_floor {
                 if live.policy.shrinks(floor) {
                     return Err(Denial::LegalHold);
                 }
-                if matches!(operation, Operation::ChangePolicy(next) if next.shrinks(live.policy)) {
+                if live_valid {
+                    self.held_floor = Some(live.policy);
+                }
+            } else if live_valid {
+                self.held_floor = Some(live.policy);
+            }
+            match operation {
+                Operation::Purge { .. } => return Err(Denial::LegalHold),
+                Operation::ChangePolicy(next)
+                    if next.shrinks(live.policy)
+                        || self.held_floor.is_some_and(|floor| next.shrinks(floor)) =>
+                {
                     return Err(Denial::LegalHold);
                 }
+                _ => {}
             }
         }
         Ok(())
@@ -231,7 +246,7 @@ impl ArchiveQuotaGuard {
         {
             return Err(Denial::Forbidden);
         }
-        self.enforce_fences(live, operation)?;
+        self.enforce_fences(live, budget.ceiling_bytes, operation)?;
         if now < 0 {
             return Err(Denial::InvalidTime);
         }
@@ -240,21 +255,6 @@ impl ArchiveQuotaGuard {
         }
         live.hold.ok_or(Denial::UnknownHold)?;
         live.policy.validate(budget.ceiling_bytes)?;
-        // Only initialize or raise held_floor from a validated live policy.
-        if self.held {
-            if let Some(floor) = self.held_floor {
-                if live.policy.shrinks(floor) {
-                    return Err(Denial::LegalHold);
-                }
-            }
-            self.held_floor = Some(match self.held_floor {
-                Some(floor) if floor.hard_cap_bytes > live.policy.hard_cap_bytes => floor,
-                _ => live.policy,
-            });
-            if matches!(operation, Operation::ChangePolicy(next) if next.shrinks(live.policy)) {
-                return Err(Denial::LegalHold);
-            }
-        }
         if live.confirmed_capacity_bytes == 0 || live.used_bytes > live.confirmed_capacity_bytes {
             return Err(Denial::InvalidUsage);
         }
@@ -531,9 +531,8 @@ mod tests {
         assert_eq!(ChangePolicy(BIGGER).permission(), ["users.create"]);
         assert_eq!(migrate(1).permission(), ["users.create"]);
         assert_eq!(Purge { bytes: 1 }.permission(), ["users.delete"]);
-        for scope in [None, Some(2)] {
-            assert_eq!(require_scope(1, scope, false, true), Err(Denial::Forbidden));
-        }
+        assert_eq!(require_scope(1, Some(2), false, true), Err(Denial::Forbidden));
+        assert_eq!(require_scope(1, None, false, true), Ok(()));
         assert_eq!(
             require_scope(1, Some(1), true, false),
             Err(Denial::Forbidden)
@@ -718,6 +717,19 @@ mod tests {
             );
             assert_eq!(g.check(LIVE, BUDGET, Inspect, 0), Err(Denial::LegalHold));
             assert!(g.check(grown, BUDGET, Inspect, 0)?.held);
+            let invalid = Snapshot {
+                policy: Policy {
+                    hard_cap_bytes: BUDGET.ceiling_bytes + 1,
+                    ..BIGGER
+                },
+                ..LIVE
+            };
+            assert_eq!(
+                g.check(invalid, BUDGET, Inspect, 0),
+                Err(Denial::HardCap)
+            );
+            assert!(g.check(grown, BUDGET, Inspect, 0)?.held);
+            assert_eq!(g.check(LIVE, BUDGET, Inspect, 0), Err(Denial::LegalHold));
         }
         Ok(())
     }

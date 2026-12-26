@@ -101,7 +101,12 @@ fn require_direct_user(
     impersonator: Option<ActorId>,
     agent_grant: Option<&str>,
 ) -> Result<(), Error> {
-    if user.1 == Generation(0) || user != admin || guest || impersonator.is_some() || agent_grant.is_some() {
+    if user.1 == Generation(0)
+        || user != admin
+        || guest
+        || impersonator.is_some()
+        || agent_grant.is_some()
+    {
         return Err(Error::Forbidden);
     }
     Ok(())
