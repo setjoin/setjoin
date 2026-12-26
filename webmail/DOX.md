@@ -2105,6 +2105,17 @@ Protecting the account uses an independent session preview. A failed or pending 
 
 Use `settings.possession.test.ts` and `security/mfa-reauth.test.ts` for method eligibility and stale proofs. Keep `security/page.test.ts` for transport errors and cancellation, `security/security.test.ts` for history and confirmation states, and `security/security.workflows.test.ts` for independent retries, receipts and dialog descriptions. Test sign-in and recovery help with synthetic responses. Do not collect account data or include verification material in evidence.
 
+#### Webmail 15 acceptance (#905)
+
+The [pure TypeScript contract](src/lib/acceptance/webmail15RulesTemplates.ts)
+and [synthetic tests](src/lib/acceptance/webmail15RulesTemplates.test.ts)
+are Stage 0 and default OFF. They cover guarded quick step and template edits,
+ordered rule previews and recovery, signature defaults and welcome email
+selections, receipts and layout observations. They perform no writes, rule
+execution or mail delivery. Live server checks, UI and accessibility review,
+and browser E2E verification including German layouts at 320, 390 and 768 px
+remain pending.
+
 #### Personal rule preview
 
 `RulePreview.svelte` debounces complete action settings by 250 ms while
