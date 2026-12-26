@@ -256,9 +256,11 @@ describe('DLP rule priority', () => {
 		expect(style('.dlp-dot', forced)?.border).toMatch(/^1px solid CanvasText$/i);
 		for (const state of ['', ':hover', ':active']) {
 			const selector = `.dlp-priority :global(button.sj-btn[aria-disabled="true"]${state})`;
+			if (!state) expect(style(selector)).toMatchObject({ cursor: 'wait', opacity: '' });
 			expect(style(selector, normal)).toMatchObject({
-				background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)'
+				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
 			});
+			expect(style(selector, forced)?.opacity).toBe('');
 			expect(style(selector, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(selector, forced)?.borderColor).toMatch(/^GrayText$/i);
 		}

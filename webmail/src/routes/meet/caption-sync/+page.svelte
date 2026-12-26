@@ -14,7 +14,6 @@
 		discoveryRevision, effectiveCaps, isGuestSession, jmapSession, sessionResolved
 	} from '$lib/stores/session';
 
-	const id = $props.id();
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const apps = $derived($jmapSession?.effectiveCapabilities?.apps);
 	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
@@ -50,7 +49,7 @@
 		<bdi dir="auto">{t('shell.page.meet_caption_sync').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f]/gu, '')}</bdi>
 	</h1>
 	<p role="status" aria-atomic="true">{#if view === 'checking'}{t('shell.checking_access')}{/if}</p>
-	<p id="{id}-denied" role="alert" aria-atomic="true">{#if view === 'denied'}{t('shell.page_access_denied')}{/if}</p>
+	<p role="alert" aria-atomic="true">{#if view === 'denied'}{t('shell.page_access_denied')}{/if}</p>
 	<div bind:this={content} aria-busy={view === 'checking'}>
 		{#key view}
 			{#if view === 'checking'}
