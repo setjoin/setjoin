@@ -82,6 +82,7 @@
 #![forbid(unsafe_code)]
 
 mod archive;
+pub mod courseware;
 mod document;
 pub mod master_layout;
 mod master_package;

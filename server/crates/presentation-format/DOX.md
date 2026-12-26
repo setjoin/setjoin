@@ -19,7 +19,8 @@ timeline, the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
 compositing model (`src/transition_render.rs`), and the D07 (#1142) pattern
-catalog and mask compositor are implemented and tested
+catalog and mask compositor, and the D17 (#1147) offline courseware export
+module are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -405,6 +406,60 @@ Synthetic coverage in `src/tests/transition_patterns.rs` checks variant identity
 scaling, opacity, timing edits and preview/playback after reopening. The texture
 masks are procedural approximations. Frame-by-frame visual and timing comparison
 against PowerPoint LTSC 2024 in an isolated environment remains pending.
+
+## Offline courseware (#1147, D17)
+
+`courseware::Courseware::new(original_bytes, &deck)` borrows the original
+package and its caller-supplied `SlideshowDeck` projection. Use
+`SlideshowDeck::from_snapshot` and supply any presenter notes separately.
+The caller owns the correspondence between the projection and package.
+The PPTX admission rules for embedded media and notes parts are unchanged.
+
+- The host owns device permission, capture and storage. Both
+  `start_recording` and `attach_recording` require an explicit
+  `RecordingPermission::Granted`. Missing, denied and revoked decisions return
+  `RecordingError::Refused` before any change. Only one visible slide can have
+  an active session. A failed replacement preserves both session and old take.
+  Cancel explicitly to discard the session. Successful attachment stores
+  audio SHA-256, length and caller-supplied duration. No audio is retained or
+  decoded. Offline export needs no device access and refuses active sessions.
+- Supply one `Rehearsal` per visible slide, keyed by stable ID. Deck order
+  determines the cumulative timeline. Cues use slide-local milliseconds.
+  `CaptionFormat` reads UTF-8 WebVTT and sequential SRT with optional BOM,
+  LF or CRLF, and writes canonical LF. WebVTT accepts short timestamps and
+  discards cue identifiers. The subset has plain text and no cue settings,
+  style, region or comment blocks. Empty, reversed, overlapping and unordered
+  cues fail. Adjacent cues are valid. Export checks language tag syntax,
+  cue end against audio or rehearsal duration, and a maximum of 20 Unicode
+  scalar values per second excluding LF. Narration requires closed captions.
+  Additional subtitle tracks can carry translations.
+- `export` returns a complete `ExportBundle` or only structured `ExportChecks`.
+  Narration, captions, rehearsal, video manifest, handouts and PDF each report
+  readiness with counts, failure with a typed issue, or an unrun check.
+  The plan includes the original SHA-256. The UTF-8 storyboard lists scene
+  start and duration, audio references, and byte-length-prefixed page and cue
+  text. Handouts include rehearsal times and transcripts. The PDF bundle
+  contains UTF-8 page sources, transcripts and an ordered manifest with
+  slide IDs, byte lengths and SHA-256 digests. Rendering PDF files or encoding
+  playable video requires a downstream implementation.
+- `ExportOptions::include_speaker_notes` defaults to false. Hidden slides
+  are always excluded. Before release, literal scans check each excluded
+  nonblank trimmed note line against the source hash, generated manifests,
+  handouts and every PDF page. A collision, even in public content or generated
+  metadata, fails closed. No original package bytes enter an artifact.
+- Limits are 32 MiB source, 256 slides, one hour per slide and 24 hours total.
+  Each recording is at most 32 MiB. Referenced audio requires an explicit
+  aggregate byte budget capped at 256 MiB. Allow up to eight tracks per slide,
+  1,024 cues per track, 8,192 cues total, 4 KiB per cue and 256 KiB per caption
+  file. Slide text and notes share 1 MiB and 8,192 line entries. Cue text has
+  a separate 1 MiB budget. Each artifact is limited to 2 MiB. The scan budget
+  is 512 MiB summed over excluded strings and output bytes.
+
+`tests/d17_courseware.rs` exercises synthetic permissions, timings, captions,
+output contents, redaction and atomic failures. `src/proptest_test.rs` checks
+caption round trips and original package preservation on synthetic PPTX
+exports. Native PowerPoint LTSC 2024 parity, capture hardware, online
+captioning, rendered PDF comparison and video playback remain **unverified**.
 
 ## Verification
 
