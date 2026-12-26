@@ -110,6 +110,11 @@ describe('Breakout room snapshots', () => {
 		expect(focus('forced-colors: none')?.style.boxShadow).toBe('var(--focus-ring)');
 		expect(focus('forced-colors: active')?.style.outline).toMatch(/2px solid Highlight/i);
 		expect(focus('forced-colors: active')?.style.boxShadow).toBe('none');
+		const forced = rules('forced-colors: active');
+		const divider = forced.find(rule => rule.selectorText === 'li')?.style;
+		expect(divider?.getPropertyValue('border-block-start-color')).toMatch(/^ButtonBorder$/i);
+		expect(divider?.getPropertyValue('border')).toBe('');
+		expect(forced.find(rule => rule.selectorText.includes('::before'))?.style.border).toMatch(/^1px solid CanvasText$/i);
 	});
 });
 
@@ -137,6 +142,22 @@ describe('Host countdown', () => {
 		await rerender({ session: { ...running, remainingSeconds: 14400 } });
 		expect(screen.getByRole('timer', { name: 'Time remaining' })).toHaveTextContent('04:00:00');
 		expect(screen.getByRole('heading')).toHaveFocus();
+	});
+
+	it('resets the countdown and deadline on a fresh snapshot with identical seconds', async () => {
+		vi.useFakeTimers();
+		const session = { ...running, remainingSeconds: 3 };
+		const { rerender, onBroadcast } = setup(session);
+		const timer = screen.getByRole('timer');
+		await enter(message(), 'Still running');
+		await vi.advanceTimersByTimeAsync(2000);
+		expect(timer).toHaveTextContent('00:01');
+		await rerender({ session: { ...session } });
+		expect(timer).toHaveTextContent('00:03');
+		await vi.advanceTimersByTimeAsync(1000);
+		expect(timer).toHaveTextContent('00:02');
+		await fireEvent.click(button('Broadcast'));
+		expect(onBroadcast).toHaveBeenCalledExactlyOnceWith('Still running');
 	});
 
 	it('ticks locally, resyncs from the parent and never closes rooms on expiry', async () => {
