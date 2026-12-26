@@ -7,6 +7,7 @@
 //! `encoding/json` field order, HTML-escaped, with the trailing newline of Go's
 //! `Encoder`.
 #![forbid(unsafe_code)]
+pub mod cutover_receipt;
 pub mod exchange;
 pub mod exchange_artifact;
 pub mod import_export;
