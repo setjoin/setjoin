@@ -5,6 +5,7 @@
 mod addr;
 mod bytes;
 mod date;
+pub mod journal_envelope;
 mod media;
 pub mod office;
 mod rewrite;
