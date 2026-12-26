@@ -148,8 +148,10 @@ mod error;
 pub mod exchange;
 pub mod export_pdf;
 pub mod flow;
+pub mod footnote_integrity_guard;
 pub mod footnote_ref_integrity;
 pub mod header_footer_sections;
+pub mod macro_activex_guard;
 pub mod mail_merge;
 pub mod mail_merge_eval;
 pub mod mail_merge_sanitizer;
@@ -170,6 +172,7 @@ pub mod three_way_merge;
 pub mod toc;
 pub mod toc_footnote_plan;
 pub mod tracked_changes;
+pub mod tracked_changes_guard;
 mod wordml;
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::dsn_delivery_status::{Action, RecipientStatus};
+use std::fmt;
 
 const MAX_LOCAL: usize = 64;
 const MAX_ADDRESS: usize = 254;
@@ -23,10 +24,16 @@ pub enum Error {
 }
 
 /// Untrusted recipient decoded from RCPT TO. Preserve local-part case.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct VerpRecipient<'a> {
     pub local: &'a str,
     pub domain: &'a str,
+}
+
+impl fmt::Debug for VerpRecipient<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerpRecipient").finish_non_exhaustive()
+    }
 }
 
 impl VerpRecipient<'_> {
@@ -60,15 +67,15 @@ pub fn parse_verp<'a>(
     if !matches!(mail_from, "" | "<>") {
         return Err(Error::NonNullSender);
     }
+    if !valid_domain(bounce_domain) {
+        return Err(Error::InvalidDomain);
+    }
     if rcpt_to.len() > MAX_ADDRESS {
         return Err(Error::TooLong);
     }
     let (path, domain) = rcpt_to.split_once('@').ok_or(Error::InvalidVerp)?;
     if path.len() > MAX_LOCAL {
         return Err(Error::TooLong);
-    }
-    if !valid_domain(bounce_domain) {
-        return Err(Error::InvalidDomain);
     }
     if !domain.eq_ignore_ascii_case(bounce_domain) {
         return Err(Error::WrongDomain);
@@ -144,11 +151,20 @@ pub enum Evidence<'a> {
     Authenticated { original_recipient: &'a str },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Decision<'a> {
     pub class: BounceClass,
     /// Only the locally recorded address can be recommended for suppression.
     pub suppress: Option<&'a str>,
+}
+
+impl fmt::Debug for Decision<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Decision")
+            .field("class", &self.class)
+            .field("suppress", &self.suppress.is_some())
+            .finish()
+    }
 }
 
 /// Evaluate one unambiguous recipient block. Reject mismatches even on
@@ -237,6 +253,28 @@ mod tests {
         ] {
             let address = format!("bounce+a=b@{domain}");
             assert_eq!(parse_verp("", &address, domain), Err(Error::InvalidDomain));
+        }
+    }
+
+    #[test]
+    fn debug_omits_both_decoded_and_recorded_addresses() {
+        let recipient = parse_verp("", RCPT, DOMAIN).unwrap();
+        let block = report(Action::Failed, "5.1.1");
+        let decision = classify_bounce("", RCPT, DOMAIN, &block, VERIFIED).unwrap();
+        assert_eq!(decision.suppress, Some(ORIGINAL));
+        for output in [format!("{recipient:?}"), format!("{decision:#?}")] {
+            assert!(!output.contains(recipient.local));
+            assert!(!output.to_ascii_lowercase().contains("example.test"));
+        }
+    }
+
+    #[test]
+    fn invalid_configuration_precedes_recipient_errors() {
+        for address in ["no-domain", &"x".repeat(MAX_ADDRESS + 1)] {
+            assert_eq!(
+                parse_verp("", address, "bad..domain"),
+                Err(Error::InvalidDomain)
+            );
         }
     }
 

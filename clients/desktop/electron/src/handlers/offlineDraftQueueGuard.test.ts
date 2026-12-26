@@ -63,7 +63,16 @@ describe("offline draft admission", () => {
 		]) {
 			expect(() => session.enqueue(...args)).toThrow(/Invalid/);
 		}
-		for (const id of ["", " d1", "a/b", "a\u202eb", "é".repeat(129), { accountId: "42" }]) {
+		for (const id of [
+			"",
+			" d1",
+			"a/b",
+			"a\u2028b",
+			"a\u2029b",
+			"a\u202eb",
+			"é".repeat(129),
+			{ accountId: "42" },
+		]) {
 			expect(() => session.enqueue(id, 1, key(1), to, "a")).toThrow(/Invalid/);
 		}
 		for (const id of [null, "", "uuid", `${key(1)}\n`, "00000000-0000-0000-0000-000000000000"]) {

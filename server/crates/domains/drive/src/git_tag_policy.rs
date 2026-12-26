@@ -162,6 +162,7 @@ impl TagPolicy<'_> {
         record_audit: impl FnOnce(OverrideAudit) -> bool,
     ) -> Result<Change, TagError> {
         if !matches!(self.authority.scope, ResourceScope::Drive(_))
+            || self.authority.generation.0 == 0
             || !matches!(self.access, Access::Writer | Access::Admin)
         {
             return Err(TagError::Denied);
@@ -570,6 +571,24 @@ mod tests {
         p.authority.scope = ResourceScope::User(p.authority.actor);
         assert_eq!(
             p.evaluate(&delete, None, Some(&approval(None)), no_audit),
+            Err(Denied)
+        );
+    }
+
+    #[test]
+    fn zero_generation_is_denied_even_with_matching_admin_approval() {
+        let mut p = policy();
+        p.authority.generation = Generation(0);
+        let mut sign_off = approval(None);
+        sign_off.admin = p.authority;
+        let old = OLD.to_string();
+        let delete = RefUpdate {
+            name: NAME,
+            old: Some(&old),
+            new: None,
+        };
+        assert_eq!(
+            p.evaluate(&delete, None, Some(&sign_off), no_audit),
             Err(Denied)
         );
     }

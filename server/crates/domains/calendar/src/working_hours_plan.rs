@@ -22,6 +22,8 @@ pub const MAX_WEEKLY_WINDOWS: usize = 256;
 /// Per attendee for raw busy intervals and each weekly expansion (before
 /// merging), and per intersection for intermediate and returned windows.
 pub const MAX_WINDOWS: usize = 4096;
+/// Candidate shifts per attendee across work and focus, including empty clips.
+const MAX_EXPANSION_STEPS: usize = 8192;
 const MIDNIGHT: u16 = 1440;
 
 type Window = Range<Timestamp>;
@@ -112,8 +114,9 @@ pub fn plan_working_hours(
         }
         let zone =
             resolve_timezone(attendee.tzid, attendee.vtimezone, query.clone()).map_err(TimeZone)?;
-        let work = expand(&query, &zone, attendee.working_hours)?;
-        let mut blocked = expand(&query, &zone, attendee.focus_time)?;
+        let mut steps_left = MAX_EXPANSION_STEPS;
+        let work = expand(&query, &zone, attendee.working_hours, &mut steps_left)?;
+        let mut blocked = expand(&query, &zone, attendee.focus_time, &mut steps_left)?;
         for interval in busy.intervals {
             if interval.is_empty() {
                 return Err(InvalidBusyInterval);
@@ -134,6 +137,7 @@ fn expand(
     query: &Window,
     zone: &TransitionCache,
     rules: &[WeeklyWindow],
+    steps_left: &mut usize,
 ) -> Result<Vec<Window>, PlanError> {
     let mut days: HashMap<Weekday, Vec<Range<u16>>> = HashMap::new();
     for &WeeklyWindow {
@@ -171,6 +175,8 @@ fn expand(
         let mut midnight = from.date().to_datetime(Time::midnight());
         while midnight < to {
             if let Some(shifts) = days.get(&midnight.date().weekday()) {
+                // Each offset change can revisit every shift on this date.
+                *steps_left = steps_left.checked_sub(shifts.len()).ok_or(LimitExceeded)?;
                 let at = |minute: u16| {
                     midnight
                         .checked_add(SignedDuration::from_mins(i64::from(minute)))
@@ -454,6 +460,37 @@ mod tests {
             plan_working_hours(query, MINUTE, &[attendee]),
             Ok(vec![span("2026-01-05T02:00Z", "2026-01-05T02:30Z")])
         );
+    }
+
+    #[test]
+    fn dense_intraday_transitions_charge_even_nonoverlapping_shifts() {
+        let mut zone = String::from("BEGIN:VTIMEZONE\nTZID:Custom/Dense\n");
+        for minute in 0..32 {
+            let (kind, from, to) = if minute % 2 == 0 {
+                ("DAYLIGHT", "+0000", "+000001")
+            } else {
+                ("STANDARD", "+000001", "+0000")
+            };
+            zone.push_str(&format!(
+                "BEGIN:{kind}\nDTSTART:20260105T00{minute:02}30\n\
+                 TZOFFSETFROM:{from}\nTZOFFSETTO:{to}\nEND:{kind}\n"
+            ));
+        }
+        zone.push_str("END:VTIMEZONE\n");
+        let shifts = [rule(Monday, 540, 600); MAX_WEEKLY_WINDOWS];
+        let (work, focus) = shifts.split_at(128);
+        let attendee = Attendee {
+            vtimezone: Some(&zone),
+            focus_time: focus,
+            ..person("Custom/Dense", work)
+        };
+        let run = |end| {
+            let query = span("2026-01-05T00:00Z", end);
+            plan_working_hours(query, MINUTE, std::slice::from_ref(&attendee))
+        };
+        // 32 segments × 256 shifts exhaust the budget without emitting a window.
+        assert_eq!(run("2026-01-05T00:31Z"), Ok(vec![]));
+        assert_eq!(run("2026-01-05T00:32Z"), Err(LimitExceeded));
     }
 
     #[test]

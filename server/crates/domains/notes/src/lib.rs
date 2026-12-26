@@ -9,12 +9,14 @@
 //! with [`feature_enabled`] + [`app_entitled`] before any resource lookup.
 #![forbid(unsafe_code)]
 
+pub mod attach_quota_guard;
 pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
 pub mod capture;
 pub mod conflict_merge_plan;
 pub mod hierarchy_cycle_guard;
+pub mod index_redaction_gate;
 pub mod ink;
 pub mod ink_pdf_export_plan;
 pub mod ink_stroke_model;
@@ -32,6 +34,7 @@ pub mod recovery;
 pub mod search_tokenizer;
 pub mod section_export_plan;
 pub mod section_password_lock;
+pub mod shared_copy_acl_guard;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]

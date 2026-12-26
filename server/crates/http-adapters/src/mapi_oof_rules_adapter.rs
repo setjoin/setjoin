@@ -209,10 +209,11 @@ fn headers(fields: &HeaderMap) -> Result<Option<usize>> {
         match name.as_str() {
             "transfer-encoding" | "trailer" => return Err(BAD),
             "content-length" => {
-                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(BAD);
                 }
-                length = Some(value.parse::<usize>().map_err(|_| BAD)?);
+                // A nonempty decimal can only fail to fit by overflowing.
+                length = Some(value.parse::<usize>().map_err(|_| LARGE)?);
             }
             _ => {}
         }
@@ -666,6 +667,24 @@ mod tests {
                     .await,
                 Err(MEDIA)
             );
+        }
+    }
+
+    #[test]
+    fn oversized_decimal_length_is_distinct_from_malformed_length() {
+        let overflow = format!("{}0", usize::MAX);
+        for (value, status) in [
+            (overflow.as_str(), LARGE),
+            ("", BAD),
+            ("+1", BAD),
+            ("1x", BAD),
+        ] {
+            let mut request = unread();
+            request.headers_mut().insert(
+                header::CONTENT_LENGTH,
+                HeaderValue::try_from(value).unwrap(),
+            );
+            assert_eq!(headers(request.headers()), Err(status));
         }
     }
 

@@ -427,7 +427,6 @@ fn valid_path(mut rest: &str) -> bool {
             'M' | 'L' | 'T' => 2,
             'S' | 'Q' => 4,
             'C' => 6,
-            'A' => 7,
             _ => return false,
         };
         let Some(tail) = rest.strip_prefix(command) else {
@@ -436,7 +435,7 @@ fn valid_path(mut rest: &str) -> bool {
         rest = tail.trim_start_matches(xml_space);
         let mut first = true;
         loop {
-            for index in 0..width {
+            for _ in 0..width {
                 if !first {
                     rest = rest
                         .strip_prefix(',')
@@ -447,13 +446,7 @@ fn valid_path(mut rest: &str) -> bool {
                 let Some((token, tail)) = path_operand(rest) else {
                     return false;
                 };
-                let Some(n) = number(token) else {
-                    return false;
-                };
-                if width == 7 && matches!(index, 0 | 1) && n < 0.0 {
-                    return false;
-                }
-                if width == 7 && matches!(index, 3 | 4) && !matches!(token, "0" | "1") {
+                if number(token).is_none() {
                     return false;
                 }
                 rest = tail.trim_start_matches(xml_space);
@@ -816,12 +809,8 @@ mod tests {
     }
 
     #[test]
-    fn checks_path_groups_numbers_and_arc_flags() {
-        for path in [
-            "M0 0L32 0L0 32Z",
-            "m1,2 3-4c1 2 3 4 5 6z",
-            "M.1 +2A2,3 0 0 1 4 5",
-        ] {
+    fn checks_path_groups_and_numbers_and_rejects_elliptical_arcs() {
+        for path in ["M0 0L32 0L0 32Z", "m1,2 3-4c1 2 3 4 5 6z", "M.1 +2Q2,3 4 5"] {
             assert!(valid_path(path));
         }
         for path in [
@@ -835,7 +824,8 @@ mod tests {
             "M0 0C1 2 3",
             "M1000001 0",
             "M1e999 0",
-            "M0 0A2 3 0 1 2 4 5",
+            "M.1 +2A2,3 0 0 1 4 5",
+            "M0 0a2 3 0 1 0 4 5",
         ] {
             assert!(!valid_path(path));
         }

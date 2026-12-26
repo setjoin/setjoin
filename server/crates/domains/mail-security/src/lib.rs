@@ -15,15 +15,18 @@ pub mod dlp;
 pub mod dmarc;
 pub mod exchange_smime_facade;
 pub mod http;
+pub mod mtasts_cache_guard;
 pub mod quarantine;
 pub mod queue;
 pub mod received;
 pub mod smime;
 pub mod spam;
 pub mod spam_model;
+pub mod spf_macro_guard;
 pub mod sql;
 pub mod threat;
 pub mod tls;
+pub mod tlsrpt_report_parser;
 pub mod trace;
 pub mod worker;
 

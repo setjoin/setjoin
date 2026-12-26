@@ -208,7 +208,9 @@ fn check_headers(headers: &[(&str, &str)]) -> Result<(), LedgerError> {
             .ok_or(LedgerError::InvalidHeaders)?;
         if name.is_empty()
             || !name.bytes().all(|b| b.is_ascii_graphic() && b != b':')
-            || value.chars().any(|c| c.is_control() && c != '\t')
+            || value
+                .chars()
+                .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
         {
             return Err(LedgerError::InvalidHeaders);
         }
@@ -223,7 +225,7 @@ fn check_headers(headers: &[(&str, &str)]) -> Result<(), LedgerError> {
             || name.eq_ignore_ascii_case("Mailing-List")
             || name.eq_ignore_ascii_case("X-Mailing-List")
             || (name.eq_ignore_ascii_case("Precedence")
-                && has_token(value, &["bulk", "list", "junk"]))
+                && has_token(value, &["bulk", "list", "junk", "auto_reply"]))
         {
             return Err(LedgerError::MailingList);
         } else if name.eq_ignore_ascii_case("X-Auto-Response-Suppress")
@@ -374,6 +376,9 @@ mod tests {
             (("Mailing-List", "list"), MailingList),
             (("Precedence", " BuLk "), MailingList),
             (("Precedence", "junk, list"), MailingList),
+            (("Precedence", "normal, Auto_Reply"), MailingList),
+            (("Subject", "a\u{2028}b"), InvalidHeaders),
+            (("Subject", "a\u{2029}b"), InvalidHeaders),
             (("X-Auto-Response-Suppress", "DR, oOf"), ResponseSuppressed),
         ] {
             let m = Incoming {
