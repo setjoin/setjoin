@@ -4,35 +4,71 @@
 use crate::Body;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use quick_xml::events::{attributes::Attributes, Event};
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::NsReader;
+use setjoin_authz::principals::MailboxPrincipal;
 use setjoin_http_wire::autodiscover::{self, AutodiscoverError, Settings, MAX_BODY_BYTES};
 use setjoin_http_wire::input::read_body;
 
-/// Pass false unless explicitly enabled. The caller must derive settings from
-/// verified mailbox access, never from the request address or Host header.
+#[derive(Default)]
+pub struct AutodiscoverHandler {
+    pub enabled: bool,
+}
+
+impl AutodiscoverHandler {
+    /// Supply the host's verified principal and settings for that same mailbox.
+    /// Never select settings using the request address or Host header.
+    pub async fn handle(
+        &self,
+        request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        principal: Option<&MailboxPrincipal>,
+        settings: &Settings<'_>,
+    ) -> Response<Body> {
+        self.respond(request, principal.map(|_| settings)).await
+    }
+
+    async fn respond(
+        &self,
+        mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+        authorized_settings: Option<&Settings<'_>>,
+    ) -> Response<Body> {
+        if !self.enabled {
+            return response(Err(StatusCode::NOT_FOUND));
+        }
+        let Some(settings) = authorized_settings else {
+            return response(Err(StatusCode::UNAUTHORIZED));
+        };
+        let result = if request.method() != Method::POST {
+            Err(StatusCode::METHOD_NOT_ALLOWED)
+        } else if !xml_content_type(request.headers()) {
+            Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        } else {
+            match read_body(&mut request, MAX_BODY_BYTES).await {
+                Ok(body) => dispatch(&body, settings),
+                Err(413) => Err(StatusCode::PAYLOAD_TOO_LARGE),
+                Err(_) => Err(StatusCode::BAD_REQUEST),
+            }
+        };
+        response(result)
+    }
+}
+
+/// Compatibility entry point for callers that already verified mailbox access.
+/// New callers should pass the proof to [`AutodiscoverHandler::handle`].
 pub async fn handle(
-    mut request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
+    request: Request<impl hyper::body::Body<Data = Bytes> + Unpin>,
     enabled: bool,
     settings: &Settings<'_>,
 ) -> Response<Body> {
-    let result = if !enabled {
-        Err(StatusCode::NOT_FOUND)
-    } else if request.method() != Method::POST {
-        Err(StatusCode::METHOD_NOT_ALLOWED)
-    } else if !xml_content_type(request.headers()) {
-        Err(StatusCode::UNSUPPORTED_MEDIA_TYPE)
-    } else {
-        match read_body(&mut request, MAX_BODY_BYTES).await {
-            Ok(body) => dispatch(&body, settings),
-            Err(413) => Err(StatusCode::PAYLOAD_TOO_LARGE),
-            Err(_) => Err(StatusCode::BAD_REQUEST),
-        }
-    };
+    AutodiscoverHandler { enabled }
+        .respond(request, Some(settings))
+        .await
+}
 
+fn response(result: Result<String, StatusCode>) -> Response<Body> {
     let (status, body) = match result {
         Ok(xml) => (StatusCode::OK, Bytes::from(xml)),
         Err(status) => (status, Bytes::new()),
@@ -45,6 +81,11 @@ pub async fn handle(
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_static("text/xml; charset=utf-8"),
+        );
+    } else if status == StatusCode::UNAUTHORIZED {
+        headers.insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
         );
     } else if status == StatusCode::METHOD_NOT_ALLOWED {
         headers.insert(ALLOW, HeaderValue::from_static("POST"));
@@ -298,6 +339,30 @@ mod tests {
             .unwrap()
             .to_bytes()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn requires_mailbox_proof_before_validating_or_serving_settings() {
+        let settings = settings();
+        let hidden = AutodiscoverHandler::default()
+            .handle(post(POX), None, &settings)
+            .await;
+        assert!(!hidden.headers().contains_key(WWW_AUTHENTICATE));
+        refused(hidden, StatusCode::NOT_FOUND).await;
+
+        let handler = AutodiscoverHandler { enabled: true };
+        for request in [
+            Request::new(Full::new(Bytes::new())),
+            post(POX),
+            post(soap()),
+        ] {
+            let reply = handler.handle(request, None, &settings).await;
+            assert_eq!(
+                reply.headers()[WWW_AUTHENTICATE],
+                "Negotiate, Bearer realm=\"mailserver\""
+            );
+            refused(reply, StatusCode::UNAUTHORIZED).await;
+        }
     }
 
     #[tokio::test]

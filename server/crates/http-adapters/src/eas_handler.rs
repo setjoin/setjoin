@@ -5,19 +5,22 @@
 //! [`DeviceState::reset_sync_key`] explicitly for the affected scope.
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
+
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ALLOW, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_http_wire::eas_sync::{
     DeviceState, Error, ItemOperation, PolicyKey, Provision, ProvisionResponse, RemoteWipe,
-    SyncKey, SyncWindow, MAX_ITEM_OPERATIONS, MAX_WINDOW_SIZE,
+    SyncKey, SyncWindow, MAX_ITEM_OPERATIONS, MAX_WINDOW_SIZE, MIN_HEARTBEAT_SECONDS,
 };
 use setjoin_http_wire::wbxml::{self, Document, Element, Node};
 use setjoin_http_wire::{input, query, response::Body};
 
 const MEDIA_TYPE: &str = "application/vnd.ms-sync.wbxml";
 const POLICY_TYPE: &str = "MS-EAS-Provisioning-WBXML";
+const MAX_PING_FOLDERS: usize = 100;
 const BAD: StatusCode = StatusCode::BAD_REQUEST;
 const DENIED: StatusCode = StatusCode::FORBIDDEN;
 type Result<T> = std::result::Result<T, StatusCode>;
@@ -126,6 +129,19 @@ impl EasHandler<'_> {
             return Err(StatusCode::NOT_FOUND);
         }
         let command = command(&request)?;
+        let wipe = device.remote_wipe();
+        let policy = match wipe {
+            RemoteWipe::Acked | RemoteWipe::Wiped => return Err(DENIED),
+            RemoteWipe::Pending => None,
+            RemoteWipe::None if command == PROVISION => None,
+            RemoteWipe::None => {
+                let key = PolicyKey(number(header(&request, "x-ms-policykey").ok_or(DENIED)?)?);
+                // Ping is a read-only policy check with a known valid interval.
+                // Reject stale keys before buffering up to 16 MiB of WBXML.
+                device.ping(key, MIN_HEARTBEAT_SECONDS).map_err(refusal)?;
+                Some(key)
+            }
+        };
         let bytes = input::read_body(&mut request, wbxml::MAX_BODY_BYTES)
             .await
             .map_err(|status| {
@@ -140,26 +156,20 @@ impl EasHandler<'_> {
             return Err(BAD);
         }
         let execute = |op: MailboxCommand<'_>| execute(op).ok_or(StatusCode::SERVICE_UNAVAILABLE);
-        match device.remote_wipe() {
-            RemoteWipe::Acked | RemoteWipe::Wiped => return Err(DENIED),
-            RemoteWipe::Pending => {
-                // Only an explicit, successful Provision acknowledgement can
-                // consume a pending wipe. Preempt even an outstanding offer.
-                let ack =
-                    command == PROVISION && provision_request(&doc) == Ok(Provision::AckRemoteWipe);
-                let action = if ack {
-                    Provision::AckRemoteWipe
-                } else {
-                    Provision::RequestPolicy
-                };
-                return provision(device, action, execute);
-            }
-            RemoteWipe::None => {}
-        }
-        if command == PROVISION {
-            return provision(device, provision_request(&doc)?, execute);
-        }
-        let policy = PolicyKey(number(header(&request, "x-ms-policykey").ok_or(DENIED)?)?);
+        let Some(policy) = policy else {
+            // Only an explicit, successful Provision acknowledgement can
+            // consume a pending wipe. Preempt even an outstanding offer.
+            let action = if wipe != RemoteWipe::Pending {
+                provision_request(&doc)?
+            } else if command == PROVISION
+                && provision_request(&doc) == Ok(Provision::AckRemoteWipe)
+            {
+                Provision::AckRemoteWipe
+            } else {
+                Provision::RequestPolicy
+            };
+            return provision(device, action, execute);
+        };
         match command {
             FOLDER_SYNC | SYNC => self.sync(device, policy, &doc, execute),
             PING => self.ping(device, policy, &doc, execute),
@@ -188,13 +198,18 @@ impl EasHandler<'_> {
         let seconds = number(text(doc, interval)?)?;
         let mut ids = Vec::new();
         if let Some(folders) = folders {
-            if folders.children.is_empty() {
+            // Count every entry before deduplication to bound validation work.
+            if folders.children.is_empty() || folders.children.len() > MAX_PING_FOLDERS {
                 return Err(BAD);
             }
+            let mut seen = HashSet::new();
             for child in &folders.children {
                 let [id, class] = fields(element(child, FOLDER)?, [ID, CLASS])?;
                 text(doc, class)?;
-                ids.push(self.authorize(text(doc, id)?)?);
+                let id = text(doc, id)?;
+                if seen.insert(id) {
+                    ids.push(self.authorize(id)?);
+                }
             }
         }
         match device.ping(policy, seconds) {
@@ -618,6 +633,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn blocked_devices_and_invalid_policy_headers_never_poll_the_body() {
+        let unread = |cmd: &str| {
+            request(cmd, "unread")
+                .map(|body| body.inspect_frame(|_| panic!("rejected request polled its body")))
+        };
+        let mut device = active();
+        for (keys, status) in [
+            (vec![], 403),
+            (vec!["2", "2"], 403),
+            (vec!["1"], 403),
+            (vec!["+2"], 400),
+            (vec!["4294967296"], 400),
+        ] {
+            let mut req = unread("Sync");
+            req.headers_mut().remove("x-ms-policykey");
+            for key in keys {
+                req.headers_mut()
+                    .append("x-ms-policykey", HeaderValue::from_static(key));
+            }
+            check(ON.handle(req, &mut device, unexpected).await, status).await;
+        }
+
+        device.request_wipe().unwrap();
+        device.provision(Provision::AckRemoteWipe).unwrap();
+        check(
+            ON.handle(unread("Provision"), &mut device, unexpected)
+                .await,
+            403,
+        )
+        .await;
+        device.complete_wipe().unwrap();
+        check(
+            ON.handle(unread("Provision"), &mut device, unexpected)
+                .await,
+            403,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn wipe_preempts_all_commands_until_exact_ack_then_blocks() {
         let mut device = active();
         device.request_wipe().unwrap();
@@ -628,7 +683,8 @@ mod tests {
             ("Provision", 14, 5),
             ("ItemOperations", 20, 5),
         ] {
-            let req = request(cmd, vec![3, 1, 106, 0, 0, page, token]);
+            let mut req = request(cmd, vec![3, 1, 106, 0, 0, page, token]);
+            req.headers_mut().remove("x-ms-policykey");
             let reply = check(ON.handle(req, &mut device, unexpected).await, 200).await;
             assert_eq!(
                 &reply[..],
@@ -791,6 +847,48 @@ mod tests {
             &[3, 1, 106, 0, 0, 7, 0x56, 0x4c, 3, b'9', 0, 1, 0x52, 3, b'0', 0, 1, 1]
         );
         assert_eq!(device.folder_sync(PolicyKey(2), SyncKey(1)), Ok(SyncKey(2)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_bounds_raw_folders_and_dispatches_authorized_ids_once_in_order() {
+        let mut device = active();
+        let handler = EasHandler {
+            enabled: true,
+            collections: &["inbox", "sent"],
+        };
+        let folder = |id| node(FOLDER, vec![value(ID, id), value(CLASS, "Email")]);
+        let ping = |folders| {
+            let body = encode(PING, vec![value(HEARTBEAT, "60"), node(FOLDERS, folders)]).unwrap();
+            request("Ping", body)
+        };
+        for (folders, status) in [
+            (vec![], 400),
+            (vec![folder("inbox"); MAX_PING_FOLDERS + 1], 400),
+            (vec![folder("sent"), folder("other")], 403),
+            (
+                vec![folder("sent"), node(FOLDER, vec![value(ID, "sent")])],
+                400,
+            ),
+        ] {
+            check(
+                handler.handle(ping(folders), &mut device, unexpected).await,
+                status,
+            )
+            .await;
+        }
+
+        let mut folders = vec![folder("sent"), folder("inbox")];
+        folders.resize(MAX_PING_FOLDERS, folder("sent"));
+        let reply = handler
+            .handle(ping(folders), &mut device, |op| {
+                let MailboxCommand::Ping { folders, .. } = op else {
+                    panic!("expected Ping");
+                };
+                assert_eq!(folders, ["sent", "inbox"]);
+                Some(vec![value(PING_STATUS, "1")])
+            })
+            .await;
+        check(reply, 200).await;
     }
 
     #[tokio::test(flavor = "current_thread")]
