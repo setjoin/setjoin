@@ -272,8 +272,7 @@
 			color: CanvasText;
 			box-shadow: none;
 		}
-		.hint { color: GrayText; }
-		[role='alert'], details p, li > bdi { color: CanvasText; }
+		[role='alert'], .hint, details p, li > bdi { color: CanvasText; }
 		summary:focus-visible {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;

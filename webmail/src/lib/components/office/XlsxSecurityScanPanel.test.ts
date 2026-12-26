@@ -173,20 +173,27 @@ describe('XLSX formula security report', () => {
 		expect(summary.closest('details')).toHaveAttribute('open');
 	});
 
-	it('keeps touch geometry and system focus outlines independent of theme shadows', () => {
+	function mediaStyle(condition: string, selector: string) {
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
-		const rules = Array.from(sheet.cssRules).filter((rule): rule is CSSMediaRule => rule instanceof CSSMediaRule);
-		function style(condition: string, selector: string) {
-			const media = rules.find(rule => rule.conditionText === condition);
-			return Array.from(media?.cssRules ?? []).find((rule): rule is CSSStyleRule =>
-				rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
-		}
-		const touch = style('(pointer: coarse), (max-width: 767px)', 'summary');
+		const media = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === condition);
+		return Array.from(media?.cssRules ?? []).findLast((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText.split(',').some(part => part.trim() === selector))?.style;
+	}
+
+	it('uses active text for the index hint in forced colors', () => {
+		const color = mediaStyle('(forced-colors: active)', '.hint')?.color;
+		expect(color).not.toMatch(/^graytext$/i);
+		expect(color).toMatch(/^canvastext$/i);
+	});
+
+	it('keeps touch geometry and system focus outlines independent of theme shadows', () => {
+		const touch = mediaStyle('(pointer: coarse), (max-width: 767px)', 'summary');
 		expect(touch?.minHeight).toBe('var(--touch-target-min)');
 		expect(touch?.minWidth).toBe('var(--touch-target-min)');
-		expect(style('(forced-colors: none)', 'summary:focus-visible')?.boxShadow).toBe('var(--focus-ring)');
-		const forced = style('(forced-colors: active)', 'summary:focus-visible');
+		expect(mediaStyle('(forced-colors: none)', 'summary:focus-visible')?.boxShadow).toBe('var(--focus-ring)');
+		const forced = mediaStyle('(forced-colors: active)', 'summary:focus-visible');
 		expect(forced?.outline).toMatch(/solid highlight/i);
 		expect(forced?.boxShadow).toBe('none');
 	});
