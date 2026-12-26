@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod address_book_policy;
+pub mod api_key_rotation_guard;
 pub mod idv2;
 pub mod idv2_ops;
 pub mod idv2_source;
