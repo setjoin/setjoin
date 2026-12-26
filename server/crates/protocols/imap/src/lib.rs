@@ -24,6 +24,7 @@ mod idle;
 pub mod idle_notify;
 pub mod idle_rate_guard;
 pub mod idle_session_cap_guard;
+pub mod idle_watcher_cap_guard;
 pub mod list_status_guard;
 pub mod literal_plus_cap_guard;
 mod messages;
