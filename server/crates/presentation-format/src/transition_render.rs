@@ -14,6 +14,7 @@
 //! - `lu`, `ru`, `ld`, `rd`: corresponding diagonal combinations.
 
 use crate::slideshow::TransitionLayerKind;
+use crate::spatial::SpatialTransition;
 use crate::transition::{
     CardinalDirection, EightDirection, OrdinalDirection, RevealDirection, SplitDirection,
     TransitionEffect, TransitionOrientation,
@@ -73,7 +74,7 @@ pub struct SlideLayerFrame {
 }
 
 impl SlideLayerFrame {
-    const fn stationary(visible: bool, opacity: f64, z_index: i32) -> Self {
+    pub(crate) const fn stationary(visible: bool, opacity: f64, z_index: i32) -> Self {
         Self {
             visible,
             opacity,
@@ -84,7 +85,7 @@ impl SlideLayerFrame {
         }
     }
 
-    const fn hidden(z_index: i32) -> Self {
+    pub(crate) const fn hidden(z_index: i32) -> Self {
         Self {
             visible: false,
             opacity: 0.0,
@@ -101,6 +102,7 @@ impl SlideLayerFrame {
 /// family yield distinct, reproducible [`TransitionFrameDescriptor`] values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransitionPatternParam {
+    Complex(crate::ComplexTransition),
     Orientation(TransitionOrientation),
     Corner(OrdinalDirection),
     WheelSpokes(u8),
@@ -117,6 +119,8 @@ pub struct TransitionFrameDescriptor {
     pub layer: TransitionLayerKind,
     /// Effect family label matching [`TransitionEffect::label`].
     pub effect_label: &'static str,
+    /// For these frames the projected facets replace planar offsets and clips.
+    pub spatial: Option<SpatialTransition>,
     pub outgoing: SlideLayerFrame,
     pub incoming: SlideLayerFrame,
     /// Solid black backdrop opacity (`0.0..=1.0`). Reaches `1.0` when
@@ -158,7 +162,7 @@ fn norm_zero(value: f64) -> f64 {
     }
 }
 
-const fn cardinal_vector(dir: CardinalDirection) -> (f64, f64) {
+pub(crate) const fn cardinal_vector(dir: CardinalDirection) -> (f64, f64) {
     match dir {
         CardinalDirection::Left => (-1.0, 0.0),
         CardinalDirection::Right => (1.0, 0.0),
@@ -180,7 +184,7 @@ const fn eight_vector(dir: EightDirection) -> (f64, f64) {
     }
 }
 
-const fn reveal_sign(dir: RevealDirection) -> f64 {
+pub(crate) const fn reveal_sign(dir: RevealDirection) -> f64 {
     match dir {
         RevealDirection::Left => -1.0,
         RevealDirection::Right => 1.0,
@@ -358,8 +362,13 @@ pub fn evaluate_transition_frame(
     let t = clamp_progress(raw_t);
     let mut uses_pattern_mask = false;
     let mut pattern_param = None;
+    let mut spatial = None;
 
     let (outgoing, incoming, black_backdrop_opacity) = match effect {
+        TransitionEffect::Spatial(item) => {
+            spatial = Some(*item);
+            item.layers(t)
+        }
         TransitionEffect::None => (
             SlideLayerFrame::hidden(0),
             SlideLayerFrame::stationary(true, 1.0, 1),
@@ -540,6 +549,16 @@ pub fn evaluate_transition_frame(
             let incoming = SlideLayerFrame::stationary(t > 0.0, t, 1);
             (outgoing, incoming, 0.0)
         }
+        TransitionEffect::Complex(effect) => {
+            uses_pattern_mask = t > 0.0 && t < 1.0;
+            pattern_param = uses_pattern_mask.then_some(TransitionPatternParam::Complex(*effect));
+            // The sampler selects a single opaque source at every pixel.
+            (
+                SlideLayerFrame::stationary(t < 1.0, 1.0, 0),
+                SlideLayerFrame::stationary(t > 0.0, 1.0, 1),
+                0.0,
+            )
+        }
         TransitionEffect::Unknown { .. } => cross_fade_layers(t),
     };
 
@@ -547,6 +566,7 @@ pub fn evaluate_transition_frame(
         progress: t,
         layer: TransitionLayerKind::SlideTransition,
         effect_label: effect.label(),
+        spatial,
         outgoing,
         incoming,
         black_backdrop_opacity,

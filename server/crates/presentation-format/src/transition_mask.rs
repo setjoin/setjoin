@@ -48,6 +48,18 @@ impl TransitionFrameDescriptor {
         {
             return false;
         }
+        // A complex catalog descriptor can also name a D07 mask. Resolve
+        // it once, and refuse effects which have only an RGB sampler.
+        let mut mask = *self;
+        if let Some(TransitionPatternParam::Complex(effect)) = self.pattern_param {
+            mask.pattern_param = match effect.into_effect() {
+                crate::TransitionEffect::Texture(texture) => {
+                    Some(TransitionPatternParam::Texture(texture))
+                }
+                crate::TransitionEffect::Newsflash => None,
+                _ => return false,
+            };
+        }
         let t = clamp_progress(self.progress);
         let (w, h) = (width as f64, height as f64);
         // Normalize the aspect once so scaled pixel centers do not drift
@@ -76,7 +88,7 @@ impl TransitionFrameDescriptor {
                 } else {
                     outgoing.opaque(i)
                 }
-            } else if t >= threshold(self, x, y, aspect.0, aspect.1) {
+            } else if t >= threshold(&mask, x, y, aspect.0, aspect.1) {
                 incoming.opaque(i)
             } else {
                 outgoing.opaque(i)

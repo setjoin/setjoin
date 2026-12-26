@@ -347,10 +347,37 @@ fn preset_namespaces_duration_and_unknown_options() {
         assert!(wrapped.contains(&format!("<p:transition xmlns:p14=\"{P14_NS}\"")));
         assert!(wrapped.contains("p14:dur=\"850\""));
         assert_eq!(parse(&wrapped), timed);
+        // These are supported by the spatial renderer, never as D07 masks.
+        for (attrs, preset, inv_x, inv_y) in [
+            ("prst=\"origami\"", PaperPreset::Origami, false, false),
+            ("prst=\"crush\" invX=\"1\"", PaperPreset::Crush, true, false),
+            ("prst=\"crush\" invY=\"1\"", PaperPreset::Crush, false, true),
+        ] {
+            for xml in [&direct, &wrapped] {
+                let raw = xml.replace(&format!("prst=\"{name}\""), attrs);
+                let spatial = parse(&raw);
+                assert_eq!(
+                    spatial.effect,
+                    TransitionEffect::Spatial(SpatialTransition::Preset {
+                        preset,
+                        inv_x,
+                        inv_y
+                    })
+                );
+                assert_eq!(
+                    spatial.effect.required_capability(),
+                    TransitionCapability::Perspective3d
+                );
+                assert_eq!(
+                    parse(&spatial.to_alternate_content_xml().expect("spatial")),
+                    spatial
+                );
+            }
+        }
         for attrs in [
-            "prst=\"origami\"",
-            "prst=\"crush\" invX=\"1\"",
-            "prst=\"crush\" invY=\"1\"",
+            "prst=\"futurePreset\"",
+            "prst=\"crush\" invX=\"2\"",
+            "prst=\"crush\" invY=\"invalid\"",
             "prst=\"crush\" extra=\"0\"",
         ] {
             for xml in [&direct, &wrapped] {
