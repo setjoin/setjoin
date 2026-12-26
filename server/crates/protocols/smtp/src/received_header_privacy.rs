@@ -53,8 +53,8 @@ pub struct SanitizedMessage {
 /// Zero leaves all hops intact. All originating IP and Exchange organization
 /// fields are private regardless of where they occur.
 ///
-/// Checks declared DKIM coverage without authenticating a signer. On any
-/// error withhold delivery, including when the trusted count is unavailable.
+/// Checks declared DKIM and ARC header coverage without authenticating a signer.
+/// Withhold delivery on any error, including an unavailable trusted hop count.
 /// No partial output or fallback to the original message is returned.
 pub fn sanitize_outbound(raw: &[u8], internal_hops: usize) -> Result<SanitizedMessage, Rejection> {
     if raw.len() > MAX_MESSAGE {
@@ -65,7 +65,10 @@ pub fn sanitize_outbound(raw: &[u8], internal_hops: usize) -> Result<SanitizedMe
     let external_hops = hop_count
         .checked_sub(internal_hops)
         .ok_or(Rejection::MissingInternalHop)?;
-    for signature in fields.iter().filter(|f| f.is("DKIM-Signature")) {
+    for signature in fields
+        .iter()
+        .filter(|f| f.is("DKIM-Signature") || f.is("ARC-Message-Signature"))
+    {
         check_coverage(signature.value, &fields, external_hops, internal_hops)?;
     }
 
@@ -348,6 +351,39 @@ mod tests {
             sanitize_outbound(both.as_bytes(), 1).err(),
             Some(Rejection::DkimConflict(ProtectedField::Received))
         );
+    }
+
+    #[test]
+    fn arc_message_signatures_protect_owned_hops_and_private_fields() {
+        let raw = format!(
+            "{INTERNAL}DKIM-Signature: h=From;\r\n\
+             arc-message-signature: i=1;\r\n\th=From:Received; b=YQ==\r\n\
+             {EXTERNAL}X-Originating-IP: private\r\n\
+             X-MS-Exchange-Organization-Label: private\r\n\r\n"
+        );
+        let result = sanitize_outbound(raw.as_bytes(), 1).unwrap();
+        assert_eq!(result.receipt.anonymized_hops, 1);
+        for (coverage, rejection) in [
+            (
+                "Received:Received",
+                Rejection::DkimConflict(ProtectedField::Received),
+            ),
+            (
+                "X-Originating-IP",
+                Rejection::DkimConflict(ProtectedField::OriginatingIp),
+            ),
+            (
+                "X-MS-Exchange-Organization-Label",
+                Rejection::DkimConflict(ProtectedField::ExchangeOrganization),
+            ),
+            ("From::Received", Rejection::InvalidDkimCoverage),
+        ] {
+            let signed = raw.replace("From:Received", coverage);
+            assert_eq!(
+                sanitize_outbound(signed.as_bytes(), 1).err(),
+                Some(rejection)
+            );
+        }
     }
 
     #[test]

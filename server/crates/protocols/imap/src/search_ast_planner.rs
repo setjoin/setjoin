@@ -4,6 +4,8 @@
 //! them from search keys. No SQL, capability advertisement or session changes.
 #![forbid(unsafe_code)]
 
+use std::fmt;
+
 pub const MAX_DEPTH: usize = 64;
 pub const MAX_TERMS: usize = 256;
 pub const MAX_SET_BYTES: usize = 8192;
@@ -217,7 +219,7 @@ pub enum SearchKey<'a> {
 /// Only these tests need message data from the caller. Names and text are
 /// literal values. HEADER with an empty string tests field presence. Treat
 /// %, _ and backslash literally and check keywords in the selected mailbox.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 pub enum Predicate<'a> {
     Flag(Flag),
     Keyword(&'a str),
@@ -232,7 +234,19 @@ pub enum Predicate<'a> {
     },
 }
 
-#[derive(Debug)]
+impl fmt::Debug for Predicate<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Flag(_) => "Flag(..)",
+            Self::Keyword(_) => "Keyword(..)",
+            Self::Larger(_) => "Larger(..)",
+            Self::Smaller(_) => "Smaller(..)",
+            Self::Date(..) => "Date(..)",
+            Self::Text { .. } => "Text { .. }",
+        })
+    }
+}
+
 enum Expr<'a> {
     And(Vec<Self>),
     Or(Box<Self>, Box<Self>),
@@ -416,12 +430,21 @@ impl Planner {
 
 /// The mandatory selection is outside the entire boolean expression. Only
 /// matching_number can evaluate it. Discard the plan on a snapshot change.
-#[derive(Debug)]
 pub struct SearchPlan<'a> {
     selection: Selection,
     result_space: NumberSpace,
     root: Expr<'a>,
     stats: Stats,
+}
+
+impl fmt::Debug for SearchPlan<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchPlan")
+            .field("scope", &self.scope())
+            .field("result_space", &self.result_space)
+            .field("stats", &self.stats)
+            .finish()
+    }
 }
 
 /// Charge every node (including the root), both OR branches and all ranges
@@ -554,6 +577,32 @@ mod tests {
 
     fn unavailable(_: &Predicate<'_>) -> Result<bool, Error> {
         Err(Error::UnavailablePredicate)
+    }
+
+    #[test]
+    fn debug_omits_search_literals_from_plans_and_predicates() {
+        let keys = [
+            Text(TextField::Header("X-Private"), b"PrivateText"),
+            SearchKey::Keyword("PrivateKeyword"),
+        ];
+        let search = plan(&And(&keys)).unwrap();
+        assert_eq!(
+            format!("{search:?}"),
+            format!(
+                "SearchPlan {{ scope: {SCOPE:?}, result_space: Sequence, stats: {:?} }}",
+                search.stats()
+            )
+        );
+        let mut seen = 0;
+        let hit = search.matching_number(ROW, |predicate| {
+            for output in [format!("{predicate:?}"), format!("{predicate:#?}")] {
+                assert!(!output.to_ascii_lowercase().contains("private"));
+            }
+            seen += 1;
+            Ok(true)
+        });
+        assert_eq!(hit, Ok(Some(ROW.sequence)));
+        assert_eq!(seen, 2);
     }
 
     #[test]

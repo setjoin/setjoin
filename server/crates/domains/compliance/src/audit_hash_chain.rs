@@ -156,6 +156,9 @@ impl AuditChain {
             return Err(Error::TooManyEntries);
         }
         expected_head.validate(self.head.tenant_id)?;
+        if expected_head.sequence == self.head.sequence && expected_head != self.head {
+            return Err(Error::Fork);
+        }
         if expected_head.sequence <= self.head.sequence {
             return Err(Error::EmptyRange);
         }
@@ -401,6 +404,26 @@ mod tests {
         assert_eq!(
             reader.verify(&[first, second, third], end),
             Ok(VerificationSummary { checked: 3 })
+        );
+    }
+
+    #[test]
+    fn same_sequence_requires_an_identical_checkpoint_for_an_empty_range() {
+        let mut chain = fresh();
+        chain.append(EVENT).unwrap();
+        let head = chain.checkpoint();
+        let mut other = fresh();
+        other.append(SECOND).unwrap();
+        let later = Checkpoint {
+            high_water_us: 16,
+            ..head
+        };
+        assert_eq!(chain.verify(&[], other.checkpoint()), Err(Error::Fork));
+        assert_eq!(chain.verify(&[], later), Err(Error::Fork));
+        assert_eq!(chain.verify(&[], head), Err(Error::EmptyRange));
+        assert_eq!(
+            chain.verify(&[], fresh().checkpoint()),
+            Err(Error::EmptyRange)
         );
     }
 

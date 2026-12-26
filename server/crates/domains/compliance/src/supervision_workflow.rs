@@ -331,7 +331,7 @@ impl ReviewQueue {
         if !supervisor.can_review_escalations
             || supervisor.reviewer.user_id == current.user_id
             || entry.reviewer_id != Some(current.user_id)
-            || (current.active && !current.conflict_of_interest)
+            || entry.check_reviewer(assignee).is_ok()
         {
             return Err(Error::IneligibleReviewer);
         }
@@ -647,6 +647,42 @@ mod tests {
         assert_eq!(
             queue.reassign_stale(key, elevated, stale_senior, 4, &fixture.controls()),
             Err(Error::InvalidTransition)
+        );
+    }
+
+    #[test]
+    fn losing_escalation_permission_makes_an_active_assignee_stale() {
+        let fixture = Fixture::default();
+        let controls = fixture.controls();
+        let mut queue = assigned();
+        let key = INPUT.key();
+        let escalated = queue
+            .apply(key, PRIMARY, Step::Escalate, 1, &controls)
+            .unwrap();
+        assert_eq!(escalated.to, State::Escalated);
+        let started = queue.apply(key, SENIOR, Step::Start, 2, &controls).unwrap();
+        assert_eq!(started.to, State::InEscalatedReview);
+        let supervisor = Actor {
+            reviewer: reviewer(1010),
+            ..SENIOR
+        };
+        assert_eq!(
+            queue.reassign_stale(key, supervisor, SENIOR, 3, &controls),
+            Err(Error::IneligibleReviewer)
+        );
+        let demoted = Actor {
+            can_review_escalations: false,
+            ..SENIOR
+        };
+        assert_eq!(
+            queue.reassign_stale(key, supervisor, demoted, 3, &controls),
+            Ok(Receipt {
+                sampled: false,
+                lexicon_hit: true,
+                from: Some(State::InEscalatedReview),
+                to: State::Escalated,
+                audit_action: Some(Action::Update),
+            })
         );
     }
 
