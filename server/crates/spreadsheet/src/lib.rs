@@ -103,6 +103,7 @@ pub mod collab;
 pub mod compat_365;
 pub mod conditional_format;
 pub mod data_model;
+pub mod data_validation_eval;
 mod date;
 mod error;
 mod eval;
