@@ -355,15 +355,169 @@ fn shared_formula_ranges_names_transitive_and_previous_dependencies() -> Result<
     Ok(())
 }
 
+fn with_merge(book: &Workbook, range: &str) -> Result<Workbook> {
+    Workbook::from_bytes(&replace_part_text(&book.to_bytes()?, SHEET, |xml| {
+        xml.replace(
+            "</worksheet>",
+            &format!(
+                r#"<mergeCells count="1"><mergeCell ref="{range}"/></mergeCells></worksheet>"#
+            ),
+        )
+    }))
+}
+
+#[test]
+fn upstream_change_creates_a_spill_conflicting_with_writes_and_reads() -> Result<()> {
+    let mut base = Workbook::new();
+    let at = a1("A1");
+    // Keep the explicit array flag stable so the spill itself must be diffed.
+    base.set_array_formula(0, at, "IFERROR(1/C1+{1,2;3,4},0)")?;
+    base.recalculate()?;
+    assert!(base.spill_range(0, at).is_none());
+    let mut left = base.clone();
+    put(&mut left, 0, "C1", 2.)?;
+    let mut writer = base.clone();
+    put(&mut writer, 0, "B2", 99.)?;
+    let mut reader = base.clone();
+    reader.set_formula(0, a1("D1"), "B2+1")?;
+    for right in [writer, reader] {
+        let result = classify(&base, &left, &right)?;
+        assert_eq!(result.classification(), Classification::Conflict);
+        assert!(result.conflicts().iter().any(|pair| {
+            pair.left.kind == EditKind::Formula
+                && pair.left.target.start == at
+                && pair.left.target.end == at
+                && pair.left.affected.start == at
+                && pair.left.affected.end == a1("B2")
+                && pair.right.affected.start == a1("B2")
+        }));
+    }
+    Ok(())
+}
+
+#[test]
+fn separate_merges_intersect_the_same_active_spill() -> Result<()> {
+    let mut base = Workbook::new();
+    base.set_array_formula(0, a1("A1"), "{1,2;3,4}")?;
+    base.recalculate()?;
+    assert_eq!(base.spill_range(0, a1("A1")).unwrap().end, a1("B2"));
+    let left = with_merge(&base, "A2:A3")?;
+    let right = with_merge(&base, "B2:C2")?;
+    let result = classify(&base, &left, &right)?;
+    assert_eq!(result.classification(), Classification::Conflict);
+    assert!(result.conflicts().iter().any(|pair| {
+        pair.left.kind == EditKind::Merge
+            && pair.right.kind == EditKind::Merge
+            && pair.left.target.to_string() == "'Sheet1'!A2:A3"
+            && pair.right.target.to_string() == "'Sheet1'!B2:C2"
+            && pair.left.affected == pair.right.affected
+            && pair.left.affected.to_string() == "'Sheet1'!A1:B2"
+    }));
+    Ok(())
+}
+
+#[test]
+fn recalculating_an_unchanged_array_does_not_create_a_shared_edit() -> Result<()> {
+    for explicit in [true, false] {
+        let mut book = Workbook::new();
+        if explicit {
+            book.set_array_formula(0, a1("A1"), "{1,2;3,4}")?;
+        } else {
+            book.set_formula(0, a1("A1"), "{1,2;3,4}")?;
+        }
+        let base = Workbook::from_bytes(&book.to_bytes()?)?;
+        let mut left = base.clone();
+        let mut right = base.clone();
+        put(&mut left, 0, "D5", 1.)?;
+        put(&mut right, 0, "E6", 2.)?;
+        left.recalculate()?;
+        right.recalculate()?;
+        let result = classify(&base, &left, &right)?;
+        assert_eq!(
+            result.classification(),
+            Classification::Disjoint,
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_xml_extent_cannot_conflict_outside_the_live_spill() -> Result<()> {
+    let mut base = Workbook::new();
+    base.set_array_formula(0, a1("A1"), "{1,2;3,4}")?;
+    base.recalculate()?;
+    let bytes = base.to_bytes()?;
+    let stale = replace_part_text(&bytes, SHEET, |xml| {
+        assert!(xml.contains(r#"ref="A1:B2""#));
+        xml.replace(r#"ref="A1:B2""#, r#"ref="A1:C3""#)
+    });
+    let mut right = base.clone();
+    put(&mut right, 0, "C3", 3.)?;
+    let result = compare(
+        &bytes,
+        &Revision::new("Ana", &bytes, &stale)?,
+        &Revision::new("Bo", &bytes, &right.to_bytes()?)?,
+    )?;
+    assert_eq!(result.classification(), Classification::Disjoint);
+    assert!(result.versions()[0].verify_original(&stale));
+    Ok(())
+}
+
+#[test]
+fn people_relationship_requires_the_canonical_id() -> Result<()> {
+    let bytes = annotated()?.to_bytes()?;
+    let bad = replace_part_text(&bytes, "xl/_rels/workbook.xml.rels", |xml| {
+        assert!(xml.contains(r#"Id="sjPeople""#));
+        xml.replace(r#"Id="sjPeople""#, r#"Id="rId99""#)
+    });
+    assert!(matches!(
+        Workbook::from_bytes(&bad),
+        Err(Error::Unsupported(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn author_padding_cannot_create_a_second_identity() -> Result<()> {
+    let bytes = Workbook::new().to_bytes()?;
+    for padded in [" Ana ", " Ana", "Ana ", "\u{2003}Ana"] {
+        assert!(matches!(
+            Revision::new(padded, &bytes, &bytes),
+            Err(Error::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        Revision::new("Ana Lee", &bytes, &bytes)?.author(),
+        "Ana Lee"
+    );
+    Ok(())
+}
+
+#[test]
+fn undo_and_redo_restore_both_annotation_kinds_at_one_anchor() -> Result<()> {
+    let mut book = annotated()?;
+    let at = a1("C2");
+    let before = book.to_bytes()?;
+    book.save_undo_point("Review");
+    let mut updated = thread("revised");
+    updated.resolved = true;
+    book.set_threaded_comment(0, at, Some(updated.clone()))?;
+    book.set_legacy_note(0, at, None)?;
+    let after = book.to_bytes()?;
+    assert_eq!(book.undo().as_deref(), Some("Review"));
+    assert_eq!(book.to_bytes()?, before);
+    assert_eq!(book.redo().as_deref(), Some("Review"));
+    assert_eq!(book.to_bytes()?, after);
+    assert_eq!(book.sheets()[0].threaded_comments()[&at], updated);
+    assert!(!book.sheets()[0].legacy_notes().contains_key(&at));
+    Ok(())
+}
+
 #[test]
 fn merged_regions_and_dynamic_output_ranges_are_not_just_anchors() -> Result<()> {
     let empty = Workbook::new();
-    let merged = Workbook::from_bytes(&replace_part_text(&empty.to_bytes()?, SHEET, |xml| {
-        xml.replace(
-            "</worksheet>",
-            r#"<mergeCells count="1"><mergeCell ref="A2:D4"/></mergeCells></worksheet>"#,
-        )
-    }))?;
+    let merged = with_merge(&empty, "A2:D4")?;
     let mut a = merged.clone();
     let mut b = merged.clone();
     put(&mut a, 0, "A2", 1.)?;

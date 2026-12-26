@@ -239,7 +239,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
         let resolved = resolve_target("xl", target)?;
         match rel_type {
-            kind if annotations::is_people(kind, &resolved)
+            kind if annotations::is_people(&id, kind, &resolved)
                 && annotations.insert(resolved.clone()) => {}
             pivots::CACHE_REL => {
                 caches.insert(id, resolved);

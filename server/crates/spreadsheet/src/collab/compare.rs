@@ -238,13 +238,8 @@ impl Snapshot {
                 .push(area(book.sheets()[source].name(), start, end));
             Ok(())
         })?;
-        for (&(sheet, at), end) in &book.calc.array_anchors {
-            if let Some(end) = end {
-                outputs.insert(area(book.sheets()[sheet].name(), at, *end));
-            }
-        }
-        // A newly authored dynamic formula may have no serialized array ref.
-        // Derive its extent on this private copy, never from cached values.
+        // Serialized array refs can be absent, stale or anchor-only. Only
+        // recalculated and blocked targets describe the current footprint.
         book.recalculate()?;
         for spill in book.calc.spill.ranges.values() {
             outputs.insert(area(
@@ -278,6 +273,14 @@ impl Snapshot {
         })
     }
 
+    // Saving after recalculation also marks implicit spills as array formulas.
+    // Compare anchor membership independently of the cached XML extent.
+    fn array_anchor(&self, index: usize, at: CellAddr) -> bool {
+        self.book.calc.array_anchors.contains_key(&(index, at))
+            || self.book.spill_range(index, at).is_some()
+            || self.book.spill_diagnostic(index, at).is_some()
+    }
+
     fn changes(&self, next: &Self) -> Result<BTreeSet<Edit>> {
         let (base, branch) = (&self.book, &next.book);
         if base.sheet_count() != branch.sheet_count()
@@ -291,7 +294,17 @@ impl Snapshot {
         }
         let mut changes = Changes::default();
         for range in self.merges.symmetric_difference(&next.merges) {
-            changes.record(EditKind::Merge, range, range)?;
+            changes.expand(self, EditKind::Merge, range)?;
+            changes.expand(next, EditKind::Merge, range)?;
+        }
+        // An upstream edit can resize a spill without changing its formula.
+        // Expand each anchor once below, covering both full output rectangles.
+        let mut spill_changes = BTreeMap::<&str, BTreeSet<_>>::new();
+        for range in self.outputs.symmetric_difference(&next.outputs) {
+            spill_changes
+                .entry(&range.sheet)
+                .or_default()
+                .insert((EditKind::Formula, range.start));
         }
         for (index, (a, b)) in base.sheets().iter().zip(branch.sheets()).enumerate() {
             if (a.sheet_id(), a.name()) != (b.sheet_id(), b.name()) {
@@ -299,7 +312,7 @@ impl Snapshot {
                     "worksheet identity or order changed".into(),
                 ));
             }
-            let mut changed = BTreeSet::new();
+            let mut changed = spill_changes.remove(a.name()).unwrap_or_default();
             for (at, _) in a.cells().chain(b.cells()) {
                 let (old, new) = (a.cell(at), b.cell(at));
                 // A recalculated cache is not an authored value.
@@ -309,8 +322,7 @@ impl Snapshot {
                             && x.formula == y.formula
                             && x.style == y.style
                             && base.cell_format(index, at) == branch.cell_format(index, at)
-                            && base.calc.array_anchors.get(&(index, at))
-                                == branch.calc.array_anchors.get(&(index, at))
+                            && self.array_anchor(index, at) == next.array_anchor(index, at)
                     }
                     _ => false,
                 };

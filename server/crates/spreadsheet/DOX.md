@@ -967,14 +967,15 @@ explicit removal. `Sheet::threaded_comments` and `legacy_notes` are independent
 maps. The same cell can carry both, even when it has no value. A thread has
 one root, ordered direct replies and a resolved flag. Each message and note
 retains its author, text and Gregorian calendar day such as `2024-06-15`.
-Sheet copy, move and undo carry the annotations. Grid edits translate anchors
+Sheet copy, move, undo and redo carry the annotations. Grid edits translate anchors
 atomically and refuse deletion or overflow of an annotated cell. Cell clearing
 and range copying leave annotations in place.
 
 - `collab/package.rs` and `package/decode.rs` handle canonical
   `xl/threadedComments/threadedCommentN.xml`, `xl/persons/person.xml`,
   `xl/commentsN.xml`, `xl/drawings/vmlDrawingN.vml`, relationships and content
-  types. N is the sheet ID. Thread dates use midnight UTC. Legacy note dates
+  types. N is the sheet ID. The workbook person relationship requires the
+  ID `sjPeople`. Thread dates use midnight UTC. Legacy note dates
   use an ignorable Setjoin attribute since native notes lack a date field.
   Person and message IDs are deterministic package-local links regenerated
   on save. Reopening requires exact regeneration of these annotation parts.
@@ -982,7 +983,8 @@ and range copying leave annotations in place.
   rich text, mentions, nested replies and custom VML.
 - Per sheet, allow 256 threads, 256 notes, 64 replies per thread, 1,024
   messages total and 512 KiB of combined UTF-8 author, date and body data.
-  Each author is at most 256 bytes and each body at most 16 KiB. Annotation
+  Annotation and revision author labels are at most 256 bytes and reject
+  leading or trailing whitespace. Each body is at most 16 KiB. Annotation
   parts are capped at 4 MiB each and 16 MiB combined. The XML reader limits
   each parsed annotation document to 65,536 nodes and five element levels.
   VML is compared directly to the generated shapes.
@@ -994,10 +996,13 @@ and range copying leave annotations in place.
   `sha256()`. These hashes cannot authenticate labels or prove ancestry.
   The caller owns durable storage and must retain inputs on any error.
 - `collab/compare.rs` compares authored cell values, formulas, styles, array
-  extents, merges and complete annotations against the base, including
-  removals. It considers both old and new ranges, static transitive formula
-  inputs (including scoped names and table references), and declared,
-  recalculated and blocked spill regions. File caches never decide conflicts.
+  anchors, merges and complete annotations against the base, including
+  removals. It follows transitive formula inputs, including scoped names and
+  table references. Recalculated and blocked spill rectangles determine the
+  affected range, independently of the cached XML `ref`. A spill that appears,
+  disappears or changes size counts as an edit at its formula anchor even
+  when only an input changed. Merge edits and spill anchors expand against
+  both the original and revised ranges.
   Any shared rectangle on the same sheet, including a shared input or
   same-anchor edit, yields `Conflict`. `conflicts()` enumerates the target and
   affected range for each side of every overlap. `conflict_notice()` names

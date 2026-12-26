@@ -57,7 +57,8 @@ fn limit(exceeded: bool, what: &str) -> Result<()> {
 
 fn validate_author(author: &str) -> Result<()> {
     limit(author.len() > MAX_AUTHOR_BYTES, "author bytes")?;
-    if author.trim().is_empty()
+    if author.is_empty()
+        || author.trim() != author
         || author.chars().any(char::is_control)
         || !crate::value::is_xml_safe_text(author)
     {

@@ -148,8 +148,8 @@ pub(crate) fn sheet_links(book: &Workbook, sheet: &Sheet, index: usize) -> Resul
     Ok(xml)
 }
 
-pub(crate) fn is_people(kind: &str, path: &str) -> bool {
-    kind == Part::People.rel() && path == Part::People.path()
+pub(crate) fn is_people(id: &str, kind: &str, path: &str) -> bool {
+    id == Part::People.id() && kind == Part::People.rel() && path == Part::People.path()
 }
 
 pub(crate) fn is_annotation(sheet: u32, id: &str, kind: &str, path: &str) -> bool {
