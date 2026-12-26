@@ -12,6 +12,7 @@ pub mod exchange;
 pub mod exchange_artifact;
 pub mod import_export;
 pub mod lifecycle;
+pub mod mailbox_quota;
 pub mod mailboxes;
 pub mod migration;
 pub use setjoin_mime as mimeutil;
