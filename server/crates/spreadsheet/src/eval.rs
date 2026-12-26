@@ -30,6 +30,8 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+mod discrete;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -2806,7 +2808,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => discrete::evaluate(name, args, ctx),
     }
 }
 

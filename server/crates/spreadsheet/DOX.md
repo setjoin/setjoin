@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X19)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,61 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. X19 extends this set with the nine functions below.
+Unknown function names evaluate to `#NAME?`.
+
+### Discrete distributions and probability (X19, #1093)
+
+`src/eval/discrete.rs` accepts case-insensitive names with an optional
+`_xlfn.` prefix and returns scalar results. Scalar arguments use C02 number
+and boolean coercion. Counts truncate toward zero before domain checks.
+Wrong arity and failed coercion give `#VALUE!`, input errors propagate,
+and invalid domains and numeric overflow give `#NUM!`. Each `p` must lie
+in [0, 1]. A false cumulative flag requests the mass at the given count.
+A true flag sums through that count inclusively, with the zero-mean rule
+below. An omitted optional upper bound defaults to the lower bound.
+
+- `BINOM.DIST(k,n,p,cumulative)` requires `0 <= k <= n`.
+  `BINOM.DIST.RANGE(n,p,lo,[hi])` sums the inclusive interval with
+  `0 <= lo <= hi <= n`. The mass is concentrated at zero when `n=0`
+  or `p=0`, and at `n` when `p=1`.
+- `BINOM.INV(n,p,alpha)` requires `n >= 0` and `0 < alpha < 1`.
+  Binary search returns the smallest count whose computed CDF is at
+  least alpha, with no tolerance added to the comparison.
+- `POISSON.DIST(x,mean,cumulative)` requires nonnegative x and mean.
+  For zero mean, both flag values return 1 at x=0 and 0 at x>0.
+- `HYPGEOM.DIST(k,m,s,n,cumulative)` draws m items from a population of
+  n containing s successes. Both m and s must be in [1, n]. Even for a
+  CDF, k must lie between `max(0,m+s-n)` and `min(m,s)` inclusive.
+- `NEGBINOM.DIST(f,s,p,cumulative)` counts `f >= 0` failures before
+  `s >= 1` successes. At p=0 every finite count has zero probability.
+  At p=1 all mass is at zero failures.
+- `PERMUT(n,k)` multiplies k descending factors for `0 <= k <= n`.
+  `PERMUTATIONA(n,k)` computes `n^k` for nonnegative counts, including
+  k greater than n. Both return 1 for zero choices, including `0^0`.
+- `PROB(xs,ps,lo,[hi])` pairs numeric ranges or arrays in row order.
+  Dimensions must match exactly (`#N/A`). Scalars count as 1 by 1.
+  Blanks and nonnumeric items give `#VALUE!`. Every probability is checked
+  even outside the selected interval. The compensated total must satisfy
+  `abs(sum(ps) - 1) <= 1e-12` or the result is `#NUM!`. The result sums
+  all matching probabilities without normalization, including duplicates
+  and both endpoints. Reversed or empty selections return zero.
+
+Distribution counts through `2^53 - 1` are supported (including f+s).
+Small binomials through n=50 use integer coefficients. Larger binomials,
+Poisson, hypergeometric and negative binomial use log masses, a Stirling
+expansion and compensated log-sum-exp starting at the largest included
+mass. Each side stops at a log mass more than 50 below that peak. A peak
+below -800 rounds the entire sum to zero. Upper binomial CDFs use the
+complementary tail. Distribution sums exceeding 100,000 terms across all
+probes in one call return `#NUM!`. Counts beyond the supported limit also give
+`#NUM!`. The existing per-cell and recalculation budgets apply independently.
+
+`tests/x19_dist_discrete.rs` checks numerical references at 5e-12 relative
+tolerance (exact integer and error checks), bounds, cache poisoning, A1
+edits, incremental and full calculation, and XLSX save/reopen. **Native
+Windows Excel LTSC 2024 parity remains pending**, including the zero-mean
+case, coercion, numerical rounding and file interchange.
 
 ### Defined-name API
 
@@ -620,9 +672,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Run `cargo test -p setjoin-spreadsheet --test x19_dist_discrete`
+for the discrete probability cases alone. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
