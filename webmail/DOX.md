@@ -1035,6 +1035,23 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Legacy macro and add-in inventory (#1007)
+
+[`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
+synthetic descriptions of macros, VBA modules, XLM, Office Scripts, COM, VSTO,
+Office.js, connectors and workflows with separate static reviews. Supply
+plain data and record automatic triggers in `events`. A denial blocks the
+item. Missing evidence, approval, capabilities or an exact sample match
+leaves review pending. A reviewed null action means no native equivalent.
+Events, permissions, external dependencies or side effects require separate
+approval before a mapped workflow can be a native rebuild candidate.
+
+The [synthetic tests](src/lib/extensions/macroInventory.test.ts) cover these
+decisions and English, Chinese and German summaries. Retaining originals
+inactive is a recommendation. Original compatibility remains unverified.
+The pure model opens no files, loads no add-ins and executes or migrates
+nothing. Live inventory, approval and UI wiring and host validation remain pending.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
