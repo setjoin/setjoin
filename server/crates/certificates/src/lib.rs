@@ -1,6 +1,7 @@
 //! Certificate generation and shared Go certificate/PEM profile. Parsing grants no trust.
 #![forbid(unsafe_code)]
 pub mod certificate;
+pub mod hybrid_trust;
 pub mod self_signed;
 pub mod trust;
 use base64::Engine as _;
