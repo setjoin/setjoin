@@ -2973,6 +2973,24 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP document commit and lost receipt lookup (T08.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCommitReceiptReconcile.ts)
+and [synthetic tests](src/lib/erp/erpCommitReceiptReconcile.test.ts) are default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+One synthetic owning-reducer transaction advances a draft and its complete set
+of rows together with the audit, grant-bound task and notification intent.
+A final-row failure publishes nothing. A saved document leaves channel
+acceptance unconfirmed. Task claims and channel confirmation are outside T08.a.
+
+The host fixture supplies the operation key, request digest and receipt policy.
+Only durable mode retains a body-free receipt. The request key is separate from
+the granted effect key. A lost reply can be reconciled under current authority
+only when the original scope, grant generation, revisions and all four records
+agree. An ordinary second submission checks the current document state.
+No live server, UI, database, Odoo or migration execution occurs. Host verification
+and acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
