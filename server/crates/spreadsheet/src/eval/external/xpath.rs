@@ -139,12 +139,7 @@ pub(super) fn filter(xml: &str, path: &str, ctx: &mut EvalContext<'_>) -> Option
     }
 
     let mut path = Path(path.trim());
-    let absolute = path.0.starts_with('/');
-    let mut nodes = vec![if absolute {
-        doc.root()
-    } else {
-        doc.root_element()
-    }];
+    let mut nodes = vec![doc.root()];
     if path.0.starts_with("./") {
         path.eat(".");
     }

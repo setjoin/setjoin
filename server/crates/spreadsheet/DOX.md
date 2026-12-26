@@ -427,9 +427,11 @@ UTF-8 byte limit. XPath has a 1,024-byte and 32-step limit. Extracting
 element string values allows 65,536 total node visits, including repeated
 visits to nested matches. Normal work and array budgets also apply.
 
-- Leading `/` starts at the document node. Bare or `./` paths start at
-  the document element. `/` selects children and `//` selects children of
-  each descendant-or-self context. Matches are unique in document order.
+- All paths start at the XPath 1.0 document node (`/`). The document
+  element is its child, so `root/g`, `./root/g` and `/root/g` are equivalent.
+  `/` selects children and `//` selects children of each descendant-or-self
+  context. Both `//r` and `.//r` can match the document element itself.
+  Matches are unique in document order.
 - Use `*` or case-sensitive ASCII names matching `[A-Za-z_][A-Za-z0-9_.-]*`.
   An element step may have one exact attribute test `[@id='abc']` (either
   quote style, whitespace allowed around `=` and before the closing bracket)

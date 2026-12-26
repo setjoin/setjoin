@@ -82,8 +82,8 @@ fn xml_location_paths_return_text_and_respect_sibling_positions() {
     let xml = r#"<root><g><v id="a">A&amp;B</v><v id="b/c]">01</v></g><g><v>z</v></g></root>"#;
     for (path, expected) in [
         ("/root/g[1]/v[2]", "01"),
-        ("./g[1]/v[1]/text()", "A&B"),
-        ("g[1]/v[2]/@id", "b/c]"),
+        ("./root/g[1]/v[1]/text()", "A&B"),
+        ("root/g[1]/v[2]/@id", "b/c]"),
         ("//v[@id='b/c]']", "01"),
         (r#"/root//v[@id = "a"][1]/@id"#, "a"),
         ("/root/*[2]", "z"),
@@ -92,10 +92,33 @@ fn xml_location_paths_return_text_and_respect_sibling_positions() {
     ] {
         assert_eq!(query(xml, path), text(expected), "{path}");
     }
+    for path in ["g[1]/v[2]", "./g[1]/v[1]"] {
+        assert_eq!(query(xml, path), error("#VALUE!"), "{path}");
+    }
     let mixed = "<r>abc<i>de</i>fg<![CDATA[<h>]]></r>";
     assert_eq!(query(mixed, "/r"), text("abcdefg<h>"));
     assert_eq!(query(mixed, "/r/text()[1]"), text("abc"));
     assert_eq!(query("<r/>", "/r"), text(""));
+}
+
+#[test]
+fn relative_xpath_starts_at_the_document_node() {
+    let nested = "<r><r>inner</r>outer</r>";
+    for path in ["r", "./r"] {
+        assert_eq!(query(nested, path), text("innerouter"), "{path}");
+    }
+    assert_eq!(query("<r>ok</r>", ".//r"), text("ok"));
+
+    let xml = "<root><g><v>01</v></g></root>";
+    for path in ["root/g/v", "./root/g/v"] {
+        assert_eq!(query(xml, path), text("01"), "{path}");
+    }
+    for path in ["g/v", "./g/v"] {
+        assert_eq!(query(xml, path), error("#VALUE!"), "{path}");
+    }
+    for path in ["@id", "./@id"] {
+        assert_eq!(query("<r id='1'/>", path), error("#VALUE!"), "{path}");
+    }
 }
 
 #[test]
