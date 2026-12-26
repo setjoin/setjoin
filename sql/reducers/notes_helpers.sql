@@ -30,7 +30,9 @@ AS $$
     'page.conflict_copy',
     'page.move',
     'page.copy',
-    'page.delete'
+    'page.delete',
+    'page.mail_ref_attach',
+    'page.mail_ref_detach'
   ]::text[]
 $$;
 

@@ -15,13 +15,14 @@
 //! requires separately approved isolation.
 
 mod diagnostics;
-mod document;
-mod engine;
+pub(crate) mod document;
+pub(crate) mod engine;
 mod font;
-mod linebreak;
+pub(crate) mod linebreak;
 mod section;
 
 pub use diagnostics::{LayoutDiagnostic, MissingFont};
+pub(crate) use document::apply_properties;
 pub use document::{
     Alignment, DocumentEditError, LayoutDocument, LayoutParagraph, LayoutRun, LineSpacing,
 };

@@ -1,4 +1,4 @@
-//! Independent-copy save: rebuild only `word/document.xml`, raw-copy every
+//! Independent-copy save: rebuild one selected XML part, raw-copy every
 //! other entry, and never overwrite an existing destination file.
 
 use std::fs::OpenOptions;
@@ -21,6 +21,16 @@ pub(crate) fn rewrite_package(
     document_xml: &[u8],
     limits: &Limits,
 ) -> Result<Vec<u8>, SaveError> {
+    rewrite_part(original, DOCUMENT_PART, document_xml, limits)
+}
+
+/// Replace one existing part of an inspected package.
+pub(crate) fn rewrite_part(
+    original: &[u8],
+    part: &str,
+    replacement: &[u8],
+    limits: &Limits,
+) -> Result<Vec<u8>, SaveError> {
     let mut source = ZipArchive::new(Cursor::new(original))
         .map_err(|error| SaveError::Package(format!("reopen original package: {error}")))?;
     let comment = source.comment().to_vec();
@@ -38,15 +48,15 @@ pub(crate) fn rewrite_package(
             .name()
             .map_err(|error| SaveError::Package(format!("entry {index} name: {error}")))?
             .into_owned();
-        if name == DOCUMENT_PART {
+        if name == part {
             let options = file.options();
             drop(file);
             writer
                 .start_file(name, options)
-                .map_err(|error| SaveError::Package(format!("start document part: {error}")))?;
+                .map_err(|error| SaveError::Package(format!("start {part}: {error}")))?;
             writer
-                .write_all(document_xml)
-                .map_err(|error| SaveError::Package(format!("write document part: {error}")))?;
+                .write_all(replacement)
+                .map_err(|error| SaveError::Package(format!("write {part}: {error}")))?;
         } else {
             writer
                 .raw_copy_file(file)

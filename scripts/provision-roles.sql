@@ -609,6 +609,11 @@ BEGIN
       ON TABLE public.notes_notebooks, public.notes_sections, public.notes_pages
       TO setjoin_app, setjoin_worker;
   END IF;
+  IF to_regclass('public.notes_page_email_refs') IS NOT NULL THEN
+    ALTER TABLE public.notes_page_email_refs OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_page_email_refs FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, DELETE ON TABLE public.notes_page_email_refs TO setjoin_app, setjoin_worker;
+  END IF;
   IF to_regclass('public.notes_operation_receipts') IS NOT NULL THEN
     ALTER TABLE public.notes_operation_receipts OWNER TO setjoin_owner;
     REVOKE ALL ON TABLE public.notes_operation_receipts FROM PUBLIC, setjoin_app, setjoin_worker;
@@ -641,7 +646,9 @@ BEGIN
     FOREACH v_sig IN ARRAY ARRAY[
       'public.notes_account_active(bigint)',
       'public.notes_notebook_role(bigint,uuid)',
-      'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)'
+      'public.notes_audit_write(bigint,uuid,text,text,uuid,text,uuid,text,inet)',
+      'public.notes_mail_ref_can_read(bigint,bigint,bigint,timestamptz)',
+      'public.notes_mail_ref_resolve_one(uuid,bigint,bigint,bigint,timestamptz)'
     ] LOOP
       IF to_regprocedure(v_sig) IS NOT NULL THEN
         EXECUTE format('ALTER FUNCTION %s OWNER TO setjoin_worker', v_sig);

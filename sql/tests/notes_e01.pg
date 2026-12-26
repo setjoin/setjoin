@@ -1,0 +1,460 @@
+-- pgTAP: notes_e01.pg — E01 (#998, ARCH-045) Quick Notes & Zero-Copy Live-Authorized Mail Refs.
+-- Uses safe historical date '2024-06-15T09:00:00Z' inside BEGIN..ROLLBACK.
+-- Satisfies rls-denial-allowlist.txt and rls-allow-allowlist.txt for notes_page_email_refs.
+BEGIN;
+SELECT plan(54);
+
+-- Ensure 2024-06 partitions exist inside this rolled-back transaction so
+-- historical fixture rows never land in DEFAULT partitions.
+CREATE TABLE IF NOT EXISTS public.messages_2024_06
+  PARTITION OF public.messages
+  FOR VALUES FROM ('2024-06-01 00:00:00+00') TO ('2024-07-01 00:00:00+00');
+CREATE TABLE IF NOT EXISTS public.message_tags_2024_06
+  PARTITION OF public.message_tags
+  FOR VALUES FROM ('2024-06-01 00:00:00+00') TO ('2024-07-01 00:00:00+00');
+
+-- ── Static schema / ACL / helper security posture ──────────────────────────
+SELECT is(
+  (SELECT relrowsecurity AND relforcerowsecurity
+     FROM pg_class
+    WHERE oid = 'public.notes_page_email_refs'::regclass),
+  true,
+  'notes_page_email_refs has ENABLE + FORCE ROW LEVEL SECURITY');
+SELECT is(
+  (SELECT array_agg(attname::text ORDER BY attname)
+     FROM pg_attribute
+    WHERE attrelid = 'public.notes_page_email_refs'::regclass
+      AND attnum > 0 AND NOT attisdropped),
+  ARRAY['created_at','id','owner_user_id','page_id','source_mailbox_id','source_message_id','source_received_at']::text[],
+  'notes_page_email_refs stores ONLY zero-copy pointer columns (no subject/body/sender/snippet/digest)');
+SELECT is(
+  (SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 'public.notes_page_email_refs'::regclass
+      AND contype = 'f'
+      AND confrelid IN ('public.mailboxes'::regclass, 'public.messages'::regclass)),
+  0::bigint,
+  'notes_page_email_refs has zero FKs to mailboxes or messages');
+SELECT is(
+  has_table_privilege('setjoin_app', 'public.notes_page_email_refs', 'SELECT')
+    AND has_table_privilege('setjoin_app', 'public.notes_page_email_refs', 'INSERT')
+    AND has_table_privilege('setjoin_app', 'public.notes_page_email_refs', 'DELETE')
+    AND NOT has_table_privilege('setjoin_app', 'public.notes_page_email_refs', 'UPDATE'),
+  true,
+  'setjoin_app has SELECT/INSERT/DELETE and NO UPDATE on notes_page_email_refs');
+SELECT is(
+  (SELECT count(*) FROM pg_proc p
+    WHERE p.oid IN (
+      'public.notes_mail_ref_can_read(bigint,bigint,bigint,timestamptz)'::regprocedure,
+      'public.notes_mail_ref_resolve_one(uuid,bigint,bigint,bigint,timestamptz)'::regprocedure
+    )
+      AND p.proowner = 'setjoin_worker'::regrole
+      AND p.prosecdef
+      AND p.provolatile = 's'
+      AND p.proconfig @> ARRAY['search_path=pg_catalog, public']
+      AND NOT has_function_privilege('public', p.oid, 'EXECUTE')
+      AND has_function_privilege('setjoin_app', p.oid, 'EXECUTE')
+      AND has_function_privilege('setjoin_worker', p.oid, 'EXECUTE')),
+  2::bigint,
+  'both mail-ref helpers are worker-owned SECURITY DEFINER STABLE with pinned search_path');
+SELECT is(
+  array_length(notes_audit_actions(), 1),
+  14,
+  'notes_audit_actions carries all 14 E03+E01 audit actions');
+SELECT ok(
+  'page.mail_ref_attach' = ANY(notes_audit_actions())
+    AND 'page.mail_ref_detach' = ANY(notes_audit_actions()),
+  'notes_audit_actions includes page.mail_ref_attach and page.mail_ref_detach');
+
+-- ── Fixtures (safe historical date 2024-06-15T09:00:00Z) ───────────────────
+SELECT mk_account('e01a') AS mba \gset
+SELECT user_id AS ua FROM mailboxes WHERE id = :mba \gset
+SELECT mk_account('e01b') AS mbb \gset
+SELECT user_id AS ub FROM mailboxes WHERE id = :mbb \gset
+SELECT mk_account('e01c') AS mbc \gset
+SELECT user_id AS uc FROM mailboxes WHERE id = :mbc \gset
+SELECT mk_account('e01d') AS mbd \gset
+SELECT user_id AS ud FROM mailboxes WHERE id = :mbd \gset
+SELECT mk_account('e01e') AS mbe \gset
+SELECT user_id AS ue FROM mailboxes WHERE id = :mbe \gset
+SELECT mk_shared_mailbox('e01shared') AS mbs \gset
+SELECT mk_account('e01susp') AS mbsusp \gset
+SELECT user_id AS ususp FROM mailboxes WHERE id = :mbsusp \gset
+
+UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
+INSERT INTO user_app_entitlements (user_id, app, enabled) VALUES
+  (:ua, 'notes', true), (:ua, 'mail', true),
+  (:ub, 'notes', true), (:ub, 'mail', true),
+  (:uc, 'notes', true), (:uc, 'mail', false),
+  (:ud, 'notes', true), (:ud, 'mail', true),
+  (:ue, 'notes', true), (:ue, 'mail', true),
+  (:ususp, 'notes', true), (:ususp, 'mail', true)
+  ON CONFLICT (user_id, app) DO UPDATE SET enabled = EXCLUDED.enabled;
+
+INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES
+  (:mbs, :ud, 'read', :ua),
+  (:mbs, :ue, 'manage_calendar', :ua);
+
+-- Ensure mailbox_lifecycle rows are active where lifecycle is enabled.
+INSERT INTO mailbox_lifecycle (mailbox_id, binding_state, bound_user_id, access_state)
+SELECT id, 'bound', user_id, 'active' FROM mailboxes WHERE id IN (:mba, :mbb, :mbc, :mbd, :mbe, :mbsusp)
+ON CONFLICT (mailbox_id) DO UPDATE SET binding_state = 'bound', bound_user_id = EXCLUDED.bound_user_id, access_state = 'active';
+INSERT INTO mailbox_lifecycle (mailbox_id, binding_state, bound_user_id, access_state)
+VALUES (:mbs, 'shared', NULL, 'active')
+ON CONFLICT (mailbox_id) DO UPDATE SET binding_state = 'shared', bound_user_id = NULL, access_state = 'active';
+
+-- Seed messages on 2024-06-15T09:00:00Z.
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, from_name, body_text, thread_id, raw_ref, received_at) VALUES
+  (998001, :mba, get_tag_id('Inbox', :mba), '<e01-m1@test>', 'Quarterly plan', 'boss@test.example', 'Boss', 'Please review Q3 numbers carefully.', 'th-e01-1', 'raw-1', '2024-06-15T09:00:00Z'::timestamptz),
+  (998002, :mba, get_tag_id('Inbox', :mba), '<e01-m2@test>', 'Suspicious zip', 'evil@test.example', 'Evil', 'Quarantined body.', 'th-e01-2', 'raw-2', '2024-06-15T09:00:00Z'::timestamptz),
+  (998003, :mba, get_tag_id('Inbox', :mba), '<e01-m3@test>', 'Tagged quarantine', 'q@test.example', 'Q', 'Tagged quarantine body.', 'th-e01-3', 'raw-3', '2024-06-15T09:00:00Z'::timestamptz),
+  (998004, :mba, get_tag_id('Inbox', :mba), '<e01-m4@test>', 'Deleted mail', 'del@test.example', 'Del', 'Deleted body.', 'th-e01-4', 'raw-4', '2024-06-15T09:00:00Z'::timestamptz),
+  (998005, :mbs, get_tag_id('Inbox', :mbs), '<e01-ms@test>', 'Shared inbox ticket', 'cust@test.example', 'Customer', 'Need help with invoice 42.', 'th-e01-5', 'raw-5', '2024-06-15T09:00:00Z'::timestamptz),
+  (998006, :mbsusp, get_tag_id('Inbox', :mbsusp), '<e01-susp@test>', 'Suspended mail', 's@test.example', 'S', 'Suspended body.', 'th-e01-6', 'raw-6', '2024-06-15T09:00:00Z'::timestamptz),
+  (998007, :mba, get_tag_id('Inbox', :mba), '<e01-m7@test>', 'Standard note mail', 'std@test.example', 'Std', 'Standard note body.', 'th-e01-7', 'raw-7', '2024-06-15T09:00:00Z'::timestamptz),
+  (998008, :mba, get_tag_id('Inbox', :mba), '<e01-m8@test>', 'Second mail', 'two@test.example', 'Two', 'Second body.', 'th-e01-8', 'raw-8', '2024-06-15T09:00:00Z'::timestamptz);
+
+-- Quarantine M2 via quarantined_messages (no receipt timestamp).
+INSERT INTO quarantined_messages (id, message_id, mailbox_id, original_tag, reason, reason_type)
+VALUES (998902, 998002, :mba, 'Inbox', 'virus test', 'virus');
+
+-- Quarantine M3 via message_tags + tags.exclusive_group = 'quarantine'.
+INSERT INTO tags (mailbox_id, name, tag_type, exclusive_group)
+VALUES (:mba, 'E01Quarantine', 'system', 'quarantine')
+ON CONFLICT (mailbox_id, name) DO UPDATE SET exclusive_group = 'quarantine';
+INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+SELECT 998003, '2024-06-15T09:00:00Z'::timestamptz, t.id, 'system', true
+  FROM tags t WHERE t.mailbox_id = :mba AND t.name = 'E01Quarantine';
+
+-- Soft-delete M4.
+UPDATE messages SET is_deleted = true, deleted_at = '2024-06-15T10:00:00Z'::timestamptz
+ WHERE id = 998004 AND mailbox_id = :mba AND received_at = '2024-06-15T09:00:00Z'::timestamptz;
+
+-- ── Zero side-effect denial checks as User A ────────────────────────────────
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT set_config('app.capture_notify', 'on', true);
+
+SELECT is(
+  notes_quick_list(:ua),
+  '{"items":[]}'::jsonb,
+  'notes_quick_list returns empty items without creating quick container');
+SELECT is(
+  (SELECT count(*) FROM notes_notebooks WHERE owner_user_id = :ua AND kind = 'quick_notes'),
+  0::bigint,
+  'notes_quick_list did not create quick_notes container');
+
+SELECT throws_ok(
+  format($$ SELECT notes_quick_page_from_mail(%s, %s, 998005, '2024-06-15T09:00:00Z'::timestamptz,
+            'Sneaky', '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+            'e0100000-0000-4000-8000-000000000001'::uuid, repeat('1', 64)) $$, :ua, :mbs),
+  'BZ334',
+  NULL,
+  'notes_quick_page_from_mail rejects unauthorized mail with BZ334');
+SELECT is(
+  (SELECT count(*) FROM notes_notebooks WHERE owner_user_id = :ua AND kind = 'quick_notes'),
+  0::bigint,
+  'unauthorized quick_page_from_mail creates ZERO quick_notes container');
+
+-- Live authz negative checks on M2/M3/M4.
+SELECT is(
+  notes_mail_ref_can_read(:ua, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz),
+  true,
+  'owner can read live authorized message M1');
+SELECT is(
+  notes_mail_ref_can_read(:ua, :mba, 998002, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'quarantined_messages active row denies can_read');
+SELECT is(
+  notes_mail_ref_can_read(:ua, :mba, 998003, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'message_tags exclusive_group=quarantine denies can_read');
+SELECT is(
+  notes_mail_ref_can_read(:ua, :mba, 998004, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'soft-deleted message denies can_read');
+SELECT is(
+  notes_mail_ref_can_read(:ub, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'forged user_id mismatch against app.current_user_id denies can_read');
+
+-- ── Quick page from mail: created -> existing -> replay -> BZ339 ────────────
+SELECT notes_quick_page_from_mail(
+  :ua, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz,
+  'Follow up Q3',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Check metrics"}]}]}'::jsonb,
+  ARRAY['Finance', ' Q3 '], 'yellow',
+  'e0100000-0000-4000-8000-000000000010'::uuid, repeat('a', 64)
+) AS qres \gset
+SELECT is(:'qres'::jsonb ->> 'outcome', 'created', 'first quick_page_from_mail returns created');
+SELECT :'qres'::jsonb ->> 'pageId' AS qpage \gset
+SELECT :'qres'::jsonb ->> 'refId' AS qref \gset
+
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0 ->> 'id',
+  :'qref',
+  'notes RLS allow: owner attaches and reads mail ref as setjoin_app');
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0 ->> 'state',
+  'available',
+  'available mail ref resolves live state=available');
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0 ->> 'subject',
+  'Quarterly plan',
+  'available mail ref resolves live subject');
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0 ->> 'snippet',
+  'Please review Q3 numbers carefully.',
+  'available mail ref resolves live snippet');
+
+-- Duplicate quick_page_from_mail on same mail returns outcome='existing'.
+SELECT notes_quick_page_from_mail(
+  :ua, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz,
+  'Ignored second title',
+  '{"type":"doc","content":[]}'::jsonb,
+  ARRAY[]::text[], NULL,
+  'e0100000-0000-4000-8000-000000000011'::uuid, repeat('b', 64)
+) AS qdup \gset
+SELECT is(:'qdup'::jsonb ->> 'outcome', 'existing', 'second quick_page_from_mail returns existing');
+SELECT is(:'qdup'::jsonb ->> 'pageId', :'qpage', 'existing quick_page_from_mail returns original pageId');
+SELECT is(:'qdup'::jsonb ->> 'refId', :'qref', 'existing quick_page_from_mail returns original refId');
+
+-- Idempotency replay returns first response; digest mismatch raises BZ339.
+SELECT is(
+  notes_quick_page_from_mail(
+    :ua, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz,
+    'Follow up Q3',
+    '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Check metrics"}]}]}'::jsonb,
+    ARRAY['Finance', ' Q3 '], 'yellow',
+    'e0100000-0000-4000-8000-000000000010'::uuid, repeat('a', 64)
+  ) ->> 'outcome',
+  'created',
+  'quick_page_from_mail receipt replay returns original outcome=created');
+SELECT throws_ok(
+  format($$ SELECT notes_quick_page_from_mail(%s, %s, 998001, '2024-06-15T09:00:00Z'::timestamptz,
+            'Diff', '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+            'e0100000-0000-4000-8000-000000000010'::uuid, repeat('c', 64)) $$, :ua, :mba),
+  'BZ339',
+  NULL,
+  'quick_page_from_mail rejects reused operation_id with different digest');
+
+-- ── Standard page attach, unchanged, cross-page BZ338, existing return ──────
+SELECT notes_notebook_create(:ua, 'Work NB',
+  'e0100000-0000-4000-8000-000000000020'::uuid, repeat('d', 64)) ->> 'id' AS nbid \gset
+SELECT notes_section_create(:ua, :'nbid'::uuid, 'General',
+  'e0100000-0000-4000-8000-000000000021'::uuid, repeat('e', 64), NULL, NULL) ->> 'id' AS secid \gset
+SELECT notes_page_create(:ua, :'secid'::uuid, 'Std page',
+  '{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"Standard content"}]}]}'::jsonb,
+  NULL, NULL, NULL,
+  'e0100000-0000-4000-8000-000000000022'::uuid, repeat('f', 64), NULL, NULL) ->> 'id' AS spage \gset
+
+SELECT notes_page_mail_ref_attach(
+  :ua, :'spage'::uuid, :mba, 998007, '2024-06-15T09:00:00Z'::timestamptz,
+  'e0100000-0000-4000-8000-000000000023'::uuid, repeat('2', 64)
+) AS sattach \gset
+SELECT is(:'sattach'::jsonb ->> 'outcome', 'attached', 'attach to standard page returns attached');
+SELECT is(
+  notes_page_mail_ref_attach(
+    :ua, :'spage'::uuid, :mba, 998007, '2024-06-15T09:00:00Z'::timestamptz,
+    'e0100000-0000-4000-8000-000000000024'::uuid, repeat('3', 64)
+  ) ->> 'outcome',
+  'unchanged',
+  'same-page attach is idempotent and returns unchanged');
+SELECT throws_ok(
+  format($$ SELECT notes_page_mail_ref_attach(%s, %L::uuid, %s, 998007, '2024-06-15T09:00:00Z'::timestamptz,
+            'e0100000-0000-4000-8000-000000000025'::uuid, repeat('4', 64)) $$, :ua, :'qpage', :mba),
+  'BZ338',
+  NULL,
+  'different-page attach raises BZ338 conflict (never raw 23505)');
+
+-- quick_page_from_mail on mail linked to a STANDARD page returns outcome='existing' with standard container ids.
+SELECT notes_quick_page_from_mail(
+  :ua, :mba, 998007, '2024-06-15T09:00:00Z'::timestamptz,
+  'Ignored', '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+  'e0100000-0000-4000-8000-000000000026'::uuid, repeat('5', 64)
+) AS sexisting \gset
+SELECT is(:'sexisting'::jsonb ->> 'outcome', 'existing', 'quick_page_from_mail finds existing standard page');
+SELECT is(:'sexisting'::jsonb ->> 'notebookId', :'nbid', 'existing standard page returns its actual notebookId');
+SELECT is(:'sexisting'::jsonb ->> 'sectionId', :'secid', 'existing standard page returns its actual sectionId');
+
+-- notes_page_get_by_mail
+SELECT is(
+  notes_page_get_by_mail(:ua, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz) ->> 'id',
+  :'qpage',
+  'notes_page_get_by_mail returns linked page when authorized');
+SELECT is(
+  notes_page_get_by_mail(:ua, :mba, 998008, '2024-06-15T09:00:00Z'::timestamptz),
+  NULL::jsonb,
+  'notes_page_get_by_mail returns NULL for unlinked mail');
+
+-- Search: whitespace-only query + whitespace-only category rejected; category-only works.
+SELECT throws_ok(
+  format($$ SELECT notes_search(%s, '   ', NULL, NULL, e' \t ', 10, NULL) $$, :ua),
+  'BZ335',
+  NULL,
+  'notes_search rejects whitespace-only q and whitespace-only category');
+SELECT is(
+  notes_search(:ua, '', NULL, NULL, '  q3  ', 10, NULL) -> 'items' -> 0 ->> 'pageId',
+  :'qpage',
+  'notes_search accepts empty q with valid normalized category');
+SELECT is(
+  notes_search(:ua, '', NULL, NULL, 'q3', 10, NULL) -> 'items' -> 0 ->> 'color',
+  'yellow',
+  'notes_search projects color on hits');
+SELECT is(
+  notes_search(:ua, '', NULL, NULL, 'q3', 10, NULL) -> 'items' -> 0 -> 'categories',
+  '["Finance","Q3"]'::jsonb,
+  'notes_search projects categories on hits');
+SELECT ok(
+  (notes_search(:ua, '', NULL, NULL, 'q3', 10, NULL) -> 'items' -> 0 ->> 'createdAt') IS NOT NULL
+    AND NOT ((notes_search(:ua, '', NULL, NULL, 'q3', 10, NULL) -> 'items' -> 0) ? 'mailRefs'),
+  'notes_search projects createdAt and omits mail metadata');
+
+-- notes_quick_list returns quick note with live mailRefs + category filter.
+SELECT is(
+  notes_quick_list(:ua, 'finance', 10, NULL) -> 'items' -> 0 ->> 'pageId',
+  :'qpage',
+  'notes_quick_list filters by normalized category');
+
+-- setjoin_app cannot UPDATE notes_page_email_refs.
+SELECT throws_ok(
+  format($$ UPDATE notes_page_email_refs SET source_message_id = 1 WHERE id = %L::uuid $$, :'qref'),
+  '42501',
+  NULL,
+  'setjoin_app cannot UPDATE notes_page_email_refs');
+
+-- ── Foreign user isolation (RLS denial) ─────────────────────────────────────
+SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT is(
+  (SELECT count(*) FROM notes_page_email_refs),
+  0::bigint,
+  'notes RLS denial: foreign user sees zero mail refs');
+
+-- ── Entitlement / delegate / revocation / lifecycle / tombstone detach ──────
+SELECT set_config('app.current_user_id', :uc::text, true);
+SELECT is(
+  notes_mail_ref_can_read(:uc, :mba, 998001, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'missing mail entitlement denies notes_mail_ref_can_read');
+
+SELECT set_config('app.current_user_id', :ue::text, true);
+SELECT is(
+  notes_mail_ref_can_read(:ue, :mbs, 998005, '2024-06-15T09:00:00Z'::timestamptz),
+  false,
+  'manage_calendar-only delegate cannot read shared mail ref');
+
+SELECT set_config('app.current_user_id', :ud::text, true);
+SELECT is(
+  notes_mail_ref_can_read(:ud, :mbs, 998005, '2024-06-15T09:00:00Z'::timestamptz),
+  true,
+  'read delegate can read shared mail ref');
+SELECT notes_quick_page_from_mail(
+  :ud, :mbs, 998005, '2024-06-15T09:00:00Z'::timestamptz,
+  'Delegate note', '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], 'blue',
+  'e0100000-0000-4000-8000-000000000030'::uuid, repeat('6', 64)
+) AS dres \gset
+SELECT :'dres'::jsonb ->> 'pageId' AS dpage \gset
+SELECT :'dres'::jsonb ->> 'refId' AS dref \gset
+
+-- Revoke delegate D -> tombstone preserves id and omits ALL mail metadata.
+RESET ROLE;
+DELETE FROM mailbox_delegates WHERE mailbox_id = :mbs AND user_id = :ud;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ud::text, true);
+
+SELECT is(
+  notes_page_get(:ud, :'dpage'::uuid) -> 'mailRefs' -> 0,
+  jsonb_build_object('id', :'dref'::uuid, 'state', 'inaccessible'),
+  'revoked delegate sees exact tombstone {id, state:inaccessible} with zero mail metadata');
+SELECT is(
+  notes_page_get_by_mail(:ud, :mbs, 998005, '2024-06-15T09:00:00Z'::timestamptz),
+  NULL::jsonb,
+  'notes_page_get_by_mail returns NULL after delegate revocation');
+SELECT is(
+  notes_page_mail_ref_detach(
+    :ud, :'dpage'::uuid, :'dref'::uuid,
+    'e0100000-0000-4000-8000-000000000031'::uuid, repeat('7', 64)
+  ) ->> 'outcome',
+  'detached',
+  'owner can detach inaccessible tombstone using returned note-side id');
+SELECT throws_ok(
+  format($$ SELECT notes_page_mail_ref_detach(%s, %L::uuid, %L::uuid,
+            'e0100000-0000-4000-8000-000000000032'::uuid, repeat('8', 64)) $$,
+         :ud, :'dpage', :'dref'),
+  'BZ334',
+  NULL,
+  'detaching already-absent ref returns BZ334');
+
+-- Suspended mailbox lifecycle denies read & yields tombstone.
+SELECT set_config('app.current_user_id', :ususp::text, true);
+SELECT notes_quick_page_from_mail(
+  :ususp, :mbsusp, 998006, '2024-06-15T09:00:00Z'::timestamptz,
+  'Susp note', '{"type":"doc","content":[]}'::jsonb, ARRAY[]::text[], NULL,
+  'e0100000-0000-4000-8000-000000000040'::uuid, repeat('9', 64)
+) AS suspres \gset
+SELECT :'suspres'::jsonb ->> 'pageId' AS susppage \gset
+SELECT :'suspres'::jsonb ->> 'refId' AS suspref \gset
+RESET ROLE;
+UPDATE mailboxes SET enabled = false WHERE id = :mbsusp;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ususp::text, true);
+SELECT is(
+  notes_page_get(:ususp, :'susppage'::uuid) -> 'mailRefs' -> 0,
+  jsonb_build_object('id', :'suspref'::uuid, 'state', 'inaccessible'),
+  'disabled mailbox resolves mail ref to exact tombstone');
+
+-- Live quarantine transition hides previously available ref on User A.
+RESET ROLE;
+INSERT INTO quarantined_messages (id, message_id, mailbox_id, original_tag, reason, reason_type)
+VALUES (998901, 998001, :mba, 'Inbox', 'late quarantine', 'dlp');
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0,
+  jsonb_build_object('id', :'qref'::uuid, 'state', 'inaccessible'),
+  'quarantining a linked message immediately turns mailRef into tombstone');
+
+-- Disable mail entitlement on User A -> tombstone.
+RESET ROLE;
+DELETE FROM quarantined_messages WHERE id = 998901;
+UPDATE user_app_entitlements SET enabled = false WHERE user_id = :ua AND app = 'mail';
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT is(
+  notes_page_get(:ua, :'qpage'::uuid) -> 'mailRefs' -> 0,
+  jsonb_build_object('id', :'qref'::uuid, 'state', 'inaccessible'),
+  'disabling mail entitlement immediately turns mailRef into tombstone');
+
+-- ── Per-page 50-ref cap (BZ335) ─────────────────────────────────────────────
+RESET ROLE;
+UPDATE user_app_entitlements SET enabled = true WHERE user_id = :ua AND app = 'mail';
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, thread_id, raw_ref, received_at)
+SELECT 998100 + g, :mba, get_tag_id('Inbox', :mba),
+       format('<e01-cap-%s@test>', g), format('Cap %s', g),
+       'cap@test.example', format('th-cap-%s', g), format('raw-cap-%s', g),
+       '2024-06-15T09:00:00Z'::timestamptz
+  FROM generate_series(1, 50) AS g;
+INSERT INTO notes_page_email_refs (owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at)
+SELECT :ua, :'qpage'::uuid, :mba, 998100 + g, '2024-06-15T09:00:00Z'::timestamptz
+  FROM generate_series(1, 49) AS g;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', :ua::text, true);
+SELECT throws_ok(
+  format($$ SELECT notes_page_mail_ref_attach(%s, %L::uuid, %s, 998150, '2024-06-15T09:00:00Z'::timestamptz,
+            'e0100000-0000-4000-8000-000000000050'::uuid, repeat('0', 64)) $$, :ua, :'qpage', :mba),
+  'BZ335',
+  NULL,
+  'attaching 51st mail ref on one page raises BZ335 cap error');
+
+-- ── Account erasure purge cleans mail refs before pages ─────────────────────
+RESET ROLE;
+SELECT notes_purge_user(:ua);
+SELECT is(
+  (SELECT count(*) FROM notes_page_email_refs WHERE owner_user_id = :ua),
+  0::bigint,
+  'notes_purge_user removes all notes_page_email_refs for erased user');
+
+-- Leave feature.notes default-OFF even inside rollback.
+UPDATE feature_toggles SET enabled = false WHERE key = 'feature.notes';
+
+SELECT * FROM finish();
+ROLLBACK;

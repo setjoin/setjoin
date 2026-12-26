@@ -53,6 +53,18 @@ describe('fetchTasks and loadTasks isolation', () => {
 		taskSet.mockReset().mockResolvedValue({});
 	});
 
+	it('refuses an unexpected discovery scope before querying after unlock', async () => {
+		await expect(loadTasks({}, { acceptSession: () => false })).rejects.toMatchObject({ name: 'AbortError' });
+		expect(taskQuery).not.toHaveBeenCalled();
+	});
+
+	it('retires pending personal writes, including restore, during discovery on reset', async () => {
+		const pending = [createTask(mkTask('copy')), updateTask('11', { status: 'completed' }), deleteTask('11')];
+		reset();
+		for (const operation of pending) await expect(operation).rejects.toMatchObject({ name: 'AbortError' });
+		expect(taskSet).not.toHaveBeenCalled();
+	});
+
 	it('fetchTasks returns queried tasks without mutating the shared tasks store', async () => {
 		tasks.set([mkTask('board-1')]);
 		taskQuery.mockResolvedValueOnce(['cal-1']);

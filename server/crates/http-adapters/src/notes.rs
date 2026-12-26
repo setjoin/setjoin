@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 const BODY_LIMIT: usize = 512 * 1024;
 const NO_STORE: &str = "no-store";
-const RESERVED_PAGE_SEGMENTS: [&str; 3] = ["notebooks", "sections", "search"];
+const RESERVED_PAGE_SEGMENTS: [&str; 5] = ["notebooks", "sections", "search", "quick", "by-mail"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -85,6 +85,43 @@ struct CopyPageBody {
     title: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CreateQuickPageBody {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct QuickPageFromMailBody {
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    content: Option<Value>,
+    #[serde(default)]
+    categories: Option<Vec<String>>,
+    #[serde(default)]
+    color: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct AttachMailRefBody {
+    mailbox_id: i64,
+    message_id: i64,
+    received_at: String,
+}
+
 pub struct NotesRoute<K: KeySource + 'static> {
     pub exec: AppPool,
     pub keys: Arc<K>,
@@ -104,6 +141,12 @@ enum Action {
     DeleteSection,
     CreatePage,
     Search,
+    ListQuick,
+    CreateQuickPage,
+    QuickPageFromMail,
+    GetPageByMail,
+    AttachMailRef,
+    DetachMailRef,
     GetPage,
     SavePage,
     MovePage,
@@ -165,6 +208,16 @@ fn classify(raw_path: &str, method: MethodKind) -> Option<Action> {
         (MethodKind::Delete, ["notes", "sections", _]) => Some(Action::DeleteSection),
         (MethodKind::Post, ["notes", "sections", _, "pages"]) => Some(Action::CreatePage),
         (MethodKind::Get, ["notes", "search"]) => Some(Action::Search),
+        (MethodKind::Get, ["notes", "quick"]) => Some(Action::ListQuick),
+        (MethodKind::Post, ["notes", "quick"]) => Some(Action::CreateQuickPage),
+        (MethodKind::Post, ["notes", "quick", "from-mail"]) => Some(Action::QuickPageFromMail),
+        (MethodKind::Get, ["notes", "by-mail"]) => Some(Action::GetPageByMail),
+        (MethodKind::Post, ["notes", page, "mail-refs"]) if is_page_segment(page) => {
+            Some(Action::AttachMailRef)
+        }
+        (MethodKind::Delete, ["notes", page, "mail-refs", _]) if is_page_segment(page) => {
+            Some(Action::DetachMailRef)
+        }
         (MethodKind::Get, ["notes", page]) if is_page_segment(page) => Some(Action::GetPage),
         (MethodKind::Patch, ["notes", page]) if is_page_segment(page) => Some(Action::SavePage),
         (MethodKind::Delete, ["notes", page]) if is_page_segment(page) => Some(Action::DeletePage),
@@ -187,6 +240,18 @@ fn page_id_from_path(raw_path: &str) -> Option<String> {
         return None;
     }
     segments.get(3).cloned()
+}
+
+/// `/api/notes/{pageId}/mail-refs/{refId}` target.
+fn ref_id_from_path(raw_path: &str) -> Option<String> {
+    let segments = decoded_segments(raw_path);
+    if segments.get(1).map(String::as_str) != Some("api")
+        || segments.get(2).map(String::as_str) != Some("notes")
+        || segments.get(4).map(String::as_str) != Some("mail-refs")
+    {
+        return None;
+    }
+    segments.get(5).cloned()
 }
 
 /// `/api/notes/notebooks/{id}` or `/api/notes/sections/{id}` collection target.
@@ -363,15 +428,23 @@ fn failure_response(
             id,
             Some(&conflict_extras(failure)),
         ),
-        "BZ338" => notes_problem(
-            409,
-            "tree version conflict",
-            "notes_tree_conflict",
-            path,
-            c,
-            id,
-            Some(&conflict_extras(failure)),
-        ),
+        "BZ338" => {
+            let slug = hint_slug.as_deref().unwrap_or("notes_tree_conflict");
+            let detail = if slug == "notes_mail_ref_conflict" {
+                "mail reference conflict"
+            } else {
+                "tree version conflict"
+            };
+            notes_problem(
+                409,
+                detail,
+                slug,
+                path,
+                c,
+                id,
+                Some(&conflict_extras(failure)),
+            )
+        }
         "BZ339" => notes_problem(
             409,
             "idempotency key conflict",
@@ -1001,7 +1074,23 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                             );
                         }
                     }
-                    let Some(q) = params.get("q") else {
+                    let raw_q = params.get("q").map(String::as_str).unwrap_or("");
+                    let normalized_cat = match setjoin_notes::canonical::validate_category_filter(
+                        params.get("category").map(String::as_str),
+                    ) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return failure_response(
+                                &error.failure(error.slug()),
+                                &path_text,
+                                &c,
+                                id,
+                            )
+                        }
+                    };
+                    if setjoin_notes::canonical::trim_ws(raw_q).is_empty()
+                        && normalized_cat.is_none()
+                    {
                         return notes_problem(
                             400,
                             "invalid request",
@@ -1011,7 +1100,7 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                             id,
                             None,
                         );
-                    };
+                    }
                     let limit = match params.get("limit") {
                         None => setjoin_notes::canonical::SEARCH_LIMIT_DEFAULT,
                         Some(raw) => match raw.trim().parse::<i32>() {
@@ -1035,10 +1124,10 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         },
                     };
                     let query = setjoin_notes::SearchQuery {
-                        q,
+                        q: raw_q,
                         notebook_id: params.get("notebookId").map(String::as_str),
                         section_id: params.get("sectionId").map(String::as_str),
-                        category: params.get("category").map(String::as_str),
+                        category: normalized_cat.as_deref(),
                         limit,
                         cursor: params.get("cursor").map(String::as_str),
                     };
@@ -1046,6 +1135,309 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         Ok(value) => json_response(200, &value, &c, id),
                         Err(error) => failure_response(&error, &path_text, &c, id),
                     }
+                }
+                Action::ListQuick => {
+                    let (pairs, malformed) = setjoin_http_wire::query::parse_query(r.uri().query());
+                    if malformed {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_query",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    }
+                    let mut params = BTreeMap::new();
+                    for (key, value) in pairs {
+                        if !matches!(key.as_str(), "category" | "limit" | "cursor")
+                            || params.insert(key, value).is_some()
+                        {
+                            return notes_problem(
+                                400,
+                                "invalid request",
+                                "notes_invalid_query",
+                                &path_text,
+                                &c,
+                                id,
+                                None,
+                            );
+                        }
+                    }
+                    let limit = match params.get("limit") {
+                        None => setjoin_notes::canonical::SEARCH_LIMIT_DEFAULT,
+                        Some(raw) => match raw.trim().parse::<i32>() {
+                            Ok(value)
+                                if (1..=setjoin_notes::canonical::SEARCH_LIMIT_MAX)
+                                    .contains(&value) =>
+                            {
+                                value
+                            }
+                            _ => {
+                                return notes_problem(
+                                    400,
+                                    "invalid request",
+                                    "notes_invalid_query",
+                                    &path_text,
+                                    &c,
+                                    id,
+                                    None,
+                                )
+                            }
+                        },
+                    };
+                    let query = setjoin_notes::QuickListQuery {
+                        category: params.get("category").map(String::as_str),
+                        limit,
+                        cursor: params.get("cursor").map(String::as_str),
+                    };
+                    match setjoin_notes::quick_list(&factory, &user, &query).await {
+                        Ok(value) => json_response(200, &value, &c, id),
+                        Err(error) => failure_response(&error, &path_text, &c, id),
+                    }
+                }
+                Action::CreateQuickPage => {
+                    let Some(idem) = idempotency_key(&r) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let body: CreateQuickPageBody = match read_body(&mut r).await {
+                        Ok(body) => body,
+                        Err(error) => return read_failure(error, &path_text, &c, id),
+                    };
+                    let title = body.title.unwrap_or_default();
+                    let content = body
+                        .content
+                        .unwrap_or_else(setjoin_notes::canonical::empty_document);
+                    let categories = body.categories.unwrap_or_default();
+                    let outcome = setjoin_notes::quick_page_create(
+                        &factory,
+                        &user,
+                        &title,
+                        &content,
+                        &categories,
+                        body.color.as_deref(),
+                        idem,
+                        request_param,
+                        ip_param,
+                    )
+                    .await;
+                    committed_json(outcome, 201, &path_text, &c, id)
+                }
+                Action::QuickPageFromMail => {
+                    let Some(idem) = idempotency_key(&r) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let body: QuickPageFromMailBody = match read_body(&mut r).await {
+                        Ok(body) => body,
+                        Err(error) => return read_failure(error, &path_text, &c, id),
+                    };
+                    let title = body.title.unwrap_or_default();
+                    let content = body
+                        .content
+                        .unwrap_or_else(setjoin_notes::canonical::empty_document);
+                    let categories = body.categories.unwrap_or_default();
+                    let outcome = setjoin_notes::quick_page_from_mail(
+                        &factory,
+                        &user,
+                        body.mailbox_id,
+                        body.message_id,
+                        &body.received_at,
+                        &title,
+                        &content,
+                        &categories,
+                        body.color.as_deref(),
+                        idem,
+                        request_param,
+                        ip_param,
+                    )
+                    .await;
+                    match outcome {
+                        CommandOutcome::Committed(value)
+                            if value.get("outcome").and_then(Value::as_str) == Some("existing") =>
+                        {
+                            json_response(200, &value, &c, id)
+                        }
+                        other => committed_json(other, 201, &path_text, &c, id),
+                    }
+                }
+                Action::GetPageByMail => {
+                    let (pairs, malformed) = setjoin_http_wire::query::parse_query(r.uri().query());
+                    if malformed {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_query",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    }
+                    let mut params = BTreeMap::new();
+                    for (key, value) in pairs {
+                        if !matches!(key.as_str(), "mailboxId" | "messageId" | "receivedAt")
+                            || params.insert(key, value).is_some()
+                        {
+                            return notes_problem(
+                                400,
+                                "invalid request",
+                                "notes_invalid_query",
+                                &path_text,
+                                &c,
+                                id,
+                                None,
+                            );
+                        }
+                    }
+                    let (Some(mb_raw), Some(msg_raw), Some(ts_raw)) = (
+                        params.get("mailboxId"),
+                        params.get("messageId"),
+                        params.get("receivedAt"),
+                    ) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_query",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let (Ok(mailbox_id), Ok(message_id)) =
+                        (mb_raw.trim().parse::<i64>(), msg_raw.trim().parse::<i64>())
+                    else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_query",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    match setjoin_notes::page_get_by_mail(
+                        &factory, &user, mailbox_id, message_id, ts_raw,
+                    )
+                    .await
+                    {
+                        Ok(Some(value)) => json_response(200, &value, &c, id),
+                        Ok(None) => notes_problem(
+                            404,
+                            "not found",
+                            "notes_not_found",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        ),
+                        Err(error) => failure_response(&error, &path_text, &c, id),
+                    }
+                }
+                Action::AttachMailRef => {
+                    let Some(idem) = idempotency_key(&r) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let Some(page) = page_id_from_path(r.uri().path()) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let body: AttachMailRefBody = match read_body(&mut r).await {
+                        Ok(body) => body,
+                        Err(error) => return read_failure(error, &path_text, &c, id),
+                    };
+                    let outcome = setjoin_notes::page_mail_ref_attach(
+                        &factory,
+                        &user,
+                        &page,
+                        body.mailbox_id,
+                        body.message_id,
+                        &body.received_at,
+                        idem,
+                        request_param,
+                        ip_param,
+                    )
+                    .await;
+                    match outcome {
+                        CommandOutcome::Committed(value)
+                            if value.get("outcome").and_then(Value::as_str)
+                                == Some("unchanged") =>
+                        {
+                            json_response(200, &value, &c, id)
+                        }
+                        other => committed_json(other, 201, &path_text, &c, id),
+                    }
+                }
+                Action::DetachMailRef => {
+                    let Some(idem) = idempotency_key(&r) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let (Some(page), Some(ref_id)) = (
+                        page_id_from_path(r.uri().path()),
+                        ref_id_from_path(r.uri().path()),
+                    ) else {
+                        return notes_problem(
+                            400,
+                            "invalid request",
+                            "notes_invalid_request",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let outcome = setjoin_notes::page_mail_ref_detach(
+                        &factory,
+                        &user,
+                        &page,
+                        &ref_id,
+                        idem,
+                        request_param,
+                        ip_param,
+                    )
+                    .await;
+                    committed_json(outcome, 200, &path_text, &c, id)
                 }
                 Action::GetPage => {
                     let Some(page) = page_id_from_path(r.uri().path())
@@ -1350,9 +1742,101 @@ mod tests {
             ("/api/notes/notebooks/move", MethodKind::Post),
             ("/api/notes/sections/move", MethodKind::Post),
             ("/api/notes/search/copy", MethodKind::Post),
+            ("/api/notes/quick", MethodKind::Patch),
+            ("/api/notes/quick", MethodKind::Delete),
+            ("/api/notes/by-mail", MethodKind::Patch),
+            ("/api/notes/by-mail", MethodKind::Delete),
+            ("/api/notes/quick/mail-refs", MethodKind::Post),
+            ("/api/notes/by-mail/mail-refs", MethodKind::Post),
         ] {
             assert_eq!(classify(path, method), None, "{method:?} {path}");
         }
+        assert_eq!(
+            classify("/api/notes/quick", MethodKind::Get),
+            Some(Action::ListQuick)
+        );
+        assert_eq!(
+            classify("/api/notes/quick", MethodKind::Post),
+            Some(Action::CreateQuickPage)
+        );
+        assert_eq!(
+            classify("/api/notes/quick/from-mail", MethodKind::Post),
+            Some(Action::QuickPageFromMail)
+        );
+        assert_eq!(
+            classify("/api/notes/by-mail", MethodKind::Get),
+            Some(Action::GetPageByMail)
+        );
+        assert_eq!(
+            classify(
+                "/api/notes/00000000-0000-4000-8000-000000000001/mail-refs",
+                MethodKind::Post
+            ),
+            Some(Action::AttachMailRef)
+        );
+        assert_eq!(
+            classify(
+                "/api/notes/00000000-0000-4000-8000-000000000001/mail-refs/00000000-0000-4000-8000-000000000002",
+                MethodKind::Delete
+            ),
+            Some(Action::DetachMailRef)
+        );
+        assert_eq!(
+            ref_id_from_path(
+                "/api/notes/00000000-0000-4000-8000-000000000001/mail-refs/00000000-0000-4000-8000-000000000002"
+            )
+            .as_deref(),
+            Some("00000000-0000-4000-8000-000000000002")
+        );
+    }
+
+    #[tokio::test]
+    async fn bz338_honors_mail_ref_conflict_slug() {
+        use http_body_util::BodyExt as _;
+        let failure = StatementFailure {
+            sqlstate: Some("BZ338".into()),
+            message: "mail reference is already attached to another page".into(),
+            hint: Some(r#"{"type":"conflict","slug":"notes_mail_ref_conflict"}"#.into()),
+        };
+        let resp = failure_response(
+            &failure,
+            "/api/notes/00000000-0000-4000-8000-000000000001/mail-refs",
+            &RequestContext {
+                identity: crate::ClientIdentity {
+                    client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                    proto: "https",
+                },
+            },
+            "req-1".into(),
+        );
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "notes_mail_ref_conflict");
+        assert_eq!(
+            body["type"],
+            "https://setjoin.com/problems/notes/notes_mail_ref_conflict"
+        );
+        let fallback = StatementFailure {
+            sqlstate: Some("BZ338".into()),
+            message: "tree version conflict".into(),
+            hint: None,
+        };
+        let resp2 = failure_response(
+            &fallback,
+            "/api/notes/00000000-0000-4000-8000-000000000001/move",
+            &RequestContext {
+                identity: crate::ClientIdentity {
+                    client_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                    proto: "https",
+                },
+            },
+            "req-2".into(),
+        );
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
+        let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        let body2: Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(body2["code"], "notes_tree_conflict");
     }
 
     #[test]

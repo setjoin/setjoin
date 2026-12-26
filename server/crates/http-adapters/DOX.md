@@ -8,14 +8,14 @@ Derive actor and mailbox scope from verified credentials. Retain the host's memb
 
 Session admission follows the EdgeContract mount. A literal root pattern such as `/api/openapi.full.json` keeps its leading segment. Mounted API patterns receive the inner path.
 
-[Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. A version save under another editor's hard checkout returns 423 with `holderId`.
+[Drive and sharing](../domains/drive/DOX.md) return results only after the read transaction commits. A missing oversight user returns 404 and a failed lookup returns 500. Sharing defaults accept a complete document up to 1 MiB on the admin route. ACL, lock and watch commands use separate field sets with a 16 KiB bound. The [Drive version handlers](../domains/drive/DOX.md#sub-router-b-275) preserve 201 replay receipts and report missing original content as 404 with `BZ139`. A version save under another editor's hard checkout returns 423 with `holderId`.
 
 Drive native-token issuance uses the same response functions for local signing
 and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
 
-[Notes](src/notes.rs) serves the 15 `/api/notes/*` routes (family 23) behind
+[Notes](src/notes.rs) serves the 21 `/api/notes/*` routes (family 23) behind
 `feature.notes` (missing/off -> 404) and the explicit fail-closed `notes`
 entitlement (403 + best-effort `app_blocked` audit; a lookup error returns
 503 without an audit). Writes require an

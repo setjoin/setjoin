@@ -1,4 +1,5 @@
 //! #275 Drive sub-router B. Transport translation; reducers own decisions.
+#![forbid(unsafe_code)]
 use super::*;
 use setjoin_pg::StatementFailure;
 pub(super) fn matches(r: &Request<Body>) -> bool {
@@ -132,7 +133,17 @@ pub(super) fn reducer_problem(
     if e.sqlstate.as_deref() == Some("D404") {
         return problem(404, "file not found", Some(path), c, id);
     }
-    let (status, detail, slug) = match e.sqlstate.as_deref() {
+    drive_problem(e.sqlstate.as_deref(), e.hint.as_deref(), path, c, id)
+}
+
+pub(super) fn drive_problem(
+    code: Option<&str>,
+    hint: Option<&str>,
+    path: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    let (status, detail, slug) = match code {
         Some("BZ139") => (404, "notFound", "not-found"),
         Some("BZ140") => (403, "forbidden", "forbidden"),
         Some("BZ141") => (422, "unprocessable", "invalid-arguments"),
@@ -162,13 +173,11 @@ pub(super) fn reducer_problem(
         let mut p = crate::problem::Problem::new(status, detail)
             .kind(&kind)
             .instance(path);
-        if let Some(code) = e.sqlstate.as_deref() {
+        if let Some(code) = code {
             p = p.code(code);
         }
-        if e.sqlstate.as_deref() == Some("BZ149") {
-            if let Some(holder) = e
-                .hint
-                .as_deref()
+        if code == Some("BZ149") {
+            if let Some(holder) = hint
                 .and_then(|h| serde_json::from_str::<Value>(h).ok())
                 .and_then(|v| v["holderId"].as_i64())
             {
@@ -771,6 +780,7 @@ async fn simple(
                 .await;
         if let setjoin_pg::CommandOutcome::Committed(ref mut value) = outcome {
             if matches!(spec.name, "put_version" | "restore_version") {
+                // Both 201 responses carry the reducer's replay and conflict flags unchanged.
                 let manifest = if spec.name == "restore_version" {
                     let manifest = value["_manifest"].take();
                     *value = value["_result"].take();
@@ -1193,6 +1203,7 @@ mod response_projection {
         let path = "/drive/files";
         let ctx = context();
         for (code, status, detail, slug) in [
+            ("BZ139", 404, "notFound", "not-found"),
             ("BZ142", 409, "conflict", "no-downgrade"),
             ("BZ143", 409, "conflict", "cross-space"),
             ("BZ144", 422, "unprocessable", "chunk-not-proven"),

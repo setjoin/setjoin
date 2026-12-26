@@ -323,6 +323,92 @@ pub const PAGE_DELETE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const QUICK_LIST: SqlContract = SqlContract {
+    id: "notes.quick_list",
+    domain: "notes",
+    sql: "SELECT notes_quick_list($1::bigint,$2::text,$3::integer,$4::text)::text",
+    params: &[Type::INT8, Type::TEXT, Type::INT4, Type::TEXT],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const QUICK_PAGE_FROM_MAIL: SqlContract = SqlContract {
+    id: "notes.quick_page_from_mail",
+    domain: "notes",
+    sql: "SELECT notes_quick_page_from_mail($1::bigint,$2::bigint,$3::bigint,$4::text::timestamptz,$5::text,$6::text::jsonb,$7::text[],$8::text,$9::text::uuid,$10::text,$11::text,$12::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_GET_BY_MAIL: SqlContract = SqlContract {
+    id: "notes.page_get_by_mail",
+    domain: "notes",
+    sql: "SELECT notes_page_get_by_mail($1::bigint,$2::bigint,$3::bigint,$4::text::timestamptz)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
+    columns: JSON_OPTIONAL,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_MAIL_REF_ATTACH: SqlContract = SqlContract {
+    id: "notes.page_mail_ref_attach",
+    domain: "notes",
+    sql: "SELECT notes_page_mail_ref_attach($1::bigint,$2::text::uuid,$3::bigint,$4::bigint,$5::text::timestamptz,$6::text::uuid,$7::text,$8::text,$9::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PAGE_MAIL_REF_DETACH: SqlContract = SqlContract {
+    id: "notes.page_mail_ref_detach",
+    domain: "notes",
+    sql: "SELECT notes_page_mail_ref_detach($1::bigint,$2::text::uuid,$3::text::uuid,$4::text::uuid,$5::text,$6::text,$7::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: JSON_TEXT,
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     FEATURE_ENABLED,
     APP_ENTITLED,
@@ -342,4 +428,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PAGE_MOVE,
     PAGE_COPY,
     PAGE_DELETE,
+    QUICK_LIST,
+    QUICK_PAGE_FROM_MAIL,
+    PAGE_GET_BY_MAIL,
+    PAGE_MAIL_REF_ATTACH,
+    PAGE_MAIL_REF_DETACH,
 ];

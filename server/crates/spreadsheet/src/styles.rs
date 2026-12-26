@@ -488,11 +488,17 @@ impl StyleTable {
         self.xfs.len()
     }
 
-    fn num_format_code(&self, id: u32) -> String {
+    fn num_format_code(&self, id: u32) -> &str {
         if let Some(code) = self.num_fmts.get(&id) {
-            return code.clone();
+            return code;
         }
-        builtin_format_code(id).unwrap_or("General").to_owned()
+        builtin_format_code(id).unwrap_or("General")
+    }
+
+    /// Borrow just the number format without copying unrelated font and fill metadata.
+    pub(crate) fn number_format(&self, index: u32) -> Option<&str> {
+        let xf = self.xfs.get(index as usize)?;
+        Some(self.num_format_code(xf.num_fmt_id))
     }
 
     /// True when the style index resolves to a date number format.
@@ -503,7 +509,7 @@ impl StyleTable {
         let Some(xf) = self.xfs.get(style as usize) else {
             return false;
         };
-        is_date_format_code(&self.num_format_code(xf.num_fmt_id))
+        is_date_format_code(self.num_format_code(xf.num_fmt_id))
     }
 
     /// Resolve the supported format view for one style index.
@@ -520,7 +526,7 @@ impl StyleTable {
             .cloned()
             .unwrap_or_default();
         Some(CellFormat {
-            number_format: self.num_format_code(xf.num_fmt_id),
+            number_format: self.num_format_code(xf.num_fmt_id).to_owned(),
             bold: font.bold,
             italic: font.italic,
             underline: font.underline,

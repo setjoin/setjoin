@@ -1,10 +1,10 @@
-//! Live PostgreSQL 194-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
+//! Live PostgreSQL scoped-table `setjoin_app` (`NOBYPASSRLS`) `FORCE RLS` proof matrix
 //! for Wave 1.8e (#546e, completing Wave 1 #536).
 //!
 //! Reads `config/table-ownership-manifest.json` directly from the repository root at
 //! runtime, asserts zero pending RLS cutover tables and zero pending legacy cross-domain
-//! writes, verifies `relrowsecurity AND relforcerowsecurity` on every single scoped table
-//! (61 `mailbox_scoped` + 133 `user_scoped` = 194 tables), asserts exact 1:1 probe
+//! writes, verifies `relrowsecurity AND relforcerowsecurity` on every scoped table
+//! derived from the live inventory (`PROBES` matched 1:1 to `manifest`), asserts exact 1:1 probe
 //! coverage with zero uncovered manifest tables, and proves under real `setjoin_app`
 //! (`rolsuper = false`, `rolbypassrls = false`) with strictly divergent tenant IDs
 //! (`user_id != mailbox_id`, `DATABASE_SECURITY.md:169-171`):
@@ -438,7 +438,7 @@ INSERT INTO mail_work_outbox (id, event_id, consumer_kind, dedupe_key, payload) 
 "#;
 
 /// Ordered topologically by FK dependencies so every parent row is seeded before children.
-/// Exact 1:1 coverage with all 194 scoped tables (61 mailbox_scoped + 133 user_scoped) in
+/// Exact 1:1 coverage with all `mailbox_scoped` and `user_scoped` tables in
 /// `config/table-ownership-manifest.json` is strictly asserted at runtime!
 const PROBES: &[TableProbe] = &[
     // --- 1. Root identity & mailbox tables ---
@@ -2152,7 +2152,7 @@ const PROBES: &[TableProbe] = &[
         update_set: "hidden = hidden",
         insert_a_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, false)",
     },
-    // --- Notes domain (V012 / #999): five user_scoped FORCE RLS tables ---
+    // --- Notes domain (V012 / #999, V015 / #998): six user_scoped FORCE RLS tables ---
     TableProbe {
         table: "notes_notebooks",
         class: ManifestClass::UserScoped,
@@ -2179,6 +2179,15 @@ const PROBES: &[TableProbe] = &[
         where_a: "id = '91000100-0000-4000-8000-000000000103'::uuid",
         update_set: "title = title",
         insert_a_sql: "INSERT INTO public.notes_pages (id, owner_user_id, notebook_id, section_id, parent_page_id, position, title, content, content_schema_version, search_text, revision, categories) VALUES ('91000100-0000-4000-8000-000000000113'::uuid, 910001, '91000100-0000-4000-8000-000000000101'::uuid, '91000100-0000-4000-8000-000000000102'::uuid, NULL, 1024, 'ins page', '{\"type\":\"doc\",\"content\":[]}'::jsonb, 1, '', 1, ARRAY[]::text[])",
+    },
+    TableProbe {
+        table: "notes_page_email_refs",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO public.notes_page_email_refs (id, owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at) VALUES ('91000100-0000-4000-8000-000000000301'::uuid, 910001, '91000100-0000-4000-8000-000000000103'::uuid, 920001, 930003, '2026-06-15T12:00:00Z'::timestamptz)",
+        where_a: "id = '91000100-0000-4000-8000-000000000301'::uuid",
+        update_set: "source_message_id = source_message_id",
+        insert_a_sql: "INSERT INTO public.notes_page_email_refs (id, owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at) VALUES ('91000100-0000-4000-8000-000000000311'::uuid, 910001, '91000100-0000-4000-8000-000000000103'::uuid, 920001, 939003, '2026-06-15T12:00:00Z'::timestamptz)",
     },
     TableProbe {
         table: "notes_operation_receipts",
@@ -2762,11 +2771,11 @@ async fn cleanup_fixtures(owner: &Client) {
 }
 
 // ---------------------------------------------------------------------------
-// Manifest verification + 194-table live `setjoin_app` proof test
+// Manifest verification + live `setjoin_app` proof test (counts derived from inventory)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
+async fn rls_full_matrix_scoped_tables_under_setjoin_app() {
     assert_ne!(
         USER_A, MAILBOX_A,
         "Tenant A user_id must diverge from mailbox_id"
@@ -2842,11 +2851,39 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
             _ => {}
         }
     }
-    assert_eq!(mailbox_count, 61, "expected 61 mailbox_scoped tables");
-    assert_eq!(user_count, 133, "expected 133 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 194, "expected 194 scoped tables");
+    let expected_mailbox_count = PROBES
+        .iter()
+        .filter(|p| p.class == ManifestClass::MailboxScoped)
+        .count();
+    let expected_user_count = PROBES
+        .iter()
+        .filter(|p| p.class == ManifestClass::UserScoped)
+        .count();
+    let expected_total = PROBES.len();
+    assert!(
+        expected_mailbox_count > 0 && expected_user_count > 0,
+        "inventory must include both mailbox_scoped and user_scoped probes"
+    );
+    assert_eq!(
+        expected_mailbox_count + expected_user_count,
+        expected_total,
+        "all PROBES entries must be classified mailbox_scoped or user_scoped"
+    );
+    assert_eq!(
+        mailbox_count, expected_mailbox_count,
+        "manifest mailbox_scoped count must match PROBES inventory"
+    );
+    assert_eq!(
+        user_count, expected_user_count,
+        "manifest user_scoped count must match PROBES inventory"
+    );
+    assert_eq!(
+        manifest_scoped.len(),
+        expected_total,
+        "manifest scoped total must match PROBES inventory"
+    );
 
-    // 2. Assert exact 1:1 coverage between manifest's 194 scoped tables and PROBES.
+    // 2. Assert exact 1:1 coverage between manifest scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
     for p in PROBES {
         assert!(
@@ -2869,21 +2906,18 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 194);
+    assert_eq!(PROBES.len(), expected_total);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
-        skip_or_fail(
-            "rls_full_matrix_194_scoped_tables_under_setjoin_app",
-            "no-dsn",
-        );
+        skip_or_fail("rls_full_matrix_scoped_tables_under_setjoin_app", "no-dsn");
         return;
     };
     let owner = match connect_raw(&owner_str).await {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_scoped_tables_under_setjoin_app",
                 &format!("owner-connect-failed: {e}"),
             );
             return;
@@ -2919,7 +2953,7 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_scoped_tables_under_setjoin_app",
                 &format!("app-connect-failed: {e}"),
             );
             return;
@@ -2931,7 +2965,7 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         Ok(c) => c,
         Err(e) => {
             skip_or_fail(
-                "rls_full_matrix_194_scoped_tables_under_setjoin_app",
+                "rls_full_matrix_scoped_tables_under_setjoin_app",
                 &format!("app-unset-connect-failed: {e}"),
             );
             return;
@@ -2967,8 +3001,8 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
     assert!(!rolsuper, "setjoin_app must have rolsuper = false");
     assert!(!rolbypassrls, "setjoin_app must have rolbypassrls = false");
 
-    // 5. Verify `pg_class` has ALL 194 scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
-    //    and zero USING(true)/WITH CHECK(true) policies across all 194 tables.
+    // 5. Verify `pg_class` has ALL scoped tables with ENABLE + FORCE ROW LEVEL SECURITY
+    //    and zero USING(true)/WITH CHECK(true) policies across all scoped tables.
     let scoped_names: Vec<String> = manifest_scoped.keys().cloned().collect();
     let rls_rows = owner
         .query(
@@ -2982,8 +3016,8 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        194,
-        "all 194 scoped tables must exist in pg_class"
+        expected_total,
+        "all {expected_total} scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -3016,13 +3050,14 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
         .collect();
     assert!(
         open_pols.is_empty(),
-        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all 194 scoped tables; found: {open_pols:?}"
+        "zero USING(true)/WITH CHECK(true) RLS policies allowed across all {expected_total} scoped tables; found: {open_pols:?}"
     );
 
-    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all 194 tables.
+    // 6. Clean any leftover fixtures from an interrupted prior run, then seed all scoped tables.
     cleanup_fixtures(&owner).await;
 
-    let matrix_result = std::panic::AssertUnwindSafe(run_live_194_matrix(&owner, &app, &app_unset));
+    let matrix_result =
+        std::panic::AssertUnwindSafe(run_live_scoped_matrix(&owner, &app, &app_unset));
     let outcome = futures_util::FutureExt::catch_unwind(matrix_result).await;
 
     // 7. Roll back any open transactions on `app` / `app_unset` before owner teardown so held
@@ -3036,14 +3071,14 @@ async fn rls_full_matrix_194_scoped_tables_under_setjoin_app() {
     }
 }
 
-async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
+async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client) {
     // Seed non-scoped parent rows before users.
     owner
         .batch_execute(NON_SCOPED_PARENT_SETUP_BEFORE_USERS)
         .await
         .expect("seed non-scoped parents before users");
 
-    // Seed all 194 scoped tables in topological FK order, inserting mid-graph non-scoped parents
+    // Seed all scoped tables in topological FK order, inserting mid-graph non-scoped parents
     // right after `mailboxes` and `mail_thread_work_events`.
     for probe in PROBES {
         owner
@@ -3069,7 +3104,7 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         }
     }
 
-    // Probe every single one of the 194 scoped tables under `setjoin_app` (`NOBYPASSRLS`).
+    // Probe every scoped table under `setjoin_app` (`NOBYPASSRLS`).
     let mut verified_count = 0usize;
     for probe in PROBES {
         // Precondition: owner sees Tenant A's seeded row.
@@ -3195,7 +3230,82 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
                     ).await.expect("inspect upload receipt grants").get(0);
                     assert!(!granted, "the app can only read and insert upload receipts");
                 }
+                if probe.table == "notes_page_email_refs" {
+                    // Owner allowed operations: SELECT (already asserted = 1 above), INSERT, DELETE;
+                    // UPDATE and TRUNCATE must be denied under setjoin_app.
+                    assert_insert_admitted_and_rollback(
+                        app,
+                        probe.table,
+                        probe.insert_a_sql,
+                        "notes mail-ref owner",
+                    )
+                    .await;
+                    app.batch_execute("SAVEPOINT sp_owner_del")
+                        .await
+                        .expect("SAVEPOINT sp_owner_del");
+                    let del_sql =
+                        format!("DELETE FROM public.{} WHERE {}", probe.table, probe.where_a);
+                    let deleted = app
+                        .execute(&del_sql, &[])
+                        .await
+                        .expect("owner DELETE on notes_page_email_refs must succeed");
+                    assert_eq!(
+                        deleted, 1,
+                        "owner DELETE on notes_page_email_refs must delete 1 row"
+                    );
+                    app.batch_execute("ROLLBACK TO SAVEPOINT sp_owner_del")
+                        .await
+                        .expect("ROLLBACK TO SAVEPOINT sp_owner_del");
+                    app.batch_execute("RELEASE SAVEPOINT sp_owner_del")
+                        .await
+                        .expect("RELEASE SAVEPOINT sp_owner_del");
+                    assert_update_denied(app, probe, "notes mail-ref owner").await;
+                    let privs = app
+                        .query_one(
+                            "SELECT has_table_privilege('public.notes_page_email_refs', 'SELECT'), \
+                                    has_table_privilege('public.notes_page_email_refs', 'INSERT'), \
+                                    has_table_privilege('public.notes_page_email_refs', 'DELETE'), \
+                                    has_table_privilege('public.notes_page_email_refs', 'UPDATE,TRUNCATE')",
+                            &[],
+                        )
+                        .await
+                        .expect("inspect notes_page_email_refs grants");
+                    assert!(
+                        privs.get::<_, bool>(0)
+                            && privs.get::<_, bool>(1)
+                            && privs.get::<_, bool>(2)
+                            && !privs.get::<_, bool>(3),
+                        "setjoin_app may only SELECT, INSERT, DELETE on notes_page_email_refs"
+                    );
+                }
                 rollback_tx(app).await;
+                if probe.table == "notes_page_email_refs" {
+                    // Cross-account page attachment proof with an active, entitled Tenant B user:
+                    // Tenant B must not attach a ref to Tenant A's page even with own owner_user_id.
+                    owner
+                        .batch_execute(
+                            "DELETE FROM public.user_app_entitlements WHERE user_id = 910002 AND app = 'notes'; \
+                             INSERT INTO public.user_app_entitlements (user_id, app, enabled) VALUES (910002, 'notes', true);",
+                        )
+                        .await
+                        .expect("temporarily entitle Tenant B for notes");
+                    set_scope(app, Some(USER_B), Some(MAILBOX_B)).await;
+                    assert_insert_denied_42501(
+                        app,
+                        probe.table,
+                        "INSERT INTO public.notes_page_email_refs (id, owner_user_id, page_id, source_mailbox_id, source_message_id, source_received_at) VALUES ('91000200-0000-4000-8000-000000000311'::uuid, 910002, '91000100-0000-4000-8000-000000000103'::uuid, 920001, 930003, '2026-06-15T12:00:00Z'::timestamptz)",
+                        "entitled Tenant B attaching to Tenant A page",
+                    )
+                    .await;
+                    rollback_tx(app).await;
+                    owner
+                        .execute(
+                            "DELETE FROM public.user_app_entitlements WHERE user_id = 910002 AND app = 'notes'",
+                            &[],
+                        )
+                        .await
+                        .expect("remove temporary Tenant B notes entitlement");
+                }
             }
             GucMode::BothRequired => {
                 // Both swapped combinations MUST fail closed.
@@ -3341,9 +3451,14 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 194, "must verify all 194 scoped tables");
+    assert_eq!(
+        verified_count,
+        PROBES.len(),
+        "must verify all {} scoped tables",
+        PROBES.len()
+    );
 
-    // Verify `app_unset` still has truly NULL GUCs after all 194 table probes.
+    // Verify `app_unset` still has truly NULL GUCs after all scoped table probes.
     let still_unset: bool = app_unset
         .query_one(
             "SELECT current_setting('app.current_user_id', true) IS NULL \
@@ -3355,7 +3470,8 @@ async fn run_live_194_matrix(owner: &Client, app: &Client, app_unset: &Client) {
         .get(0);
     assert!(
         still_unset,
-        "app_unset connection must still have NULL GUCs after probing all 194 tables"
+        "app_unset connection must still have NULL GUCs after probing all {} tables",
+        PROBES.len()
     );
 
     // (6) `INSERT ... ON CONFLICT DO NOTHING / DO UPDATE` anti-oracle proof (ARCH-018:51).

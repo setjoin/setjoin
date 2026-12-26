@@ -19,7 +19,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Live RLS coverage](DOX.md#live-rls-coverage) — ordered DDL, denial and legitimate writer tests.
 - [Authentication and threat reducers](DOX.md#authentication-and-threat-reducers) — lockout, recovery, device and sign-in authority, worker grants, and pgTAP coverage.
 - [MAM policy transactions](DOX.md#rust-mam-data-transactions-311) cover scoped commands, evidence and commit-time notifications.
-- [Drive version checkouts](DOX.md#drive-version-checkouts) — serialize saves with checkout changes and replay conflicts by actor, source ref and base.
+- [Drive history and checkouts](DOX.md#drive-version-checkouts) cover V016 actor labels, current read access and save replay by actor, source ref and base.
 - [Operation receipts](DOX.md#rust-operation-receipts-v276) — single-row webhook replay evidence and federation acknowledgements.
 - [Approval governance](DOX.md#approval-governance) — policy commands, delegation, request revisions, protected workflows, retention and expiry.
 - [Upgrade and application recovery](DOX.md#upgrade-and-application-recovery) — catalog generation checks, durable installation identity, owner evidence and operator [backup reducers](reducers/README.md#backup-recovery).

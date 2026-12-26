@@ -56,18 +56,18 @@ export function reset(): void {
 }
 
 let listsLoadSeq = 0;
-export async function loadLists(): Promise<void> {
+export async function loadLists(): Promise<boolean> {
 	const seq = ++listsLoadSeq;
 	const revision = accessRevision;
 	let lists: TaskList[];
 	try {
 		lists = await taskListGet({ verify: true });
 	} catch (error) {
-		if (seq !== listsLoadSeq) return;
+		if (seq !== listsLoadSeq) return false;
 		if (isConfirmedListAccessLoss(error)) reset();
 		throw error;
 	}
-	if (seq !== listsLoadSeq) return;
+	if (seq !== listsLoadSeq) return false;
 	const nextIds = new Set(lists.map((list) => list.id));
 	// Restore members from this response before withdrawing lists it omits:
 	// a fresh summary can re-add B while removing A, and removing A must not
@@ -80,6 +80,7 @@ export async function loadLists(): Promise<void> {
 		if (!nextIds.has(list.id)) withdrawTaskList(list.id);
 	}
 	taskLists.set(lists.filter((list) => !withdrawnListIds.has(list.id)));
+	return true;
 }
 
 const listLoadSeq = new Map<string, number>();

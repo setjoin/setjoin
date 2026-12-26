@@ -17,6 +17,10 @@
 //! `metadata_only` and `not_downloaded` rows are reported through `coverage`
 //! and `uncached_notice` instead of being misreported as "no results".
 //!
+//! Read results expose the persisted lastSuccessfulSyncAt in epoch milliseconds.
+//! The sync flag describes the last attempt. cacheIncomplete also accounts for
+//! the retained window and every message whose body cannot be searched.
+//!
 //! Honest boundary: offline access can only enforce the last locally-known
 //! license state and session lock. It cannot receive an immediate remote
 //! revocation while the device is offline; a later online revalidation must
@@ -29,7 +33,7 @@ use rusqlite::{
     TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const MAIL_APP_KEY: &str = "mail";
 
@@ -394,10 +398,13 @@ impl A01SyncStatusRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum A01CacheState {
+    #[serde(alias = "body_cached")]
     BodyCached,
+    #[serde(alias = "metadata_only")]
     MetadataOnly,
+    #[serde(alias = "not_downloaded")]
     NotDownloaded,
 }
 
@@ -511,16 +518,23 @@ pub enum A01AccessState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01Coverage {
     pub access: A01AccessState,
+    /// Local display deadline in epoch milliseconds. Withdraw on lock or
+    /// account change even before this time. Remote revocation requires contact.
+    pub offline_lease_expires_at: Option<i64>,
     pub scope: String,
     pub folder: String,
     pub mailbox_id: Option<String>,
+    #[serde(rename = "lastSuccessfulSyncAt")]
     pub last_sync_at: Option<i64>,
     pub last_complete_at: Option<i64>,
     pub window_start_at: Option<i64>,
     pub window_days: Option<i64>,
     pub incomplete: bool,
+    /// True unless a successful, unrestricted inbox sync covers every body.
+    pub cache_incomplete: bool,
     pub running: String,
     pub last_error: Option<String>,
     pub messages: usize,
@@ -533,6 +547,7 @@ impl A01Coverage {
     pub fn denied(access: A01AccessState) -> Self {
         Self {
             access,
+            offline_lease_expires_at: None,
             scope: "unavailable".into(),
             folder: "inbox".into(),
             mailbox_id: None,
@@ -541,6 +556,7 @@ impl A01Coverage {
             window_start_at: None,
             window_days: None,
             incomplete: true,
+            cache_incomplete: true,
             running: "idle".into(),
             last_error: None,
             messages: 0,
@@ -552,6 +568,7 @@ impl A01Coverage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01SearchHit {
     pub id: String,
     pub received_at: i64,
@@ -573,6 +590,7 @@ pub enum A01SearchState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01SearchResult {
     pub access: A01AccessState,
     pub state: A01SearchState,
@@ -589,6 +607,7 @@ pub struct A01SearchResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01ListRow {
     pub id: String,
     pub received_at: i64,
@@ -607,7 +626,7 @@ pub struct A01ListResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "camelCase")]
 pub enum A01BodyState {
     BodyCached,
     MetadataOnly,
@@ -617,6 +636,7 @@ pub enum A01BodyState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01BodyContent {
     pub html_body: String,
     pub text_body: String,
@@ -625,8 +645,10 @@ pub struct A01BodyContent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct A01BodyResult {
     pub access: A01AccessState,
+    pub offline_lease_expires_at: Option<i64>,
     pub message_id: String,
     pub state: A01BodyState,
     pub subject: Option<String>,
@@ -749,6 +771,8 @@ impl OfflineCore {
                     "sync status requires mailbox and folder".into(),
                 ));
             }
+            // A later attempt can carry an older checkpoint. Keep the successful
+            // timestamp, completeness and window together as one observation.
             conn.execute(
                 "INSERT INTO a01_sync_status
                    (owner_id, account_id, mailbox_id, folder, last_successful_sync_at,
@@ -756,11 +780,18 @@ impl OfflineCore {
                     last_error, updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(owner_id, account_id, mailbox_id, folder) DO UPDATE SET
-                   last_successful_sync_at = excluded.last_successful_sync_at,
-                   last_complete_at = excluded.last_complete_at,
-                   window_start_at = excluded.window_start_at,
-                   window_days = excluded.window_days,
+                   (last_successful_sync_at, last_complete_at, window_start_at, window_days) = (
+                     SELECT a01_sync_status.last_successful_sync_at, a01_sync_status.last_complete_at,
+                            a01_sync_status.window_start_at, a01_sync_status.window_days
+                      WHERE COALESCE(excluded.last_successful_sync_at, 0) < COALESCE(a01_sync_status.last_successful_sync_at, 0)
+                     UNION ALL
+                     SELECT excluded.last_successful_sync_at, excluded.last_complete_at,
+                            excluded.window_start_at, excluded.window_days
+                      WHERE COALESCE(excluded.last_successful_sync_at, 0) >= COALESCE(a01_sync_status.last_successful_sync_at, 0)
+                   ),
                    incomplete = CASE
+                     WHEN COALESCE(excluded.last_successful_sync_at, 0) < a01_sync_status.last_successful_sync_at
+                     THEN 1
                      WHEN excluded.updated_at = a01_sync_status.updated_at
                        AND a01_sync_status.incomplete = 1
                      THEN 1
@@ -775,8 +806,8 @@ impl OfflineCore {
                     status.account_id,
                     status.mailbox_id,
                     status.folder,
-                    status.last_successful_sync_at,
-                    status.last_complete_at,
+                    status.last_successful_sync_at.filter(|at| *at > 0),
+                    status.last_complete_at.filter(|at| *at > 0),
                     status.window_start_at,
                     status.window_days,
                     i64::from(status.incomplete),
@@ -933,6 +964,7 @@ impl OfflineCore {
     pub fn a01_wipe_owner(&self, owner_id: &str) -> Result<(), OfflineError> {
         parse_owner_id(owner_id)?;
         self.a01_with_conn(|conn| {
+            self.a01_workspace.invalidate(Some(owner_id));
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             for table in [
                 "a02_draft_attachments",
@@ -1002,20 +1034,40 @@ pub(crate) fn evaluate_access(
     unlocked: bool,
     now_ms: i64,
 ) -> Result<A01AccessState, OfflineError> {
+    Ok(
+        match check_lease(conn, owner_id, account_id, unlocked, now_ms)? {
+            Lease::ValidUntil(_) => A01AccessState::Allowed,
+            Lease::Denied(state) => state,
+        },
+    )
+}
+
+enum Lease {
+    ValidUntil(i64),
+    Denied(A01AccessState),
+}
+
+fn check_lease(
+    conn: &Connection,
+    owner_id: &str,
+    account_id: &str,
+    unlocked: bool,
+    now_ms: i64,
+) -> Result<Lease, OfflineError> {
     if !unlocked {
-        return Ok(A01AccessState::Locked);
+        return Ok(Lease::Denied(A01AccessState::Locked));
     }
     if now_ms <= 0 {
         // Clock failure/default timestamp (0 or negative) must fail closed
         // instead of comparing against `expires_at` and allowing access.
-        return Ok(A01AccessState::LicenseExpired);
+        return Ok(Lease::Denied(A01AccessState::LicenseExpired));
     }
     let parsed = match parse_owner_id(owner_id) {
         Ok(parsed) => parsed,
-        Err(_) => return Ok(A01AccessState::IdentityMismatch),
+        Err(_) => return Ok(Lease::Denied(A01AccessState::IdentityMismatch)),
     };
     if parsed.account_id != account_id {
-        return Ok(A01AccessState::IdentityMismatch);
+        return Ok(Lease::Denied(A01AccessState::IdentityMismatch));
     }
     let owner_row: Option<(String, i64, String)> = conn
         .query_row(
@@ -1025,11 +1077,11 @@ pub(crate) fn evaluate_access(
         )
         .optional()?;
     match owner_row {
-        None => return Ok(A01AccessState::NotAdmitted),
+        None => return Ok(Lease::Denied(A01AccessState::NotAdmitted)),
         Some((origin, user_id, account)) => {
             if origin != parsed.origin || user_id != parsed.user_id || account != parsed.account_id
             {
-                return Ok(A01AccessState::IdentityMismatch);
+                return Ok(Lease::Denied(A01AccessState::IdentityMismatch));
             }
         }
     }
@@ -1041,15 +1093,17 @@ pub(crate) fn evaluate_access(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    match license {
-        None => Ok(A01AccessState::LicenseMissing),
-        Some((account, _, _)) if account != account_id => Ok(A01AccessState::IdentityMismatch),
-        Some((_, _, revoked)) if revoked != 0 => Ok(A01AccessState::LicenseRevoked),
-        Some((_, expires_at, _)) if expires_at <= 0 || now_ms >= expires_at => {
-            Ok(A01AccessState::LicenseExpired)
+    Ok(match license {
+        None => Lease::Denied(A01AccessState::LicenseMissing),
+        Some((account, _, _)) if account != account_id => {
+            Lease::Denied(A01AccessState::IdentityMismatch)
         }
-        Some(_) => Ok(A01AccessState::Allowed),
-    }
+        Some((_, _, revoked)) if revoked != 0 => Lease::Denied(A01AccessState::LicenseRevoked),
+        Some((_, expires_at, _)) if expires_at <= 0 || now_ms >= expires_at => {
+            Lease::Denied(A01AccessState::LicenseExpired)
+        }
+        Some((_, expires_at, _)) => Lease::ValidUntil(expires_at),
+    })
 }
 
 fn inbox_mailbox(
@@ -1059,30 +1113,13 @@ fn inbox_mailbox(
 ) -> Result<Option<String>, OfflineError> {
     Ok(conn
         .query_row(
-            "SELECT id FROM a01_mailboxes
+            "SELECT MIN(id) FROM a01_mailboxes
                WHERE owner_id = ?1 AND account_id = ?2 AND role = 'inbox'
-               ORDER BY id LIMIT 1",
+               HAVING COUNT(*) = 1",
             params![owner_id, account_id],
             |r| r.get(0),
         )
         .optional()?)
-}
-
-fn gate_and_scope(
-    conn: &Connection,
-    owner_id: &str,
-    account_id: &str,
-    unlocked: bool,
-    now_ms: i64,
-) -> Result<Result<String, A01AccessState>, OfflineError> {
-    let state = evaluate_access(conn, owner_id, account_id, unlocked, now_ms)?;
-    if state != A01AccessState::Allowed {
-        return Ok(Err(state));
-    }
-    match inbox_mailbox(conn, owner_id, account_id)? {
-        Some(mailbox_id) => Ok(Ok(mailbox_id)),
-        None => Ok(Err(A01AccessState::ScopeUnconfirmed)),
-    }
 }
 
 fn build_coverage(
@@ -1090,6 +1127,7 @@ fn build_coverage(
     owner_id: &str,
     account_id: &str,
     mailbox_id: &str,
+    expires_at: i64,
 ) -> Result<A01Coverage, OfflineError> {
     let counts: (i64, i64, i64, i64) = conn.query_row(
         "SELECT COUNT(*),
@@ -1152,11 +1190,11 @@ fn build_coverage(
         last_error,
     ) = match status {
         Some((last, complete, start, days, incomplete, running, error)) => (
-            last,
-            complete,
+            last.filter(|at| *at > 0),
+            complete.filter(|at| *at > 0),
             start,
             Some(days),
-            incomplete != 0,
+            incomplete != 0 || running != "idle" || !error.is_empty(),
             running,
             if error.is_empty() { None } else { Some(error) },
         ),
@@ -1164,6 +1202,7 @@ fn build_coverage(
     };
     Ok(A01Coverage {
         access: A01AccessState::Allowed,
+        offline_lease_expires_at: Some(expires_at),
         scope: "personal-inbox".into(),
         folder: "inbox".into(),
         mailbox_id: Some(mailbox_id.to_string()),
@@ -1172,6 +1211,12 @@ fn build_coverage(
         window_start_at,
         window_days,
         incomplete,
+        cache_incomplete: incomplete
+            || last_sync_at.is_none()
+            || last_complete_at < last_sync_at
+            || window_days != Some(0)
+            || window_start_at.is_some()
+            || counts.0 != counts.1,
         running,
         last_error,
         messages: counts.0 as usize,
@@ -1181,19 +1226,34 @@ fn build_coverage(
     })
 }
 
+/// One active reader per OfflineCore. Arc identity distinguishes successive
+/// sessions for the same owner. No message data is retained here.
+#[derive(Default)]
+pub(crate) struct A01Workspace(Mutex<Option<(Arc<str>, A01AccessState)>>);
+
+impl A01Workspace {
+    pub(crate) fn invalidate(&self, owner: Option<&str>) {
+        if let Ok(mut active) = self.0.lock() {
+            if owner.is_none() || active.as_ref().map(|(id, _)| id.as_ref()) == owner {
+                *active = None;
+            }
+        }
+    }
+}
+
 /// Owner-scoped, cold-startable A01 read session.
 ///
 /// A freshly opened session is **locked** (cold-start default). `unlock`
 /// validates the owner admission row and the persisted offline license before
 /// allowing reads. Every read re-evaluates the license and identity, so a
 /// revocation/expiry written by an online revalidation fails closed even for
-/// an already-unlocked session.
+/// an already-unlocked session. Lock or replacement invalidates prior handles
+/// on this core. Separate processes must receive their own lock notification.
+/// Consumers must discard previously returned values when access changes.
 pub struct A01Session {
     core: Arc<OfflineCore>,
-    owner_id: String,
+    owner_id: Arc<str>,
     account_id: String,
-    unlocked: bool,
-    denied_state: Option<A01AccessState>,
 }
 
 impl A01Session {
@@ -1204,58 +1264,105 @@ impl A01Session {
     ) -> Self {
         Self {
             core,
-            owner_id: owner_id.into(),
+            owner_id: Arc::from(owner_id.into()),
             account_id: account_id.into(),
-            unlocked: false,
-            denied_state: None,
         }
     }
 
     pub fn is_unlocked(&self) -> bool {
-        self.unlocked
+        self.core.a01_workspace.0.lock().is_ok_and(|active| {
+            matches!(active.as_ref(), Some((id, A01AccessState::Allowed)) if Arc::ptr_eq(id, &self.owner_id))
+        })
     }
 
     pub fn lock(&mut self) {
-        self.unlocked = false;
-        self.denied_state = None;
+        self.core.a01_workspace.invalidate(None);
     }
 
     pub fn switch_account(&mut self, owner_id: impl Into<String>, account_id: impl Into<String>) {
-        self.owner_id = owner_id.into();
+        self.lock();
+        self.owner_id = Arc::from(owner_id.into());
         self.account_id = account_id.into();
-        self.unlocked = false;
-        self.denied_state = None;
     }
 
     pub fn unlock(&mut self, now_ms: i64) -> Result<A01AccessState, OfflineError> {
-        let state = self.core.a01_with_conn(|conn| {
-            evaluate_access(conn, &self.owner_id, &self.account_id, true, now_ms)
-        })?;
-        self.unlocked = state == A01AccessState::Allowed;
-        self.denied_state = if self.unlocked { None } else { Some(state) };
-        Ok(state)
+        self.core.a01_with_conn(|conn| {
+            let mut active = self
+                .core
+                .a01_workspace
+                .0
+                .lock()
+                .map_err(|_| OfflineError::Database("workspace lock poisoned".into()))?;
+            *active = None;
+            let tx = conn.unchecked_transaction()?;
+            let state = evaluate_access(&tx, &self.owner_id, &self.account_id, true, now_ms)?;
+            tx.commit()?;
+            *active = Some((self.owner_id.clone(), state));
+            Ok(state)
+        })
     }
 
-    fn locked_denial(&self) -> Option<A01AccessState> {
-        if self.unlocked {
-            None
-        } else {
-            Some(self.denied_state.unwrap_or(A01AccessState::Locked))
-        }
+    // Always take stores before the workspace lock. The snapshot includes the
+    // access check, coverage, count and page even with a second WAL writer.
+    fn read<T>(
+        &self,
+        now_ms: i64,
+        denied: impl FnOnce(A01AccessState) -> T,
+        read: impl FnOnce(&Connection, &str, i64) -> Result<T, OfflineError>,
+    ) -> Result<T, OfflineError> {
+        self.core.a01_with_conn(|conn| {
+            let mut active = self
+                .core
+                .a01_workspace
+                .0
+                .lock()
+                .map_err(|_| OfflineError::Database("workspace lock poisoned".into()))?;
+            let Some((_, state)) = active
+                .as_mut()
+                .filter(|(id, _)| Arc::ptr_eq(id, &self.owner_id))
+            else {
+                return Ok(denied(A01AccessState::Locked));
+            };
+            if *state != A01AccessState::Allowed {
+                return Ok(denied(*state));
+            }
+            // A failed read or observed denial requires an explicit unlock,
+            // even if the local clock rolls back or a new license arrives.
+            *state = A01AccessState::Locked;
+            let tx = conn.unchecked_transaction()?;
+            let expires_at = match check_lease(&tx, &self.owner_id, &self.account_id, true, now_ms)?
+            {
+                Lease::ValidUntil(expires_at) => expires_at,
+                Lease::Denied(access) => {
+                    *state = access;
+                    return Ok(denied(access));
+                }
+            };
+            let Some(mailbox_id) = inbox_mailbox(&tx, &self.owner_id, &self.account_id)? else {
+                *state = A01AccessState::ScopeUnconfirmed;
+                return Ok(denied(*state));
+            };
+            let result = read(&tx, &mailbox_id, expires_at)?;
+            tx.commit()?;
+            *state = A01AccessState::Allowed;
+            Ok(result)
+        })
     }
 
     pub fn coverage(&self, now_ms: i64) -> Result<A01Coverage, OfflineError> {
-        if let Some(state) = self.locked_denial() {
-            return Ok(A01Coverage::denied(state));
-        }
-        self.core.a01_with_conn(|conn| {
-            match gate_and_scope(conn, &self.owner_id, &self.account_id, true, now_ms)? {
-                Err(state) => Ok(A01Coverage::denied(state)),
-                Ok(mailbox_id) => {
-                    build_coverage(conn, &self.owner_id, &self.account_id, &mailbox_id)
-                }
-            }
-        })
+        self.read(
+            now_ms,
+            A01Coverage::denied,
+            |conn, mailbox_id, expires_at| {
+                build_coverage(
+                    conn,
+                    &self.owner_id,
+                    &self.account_id,
+                    mailbox_id,
+                    expires_at,
+                )
+            },
+        )
     }
 
     pub fn list(
@@ -1264,41 +1371,22 @@ impl A01Session {
         offset: usize,
         now_ms: i64,
     ) -> Result<A01ListResult, OfflineError> {
-        if let Some(state) = self.locked_denial() {
-            return Ok(A01ListResult {
-                access: state,
-                rows: Vec::new(),
-                total: 0,
-                coverage: A01Coverage::denied(state),
-            });
-        }
-        self.core.a01_with_conn(|conn| {
-            let mailbox_id =
-                match gate_and_scope(conn, &self.owner_id, &self.account_id, true, now_ms)? {
-                    Ok(mailbox_id) => mailbox_id,
-                    Err(state) => {
-                        return Ok(A01ListResult {
-                            access: state,
-                            rows: Vec::new(),
-                            total: 0,
-                            coverage: A01Coverage::denied(state),
-                        });
-                    }
-                };
-            let coverage = build_coverage(conn, &self.owner_id, &self.account_id, &mailbox_id)?;
-            let effective_limit = limit.min(10_000) as i64;
-            let effective_offset = offset as i64;
-            let total: i64 = conn.query_row(
-                "SELECT COUNT(*)
-                   FROM a01_messages m
-                   WHERE m.owner_id = ?1 AND m.account_id = ?2
-                     AND EXISTS (
-                       SELECT 1 FROM a01_message_tags t
-                        WHERE t.owner_id = m.owner_id AND t.account_id = m.account_id
-                          AND t.message_id = m.id AND t.tag_id = ?3)",
-                params![self.owner_id, self.account_id, mailbox_id],
-                |r| r.get(0),
+        let denied = |state| A01ListResult {
+            access: state,
+            rows: Vec::new(),
+            total: 0,
+            coverage: A01Coverage::denied(state),
+        };
+        self.read(now_ms, denied, |conn, mailbox_id, expires_at| {
+            let coverage = build_coverage(
+                conn,
+                &self.owner_id,
+                &self.account_id,
+                mailbox_id,
+                expires_at,
             )?;
+            let effective_limit = limit.min(10_000) as i64;
+            let effective_offset = i64::try_from(offset).unwrap_or(i64::MAX);
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.received_at, m.subject, m.from_, m.preview,
                         m.cache_state, (b.id IS NOT NULL)
@@ -1317,7 +1405,7 @@ impl A01Session {
             let rows = stmt
                 .query_map(
                     params![
-                        self.owner_id,
+                        self.owner_id.as_ref(),
                         self.account_id,
                         mailbox_id,
                         effective_limit,
@@ -1326,13 +1414,15 @@ impl A01Session {
                     |r| {
                         let raw_state: String = r.get(5)?;
                         let has_body: bool = r.get(6)?;
+                        let cache_state = effective_state(&raw_state, has_body);
+                        let marker = cache_state == A01CacheState::NotDownloaded;
                         Ok(A01ListRow {
                             id: r.get(0)?,
                             received_at: r.get(1)?,
-                            subject: r.get(2)?,
-                            from: r.get(3)?,
-                            snippet: r.get(4)?,
-                            cache_state: effective_state(&raw_state, has_body),
+                            subject: if marker { String::new() } else { r.get(2)? },
+                            from: if marker { String::new() } else { r.get(3)? },
+                            snippet: if marker { String::new() } else { r.get(4)? },
+                            cache_state,
                         })
                     },
                 )?
@@ -1340,7 +1430,7 @@ impl A01Session {
             Ok(A01ListResult {
                 access: A01AccessState::Allowed,
                 rows,
-                total: total as usize,
+                total: coverage.messages,
                 coverage,
             })
         })
@@ -1353,39 +1443,22 @@ impl A01Session {
         offset: usize,
         now_ms: i64,
     ) -> Result<A01SearchResult, OfflineError> {
-        if let Some(state) = self.locked_denial() {
-            return Ok(denied_search(state, limit, offset));
-        }
-        self.core.a01_with_conn(|conn| {
-            let mailbox_id =
-                match gate_and_scope(conn, &self.owner_id, &self.account_id, true, now_ms)? {
-                    Ok(mailbox_id) => mailbox_id,
-                    Err(state) => {
-                        let mut result = denied_search(state, limit, offset);
-                        if state == A01AccessState::ScopeUnconfirmed {
-                            result.state = A01SearchState::ScopeUnconfirmed;
-                            result.incomplete = true;
-                            result.uncached_notice = Some(
-                                "Offline scope unconfirmed: no cached inbox mailbox snapshot; \
-                             sync online once to confirm the offline range."
-                                    .into(),
-                            );
-                        }
-                        return Ok(result);
-                    }
-                };
-            let coverage = build_coverage(conn, &self.owner_id, &self.account_id, &mailbox_id)?;
+        let denied = |state| denied_search(state, limit, offset);
+        self.read(now_ms, denied, |conn, mailbox_id, expires_at| {
+            let coverage = build_coverage(
+                conn,
+                &self.owner_id,
+                &self.account_id,
+                mailbox_id,
+                expires_at,
+            )?;
             let parsed = parse_search_query(query);
             let effective_limit = limit.min(10_000);
             let has_filters = !parsed.text_terms.is_empty()
                 || !parsed.structured.is_empty()
                 || parsed.has_attachment.is_some();
             let uncached_count = coverage.metadata_only + coverage.not_downloaded;
-            let has_coverage_gap = uncached_count > 0
-                || coverage.incomplete
-                || coverage.last_sync_at.is_none()
-                || coverage.window_days.unwrap_or(0) > 0
-                || coverage.window_start_at.is_some();
+            let has_coverage_gap = coverage.cache_incomplete;
             let unsupported_notice = if parsed.unsupported.is_empty() {
                 None
             } else {
@@ -1414,7 +1487,7 @@ impl A01Session {
             let (where_sql, where_params) = build_search_where(
                 &self.owner_id,
                 &self.account_id,
-                &mailbox_id,
+                mailbox_id,
                 &parsed,
                 text_query,
             );
@@ -1431,10 +1504,11 @@ impl A01Session {
                 })?;
             let mut row_params = where_params.clone();
             row_params.push(SqlValue::Integer(effective_limit as i64));
-            row_params.push(SqlValue::Integer(offset as i64));
+            row_params.push(SqlValue::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
             let select_sql = format!(
                 "SELECT m.id, m.received_at, m.subject, m.from_, m.preview,
-                        m.cache_state, (b.id IS NOT NULL), b.text_body
+                        m.cache_state, (b.id IS NOT NULL),
+                        CASE WHEN m.cache_state = 'body_cached' THEN b.text_body END
                    FROM a01_messages m
                    LEFT JOIN a01_bodies b
                      ON b.owner_id = m.owner_id AND b.account_id = m.account_id AND b.id = m.id
@@ -1462,26 +1536,26 @@ impl A01Session {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let unknown = if text_query {
-                count_metadata_only(conn, &self.owner_id, &self.account_id, &mailbox_id, &parsed)?
+                count_metadata_only(conn, &self.owner_id, &self.account_id, mailbox_id, &parsed)?
                     as usize
             } else {
                 0
             };
             let total_usize = total as usize;
-            let truncated = (offset as i64).saturating_add(hits.len() as i64) < total as i64;
-            let state = if !hits.is_empty() {
+            let truncated = offset.saturating_add(hits.len()) < total_usize;
+            let state = if total > 0 {
                 A01SearchState::Hits
-            } else if has_coverage_gap && total == 0 {
-                A01SearchState::NoLocalMatchWithUncached
             } else if !parsed.unsupported.is_empty() {
                 A01SearchState::Unsupported
+            } else if has_coverage_gap {
+                A01SearchState::NoLocalMatchWithUncached
             } else {
                 A01SearchState::NoLocalMatch
             };
             let mut notice_parts = Vec::new();
             if coverage.metadata_only > 0 {
                 notice_parts.push(format!(
-                    "{} message(s) are metadata-only; their bodies are not downloaded.",
+                    "{} message(s) are metadata-only. Their bodies are not downloaded.",
                     coverage.metadata_only
                 ));
             }
@@ -1494,38 +1568,33 @@ impl A01Session {
             let mut coverage_gap_reasons = Vec::new();
             if coverage.last_sync_at.is_none() {
                 coverage_gap_reasons.push("inbox has never completed a local sync");
+            } else if coverage.last_complete_at < coverage.last_sync_at {
+                coverage_gap_reasons
+                    .push("inbox coverage has not been confirmed by a complete sync");
             }
             if coverage.incomplete {
                 coverage_gap_reasons.push("last local sync was incomplete");
             }
-            if coverage.window_days.unwrap_or(0) > 0 || coverage.window_start_at.is_some() {
+            if coverage.window_days.unwrap_or(0) != 0 || coverage.window_start_at.is_some() {
                 coverage_gap_reasons.push("local cache is limited to the synced window");
             }
             if !coverage_gap_reasons.is_empty() {
-                let consequence = if hits.is_empty() && total == 0 {
-                    "No local hit cannot confirm that the account has no results."
-                } else {
-                    "Local hits may omit messages outside the synced cache."
-                };
                 notice_parts.push(format!(
-                    "Local cache coverage is incomplete or limited: {}. {consequence}",
-                    coverage_gap_reasons.join("; ")
+                    "Local cache coverage is limited because {}.",
+                    coverage_gap_reasons.join(" and ")
                 ));
             }
-            if uncached_count > 0 {
-                if hits.is_empty() {
-                    notice_parts.push(
-                        "No locally cached body matched; uncached messages cannot confirm \
-                         that the account has no results."
-                            .into(),
-                    );
-                } else {
-                    notice_parts.push(
-                        "Only locally cached bodies were searched; uncached messages are not \
-                         included in text hits."
-                            .into(),
-                    );
-                }
+            if has_coverage_gap && total == 0 {
+                notice_parts.push(
+                    "The local index cannot confirm whether content outside the cache matches."
+                        .into(),
+                );
+            } else if text_query && uncached_count > 0 {
+                notice_parts.push(
+                    "Only messages with cached bodies were searched. Other messages are not \
+                     included in text hits."
+                        .into(),
+                );
             }
             if let Some(unsupported) = &unsupported_notice {
                 notice_parts.push(unsupported.clone());
@@ -1554,36 +1623,20 @@ impl A01Session {
     }
 
     pub fn get_body(&self, message_id: &str, now_ms: i64) -> Result<A01BodyResult, OfflineError> {
-        if let Some(state) = self.locked_denial() {
-            return Ok(A01BodyResult {
-                access: state,
-                message_id: message_id.to_string(),
-                state: A01BodyState::Denied,
-                subject: None,
-                snippet: None,
-                body: None,
-            });
-        }
-        self.core.a01_with_conn(|conn| {
-            let mailbox_id =
-                match gate_and_scope(conn, &self.owner_id, &self.account_id, true, now_ms)? {
-                    Ok(mailbox_id) => mailbox_id,
-                    Err(state) => {
-                        let body_state = if state == A01AccessState::ScopeUnconfirmed {
-                            A01BodyState::ScopeUnconfirmed
-                        } else {
-                            A01BodyState::Denied
-                        };
-                        return Ok(A01BodyResult {
-                            access: state,
-                            message_id: message_id.to_string(),
-                            state: body_state,
-                            subject: None,
-                            snippet: None,
-                            body: None,
-                        });
-                    }
-                };
+        let denied = |state| A01BodyResult {
+            access: state,
+            offline_lease_expires_at: None,
+            message_id: message_id.to_string(),
+            state: if state == A01AccessState::ScopeUnconfirmed {
+                A01BodyState::ScopeUnconfirmed
+            } else {
+                A01BodyState::Denied
+            },
+            subject: None,
+            snippet: None,
+            body: None,
+        };
+        self.read(now_ms, denied, |conn, mailbox_id, expires_at| {
             type BodyRow = (
                 String,
                 String,
@@ -1603,11 +1656,17 @@ impl A01Session {
                          ON b.owner_id = m.owner_id AND b.account_id = m.account_id
                         AND b.id = m.id
                       WHERE m.owner_id = ?1 AND m.account_id = ?2 AND m.id = ?3
+                        AND m.cache_state <> 'not_downloaded'
                         AND EXISTS (
                           SELECT 1 FROM a01_message_tags t
                            WHERE t.owner_id = m.owner_id AND t.account_id = m.account_id
                              AND t.message_id = m.id AND t.tag_id = ?4)",
-                    params![self.owner_id, self.account_id, message_id, mailbox_id],
+                    params![
+                        self.owner_id.as_ref(),
+                        self.account_id,
+                        message_id,
+                        mailbox_id
+                    ],
                     |r| {
                         Ok((
                             r.get(0)?,
@@ -1626,6 +1685,7 @@ impl A01Session {
             else {
                 return Ok(A01BodyResult {
                     access: A01AccessState::Allowed,
+                    offline_lease_expires_at: Some(expires_at),
                     message_id: message_id.to_string(),
                     state: A01BodyState::NotDownloaded,
                     subject: None,
@@ -1649,6 +1709,7 @@ impl A01Session {
             };
             Ok(A01BodyResult {
                 access: A01AccessState::Allowed,
+                offline_lease_expires_at: Some(expires_at),
                 message_id: message_id.to_string(),
                 state,
                 subject: Some(subject),
@@ -1660,9 +1721,14 @@ impl A01Session {
 }
 
 fn denied_search(access: A01AccessState, limit: usize, offset: usize) -> A01SearchResult {
+    let unconfirmed = access == A01AccessState::ScopeUnconfirmed;
     A01SearchResult {
         access,
-        state: A01SearchState::Denied,
+        state: if unconfirmed {
+            A01SearchState::ScopeUnconfirmed
+        } else {
+            A01SearchState::Denied
+        },
         hits: Vec::new(),
         total: 0,
         unknown: 0,
@@ -1670,9 +1736,11 @@ fn denied_search(access: A01AccessState, limit: usize, offset: usize) -> A01Sear
         offset,
         truncated: false,
         unsupported: Vec::new(),
-        incomplete: false,
+        incomplete: true,
         coverage: A01Coverage::denied(access),
-        uncached_notice: None,
+        uncached_notice: unconfirmed.then(|| {
+            "Offline inbox scope is unconfirmed. Sync online to confirm the cached range.".into()
+        }),
     }
 }
 
@@ -1993,15 +2061,40 @@ fn html_to_text(html: &str) -> String {
     while i < chars.len() {
         if chars[i] == '<' {
             i += 1;
+            // Inline formatting can split a single searchable word. Only
+            // separate text across block or line boundaries.
+            let start = i + usize::from(chars.get(i) == Some(&'/'));
+            let tag: String = chars[start..]
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
             while i < chars.len() && chars[i] != '>' {
                 i += 1;
             }
             if i < chars.len() {
                 i += 1;
             }
-            if !last_space && !out.is_empty() {
-                out.push(' ');
-                last_space = true;
+            if matches!(
+                tag.as_str(),
+                "br" | "hr"
+                    | "p"
+                    | "div"
+                    | "li"
+                    | "td"
+                    | "th"
+                    | "tr"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "pre"
+                    | "section"
+            ) {
+                push_char(&mut out, &mut last_space, ' ');
             }
             continue;
         }
@@ -2017,8 +2110,17 @@ fn html_to_text(html: &str) -> String {
                     "lt" => Some('<'),
                     "gt" => Some('>'),
                     "quot" => Some('"'),
-                    "apos" | "#39" => Some('\''),
+                    "apos" => Some('\''),
                     "nbsp" => Some(' '),
+                    numeric if numeric.starts_with('#') => {
+                        let value = &numeric[1..];
+                        let code = if let Some(hex) = value.strip_prefix(['x', 'X']) {
+                            u32::from_str_radix(hex, 16)
+                        } else {
+                            value.parse()
+                        };
+                        code.ok().and_then(char::from_u32).filter(|ch| *ch != '\0')
+                    }
                     _ => None,
                 };
                 if let Some(ch) = decoded {
@@ -2037,6 +2139,93 @@ fn html_to_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_uses_one_snapshot_when_another_connection_evicts_a_hit_after_count() {
+        use guard_core::GuardCore;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir().unwrap();
+        let guard = GuardCore::new_with_key(
+            dir.path().join("guard.db").to_string_lossy().into_owned(),
+            [7; 32],
+        )
+        .unwrap();
+        let open = || {
+            let core = OfflineCore::for_shell(guard.clone());
+            core.open_store(
+                "mail".into(),
+                dir.path().join("mail.db").to_string_lossy().into_owned(),
+                "standard".into(),
+            )
+            .unwrap();
+            core
+        };
+        let reader = open();
+        let writer = open();
+        let owner = writer
+            .a01_register_owner(&A01OwnerRecord::new(
+                "https://mail.example.test",
+                3,
+                "7",
+                "a@example.test",
+                1,
+                1,
+            ))
+            .unwrap();
+        writer
+            .a01_set_offline_license(&owner, "7", 100, false, 1)
+            .unwrap();
+        writer
+            .a01_put_mailbox(&A01MailboxRecord::new(&owner, "7", "folder", "inbox"))
+            .unwrap();
+        let mut message =
+            A01MessageRecord::new(&owner, "7", "m", "notice", A01CacheState::MetadataOnly, 1);
+        message.tag_ids.push("folder".into());
+        writer.a01_upsert_message(&message).unwrap();
+        let mut body = A01BodyRecord::new(&owner, "7", "m", "");
+        body.html_body = "<div>预<b>算</b><br/>Q&#49; &#x672C;月</div>".into();
+        writer.a01_store_body(&body).unwrap();
+        let mut session = A01Session::open(reader.clone(), &owner, "7");
+        assert_eq!(session.unlock(2).unwrap(), A01AccessState::Allowed);
+        // The page selects preview, while the preceding count does not.
+        // Commit on the other WAL connection exactly at page preparation.
+        reader
+            .a01_with_conn(|conn| {
+                let mut evicted = false;
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                    if !evicted
+                        && matches!(
+                            ctx.action,
+                            AuthAction::Read {
+                                table_name: "a01_messages",
+                                column_name: "preview",
+                                ..
+                            }
+                        )
+                    {
+                        evicted = true;
+                        message.cache_state = A01CacheState::NotDownloaded;
+                        writer.a01_upsert_message(&message).unwrap();
+                    }
+                    Authorization::Allow
+                }))?;
+                Ok(())
+            })
+            .unwrap();
+        let first = session.search("预算 Q1 本月", 10, 0, 2).unwrap();
+        assert_eq!(
+            (first.total, first.hits.len(), first.coverage.body_cached),
+            (1, 1, 1)
+        );
+        assert_eq!(first.hits[0].snippet, "预算 Q1 本月");
+        let next = session.search("预算", 10, 0, 2).unwrap();
+        assert_eq!(
+            (next.total, next.hits.len(), next.coverage.not_downloaded),
+            (0, 0, 1)
+        );
+        assert_eq!(next.state, A01SearchState::NoLocalMatchWithUncached);
+    }
 
     #[test]
     fn owner_id_is_canonical_and_fails_closed() {

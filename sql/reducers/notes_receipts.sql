@@ -198,6 +198,30 @@ BEGIN
       'sourceTreeVersion', v_row.result_source_tree_version,
       'targetTreeVersion', v_row.result_target_tree_version
     );
+  ELSIF v_row.operation_kind = 'quick_page_from_mail' THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_page_id,
+      'pageId', v_row.result_page_id,
+      'refId', v_row.result_ref_id,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'parentPageId', v_row.result_parent_page_id,
+      'position', v_row.result_position,
+      'revision', v_row.result_revision,
+      'sourceTreeVersion', v_row.result_source_tree_version,
+      'targetTreeVersion', v_row.result_target_tree_version
+    );
+  ELSIF v_row.operation_kind IN ('page_mail_ref_attach', 'page_mail_ref_detach') THEN
+    v_out := jsonb_build_object(
+      'outcome', v_row.result_outcome,
+      'id', v_row.result_ref_id,
+      'refId', v_row.result_ref_id,
+      'pageId', v_row.result_page_id,
+      'notebookId', v_row.result_notebook_id,
+      'sectionId', v_row.result_section_id,
+      'revision', v_row.result_revision
+    );
   ELSE
     v_out := jsonb_strip_nulls(jsonb_build_object(
       'outcome', v_row.result_outcome,

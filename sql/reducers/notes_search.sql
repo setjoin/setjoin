@@ -37,7 +37,7 @@ BEGIN
       USING ERRCODE = '42501';
   END IF;
   v_q := btrim(COALESCE(p_q, ''), E' \t\r\n\f\013');
-  IF v_q = '' OR char_length(v_q) > 200 THEN
+  IF char_length(v_q) > 200 THEN
     RAISE EXCEPTION 'notes search query is invalid'
       USING ERRCODE = 'BZ335',
             HINT = '{"type":"invalidArguments","slug":"notes_invalid_query"}';
@@ -57,8 +57,14 @@ BEGIN
         USING ERRCODE = 'BZ335',
               HINT = '{"type":"invalidArguments","slug":"notes_invalid_category"}';
     END IF;
+    v_category := NULLIF(v_category, '');
   END IF;
-  v_pattern := public.notes_like_pattern(v_q);
+  IF v_q = '' AND v_category IS NULL THEN
+    RAISE EXCEPTION 'notes search query is invalid'
+      USING ERRCODE = 'BZ335',
+            HINT = '{"type":"invalidArguments","slug":"notes_invalid_query"}';
+  END IF;
+  v_pattern := CASE WHEN v_q <> '' THEN public.notes_like_pattern(v_q) END;
 
   IF p_cursor IS NOT NULL AND p_cursor <> '' THEN
     IF split_part(p_cursor, '|', 1) <> 'v1' THEN
@@ -94,15 +100,20 @@ BEGIN
              'updatedAt', public.notes_iso_utc(p.updated_at),
              'revision', p.revision,
              'conflictOfPageId', p.conflict_of_page_id,
-             'containerKind', n.kind
+             'containerKind', n.kind,
+             'categories', to_jsonb(p.categories),
+             'color', p.color,
+             'createdAt', public.notes_iso_utc(p.created_at)
            ) AS item
       FROM public.notes_pages p
       JOIN public.notes_notebooks n ON n.id = p.notebook_id
      WHERE public.notes_notebook_role(p_user_id, p.notebook_id) IS NOT NULL
-       AND (p.title ILIKE v_pattern ESCAPE E'\\' OR p.search_text ILIKE v_pattern ESCAPE E'\\')
+       AND (v_pattern IS NULL
+            OR p.title ILIKE v_pattern ESCAPE E'\\'
+            OR p.search_text ILIKE v_pattern ESCAPE E'\\')
        AND (p_notebook_id IS NULL OR p.notebook_id = p_notebook_id)
        AND (p_section_id IS NULL OR p.section_id = p_section_id)
-       AND (v_category IS NULL OR v_category = ''
+       AND (v_category IS NULL
             OR public.notes_category_matches(p.categories, v_category))
        AND (v_after_ts IS NULL
             OR (p.updated_at, p.id) < (v_after_ts, v_after_id))

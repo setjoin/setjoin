@@ -20,7 +20,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [Keyboard and touch](DOX.md#accessibility), [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
-  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
+  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [browser queue](e2e/DOX.md#ci-posture--graduation-criteria) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
@@ -34,14 +34,14 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Login and first-boot setup](DOX.md#login-srcroutespagesvelte) — hints, verification, support and readiness
   - [Inbox (`src/routes/inbox/+page.svelte`)](DOX.md#inbox-srcroutesinboxpagesvelte) covers All Mail scope, virtual list keyboard navigation and sender actions, [navigation, search, draft exit and notification archive](DOX.md#inbox-workflows-902)
   - [Deleted mail recovery](DOX.md#deleted-mail-recovery), [quarantine decisions](DOX.md#quarantine-decisions) and [retention settings](DOX.md#retention-settings) — mailbox scope, permissions, confirmation and receipts
-  - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
+  - [Compose (`src/lib/components/ComposeScreen.svelte`)](DOX.md#compose-srclibcomponentscomposescreensvelte), [organization templates](DOX.md#organization-templates) and [draft exit checks](e2e/DOX.md#inbox-and-draft-checks-902)
   - [Calendar (`src/routes/calendar/+page.svelte`)](DOX.md#calendar-srcroutescalendarpagesvelte) covers local time, [directory availability](../server/crates/domains/jmap/DOX.md#personal-calendar-availability), session changes, narrow controls, partial saves, agenda printing, [picker regression](e2e/DOX.md#calendar-availability) and [ICS import receipts](e2e/DOX.md#calendar-import-receipts)
   - [Contacts & GAL (`src/routes/contacts/+page.svelte`)](DOX.md#contacts--gal-srcroutescontactspagesvelte) — initial address book selection, contact editing, merge and deletion receipts
   - [Tasks (`src/routes/tasks/+page.svelte`)](DOX.md#tasks-srcroutestaskspagesvelte) — scope filters, editor guards, confirmed reads, exact receipts and restore copy
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
   - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
-  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
+  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1) — [Version history, restore receipts and Office keyboard access](DOX.md#office-editor-entry-points)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait

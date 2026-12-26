@@ -76,10 +76,10 @@ fn author_validation_rejects_empty_whitespace_and_unsafe_characters() {
 #[test]
 fn timestamp_validation_is_strict_rfc3339_utc() {
     for good in [
-        "2026-12-23T19:50:00Z",
+        "2024-06-15T19:50:00Z",
         "2024-02-29T00:00:00Z",
         "2000-02-29T23:59:59.123456789Z",
-        "2026-01-01T00:00:00.0Z",
+        "2024-01-01T00:00:00.0Z",
     ] {
         assert_eq!(
             TimestampUtc::new(good).expect("valid timestamp").as_str(),
@@ -88,24 +88,24 @@ fn timestamp_validation_is_strict_rfc3339_utc() {
     }
     for bad in [
         "",
-        "2026-12-23",
-        "2026-12-23T19:50:00",
-        "2026-12-23T19:50:00+00:00",
-        "2026-12-23t19:50:00z",
-        "2026-13-01T00:00:00Z",
-        "2026-00-01T00:00:00Z",
-        "2026-04-31T00:00:00Z",
-        "2025-02-29T00:00:00Z",
-        "2026-02-29T00:00:00Z",
-        "2026-12-23T24:00:00Z",
-        "2026-12-23T19:60:00Z",
-        "2026-12-23T19:50:60Z",
-        "2026-12-23T19:50:00.Z",
-        "2026-12-23T19:50:00.1234567890Z",
-        "2026-12-23T19:50:00.12aZ",
-        "2026-1-23T19:50:00Z",
-        "2026-12-23T19:50:00Z ",
-        "２０２６-12-23T19:50:00Z",
+        "2024-06-15",
+        "2024-06-15T19:50:00",
+        "2024-06-15T19:50:00+00:00",
+        "2024-06-15t19:50:00z",
+        "2024-13-01T00:00:00Z",
+        "2024-00-01T00:00:00Z",
+        "2024-04-31T00:00:00Z",
+        "2023-02-29T00:00:00Z",
+        "2022-02-29T00:00:00Z",
+        "2024-06-15T24:00:00Z",
+        "2024-06-15T19:60:00Z",
+        "2024-06-15T19:50:60Z",
+        "2024-06-15T19:50:00.Z",
+        "2024-06-15T19:50:00.1234567890Z",
+        "2024-06-15T19:50:00.12aZ",
+        "2024-1-23T19:50:00Z",
+        "2024-06-15T19:50:00Z ",
+        "２０２４-06-15T19:50:00Z",
     ] {
         assert!(
             matches!(
@@ -120,7 +120,7 @@ fn timestamp_validation_is_strict_rfc3339_utc() {
 #[test]
 fn attribution_exposes_immutable_parts() {
     let author = Author::new("Alice").expect("author");
-    let timestamp = TimestampUtc::new("2026-12-23T09:00:00Z").expect("timestamp");
+    let timestamp = TimestampUtc::new("2024-06-15T09:00:00Z").expect("timestamp");
     let attribution = Attribution::new(7, author.clone(), timestamp.clone());
     assert_eq!(attribution.id(), 7);
     assert_eq!(attribution.author(), &author);
@@ -128,7 +128,7 @@ fn attribution_exposes_immutable_parts() {
     assert_eq!(attribution.author().to_string(), "Alice");
     assert_eq!(
         attribution.timestamp_utc().to_string(),
-        "2026-12-23T09:00:00Z"
+        "2024-06-15T09:00:00Z"
     );
 }
 
@@ -159,7 +159,7 @@ fn document_text_views_and_paragraph_bounds() {
 fn track_insertion_views_span_and_atomic_errors() {
     let mut document = ReviewDocument::from_text("abcd").expect("document");
     document
-        .track_insertion(0, 2, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 2, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     assert_eq!(document.raw_text(), "abXYcd");
     assert_eq!(document.accepted_text(), "abXYcd");
@@ -175,21 +175,21 @@ fn track_insertion_views_span_and_atomic_errors() {
     let revision = document.revision(1).expect("revision");
     assert_eq!(revision.kind(), RevisionKind::Insert);
     assert_eq!(revision.author().as_str(), "Alice");
-    assert_eq!(revision.timestamp_utc().as_str(), "2026-12-23T09:00:00Z");
+    assert_eq!(revision.timestamp_utc().as_str(), "2024-06-15T09:00:00Z");
 
     let before = document.clone();
     assert_eq!(
-        document.track_insertion(0, 2, "", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_insertion(0, 2, "", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::EmptyText)
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_insertion(0, 2, "Z", alice(1, "2026-12-23T09:00:00Z")),
+        document.track_insertion(0, 2, "Z", alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::DuplicateRevisionId(1))
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_insertion(0, 99, "Z", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_insertion(0, 99, "Z", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::PositionOutOfRange {
             paragraph: 0,
             index: 99,
@@ -198,7 +198,7 @@ fn track_insertion_views_span_and_atomic_errors() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_insertion(5, 0, "Z", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_insertion(5, 0, "Z", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::ParagraphOutOfRange { index: 5, count: 1 })
     );
     assert_eq!(document, before);
@@ -208,7 +208,7 @@ fn track_insertion_views_span_and_atomic_errors() {
 fn track_deletion_views_span_and_atomic_errors() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_deletion(0, 1, 4, bob(10, "2026-12-23T10:00:00Z"))
+        .track_deletion(0, 1, 4, bob(10, "2024-06-15T10:00:00Z"))
         .expect("delete");
     assert_eq!(document.raw_text(), "abcdef");
     assert_eq!(document.accepted_text(), "aef");
@@ -227,7 +227,7 @@ fn track_deletion_views_span_and_atomic_errors() {
     );
     let before = document.clone();
     assert_eq!(
-        document.track_deletion(0, 2, 2, alice(11, "2026-12-23T10:01:00Z")),
+        document.track_deletion(0, 2, 2, alice(11, "2024-06-15T10:01:00Z")),
         Err(ReviewError::EmptyRange {
             paragraph: 0,
             start: 2,
@@ -236,7 +236,7 @@ fn track_deletion_views_span_and_atomic_errors() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_deletion(0, 5, 2, alice(11, "2026-12-23T10:01:00Z")),
+        document.track_deletion(0, 5, 2, alice(11, "2024-06-15T10:01:00Z")),
         Err(ReviewError::EmptyRange {
             paragraph: 0,
             start: 5,
@@ -245,7 +245,7 @@ fn track_deletion_views_span_and_atomic_errors() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_deletion(0, 0, 7, alice(11, "2026-12-23T10:01:00Z")),
+        document.track_deletion(0, 0, 7, alice(11, "2024-06-15T10:01:00Z")),
         Err(ReviewError::RangeOutOfRange {
             paragraph: 0,
             start: 0,
@@ -255,7 +255,7 @@ fn track_deletion_views_span_and_atomic_errors() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.track_deletion(0, 0, 1, bob(10, "2026-12-23T10:00:00Z")),
+        document.track_deletion(0, 0, 1, bob(10, "2024-06-15T10:00:00Z")),
         Err(ReviewError::DuplicateRevisionId(10))
     );
     assert_eq!(document, before);
@@ -265,11 +265,11 @@ fn track_deletion_views_span_and_atomic_errors() {
 fn insertion_strictly_inside_revision_inherits_parent_annotation() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("outer");
     // Raw text: a X Y b. Inserting between X and Y is strictly inside rev 1.
     document
-        .track_insertion(0, 2, "Z", alice(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 2, "Z", alice(2, "2024-06-15T09:01:00Z"))
         .expect("nested");
     assert_eq!(document.raw_text(), "aXZYb");
     assert_eq!(
@@ -308,11 +308,11 @@ fn insertion_strictly_inside_revision_inherits_parent_annotation() {
 fn cross_author_insertion_inside_revision_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("outer");
     let before = document.clone();
     assert_eq!(
-        document.track_insertion(0, 2, "Z", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_insertion(0, 2, "Z", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -337,10 +337,10 @@ fn cross_author_insertion_inside_revision_is_rejected_atomically() {
 fn same_author_insertion_inside_deletion_inherits_deletion_and_renders_del_text() {
     let mut document = ReviewDocument::from_text("abcd").expect("document");
     document
-        .track_deletion(0, 1, 3, alice(1, "2026-12-23T09:00:00Z"))
+        .track_deletion(0, 1, 3, alice(1, "2024-06-15T09:00:00Z"))
         .expect("delete");
     document
-        .track_insertion(0, 2, "X", alice(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 2, "X", alice(2, "2024-06-15T09:01:00Z"))
         .expect("insert inside deletion");
     assert_eq!(document.raw_text(), "abXcd");
     assert_eq!(
@@ -375,11 +375,11 @@ fn same_author_insertion_inside_deletion_inherits_deletion_and_renders_del_text(
 fn cross_author_insertion_inside_deletion_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("abcd").expect("document");
     document
-        .track_deletion(0, 1, 3, alice(1, "2026-12-23T09:00:00Z"))
+        .track_deletion(0, 1, 3, alice(1, "2024-06-15T09:00:00Z"))
         .expect("delete");
     let before = document.clone();
     assert_eq!(
-        document.track_insertion(0, 2, "X", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_insertion(0, 2, "X", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -405,11 +405,11 @@ fn cross_author_insertion_inside_deletion_is_rejected_atomically() {
 fn cross_author_nested_deletion_over_pending_insertion_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("alice insertion");
     let before = document.clone();
     assert_eq!(
-        document.track_deletion(0, 0, 4, bob(2, "2026-12-23T09:01:00Z")),
+        document.track_deletion(0, 0, 4, bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -426,7 +426,7 @@ fn cross_author_nested_deletion_over_pending_insertion_is_rejected_atomically() 
     // A crafted document that nests Bob's deletion over Alice's pending
     // insertion must also fail closed instead of allowing an accept/reject
     // operation to orphan Alice's revision.
-    let crafted = "<w:p><w:del w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>X</w:delText></w:r></w:ins></w:del></w:p>";
+    let crafted = "<w:p><w:del w:id=\"2\" w:author=\"Bob\" w:date=\"2024-06-15T09:01:00Z\"><w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText>X</w:delText></w:r></w:ins></w:del></w:p>";
     assert_eq!(
         parse(crafted, ""),
         Err(ReviewError::OverlappingRevisions {
@@ -440,11 +440,11 @@ fn cross_author_nested_deletion_over_pending_insertion_is_rejected_atomically() 
 fn cross_author_format_change_over_pending_insertion_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", bob(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", bob(1, "2024-06-15T09:00:00Z"))
         .expect("bob insertion");
     let before = document.clone();
     assert_eq!(
-        document.track_run_format_change(0, 1, 3, "<w:b/>", alice(2, "2026-12-23T09:01:00Z")),
+        document.track_run_format_change(0, 1, 3, "<w:b/>", alice(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -471,11 +471,11 @@ fn cross_author_format_change_over_pending_insertion_is_rejected_atomically() {
 fn cross_author_deletion_over_pending_format_change_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     document
-        .track_run_format_change(0, 0, 3, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 0, 3, "<w:b/>", alice(1, "2024-06-15T09:00:00Z"))
         .expect("alice format");
     let before = document.clone();
     assert_eq!(
-        document.track_deletion(0, 1, 3, bob(2, "2026-12-23T09:01:00Z")),
+        document.track_deletion(0, 1, 3, bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -502,10 +502,10 @@ fn cross_author_deletion_over_pending_format_change_is_rejected_atomically() {
 fn same_author_deletion_inside_insertion_is_nested_and_roundtrips() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "cd", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "cd", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 1, 2, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 1, 2, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete inside insertion");
     assert_eq!(document.raw_text(), "acdb");
     assert_eq!(
@@ -537,10 +537,10 @@ fn same_author_deletion_inside_insertion_is_nested_and_roundtrips() {
 fn same_author_equal_range_revisions_are_nested_and_roundtrip() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "X", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "X", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 1, 2, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 1, 2, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete inserted text");
     assert_eq!(document.raw_text(), "aXb");
     assert_eq!(document.revision_count(), 2);
@@ -554,13 +554,13 @@ fn same_author_equal_range_revisions_are_nested_and_roundtrip() {
 fn crossing_revision_ranges_are_rejected_atomically() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_insertion(0, 1, "XXX", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XXX", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     // Raw text: a X X X b c d e f. Rev 1 covers char indices 1..4.
     // Deleting raw chars 2..5 overlaps 1..4 without containment.
     let before = document.clone();
     let error = document
-        .track_deletion(0, 2, 5, bob(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 2, 5, bob(2, "2024-06-15T09:01:00Z"))
         .expect_err("crossing overlap must fail");
     assert_eq!(
         error,
@@ -577,11 +577,11 @@ fn crossing_revision_ranges_are_rejected_atomically() {
 fn deletion_crossing_existing_deletion_is_rejected_atomically() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_deletion(0, 1, 4, alice(1, "2026-12-23T09:00:00Z"))
+        .track_deletion(0, 1, 4, alice(1, "2024-06-15T09:00:00Z"))
         .expect("delete");
     let before = document.clone();
     let error = document
-        .track_deletion(0, 3, 6, bob(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 3, 6, bob(2, "2024-06-15T09:01:00Z"))
         .expect_err("crossing deletion must fail");
     assert_eq!(
         error,
@@ -597,10 +597,10 @@ fn deletion_crossing_existing_deletion_is_rejected_atomically() {
 fn same_author_nested_deletion_ranges_are_allowed() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_deletion(0, 1, 5, alice(1, "2026-12-23T09:00:00Z"))
+        .track_deletion(0, 1, 5, alice(1, "2024-06-15T09:00:00Z"))
         .expect("outer");
     document
-        .track_deletion(0, 2, 4, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 2, 4, alice(2, "2024-06-15T09:01:00Z"))
         .expect("inner");
     assert_eq!(document.revision_count(), 2);
     let first = document.reject_revision(1).expect("reject outer deletion");
@@ -617,10 +617,10 @@ fn same_author_nested_deletion_ranges_are_allowed() {
 fn accept_and_reject_single_revision_semantics() {
     let mut document = ReviewDocument::from_text("base").expect("document");
     document
-        .track_insertion(0, 4, " plus", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 4, " plus", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 0, 4, bob(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 0, 4, bob(2, "2024-06-15T09:01:00Z"))
         .expect("delete");
     assert_eq!(document.accepted_text(), " plus");
     assert_eq!(document.rejected_text(), "base");
@@ -668,10 +668,10 @@ fn accept_and_reject_single_revision_semantics() {
 fn by_author_accept_and_reject_are_strictly_isolated() {
     let mut document = ReviewDocument::from_text("The quick fox").expect("document");
     document
-        .track_insertion(0, 4, "very ", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 4, "very ", alice(1, "2024-06-15T09:00:00Z"))
         .expect("alice insert");
     document
-        .track_insertion(0, 15, "brown ", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 15, "brown ", bob(2, "2024-06-15T09:01:00Z"))
         .expect("bob insert");
     // Raw text: The very quick brown fox (after both insertions).
     assert_eq!(document.raw_text(), "The very quick brown fox");
@@ -727,11 +727,11 @@ fn by_author_accept_and_reject_are_strictly_isolated() {
 fn reject_by_author_keeps_other_authors_disjoint_revisions() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("alice insert");
     let before_deletion = document.clone();
     assert_eq!(
-        document.track_deletion(0, 1, 2, bob(2, "2026-12-23T09:01:00Z")),
+        document.track_deletion(0, 1, 2, bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -739,7 +739,7 @@ fn reject_by_author_keeps_other_authors_disjoint_revisions() {
     );
     assert_eq!(document, before_deletion);
     document
-        .track_insertion(0, 0, "P", alice(3, "2026-12-23T09:02:00Z"))
+        .track_insertion(0, 0, "P", alice(3, "2024-06-15T09:02:00Z"))
         .expect("alice separate insert");
     assert_eq!(document.raw_text(), "PaXYb");
     let outcome = document
@@ -755,10 +755,10 @@ fn reject_by_author_keeps_other_authors_disjoint_revisions() {
 fn by_author_same_author_nested_revisions_are_all_applied_without_false_cascade() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("outer insert");
     document
-        .track_insertion(0, 2, "Z", alice(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 2, "Z", alice(2, "2024-06-15T09:01:00Z"))
         .expect("inner insert");
     let mut rejected = document.clone();
     let outcome = rejected
@@ -783,10 +783,10 @@ fn by_author_same_author_nested_revisions_are_all_applied_without_false_cascade(
 fn cascading_accept_same_author_deletion_removes_nested_insertion_and_reports_it() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "X", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "X", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 1, 2, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 1, 2, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete inserted text");
     let outcome = document.accept_revision(2).expect("accept deletion");
     assert_eq!(outcome.applied(), &[2]);
@@ -800,10 +800,10 @@ fn cascading_accept_same_author_deletion_removes_nested_insertion_and_reports_it
 fn reject_outer_same_author_insertion_removes_nested_revisions() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("outer");
     document
-        .track_deletion(0, 1, 2, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 1, 2, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete inserted text");
     let outcome = document.reject_revision(1).expect("reject outer");
     assert_eq!(outcome.applied(), &[1]);
@@ -818,7 +818,7 @@ fn accept_all_and_reject_all_produce_clean_text_and_preserve_comments() {
     let (start, end) = char_range("contract terms", "terms");
     document
         .add_comment(
-            alice(1, "2026-12-23T09:00:00Z"),
+            alice(1, "2024-06-15T09:00:00Z"),
             "Clarify scope.",
             0,
             start,
@@ -826,10 +826,10 @@ fn accept_all_and_reject_all_produce_clean_text_and_preserve_comments() {
         )
         .expect("comment");
     document
-        .track_insertion(0, 9, "fair ", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 9, "fair ", bob(2, "2024-06-15T09:01:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 0, 8, alice(3, "2026-12-23T09:02:00Z"))
+        .track_deletion(0, 0, 8, alice(3, "2024-06-15T09:02:00Z"))
         .expect("delete");
     let accepted_preview = document.accepted_text();
     let rejected_preview = document.rejected_text();
@@ -880,7 +880,7 @@ fn comments_anchor_threads_resolution_and_deletion() {
     let deliver = char_range("The Supplier shall deliver the Goods.", "deliver");
     document
         .add_comment(
-            alice(1, "2026-12-23T09:00:00Z"),
+            alice(1, "2024-06-15T09:00:00Z"),
             "Define Goods.",
             0,
             goods.0,
@@ -889,7 +889,7 @@ fn comments_anchor_threads_resolution_and_deletion() {
         .expect("comment 1");
     document
         .add_comment(
-            alice(2, "2026-12-23T09:01:00Z"),
+            alice(2, "2024-06-15T09:01:00Z"),
             "Which Supplier?",
             0,
             supplier.0,
@@ -898,7 +898,7 @@ fn comments_anchor_threads_resolution_and_deletion() {
         .expect("comment 2");
     document
         .add_comment(
-            alice(3, "2026-12-23T09:02:00Z"),
+            alice(3, "2024-06-15T09:02:00Z"),
             "Deliver how?",
             0,
             deliver.0,
@@ -906,10 +906,10 @@ fn comments_anchor_threads_resolution_and_deletion() {
         )
         .expect("comment 3");
     document
-        .reply_to_comment(1, bob(4, "2026-12-23T10:00:00Z"), "Section 1.1 defines it.")
+        .reply_to_comment(1, bob(4, "2024-06-15T10:00:00Z"), "Section 1.1 defines it.")
         .expect("reply 4");
     document
-        .reply_to_comment(4, alice(5, "2026-12-23T10:01:00Z"), "Confirmed.")
+        .reply_to_comment(4, alice(5, "2024-06-15T10:01:00Z"), "Confirmed.")
         .expect("reply 5");
     assert_eq!(document.comment_count(), 5);
     assert_eq!(
@@ -963,7 +963,7 @@ fn comments_anchor_threads_resolution_and_deletion() {
     );
     assert_eq!(
         document.comment(4).expect("reply").timestamp_utc().as_str(),
-        "2026-12-23T10:00:00Z"
+        "2024-06-15T10:00:00Z"
     );
     assert_eq!(document.comment(4).expect("reply").parent_id(), Some(1));
     assert_eq!(
@@ -988,7 +988,7 @@ fn comments_anchor_threads_resolution_and_deletion() {
     // thread stays internally consistent.
     document.resolve_comment(1).expect("resolve again");
     document
-        .reply_to_comment(1, bob(6, "2026-12-23T10:02:00Z"), "Noted.")
+        .reply_to_comment(1, bob(6, "2024-06-15T10:02:00Z"), "Noted.")
         .expect("reply to resolved");
     assert!(document.comment(6).expect("reply").is_resolved());
 
@@ -1029,14 +1029,14 @@ fn comments_anchor_threads_resolution_and_deletion() {
 fn comment_marker_inside_revision_wrapper_roundtrips_and_delete_keeps_revision() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_insertion(0, 2, "XYZ", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 2, "XYZ", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     // Raw text: abXYZcdef. Anchor "YZcd" starts inside the insertion wrapper
     // and ends outside it.
     let (start, end) = char_range("abXYZcdef", "YZcd");
     document
         .add_comment(
-            bob(2, "2026-12-23T09:01:00Z"),
+            bob(2, "2024-06-15T09:01:00Z"),
             "Spans insertion boundary.",
             0,
             start,
@@ -1046,7 +1046,7 @@ fn comment_marker_inside_revision_wrapper_roundtrips_and_delete_keeps_revision()
     assert_eq!(document.comment_anchor_text(2).expect("anchor"), "YZcd");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     assert!(fragments.document_xml.contains(
-        "<w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">X</w:t></w:r><w:commentRangeStart w:id=\"2\"/>"
+        "<w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">X</w:t></w:r><w:commentRangeStart w:id=\"2\"/>"
     ));
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
@@ -1072,10 +1072,10 @@ fn comment_marker_inside_revision_wrapper_roundtrips_and_delete_keeps_revision()
 fn deleting_all_anchored_text_collapses_comment_range_and_roundtrips() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "whole paragraph", 0, 0, 3)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "whole paragraph", 0, 0, 3)
         .expect("comment");
     document
-        .track_deletion(0, 0, 3, bob(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 0, 3, bob(2, "2024-06-15T09:01:00Z"))
         .expect("delete");
     document.accept_revision(2).expect("accept deletion");
     assert_eq!(document.raw_text(), "");
@@ -1099,12 +1099,12 @@ fn comment_creation_validation_is_atomic() {
     let mut document = ReviewDocument::from_text("hello").expect("document");
     let before = document.clone();
     assert_eq!(
-        document.add_comment(alice(1, "2026-12-23T09:00:00Z"), "", 0, 0, 5),
+        document.add_comment(alice(1, "2024-06-15T09:00:00Z"), "", 0, 0, 5),
         Err(ReviewError::EmptyCommentBody)
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.add_comment(alice(1, "2026-12-23T09:00:00Z"), "x", 0, 3, 3),
+        document.add_comment(alice(1, "2024-06-15T09:00:00Z"), "x", 0, 3, 3),
         Err(ReviewError::EmptyRange {
             paragraph: 0,
             start: 3,
@@ -1113,7 +1113,7 @@ fn comment_creation_validation_is_atomic() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.add_comment(alice(1, "2026-12-23T09:00:00Z"), "x", 0, 0, 9),
+        document.add_comment(alice(1, "2024-06-15T09:00:00Z"), "x", 0, 0, 9),
         Err(ReviewError::RangeOutOfRange {
             paragraph: 0,
             start: 0,
@@ -1123,31 +1123,31 @@ fn comment_creation_validation_is_atomic() {
     );
     assert_eq!(document, before);
     assert_eq!(
-        document.add_comment(alice(1, "2026-12-23T09:00:00Z"), "x", 4, 0, 1),
+        document.add_comment(alice(1, "2024-06-15T09:00:00Z"), "x", 4, 0, 1),
         Err(ReviewError::ParagraphOutOfRange { index: 4, count: 1 })
     );
     assert_eq!(document, before);
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "ok", 0, 0, 1)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "ok", 0, 0, 1)
         .expect("comment");
     let with_comment = document.clone();
     assert_eq!(
-        document.add_comment(alice(1, "2026-12-23T09:01:00Z"), "dup", 0, 0, 1),
+        document.add_comment(alice(1, "2024-06-15T09:01:00Z"), "dup", 0, 0, 1),
         Err(ReviewError::DuplicateCommentId(1))
     );
     assert_eq!(document, with_comment);
     assert_eq!(
-        document.reply_to_comment(9, bob(2, "2026-12-23T09:01:00Z"), "orphan"),
+        document.reply_to_comment(9, bob(2, "2024-06-15T09:01:00Z"), "orphan"),
         Err(ReviewError::CommentNotFound(9))
     );
     assert_eq!(document, with_comment);
     assert_eq!(
-        document.reply_to_comment(1, bob(2, "2026-12-23T09:01:00Z"), ""),
+        document.reply_to_comment(1, bob(2, "2024-06-15T09:01:00Z"), ""),
         Err(ReviewError::EmptyCommentBody)
     );
     assert_eq!(document, with_comment);
     assert_eq!(
-        document.reply_to_comment(1, alice(1, "2026-12-23T09:01:00Z"), "dup"),
+        document.reply_to_comment(1, alice(1, "2024-06-15T09:01:00Z"), "dup"),
         Err(ReviewError::DuplicateCommentId(1))
     );
     assert_eq!(document, with_comment);
@@ -1172,7 +1172,7 @@ fn comment_markers_survive_revisions_and_sibling_comment_anchor_is_untouched() {
     assert_eq!(&document.raw_text()[second_start..second_start + 4], "keep");
     document
         .add_comment(
-            alice(1, "2026-12-23T09:00:00Z"),
+            alice(1, "2024-06-15T09:00:00Z"),
             "Question the deletion.",
             0,
             deleted.0,
@@ -1181,7 +1181,7 @@ fn comment_markers_survive_revisions_and_sibling_comment_anchor_is_untouched() {
         .expect("comment on deleted text");
     document
         .add_comment(
-            alice(2, "2026-12-23T09:01:00Z"),
+            alice(2, "2024-06-15T09:01:00Z"),
             "Keep this.",
             0,
             second_start,
@@ -1189,7 +1189,7 @@ fn comment_markers_survive_revisions_and_sibling_comment_anchor_is_untouched() {
         )
         .expect("sibling comment");
     document
-        .track_deletion(0, deleted.0, deleted.1, bob(3, "2026-12-23T09:02:00Z"))
+        .track_deletion(0, deleted.0, deleted.1, bob(3, "2024-06-15T09:02:00Z"))
         .expect("delete");
     document.accept_revision(3).expect("accept deletion");
     assert_eq!(document.raw_text(), "keep  keep");
@@ -1214,16 +1214,16 @@ fn comment_markers_survive_revisions_and_sibling_comment_anchor_is_untouched() {
 fn insertion_between_adjacent_comments_stays_outside_both_anchors() {
     let mut document = ReviewDocument::from_text("alpha beta").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "first", 0, 0, 6)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "first", 0, 0, 6)
         .expect("comment 1");
     document
-        .add_comment(alice(2, "2026-12-23T09:00:00Z"), "second", 0, 6, 10)
+        .add_comment(alice(2, "2024-06-15T09:00:00Z"), "second", 0, 6, 10)
         .expect("comment 2");
     assert_eq!(document.comment_anchor_text(1).expect("anchor 1"), "alpha ");
     assert_eq!(document.comment_anchor_text(2).expect("anchor 2"), "beta");
 
     document
-        .track_insertion(0, 6, "mid ", bob(3, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 6, "mid ", bob(3, "2024-06-15T09:01:00Z"))
         .expect("insert");
     document.validate().expect("valid pending insertion");
     assert_eq!(document.raw_text(), "alpha mid beta");
@@ -1255,10 +1255,10 @@ fn insertion_between_adjacent_comments_stays_outside_both_anchors() {
 fn insertion_at_zero_boundary_stays_outside_comment_anchor() {
     let mut document = ReviewDocument::from_text("abcde").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "all", 0, 0, 5)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "all", 0, 0, 5)
         .expect("comment");
     document
-        .track_insertion(0, 0, "XY", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 0, "XY", bob(2, "2024-06-15T09:01:00Z"))
         .expect("insert at start");
     assert_eq!(document.raw_text(), "XYabcde");
     assert_eq!(document.comment_anchor_text(1).expect("anchor"), "abcde");
@@ -1282,13 +1282,13 @@ fn insertion_at_zero_boundary_stays_outside_comment_anchor() {
 fn insertion_after_collapsed_sibling_comment_stays_outside_both_comments() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "collapsed", 0, 0, 1)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "collapsed", 0, 0, 1)
         .expect("comment 1");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "sibling", 0, 1, 2)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "sibling", 0, 1, 2)
         .expect("comment 2");
     document
-        .track_deletion(0, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .track_deletion(0, 0, 1, alice(3, "2024-06-15T09:02:00Z"))
         .expect("delete a");
     document.accept_revision(3).expect("accept deletion");
     assert_eq!(document.raw_text(), "b");
@@ -1296,7 +1296,7 @@ fn insertion_after_collapsed_sibling_comment_stays_outside_both_comments() {
     assert_eq!(document.comment_anchor_text(2).expect("sibling"), "b");
 
     document
-        .track_insertion(0, 0, "X", alice(4, "2026-12-23T09:03:00Z"))
+        .track_insertion(0, 0, "X", alice(4, "2024-06-15T09:03:00Z"))
         .expect("insert");
     document.validate().expect("valid pending insertion");
     assert_eq!(document.raw_text(), "Xb");
@@ -1320,10 +1320,10 @@ fn insertion_after_collapsed_sibling_comment_stays_outside_both_comments() {
 fn insertion_strictly_inside_comment_anchor_stays_inside_comment() {
     let mut document = ReviewDocument::from_text("abcde").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "all", 0, 0, 5)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "all", 0, 0, 5)
         .expect("comment");
     document
-        .track_insertion(0, 1, "XYZ", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 1, "XYZ", bob(2, "2024-06-15T09:01:00Z"))
         .expect("insert inside");
     assert_eq!(document.raw_text(), "aXYZbcde");
     assert_eq!(document.comment_anchor_text(1).expect("anchor"), "aXYZbcde");
@@ -1347,13 +1347,13 @@ fn insertion_strictly_inside_comment_anchor_stays_inside_comment() {
 fn overlapping_and_nested_comments_roundtrip() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "first", 0, 0, 4)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "first", 0, 0, 4)
         .expect("c1");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "second", 0, 1, 3)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "second", 0, 1, 3)
         .expect("c2");
     document
-        .add_comment(alice(3, "2026-12-23T09:02:00Z"), "third", 0, 2, 6)
+        .add_comment(alice(3, "2024-06-15T09:02:00Z"), "third", 0, 2, 6)
         .expect("c3");
     assert_eq!(document.comment_anchor_text(1).expect("c1"), "abcd");
     assert_eq!(document.comment_anchor_text(2).expect("c2"), "bc");
@@ -1371,7 +1371,7 @@ fn ooxml_serialization_is_deterministic_and_escapes_xml() {
             .expect("document");
     document
         .add_comment(
-            attr(1, "A & B <\"'>", "2026-12-23T09:00:00Z"),
+            attr(1, "A & B <\"'>", "2024-06-15T09:00:00Z"),
             "Line 1 & <not a tag>\nLine 2 \"quoted\"",
             0,
             0,
@@ -1381,7 +1381,7 @@ fn ooxml_serialization_is_deterministic_and_escapes_xml() {
     document
         .reply_to_comment(
             1,
-            attr(2, "审阅者 & Co", "2026-12-23T09:01:00Z"),
+            attr(2, "审阅者 & Co", "2024-06-15T09:01:00Z"),
             "Reply <ok>",
         )
         .expect("reply");
@@ -1390,11 +1390,11 @@ fn ooxml_serialization_is_deterministic_and_escapes_xml() {
             1,
             6,
             " & <inserted>",
-            attr(3, "A & B", "2026-12-23T09:02:00Z"),
+            attr(3, "A & B", "2024-06-15T09:02:00Z"),
         )
         .expect("insert");
     document
-        .track_deletion(1, 0, 6, attr(4, "审阅者 & Co", "2026-12-23T09:03:00Z"))
+        .track_deletion(1, 0, 6, attr(4, "审阅者 & Co", "2024-06-15T09:03:00Z"))
         .expect("delete");
     document.resolve_comment(1).expect("resolve");
     let fragments = document.to_ooxml_fragments().expect("serialize");
@@ -1524,7 +1524,7 @@ fn parser_rejects_malformed_xml_and_unsupported_elements() {
     assert!(matches!(
         parse(
             "<w:p/>",
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p/></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p/></w:comment>"
         ),
         Err(ReviewError::MalformedComments(_))
     ));
@@ -1544,7 +1544,7 @@ fn parser_rejects_malformed_xml_and_unsupported_elements() {
 #[test]
 fn parser_rejects_revision_errors_and_never_drops_revisions() {
     let comments = "";
-    let valid = "<w:p><w:r><w:t>a</w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>";
+    let valid = "<w:p><w:r><w:t>a</w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>";
     assert_eq!(parse(valid, comments).expect("valid").revision_count(), 1);
     assert!(matches!(
         parse(
@@ -1555,56 +1555,56 @@ fn parser_rejects_revision_errors_and_never_drops_revisions() {
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::MalformedDocument(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"x\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"x\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::MalformedDocument(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::InvalidAuthor(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::InvalidTimestamp(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/></w:p>",
             comments
         ),
         Err(ReviewError::EmptyRevision(1))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:commentRangeStart w:id=\"9\"/></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:commentRangeStart w:id=\"9\"/></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::EmptyRevision(1))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>c</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>c</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::DuplicateRevisionId(1))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:del w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:del></w:p>",
+            "<w:p><w:del w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:del></w:p>",
             comments
         ),
         Err(ReviewError::MalformedDocument(_))
@@ -1615,14 +1615,14 @@ fn parser_rejects_revision_errors_and_never_drops_revisions() {
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\" w:extra=\"x\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\" w:extra=\"x\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::MalformedDocument(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r><w:move/></w:ins></w:p>",
+            "<w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r><w:move/></w:ins></w:p>",
             comments
         ),
         Err(ReviewError::UnsupportedElement(_))
@@ -1631,8 +1631,8 @@ fn parser_rejects_revision_errors_and_never_drops_revisions() {
 
 #[test]
 fn parser_rejects_comment_marker_and_reference_errors() {
-    let comment1 = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"11111111\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
-    let reply1 = "<w:comment w:id=\"2\" w:author=\"B\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"22222222\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let comment1 = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"11111111\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let reply1 = "<w:comment w:id=\"2\" w:author=\"B\" w:date=\"2024-06-15T09:01:00Z\"><w:p w14:paraId=\"22222222\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
     let reply_ext =
         "<w15:commentEx w15:paraId=\"22222222\" w15:paraIdParent=\"11111111\" w15:done=\"0\"/>";
     let markers = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>";
@@ -1797,13 +1797,13 @@ fn parser_rejects_comment_marker_and_reference_errors() {
     assert!(matches!(
         parse_with_extended(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"11111111\"><w:r><w:t>one</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"22222222\"><w:r><w:t>two</w:t></w:r></w:p></w:comment>",
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"11111111\"><w:r><w:t>one</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2024-06-15T09:01:00Z\"><w:p w14:paraId=\"22222222\"><w:r><w:t>two</w:t></w:r></w:p></w:comment>",
             "<w15:commentEx w15:paraId=\"11111111\" w15:paraIdParent=\"22222222\" w15:done=\"0\"/><w15:commentEx w15:paraId=\"22222222\" w15:paraIdParent=\"11111111\" w15:done=\"0\"/>"
         ),
         Err(ReviewError::CommentCycle(1))
     ));
     // Duplicate comment id.
-    let plain_comment = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let plain_comment = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
     assert!(matches!(
         parse(
             &format!("<w:p>{markers}</w:p>"),
@@ -1815,14 +1815,14 @@ fn parser_rejects_comment_marker_and_reference_errors() {
     assert!(matches!(
         parse(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\" w:resolved=\"maybe\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\" w:resolved=\"maybe\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
         ),
         Err(ReviewError::NonStandardCommentAttribute(ref name)) if name == "w:resolved"
     ));
     assert!(matches!(
         parse(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\" w:parent=\"2\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\" w:parent=\"2\"><w:p><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
         ),
         Err(ReviewError::NonStandardCommentAttribute(ref name)) if name == "w:parent"
     ));
@@ -1836,7 +1836,7 @@ fn parser_rejects_comment_marker_and_reference_errors() {
     assert!(matches!(
         parse(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p><w:r><w:t xml:space=\"collapse\">note</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p><w:r><w:t xml:space=\"collapse\">note</w:t></w:r></w:p></w:comment>"
         ),
         Err(ReviewError::MalformedComments(_))
     ));
@@ -1844,7 +1844,7 @@ fn parser_rejects_comment_marker_and_reference_errors() {
 
 #[test]
 fn parser_rejects_empty_comment_body() {
-    let comment = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p></w:comment>";
+    let comment = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p></w:comment>";
     let markers = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>";
     assert!(matches!(
         parse(&format!("<w:p>{markers}</w:p>"), comment),
@@ -1856,29 +1856,29 @@ fn parser_rejects_empty_comment_body() {
 fn canonical_roundtrip_pins_wrapper_order_and_attributes() {
     let mut document = ReviewDocument::from_text("ab").expect("document");
     document
-        .track_insertion(0, 1, "XY", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 1, "XY", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insert");
     document
-        .track_deletion(0, 1, 2, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 1, 2, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete");
     document
-        .add_comment(alice(3, "2026-12-23T09:02:00Z"), "note", 0, 0, 1)
+        .add_comment(alice(3, "2024-06-15T09:02:00Z"), "note", 0, 0, 1)
         .expect("comment");
     document
-        .reply_to_comment(3, bob(4, "2026-12-23T09:03:00Z"), "reply")
+        .reply_to_comment(3, bob(4, "2024-06-15T09:03:00Z"), "reply")
         .expect("reply");
     document.resolve_comment(3).expect("resolve");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     assert_eq!(
         fragments.document_xml,
         format!(
-            "<w:body xmlns:w=\"{WML_NS}\"><w:p><w:commentRangeStart w:id=\"3\"/><w:r><w:t xml:space=\"preserve\">a</w:t></w:r><w:commentRangeEnd w:id=\"3\"/><w:r><w:commentReference w:id=\"3\"/></w:r><w:r><w:commentReference w:id=\"4\"/></w:r><w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:del w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:01:00Z\"><w:r><w:delText xml:space=\"preserve\">X</w:delText></w:r></w:del><w:r><w:t xml:space=\"preserve\">Y</w:t></w:r></w:ins><w:r><w:t xml:space=\"preserve\">b</w:t></w:r></w:p></w:body>"
+            "<w:body xmlns:w=\"{WML_NS}\"><w:p><w:commentRangeStart w:id=\"3\"/><w:r><w:t xml:space=\"preserve\">a</w:t></w:r><w:commentRangeEnd w:id=\"3\"/><w:r><w:commentReference w:id=\"3\"/></w:r><w:r><w:commentReference w:id=\"4\"/></w:r><w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:del w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:01:00Z\"><w:r><w:delText xml:space=\"preserve\">X</w:delText></w:r></w:del><w:r><w:t xml:space=\"preserve\">Y</w:t></w:r></w:ins><w:r><w:t xml:space=\"preserve\">b</w:t></w:r></w:p></w:body>"
         )
     );
     assert_eq!(
         fragments.comments_xml,
         format!(
-            "<w:comments xmlns:w=\"{WML_NS}\" xmlns:w14=\"{W14}\"><w:comment w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:02:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t xml:space=\"preserve\">note</w:t></w:r></w:p></w:comment><w:comment w:id=\"4\" w:author=\"Bob\" w:date=\"2026-12-23T09:03:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t xml:space=\"preserve\">reply</w:t></w:r></w:p></w:comment></w:comments>"
+            "<w:comments xmlns:w=\"{WML_NS}\" xmlns:w14=\"{W14}\"><w:comment w:id=\"3\" w:author=\"Alice\" w:date=\"2024-06-15T09:02:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t xml:space=\"preserve\">note</w:t></w:r></w:p></w:comment><w:comment w:id=\"4\" w:author=\"Bob\" w:date=\"2024-06-15T09:03:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t xml:space=\"preserve\">reply</w:t></w:r></w:p></w:comment></w:comments>"
         )
     );
     assert_eq!(
@@ -1896,7 +1896,7 @@ fn nested_revision_xml(depth: usize, author: &str) -> String {
     let mut xml = String::from("<w:p>");
     for id in 1..=depth {
         xml.push_str(&format!(
-            "<w:ins w:id=\"{id}\" w:author=\"{author}\" w:date=\"2026-12-23T09:00:00Z\">"
+            "<w:ins w:id=\"{id}\" w:author=\"{author}\" w:date=\"2024-06-15T09:00:00Z\">"
         ));
     }
     xml.push_str("<w:r><w:t>x</w:t></w:r>");
@@ -1929,7 +1929,7 @@ fn parser_and_serializer_enforce_revision_nesting_depth_limit() {
     for index in 1..=(limit + 1) {
         let id = u32::try_from(index).expect("revision id fits in u32");
         document
-            .track_insertion(0, index, "XY", alice(id, "2026-12-23T09:00:00Z"))
+            .track_insertion(0, index, "XY", alice(id, "2024-06-15T09:00:00Z"))
             .expect("same-author nested insertion");
     }
     assert_eq!(
@@ -1950,17 +1950,17 @@ fn parser_rejects_deeply_nested_revision_membership_amplification() {
     let mut xml = String::from("<w:p>");
     for id in 1..=DEPTH {
         xml.push_str(&format!(
-            "<w:ins w:id=\"{id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">"
+            "<w:ins w:id=\"{id}\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\">"
         ));
     }
     for id in (DEPTH + 1)..=(DEPTH * 2) {
         xml.push_str(&format!(
-            "<w:del w:id=\"{id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">"
+            "<w:del w:id=\"{id}\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\">"
         ));
     }
     let format_id = DEPTH * 2 + 1;
     xml.push_str(&format!(
-        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"{format_id}\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText xml:space=\"preserve\">"
+        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"{format_id}\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText xml:space=\"preserve\">"
     ));
     xml.push_str(&"x".repeat(CHARS));
     xml.push_str("</w:delText></w:r>");
@@ -1993,7 +1993,7 @@ fn comments_extended_roundtrip_and_strict_validation() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
         .add_comment(
-            alice(1, "2026-12-23T09:00:00Z"),
+            alice(1, "2024-06-15T09:00:00Z"),
             "root\nsecond line",
             0,
             0,
@@ -2001,7 +2001,7 @@ fn comments_extended_roundtrip_and_strict_validation() {
         )
         .expect("root");
     document
-        .reply_to_comment(1, bob(2, "2026-12-23T09:01:00Z"), "reply")
+        .reply_to_comment(1, bob(2, "2024-06-15T09:01:00Z"), "reply")
         .expect("reply");
     document.resolve_comment(1).expect("resolve");
     let fragments = document.to_ooxml_fragments().expect("serialize");
@@ -2035,8 +2035,8 @@ fn comments_extended_roundtrip_and_strict_validation() {
 
     let markers = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r>";
     let markers_with_reply = "<w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r><w:r><w:commentReference w:id=\"2\"/></w:r>";
-    let root = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
-    let reply = "<w:comment w:id=\"2\" w:author=\"B\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let root = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let reply = "<w:comment w:id=\"2\" w:author=\"B\" w:date=\"2024-06-15T09:01:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
 
     // resolved=0/1 parsed from w15:done without requiring thread consistency.
     let parsed = parse_with_extended(
@@ -2079,7 +2079,7 @@ fn comments_extended_roundtrip_and_strict_validation() {
     assert!(matches!(
         parse_with_extended(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"NOTHEX!!\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>",
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"NOTHEX!!\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>",
             ""
         ),
         Err(ReviewError::InvalidCommentParaId(ref value)) if value == "NOTHEX!!"
@@ -2087,7 +2087,7 @@ fn comments_extended_roundtrip_and_strict_validation() {
     assert!(matches!(
         parse_with_extended(
             &format!("<w:p>{markers}</w:p>"),
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>one</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>two</w:t></w:r></w:p></w:comment>",
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>one</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2024-06-15T09:01:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>two</w:t></w:r></w:p></w:comment>",
             ""
         ),
         Err(ReviewError::DuplicateCommentParaId(ref value)) if value == "00000001"
@@ -2127,14 +2127,14 @@ fn format_changes_preserve_author_time_range_snapshot_and_accept_reject() {
             1,
             4,
             "<w:b/><w:color w:val=\"FF0000\"/>",
-            alice(1, "2026-12-23T09:00:00Z"),
+            alice(1, "2024-06-15T09:00:00Z"),
         )
         .expect("run format change");
     document
         .track_paragraph_format_change(
             0,
             "<w:jc w:val=\"center\"/>",
-            bob(2, "2026-12-23T09:01:00Z"),
+            bob(2, "2024-06-15T09:01:00Z"),
         )
         .expect("paragraph format change");
     assert_eq!(
@@ -2151,7 +2151,7 @@ fn format_changes_preserve_author_time_range_snapshot_and_accept_reject() {
     );
     assert_eq!(
         document.revision(1).expect("rev1").timestamp_utc().as_str(),
-        "2026-12-23T09:00:00Z"
+        "2024-06-15T09:00:00Z"
     );
     assert_eq!(
         document.revision(1).expect("rev1").previous_format_xml(),
@@ -2186,10 +2186,10 @@ fn format_changes_preserve_author_time_range_snapshot_and_accept_reject() {
     let fragments = document.to_ooxml_fragments().expect("serialize");
     assert!(fragments
         .document_xml
-        .contains("<w:pPr><w:jc w:val=\"center\"/><w:pPrChange w:id=\"2\" w:author=\"Bob\" w:date=\"2026-12-23T09:01:00Z\"><w:pPr></w:pPr></w:pPrChange></w:pPr>"));
+        .contains("<w:pPr><w:jc w:val=\"center\"/><w:pPrChange w:id=\"2\" w:author=\"Bob\" w:date=\"2024-06-15T09:01:00Z\"><w:pPr></w:pPr></w:pPrChange></w:pPr>"));
     assert!(fragments
         .document_xml
-        .contains("<w:r><w:rPr><w:b/><w:color w:val=\"FF0000\"/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr><w:t xml:space=\"preserve\">ell</w:t></w:r>"));
+        .contains("<w:r><w:rPr><w:b/><w:color w:val=\"FF0000\"/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr><w:t xml:space=\"preserve\">ell</w:t></w:r>"));
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse");
     assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
@@ -2275,7 +2275,7 @@ fn format_changes_preserve_author_time_range_snapshot_and_accept_reject() {
     sequential.accept_revision(1).expect("accept first");
     sequential.accept_revision(2).expect("accept paragraph");
     sequential
-        .track_run_format_change(0, 1, 4, "<w:i/>", bob(3, "2026-12-23T09:02:00Z"))
+        .track_run_format_change(0, 1, 4, "<w:i/>", bob(3, "2024-06-15T09:02:00Z"))
         .expect("second run format");
     assert_eq!(
         sequential.revision(3).expect("rev3").previous_format_xml(),
@@ -2285,7 +2285,7 @@ fn format_changes_preserve_author_time_range_snapshot_and_accept_reject() {
         .to_ooxml_fragments()
         .expect("serialize sequential");
     assert!(seq_fragments.document_xml.contains(
-        "<w:rPrChange w:id=\"3\" w:author=\"Bob\" w:date=\"2026-12-23T09:02:00Z\"><w:rPr><w:b/><w:color w:val=\"FF0000\"/></w:rPr></w:rPrChange>"
+        "<w:rPrChange w:id=\"3\" w:author=\"Bob\" w:date=\"2024-06-15T09:02:00Z\"><w:rPr><w:b/><w:color w:val=\"FF0000\"/></w:rPr></w:rPrChange>"
     ));
     assert_eq!(
         ReviewDocument::from_ooxml_fragments(&seq_fragments).expect("reparse sequential"),
@@ -2305,7 +2305,7 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     let before = document.clone();
     assert!(matches!(
-        document.track_run_format_change(0, 0, 2, "<w:b>", alice(1, "2026-12-23T09:00:00Z")),
+        document.track_run_format_change(0, 0, 2, "<w:b>", alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::InvalidFormatting(_))
     ));
     assert_eq!(document, before);
@@ -2314,8 +2314,8 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
             0,
             0,
             2,
-            "<w:rPrChange w:id=\"9\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange>",
-            alice(1, "2026-12-23T09:00:00Z")
+            "<w:rPrChange w:id=\"9\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange>",
+            alice(1, "2024-06-15T09:00:00Z")
         ),
         Err(ReviewError::InvalidFormatting(_))
     ));
@@ -2323,18 +2323,18 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
     assert!(matches!(
         document.track_paragraph_format_change(
             0,
-            "<w:pPrChange w:id=\"9\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:pPr/></w:pPrChange>",
-            alice(1, "2026-12-23T09:00:00Z")
+            "<w:pPrChange w:id=\"9\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:pPr/></w:pPrChange>",
+            alice(1, "2024-06-15T09:00:00Z")
         ),
         Err(ReviewError::InvalidFormatting(_))
     ));
     assert_eq!(document, before);
     assert!(matches!(
-        document.track_run_format_change(0, 0, 2, "<w:b/>", alice(1, "2026-12-23T09:00:00Z")),
+        document.track_run_format_change(0, 0, 2, "<w:b/>", alice(1, "2024-06-15T09:00:00Z")),
         Ok(())
     ));
     assert!(matches!(
-        document.track_run_format_change(0, 0, 2, "<w:i/>", bob(2, "2026-12-23T09:01:00Z")),
+        document.track_run_format_change(0, 0, 2, "<w:i/>", bob(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::OverlappingRevisions {
             first: 1,
             second: 2
@@ -2344,7 +2344,7 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
         document.track_paragraph_format_change(
             0,
             "<w:jc w:val=\"center\"/>",
-            bob(3, "2026-12-23T09:02:00Z")
+            bob(3, "2024-06-15T09:02:00Z")
         ),
         Ok(())
     ));
@@ -2352,7 +2352,7 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
         document.track_paragraph_format_change(
             0,
             "<w:jc w:val=\"left\"/>",
-            alice(4, "2026-12-23T09:03:00Z")
+            alice(4, "2024-06-15T09:03:00Z")
         ),
         Err(ReviewError::OverlappingRevisions {
             first: 3,
@@ -2368,12 +2368,12 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
     .expect("mixed props document");
     let mut mixed = mixed;
     assert!(matches!(
-        mixed.track_run_format_change(0, 0, 2, "<w:i/>", alice(1, "2026-12-23T09:00:00Z")),
+        mixed.track_run_format_change(0, 0, 2, "<w:i/>", alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::InvalidFormatting(_))
     ));
 
     // Malformed rPrChange/pPrChange snapshots fail closed on parse.
-    let valid_run = "<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>";
+    let valid_run = "<w:p><w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr><w:i/></w:rPr></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>";
     let parsed = parse(valid_run, "").expect("valid rPrChange");
     assert_eq!(
         parsed.revision(1).expect("format revision").kind(),
@@ -2388,19 +2388,19 @@ fn format_change_validation_and_malformed_snapshots_fail_closed() {
     let malformed_cases = [
         // Missing attributes.
         "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
-        "<w:p><w:r><w:rPr><w:rPrChange w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
         // Missing or wrong previous snapshot wrapper.
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/></w:rPr><w:t>a</w:t></w:r></w:p>",
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:b/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:b/></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
         // Nested change inside the previous snapshot.
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr><w:rPrChange w:id=\"2\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange><w:b/></w:rPr></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr><w:rPrChange w:id=\"2\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange><w:b/></w:rPr></w:rPrChange></w:rPr><w:t>a</w:t></w:r></w:p>",
         // Change not last child.
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange><w:b/></w:rPr><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange><w:b/></w:rPr><w:t>a</w:t></w:r></w:p>",
         // Malformed pPrChange.
-        "<w:p><w:pPr><w:jc w:val=\"center\"/><w:pPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:pPr><w:jc w:val=\"left\"/></w:pPr><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:pPr><w:jc w:val=\"center\"/><w:pPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:pPr><w:jc w:val=\"left\"/></w:pPr><w:pPr/></w:pPrChange></w:pPr><w:r><w:t>a</w:t></w:r></w:p>",
         // Duplicate revision id between w:ins and w:rPrChange.
-        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
+        "<w:p><w:r><w:rPr><w:rPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>a</w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>b</w:t></w:r></w:ins></w:p>",
     ];
     for body in malformed_cases {
         assert!(
@@ -2415,12 +2415,12 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
     let mut document =
         ReviewDocument::from_paragraphs(["hello world", "second"]).expect("document");
     document
-        .track_move(0, 6, 11, 1, 6, alice(1, "2026-12-23T09:00:00Z"))
+        .track_move(0, 6, 11, 1, 6, alice(1, "2024-06-15T09:00:00Z"))
         .expect("track move");
     let revision = document.revision(1).expect("move revision");
     assert_eq!(revision.kind(), RevisionKind::Move);
     assert_eq!(revision.author().as_str(), "Alice");
-    assert_eq!(revision.timestamp_utc().as_str(), "2026-12-23T09:00:00Z");
+    assert_eq!(revision.timestamp_utc().as_str(), "2024-06-15T09:00:00Z");
     assert_eq!(revision.move_name(), Some("move1"));
     let range = document.move_range(1).expect("move range");
     assert_eq!(range.name, "move1");
@@ -2448,10 +2448,10 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
     let fragments = document.to_ooxml_fragments().expect("serialize move");
     assert!(fragments
         .document_xml
-        .contains("<w:moveFromRangeStart w:id=\"3\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">world</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"3\"/>"));
+        .contains("<w:moveFromRangeStart w:id=\"3\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">world</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"3\"/>"));
     assert!(fragments
         .document_xml
-        .contains("<w:moveToRangeStart w:id=\"4\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">world</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"4\"/>"));
+        .contains("<w:moveToRangeStart w:id=\"4\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">world</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"4\"/>"));
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse move");
     assert_eq!(parsed, document);
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
@@ -2491,14 +2491,14 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
 
     // Parsing crafted move markup pairs moveFrom/moveTo by w:name and
     // preserves the moveFrom revision id, attribution, ranges and text.
-    let crafted = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:r><w:t xml:space=\"preserve\"> beta </w:t></w:r><w:moveToRangeStart w:id=\"12\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
+    let crafted = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:r><w:t xml:space=\"preserve\"> beta </w:t></w:r><w:moveToRangeStart w:id=\"12\" w:name=\"moveA\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>alpha</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
     let parsed = parse(crafted, "").expect("parse crafted move");
     assert_eq!(parsed.revision_count(), 1);
     let revision = parsed.revision(11).expect("move revision id 11");
     assert_eq!(revision.kind(), RevisionKind::Move);
     assert_eq!(revision.move_name(), Some("moveA"));
     assert_eq!(revision.author().as_str(), "Alice");
-    assert_eq!(revision.timestamp_utc().as_str(), "2026-12-23T09:00:00Z");
+    assert_eq!(revision.timestamp_utc().as_str(), "2024-06-15T09:00:00Z");
     let range = parsed.move_range(11).expect("range");
     assert_eq!(range.name, "moveA");
     assert_eq!(
@@ -2529,21 +2529,21 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
     let mut invalid = ReviewDocument::from_paragraphs(["hello world", "second"]).expect("doc");
     let snapshot = invalid.clone();
     assert_eq!(
-        invalid.track_move(0, 6, 11, 0, 8, alice(1, "2026-12-23T09:00:00Z")),
+        invalid.track_move(0, 6, 11, 0, 8, alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::MoveDestinationInsideSource)
     );
     assert_eq!(invalid, snapshot);
     assert!(matches!(
-        invalid.track_move(0, 6, 11, 9, 0, alice(1, "2026-12-23T09:00:00Z")),
+        invalid.track_move(0, 6, 11, 9, 0, alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::ParagraphOutOfRange { index: 9, count: 2 })
     ));
     assert_eq!(invalid, snapshot);
     invalid
-        .track_insertion(0, 0, "X", bob(2, "2026-12-23T09:01:00Z"))
+        .track_insertion(0, 0, "X", bob(2, "2024-06-15T09:01:00Z"))
         .expect("insert");
     let with_insert = invalid.clone();
     assert!(matches!(
-        invalid.track_move(0, 0, 6, 1, 0, alice(1, "2026-12-23T09:00:00Z")),
+        invalid.track_move(0, 0, 6, 1, 0, alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::OverlappingRevisions { .. })
     ));
     assert_eq!(invalid, with_insert);
@@ -2551,11 +2551,11 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
     // Unpaired move ranges and malformed move markup fail closed.
     let bad_move_cases = [
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom></w:p>",
             "unclosed range",
         ),
         (
-            "<w:p><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom></w:p>",
+            "<w:p><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom></w:p>",
             "moveFrom outside range",
         ),
         (
@@ -2563,39 +2563,39 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
             "end without start",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
             "range without content",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"99\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"99\"/></w:p>",
             "end id mismatch",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveFromRangeStart w:id=\"10\" w:name=\"m2\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"12\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveFromRangeStart w:id=\"10\" w:name=\"m2\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"12\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
             "duplicate range start id",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
             "duplicate annotation id",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"B\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"B\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"B\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"B\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
             "attribution mismatch",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
             "text mismatch",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"other\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"other\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
             "mismatched move names",
         ),
         (
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>x</w:delText></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText>x</w:delText></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
             "w:delText inside moveFrom",
         ),
         (
-            "<w:p><w:moveToRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>x</w:delText></w:r></w:moveTo><w:moveToRangeEnd w:id=\"10\"/></w:p>",
+            "<w:p><w:moveToRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText>x</w:delText></w:r></w:moveTo><w:moveToRangeEnd w:id=\"10\"/></w:p>",
             "w:delText inside moveTo",
         ),
     ];
@@ -2605,14 +2605,14 @@ fn move_revision_roundtrip_accept_reject_and_validation() {
     }
     assert!(matches!(
         parse(
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/></w:p>",
             ""
         ),
         Err(ReviewError::UnpairedMoveRange(_))
     ));
     assert!(matches!(
         parse(
-            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
+            "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>",
             ""
         ),
         Err(ReviewError::MoveTextMismatch { id: 11 })
@@ -2638,11 +2638,11 @@ fn rpr_change_ids(document_xml: &str) -> Vec<&str> {
 fn format_run_spanning_comment_marker_fails_closed_and_per_segment_roundtrips() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2024-06-15T09:00:00Z"))
         .expect("format run");
     let before = document.clone();
     assert!(matches!(
-        document.add_comment(bob(2, "2026-12-23T09:01:00Z"), "inside", 0, 2, 4),
+        document.add_comment(bob(2, "2024-06-15T09:01:00Z"), "inside", 0, 2, 4),
         Err(ReviewError::InvalidFormatting(ref msg))
             if msg.contains("cannot span revision or comment anchor boundaries")
     ));
@@ -2651,11 +2651,11 @@ fn format_run_spanning_comment_marker_fails_closed_and_per_segment_roundtrips() 
     // Reverse order: comment first, format spanning comment boundaries fails closed.
     let mut comment_first = ReviewDocument::from_text("abcdef").expect("document");
     comment_first
-        .add_comment(bob(4, "2026-12-23T09:01:00Z"), "inside", 0, 2, 4)
+        .add_comment(bob(4, "2024-06-15T09:01:00Z"), "inside", 0, 2, 4)
         .expect("comment");
     let before = comment_first.clone();
     assert!(matches!(
-        comment_first.track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2026-12-23T09:00:00Z")),
+        comment_first.track_run_format_change(0, 0, 6, "<w:b/>", alice(1, "2024-06-15T09:00:00Z")),
         Err(ReviewError::InvalidFormatting(ref msg))
             if msg.contains("cannot span revision or comment anchor boundaries")
     ));
@@ -2666,19 +2666,19 @@ fn format_run_spanning_comment_marker_fails_closed_and_per_segment_roundtrips() 
 
     // Explicit per-segment FormatRuns across comment boundaries round-trip 1-to-1.
     comment_first
-        .track_run_format_change(0, 0, 2, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 0, 2, "<w:b/>", alice(1, "2024-06-15T09:00:00Z"))
         .expect("segment 1");
     comment_first
-        .track_run_format_change(0, 2, 4, "<w:b/>", alice(2, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 2, 4, "<w:b/>", alice(2, "2024-06-15T09:00:00Z"))
         .expect("segment 2");
     comment_first
-        .track_run_format_change(0, 4, 6, "<w:b/>", alice(3, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 4, 6, "<w:b/>", alice(3, "2024-06-15T09:00:00Z"))
         .expect("segment 3");
     let fragments = comment_first.to_ooxml_fragments().expect("serialize");
     let ids = rpr_change_ids(&fragments.document_xml);
     assert_eq!(ids, vec!["1", "2", "3"], "exact 1-to-1 rPrChange ids");
     assert!(fragments.document_xml.contains(
-        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr><w:t xml:space=\"preserve\">ab</w:t></w:r>"
+        "<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr></w:rPr></w:rPrChange></w:rPr><w:t xml:space=\"preserve\">ab</w:t></w:r>"
     ));
     let parsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("parse per-segment");
     assert_eq!(parsed, comment_first);
@@ -2706,12 +2706,12 @@ fn format_run_spanning_comment_marker_fails_closed_and_per_segment_roundtrips() 
 
 #[test]
 fn format_revisions_separated_by_comment_marker_stay_independent() {
-    let comments = "<w:comment w:id=\"3\" w:author=\"Bob\" w:date=\"2026-12-23T08:59:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
+    let comments = "<w:comment w:id=\"3\" w:author=\"Bob\" w:date=\"2024-06-15T08:59:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>";
     let body = "<w:p>\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
 <w:commentRangeStart w:id=\"3\"/><w:commentRangeEnd w:id=\"3\"/>\
 <w:r><w:commentReference w:id=\"3\"/></w:r>\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>cd</w:t></w:r>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>cd</w:t></w:r>\
 </w:p>";
     let parsed = parse(body, comments).expect("parse separated format revisions");
     assert_eq!(parsed.revision_count(), 2);
@@ -2738,14 +2738,14 @@ fn format_revisions_separated_by_comment_marker_stay_independent() {
 fn format_run_spanning_insert_or_delete_fails_closed_and_per_segment_roundtrips() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .track_insertion(0, 2, "XY", bob(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 2, "XY", bob(1, "2024-06-15T09:00:00Z"))
         .expect("insertion");
     document
-        .track_deletion(0, 0, 1, bob(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 0, 1, bob(2, "2024-06-15T09:01:00Z"))
         .expect("deletion");
     let before = document.clone();
     assert!(matches!(
-        document.track_run_format_change(0, 0, 8, "<w:i/>", bob(3, "2026-12-23T09:02:00Z")),
+        document.track_run_format_change(0, 0, 8, "<w:i/>", bob(3, "2024-06-15T09:02:00Z")),
         Err(ReviewError::InvalidFormatting(ref msg))
             if msg.contains("cannot span revision or comment anchor boundaries")
     ));
@@ -2753,16 +2753,16 @@ fn format_run_spanning_insert_or_delete_fails_closed_and_per_segment_roundtrips(
 
     // Per-segment FormatRuns wholly inside/outside w:ins and w:del round-trip 1-to-1.
     document
-        .track_run_format_change(0, 0, 1, "<w:i/>", bob(3, "2026-12-23T09:02:00Z"))
+        .track_run_format_change(0, 0, 1, "<w:i/>", bob(3, "2024-06-15T09:02:00Z"))
         .expect("format inside deletion");
     document
-        .track_run_format_change(0, 1, 2, "<w:i/>", bob(4, "2026-12-23T09:02:00Z"))
+        .track_run_format_change(0, 1, 2, "<w:i/>", bob(4, "2024-06-15T09:02:00Z"))
         .expect("format plain gap");
     document
-        .track_run_format_change(0, 2, 4, "<w:i/>", bob(5, "2026-12-23T09:02:00Z"))
+        .track_run_format_change(0, 2, 4, "<w:i/>", bob(5, "2024-06-15T09:02:00Z"))
         .expect("format inside insertion");
     document
-        .track_run_format_change(0, 4, 8, "<w:i/>", bob(6, "2026-12-23T09:02:00Z"))
+        .track_run_format_change(0, 4, 8, "<w:i/>", bob(6, "2024-06-15T09:02:00Z"))
         .expect("format trailing plain");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     let ids = rpr_change_ids(&fragments.document_xml);
@@ -2794,11 +2794,11 @@ fn format_run_spanning_insert_or_delete_fails_closed_and_per_segment_roundtrips(
     // fails closed rather than splitting a single FormatRun.
     let mut format_first = ReviewDocument::from_text("abcdef").expect("document");
     format_first
-        .track_run_format_change(0, 1, 5, "<w:b/>", alice(1, "2026-12-23T09:00:00Z"))
+        .track_run_format_change(0, 1, 5, "<w:b/>", alice(1, "2024-06-15T09:00:00Z"))
         .expect("format first");
     let before = format_first.clone();
     assert!(matches!(
-        format_first.track_insertion(0, 3, "Z", alice(2, "2026-12-23T09:01:00Z")),
+        format_first.track_insertion(0, 3, "Z", alice(2, "2024-06-15T09:01:00Z")),
         Err(ReviewError::InvalidFormatting(ref msg))
             if msg.contains("cannot span revision or comment anchor boundaries")
     ));
@@ -2811,9 +2811,9 @@ fn format_run_spanning_insert_or_delete_fails_closed_and_per_segment_roundtrips(
 #[test]
 fn adjacent_format_revisions_across_ins_and_del_stay_independent() {
     let ins_body = "<w:p>\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
-<w:ins w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>cd</w:t></w:r>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
+<w:ins w:id=\"3\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\">\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>cd</w:t></w:r>\
 </w:ins>\
 </w:p>";
     let parsed = parse(ins_body, "").expect("parse adjacent format across ins");
@@ -2840,9 +2840,9 @@ fn adjacent_format_revisions_across_ins_and_del_stay_independent() {
     assert!(accepted.revision(2).is_none());
 
     let del_body = "<w:p>\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
-<w:del w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\">\
-<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText>cd</w:delText></w:r>\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:t>ab</w:t></w:r>\
+<w:del w:id=\"3\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\">\
+<w:r><w:rPr><w:b/><w:rPrChange w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:rPr/></w:rPrChange></w:rPr><w:delText>cd</w:delText></w:r>\
 </w:del>\
 </w:p>";
     let parsed_del = parse(del_body, "").expect("parse adjacent format across del");
@@ -2865,16 +2865,16 @@ fn adjacent_format_revisions_across_ins_and_del_stay_independent() {
 fn format_wholly_inside_ins_and_matching_comment_anchor_roundtrip() {
     let mut document = ReviewDocument::from_text("hello world").expect("document");
     document
-        .track_insertion(0, 6, "new ", alice(1, "2026-12-23T09:00:00Z"))
+        .track_insertion(0, 6, "new ", alice(1, "2024-06-15T09:00:00Z"))
         .expect("insertion");
     document
-        .track_run_format_change(0, 6, 10, "<w:b/>", alice(2, "2026-12-23T09:01:00Z"))
+        .track_run_format_change(0, 6, 10, "<w:b/>", alice(2, "2024-06-15T09:01:00Z"))
         .expect("format wholly inside insertion");
     document
-        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "world note", 0, 10, 15)
+        .add_comment(bob(3, "2024-06-15T09:02:00Z"), "world note", 0, 10, 15)
         .expect("comment");
     document
-        .track_run_format_change(0, 10, 15, "<w:i/>", alice(4, "2026-12-23T09:03:00Z"))
+        .track_run_format_change(0, 10, 15, "<w:i/>", alice(4, "2024-06-15T09:03:00Z"))
         .expect("format matching comment anchor");
 
     let fragments = document.to_ooxml_fragments().expect("serialize");
@@ -2889,7 +2889,7 @@ fn comment_para_ids_are_nonzero_31_bit_and_parser_rejects_invalid_values() {
     for id in [0u32, 1, 42, 0x7FFF_FFFF, u32::MAX] {
         let mut document = ReviewDocument::from_text("a").expect("document");
         document
-            .add_comment(alice(id, "2026-12-23T09:00:00Z"), "note", 0, 0, 1)
+            .add_comment(alice(id, "2024-06-15T09:00:00Z"), "note", 0, 0, 1)
             .expect("comment");
         let fragments = document.to_ooxml_fragments().expect("serialize");
         assert!(fragments.comments_xml.contains("w14:paraId=\"00000001\""));
@@ -2909,13 +2909,13 @@ fn comment_para_ids_are_nonzero_31_bit_and_parser_rejects_invalid_values() {
     // Sequential paraIds follow sorted comment ids and decouple from raw ids.
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .add_comment(alice(0, "2026-12-23T09:00:00Z"), "root", 0, 0, 3)
+        .add_comment(alice(0, "2024-06-15T09:00:00Z"), "root", 0, 0, 3)
         .expect("root");
     document
-        .reply_to_comment(0, bob(u32::MAX, "2026-12-23T09:01:00Z"), "reply")
+        .reply_to_comment(0, bob(u32::MAX, "2024-06-15T09:01:00Z"), "reply")
         .expect("reply");
     document
-        .add_comment(alice(7, "2026-12-23T09:02:00Z"), "other", 0, 4, 6)
+        .add_comment(alice(7, "2024-06-15T09:02:00Z"), "other", 0, 4, 6)
         .expect("other");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     assert!(fragments.comments_xml.contains("<w:comment w:id=\"0\""));
@@ -2952,7 +2952,7 @@ fn comment_para_ids_are_nonzero_31_bit_and_parser_rejects_invalid_values() {
     let markers = "<w:p><w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r></w:p>";
     for bad in ["00000000", "80000000", "C07A00A4", "FFFFFFFF"] {
         let comments = format!(
-            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"{bad}\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"{bad}\"><w:r><w:t>note</w:t></w:r></w:p></w:comment>"
         );
         assert!(
             matches!(
@@ -3001,7 +3001,7 @@ fn canonical_property_elements_enforce_depth_and_size_limits() {
         Err(ReviewError::MalformedDocument(_))
     ));
     let too_deep_change = format!(
-        "<w:p><w:pPr><w:pPrChange w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:pPr>{}</w:pPr></w:pPrChange></w:pPr><w:r><w:t>a</w:t></w:r></w:p>",
+        "<w:p><w:pPr><w:pPrChange w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:pPr>{}</w:pPr></w:pPrChange></w:pPr><w:r><w:t>a</w:t></w:r></w:p>",
         nested_property_xml(limit + 1)
     );
     assert!(matches!(
@@ -3015,7 +3015,7 @@ fn canonical_property_elements_enforce_depth_and_size_limits() {
             0,
             1,
             &nested_property_xml(limit + 1),
-            alice(1, "2026-12-23T09:00:00Z")
+            alice(1, "2024-06-15T09:00:00Z")
         ),
         Err(ReviewError::InvalidFormatting(_))
     ));
@@ -3033,7 +3033,7 @@ fn canonical_property_elements_enforce_depth_and_size_limits() {
             0,
             1,
             &format!("<w:x w:val=\"{huge_value}\"/>"),
-            alice(1, "2026-12-23T09:00:00Z")
+            alice(1, "2024-06-15T09:00:00Z")
         ),
         Err(ReviewError::InvalidFormatting(_))
     ));
@@ -3043,10 +3043,10 @@ fn canonical_property_elements_enforce_depth_and_size_limits() {
 fn moving_content_before_comment_anchor_keeps_comment_anchored_to_target() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     document
-        .add_comment(bob(2, "2026-12-23T09:00:00Z"), "anchored to b", 0, 1, 2)
+        .add_comment(bob(2, "2024-06-15T09:00:00Z"), "anchored to b", 0, 1, 2)
         .expect("comment on b");
     document
-        .track_move(0, 2, 3, 0, 1, alice(1, "2026-12-23T09:01:00Z"))
+        .track_move(0, 2, 3, 0, 1, alice(1, "2024-06-15T09:01:00Z"))
         .expect("move c before b");
     let mut accepted = document.clone();
     accepted.accept_revision(1).expect("accept move");
@@ -3073,10 +3073,10 @@ fn moving_content_before_comment_anchor_keeps_comment_anchored_to_target() {
 fn adjacent_comments_added_right_to_left_stay_disjoint_after_move() {
     let mut document = ReviewDocument::from_text("hello world!").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "world comment", 0, 6, 11)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "world comment", 0, 6, 11)
         .expect("comment on world");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "hello comment", 0, 0, 6)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "hello comment", 0, 0, 6)
         .expect("comment on hello");
     assert_eq!(
         document.comment_anchor_text(1).expect("world anchor"),
@@ -3088,7 +3088,7 @@ fn adjacent_comments_added_right_to_left_stay_disjoint_after_move() {
     );
 
     document
-        .track_move(0, 11, 12, 0, 6, alice(3, "2026-12-23T09:02:00Z"))
+        .track_move(0, 11, 12, 0, 6, alice(3, "2024-06-15T09:02:00Z"))
         .expect("move ! before world");
     let mut accepted = document.clone();
     accepted.accept_revision(3).expect("accept move");
@@ -3145,13 +3145,13 @@ fn adjacent_comments_added_right_to_left_stay_disjoint_after_move() {
 fn moving_text_past_collapsed_nested_comment_stays_outside_both_threads() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "outer", 0, 0, 2)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "outer", 0, 0, 2)
         .expect("outer comment");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "inner", 0, 0, 1)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "inner", 0, 0, 1)
         .expect("inner comment");
     document
-        .track_deletion(0, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .track_deletion(0, 0, 1, alice(3, "2024-06-15T09:02:00Z"))
         .expect("delete a");
     document.accept_revision(3).expect("accept deletion");
     assert_eq!(document.raw_text(), "bc");
@@ -3164,7 +3164,7 @@ fn moving_text_past_collapsed_nested_comment_stays_outside_both_threads() {
     );
 
     document
-        .track_move(0, 1, 2, 0, 0, alice(4, "2026-12-23T09:03:00Z"))
+        .track_move(0, 1, 2, 0, 0, alice(4, "2024-06-15T09:03:00Z"))
         .expect("move c before b");
     let mut accepted = document.clone();
     accepted.accept_revision(4).expect("accept move");
@@ -3203,16 +3203,16 @@ fn moving_text_past_collapsed_nested_comment_stays_outside_both_threads() {
 fn moving_text_at_adjacent_comment_boundary_stays_outside_both_comments() {
     let mut document = ReviewDocument::from_text("abc").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "a", 0, 0, 1)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "a", 0, 0, 1)
         .expect("comment on a");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "b", 0, 1, 2)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "b", 0, 1, 2)
         .expect("comment on b");
     assert_eq!(document.comment_anchor_text(1).expect("a anchor"), "a");
     assert_eq!(document.comment_anchor_text(2).expect("b anchor"), "b");
 
     document
-        .track_move(0, 2, 3, 0, 1, alice(3, "2026-12-23T09:02:00Z"))
+        .track_move(0, 2, 3, 0, 1, alice(3, "2024-06-15T09:02:00Z"))
         .expect("move c before b");
     let mut accepted = document.clone();
     accepted.accept_revision(3).expect("accept move");
@@ -3244,16 +3244,16 @@ fn moving_text_at_adjacent_comment_boundary_stays_outside_both_comments() {
 
 #[test]
 fn move_from_uses_w_t_not_del_text_and_roundtrips() {
-    let crafted = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
+    let crafted = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
     let parsed = parse(crafted, "").expect("parse moveFrom with w:t");
     assert_eq!(parsed.raw_text(), "movedmoved");
     let fragments = parsed.to_ooxml_fragments().expect("serialize move");
     assert!(fragments.document_xml.contains(
-        "<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">moved</w:t></w:r></w:moveFrom>"
+        "<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t xml:space=\"preserve\">moved</w:t></w:r></w:moveFrom>"
     ));
     assert!(!fragments
         .document_xml
-        .contains("<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText"));
+        .contains("<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText"));
     let reparsed = ReviewDocument::from_ooxml_fragments(&fragments).expect("reparse move");
     assert_eq!(reparsed, parsed);
     assert_eq!(
@@ -3261,7 +3261,7 @@ fn move_from_uses_w_t_not_del_text_and_roundtrips() {
         fragments
     );
 
-    let bad = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>moved</w:delText></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
+    let bad = "<w:p><w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText>moved</w:delText></w:r></w:moveFrom><w:moveFromRangeEnd w:id=\"10\"/><w:moveToRangeStart w:id=\"12\" w:name=\"m\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/><w:moveTo w:id=\"13\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>moved</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id=\"12\"/></w:p>";
     assert!(matches!(
         parse(bad, ""),
         Err(ReviewError::MalformedDocument(_))
@@ -3270,12 +3270,12 @@ fn move_from_uses_w_t_not_del_text_and_roundtrips() {
 
 #[test]
 fn move_ranges_reject_ordinary_content_outside_move_elements() {
-    let start = "<w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"/>";
-    let from = "<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom>";
+    let start = "<w:moveFromRangeStart w:id=\"10\" w:name=\"m\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"/>";
+    let from = "<w:moveFrom w:id=\"11\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>x</w:t></w:r></w:moveFrom>";
     let end = "<w:moveFromRangeEnd w:id=\"10\"/>";
     let run = "<w:r><w:t>stray</w:t></w:r>";
-    let ins = "<w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:ins>";
-    let del = "<w:del w:id=\"2\" w:author=\"Alice\" w:date=\"2026-12-23T09:00:00Z\"><w:r><w:delText>z</w:delText></w:r></w:del>";
+    let ins = "<w:ins w:id=\"1\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:t>y</w:t></w:r></w:ins>";
+    let del = "<w:del w:id=\"2\" w:author=\"Alice\" w:date=\"2024-06-15T09:00:00Z\"><w:r><w:delText>z</w:delText></w:r></w:del>";
     let cases = [
         format!("<w:p>{start}{run}{from}{end}</w:p>"),
         format!("<w:p>{start}{from}{run}{end}</w:p>"),
@@ -3296,13 +3296,13 @@ fn move_ranges_reject_ordinary_content_outside_move_elements() {
 fn threaded_reply_comments_emit_and_accept_comment_references() {
     let mut document = ReviewDocument::from_text("abcdef").expect("document");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "root", 0, 0, 3)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "root", 0, 0, 3)
         .expect("root");
     document
-        .reply_to_comment(1, bob(2, "2026-12-23T09:01:00Z"), "reply")
+        .reply_to_comment(1, bob(2, "2024-06-15T09:01:00Z"), "reply")
         .expect("reply");
     document
-        .reply_to_comment(2, alice(3, "2026-12-23T09:02:00Z"), "nested reply")
+        .reply_to_comment(2, alice(3, "2024-06-15T09:02:00Z"), "nested reply")
         .expect("nested reply");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     for id in [1, 2, 3] {
@@ -3319,7 +3319,7 @@ fn threaded_reply_comments_emit_and_accept_comment_references() {
     assert_eq!(parsed.comment(3).expect("nested").parent_id(), Some(2));
     assert_eq!(parsed.to_ooxml_fragments().expect("reserialize"), fragments);
 
-    let comments = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2026-12-23T09:01:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
+    let comments = "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>note</w:t></w:r></w:p></w:comment><w:comment w:id=\"2\" w:author=\"B\" w:date=\"2024-06-15T09:01:00Z\"><w:p w14:paraId=\"00000002\"><w:r><w:t>reply</w:t></w:r></w:p></w:comment>";
     let ext =
         "<w15:commentEx w15:paraId=\"00000002\" w15:paraIdParent=\"00000001\" w15:done=\"0\"/>";
     let missing_reply = "<w:p><w:commentRangeStart w:id=\"1\"/><w:r><w:t>a</w:t></w:r><w:commentRangeEnd w:id=\"1\"/><w:r><w:commentReference w:id=\"1\"/></w:r></w:p>";
@@ -3336,17 +3336,17 @@ fn threaded_reply_comments_emit_and_accept_comment_references() {
 fn move_auxiliary_ids_skip_comment_ids_and_advance_monotonically() {
     let mut document = ReviewDocument::from_paragraphs(["hello world", "note"]).expect("document");
     document
-        .add_comment(alice(2, "2026-12-23T09:00:00Z"), "comment", 1, 0, 1)
+        .add_comment(alice(2, "2024-06-15T09:00:00Z"), "comment", 1, 0, 1)
         .expect("comment");
     document
-        .track_move(0, 6, 11, 0, 0, alice(1, "2026-12-23T08:59:00Z"))
+        .track_move(0, 6, 11, 0, 0, alice(1, "2024-06-15T08:59:00Z"))
         .expect("move");
     let fragments = document.to_ooxml_fragments().expect("serialize");
     assert!(fragments
         .document_xml
-        .contains("<w:moveTo w:id=\"3\" w:author=\"Alice\" w:date=\"2026-12-23T08:59:00Z\">"));
+        .contains("<w:moveTo w:id=\"3\" w:author=\"Alice\" w:date=\"2024-06-15T08:59:00Z\">"));
     assert!(fragments.document_xml.contains(
-        "<w:moveFromRangeStart w:id=\"4\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2026-12-23T08:59:00Z\"/>"
+        "<w:moveFromRangeStart w:id=\"4\" w:name=\"move1\" w:author=\"Alice\" w:date=\"2024-06-15T08:59:00Z\"/>"
     ));
     assert!(fragments
         .document_xml
@@ -3483,7 +3483,7 @@ fn adjacent_runs_with_identical_large_properties_coalesce_quickly() {
 fn chained_comment_replies_parse_and_serialize_linearly() {
     const REPLY_COUNT: u32 = 1000;
     let mut comments = String::from(
-        "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>root</w:t></w:r></w:p></w:comment>",
+        "<w:comment w:id=\"1\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"00000001\"><w:r><w:t>root</w:t></w:r></w:p></w:comment>",
     );
     let mut extended = String::from("<w15:commentEx w15:paraId=\"00000001\" w15:done=\"0\"/>");
     let mut body = String::from(
@@ -3492,7 +3492,7 @@ fn chained_comment_replies_parse_and_serialize_linearly() {
     for id in 2..=REPLY_COUNT {
         let parent = id - 1;
         comments.push_str(&format!(
-            "<w:comment w:id=\"{id}\" w:author=\"A\" w:date=\"2026-12-23T09:00:00Z\"><w:p w14:paraId=\"{id:08X}\"><w:r><w:t>reply {id}</w:t></w:r></w:p></w:comment>"
+            "<w:comment w:id=\"{id}\" w:author=\"A\" w:date=\"2024-06-15T09:00:00Z\"><w:p w14:paraId=\"{id:08X}\"><w:r><w:t>reply {id}</w:t></w:r></w:p></w:comment>"
         ));
         extended.push_str(&format!(
             "<w15:commentEx w15:paraId=\"{id:08X}\" w15:paraIdParent=\"{parent:08X}\" w15:done=\"0\"/>"
@@ -3527,16 +3527,16 @@ fn move_accept_relocates_same_paragraph_comment_anchors_and_reject_keeps_source(
     // Move commented text forward within the same paragraph.
     let mut forward = ReviewDocument::from_text("aa bb cc").expect("document");
     forward
-        .add_comment(bob(2, "2026-12-23T09:00:00Z"), "on aa", 0, 0, 2)
+        .add_comment(bob(2, "2024-06-15T09:00:00Z"), "on aa", 0, 0, 2)
         .expect("comment on aa");
     forward
-        .add_comment(bob(3, "2026-12-23T09:01:00Z"), "on a0", 0, 0, 1)
+        .add_comment(bob(3, "2024-06-15T09:01:00Z"), "on a0", 0, 0, 1)
         .expect("nested comment on first a");
     forward
-        .add_comment(bob(4, "2026-12-23T09:02:00Z"), "on a1", 0, 1, 2)
+        .add_comment(bob(4, "2024-06-15T09:02:00Z"), "on a1", 0, 1, 2)
         .expect("adjacent comment on second a");
     forward
-        .track_move(0, 0, 2, 0, 8, alice(1, "2026-12-23T09:03:00Z"))
+        .track_move(0, 0, 2, 0, 8, alice(1, "2024-06-15T09:03:00Z"))
         .expect("move aa to end");
 
     let mut accepted = forward.clone();
@@ -3589,10 +3589,10 @@ fn move_accept_relocates_same_paragraph_comment_anchors_and_reject_keeps_source(
     // Move commented text backward within the same paragraph.
     let mut backward = ReviewDocument::from_text("aa bb cc").expect("document");
     backward
-        .add_comment(bob(2, "2026-12-23T09:00:00Z"), "on cc", 0, 6, 8)
+        .add_comment(bob(2, "2024-06-15T09:00:00Z"), "on cc", 0, 6, 8)
         .expect("comment on cc");
     backward
-        .track_move(0, 6, 8, 0, 0, alice(1, "2026-12-23T09:01:00Z"))
+        .track_move(0, 6, 8, 0, 0, alice(1, "2024-06-15T09:01:00Z"))
         .expect("move cc to start");
     backward.accept_revision(1).expect("accept backward move");
     assert_eq!(backward.raw_text(), "ccaa bb ");
@@ -3618,27 +3618,27 @@ fn move_accept_relocates_cross_paragraph_comments_and_leaves_partial_overlap_and
     let mut document = ReviewDocument::from_paragraphs(["abXYZcd", "dest"]).expect("document");
     // Fully inside move source "XYZ" (2..5)
     document
-        .add_comment(alice(10, "2026-12-23T09:00:00Z"), "whole", 0, 2, 5)
+        .add_comment(alice(10, "2024-06-15T09:00:00Z"), "whole", 0, 2, 5)
         .expect("whole comment");
     // Nested inside move source on "Y" (3..4)
     document
-        .add_comment(bob(11, "2026-12-23T09:01:00Z"), "inner Y", 0, 3, 4)
+        .add_comment(bob(11, "2024-06-15T09:01:00Z"), "inner Y", 0, 3, 4)
         .expect("inner Y comment");
     // Partially overlapping left boundary ("bX" 1..3)
     document
-        .add_comment(bob(12, "2026-12-23T09:02:00Z"), "left partial", 0, 1, 3)
+        .add_comment(bob(12, "2024-06-15T09:02:00Z"), "left partial", 0, 1, 3)
         .expect("left partial");
     // Partially overlapping right boundary ("Zc" 4..6)
     document
-        .add_comment(bob(13, "2026-12-23T09:03:00Z"), "right partial", 0, 4, 6)
+        .add_comment(bob(13, "2024-06-15T09:03:00Z"), "right partial", 0, 4, 6)
         .expect("right partial");
     // Reply to relocated comment follows its root automatically.
     document
-        .reply_to_comment(10, bob(14, "2026-12-23T09:04:00Z"), "reply to whole")
+        .reply_to_comment(10, bob(14, "2024-06-15T09:04:00Z"), "reply to whole")
         .expect("reply");
 
     document
-        .track_move(0, 2, 5, 1, 4, alice(20, "2026-12-23T09:05:00Z"))
+        .track_move(0, 2, 5, 1, 4, alice(20, "2024-06-15T09:05:00Z"))
         .expect("move XYZ to paragraph 1");
 
     let mut accepted = document.clone();
@@ -3711,10 +3711,10 @@ fn move_accept_relocates_strictly_inner_collapsed_comment_but_not_outer_boundary
     let mut document = ReviewDocument::from_paragraphs(["aX0Yb", "dest"]).expect("document");
     // Collapsed comment strictly inside move source (between X and Y).
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "inner collapsed", 0, 2, 3)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "inner collapsed", 0, 2, 3)
         .expect("inner");
     document
-        .track_deletion(0, 2, 3, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 2, 3, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete 0");
     document.accept_revision(2).expect("collapse inner comment");
     assert_eq!(document.raw_text(), "aXYb\ndest");
@@ -3722,10 +3722,10 @@ fn move_accept_relocates_strictly_inner_collapsed_comment_but_not_outer_boundary
 
     // Collapsed comment sitting strictly at the outer left boundary (before X).
     document
-        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "outer collapsed", 0, 0, 1)
+        .add_comment(bob(3, "2024-06-15T09:02:00Z"), "outer collapsed", 0, 0, 1)
         .expect("outer");
     document
-        .track_deletion(0, 0, 1, bob(4, "2026-12-23T09:03:00Z"))
+        .track_deletion(0, 0, 1, bob(4, "2024-06-15T09:03:00Z"))
         .expect("delete a");
     document.accept_revision(4).expect("collapse outer comment");
     assert_eq!(document.raw_text(), "XYb\ndest");
@@ -3740,7 +3740,7 @@ fn move_accept_relocates_strictly_inner_collapsed_comment_but_not_outer_boundary
 
     // Move "XY" (0..2) to paragraph 1 end (4).
     document
-        .track_move(0, 0, 2, 1, 4, alice(5, "2026-12-23T09:04:00Z"))
+        .track_move(0, 0, 2, 1, 4, alice(5, "2024-06-15T09:04:00Z"))
         .expect("move XY");
     document.accept_revision(5).expect("accept move");
     assert_eq!(document.raw_text(), "b\ndestXY");
@@ -3778,58 +3778,58 @@ fn accept_all_relocates_same_and_cross_paragraph_move_comment_anchors() {
 
     // Paragraph 0: comment on "aa" (0..2) and nested on "a" (0..1).
     document
-        .add_comment(bob(1, "2026-12-23T09:00:00Z"), "same-para whole", 0, 0, 2)
+        .add_comment(bob(1, "2024-06-15T09:00:00Z"), "same-para whole", 0, 0, 2)
         .expect("p0 whole");
     document
-        .add_comment(bob(2, "2026-12-23T09:01:00Z"), "same-para inner", 0, 0, 1)
+        .add_comment(bob(2, "2024-06-15T09:01:00Z"), "same-para inner", 0, 0, 1)
         .expect("p0 inner");
 
     // Paragraph 1: inner collapsed comment between X and Y.
     document
-        .add_comment(alice(3, "2026-12-23T09:02:00Z"), "inner collapsed", 1, 2, 3)
+        .add_comment(alice(3, "2024-06-15T09:02:00Z"), "inner collapsed", 1, 2, 3)
         .expect("inner collapsed");
     document
-        .track_deletion(1, 2, 3, alice(4, "2026-12-23T09:03:00Z"))
+        .track_deletion(1, 2, 3, alice(4, "2024-06-15T09:03:00Z"))
         .expect("delete 0");
     document.accept_revision(4).expect("collapse inner");
     // Paragraph 1 is now "aXYb".
 
     // Outer-boundary collapsed comment strictly before X (on "a" at 0..1).
     document
-        .add_comment(bob(5, "2026-12-23T09:04:00Z"), "outer collapsed", 1, 0, 1)
+        .add_comment(bob(5, "2024-06-15T09:04:00Z"), "outer collapsed", 1, 0, 1)
         .expect("outer collapsed");
     document
-        .track_deletion(1, 0, 1, bob(6, "2026-12-23T09:05:00Z"))
+        .track_deletion(1, 0, 1, bob(6, "2024-06-15T09:05:00Z"))
         .expect("delete a");
     document.accept_revision(6).expect("collapse outer");
     // Paragraph 1 is now "XYb".
 
     // Wholly-contained comment on "XY" (0..2) with a reply.
     document
-        .add_comment(alice(7, "2026-12-23T09:06:00Z"), "cross whole", 1, 0, 2)
+        .add_comment(alice(7, "2024-06-15T09:06:00Z"), "cross whole", 1, 0, 2)
         .expect("cross whole");
     document
-        .reply_to_comment(7, bob(8, "2026-12-23T09:07:00Z"), "reply to cross")
+        .reply_to_comment(7, bob(8, "2024-06-15T09:07:00Z"), "reply to cross")
         .expect("reply");
     // Partial overlap extending past the right boundary of "XY" ("Yb", 1..3).
     document
-        .add_comment(bob(9, "2026-12-23T09:08:00Z"), "right partial", 1, 1, 3)
+        .add_comment(bob(9, "2024-06-15T09:08:00Z"), "right partial", 1, 1, 3)
         .expect("right partial");
 
     // Partial overlap on left boundary of a second source? Add one on "dest" -> keep simple:
     // paragraph 1 has "XYb"; move "XY" (0..2) -> paragraph 2 offset 4 ("dest").
     // Add left partial on paragraph 0: " bb" starts at 2, so comment 1..3 overlaps "aa" right edge.
     document
-        .add_comment(bob(10, "2026-12-23T09:09:00Z"), "p0 right partial", 0, 1, 3)
+        .add_comment(bob(10, "2024-06-15T09:09:00Z"), "p0 right partial", 0, 1, 3)
         .expect("p0 partial");
 
     // Move "aa" within paragraph 0 to end (8).
     document
-        .track_move(0, 0, 2, 0, 8, alice(20, "2026-12-23T09:10:00Z"))
+        .track_move(0, 0, 2, 0, 8, alice(20, "2024-06-15T09:10:00Z"))
         .expect("same-para move");
     // Move "XY" from paragraph 1 (0..2) to paragraph 2 end (4).
     document
-        .track_move(1, 0, 2, 2, 4, bob(21, "2026-12-23T09:11:00Z"))
+        .track_move(1, 0, 2, 2, 4, bob(21, "2024-06-15T09:11:00Z"))
         .expect("cross-para move");
 
     let outcome = document.accept_all();
@@ -3928,16 +3928,16 @@ fn accept_all_relocates_same_and_cross_paragraph_move_comment_anchors() {
 fn accept_by_author_relocates_move_comment_anchors_for_author_only() {
     let mut document = ReviewDocument::from_paragraphs(["aa bb", "cc dd", "end"]).expect("doc");
     document
-        .add_comment(bob(1, "2026-12-23T09:00:00Z"), "on aa", 0, 0, 2)
+        .add_comment(bob(1, "2024-06-15T09:00:00Z"), "on aa", 0, 0, 2)
         .expect("comment aa");
     document
-        .add_comment(alice(2, "2026-12-23T09:01:00Z"), "on cc", 1, 0, 2)
+        .add_comment(alice(2, "2024-06-15T09:01:00Z"), "on cc", 1, 0, 2)
         .expect("comment cc");
     document
-        .track_move(0, 0, 2, 2, 3, alice(10, "2026-12-23T09:02:00Z"))
+        .track_move(0, 0, 2, 2, 3, alice(10, "2024-06-15T09:02:00Z"))
         .expect("alice move aa");
     document
-        .track_move(1, 0, 2, 1, 5, bob(11, "2026-12-23T09:03:00Z"))
+        .track_move(1, 0, 2, 1, 5, bob(11, "2024-06-15T09:03:00Z"))
         .expect("bob move cc");
 
     let outcome = document
@@ -3977,21 +3977,21 @@ fn accept_by_author_relocates_move_comment_anchors_for_author_only() {
 fn unaccepted_move_with_inner_comment_markers_roundtrips_ooxml() {
     let mut document = ReviewDocument::from_paragraphs(["aX0YZb", "dest"]).expect("doc");
     document
-        .add_comment(alice(1, "2026-12-23T09:00:00Z"), "inner collapsed", 0, 2, 3)
+        .add_comment(alice(1, "2024-06-15T09:00:00Z"), "inner collapsed", 0, 2, 3)
         .expect("inner collapsed");
     document
-        .track_deletion(0, 2, 3, alice(2, "2026-12-23T09:01:00Z"))
+        .track_deletion(0, 2, 3, alice(2, "2024-06-15T09:01:00Z"))
         .expect("delete 0");
     document.accept_revision(2).expect("collapse inner");
     // Paragraph 0 is now "aXYZb"; comment 3 spans "Y" (2..3) strictly inside "XYZ" (1..4).
     document
-        .add_comment(bob(3, "2026-12-23T09:02:00Z"), "inner span", 0, 2, 3)
+        .add_comment(bob(3, "2024-06-15T09:02:00Z"), "inner span", 0, 2, 3)
         .expect("inner span");
     document
-        .reply_to_comment(3, alice(4, "2026-12-23T09:03:00Z"), "inner reply")
+        .reply_to_comment(3, alice(4, "2024-06-15T09:03:00Z"), "inner reply")
         .expect("inner reply");
     document
-        .track_move(0, 1, 4, 1, 4, alice(5, "2026-12-23T09:04:00Z"))
+        .track_move(0, 1, 4, 1, 4, alice(5, "2024-06-15T09:04:00Z"))
         .expect("move XYZ");
 
     let fragments = document.to_ooxml_fragments().expect("serialize unaccepted");
@@ -4052,13 +4052,13 @@ fn accept_all_and_accept_by_author_agree_when_comment_spans_delete_and_move() {
     for (delete_id, move_id) in [(1, 2), (2, 1)] {
         let mut document = ReviewDocument::from_text("abc").expect("doc");
         document
-            .add_comment(alice(10, "2026-12-23T09:00:00Z"), "on ab", 0, 0, 2)
+            .add_comment(alice(10, "2024-06-15T09:00:00Z"), "on ab", 0, 0, 2)
             .expect("comment ab");
         document
-            .track_deletion(0, 0, 1, alice(delete_id, "2026-12-23T09:01:00Z"))
+            .track_deletion(0, 0, 1, alice(delete_id, "2024-06-15T09:01:00Z"))
             .expect("delete a");
         document
-            .track_move(0, 1, 2, 0, 3, alice(move_id, "2026-12-23T09:02:00Z"))
+            .track_move(0, 1, 2, 0, 3, alice(move_id, "2024-06-15T09:02:00Z"))
             .expect("move b after c");
 
         let mut accepted_all = document.clone();
@@ -4118,14 +4118,14 @@ fn accept_all_and_accept_by_author_agree_when_comment_spans_delete_and_move() {
 fn accept_all_and_accept_by_author_agree_when_comment_spans_adjacent_moves() {
     let mut document = ReviewDocument::from_text("abX").expect("doc");
     document
-        .add_comment(alice(10, "2026-12-23T09:00:00Z"), "on ab", 0, 0, 2)
+        .add_comment(alice(10, "2024-06-15T09:00:00Z"), "on ab", 0, 0, 2)
         .expect("comment ab");
     document
-        .track_move(0, 0, 1, 0, 3, alice(1, "2026-12-23T09:01:00Z"))
+        .track_move(0, 0, 1, 0, 3, alice(1, "2024-06-15T09:01:00Z"))
         .expect("move a to end");
     // Raw text is now "abXa"; move "b" (1..2) after the moved "a" (4).
     document
-        .track_move(0, 1, 2, 0, 4, alice(2, "2026-12-23T09:02:00Z"))
+        .track_move(0, 1, 2, 0, 4, alice(2, "2024-06-15T09:02:00Z"))
         .expect("move b to end");
 
     let mut accepted_all = document.clone();

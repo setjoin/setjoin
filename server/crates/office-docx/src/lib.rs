@@ -1,6 +1,6 @@
 //! First narrow, independently verifiable Setjoin DOCX slice (B01 / #993).
 //!
-//! The crate edits **only** the explicitly supported body subset described
+//! B01 [`Document`] edits **only** the explicitly supported body subset described
 //! below. It is a pure library: no authentication, database, migrations,
 //! Drive authority, feature toggle, deployment or runtime wiring. The accepted
 //! direction is ADR-043: Setjoin owns document semantics, generic libraries
@@ -67,7 +67,10 @@
 //! Paragraph or run moves/reordering, style-definition/theme edits, changes to
 //! an existing paragraph's properties or an existing run's formatting (replace
 //! runs with explicit or kept formatting instead), and non-body parts remain
-//! outside this slice. Tables, images/drawings, headers/footers,
+//! outside this slice. The opt-in [`flow`] editor handles tables and images.
+//! [`complex_objects`] inventories complex objects and permits bounded
+//! label and text edits on independently verified DOCX copies.
+//! For B01 [`Document`], tables, images/drawings, headers/footers,
 //! footnotes/endnotes, comments, hyperlinks, fields, content controls,
 //! bookmarks, lists/numbering, tracked revisions, text boxes, equations,
 //! embedded objects, macros, custom XML, pagination/layout elements, font
@@ -96,7 +99,20 @@
 //! edit/read-only contract (header/footer parts, section-break paragraphs and
 //! manual page breaks in DOCX remain read-only for edits).
 //!
-//! # Mail merge (B09 / #1026, B10 / #1131)
+//! # Heading navigation and TOCs (B05 / #1070)
+//!
+//! [`toc::Engine`] inspects, inserts and refreshes complex table-of-contents
+//! fields on independent DOCX copies, using B02 for displayed page numbers.
+//! Locked results are preserved and reported. This API leaves the B01
+//! [`Document`] read-only rules in force.
+//!
+//! # Templates and long documents (B14 / #1073)
+//!
+//! [`templates::TemplateDocument`] provides independent style resolution,
+//! template preview, atomic changes and undo over bounded DOCX/DOTX packages.
+//! Its list, section and control model is separate from B01 and pagination.
+//!
+//! # Mail merge (B09 / #1026, B10 / #1131, B11 / #1160, B12 / #1172)
 //!
 //! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
 //! placeholder mapping and isolated per-recipient previews with provenance
@@ -104,8 +120,9 @@
 //! zero/date preservation, strict per-row diagnostics and fail-closed formula
 //! status (B09), plus per-recipient independent DOCX, `CleanCopy` PDF and
 //! protected editable draft generation with surgical failed-row-only retries
-//! (B10). It has no UI wiring, outbound email, SMTP or runtime integration;
-//! native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
+//! (B10), batch approval (B11) and synthetic delivery (B12).
+//! There is no UI wiring, outbound email, SMTP or runtime integration.
+//! Native Word/Excel/Outlook Classic LTSC 2024 comparison remains unverified.
 //!
 //! # Contract PDF export (B08 / #1072)
 //!
@@ -122,14 +139,21 @@
 
 #![forbid(unsafe_code)]
 
+pub mod branch_merge;
+pub mod captions;
+pub mod complex_objects;
 mod error;
+pub mod exchange;
 pub mod export_pdf;
+pub mod flow;
 pub mod mail_merge;
 mod model;
 mod package;
 pub mod pagination;
 pub mod review;
 mod save;
+pub mod templates;
+pub mod toc;
 mod wordml;
 
 #[cfg(test)]
@@ -208,7 +232,7 @@ impl Document {
 
     /// Open bytes as a DOCX with explicit resource bounds.
     pub fn open_with_limits(bytes: &[u8], limits: &Limits) -> Result<Self, OpenError> {
-        let inspection = package::inspect(bytes, limits)?;
+        let inspection = package::inspect(bytes, limits, package::InspectionMode::Body)?;
         if !inspection.reasons.is_empty() {
             return Ok(Self {
                 original: bytes.to_vec(),

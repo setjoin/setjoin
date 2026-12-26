@@ -1,7 +1,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
+	import type { VersionStatus } from '$lib/drive/versionSave.svelte';
+	import { tick, untrack } from 'svelte';
 	import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 	import * as api from '$lib/drive/api';
 	import { contentUrl } from '$lib/drive/api';
@@ -12,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage } from '$lib/drive/errors';
+	import { driveErrorMessage, editorErrorKey, isUnauthorizedError, isAccessLostError } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -20,6 +22,7 @@
 
 	let {
 		node,
+		versionStatus,
 		spaceId = 0,
 		versions,
 		versionsError = '',
@@ -35,8 +38,11 @@
 		onView,
 		onLabelsChanged,
 		onRetryVersions,
+		onSessionExpired,
+		onAccessLost,
 	}: {
 		node: DriveNode;
+		versionStatus?: VersionStatus;
 		spaceId?: number;
 		versions: DriveVersion[];
 		versionsError?: string;
@@ -56,40 +62,71 @@
 		onLabelsChanged?: () => void;
 		/** Retry callback when loading the version list failed. */
 		onRetryVersions?: () => void;
+		onSessionExpired?: () => void;
+		onAccessLost?: (error: unknown) => void;
 	} = $props();
 
 	let fileInput = $state<HTMLInputElement | null>(null);
 	let officeChoices = $state<api.OfficeChoice[]>([]);
 	let localOfficeChoices = $state<Array<{ id: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'; label: string }>>([]);
 	let officeLoading = $state(false);
-	let officeError = $state('');
+	const uid = $props.id();
+	const fileId = $derived(node.id);
+	const family = $derived(node.name.match(/\.(docx|xlsx|pptx)$/i)?.[1].toLowerCase());
+	const context = $derived(family ? t(`drive.office.${family}`) + ' · ' + node.name : node.name);
+	let notice = $state<VersionStatus>();
+	const message = $derived(notice ? t(notice.message) : '');
+	$effect(() => {
+		void fileId;
+		notice = versionStatus;
+	});
+
+	// Overlay focus and Escape belong to the shared trap. Wide drawers are non-modal.
+	function enterDrawer(heading: HTMLElement) {
+		const pane = heading.closest<HTMLElement>('[data-drawer-mode="inline"]');
+		if (!pane) return;
+		heading.focus();
+		function handleKey(event: KeyboardEvent) {
+			if (!pane?.contains(document.activeElement)) return;
+			if (event.key !== 'Escape' || event.defaultPrevented || hasActiveEscapeLayer()) return;
+			event.preventDefault();
+			onClose();
+		}
+		document.addEventListener('keydown', handleKey);
+		return { destroy: () => document.removeEventListener('keydown', handleKey) };
+	}
+
+	function reject(error: unknown, fallback?: string) {
+		notice = { message: editorErrorKey(error, fallback), urgent: true };
+	}
 	let officeRequestSeq = 0;
 
 	$effect(() => {
-		const nodeId = node.id;
+		const nodeId = fileId;
 		const reqId = ++officeRequestSeq;
 		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
-		officeError = '';
+		officeLoading = false;
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
-			if (reqId !== officeRequestSeq || node.id !== nodeId) return;
+			if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
 			if (native && result.localOpenAllowed) {
 				const local = await getNative().driveMirror?.officeChoices() ?? [];
-				if (reqId !== officeRequestSeq || node.id !== nodeId) return;
+				if (reqId !== officeRequestSeq || node?.id !== nodeId) return;
 				localOfficeChoices = local;
 			}
 		}).catch(() => {
 			// Provider discovery is progressive enhancement: OFF/older servers keep
 			// the existing preview/download/version actions without a warning.
 		});
+		return () => { officeRequestSeq++; };
 	});
 
 	async function openOnline(choice: api.OfficeChoice): Promise<void> {
 		if (!node.headVersionId || officeLoading) return;
 		officeLoading = true;
-		officeError = '';
+		const request = officeRequestSeq;
 		try {
 			const launch = await api.officeLaunch(node.id, {
 				baseVersionId: node.headVersionId,
@@ -97,6 +134,7 @@
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
+			if (request !== officeRequestSeq || !canWrite) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -109,32 +147,42 @@
 				input.type = 'hidden'; input.name = name; input.value = value; form.append(input);
 			}
 			document.body.append(form);
-			form.submit();
-			form.remove();
+			try {
+				form.submit();
+				notice = undefined;
+			} finally {
+				form.remove();
+			}
 		} catch (e) {
-			officeError = driveErrorMessage(e);
+			if (request === officeRequestSeq) reject(e);
 		} finally {
-			officeLoading = false;
+			if (request === officeRequestSeq) officeLoading = false;
 		}
 	}
 
 	async function openLocal(appId: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'): Promise<void> {
-		officeError = '';
+		if (officeLoading) return;
+		const request = officeRequestSeq;
+		officeLoading = true;
 		try {
-			if (spaceId <= 0) throw new Error(t('drive.office.open_failed'));
-			await getNative().driveMirror?.openOffice(spaceId, node.id, appId);
+			const mirror = getNative().driveMirror;
+			if (spaceId <= 0 || !mirror) throw new Error();
+			await mirror.openOffice(spaceId, node.id, appId);
+			if (request === officeRequestSeq) notice = undefined;
 		} catch (e) {
-			officeError = e instanceof Error ? e.message : t('drive.office.open_failed');
+			if (request === officeRequestSeq) reject(e, 'drive.office.open_failed');
+		} finally {
+			if (request === officeRequestSeq) officeLoading = false;
 		}
 	}
 
 	function pickFile() {
-		fileInput?.click();
+		if (!versionStatus?.saving) fileInput?.click();
 	}
 
 	function handleFileChange(e: Event) {
 		const file = (e.target as HTMLInputElement).files?.[0];
-		if (file) onUploadNewVersion(file);
+		if (file && !versionStatus?.saving) onUploadNewVersion(file);
 		(e.target as HTMLInputElement).value = '';
 	}
 
@@ -149,24 +197,28 @@
 	let branches = $state<DriveBranch[]>([]);
 	let branchesRequestSeq = 0;
 	$effect(() => {
-		const nodeId = node.id;
+		if (loading) return;
+		const nodeId = fileId;
+		void versions;
 		const reqId = ++branchesRequestSeq;
 		branches = [];
 		api
 			.listBranches(nodeId, { all: true })
 			.then((b) => {
-				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
+				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = b;
 			})
 			.catch(() => {
-				if (reqId !== branchesRequestSeq || node.id !== nodeId) return;
+				if (reqId !== branchesRequestSeq || node?.id !== nodeId) return;
 				branches = [];
 			});
+		return () => { branchesRequestSeq++; };
 	});
 
 	interface Lane {
 		branchId: number | null;
 		label: string;
+		status?: DriveBranch['status'];
 		versions: DriveVersion[];
 	}
 
@@ -184,7 +236,7 @@
 		for (const [branchId, vs] of byBranch) {
 			if (branchId === null) continue;
 			const b = branches.find((x) => x.id === branchId);
-			result.push({ branchId, label: b ? b.name : t('drive.branch.panel'), versions: vs });
+			result.push({ branchId, label: b?.name ?? t('drive.history.branch', { id: branchId }), status: b?.status, versions: vs });
 		}
 		return result;
 	});
@@ -192,7 +244,7 @@
 	// ── P4: version labels ───────────────────────────────────────────────────
 	let addingLabelFor = $state<number | null>(null);
 	let labelValue = $state('');
-	let error = $state('');
+	let labelBusy = $state(false);
 
 	// ── H0: normalized file history ──────────────────────────────────────────
 	// History is deliberately additive.  The existing version/branch actions
@@ -220,8 +272,11 @@
 	]);
 
 	function isHistoryNotFound(e: unknown): boolean {
-		if (e instanceof api.DriveError) return e.status === 404;
-		return typeof e === 'object' && e !== null && 'status' in e && (e as { status?: unknown }).status === 404;
+		const error = e as { status?: number; code?: string; detail?: string } | null;
+		if (error?.status !== 404 || error.code) return false;
+		const detail = error.detail?.trim();
+		return !detail || detail.toLowerCase() === 'not found'
+			|| detail === t('errors.request_failed_status', { status: 404 });
 	}
 
 	function historyKey(item: api.DriveHistoryItem): string {
@@ -238,6 +293,8 @@
 				return t('drive.history.source.branch');
 			case 'activity':
 				return t('drive.history.source.activity');
+			case 'office':
+				return t('drive.history.source.office');
 			case 'audit':
 				return t('drive.history.source.audit');
 			case 'change':
@@ -249,32 +306,18 @@
 	}
 
 	function historyKindLabel(kind: string): string {
-		switch (kind.toLowerCase()) {
-			case 'version':
-			case 'version_created':
-			case 'save':
-				return t('drive.history.kind.version');
-			case 'branch':
-			case 'branch_created':
-			case 'branch_resolved':
-				return t('drive.history.kind.branch');
-			case 'rename':
-				return t('drive.history.kind.rename');
-			case 'move':
-				return t('drive.history.kind.move');
-			case 'restore':
-				return t('drive.history.kind.restore');
-			case 'lock':
-			case 'checkout':
-				return t('drive.history.kind.lock');
-			case 'acl':
-			case 'permission':
-				return t('drive.history.kind.permission');
-			case 'sync':
-				return t('drive.history.kind.sync');
-			default:
-				return kind;
-		}
+		const key = 'drive.history.kind.' + kind;
+		const label = t(key);
+		return label === key ? kind : label;
+	}
+
+	function historyActor(item: api.DriveHistoryItem): string {
+		const details = item.details;
+		const name = item.source === 'audit' ? details?.actorName
+			: item.kind === 'branch.created' ? details?.createdByName
+			: item.kind === 'branch.resolved' ? details?.resolvedByName
+			: details?.authorName;
+		return name?.trim() || t('drive.history.unknownAuthor');
 	}
 
 	function historyDetailsSummary(details: Record<string, unknown> | null): string {
@@ -318,7 +361,7 @@
 	}
 
 	async function loadHistory(reset = true): Promise<void> {
-		const id = node.id;
+		const id = fileId;
 		const requestId = ++historyRequestId;
 		if (reset) {
 			historyStatus = 'loading';
@@ -337,7 +380,7 @@
 				limit: HISTORY_LIMIT,
 				cursor: reset ? null : historyNextCursor,
 			});
-			if (requestId !== historyRequestId || id !== node.id) return;
+			if (requestId !== historyRequestId || id !== node?.id) return;
 			historyItems = reset ? result.items : [...historyItems, ...result.items];
 			historyHasMore = result.hasMore;
 			historyNextCursor = result.nextCursor;
@@ -345,13 +388,20 @@
 			historyGeneratedAt = result.generatedAt;
 			historyStatus = 'ready';
 		} catch (e) {
-			if (requestId !== historyRequestId || id !== node.id) return;
+			if (requestId !== historyRequestId || id !== node?.id) return;
 			if (isHistoryNotFound(e)) {
 				historyStatus = 'not-found';
 				historyError = '';
 			} else {
 				historyStatus = 'error';
-				historyError = driveErrorMessage(e, 'drive.history.loadFailed');
+				if (isUnauthorizedError(e) || isAccessLostError(e)) {
+					historyItems = [];
+					historyError = t(editorErrorKey(e));
+					if (isUnauthorizedError(e)) onSessionExpired?.();
+					else onAccessLost?.(e);
+				} else {
+					historyError = driveErrorMessage(e, 'drive.history.loadFailed');
+				}
 			}
 		} finally {
 			if (requestId === historyRequestId) historyLoadingMore = false;
@@ -368,8 +418,14 @@
 	}
 
 	$effect(() => {
-		void node.id;
+		void fileId;
 		historyTab = 'current';
+		compareTarget = null;
+	});
+
+	$effect(() => {
+		if (loading) return;
+		void versions;
 		void loadHistory(true);
 		return () => {
 			// Invalidate an in-flight response when the drawer switches files.
@@ -377,30 +433,53 @@
 		};
 	});
 
+	function focusInput(input: HTMLInputElement) {
+		input.focus();
+	}
+
+	async function finishLabel() {
+		const group = document.activeElement?.matches('.vd__label-input') ? document.activeElement.closest('.vd__labels') : null;
+		addingLabelFor = null;
+		labelValue = '';
+		await tick();
+		group?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
+	}
+
 	async function submitLabel(versionId: number): Promise<void> {
+		const target = node.id;
 		const label = labelValue.trim();
-		if (!label) return;
+		if (!label || labelBusy) return;
+		labelBusy = true;
 		try {
 			await api.setLabel(versionId, label);
-			labelValue = '';
-			addingLabelFor = null;
+			if (target !== node.id) return;
+			if (addingLabelFor === versionId) await finishLabel();
+			notice = { message: 'drive.office.labelSaved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (target === node.id) reject(e);
+		} finally {
+			labelBusy = false;
 		}
 	}
 
-	async function removeVersionLabel(versionId: number, label: string): Promise<void> {
+	async function removeVersionLabel(versionId: number, label: string, trigger: HTMLButtonElement): Promise<void> {
+		const target = node.id;
 		try {
 			await api.removeLabel(versionId, label);
+			if (target !== node.id) return;
+			if (document.activeElement === trigger) {
+				trigger.closest('.vd__labels')?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
+			}
+			notice = { message: 'drive.office.labelRemoved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (target === node.id) reject(e);
 		}
 	}
 
 	// ── P4: compare (Task 13) ────────────────────────────────────────────────
-	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId) ?? versions[0]);
+	let currentVersion = $derived(versions.find((v) => v.id === node.headVersionId));
 	let compareTarget = $state<DriveVersion | null>(null);
 
 	// ── P4 Task 14: soft auto-checkout on edit-open + explicit check-out ────
@@ -415,13 +494,14 @@
 	// counts, even through a called function), so the effect's own write
 	// re-triggers itself → effect_update_depth_exceeded. This effect must
 	// depend only on node/canWrite, never on driveLocks' internals.
+	// Keep the checkout through listing and head refreshes of the same file.
+	const checkoutId = $derived(canWrite ? fileId : null);
 	$effect(() => {
-		const id = node.id;
-		const name = node.name;
-		const versionId = node.headVersionId ?? null;
-		if (canWrite) {
-			untrack(() => void driveLocks.openForEdit(id, { name, versionId, branchId: null }));
-		}
+		const id = checkoutId;
+		if (id === null) return;
+		untrack(() => void driveLocks.openForEdit(id, {
+			name: node.name, versionId: node.headVersionId ?? null, branchId: null,
+		}));
 		return () => untrack(() => driveLocks.close());
 	});
 
@@ -437,7 +517,7 @@
 		try {
 			await driveWatches.toggle(node.id);
 		} catch (e) {
-			error = driveErrorMessage(e);
+			reject(e);
 		}
 	}
 </script>
@@ -446,7 +526,8 @@
 	{open}
 	{mode}
 	title={node.name}
-	ariaLabel={t('drive.version.timeline')}
+	class="version-drawer"
+	ariaLabel={family ? t('drive.version.timeline') + ' · ' + context : t('drive.version.timeline')}
 	size="compact"
 	{onClose}
 >
@@ -474,6 +555,9 @@
 		</IconButton>
 	{/snippet}
 
+	{#key node.id}
+		<h2 class="vd__context" tabindex="-1" use:enterDrawer id={uid}>{context}</h2>
+	{/key}
 	{#if node.lock}
 		<span class="vd__presence" aria-live="polite">
 			<Icon name="Lock" size={12} />
@@ -491,20 +575,25 @@
 				aria-hidden="true"
 				tabindex="-1"
 			/>
-			<Button variant="secondary" size="sm" onclick={pickFile}>{t('drive.upload.drop')}</Button>
+			{#if officeChoices.length}<span class="sr-only" id={uid + "-online"}>{t('drive.office.online')}</span>{/if}
+			{#if localOfficeChoices.length}<span class="sr-only" id={uid + "-local"}>{t('drive.office.local')}</span>{/if}
 			{#each officeChoices as choice (choice.providerId)}
-				<Button variant="primary" size="sm" onclick={() => openOnline(choice)} disabled={officeLoading}>
+				<Button variant="secondary" size="sm" onclick={() => openOnline(choice)} aria-disabled={officeLoading || !node.headVersionId} aria-describedby={uid + ' ' + uid + '-online'}>
 					{t('drive.office.edit_online', { provider: choice.providerId })}
 				</Button>
 			{/each}
 			{#each localOfficeChoices as app (app.id)}
-				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)}>
+				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)} aria-disabled={officeLoading} aria-describedby={uid + ' ' + uid + '-local'}>
 					{t('drive.office.open_local', { app: app.label })}
 				</Button>
 			{/each}
+			<Button variant="secondary" size="sm" onclick={pickFile} aria-disabled={versionStatus?.saving} aria-describedby={uid}>
+				{family ? t('drive.office.upload') : t('drive.upload.drop')}
+			</Button>
 		</div>
-		{#if officeError}<p class="vd__error" role="alert">{officeError}</p>{/if}
 	{/if}
+	<div aria-live="polite" aria-atomic="true">{notice?.urgent ? '' : message}</div>
+	<div class:vd__error={notice?.urgent} aria-live="assertive" aria-atomic="true">{notice?.urgent ? message : ''}</div>
 
 	{#if loading}
 		<div class="vd__loading"><Spinner /></div>
@@ -516,9 +605,6 @@
 					<Button variant="secondary" size="sm" onclick={onRetryVersions}>{t('common.retry')}</Button>
 				{/if}
 			</div>
-		{/if}
-		{#if error}
-			<p class="vd__error" role="alert">{error}</p>
 		{/if}
 
 		{#if historyStatus === 'ready'}
@@ -579,6 +665,14 @@
 									</div>
 									<div class="vd__history-row-meta">
 										<span>{historySourceLabel(item.source)}</span>
+										{#if item.source !== 'change'}<span>{historyActor(item)}</span>{/if}
+										{#if item.details?.versionId != null || item.details?.resultVersionId != null}
+											<span>{t('drive.office.version', { id: String(item.details.versionId ?? item.details.resultVersionId) })}</span>
+										{/if}
+										{#if item.details?.parentVersionId != null}
+											<span>{t('drive.history.baseVersion', { id: String(item.details.parentVersionId) })}</span>
+										{/if}
+										{#if item.details?.deviceLabel}<span>{item.details.deviceLabel}</span>{/if}
 										{#if historyDetailsSummary(item.details)}
 											<span>{historyDetailsSummary(item.details)}</span>
 										{/if}
@@ -610,7 +704,7 @@
 						</div>
 						<div>
 							<dt>{t('drive.history.details.sources')}</dt>
-							<dd>{historyCoverage?.coveredSources.join(', ') || t('drive.history.current.none')}</dd>
+							<dd>{historyCoverage?.coveredSources.map(historySourceLabel).join(', ') || t('drive.history.current.none')}</dd>
 						</div>
 						<div>
 							<dt>{t('drive.history.details.omissions')}</dt>
@@ -627,7 +721,7 @@
 										<time datetime={item.occurredAt}>{formatDateTime(item.occurredAt)}</time>
 									</div>
 									<dl class="vd__details-fields">
-										<div><dt>{t('drive.history.details.source')}</dt><dd>{item.source}</dd></div>
+										<div><dt>{t('drive.history.details.source')}</dt><dd>{historySourceLabel(item.source)}</dd></div>
 										<div><dt>{t('drive.history.details.sourceId')}</dt><dd>{item.sourceId}</dd></div>
 										<div><dt>{t('drive.history.details.sourceRank')}</dt><dd>{item.sourceRank}</dd></div>
 									</dl>
@@ -648,21 +742,32 @@
 		{#if historyStatus !== 'ready' || historyTab !== 'details'}
 		{#each lanes as lane (lane.branchId ?? 'main')}
 			<section class="vd__lane" aria-label={lane.label}>
-				<h3 class="vd__lane-title">{lane.label}</h3>
+				<h3 class="vd__lane-title">
+					<span>{lane.label}</span>
+					{#if lane.status}
+						<span> · {t(`drive.branch.status.${lane.status}`)}</span>
+					{/if}
+				</h3>
 				<ol class="vd__list">
 					{#each lane.versions as version (version.id)}
 						{@const isCurrent = version.id === node.headVersionId}
-						<li class="vd__row">
+						<li class="vd__row" aria-current={isCurrent ? 'true' : undefined} aria-label={t('drive.office.version', { id: String(version.id) })}>
 							<div class="vd__row-head">
+								<strong>{t('drive.office.version', { id: String(version.id) })}</strong>
 								{#if isCurrent}
 									<Badge variant="accent" label={t('drive.version.current')} />
 								{/if}
 								{#if version.conflictOf != null}
 									<Badge variant="warning" label={t('drive.version.conflict')} />
 								{/if}
-								<span class="vd__meta">{formatDateTime(version.createdAt)}</span>
+								<time class="vd__meta" datetime={version.createdAt}>{formatDateTime(version.createdAt)}</time>
 							</div>
 							<div class="vd__row-body">
+								<span>{version.authorName?.trim() || t('drive.history.unknownAuthor')}</span>
+								{#if version.deviceLabel}<span>{version.deviceLabel}</span>{/if}
+								{#if version.parentVersionId != null}
+									<span>{t('drive.history.baseVersion', { id: String(version.parentVersionId) })}</span>
+								{/if}
 								<span class="vd__size">{formatBytes(version.size)}</span>
 								{#if version.note}<span class="vd__note">{version.note}</span>{/if}
 							</div>
@@ -676,7 +781,7 @@
 													type="button"
 													class="vd__label-remove"
 													aria-label={t('drive.label.remove', { label })}
-													onclick={() => removeVersionLabel(version.id, label)}
+													onclick={(event) => removeVersionLabel(version.id, label, event.currentTarget)}
 												>
 													<Icon name="X" size={10} />
 												</button>
@@ -687,6 +792,9 @@
 										{#if addingLabelFor === version.id}
 											<input
 												class="vd__label-input"
+												readonly={labelBusy}
+												use:focusInput
+												aria-label={t('drive.label.add') + ' · ' + t('drive.office.version', { id: String(version.id) })}
 												bind:value={labelValue}
 												placeholder={t('drive.label.placeholder')}
 												onblur={() => {
@@ -697,22 +805,23 @@
 													if (e.key === 'Escape') {
 														e.preventDefault();
 														e.stopPropagation();
-														addingLabelFor = null;
-														labelValue = '';
+														void finishLabel();
 													}
 												}}
 											/>
 										{:else}
-											<IconButton
-												label={t('drive.label.add')}
-												size="sm"
-												onclick={() => {
-													addingLabelFor = version.id;
-													labelValue = '';
-												}}
-											>
-												<Icon name="Plus" size={12} />
-											</IconButton>
+											<span class="vd__add">
+												<IconButton
+													label={t('drive.label.add')}
+													size="sm"
+													onclick={() => {
+														addingLabelFor = version.id;
+														labelValue = '';
+													}}
+												>
+													<Icon name="Plus" size={12} />
+												</IconButton>
+											</span>
 										{/if}
 									{/if}
 								</div>
@@ -733,13 +842,13 @@
 									<ExportRequestButton versionId={version.id} action="download" {classification} />
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
-								{#if !isCurrent}
+								{#if !isCurrent && currentVersion}
 									<Button variant="ghost" size="sm" onclick={() => (compareTarget = version)}>
 										{t('drive.compare.action')}
 									</Button>
 								{/if}
 								{#if canWrite && !isCurrent}
-									<Button variant="ghost" size="sm" onclick={() => onRestoreAsNew(version)}>
+									<Button variant="ghost" size="sm" aria-disabled={versionStatus?.saving} onclick={() => !versionStatus?.saving && onRestoreAsNew(version)}>
 										{t('drive.version.restoreAsNew')}
 									</Button>
 								{/if}
@@ -756,7 +865,7 @@
 {#if compareTarget && currentVersion}
 	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
 		<svelte:boundary>
-			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} {onSessionExpired} />
 			{#snippet failed(error, reset)}
 				<ErrorFallback
 					{error}
@@ -770,6 +879,55 @@
 {/if}
 
 <style>
+	.vd__context {
+		font-size: var(--text-sm);
+		margin: var(--space-1) 0;
+		overflow-wrap: anywhere;
+	}
+	:global(.version-drawer .sj-drawer__head-actions),
+	.vd__row-head,
+	.vd__row-actions,
+	.vd__history-row-head,
+	.vd__upload {
+		flex-wrap: wrap;
+		min-width: 0;
+	}
+	:global(.version-drawer .sj-btn) {
+		height: auto;
+		min-height: var(--control-height-sm);
+		max-width: 100%;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	:global(.version-drawer :focus-visible) {
+		outline: var(--space-0-5) solid transparent;
+		box-shadow: var(--focus-ring);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		:global(.version-drawer .sj-btn) {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		:global(.version-drawer :focus-visible) {
+			outline-color: Highlight;
+		}
+		.vd__row, .vd__label-input, .vd__upload {
+			border-color: CanvasText;
+		}
+		.vd__row[aria-current="true"] {
+			forced-color-adjust: auto;
+			background-color: Canvas;
+			color: CanvasText;
+			border: var(--space-0-5) solid Highlight;
+		}
+		.vd__label-remove {
+			color: ButtonText;
+		}
+	}
 	.vd__presence {
 		display: inline-flex;
 		align-items: center;
@@ -780,6 +938,8 @@
 		padding-bottom: var(--space-2);
 	}
 	.vd__upload {
+		display: flex;
+		gap: var(--space-2);
 		padding: var(--space-2) var(--space-3);
 		border-bottom: 1px solid var(--border-subtle);
 	}
@@ -873,7 +1033,7 @@
 		margin-left: auto;
 		font-size: var(--text-xs);
 		color: var(--text-caption);
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.vd__history-row-meta {
 		display: flex;
@@ -989,6 +1149,12 @@
 		border-radius: var(--radius-sm);
 		padding: var(--space-2);
 	}
+	.vd__row-head,
+	.vd__row-body,
+	.vd__row-actions {
+		flex-wrap: wrap;
+		overflow-wrap: anywhere;
+	}
 	.vd__row-head {
 		display: flex;
 		align-items: center;
@@ -1007,9 +1173,7 @@
 		color: var(--text-secondary);
 	}
 	.vd__note {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.vd__row-actions {
 		display: flex;
