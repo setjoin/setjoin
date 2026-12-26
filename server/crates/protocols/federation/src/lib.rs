@@ -6,6 +6,7 @@ pub mod flags;
 pub mod log;
 pub mod receiver;
 pub mod saml_assertion_window_guard;
+pub mod scim_webhook_hmac_guard;
 pub mod sender;
 pub mod service;
 pub mod spam;
@@ -16,4 +17,3 @@ pub mod wire;
 pub mod reap;
 
 pub mod runtime;
-pub mod scim_webhook_hmac_guard;

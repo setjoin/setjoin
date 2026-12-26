@@ -195,11 +195,11 @@ impl Role {
         sod_classes: Option<&BTreeSet<String>>,
     ) -> Result<Signer, Error> {
         let tenant_id = tenant.filter(|id| *id > 0).ok_or(Error::Forbidden)?;
-        let permission = match self {
-            Self::Requester => "audit.export",
-            Self::Approver => "compliance.write",
+        let (permission, required_class) = match self {
+            Self::Requester => ("audit.export", "audit"),
+            Self::Approver => ("compliance.write", "security"),
         };
-        if sod_classes.is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
+        if sod_classes.is_some_and(|classes| classes.len() != 1 || !classes.contains(required_class))
             || !has_global(&[permission])
         {
             return Err(Error::Forbidden);
@@ -292,14 +292,14 @@ impl ExportGuard {
         let request = self.request;
         let (second, approved) = vote.ok_or(Error::InvalidApproval)?;
         request.check_approval(first, second, approved)?;
-        if let Some(reason) = self.terminal {
-            return Err(Error::Terminal(reason));
-        }
         if request.binding.export_id <= 0
             || request.binding.scope.case_id <= 0
             || job.binding != request.binding
         {
             return Err(Error::Forbidden);
+        }
+        if let Some(reason) = self.terminal {
+            return Err(Error::Terminal(reason));
         }
         // A matching cancellation or revocation wins even with a bad clock,
         // missing bundle evidence or an unusable policy.
@@ -459,9 +459,9 @@ mod tests {
 
     #[test]
     fn roles_require_their_exact_global_permission_and_security_class() {
-        for (role, required) in [
-            (Role::Requester, "audit.export"),
-            (Role::Approver, "compliance.write"),
+        for (role, required, expected_class, wrong_class) in [
+            (Role::Requester, "audit.export", "audit", "security"),
+            (Role::Approver, "compliance.write", "security", "audit"),
         ] {
             let actor = signer(1).actor;
             let global = |wanted: &[&str]| wanted == [required];
@@ -484,16 +484,17 @@ mod tests {
             for classes in [
                 BTreeSet::new(),
                 BTreeSet::from(["Security".into()]),
-                BTreeSet::from(["security".into(), "operations".into()]),
+                BTreeSet::from([wrong_class.into()]),
+                BTreeSet::from([expected_class.into(), "operations".into()]),
             ] {
                 assert_eq!(
                     role.authorize(actor, Some(7), global, Some(&classes)).err(),
                     Some(Error::Forbidden)
                 );
             }
-            let security = BTreeSet::from(["security".into()]);
+            let allowed = BTreeSet::from([expected_class.into()]);
             assert!(role
-                .authorize(actor, Some(7), global, Some(&security))
+                .authorize(actor, Some(7), global, Some(&allowed))
                 .is_ok());
         }
     }

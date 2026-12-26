@@ -115,6 +115,33 @@ impl<'a> ReferralChaseBlockGuard<'a> {
             return Err(ChaseError::Transport(ReferralError::InvalidUri));
         }
 
+        // Enforce exact host allowlist before transport.prepare consumes a hop
+        // on suffix matches against disallowed subdomains.
+        if let Some(after_scheme) = uri
+            .strip_prefix("ldaps://")
+            .or_else(|| uri.strip_prefix("LDAPS://"))
+        {
+            let authority = after_scheme
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(after_scheme);
+            let host_port = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, rest)| rest);
+            let host = if host_port.starts_with('[') {
+                host_port
+            } else {
+                host_port.split(':').next().unwrap_or(host_port)
+            };
+            if !query
+                .allowed_hosts
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(host))
+            {
+                return Err(ChaseError::Transport(ReferralError::HostDenied));
+            }
+        }
+
         // The transport reserves a hop before DNS, even for an abandoned
         // lookup. Narrow its suffix match to the exact parsed TLS identity.
         let pending = query

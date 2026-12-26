@@ -118,14 +118,18 @@ fn require_tenant_grant(
     user_domain: Option<i64>,
     admin_scope: Option<i64>,
     unconfined: bool,
+    assignments: usize,
+    has_global: impl FnOnce(&[&str]) -> bool,
     sod: Option<&BTreeSet<String>>,
     verify: impl FnOnce(i64, &'static str) -> bool,
 ) -> Result<(), Denial> {
     if tenant <= 0
         || user_domain != Some(tenant)
-        || admin_scope != Some(tenant)
+        || admin_scope.is_some_and(|id| id != tenant)
         || !unconfined
+        || assignments == 0
         || sod.is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
+        || ((admin_scope.is_none() || assignments > 1) && !has_global(&[PERMISSION]))
         || !verify(tenant, PERMISSION)
     {
         return Err(Denial::Forbidden);
@@ -174,6 +178,8 @@ impl Guard {
             user.domain_id(),
             admin.enforced_domain_scope(),
             admin.is_unconfined(),
+            admin.role_group_ids().len(),
+            |required| admin.global_any(required),
             admin.sod_enforced().then(|| admin.active_sod_classes()),
             |tenant, permission| {
                 admin
@@ -319,37 +325,87 @@ mod tests {
             (-1, Some(-1), Some(-1), &security),
             (5, None, Some(5), &security),
             (5, Some(4), Some(5), &security),
-            (5, Some(5), None, &security),
             (5, Some(5), Some(4), &security),
             (5, Some(5), Some(5), &mixed),
             (5, Some(5), Some(5), &wrong),
             (5, Some(5), Some(5), &empty),
         ] {
             assert_eq!(
-                require_tenant_grant(tenant, user, admin, true, Some(classes), |_, _| {
-                    panic!("unexpected grant lookup")
-                }),
+                require_tenant_grant(
+                    tenant,
+                    user,
+                    admin,
+                    true,
+                    1,
+                    |_| true,
+                    Some(classes),
+                    |_, _| panic!("unexpected grant lookup")
+                ),
                 Err(Denial::Forbidden)
             );
         }
+        // Global admin (admin_scope == None) requires global_any.
+        assert_eq!(
+            require_tenant_grant(5, Some(5), None, true, 1, |_| false, Some(&security), |_, _| {
+                panic!("global admin without global_any reached grant lookup")
+            }),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(
+            require_tenant_grant(5, Some(5), None, true, 1, |r| r == [PERMISSION], Some(&security), |id, req| id == 5 && req == PERMISSION),
+            Ok(())
+        );
+        // Multi-role principal (assignments > 1) requires global_any to prevent OU confinement bypass.
+        assert_eq!(
+            require_tenant_grant(5, Some(5), Some(5), true, 2, |_| false, Some(&security), |_, _| {
+                panic!("multi-role OU-confined admin reached grant lookup")
+            }),
+            Err(Denial::Forbidden)
+        );
+        assert_eq!(
+            require_tenant_grant(5, Some(5), Some(5), true, 2, |r| r == [PERMISSION], Some(&security), |id, req| id == 5 && req == PERMISSION),
+            Ok(())
+        );
+        // Zero assignments always rejected.
+        assert_eq!(
+            require_tenant_grant(5, Some(5), Some(5), true, 0, |_| true, Some(&security), |_, _| {
+                panic!("zero-assignment admin reached grant lookup")
+            }),
+            Err(Denial::Forbidden)
+        );
         for sod in [None, Some(&security)] {
             assert_eq!(
-                require_tenant_grant(5, Some(5), Some(5), false, sod, |_, _| {
+                require_tenant_grant(5, Some(5), Some(5), false, 1, |_| true, sod, |_, _| {
                     panic!("object-scoped role reached grant lookup")
                 }),
                 Err(Denial::Forbidden)
             );
             for grant in ["*", "mail.pipeline", "mail.security", "security.read", ""] {
                 assert_eq!(
-                    require_tenant_grant(5, Some(5), Some(5), true, sod, |_, required| required
-                        == grant),
+                    require_tenant_grant(
+                        5,
+                        Some(5),
+                        Some(5),
+                        true,
+                        1,
+                        |_| true,
+                        sod,
+                        |_, required| required == grant
+                    ),
                     Err(Denial::Forbidden)
                 );
             }
             assert_eq!(
-                require_tenant_grant(5, Some(5), Some(5), true, sod, |id, required| {
-                    id == 5 && required == "security.write"
-                }),
+                require_tenant_grant(
+                    5,
+                    Some(5),
+                    Some(5),
+                    true,
+                    1,
+                    |_| true,
+                    sod,
+                    |id, required| id == 5 && required == "security.write"
+                ),
                 Ok(())
             );
         }
