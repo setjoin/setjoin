@@ -27,6 +27,7 @@ pub mod hold_quota_guard;
 pub mod hold_scope_resolver;
 pub mod journal_rule;
 pub mod journal_wrap_envelope;
+pub mod journal_wrap_policy;
 pub mod kql;
 pub mod mailbox_audit_log;
 pub mod mailbox_audit_query;
