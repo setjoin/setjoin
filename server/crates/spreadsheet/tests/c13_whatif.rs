@@ -1098,3 +1098,56 @@ fn rescaled_constraints_keep_the_same_optimum_across_signs_and_order() {
         }
     }
 }
+
+#[test]
+fn degenerate_decimal_cancellation_does_not_corrupt_target_or_bounds() {
+    // Exact Neon R2 counterexample: true range is [-112, 0] with (0.5, 0, 0, 0) achieving -5.
+    let (mut book, _, inputs) = linear_book(
+        4,
+        "-10*A1-10*B1-100*C1-102*D1",
+        vec![
+            constraint(&[1., 0., 0.99, 1.], Relation::LessEqual, 1.),
+            constraint(&[0., 1., 0.01, 0.], Relation::LessEqual, 1.),
+            constraint(&[1., 1., 1., 1.], Relation::LessEqual, 2.),
+        ],
+    );
+    let mut lp = linear_book(
+        4,
+        "-10*A1-10*B1-100*C1-102*D1",
+        vec![
+            constraint(&[1., 0., 0.99, 1.], Relation::LessEqual, 1.),
+            constraint(&[0., 1., 0.01, 0.], Relation::LessEqual, 1.),
+            constraint(&[1., 1., 1., 1.], Relation::LessEqual, 2.),
+        ],
+    )
+    .1;
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    lp.objective = Objective::Minimize;
+    let min_res = solved(manager.solve(&lp, &iterations(64)));
+    assert!((min_res.value() - (-112.)).abs() <= lp.tolerance);
+    lp.objective = Objective::Maximize;
+    let max_res = solved(manager.solve(&lp, &iterations(64)));
+    assert!((max_res.value() - 0.).abs() <= lp.tolerance);
+    lp.objective = Objective::Target(-5.);
+    let target_res = solved(manager.solve(&lp, &iterations(64)));
+    assert!((target_res.value() - (-5.)).abs() <= lp.tolerance);
+}
+
+#[test]
+fn fractional_reduced_cost_cancellation_terminates_without_cycling() {
+    let seventh = 1. / 7.;
+    let (mut book, mut lp, inputs) = linear_book(
+        2,
+        "A1+B1",
+        vec![
+            constraint(&[seventh, 0.], Relation::LessEqual, 1.),
+            constraint(&[1., 1.], Relation::LessEqual, 7.),
+        ],
+    );
+    lp.variables[0].upper = 7.;
+    lp.variables[1].upper = 7.;
+    lp.objective = Objective::Maximize;
+    let manager = ScenarioManager::new(&mut book, &inputs).unwrap();
+    let res = solved(manager.solve(&lp, &iterations(64)));
+    assert!((res.value() - 7.).abs() <= lp.tolerance);
+}

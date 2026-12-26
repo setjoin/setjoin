@@ -3,12 +3,18 @@
 
 use super::*;
 
+const PIVOT_TOL: f64 = 1e-10;
+const ELIM_TOL: f64 = 4. * f64::EPSILON;
+const ZERO_TOL: f64 = 64. * f64::EPSILON;
+
+#[derive(Clone)]
 struct Row {
     basic: usize,
     a: Vec<f64>,
     rhs: f64,
 }
 
+#[derive(Clone)]
 struct Tableau {
     rows: Vec<Row>,
     // Artificial columns are a suffix and are removed before phase II.
@@ -16,22 +22,26 @@ struct Tableau {
     scales: Vec<f64>,
 }
 
-// Suppress roundoff from cancelling like-sized terms. An absolute epsilon
-// here would silently discard genuine small coefficients or objectives.
-fn subtract(x: f64, y: f64) -> Result<f64> {
+fn max_abs(slice: &[f64]) -> f64 {
+    slice.iter().fold(0_f64, |m, &x| m.max(x.abs()))
+}
+
+// Suppress roundoff from cancelling like-sized terms relative to the
+// pre-elimination row and pivot scales.
+fn subtract_scaled(x: f64, y: f64, scale: f64) -> Result<f64> {
     let difference = finite(x - y)?;
-    Ok(
-        if difference.abs() <= 2. * f64::EPSILON * x.abs().max(y.abs()) {
-            0.
-        } else {
-            difference
-        },
-    )
+    let threshold = ELIM_TOL * scale.max(x.abs()).max(y.abs());
+    Ok(if difference.abs() <= threshold {
+        0.
+    } else {
+        difference
+    })
 }
 
 fn eliminate(row: &mut [f64], factor: f64, pivot: &[f64]) -> Result<()> {
+    let scale = max_abs(row).max(finite(factor.abs() * max_abs(pivot))?);
     for (x, &y) in row.iter_mut().zip(pivot) {
-        *x = subtract(*x, factor * y)?;
+        *x = subtract_scaled(*x, finite(factor * y)?, scale)?;
     }
     Ok(())
 }
@@ -109,19 +119,24 @@ impl Tableau {
         for x in &mut row.a {
             *x = finite(*x / divisor)?;
         }
+        row.a[entering] = 1.;
         let pivot = row.a.clone();
         let rhs = row.rhs;
         for (i, row) in self.rows.iter_mut().enumerate() {
             let factor = row.a[entering];
             if i != leaving && factor != 0. {
-                row.rhs = subtract(row.rhs, factor * rhs)?.max(0.);
+                let rhs_sub = finite(factor * rhs)?;
+                let rhs_scale = row.rhs.abs().max(rhs_sub.abs());
+                row.rhs = subtract_scaled(row.rhs, rhs_sub, rhs_scale)?.max(0.);
                 eliminate(&mut row.a, factor, &pivot)?;
+                row.a[entering] = 0.;
             }
         }
         Ok(())
     }
 
     fn maximize(&mut self, costs: &[f64], budget: &mut Budget<'_>) -> Result<()> {
+        let cost_scale = max_abs(costs).max(1.);
         loop {
             budget.charge((1 + self.rows.len()) * costs.len())?;
             // Zero is the upper bound for the phase-I objective. Stop here
@@ -134,26 +149,49 @@ impl Tableau {
             {
                 return Ok(());
             }
-            let mut reduced = costs.to_vec();
-            for row in &self.rows {
-                eliminate(&mut reduced, costs[row.basic], &row.a)?;
-            }
             // Bland's rule: first improving column, then smallest basic
             // variable among all rows attaining the minimum ratio.
-            let Some(j) = reduced.iter().position(|&c| c > 0.) else {
+            let mut entering = None;
+            for (j, &cj) in costs.iter().enumerate() {
+                let mut sum = CompensatedSum::default();
+                sum.add(cj);
+                let mut col_scale = cj.abs().max(cost_scale);
+                for row in &self.rows {
+                    let term = finite(-costs[row.basic] * row.a[j])?;
+                    col_scale = col_scale.max(term.abs());
+                    sum.add(term);
+                }
+                let reduced = finite(sum.total())?;
+                if reduced > ZERO_TOL * col_scale {
+                    entering = Some(j);
+                    break;
+                }
+            }
+            let Some(j) = entering else {
                 return Ok(());
             };
             let mut best = None;
+            let mut saw_tiny_positive = false;
             for (i, row) in self.rows.iter().enumerate() {
-                if row.a[j] > 0. {
-                    let ratio = finite(row.rhs / row.a[j])?;
+                let row_scale = max_abs(&row.a).max(1.);
+                let entry = row.a[j];
+                if entry > PIVOT_TOL * row_scale {
+                    let ratio = finite(row.rhs / entry)?;
                     let candidate = (ratio, row.basic, i);
                     if best.is_none_or(|old| candidate < old) {
                         best = Some(candidate);
                     }
+                } else if entry > 0. {
+                    saw_tiny_positive = true;
                 }
             }
-            let (_, _, leaving) = best.ok_or(InvalidModel("unbounded linear objective"))?;
+            let Some((_, _, leaving)) = best else {
+                return Err(InvalidModel(if saw_tiny_positive {
+                    "ill-conditioned linear constraints"
+                } else {
+                    "unbounded linear objective"
+                }));
+            };
             self.pivot(leaving, j, budget)?;
         }
     }
@@ -174,10 +212,14 @@ impl Tableau {
             }
             row.rhs = 0.;
             let coefficients = &row.a[..self.permanent];
-            if let Some(j) = coefficients
+            let row_scale = max_abs(coefficients).max(1.);
+            let best = coefficients
                 .iter()
-                .position(|x| x.abs() > 64. * f64::EPSILON)
-            {
+                .enumerate()
+                .filter(|(_, x)| x.abs() > PIVOT_TOL * row_scale)
+                .max_by(|(_, a), (_, b)| a.abs().total_cmp(&b.abs()))
+                .map(|(j, _)| j);
+            if let Some(j) = best {
                 self.pivot(i, j, budget)?;
             } else if coefficients.iter().any(|&x| x != 0.) {
                 return Err(InvalidModel("ill-conditioned equality"));
@@ -229,11 +271,12 @@ pub(super) fn solve(
         Objective::Minimize => tableau.extreme(model, base, costs, -1., budget),
         Objective::Maximize => tableau.extreme(model, base, costs, 1., budget),
         Objective::Target(t) => {
+            let mut high_tableau = tableau.clone();
             let (low, a) = tableau.extreme(model, base, costs, -1., budget)?;
             if (t - low).abs() <= model.tolerance {
                 return Ok((t, a));
             }
-            let (high, b) = tableau.extreme(model, base, costs, 1., budget)?;
+            let (high, b) = high_tableau.extreme(model, base, costs, 1., budget)?;
             if (t - high).abs() <= model.tolerance {
                 return Ok((t, b));
             }
