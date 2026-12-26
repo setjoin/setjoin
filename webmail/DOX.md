@@ -2973,6 +2973,27 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP dual-grant document references (T28)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpDualGrantDocumentBridge.ts)
+and [test cases](src/lib/erp/erpDualGrantDocumentBridge.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`). No live
+server, UI, database, Odoo or migration execution occurs. T08 integration and
+live acceptance remain pending.
+
+Each host manifest entry pins the company-scoped record and field, file and
+version, byte length, source checksum, target digest and explicit audience.
+Both checksum fields use synthetic lowercase SHA-256 hex. A rename changes
+only the displayed name. Direct access, downloads, search, thumbnails, old
+links and retention checks require current membership and both resource
+grants for the same actor and company. All receipts share the manifest
+observation revision. Grants expire at the start of their expiry date.
+
+An indefinite hold or an inclusive retention deadline blocks unlinking.
+Only an in-audience custodian with both manage grants can propose removing
+one reference against the observed manifest receipt and revision. Other
+references and their holds survive. The host alone reclaims shared bytes.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
