@@ -448,12 +448,23 @@ impl Matrix {
     }
 }
 
-fn reserve(rows: usize, cols: usize, ctx: &mut EvalContext<'_>) -> Result<Vec<Value>> {
+pub(super) fn reserve(rows: usize, cols: usize, ctx: &mut EvalContext<'_>) -> Result<Vec<Value>> {
     let total = rows.saturating_mul(cols);
     if total > MAX_SPILL_CELLS || !ctx.charge(total) || !ctx.charge_range_elements(total) {
         return Err(Value::error(ERR_VALUE));
     }
     Ok(Vec::with_capacity(total))
+}
+
+pub(super) fn aggregate(
+    callee: Value,
+    array: Value,
+    sheet: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Result<Value> {
+    let f = function(callee, 1, ctx)?;
+    scalar_result(f.invoke([Some(array)], sheet, ctx, depth)?)
 }
 
 // Each worksheet output position holds one value. A 1x1 array is fine;
