@@ -287,6 +287,17 @@ pub fn admit(scope: Scope, access: Access, limits: Limits, batch: Batch<'_>) -> 
     {
         return Err(Denial::TooManyObjects);
     }
+    for update in batch.update {
+        if update.replacement.is_some()
+            && update
+                .target
+                .current
+                .and_then(|message| message.protection)
+                != Some(Protection::Clear)
+        {
+            return Err(Denial::Protected);
+        }
+    }
     for target in batch.destroy {
         if target.current.and_then(|message| message.protection) != Some(Protection::Clear) {
             return Err(Denial::Protected);

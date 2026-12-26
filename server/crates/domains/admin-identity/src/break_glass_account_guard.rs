@@ -215,6 +215,10 @@ impl Guard {
         if binding.tenant_id <= 0 || binding.request_id <= 0 {
             return Err(Denial::Forbidden);
         }
+        let requester = authenticate(binding.tenant_id)?;
+        if requester != request.requester {
+            return Err(Denial::Forbidden);
+        }
         if !(1..=MAX_TTL_SECS).contains(&max_ttl_secs) {
             return Err(Denial::InvalidPolicy);
         }
@@ -225,10 +229,6 @@ impl Guard {
             .checked_add(max_ttl_secs)
             .filter(|_| now >= 0)
             .ok_or(Denial::InvalidTime)?;
-        let requester = authenticate(binding.tenant_id)?;
-        if requester != request.requester {
-            return Err(Denial::Forbidden);
-        }
         let guard = Self {
             binding,
             requester,
@@ -278,6 +278,7 @@ impl Guard {
         request: Request<'_>,
         now: i64,
     ) -> Result<AuditDescriptor, Denial> {
+        direct_user(request.binding.tenant_id, user)?;
         self.vote(request, now, |tenant| {
             administrator(tenant, user, admin, APPROVE)
         })
@@ -333,6 +334,7 @@ impl Guard {
         user: &UserPrincipal,
         now: i64,
     ) -> Result<AuditDescriptor, Denial> {
+        direct_user(binding.tenant_id, user)?;
         self.login(binding, now, |tenant| direct_user(tenant, user))
     }
 
@@ -387,6 +389,11 @@ impl Guard {
     /// if no valid clock is available. Never accept a client-supplied event.
     pub fn observe_revocation(&mut self, binding: Binding) -> Result<AuditDescriptor, Denial> {
         self.check_binding(binding)?;
+        match self.phase {
+            Phase::Expired => return Err(Denial::Expired),
+            Phase::Revoked => return Err(Denial::Revoked),
+            _ => {}
+        }
         self.phase = Phase::Revoked;
         Ok(AuditDescriptor::Revoked)
     }

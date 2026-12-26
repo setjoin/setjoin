@@ -236,6 +236,9 @@ impl IpGeoFenceGuard {
     }
 
     fn direct_actor(&self, user: &UserPrincipal) -> Result<ActorId, Denial> {
+        if user.generation() == Generation(0) {
+            return Err(Denial::Forbidden);
+        }
         self.require_direct_user(
             user.domain_id(),
             user.is_guest(),
@@ -272,6 +275,7 @@ impl IpGeoFenceGuard {
         has_global: impl FnOnce(&[&str]) -> bool,
     ) -> Result<(), Denial> {
         if policy.tenant_id != self.tenant_id
+            || user.1 == Generation(0)
             || user != admin
             || !sod_allowed()
             || !has_global(&crate::POLICY_WRITE)

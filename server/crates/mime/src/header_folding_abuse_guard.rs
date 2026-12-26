@@ -86,9 +86,18 @@ pub fn validate_headers(message: &[u8]) -> Result<(), HeaderError> {
     let mut singletons = [
         ("From", false),
         ("Sender", false),
+        ("Reply-To", false),
+        ("To", false),
+        ("Cc", false),
+        ("Bcc", false),
         ("Subject", false),
         ("Date", false),
         ("Message-ID", false),
+        ("In-Reply-To", false),
+        ("References", false),
+        ("MIME-Version", false),
+        ("Content-Type", false),
+        ("Content-Transfer-Encoding", false),
     ];
     let mut fields_left = MAX_FIELDS;
     let mut bytes_left = MAX_HEADER_BYTES;
