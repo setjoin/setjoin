@@ -1741,6 +1741,7 @@ const zh: Record<string, string> = {
   "shell.page.settings_impersonation_policy": "Exchange 模拟访问策略",
   "shell.page.admin_public_folders": "Exchange 公用文件夹",
   "shell.page.office_word_comments": "Word 批注",
+  "shell.page.settings_mobile_devices": "移动设备",
   "shell.page.admin_server_updates": "服务器更新",
   "shell.page.admin_identity_audit": "身份审计",
   "shell.page.admin_identity_conflicts": "身份冲突",

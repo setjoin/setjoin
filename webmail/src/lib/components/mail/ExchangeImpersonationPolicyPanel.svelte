@@ -59,7 +59,7 @@
 			title: 'ApplicationImpersonation 作用域',
 			unavailable: '无法获取模拟访问作用域。',
 			empty: '尚未配置模拟访问作用域。',
-			readOnly: '你只能查看这些作用域，无法撤销。',
+			readOnly: '您只能查看这些作用域，无法撤销。',
 			actor: '模拟访问账号',
 			id: '作用域 ID',
 			ou: '组织单位 (OU)',

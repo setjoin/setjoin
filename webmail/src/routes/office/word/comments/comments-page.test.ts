@@ -48,7 +48,7 @@ describe('/office/word/comments', () => {
 		const status = screen.getByRole('status');
 		const alert = screen.getByRole('alert');
 		expect(status).toHaveTextContent('Checking access…');
-		expect(status).toHaveAttribute('aria-busy', 'true');
+		expect(status).not.toHaveAttribute('aria-busy');
 		expect(container.querySelector('[aria-hidden="true"] > .sj-skeleton')).toBeVisible();
 		expect(alert).toBeEmptyDOMElement();
 		expectClosed();
@@ -56,7 +56,7 @@ describe('/office/word/comments', () => {
 		sessionResolved.set(true);
 		await tick();
 		expect(container.querySelector('.sj-skeleton')).toBeNull();
-		expect(status).toHaveAttribute('aria-busy', 'false');
+		expect(status).not.toHaveAttribute('aria-busy');
 		expect(status).toHaveTextContent('Open a Word document in Drive');
 		expect(alert).toBeEmptyDOMElement();
 		const original = panel();

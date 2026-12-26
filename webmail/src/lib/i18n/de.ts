@@ -1849,6 +1849,7 @@ const de: Record<string, string> = {
   "shell.page.settings_impersonation_policy": "Exchange-Richtlinie für den Identitätswechsel",
   "shell.page.admin_public_folders": "Öffentliche Exchange-Ordner",
   "shell.page.office_word_comments": "Kommentare in Word",
+  "shell.page.settings_mobile_devices": "Mobilgeräte",
   "shell.page.admin_server_updates": "Server-Updates",
   "shell.page.admin_identity_audit": "Identitäts-Audit",
   "shell.page.admin_identity_conflicts": "Identitätskonflikte",
