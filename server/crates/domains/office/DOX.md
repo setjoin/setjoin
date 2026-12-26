@@ -51,6 +51,25 @@ check before saving a new version. Never overwrite the original.
 
 Run `cargo test --locked -p setjoin-office --lib desktop_handoff` from `server/`.
 
+## P06 paragraph co-authoring (#1129)
+
+Create one [`coauthor::Room`](src/coauthor.rs) per account, space, node and
+unique document epoch. Supply stable IDs for qualified Word paragraphs only.
+Other families, empty selections and unknown or complex regions require
+sequential editing (`SequentialRequired`). The trusted host provides the
+active user and account, current time and live grant on every operation.
+Send revocation events to `revoke`. Reconnect checks the pinned grant and
+expiry and replaces the session before replaying queued edits.
+
+`flush` compares each paragraph's base independently. A stale edit or deletion
+returns a `Conflict` with both revisions and their originating sessions.
+`safe_exit` releases presence and returns only that author's confirmed,
+pending and conflicted revisions. Confirmation is in memory only. Durable
+saves, live WebSocket/CRDT transport and native Office co-authoring parity
+remain **pending**. No route or feature is enabled.
+
+Run `cargo test --locked -p setjoin-office --lib coauthor::` from `server/`.
+
 ## External editor qualification and exit (#1063)
 
 [`external_editor`](src/external_editor.rs) is a pure P05 library. The trusted
