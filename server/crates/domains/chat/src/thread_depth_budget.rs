@@ -5,8 +5,8 @@
 #![forbid(unsafe_code)]
 
 use crate::reaction_pin_policy::{
-    Action, Channel, ChannelPins, Decision, Message, PolicyError, ReactionPinPolicy, UserReactions,
-    ALLOWED_EMOJI, MAX_EMOJI_BYTES,
+    Action, Channel, ChannelPins, Decision, Message, PolicyError, ReactionPinPolicy, Role,
+    UserReactions, ALLOWED_EMOJI, MAX_EMOJI_BYTES,
 };
 use crate::thread_summary::Parent;
 
@@ -159,6 +159,9 @@ impl ThreadDepthBudget {
         pins: ChannelPins<'_>,
         action: Action,
     ) -> Result<Decision, BudgetError> {
+        if self.policy.membership.map(|member| member.role) != Some(Role::Moderator) {
+            return Err(PolicyError::Denied.into());
+        }
         self.writable(message)?;
         Ok(self.policy.pin(message, pins, action)?)
     }
@@ -170,6 +173,9 @@ impl ThreadDepthBudget {
         emoji: &str,
         action: Action,
     ) -> Result<Decision, BudgetError> {
+        if current.user_id != self.policy.actor.user_id {
+            return Err(PolicyError::Denied.into());
+        }
         self.writable(current.message)?;
         let message = current.message;
         let mine = current.emojis;
@@ -204,7 +210,7 @@ impl ThreadDepthBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reaction_pin_policy::{Actor, Membership, Role};
+    use crate::reaction_pin_policy::{Actor, Membership};
     use Action::{Add, Remove};
     use BudgetError::{Archived, DepthLimit, InvalidSnapshot, Policy, ReactionLimit, ReplyLimit};
     use Decision::{Apply, Unchanged};
@@ -405,6 +411,36 @@ mod tests {
             ROOT,
             Archived,
         );
+    }
+
+    #[test]
+    fn archive_state_is_hidden_from_non_moderators_and_foreign_reactors() {
+        let guard = ThreadDepthBudget {
+            policy: ReactionPinPolicy {
+                membership: Some(Membership {
+                    role: Role::Member,
+                    ..MEMBER
+                }),
+                ..GUARD.policy
+            },
+            archived: true,
+            ..GUARD
+        };
+        for action in [Add, Remove] {
+            assert_eq!(guard.pin(ROOT, pins(&[ROOT]), action), Err(Policy(Denied)));
+            let foreign = UserReactions {
+                user_id: 4,
+                ..mine(&[])
+            };
+            assert_eq!(
+                guard.reaction(foreign, all(&[]), "👍", action),
+                Err(Policy(Denied))
+            );
+            assert_eq!(
+                guard.reaction(mine(&[]), all(&[]), "👍", action),
+                Err(Archived)
+            );
+        }
     }
 
     #[test]
