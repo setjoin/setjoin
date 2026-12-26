@@ -3341,6 +3341,25 @@ There is no live server, UI, database, Odoo or migration execution. T08 queue
 and receipt evidence and T09 version, backfill, reference and failure evidence
 still require same-scope live verification.
 
+#### ERP in-flight app deactivation (T30.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpInflightAppDeactivation.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpInflightAppDeactivation.test.ts) supply
+the complete inventory, independent host approval for an isolated recovery plan,
+pinned versions, job budget, current revisions and channel receipts.
+
+For T30.AC2, active dependencies block ordinary deactivation. The report lists
+them and separates pending submissions, held queue entries and unknown outbound
+effects. For T30.AC3.b, a later off-state checkpoint must reconcile every job
+against a fresh receipt. Acceptance cannot roll back. Unresolved effects stay
+on hold. Only confirmed non-acceptance and a fresh direct grant for the same
+effect can qualify a replacement job with a new lease. No original job resumes.
+
+There is no live server, UI, database, Odoo or migration execution. No approval,
+switch, grant or queue is changed. Same-scope T08 and T09 evidence and independent
+operational approval remain pending for joint acceptance.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
