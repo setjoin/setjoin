@@ -128,6 +128,7 @@ pub mod mail_merge;
 mod model;
 mod package;
 pub mod pagination;
+pub mod references;
 pub mod review;
 mod save;
 mod wordml;
