@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X18)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -379,9 +379,78 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. The [X18 statistical functions](#x18-statistical-functions)
+extend this core. Unknown functions evaluate to `#NAME?`.
+
+### X18 statistical functions
+
+For #1092, `src/eval/statistics.rs` accepts bare and OOXML `_xlfn.` names
+case-insensitively. Calls produce scalar results. Numeric inputs and cumulative
+flags use the evaluator's number and boolean coercions. Fractional worksheet
+degrees of freedom and confidence sample sizes truncate toward zero and must
+be at least one. Chi-square degrees may be at most 10^10 and both F degrees
+must be below 10^10. Invalid numeric domains and non-finite outputs give
+`#NUM!`. The cumulative flag selects the left CDF when true and density
+when false. Right tails are evaluated directly when small.
+
+- `CHISQ.DIST`, `CHISQ.DIST.RT`, `CHISQ.INV` and `CHISQ.INV.RT` use
+  regularized gamma P and Q at shape df/2 and argument x/2.
+  `CHISQ.TEST` sums (observed − expected)² / expected over numeric pairs
+  and returns Q. Degrees are (rows − 1)(columns − 1) or length − 1 for
+  a vector. Unequal shapes, empty shapes and singleton tables give `#N/A`.
+  Nonpositive numeric expectations give `#DIV/0!`.
+- `F.DIST`, `F.DIST.RT`, `F.INV` and `F.INV.RT` use regularized beta
+  with shapes d1/2 and d2/2 and odds x·d1/d2. Both F and chi-square
+  require x ≥ 0. Their left inverses accept [0,1) and right inverses
+  (0,1]. `F.TEST` uses the ratio of sample variances and twice the smaller
+  tail. Either zero variance or fewer than two observations gives `#DIV/0!`.
+- `T.DIST`, `T.DIST.RT`, `T.DIST.2T`, `T.INV` and `T.INV.2T` use
+  symmetry and regularized beta with shapes df/2 and 1/2 and odds df/x².
+  At df = 1 the Cauchy atan2 formula avoids underflow. The two-tailed
+  distribution requires x ≥ 0. The signed inverse accepts (0,1) and
+  the two-tailed inverse accepts (0,1] and solves the right tail at p/2.
+  `T.TEST` multiplies the right probability at |t| by the tail count
+  (1 or 2). Type 1 pairs positions, skipping incomplete pairs and giving
+  `#N/A` for unequal lengths. Type 2 pools sums of squared deviations.
+  Type 3 uses Welch's variance and fractional Welch–Satterthwaite degrees.
+  Tail count and type truncate before validation. Insufficient samples and
+  zero standard error give `#DIV/0!`.
+- `CONFIDENCE.NORM` and `CONFIDENCE.T` return the right quantile at
+  alpha/2 times sigma/√n for 0 < alpha < 1 and sigma > 0. Student's law
+  uses n − 1 degrees and returns `#DIV/0!` at n = 1. `Z.TEST` returns the
+  normal right tail at (mean − x)/(sigma/√n). An omitted sigma uses
+  the sample standard deviation, requiring two observations (`#DIV/0!`).
+  Nonpositive sigma gives `#NUM!`. The normal tails use gamma Q at
+  shape 1/2 and argument z²/2 with sign reflection.
+
+Samples use Welford updates relative to the first observation and divide
+the sum of squared deviations by n − 1. Range and array samples ignore
+text, blanks and booleans and propagate cell errors. Sparse positional
+pairs use the calculation overlay so absent cells preserve alignment.
+
+`src/eval/statistics/distribution.rs` uses binary64 and log densities.
+The log-gamma kernel uses Lanczos (g = 7) below shape 12 and a Stirling
+remainder through z⁻⁹ above it. Near the mode it evaluates log(1+d) − d
+by series for |d| < 0.01. Gamma uses the lower series below a+1 and a
+modified Lentz fraction above it. For a ≥ 10⁷ within 2% of a it uses
+Temme's normal expansion with the leading correction. Beta selects the
+complement above odds (a+1)/(b+1) and contracts successive even and odd
+terms before modified Lentz iteration. Series and fractions stop at
+4 machine epsilons relative change or 65,536 iterations. Inversion solves
+the smaller tail with bracketed Newton steps and geometric or arithmetic
+bisection, stopping at 8 machine epsilons relative probability error or
+floating-point bracket resolution. The limit is 128 steps. Nonconvergence
+gives `#NUM!` and evaluator work budget exhaustion retains C02's atomic
+`LimitExceeded` behavior.
+
+Run `cargo test -p setjoin-spreadsheet --test x18_stat_tests` from
+`server/`. Synthetic references and distribution identities use 2e−12
+relative tolerance, exact zeros and errors, and 2e−12 absolute tolerance
+for the difference between equivalent t quantiles near zero. Clean and
+poisoned XLSX caches, incremental edits to A1, full calculation and
+save/reopen comparisons require identical formula text, types and values.
+**Native Windows Excel LTSC 2024 parity remains pending**, including
+reopen, edge-domain errors and recalculation against the same inputs.
 
 ### Defined-name API
 
@@ -620,9 +689,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Further integration tests cover C04 spills, C05 tables and names,
+C06 pivots, C08 print/PDF and X18 statistical functions. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to

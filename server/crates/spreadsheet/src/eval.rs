@@ -30,6 +30,8 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+mod statistics;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -2806,7 +2808,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => statistics::evaluate(name, args, ctx),
     }
 }
 
@@ -2823,10 +2825,10 @@ fn first_number_function(name: &str, args: Vec<Value>, apply: impl FnOnce(f64) -
     }
 }
 
-fn collect_numbers(
+fn collect_numbers<T>(
     value: Value,
-    state: &mut f64,
-    mut apply: impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
+    state: &mut T,
+    mut apply: impl FnMut(&mut T, f64) -> std::result::Result<(), Value>,
 ) -> std::result::Result<(), Value> {
     match value {
         Value::Range(items) | Value::RangeRef { items, .. } => {
@@ -2850,10 +2852,10 @@ fn collect_numbers(
     }
 }
 
-fn collect_reference_number(
+fn collect_reference_number<T>(
     item: Value,
-    state: &mut f64,
-    apply: &mut impl FnMut(&mut f64, f64) -> std::result::Result<(), Value>,
+    state: &mut T,
+    apply: &mut impl FnMut(&mut T, f64) -> std::result::Result<(), Value>,
 ) -> std::result::Result<(), Value> {
     match item {
         Value::Error(literal) => Err(Value::Error(literal)),
