@@ -105,20 +105,24 @@ impl Slot {
         if self.retired.iter().any(|(id, _)| *id == policy.id) {
             return Err(CacheError::ConflictingId);
         }
+        let cacheable = now < policy.expires_at;
         if let Some(previous) = self.fresh(now) {
-            if previous.id == policy.id {
-                if previous.mode != policy.mode {
-                    return Err(CacheError::ConflictingId);
-                }
-            } else {
+            if previous.id == policy.id && previous.mode != policy.mode {
+                return Err(CacheError::ConflictingId);
+            }
+            // A zero lifetime also removes a live policy on same-id revalidation.
+            if previous.id != policy.id || !cacheable {
                 if self.retired.len() >= MAX_RETIRED_IDS {
                     return Err(CacheError::Capacity);
                 }
+                let retired = (previous.id.clone(), previous.expires_at);
                 self.retired
-                    .push((previous.id.clone(), previous.expires_at));
+                    .try_reserve(1)
+                    .map_err(|_| CacheError::Capacity)?;
+                self.retired.push(retired);
             }
         }
-        self.current = (now < policy.expires_at).then(|| policy.clone());
+        self.current = cacheable.then(|| policy.clone());
         Ok(())
     }
 }
@@ -360,6 +364,18 @@ mod tests {
     }
 
     #[test]
+    fn zero_age_revalidation_retires_the_id_until_its_original_deadline() {
+        let mut cache = PolicyCache::default();
+        fetch(&mut cache, "A", Enforce, 10, 0).unwrap();
+        fetch(&mut cache, "A", Enforce, 0, 2).unwrap();
+        assert_eq!(cache.lookup(DOMAIN, 2), Err(RefreshRequired));
+        for mode in [Enforce, Testing] {
+            assert_eq!(fetch(&mut cache, "A", mode, 10, 9), Err(ConflictingId));
+        }
+        fetch(&mut cache, "A", Testing, 10, 10).unwrap();
+    }
+
+    #[test]
     fn delayed_downgrade_cannot_win_even_in_the_same_second() {
         for mode in [Testing, Mode::None] {
             let mut cache = PolicyCache::default();
@@ -498,6 +514,8 @@ mod tests {
             fetch(&mut cache, &n.to_string(), Enforce, 10, 0).unwrap();
         }
         assert_eq!(fetch(&mut cache, "new", Testing, 10, 1), Err(Capacity));
+        let current = MAX_RETIRED_IDS.to_string();
+        assert_eq!(fetch(&mut cache, &current, Enforce, 0, 1), Err(Capacity));
         assert_eq!(fetch(&mut cache, "0", Testing, 10, 1), Err(ConflictingId));
         assert_eq!(cache.lookup(DOMAIN, 1).unwrap().mode, Enforce);
         fetch(&mut cache, "new", Testing, 10, 10).unwrap();

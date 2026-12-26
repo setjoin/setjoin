@@ -54,8 +54,14 @@ impl<'a> AnrQueryPlan<'a> {
         if query.len() > MAX_QUERY_BYTES {
             return Err(PlanError::QueryTooLong);
         }
-        if query.contains(char::is_control) || query.contains(['*', '?', '(', ')', '\\', '%', '_'])
-        {
+        if query.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '*' | '?' | '(' | ')' | '\\' | '%' | '_' | '\u{061c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}'
+                )
+        }) {
             return Err(PlanError::InvalidPrefix);
         }
         let prefix = query.trim();
@@ -213,6 +219,22 @@ mod tests {
             Some(PlanError::QueryTooLong)
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_separators_and_direction_controls_before_trimming() {
+        for c in ['\u{061c}', '\u{200e}', '\u{200f}', '\u{feff}']
+            .into_iter()
+            .chain('\u{2028}'..='\u{202e}')
+            .chain('\u{2066}'..='\u{206f}')
+        {
+            for query in [format!("al{c}i"), format!("ali{c}")] {
+                assert_eq!(
+                    AnrQueryPlan::new(VIEWER, &query, &["cn"], 0).err(),
+                    Some(PlanError::InvalidPrefix)
+                );
+            }
+        }
     }
 
     #[test]

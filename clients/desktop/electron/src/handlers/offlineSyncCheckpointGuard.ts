@@ -139,7 +139,7 @@ export function createOfflineSyncCheckpointGuard(options: { enabled?: boolean } 
 				!cursor.length ||
 				cursor.length > MAX_CURSOR_BYTES ||
 				cursor.trim() !== cursor ||
-				/[\p{Cc}\p{Cf}\p{Cs}]/u.test(cursor)
+				/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029]/u.test(cursor)
 			) {
 				return null;
 			}
