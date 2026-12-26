@@ -289,6 +289,12 @@ impl Workbook {
         let mut tag = crate::xml::set_attr(start, "date1904", if enabled { "1" } else { "0" });
         tag.push_str(&raw[start.len()..]);
         self.meta.workbook_pr = Some(tag);
+        if self.meta.date_1904 != enabled {
+            // Coupon schedules depend on the calendar behind the raw serials.
+            self.calc.dirty_all = true;
+            self.drop_caches_on_save = true;
+            self.full_calc_on_load = true;
+        }
         self.meta.date_1904 = enabled;
         self.invalidate_pivots();
         Ok(())

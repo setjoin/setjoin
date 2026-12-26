@@ -1,9 +1,9 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X21)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
-workspace; that ADR is a read-only reference and is not part of this baseline):
-it owns workbook structure, worksheet identity and reference rewriting,
+spreadsheet work under ARCH-043, accepted in the root workspace. That ADR
+is a read-only reference outside this baseline. The crate owns workbook
+structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
 authentication, database, migration, network or runtime-switch dependencies and
 is **not wired into any binary, route or flag**. Its only authority is its
@@ -379,9 +379,9 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. The evaluator also supports the
+[X21 securities functions](#x21-securities-functions-1095). Unknown functions
+evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -505,7 +505,8 @@ real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
 ignores quoted/escaped literals and colour/condition/locale brackets; see
 `format.rs`. The reader preserves `workbookPr@date1904` and raw serials.
 Use `Workbook::serial_day` for a workbook-aware date. `set_date_1904` changes
-interpretation without converting the numbers. C08 calendar formatting and
+interpretation without converting the numbers. An epoch change invalidates
+formula caches and requests full recalculation. C08 calendar formatting and
 text-date validation have no 1904 parity claim.
 
 Existing styles are never rewritten. If no new style is requested,
@@ -598,6 +599,75 @@ destinations. Failure-path tests also cover forged ZIP uncompressed-size
 headers, explicit DTD/XXE rejection, reversed-column merge refs, attributed
 empty-row round trips and overlong rewritten formulas/defined names.
 
+## X21 securities functions (#1095)
+
+`src/eval/bonds.rs` accepts scalar arguments through the existing evaluator.
+Numeric dates and date cells use the workbook's epoch. Dates, frequency and
+basis truncate toward zero. Negative serials, non-calendar dates (including
+1900 serial 60), out-of-range schedule dates, settlement on or after maturity,
+invalid domains and nonfinite results return `#NUM!`. Wrong arity and failed
+numeric coercion return `#VALUE!`. Existing formula errors propagate.
+
+`src/eval/bonds/calendar.rs` anchors `COUPPCD`, `COUPNCD`, `COUPNUM`,
+`COUPDAYBS`, `COUPDAYSNC` and `COUPDAYS` at maturity. Frequency 1, 2 or 4
+gives steps of 12, 6 or 3 months. A month-end anchor always selects month
+end. Other anchors clip the original day only in months that require it.
+The previous coupon includes settlement itself. The next coupon and the
+count of remaining payments exclude settlement.
+
+| Basis | Day count | Days per coupon period |
+| --- | --- | --- |
+| 0 (default) | US 30/360. Change a starting 31 or last day of February to 30. Change an ending 31 to 30 if the adjusted start is 30. Change the end to 30 when both dates end February. | 360 / frequency |
+| 1 | Actual/actual | Actual serial difference between adjacent coupons |
+| 2 | Actual/360 | 360 / frequency |
+| 3 | Actual/365 | 365 / frequency |
+| 4 | European 30/360. Cap both days at 30. | 360 / frequency |
+
+For bases 0 and 4 the day count is 30 times the month difference plus the
+adjusted day difference. Days to next coupon equal period length less
+accrued days. Actual bases count both sides by serial difference, so bases
+2 and 3 can differ from the nominal period length when added. For annual
+fractions without a coupon schedule, basis 1 uses the calendar year's length
+within one year, 366 for a cross-year interval of at most a year containing
+February 29 (365 otherwise), and the mean length of all calendar years
+touched for longer terms. Other bases use 360 except basis 3, which uses 365.
+
+- `PRICE` and `YIELD` use clean prices per 100 face value, compound coupon
+  discounting and simple interest for a single remaining payment. `DURATION`
+  weights payment times in years by present value. `MDURATION` divides that
+  result by `1 + yield / frequency`.
+- `ODDFPRICE` and `ODDFYIELD` require issue before settlement and a first
+  coupon after settlement on the maturity schedule, strictly before maturity.
+  `ODDLPRICE` and `ODDLYIELD` anchor at the last interest date before
+  settlement and discount one final payment using simple interest. Odd
+  intervals count full quasi-coupons as one each and divide partial day
+  counts by the respective period lengths.
+- `src/eval/bonds/valuation.rs` inverts all three price functions on
+  nonnegative yields. A zero-yield price bounds the target. At most 64
+  upper-bound probes starting at 1 and doubling bracket the root, followed
+  by at most 100 bisections. An exact price match ends the search. Otherwise
+  the best candidate must reprice within `1e-13 * target`. Unbracketed or
+  unconverged solves return `#NUM!`. Iterations and duration payments charge
+  the evaluator's work budget.
+- `PRICEDISC`, `YIELDDISC`, `DISC`, `INTRATE`, `RECEIVED` and `ACCRINTM`
+  use annual fractions. `PRICEMAT` and `YIELDMAT` use the settlement-to-maturity
+  year denominator for all three intervals. `ACCRINT` anchors at first
+  interest and accrues from issue unless the method is false and settlement
+  follows first interest, in which case accrual starts at first interest.
+  Both accrued-interest functions default omitted par to 1,000.
+- `TBILLPRICE` and `TBILLYIELD` use actual days over 360, with maturity
+  through the first calendar anniversary. `TBILLEQ` annualizes on 365 days
+  through day 182. Longer terms use the positive semiannual equivalent root
+  on 365 days (366 for a 366-day bill).
+
+Run `cargo test -p setjoin-spreadsheet --test x21_bonds` from `server/`.
+The tests check repricing at the solver tolerance, other numeric examples
+within `1e-10 * max(1, abs(expected))`, and exact error and workbook
+snapshots. They compare clean and poisoned XLSX caches, A1 edits, incremental
+and full recalculation, and save/reopen for all 26 functions. **Native
+Windows Excel LTSC 2024 parity remains pending**, including month ends,
+odd coupons, day-count boundaries, errors and the cache handoff.
+
 ## Verification
 
 Fixtures and generators live in `tests/fixtures/` (see its README for
@@ -620,9 +690,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The individual feature sections describe additional integration
+suites, including `tests/x21_bonds.rs`. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
