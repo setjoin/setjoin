@@ -21,8 +21,10 @@ compositing model (`src/transition_render.rs`), the D07 (#1142) pattern
 catalog and mask compositor, the D08 (#1143) spatial transition
 catalog, preflight and CPU compositor, the D09 (#1144)
 [complex transitions and gap inventory](#complex-transitions-and-gap-inventory-1144),
-the D12 (#1106) object animation editor and virtual clock, and the D13 (#1107)
-[embedded media inspector and player](#embedded-media-1107) are implemented and tested
+the D12 (#1106) object animation editor and virtual clock, the D13 (#1107)
+[embedded media inspector and player](#embedded-media-1107), the D16 (#1146)
+[synthetic review model](#local-review-and-version-comparison-1146), and the D17 (#1147)
+[offline courseware export module](#offline-courseware-1147-d17) are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -275,6 +277,38 @@ read-only in the PPTX slice and are supplied by the caller.
   only, never presenter view on that display); attaching or detaching the
   second display blanks the old and new destinations in order before
   rebinding.
+
+## Zoom and nonlinear navigation (#1105)
+
+`src/zoom/` implements D11 in memory. **Zoom navigation is excluded from
+the slide-transition catalog.** A host supplies `SummaryZoom` tiles and
+`ZoomLink` settings, one `ZoomNavigator` per show and the current
+`PresentationSnapshot::sections` alongside its `SlideshowController`.
+Summary and slide links use `SlideId`. Section links use the exact
+`p14:section/@id` and follow visible members in current display order.
+Anonymous sections keep their place in the partition without becoming
+link targets. A summary projection preserves authored tile order and
+reports a typed error in place of each broken destination. Selection
+resolves the identity again against the live deck.
+
+- With `return_to_zoom`, Next returns after the destination slide or the
+  final visible member of a section. Back pops one level and exits fullscreen
+  at the root. Left/PageUp act as Back inside Zoom. Escape exits the show
+  and restores focus. A successful one-way jump or Home/End clears the
+  stack. A self-jump leaves it unchanged.
+- Missing or hidden destinations and return slides, ambiguous identities,
+  inconsistent partitions and stale current slides fail without changing
+  the slide or stack. Limits are 32 return levels, 1,000 each of slides,
+  sections and summary tiles, and 256 bytes per section ID.
+- Projections and return frames contain identities and diagnostics only.
+  The existing controller routes output. Only `audience_frames` go to
+  audience displays. Speaker notes stay in the private presenter path.
+
+`tests/zoom_d11.rs` covers synthetic keyboard and explicit navigation,
+reordering, broken links, limits and display isolation. Route Next through
+`advance` or `handle_key`. The controller's independent timer and manual-click
+paths do not process Zoom returns. PPTX Zoom persistence, visual rendering,
+host wiring and native PowerPoint LTSC 2024 comparison remain unverified.
 
 ## Slide transitions, sound, timing and unknown preservation (#1104)
 
@@ -637,6 +671,106 @@ animations and shape triggers remain in the unchanged original package.
 Media authoring, arbitrary animation command sequences, device decoding,
 native PowerPoint timing and host integration remain unverified.
 
+## Local review and version comparison (#1146)
+
+`review::DeckVersion` holds a synthetic revision of ordered slides, text shapes
+and comment threads. `export` and `reopen` use the crate's versioned SJR1
+in-memory snapshot format. Native PPTX comment parts still trigger the
+read-only package gate. Saving a PPTX has no collaboration dependency.
+
+- The host supplies a trusted `Member` on each call and manages revision
+  numbering across branches. Owner and Editor can create decks, edit shape
+  text, start, edit, reply to and resolve threads, and select copies. ReadOnly
+  can read, reopen, export and compare. Removed cannot write and can only
+  access revisions strictly below `revoked_at_revision`. Comparison checks
+  both inputs before inspecting slide or thread content. Reopen requires a
+  separate trusted revision and rejects a mismatched header. Snapshots carry
+  no access grants. The host must authenticate membership and protect stored
+  bytes and revision metadata against substitution.
+- Successful edits increment the revision once. Invalid edits and revision
+  overflow leave it unchanged. Slides and threads have unique nonzero IDs.
+  Anchors use stable `SlideId`, optional slide-scoped `ObjectId` (at least 2)
+  and optional x/y coordinates from 0 to 10,000 in slide-relative basis points.
+  Each reply references an earlier message by index, with the root at zero.
+  Author, last editor and resolver use actor IDs and YYYY-MM-DD dates.
+- Limits are 1–128 slides, 32 shapes per slide, 128 threads per deck, 32
+  replies per thread, depth 8 below the root, 2,048 UTF-8 bytes per shape
+  or message, 128 bytes per actor and 32 MiB per input snapshot. Reopen
+  enforces these bounds, parent order, valid anchors and exact consumption.
+- `compare_versions` reports slide and thread changes by ID, display index
+  shifts and shape text before and after. `select_copy` takes either whole
+  source or an ordered list of slide/source pairs. Each picked slide carries
+  its source threads. Missing slides, duplicate slide IDs and thread ID
+  collisions fail the selection. The independent copy has revision
+  `max(A, B) + 1`. Its receipt records the selection, reviewer, date, revision
+  and SHA-256 digests of both source snapshots and the result. Hashes cover
+  the exported revision numbers as well as content.
+
+`tests/d16_review.rs` checks synthetic sequential edits, refusal boundaries,
+copy provenance and unchanged inputs. `src/proptest_test.rs` checks canonical
+re-export after byte mutations. Native PowerPoint LTSC 2024 and isolated live
+collaboration service parity, concurrent editing and real revocation across
+clients remain **pending / 未验**.
+
+## Offline courseware (#1147, D17)
+
+`courseware::Courseware::new(original_bytes, &deck)` borrows the original
+package and its caller-supplied `SlideshowDeck` projection. Use
+`SlideshowDeck::from_snapshot` and supply any presenter notes separately.
+The caller owns the correspondence between the projection and package.
+The PPTX admission rules for embedded media and notes parts are unchanged.
+`tests/media_d13.rs` verifies that attaching narration to a slide with embedded
+audio leaves the original clip intact and the PPTX read-only.
+
+- The host owns device permission, capture and storage. Both
+  `start_recording` and `attach_recording` require an explicit
+  `RecordingPermission::Granted`. Missing, denied and revoked decisions return
+  `RecordingError::Refused` before any change. Only one visible slide can have
+  an active session. A failed replacement preserves both session and old take.
+  Cancel explicitly to discard the session. Successful attachment stores
+  audio SHA-256, length and caller-supplied duration. No audio is retained or
+  decoded. Offline export needs no device access and refuses active sessions.
+- Supply one `Rehearsal` per visible slide, keyed by stable ID. Deck order
+  determines the cumulative timeline. Cues use slide-local milliseconds.
+  `CaptionFormat` reads UTF-8 WebVTT and sequential SRT with optional BOM,
+  LF or CRLF, and writes canonical LF. WebVTT accepts short timestamps and
+  discards cue identifiers. The subset has plain text and no cue settings,
+  style, region or comment blocks. WebVTT escapes `&`, `<` and `>` on format,
+  decodes W3C WebVTT named references (`&amp;`, `&lt;`, `&gt;`, `&lrm;`,
+  `&rlm;`, `&nbsp;`) on parse, and rejects unescaped `<`, `>` or invalid `&`
+  sequences. Empty, reversed, overlapping and unordered
+  cues fail. Adjacent cues are valid. Export checks language tag syntax,
+  cue end against audio or rehearsal duration, and a maximum of 20 Unicode
+  scalar values per second excluding LF. Narration requires closed captions.
+  Additional subtitle tracks can carry translations.
+- `export` returns a complete `ExportBundle` or only structured `ExportChecks`.
+  Narration, captions, rehearsal, video manifest, handouts and PDF each report
+  readiness with counts, failure with a typed issue, or an unrun check.
+  The plan includes the original SHA-256. The UTF-8 storyboard lists scene
+  start and duration, audio references, and byte-length-prefixed page and cue
+  text. Handouts include rehearsal times and transcripts. The PDF bundle
+  contains UTF-8 page sources, transcripts and an ordered manifest with
+  slide IDs, byte lengths and SHA-256 digests. Rendering PDF files or encoding
+  playable video requires a downstream implementation.
+- `ExportOptions::include_speaker_notes` defaults to false. Hidden slides
+  are always excluded. Before release, literal scans check each excluded
+  nonblank trimmed note line against the source hash, generated manifests,
+  handouts and every PDF page. A collision, even in public content or generated
+  metadata, fails closed. No original package bytes enter an artifact.
+- Limits are 32 MiB source, 256 slides, one hour per slide and 24 hours total.
+  Each recording is at most 32 MiB. Referenced audio requires an explicit
+  aggregate byte budget capped at 256 MiB. Allow up to eight tracks per slide,
+  1,024 cues per track, 8,192 cues total, 4 KiB per cue and 256 KiB per caption
+  file. Slide text and notes share 1 MiB and 8,192 line entries. Cue text has
+  a separate 1 MiB budget. Each artifact is limited to 2 MiB. The scan budget
+  is 512 MiB summed over `output.len() * excluded.len()` across outputs.
+
+`tests/d17_courseware.rs` exercises synthetic permissions, timings, captions,
+output contents, redaction and atomic failures. `src/proptest_test.rs` checks
+caption round trips and original package preservation on synthetic PPTX
+exports. Native PowerPoint LTSC 2024 parity, capture hardware, online
+captioning, rendered PDF comparison and video playback remain **unverified**.
+
 ## Verification
 
 ```powershell
@@ -817,11 +951,11 @@ structural validity; it does not qualify native PowerPoint.
   integration or PowerPoint LTSC 2024 hardware evidence exists. **未验 /
   UNVERIFIED** (no authorization in this slice).
 - Real user files, legacy `.ppt`, encrypted-protected packages, macro-enabled
-  documents, notes/comments, embedded objects, charts, pictures, tables,
+  documents, native PPTX notes/comments, embedded objects, charts, pictures, tables,
   groups, SmartArt, non-text placeholders, full layout/master/theme authoring,
   selecting a layout other than the first slide's for a new slide, date/footer/
-  slide-number field insertion, slide deletion, slide size changes, conflict
-  copies or Drive versioning.
+  slide-number field insertion, slide deletion, slide size changes, PPTX
+  conflict copies or Drive versioning.
 - Text edits still refuse paragraphs with line breaks or fields; mixed runs are
   edited one text per existing plain run, not by adding/removing runs or
   changing run formatting. `add_slide` materialization is derived only from the

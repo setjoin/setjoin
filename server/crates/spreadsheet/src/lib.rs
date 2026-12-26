@@ -43,14 +43,20 @@
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!
-//! VBA/macros, external links, drawings outside the [chart profile](charts), pictures/OLE/controls,
-//! comments, worksheet-level autofilters outside tables,
+//! VBA/macros, external links, pictures/OLE/controls, drawings and comments
+//! outside the [chart](charts) and [annotation](collab) profiles, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system. Linked pivots refresh with charts.
 //! See [`pivot`] for the public model.
 //! Lookup and reference formulas use the in-memory workbook only. Hyperlinks
 //! return display values and GETPIVOTDATA requires a current pivot snapshot.
+//! [`power_query`] previews and refreshes approved in-memory snapshots
+//! independently of XLSX loading and formula calculation.
+//! [`data_model`] evaluates explicit in-memory relational reports and
+//! provides read-only refusal receipts for unsupported model sources.
+//! [`exchange`] inspects immutable sources and verifies lossless copies.
+//! [`whatif`] provides in-memory scenarios, data tables and bounded solving.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -92,10 +98,13 @@
 mod address;
 mod calc_mode;
 pub mod charts;
+pub mod collab;
 mod conditional_format;
+pub mod data_model;
 mod date;
 mod error;
 mod eval;
+pub mod exchange;
 mod format;
 mod formula;
 mod functions_x02;
@@ -105,16 +114,21 @@ mod functions_x11;
 mod grid;
 mod limits;
 mod model;
+pub mod monthly_report;
 mod names;
 pub mod pivot;
+pub mod power_query;
 pub mod print_pdf;
 mod recalc;
+mod receipt;
 mod spill;
 mod styles;
+mod sum;
 mod table;
 mod undo;
 mod validation;
 mod value;
+pub mod whatif;
 mod xlsx;
 mod xml;
 

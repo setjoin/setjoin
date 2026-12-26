@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
 	import { Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { applySenderControl, readSenderControl, type SenderControlAction, type SenderControlState, type SenderControlTarget } from '$lib/mail/senderControl';
@@ -13,23 +14,33 @@
 	let error = $state('');
 	let lastOperation = $state<string | null>(null);
 
+	const lifetime = new AbortController();
+	const signal = AbortSignal.any([mailLoginSignal(), lifetime.signal]);
+	onDestroy(() => lifetime.abort());
+
 	onMount(async () => {
-		try { control = await readSenderControl(target); }
-		catch { error = t('inbox.sender_control.error'); }
-		finally { loading = false; }
+		try {
+			const result = await readSenderControl(target, signal);
+			if (!signal.aborted) control = result;
+		} catch {
+			if (!signal.aborted) error = t('inbox.sender_control.error');
+		} finally {
+			if (!signal.aborted) loading = false;
+		}
 	});
 
 	async function apply(action: SenderControlAction) {
-		if (!control || pending) return;
+		if (signal.aborted || !control || pending) return;
 		pending = action; error = '';
 		try {
 			const next = await applySenderControl(target, action, control.generation, action === 'undo' ? lastOperation ?? undefined : undefined);
+			if (signal.aborted) return;
 			if (action !== 'undo') lastOperation = next.operationId ?? null;
 			else lastOperation = null;
 			control = next;
 			onChanged?.();
-		} catch { error = t('inbox.sender_control.error'); }
-		finally { pending = null; }
+		} catch { if (!signal.aborted) error = t('inbox.sender_control.error'); }
+		finally { if (!signal.aborted) pending = null; }
 	}
 
 	function toggleVip() { void apply(control?.vip ? 'not_vip' : 'vip'); }

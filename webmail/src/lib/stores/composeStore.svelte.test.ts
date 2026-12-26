@@ -409,7 +409,7 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		expect(c.groupSuggestions).toHaveLength(1);
 		c.onGalInput('cc', 'alice');
 		await vi.advanceTimersByTimeAsync(200);
-		expect(galSearch).toHaveBeenCalledWith('alice', 10);
+		expect(galSearch).toHaveBeenCalledWith('alice', 10, expect.any(AbortSignal));
 		expect(c.galResults).toHaveLength(1);
 		expect(c.galError).toBe(false);
 
@@ -484,7 +484,7 @@ describe('ComposeStore GAL recipient logic (slice 4)', () => {
 		c.galQuery = 'other';
 		const event = { stopPropagation: vi.fn() } as unknown as Event;
 		c.forgetSuggestion('reply@x.test', event);
-		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test');
+		expect(removeRecipient).toHaveBeenCalledWith('reply@x.test', null);
 		expect(event.stopPropagation).toHaveBeenCalled();
 		expect(c.galShow).toBe(true);
 	});
@@ -653,9 +653,9 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		c.onGalInput('to', 'alex');
 		await vi.advanceTimersByTimeAsync(200);
 
-		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10);
-		expect(contactGet).toHaveBeenCalledWith(['c1']);
-		expect(galSearch).toHaveBeenCalledWith('alex', 10);
+		expect(contactQuery).toHaveBeenCalledWith({ text: 'alex' }, null, 0, 10, expect.any(AbortSignal));
+		expect(contactGet).toHaveBeenCalledWith(['c1'], undefined, expect.any(AbortSignal));
+		expect(galSearch).toHaveBeenCalledWith('alex', 10, expect.any(AbortSignal));
 
 		expect(c.groupSuggestions).toHaveLength(1);
 		expect(c.personalResults).toHaveLength(1);
@@ -901,7 +901,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		c.to = 'other-org-user@sister-corp.test';
 
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined);
+		expect(recordSend).toHaveBeenCalledWith('other-org-user@sister-corp.test', undefined, undefined, null);
 	});
 
 	it('retains observed secondary org domains across replacement searches until resetOwnedState', async () => {
@@ -988,8 +988,8 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 		vi.useRealTimers();
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory');
-		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined);
+		expect(recordSend).toHaveBeenCalledWith('alex@corp.test', 'Alex Dir', 'directory', null);
+		expect(recordSend).toHaveBeenCalledWith('unsourced@sister-corp.test', 'Unsourced', undefined, null);
 	});
 
 	it('filters local GAL cards from #localOrgDomains, dedupes cache only by primary email, honors card.visibility, and cancels pending GAL on pick', async () => {
@@ -1068,7 +1068,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 
 		vi.useRealTimers();
 		await c.createAndSubmit(null, 'me@corp.test', 'now', 30);
-		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory');
+		expect(recordSend).toHaveBeenCalledWith('alias@corp.test', 'Alex Alias', 'directory', null);
 	});
 });
 

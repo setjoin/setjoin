@@ -1,4 +1,5 @@
 import { composeStore, MAX_COMPOSE_SESSIONS, type ComposeLiveSnapshot } from '$lib/stores/compose';
+import { isAdvisoryLabel, type SensitivityChoice } from '$lib/mail/sensitivity';
 
 export const DRAFT_RECOVERY_STORAGE_KEY = 'sj-401-draft-recovery';
 export const DRAFT_RECOVERY_VERSION = 1 as const;
@@ -15,7 +16,7 @@ export interface RecoveredDraft {
 	subject?: string;
 	body?: string;
 	priority?: 'high' | 'normal' | 'low';
-	sensitivity?: 'normal' | 'personal' | 'private' | 'confidential';
+	sensitivity?: SensitivityChoice;
 	categories?: string[];
 	scheduledAt?: string;
 	readReceipt?: boolean;
@@ -151,12 +152,7 @@ function sanitizeStoredDraft(raw: unknown): RecoveredDraft | null {
 	if (item.priority === 'high' || item.priority === 'normal' || item.priority === 'low') {
 		draft.priority = item.priority;
 	}
-	if (
-		item.sensitivity === 'normal' ||
-		item.sensitivity === 'personal' ||
-		item.sensitivity === 'private' ||
-		item.sensitivity === 'confidential'
-	) {
+	if (isAdvisoryLabel(item.sensitivity) || item.sensitivity === 'restricted') {
 		draft.sensitivity = item.sensitivity;
 	}
 	if (Array.isArray(item.categories)) {

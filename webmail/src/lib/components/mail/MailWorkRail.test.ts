@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render } from '@testing-library/svelte/svelte5';
 import MailWorkRail from './MailWorkRail.svelte';
+import { endMailLogin } from '$lib/offline/personalSession';
 import { user } from '$lib/stores/auth';
 
 const mocks = vi.hoisted(() => ({
@@ -52,6 +53,23 @@ beforeEach(() => {
 });
 
 describe('MailWorkRail', () => {
+	it('stops the read chain before comments and policy after the login changes', async () => {
+		const late = Promise.withResolvers<{ list: never[] }>();
+		mocks.get.mockReturnValueOnce(late.promise);
+		render(MailWorkRail, {
+			accountId: '99', threadId: 'thread-1', canCollaborate: true,
+			commentsEnabled: true, analyticsEnabled: true, notificationsEnabled: true, onClose: vi.fn()
+		});
+		expect(mocks.get).toHaveBeenCalledOnce();
+		endMailLogin();
+		late.resolve({ list: [] });
+		await late.promise;
+		expect(mocks.commentGet).not.toHaveBeenCalled();
+		expect(mocks.prefsGet).not.toHaveBeenCalled();
+		expect(mocks.metricsGet).not.toHaveBeenCalled();
+		expect(mocks.policyGet).not.toHaveBeenCalled();
+	});
+
 	it('claims an unassigned thread only after an explicit click', async () => {
 		const { getByText } = render(MailWorkRail, {
 			accountId: '99', threadId: 'thread-1', canCollaborate: true,
