@@ -1565,6 +1565,20 @@ Attachments stay off. The model has no live wiring or authorization role.
 Server enforcement, UI integration, second-device revocation checks and an
 approved isolated Teams comparison remain unverified.
 
+#### Internal direct and group messages (G07, #1167)
+
+`src/lib/collab/directGroupChat.ts` is a pure Stage 0 model for synthetic inputs only.
+Chat stays default OFF. No route, transport, persistent queue or federation is connected.
+Review binds names to internal IDs and membership versions. Offline callers retain the
+command and retry with a fresh snapshot. Exact retries return the original receipt with
+no new recipients. Only the author can edit or withdraw at the expected revision.
+New and returning members cannot read earlier messages. Withdrawal or lost access hides
+the link target and summary and halts the modeled subscription.
+
+Live server authorization, durable idempotency, UI and second-device reconnect and
+revocation checks remain pending. Teams and Skype for Business each require separate
+approved isolated comparisons. Neither has been measured.
+
 ---
 
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
