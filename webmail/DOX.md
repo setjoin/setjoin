@@ -1601,6 +1601,22 @@ gateway.
 
 ---
 
+### Cross-app applicability evidence (J04, #1013)
+
+The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
+rows by app, feature, platform, version and workflow. Business outcome, file round
+trip, legacy client compatibility, permissions and history each need a current,
+approved live result for full availability. A version, build hash, configuration
+digest, policy, role or key revision change invalidates prior evidence. Withdrawal
+and expiry (including exception expiry) also make it stale. Active exceptions
+remain restricted. Missing, ambiguous or synthetic evidence cannot establish a pass.
+
+Only authorized viewers receive rows with reason codes, expected and actual outcomes
+and evidence IDs. Raw materials stay out of the projection. The
+[fixtures](src/lib/admin/applicabilityEvidence.test.ts) are synthetic. Server-side
+authorization and evidence validation, admin UI integration and live device checks
+remain pending. No rollout or product acceptance is implied.
+
 ### Exchange replacement assessment
 
 A new discovery session retires open mailbox dialogs and assessment
