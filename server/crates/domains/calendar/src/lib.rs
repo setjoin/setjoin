@@ -27,6 +27,7 @@ pub mod reminder_planner;
 pub mod resource_auto_accept;
 pub mod resource_booking_itip;
 pub mod room_policy;
+pub mod rsvp_authority_guard;
 pub mod scheduling_engine;
 pub mod sql;
 pub mod task_dependency_dag;
