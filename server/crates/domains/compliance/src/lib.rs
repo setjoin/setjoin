@@ -6,6 +6,7 @@ pub mod chat_export;
 pub mod content;
 pub mod export;
 pub mod kql;
+pub mod mailbox_audit_query;
 pub mod retention;
 pub mod search;
 pub mod sql;
