@@ -29,6 +29,7 @@ pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;
 pub mod exchange_smime_facade;
 pub mod http;
+pub mod mta_sts_enforcement_guard;
 pub mod mtasts_cache_guard;
 pub mod phish_url_rewrite_guard;
 pub mod quarantine;
