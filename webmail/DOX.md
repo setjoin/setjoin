@@ -1002,6 +1002,27 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Office.js add-in inspection and revocation (#1124)
+
+[`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
+`office-js` manifest for Word, Excel, PowerPoint or Outlook. The trusted shell
+supplies the active host and exact build plus a matrix of verified capabilities.
+Unknown builds stay blocked. Requirement set versions are numeric minima.
+Commands, task panes, permissions and lifecycle hooks must match declared IDs.
+A partial match reports each gap with an English, Chinese or German reason label
+and cannot open any entry. Inspection preserves the original HTTPS source and
+version. It neither loads code nor substitutes a local plugin.
+
+Keep the host controller in the trusted shell. Approval requires the current
+review object, tenant, account and exact permission grants. Bind entry cleanup
+and pending lifecycle work to their abort signals. Call `changeIdentity` on
+account or tenant changes and pass `null` on sign-out. These changes and
+uninstall retire the instance. Revocation and manifest replacement synchronously
+invalidate the session and require fresh approval, even for a version-only
+change. A rejected replacement leaves the instance closed. The gateway still
+enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
+use synthetic profiles and make no claim of live Office.js availability.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and

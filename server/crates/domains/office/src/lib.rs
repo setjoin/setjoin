@@ -4,6 +4,7 @@
 pub mod coauthor;
 pub mod desktop_handoff;
 pub mod docx_handoff;
+pub mod external_editor;
 pub mod offline;
 pub mod pptx_handoff;
 pub mod sql;
