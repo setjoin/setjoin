@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import type { AvailabilityInterval } from '$lib/types/jmap';
 import CalendarRoomConflictPanel, { type RoomConflicts } from './CalendarRoomConflictPanel.svelte';
+import source from './CalendarRoomConflictPanel.svelte?raw';
 
 function interval(start: string, end: string): AvailabilityInterval {
 	return { start: '2026-12-03T' + start + ':00Z', end: '2026-12-03T' + end + ':00Z' };
@@ -33,6 +34,23 @@ function setup(overrides: Partial<RoomConflicts> = {}) {
 afterEach(() => setLocale('en'));
 
 describe('CalendarRoomConflictPanel', () => {
+	it('pads wrapped actions and preserves conflict and status boundaries in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const button = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.room-conflict :global(button)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', paddingBlock: 'var(--space-1)', whiteSpace: 'normal'
+		});
+		const forced = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const rules = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		const style = (selector: string) => rules.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		expect(style('strong')?.border).toBe('1px solid buttonborder');
+		expect(style("[role='status']")?.border).toBe('1px solid buttonborder');
+		expect(style("[role='status']::before")?.border).toBe('1px solid canvastext');
+	});
+
 	it('isolates the room name, shows capacity and distinguishes all three kinds of overlap', () => {
 		setup({
 			roomName: '  \u202eCe\u0000d\u2067ar\u0085\u2028  ',
