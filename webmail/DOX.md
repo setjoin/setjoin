@@ -2973,6 +2973,28 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP release catalog (T02)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpProductCatalog.ts)
+and [tests](src/lib/erp/erpProductCatalog.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+A current company-scoped app administrator grant and a matching review receipt
+are required to inspect a synthetic release revision. One manifest supplies
+localized labels, paths, feature keys, grant types, namespaces, domain owners,
+versions, dependencies and contracts. Collisions, cycles, undeclared providers
+and version mismatches reject the entire projection.
+
+The receipt supplies a compatibility snapshot with seven ordered direct grants,
+eight ordered entry paths and explicit sources for derived approvals. The test
+IDs and sources are illustrative. Only selected direct sources contribute to
+approvals. Technical dependencies affect static installation order only, and
+bridges have no menu. All entry descriptions remain disabled.
+
+The model creates no member grants, activation commands, routes or jobs and
+performs no installation comparison. No live server, UI, database, Odoo or
+migration execution occurs. Historical compatibility and host verification
+remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
