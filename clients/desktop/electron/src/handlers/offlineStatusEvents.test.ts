@@ -95,6 +95,14 @@ describe("offline status IPC", () => {
 		expect(send).not.toHaveBeenCalled();
 	});
 
+	it("rejects non-callable senders without registering a listener", () => {
+		const events = createOfflineStatusEvents();
+		for (const invalid of [null, undefined, "send", 1, {}]) {
+			expect(() => events.subscribe(invalid as OfflineStatusSender)).toThrow(TypeError);
+		}
+		expect(events.emit(queued)).toBe(false);
+	});
+
 	it("caps subscriptions, releases slots independently and clears dedup on teardown", () => {
 		const events = createOfflineStatusEvents(() => 0);
 		const send = vi.fn<OfflineStatusSender>();
