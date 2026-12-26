@@ -189,6 +189,10 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 
 [`offline-core::conflict`](rust/offline-core/src/conflict.rs) compares base, local and remote snapshots by account, space and object ID. Pin both versions and persist `Pending` before exclusive copy creation. On recovery, check the copy ID and destination. Verify the copy and both heads at confirmation, then persist `Committed` before dispatching a conditional version append keyed by conflict ID. [Recovery tests](rust/offline-core/tests/f03_conflict.rs) exercise the pure model. Storage integration, server wiring and real two-Windows-device sync parity (F07 #1150) remain pending.
 
+##### F08 Drive on-demand downloads (#1151)
+
+[`offline-core::on_demand`](rust/offline-core/src/on_demand.rs) models account- and space-scoped placeholders in memory. A session stages downloads separately and verifies size and SHA-256 before promotion and on open. Restart drops staging. Pins survive offline until unpinned, revoked or expired. Known revocation or expiry blocks even existing handles. Freeing space preserves the cloud version and refuses dirty, busy or pinned copies. [Tests](rust/offline-core/tests/f08_on_demand.rs) cover recovery and isolation. Durable cache integration, server wiring and native OS placeholder/reparse parity remain pending.
+
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
 The local browser callback shows an English completion document on
