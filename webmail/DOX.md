@@ -1316,6 +1316,19 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Excel LTSC 2024 function catalog (C10, #995)
+
+`src/lib/office/ltsc2024FunctionCatalog.ts` is a pure, default-OFF Stage 0
+model with synthetic fixtures in `ltsc2024FunctionCatalog.test.ts`. It joins
+the alphabetical and category indexes by spelling, preserves aliases and
+index differences such as JIS, and excludes Microsoft 365-only and preview
+entries. Assign each discovery a work package. A version lock describes
+the supplied Windows build, language, region and redacted input, wizard
+and reopen observations. It compares supplied SHA-256 digests without
+fetching catalogs or opening workbooks. Sign-off stays pending. Live server
+and UI integration, device checks and authorized comparisons with isolated
+Excel originals remain pending.
+
 ### Collaborative file conflicts (F13, #1120)
 
 [`collabLockConflict.ts`](src/lib/drive/collabLockConflict.ts) is a pure
