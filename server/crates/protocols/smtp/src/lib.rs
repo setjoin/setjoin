@@ -24,6 +24,7 @@ pub mod smime_policy;
 pub mod srs_envelope_rewrite;
 pub mod submission;
 mod tls;
+pub mod tls_downgrade_ledger;
 pub mod tnef_summary;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use envelope::Envelope;
