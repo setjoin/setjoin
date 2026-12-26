@@ -9088,6 +9088,15 @@ const en: Record<string, string> = {
 
   // ── CommandBar & SplitButton primitives (#739) ──
   "commandBar.moreActions": "More actions",
+  "quickCommands.title": "Quick commands",
+  "quickCommands.edit": "Customize quick commands",
+  "quickCommands.pin": "Pin {name}",
+  "quickCommands.unpin": "Unpin {name}",
+  "quickCommands.up": "Move {name} up",
+  "quickCommands.down": "Move {name} down",
+  "quickCommands.empty": "No commands pinned",
+  "quickCommands.reset": "Restore default commands",
+  "quickCommands.unsaved": "Changes could not be saved on this device. They may be lost when you leave.",
   "splitButton.moreOptions": "More options",
   "mail.trash_review.action": "Move to Trash",
   "mail.trash_review.already_in_trash": "This message is already in Trash",

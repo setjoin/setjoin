@@ -4,6 +4,7 @@
 	import { onDestroy, type Snippet } from 'svelte';
 	import { IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
+	import QuickCommandBar from './QuickCommandBar.svelte';
 	import { t } from '$lib/i18n';
 	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
 
@@ -96,6 +97,7 @@
 			<span class="sj-topbar-command-label">{t('command_palette.trigger_label')}</span>
 			<kbd class="sj-topbar-command-kbd">{shortcutHint}</kbd>
 		</button>
+		<QuickCommandBar />
 	{/if}
 
 	{#if actions}
@@ -120,6 +122,9 @@
 	}
 
 	.sj-topbar-title {
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
 		font-size: var(--text-md);
 		font-weight: 600;
 		padding: 0 2px;
