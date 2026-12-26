@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svel
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setLocale } from '$lib/i18n';
+import panelSource from './PptxPresenterIsolationPanel.svelte?raw';
 import Panel, { type PptxPresenterIsolationReport } from './PptxPresenterIsolationPanel.svelte';
 
 const clear: PptxPresenterIsolationReport = {
@@ -16,6 +17,26 @@ afterEach(() => {
 });
 
 describe('PptxPresenterIsolationPanel', () => {
+	it('keeps wrapped actions padded and preserves focus and status dots in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const button = rules.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === '.pptx-isolation :global(button.sj-btn)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		const forced = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const styles = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		expect(styles.find(rule => rule.selectorText === 'dd::before')?.style.border)
+			.toBe('1px solid canvastext');
+		for (const selector of ['h2:focus-visible', '.pptx-isolation :global(button.sj-btn:focus-visible)']) {
+			const focus = styles.find(rule => rule.selectorText.split(', ').includes(selector));
+			expect(focus?.style).toMatchObject({ outline: '2px solid Highlight', boxShadow: 'none' });
+		}
+	});
+
 	it('reports all three protections for the audience view without offering projection controls', () => {
 		render(Panel, { report: clear });
 		expect(screen.getByRole('region', { name: 'Audience view privacy' })).toBeVisible();
@@ -125,7 +146,7 @@ describe('PptxPresenterIsolationPanel', () => {
 		await tick();
 		expect(screen.getByRole('region')).toHaveAttribute('lang', 'de');
 		expect(screen.getByRole('status')).toHaveTextContent('Beenden Sie die Freigabe');
-		expect(screen.getByText('Vortragsnotizen').nextElementSibling).toHaveTextContent('Nicht entfernt');
+		expect(screen.getByText('Sprechernotizen').nextElementSibling).toHaveTextContent('Nicht entfernt');
 		expect(button).toHaveAccessibleName('Tipps zur Freigabe anzeigen');
 		await rerender({ locale: 'zh' });
 		expect(screen.getByRole('region')).toHaveAttribute('lang', 'zh');

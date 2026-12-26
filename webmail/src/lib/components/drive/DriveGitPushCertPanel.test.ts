@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import panelSource from './DriveGitPushCertPanel.svelte?raw';
 import DriveGitPushCertPanel, { type DriveGitPushCertReceipt } from './DriveGitPushCertPanel.svelte';
 
 const receipt: DriveGitPushCertReceipt = {
@@ -16,6 +17,26 @@ const receipt: DriveGitPushCertReceipt = {
 afterEach(() => setLocale('en'));
 
 describe('DriveGitPushCertPanel', () => {
+	it('keeps wrapped actions padded and preserves focus and status dots in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const rules = Array.from(sheet.cssRules);
+		const button = rules.find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === 'header :global(.sj-btn)');
+		expect(button?.style).toMatchObject({
+			height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)'
+		});
+		const forced = rules.find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const styles = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		expect(styles.find(rule => rule.selectorText === 'strong::before')?.style.border)
+			.toBe('1px solid canvastext');
+		for (const selector of ['h2:focus', 'header :global(.sj-btn:focus-visible)']) {
+			const focus = styles.find(rule => rule.selectorText.split(', ').includes(selector));
+			expect(focus?.style).toMatchObject({ outline: 'var(--space-0-5) solid Highlight', boxShadow: 'none' });
+		}
+	});
+
 	it('shows only short certificate IDs, including when two pushes share a prefix', () => {
 		const other = {
 			...receipt,
@@ -84,6 +105,25 @@ describe('DriveGitPushCertPanel', () => {
 		expect(container.querySelector('img')).toBeNull();
 		expect(container.textContent).not.toMatch(/[\p{Bidi_Control}\p{Cc}]/u);
 		expect(screen.queryByText(/Allowed/)).toBeNull();
+	});
+
+	it.each([
+		'HEAD', '@', 'refs/heads/main', 'refs/tags/release', 'topic\u00a0name', 'topic\u3000name',
+		'main\u202f', 'topic\u0085name', 'topic\u2028name', 'topic\u2029name'
+	])('withdraws the entire page for a reserved or whitespace-containing branch %#', branch => {
+		render(DriveGitPushCertPanel, {
+			receipts: [receipt, { ...receipt, refName: 'refs/heads/' + branch }], onRefresh: vi.fn()
+		});
+		expect(screen.getByRole('status')).toHaveTextContent('Push certificate receipts are unavailable.');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it('keeps ordinary Unicode branch names with embedded @ and HEAD', () => {
+		const refName = 'refs/heads/版本/HEAD@team';
+		render(DriveGitPushCertPanel, { receipts: [{ ...receipt, refName }] });
+		expect(screen.getByRole('heading', { name: refName })).toBeVisible();
+		expect(screen.getByRole('listitem')).toHaveTextContent('Protected branch · Allowed');
 	});
 
 	it.each([
