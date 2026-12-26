@@ -18,6 +18,9 @@ fn error(literal: &str) -> CellValue {
 }
 
 fn check_value(formula: &str, actual: &CellValue, expected: &CellValue) {
+    if let (Number(a), Number(0.0)) = (actual, expected) {
+        assert!(!a.is_sign_negative(), "{formula}: expected +0, got {a}");
+    }
     let name = formula.split('(').next().unwrap();
     // Zero absolute tolerance preserves tiny nonzero values and exact zeros.
     if matches!(
@@ -54,10 +57,126 @@ fn arabic() {
     check("ARABIC(\"-IV\")", Number(-4.0));
     check("ARABIC(\"\")", Number(0.0));
     check("ARABIC(\"MMMCMXCIX\")", Number(3999.0));
-    for invalid in ["IIII", "MMMM", "A", "-", "M X", "123"] {
+    check("ARABIC(\"IIII\")", Number(4.0));
+    check("ARABIC(\"IIV\")", Number(3.0));
+    check("ARABIC(\"MMMM\")", Number(4000.0));
+    check("ARABIC(\"CMIC\")", Number(999.0));
+    check("ARABIC(\" -iiv \")", Number(-3.0));
+    for invalid in ["A", "-", "--I", "M X", "123"] {
         check(&format!("ARABIC(\"{invalid}\")"), error("#VALUE!"));
     }
     check("ARABIC(#N/A)", error("#N/A"));
+}
+
+#[test]
+fn arabic_counts_raw_input_before_trimming_or_removing_the_sign() {
+    check(
+        &format!("ARABIC(\"{}\")", "M".repeat(255)),
+        Number(255_000.0),
+    );
+    check(
+        &format!("ARABIC(\"-{}\")", "M".repeat(254)),
+        Number(-254_000.0),
+    );
+    check(&format!("ARABIC(\"{}I \")", " ".repeat(253)), Number(1.0));
+    for invalid in [
+        "M".repeat(256),
+        format!("-{}", "I".repeat(255)),
+        format!("{}I ", " ".repeat(254)),
+        " ".repeat(256),
+    ] {
+        check(&format!("ARABIC(\"{invalid}\")"), error("#VALUE!"));
+    }
+}
+
+#[test]
+fn numeral_conversions_trim_only_ascii_spaces() {
+    for space in ['\t', '\u{a0}'] {
+        check(&format!("ARABIC(\"{space}IV\")"), error("#VALUE!"));
+        check(&format!("ARABIC(\"IV{space}\")"), error("#VALUE!"));
+        check(&format!("DECIMAL(\"{space}FF\",16)"), error("#NUM!"));
+    }
+    check("DECIMAL(\"FF \",16)", error("#NUM!"));
+}
+
+#[test]
+fn intermediate_ratio_overflow_preserves_the_finite_input() {
+    for name in [
+        "CEILING.PRECISE",
+        "FLOOR.PRECISE",
+        "ISO.CEILING",
+        "CEILING.MATH",
+        "FLOOR.MATH",
+    ] {
+        check(&format!("{name}(1e308,0.5)"), Number(1e308));
+        check(&format!("{name}(-1e308,0.5)"), Number(-1e308));
+    }
+    check("FLOOR.PRECISE(1e300,1e-10)", Number(1e300));
+    check("CEILING.MATH(1e308,9e307)", error("#NUM!"));
+}
+
+#[test]
+fn adjacent_binary_values_keep_their_rounding_direction_and_remainder() {
+    for step in [0.5, 0.25, 0.125] {
+        check(
+            &format!("CEILING.PRECISE(1+2^-52,{step})"),
+            Number(1.0 + step),
+        );
+        check(
+            &format!("FLOOR.PRECISE(1-2^-53,{step})"),
+            Number(1.0 - step),
+        );
+        check(&format!("MOD(1+2^-52,{step})"), Number(f64::EPSILON));
+        check(
+            &format!("QUOTIENT(1-2^-53,{step})"),
+            Number(1.0 / step - 1.0),
+        );
+    }
+    check("CEILING.PRECISE(0.30000000000000004,0.1)", Number(0.4));
+    check("FLOOR.PRECISE(0.29999999999999993,0.1)", Number(0.2));
+}
+
+#[test]
+fn zero_results_have_a_positive_sign() {
+    for formula in [
+        "QUOTIENT(-1,3)",
+        "MOD(-6,3)",
+        "MOD(-9,3)",
+        "TRUNC(-0.5)",
+        "TRUNC(-0.05,1)",
+        "CEILING.MATH(-0.5)",
+        "CEILING.PRECISE(-0.5)",
+        "ISO.CEILING(-0.5)",
+        "FLOOR.MATH(-0.5,1,1)",
+        "PRODUCT(-1,0)",
+        "INT(-0.0)",
+        "SQRT(-0.0)",
+        "SQRTPI(-0.0)",
+        "POWER(-0.0,3)",
+    ] {
+        check(formula, Number(0.0));
+    }
+}
+
+#[test]
+fn invalid_arity_precedes_domain_errors_but_cannot_hide_cycles() {
+    for formula in [
+        "DECIMAL(\"X\",2,1)",
+        "ODD(9007199254740992,1)",
+        "LOG(0,1,2)",
+        "MOD(1,0,2)",
+        "QUOTIENT(1,0,2)",
+        "POWER(0,-1,2)",
+        "MOD(#N/A)",
+    ] {
+        check(formula, error("#VALUE!"));
+    }
+    let mut book = Workbook::new();
+    book.set_defined_name("Loop", "Loop").unwrap();
+    book.set_formula(0, a1("B1"), "IFERROR(MOD(1,0,Loop),42)")
+        .unwrap();
+    assert!(book.recalculate().unwrap().has_cycles());
+    assert_eq!(cached(&book, "B1"), &error("#VALUE!"));
 }
 
 #[test]

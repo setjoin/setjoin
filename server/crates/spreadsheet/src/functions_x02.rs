@@ -31,13 +31,24 @@ fn optional(args: &mut IntoIter<Value>, default: f64) -> Result<f64, String> {
 
 fn finite(value: f64) -> Result<Value, String> {
     if value.is_finite() {
-        Ok(Value::Number(value))
+        Ok(Value::Number(if value == 0.0 { 0.0 } else { value }))
     } else {
         Err(ERR_NUM.to_owned())
     }
 }
 
 fn calculate(name: &str, mut args: IntoIter<Value>) -> Result<Value, String> {
+    // eval.rs has already checked every argument for cycles. Check counts
+    // before operations that can return a domain error ahead of finite().
+    let valid_arity = match name {
+        "DECIMAL" | "MOD" | "QUOTIENT" | "POWER" => args.len() == 2,
+        "EVEN" | "ODD" => args.len() == 1,
+        "LOG" => (1..=2).contains(&args.len()),
+        _ => true,
+    };
+    if !valid_arity {
+        return Err(ERR_VALUE.to_owned());
+    }
     let result = match name {
         "ABS" => number(&mut args)?.abs(),
         "ARABIC" => arabic(&required(&mut args)?.coerce_text()?)?,
@@ -104,7 +115,7 @@ fn calculate(name: &str, mut args: IntoIter<Value>) -> Result<Value, String> {
             if !ratio.is_finite() {
                 return Err(ERR_NUM.to_owned());
             }
-            if decimal_multiple(divisor, ratio) {
+            if decimal_multiple(n, divisor, ratio) {
                 if name == "QUOTIENT" {
                     ratio.round()
                 } else {
@@ -177,13 +188,32 @@ fn product(args: Vec<Value>) -> Value {
     finite(if seen { product } else { 0.0 }).unwrap_or_else(Value::Error)
 }
 
-// A decimal multiple can divide to the adjacent binary float (e.g. 0.3/0.1).
-// Never discard real integer remainders or round away a half step at 2^52.
-fn decimal_multiple(step: f64, ratio: f64) -> bool {
-    step.fract() != 0.0
-        && ratio != 0.0
-        && ratio.abs() < 1e15
-        && (ratio - ratio.round()).abs() <= f64::EPSILON * ratio.abs()
+// Split the shortest round-trip decimal into coefficient * 10^exponent.
+fn decimal_parts(value: f64) -> Option<(u128, i32)> {
+    let text = format!("{:e}", value.abs());
+    let (mantissa, exponent) = text.split_once('e')?;
+    let digits = mantissa.replace('.', "");
+    let scale = exponent.parse::<i32>().ok()? - (digits.len() as i32 - 1);
+    Some((digits.parse().ok()?, scale))
+}
+
+// Division can miss a decimal multiple by one float (e.g. 0.3/0.1). Verify
+// the candidate by exact decimal multiplication so adjacent inputs stay distinct.
+fn decimal_multiple(n: f64, step: f64, ratio: f64) -> bool {
+    let candidate = ratio.abs().round();
+    if step.fract() == 0.0 || !(1.0..=9_007_199_254_740_992.0).contains(&candidate) {
+        return false;
+    }
+    let Some((coefficient, mut exponent)) = decimal_parts(step) else {
+        return false;
+    };
+    // At most 17 significant digits times a 53-bit integer fits in u128.
+    let mut product = coefficient * candidate as u128;
+    while product.is_multiple_of(10) {
+        product /= 10;
+        exponent += 1;
+    }
+    decimal_parts(n) == Some((product, exponent))
 }
 
 fn modulo(n: f64, divisor: f64) -> f64 {
@@ -200,7 +230,9 @@ fn multiple(n: f64, step: f64, up: bool) -> f64 {
         return 0.0;
     }
     let ratio = n / step;
-    if decimal_multiple(step, ratio) {
+    // When only the quotient overflows, the step is too small to change
+    // the represented input. A genuinely overflowing final product still fails.
+    if !ratio.is_finite() || decimal_multiple(n, step, ratio) {
         return n;
     }
     if ratio == 0.0 {
@@ -270,7 +302,7 @@ fn decimal(text: &str, radix: f64) -> Result<f64, String> {
         return Err(ERR_NUM.to_owned());
     }
     let mut value = 0.0;
-    for ch in text.trim_start().chars() {
+    for ch in text.trim_start_matches(' ').chars() {
         let digit = ch.to_digit(radix as u32).ok_or(ERR_NUM)?;
         value = value * radix + f64::from(digit);
     }
@@ -311,7 +343,10 @@ fn roman(mut n: i32, form: usize) -> String {
 }
 
 fn arabic(text: &str) -> Result<f64, String> {
-    let text = text.trim();
+    if text.encode_utf16().nth(255).is_some() {
+        return Err(ERR_VALUE.to_owned());
+    }
+    let text = text.trim_matches(' ');
     if text.is_empty() {
         return Ok(0.0);
     }
@@ -319,24 +354,19 @@ fn arabic(text: &str) -> Result<f64, String> {
         Some(rest) => (-1.0, rest),
         None => (1.0, text),
     };
-    // Longest classical numeral is MMMDCCCLXXXVIII.
-    if digits.is_empty() || digits.len() > 15 {
+    if digits.is_empty() {
         return Err(ERR_VALUE.to_owned());
     }
     let mut total = 0;
-    let mut next = 0;
+    // Subtract every symbol below the largest one to its right (IIV = 5-1-1).
+    let mut largest = 0;
     for ch in digits.chars().rev() {
         let &(_, value) = SYMBOLS
             .iter()
             .find(|&&(c, _)| c == ch.to_ascii_uppercase())
             .ok_or(ERR_VALUE)?;
-        total += if value < next { -value } else { value };
-        next = value;
-    }
-    if !(1..=3999).contains(&total)
-        || !(0..=4).any(|form| digits.eq_ignore_ascii_case(&roman(total, form)))
-    {
-        return Err(ERR_VALUE.to_owned());
+        total += if value < largest { -value } else { value };
+        largest = largest.max(value);
     }
     Ok(sign * f64::from(total))
 }

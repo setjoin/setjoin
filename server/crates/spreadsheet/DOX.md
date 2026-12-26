@@ -383,11 +383,15 @@ returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
 
 `src/functions_x02.rs` handles 26 case-insensitive names, including their
 `_xlfn.` spellings. Results are scalar numbers except for the text returned
-by `BASE` and `ROMAN`. Errors keep their native type through recalculation.
+by `BASE` and `ROMAN`. Numeric zeros have a positive sign. Errors keep their
+native type through recalculation.
 
 - `CEILING.MATH`, `CEILING.PRECISE`, `ISO.CEILING`, `FLOOR.MATH` and
   `FLOOR.PRECISE` use absolute significance. Zero significance returns zero.
   Nonzero mode reverses rounding for negative inputs in the two MATH variants.
+  If division by the step overflows, the step is too small to change the
+  represented input. The five rounding functions return that input. Overflow
+  in the final rounded product still returns `#NUM!`.
   `EVEN` and `ODD` round away from zero, `INT` rounds down, and `TRUNC`
   drops decimal places toward zero, including positions left of the point.
 - `EXP`, `LN`, `LOG`, `LOG10`, `POWER`, `SQRT` and `SQRTPI` return `#NUM!`
@@ -396,17 +400,30 @@ by `BASE` and `ROMAN`. Errors keep their native type through recalculation.
 - `ABS`, `SIGN`, `PI`, `MOD` (divisor sign), `QUOTIENT` (toward zero)
   and `PRODUCT` share the evaluator's coercion rules. Both division functions
   reject zero divisors. `PRODUCT` uses the aggregate reference rules above.
+  Rounding to a step, `MOD` and `QUOTIENT` check apparent decimal multiples
+  by multiplying the shortest decimal representation of the step by the
+  candidate integer and comparing exactly with the input's decimal value.
+  This keeps `0.3/0.1` at three steps and preserves the remainder in
+  `MOD(1+2^-52,0.5)`.
 - `BASE` accepts nonnegative numbers below 2^53 and padding up to 255 digits.
-  `DECIMAL` accepts up to 255 digits. Both support radices 2–36.
-  `ROMAN` emits forms 0–4 for 1–3999. `ARABIC` accepts those spellings
-  case-insensitively with an optional minus sign. Zero maps to empty text.
+  `DECIMAL` accepts up to 255 characters and skips leading ASCII spaces.
+  Both support radices 2–36.
+- `ROMAN` emits forms 0–4 for 1–3999 and empty text for zero. `ARABIC`
+  checks the 255 UTF-16 code unit limit before trimming outer ASCII spaces.
+  It accepts case-insensitive Roman symbols, optionally preceded by a single
+  minus sign. It subtracts each symbol smaller than the largest to its right,
+  so `IIV` is 3, `CMIC` is 999 and 255 consecutive `M` symbols give 255000.
+  Empty or all-space input yields zero. Excess length, invalid symbols and a
+  bare minus sign yield `#VALUE!`.
 
 `tests/x02_math_bounds.rs` uses synthetic inputs and checks every function
 through clean and deliberately incorrect XLSX caches, input edits, incremental
 and full recalculation, and save/reopen. The seven exponential, logarithmic,
 power and root functions above use relative tolerance 2e-15 and absolute
 tolerance zero. All other results, types and errors compare exactly.
-Native Excel LTSC 2024 comparison remains unverified.
+Native Excel LTSC 2024 comparison remains pending X32, including sign and
+whitespace handling, noncanonical Roman spellings and rounding near adjacent
+floating-point values.
 
 ### Defined-name API
 
