@@ -22,6 +22,7 @@ pub mod exchange_mailbox_facade;
 pub mod import_export;
 pub mod inbox_rule_quota;
 pub mod lifecycle;
+pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_quota;
 pub mod mailboxes;
