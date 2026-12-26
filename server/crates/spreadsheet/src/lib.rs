@@ -98,6 +98,7 @@
 
 mod address;
 mod calc_mode;
+pub mod chart_axis_bounds;
 pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;
@@ -127,6 +128,7 @@ pub mod named_range_scope;
 mod names;
 pub mod pivot;
 pub mod pivot_aggregator;
+pub mod pivot_refresh_budget;
 pub mod power_query;
 pub mod print_pdf;
 mod recalc;

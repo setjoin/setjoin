@@ -254,6 +254,8 @@ pub fn plan_export<'a>(
             });
         }
     }
+    // Match the ink encoding even though projection reads the original samples.
+    let canonical = |sample: f32| if sample == 0.0 { 0.0 } else { sample };
     for stroke in ink.strokes {
         let width = f64::from(stroke.width) * scale;
         let (mut low, mut high) = (ink.height, 0.0_f64);
@@ -273,9 +275,9 @@ pub fn plan_export<'a>(
                 .points
                 .iter()
                 .map(|p| PdfPoint {
-                    x: f64::from(p.x) * scale,
-                    y: bottom - f64::from(p.y) * scale,
-                    pressure: p.pressure,
+                    x: f64::from(canonical(p.x)) * scale,
+                    y: bottom - f64::from(canonical(p.y)) * scale,
+                    pressure: canonical(p.pressure),
                 })
                 .collect();
             page.commands.push(DrawCommand::Stroke {
@@ -425,6 +427,27 @@ mod tests {
         viewer.mail = None;
         let pages = plan_export(&layout, &viewer, &ink(&[]), SLICE, OWNER).unwrap();
         assert!(pages.iter().all(|page| page.commands.is_empty()));
+    }
+
+    #[test]
+    fn exported_points_use_positive_zero_at_page_edges() {
+        let viewer = viewer();
+        let strokes = [InkStroke {
+            points: &[Point {
+                x: -0.0,
+                y: 100.0,
+                pressure: -0.0,
+            }],
+            ..PEN
+        }];
+        let pages = plan_export(&layout(vec![]), &viewer, &ink(&strokes), SLICE, OWNER).unwrap();
+        let [DrawCommand::Stroke { points, .. }] = pages[0].commands.as_slice() else {
+            panic!("expected one stroke at the page break");
+        };
+        assert_eq!(points.len(), 1);
+        assert_eq!(points[0].x.to_bits(), 0);
+        assert_eq!(points[0].y.to_bits(), 0);
+        assert_eq!(points[0].pressure.to_bits(), 0);
     }
 
     #[test]

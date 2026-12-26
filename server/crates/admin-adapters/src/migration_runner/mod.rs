@@ -19,6 +19,7 @@ use tokio::sync::watch;
 
 mod auxiliary;
 pub mod contact_task_migrator;
+pub mod cutover_checkpoint;
 pub mod cutover_orchestrator;
 pub mod cutover_readiness;
 pub mod delta_checkpoint;
@@ -34,6 +35,7 @@ pub mod imap;
 pub mod m365;
 mod microsoft;
 pub mod parity_diff_report;
+pub mod pf_mail_routing;
 pub mod pst_chunk_ledger;
 pub mod pst_export_plan;
 pub mod public_folder_planner;
