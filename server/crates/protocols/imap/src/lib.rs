@@ -9,6 +9,7 @@ mod hooks;
 mod idle;
 mod messages;
 mod oauth;
+pub mod qresync_plan;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
