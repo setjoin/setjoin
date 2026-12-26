@@ -346,15 +346,15 @@ struct MissingFontKey {
     family: String,
 }
 
-struct ResolutionContext<'a> {
+pub(crate) struct ResolutionContext<'a> {
     table: &'a FontMetricsTable,
     config: &'a LayoutConfig,
     missing_seen: BTreeSet<MissingFontKey>,
-    diagnostics: Vec<LayoutDiagnostic>,
+    pub(crate) diagnostics: Vec<LayoutDiagnostic>,
 }
 
 impl<'a> ResolutionContext<'a> {
-    fn new(table: &'a FontMetricsTable, config: &'a LayoutConfig) -> Self {
+    pub(crate) fn new(table: &'a FontMetricsTable, config: &'a LayoutConfig) -> Self {
         Self {
             table,
             config,
@@ -363,7 +363,7 @@ impl<'a> ResolutionContext<'a> {
         }
     }
 
-    fn measure(
+    pub(crate) fn measure(
         &mut self,
         paragraph_index: usize,
         run_index: usize,
@@ -503,14 +503,17 @@ impl LineBox {
     }
 }
 
-struct SectionGeometry {
+pub(crate) struct SectionGeometry {
     page_size: PageDimensions,
     orientation: Orientation,
     margins: Margins,
-    body_rect: Rect,
+    pub(crate) body_rect: Rect,
 }
 
-fn default_line_metrics(table: &FontMetricsTable, config: &LayoutConfig) -> (i32, i32, i64) {
+pub(crate) fn default_line_metrics(
+    table: &FontMetricsTable,
+    config: &LayoutConfig,
+) -> (i32, i32, i64) {
     let configured_fallback = config
         .fallback_font
         .as_deref()
@@ -529,7 +532,7 @@ fn default_line_metrics(table: &FontMetricsTable, config: &LayoutConfig) -> (i32
     (ascent, descent, natural)
 }
 
-fn apply_line_spacing(
+pub(crate) fn apply_line_spacing(
     natural_height: i64,
     spacing: LineSpacing,
     paragraph_index: usize,
@@ -566,7 +569,7 @@ fn apply_line_spacing(
     Ok(clamp_i32_i128(computed.max(1)))
 }
 
-fn compute_line_x(
+pub(crate) fn compute_line_x(
     paragraph: &LayoutParagraph,
     body_left_twips: i64,
     body_width_twips: i64,
@@ -888,7 +891,7 @@ fn select_page_end(
     max_fitting
 }
 
-fn validate_section(
+pub(crate) fn validate_section(
     section: &Section,
     section_index: usize,
 ) -> Result<SectionGeometry, LayoutError> {
