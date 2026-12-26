@@ -2,6 +2,7 @@
 
 <script lang="ts" module>
 	import { SvelteSet } from 'svelte/reactivity';
+	import type { Locale } from '$lib/i18n';
 	import type { Breakout } from '$lib/meet/api';
 
 	/** The parent supplies authorized ticks and a fresh ID for each committed room set. */
@@ -52,38 +53,23 @@
 		const hours = Math.floor(seconds / 3600);
 		return (hours ? pad(hours) + ':' : '') + pad(Math.floor(seconds / 60) % 60) + ':' + pad(seconds % 60);
 	}
-</script>
 
-<script lang="ts">
-	import { tick } from 'svelte';
-	import { Button, Dialog, Input } from '$lib/components/ui';
-	import { locale, t } from '$lib/i18n';
-
-	type Result = void | Promise<void>;
-	interface Props {
-		session: BreakoutTimerSession | null;
-		onStart?: (durationSeconds: number, graceSeconds: number) => Result;
-		onBroadcast?: (message: string) => Result;
-		onCloseAll?: () => Result;
-	}
-
-	let { session, onStart, onBroadcast, onCloseAll }: Props = $props();
-	const id = $props.id();
-	const copy = $derived({
-		en: {
-			Ready: 'Ready to start', Running: 'Time remaining', Grace: 'Time until return to the main room',
-			Returned: 'Timer ended', unavailable: 'Breakout timer unavailable', waiting: 'Waiting for an update',
-			hostOnly: 'Only the host can manage the timer and send messages.',
-			duration: 'Duration in seconds', grace: 'Grace period in seconds', start: 'Start timer',
-			durationRange: 'Enter a whole number from 1 to 14400.', graceRange: 'Enter a whole number from 0 to 300.',
-			message: 'Message to all rooms', broadcast: 'Broadcast', sent: 'Message sent',
-			hint: 'Up to 512 characters and 1024 bytes. Use plain text without angle brackets or control characters.',
-			invalid: 'Enter a plain text message without angle brackets or control characters.',
-			tooLong: 'Shorten your message to 512 characters and 1024 bytes or fewer.',
-			close: 'Close all rooms', question: 'Close all breakout rooms?',
-			consequence: 'If you close all rooms, everyone will return to the main room after the grace period.',
-			busy: 'Sending request…', failed: 'The request failed. Please try again.',
-		},
+	const en = {
+		Ready: 'Ready to start', Running: 'Time remaining', Grace: 'Time until return to the main room',
+		Returned: 'Timer ended', unavailable: 'Breakout timer unavailable', waiting: 'Waiting for an update',
+		hostOnly: 'Only the host can manage the timer and send messages.',
+		duration: 'Duration in seconds', grace: 'Grace period in seconds', start: 'Start timer',
+		durationRange: 'Enter a whole number from 1 to 14400.', graceRange: 'Enter a whole number from 0 to 300.',
+		message: 'Message to all rooms', broadcast: 'Broadcast', sent: 'Message sent',
+		hint: 'Up to 512 characters and 1024 bytes. Use plain text without angle brackets or control characters.',
+		invalid: 'Enter a plain text message without angle brackets or control characters.',
+		tooLong: 'Shorten your message to 512 characters and 1024 bytes or fewer.',
+		close: 'Close all rooms', question: 'Close all breakout rooms?',
+		consequence: 'If you close all rooms, everyone will return to the main room after the grace period.',
+		busy: 'Sending request…', failed: 'The request failed. Please try again.',
+	};
+	const copy = {
+		en,
 		zh: {
 			Ready: '计时器已就绪', Running: '剩余时间', Grace: '距离返回主会场还有',
 			Returned: '计时已结束', unavailable: '分组计时器不可用', waiting: '正在等待更新',
@@ -112,7 +98,25 @@
 			consequence: 'Wenn Sie alle Räume schließen, kehren alle nach der Übergangszeit in den Hauptraum zurück.',
 			busy: 'Anfrage wird gesendet…', failed: 'Die Anfrage ist fehlgeschlagen. Versuchen Sie es erneut.',
 		},
-	}[$locale]);
+	} satisfies Record<Locale, typeof en>;
+</script>
+
+<script lang="ts">
+	import { tick } from 'svelte';
+	import { Button, Dialog, Input } from '$lib/components/ui';
+	import { locale, t } from '$lib/i18n';
+
+	type Result = void | Promise<void>;
+	interface Props {
+		session: BreakoutTimerSession | null;
+		onStart?: (durationSeconds: number, graceSeconds: number) => Result;
+		onBroadcast?: (message: string) => Result;
+		onCloseAll?: () => Result;
+	}
+
+	let { session, onStart, onBroadcast, onCloseAll }: Props = $props();
+	const id = $props.id();
+	const labels = $derived(copy[$locale]);
 
 	const current = $derived(validate(session));
 	const phase = $derived(current?.phase);
@@ -123,6 +127,8 @@
 
 	// Interpolate between ticks without accumulating drift or issuing a local return.
 	$effect.pre(() => {
+		// A fresh snapshot resets the deadline even when the supplied seconds are unchanged.
+		void current;
 		if (!sessionId || !phase || seconds === undefined) return;
 		remaining = seconds;
 		deadline = performance.now() + seconds * 1000;
@@ -158,8 +164,8 @@
 	const validGrace = $derived(/^\d{1,3}$/.test(grace) && Number(grace) <= maxGrace);
 	const messageError = $derived.by(() => {
 		if (message.length > maxBytes || Array.from(message).length > maxChars
-			|| new TextEncoder().encode(message).length > maxBytes) return copy.tooLong;
-		if (!message.trim() || /[<>]/u.test(message) || message.replace(unsafeText, '') !== message) return copy.invalid;
+			|| new TextEncoder().encode(message).length > maxBytes) return labels.tooLong;
+		if (!message.trim() || /[<>]/u.test(message) || message.replace(unsafeText, '') !== message) return labels.invalid;
 		return undefined;
 	});
 
@@ -232,47 +238,47 @@
 	<h2 bind:this={heading} tabindex="-1" id={id}>{t('meet.breakouts.title')}</h2>
 	<div class="clock">
 		<span id="{id}-status" role="status" class:live={phase === 'Running' && !expired}>
-			{phase ? expired ? copy.waiting : copy[phase] : copy.unavailable}
+			{phase ? expired ? labels.waiting : labels[phase] : labels.unavailable}
 		</span>
 		{#if seconds !== undefined}
 			<strong role="timer" aria-labelledby="{id}-status">{countdown(remaining)}</strong>
 		{/if}
 	</div>
 	{#if current}
-		{#if !current.isHost}<p>{copy.hostOnly}</p>{/if}
+		{#if !current.isHost}<p>{labels.hostOnly}</p>{/if}
 		<div class="controls" aria-busy={pending}>
 			{#if hostPhase === 'Ready' && typeof onStart === 'function'}
-				<Input label={copy.duration} type="number" min={1} max={maxDuration} step={1} bind:value={duration}
-					readonly={locked} error={validDuration ? undefined : copy.durationRange} />
-				<Input label={copy.grace} type="number" min={0} max={maxGrace} step={1} bind:value={grace}
-					readonly={locked} error={validGrace ? undefined : copy.graceRange} />
-				<Button disabled={!validDuration || !validGrace} aria-disabled={locked || undefined} onclick={start}>{copy.start}</Button>
+				<Input label={labels.duration} type="number" min={1} max={maxDuration} step={1} bind:value={duration}
+					readonly={locked} error={validDuration ? undefined : labels.durationRange} />
+				<Input label={labels.grace} type="number" min={0} max={maxGrace} step={1} bind:value={grace}
+					readonly={locked} error={validGrace ? undefined : labels.graceRange} />
+				<Button disabled={!validDuration || !validGrace} aria-disabled={locked || undefined} onclick={start}>{labels.start}</Button>
 			{:else if hostPhase === 'Running'}
 				{#if typeof onBroadcast === 'function'}
-					<Input data-message label={copy.message} bind:value={message} dir="auto" maxlength={maxBytes} readonly={locked}
-						hint={copy.hint} error={message ? messageError : undefined}
+					<Input data-message label={labels.message} bind:value={message} dir="auto" maxlength={maxBytes} readonly={locked}
+						hint={labels.hint} error={message ? messageError : undefined}
 						oninput={() => { if (!locked) request = null; }} />
-					<Button data-broadcast disabled={!!messageError} aria-disabled={locked || undefined} onclick={broadcast}>{copy.broadcast}</Button>
+					<Button data-broadcast disabled={!!messageError} aria-disabled={locked || undefined} onclick={broadcast}>{labels.broadcast}</Button>
 				{/if}
 				{#if typeof onCloseAll === 'function'}
 					<Button variant="secondary" aria-haspopup="dialog" aria-disabled={locked}
-						onclick={() => { if (!locked && performance.now() < deadline) confirming = true; }}>{copy.close}</Button>
-					<Dialog open={confirming} title={copy.question} onClose={() => { confirming = false; }}>
-						<p>{copy.consequence}</p>
+						onclick={() => { if (!locked && performance.now() < deadline) confirming = true; }}>{labels.close}</Button>
+					<Dialog open={confirming} title={labels.question} onClose={() => { confirming = false; }}>
+						<p>{labels.consequence}</p>
 						{#snippet footer()}
 							<Button variant="secondary" onclick={() => { confirming = false; }}>{t('common.cancel')}</Button>
-							<Button variant="danger" onclick={closeAll}>{copy.close}</Button>
+							<Button variant="danger" onclick={closeAll}>{labels.close}</Button>
 						{/snippet}
 					</Dialog>
 				{/if}
 			{/if}
 		</div>
 		{#if feedback === 'failed'}
-			<p role="alert">{copy.failed}</p>
+			<p role="alert">{labels.failed}</p>
 		{/if}
 	{/if}
 	<p role="status" aria-live="polite" aria-atomic="true">
-		{#if feedback === 'pending'}{copy.busy}{:else if feedback && feedback !== 'failed'}{copy[feedback]}{/if}
+		{#if feedback === 'pending'}{labels.busy}{:else if feedback && feedback !== 'failed'}{labels[feedback]}{/if}
 	</p>
 	{#if current?.rooms.length}
 		<ul aria-labelledby={id}>
@@ -350,7 +356,8 @@
 
 	@media (forced-colors: active) {
 		section, .controls :global(.sj-dialog) { border: 1px solid ButtonBorder; box-shadow: none; }
-		li, .clock [role='status']::before { border: 1px solid CanvasText; }
+		li { border: 1px solid ButtonBorder; }
+		.clock [role='status']::before { border: 1px solid CanvasText; }
 		.controls :global(:is(button, input)) { border-color: ButtonBorder; box-shadow: none; }
 		.controls :global(button:is(:disabled, [aria-disabled='true'])) {
 			forced-color-adjust: auto;
