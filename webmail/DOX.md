@@ -1039,6 +1039,18 @@ and a reminder up to one day before start. These are synthetic bounds.
 Live DAV integration, UI, persistent device wipe, revocation enforcement
 and isolated Outlook Classic and native client comparisons remain pending.
 
+#### Contact presence and DND (G08, #1176)
+
+`src/lib/collab/presenceDndControl.ts` is a default-OFF, pure Stage 0 model
+with synthetic tests only. It omits cross-tenant, external, federated and
+ungranted views. Local grants expose presence or just free/busy, without
+meeting details or location. A disconnected or stale session (120 seconds
+in the fixture) yields unknown. Manual DND counts as busy and takes priority
+on a live session. Cancellation or expiry restores current calendar and
+device state. Live server authorization and calendar integration, UI,
+multi-device checks and approved isolated comparisons with Skype for Business
+and Teams remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
