@@ -1,0 +1,199 @@
+-- P03 (#1061). Exercise request permissions, including direct calls to the
+-- worker-owned name lookup. Only fixture setup uses the database owner.
+BEGIN;
+SELECT plan(61);
+SELECT mk_account('p03-owner') AS mb, mk_account('p03-viewer') AS vm,
+       mk_account('p03-other') AS om \gset
+SELECT user_id AS u, domain_id AS domain FROM mailboxes WHERE id=:mb \gset
+SELECT user_id AS viewer FROM mailboxes WHERE id=:vm \gset
+SELECT user_id AS outsider FROM mailboxes WHERE id=:om \gset
+UPDATE users SET display_name='  Morgan  ' WHERE id=:u;
+INSERT INTO users(username,domain_id,email,display_name)
+VALUES('p03-guest',:domain,'p03-guest@example.test',' Casey ')
+RETURNING id AS guest \gset
+INSERT INTO guest_accounts(user_id,invited_email,invited_by,invited_by_email,host_domain_id,status)
+VALUES(:guest,'p03-guest@example.test',:u,'p03-host@mk.test',:domain,'active');
+
+SELECT drive_space_create(:u,'Not an author','regular') AS sid \gset
+SELECT drive_member_grant(:u,:sid,:viewer,'viewer');
+SELECT drive_node_create(:u,:sid,NULL,'file','history.docx') AS nid \gset
+SELECT drive_node_create(:u,:sid,NULL,'file','other.docx') AS other \gset
+SELECT drive_access_audit(:outsider,:sid,'view','node',:other,NULL,NULL,NULL,NULL);
+SELECT drive_access_audit(:outsider,:sid,'policy.change','space',:sid,
+  '{"old":true}','{"new":true}',NULL,NULL);
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id','',true);
+SELECT is(drive_node_actor_label(:u,:nid,NULL),NULL::text,'absent actor short-circuits without resolving identities');
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:u,:nid),'42501',NULL,'missing identity rejects list');
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:u,:nid),'42501',NULL,'missing identity rejects history');
+SELECT throws_ok(format('SELECT drive_node_actor_label(%s,%s,%s)',:u,:nid,:u),'42501',NULL,'missing identity rejects labels');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:u,:nid),'42501',NULL,'foreign identity rejects list');
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:u,:nid),'42501',NULL,'foreign identity rejects history');
+SELECT throws_ok(format('SELECT drive_node_actor_label(%s,%s,%s)',:u,:nid,:u),'42501',NULL,'foreign identity rejects labels');
+SELECT throws_ok(format('SELECT drive_file_versions_list(NULL,%s)',:nid),'42501',NULL,'null actor rejected');
+SELECT is(drive_file_versions_list(:viewer,:nid),'[]'::jsonb,'an authorized empty file has an empty list');
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,-1)',:viewer),'BZ139',NULL,'missing file is indistinguishable');
+
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT drive_file_put_version(:u,:nid,repeat('a',64),0,NULL,NULL,'[]',NULL,'desktop') AS r1 \gset
+SELECT (:'r1'::jsonb->>'versionId')::bigint AS v1 \gset
+SELECT ok(:'r1'::jsonb @> '{"conflict":false,"replayed":false}', 'first save on main');
+SELECT is(drive_file_put_version(:u,:nid,repeat('a',64),0,NULL,NULL,'[]',NULL,'desktop'),
+  :'r1'::jsonb || '{"replayed":true}', 'main retry returns original receipt');
+SELECT drive_version_label_set(:u,:v1,'Review');
+SELECT drive_version_label_set(:u,:v1,'Approved');
+SELECT (drive_file_put_version(:u,:nid,repeat('b',64),0,NULL,:v1,'[]',NULL,NULL)->>'versionId')::bigint AS v2 \gset
+SELECT drive_file_put_version(:u,:nid,repeat('c',64),0,NULL,:v1,'[]',NULL,'laptop') AS fork \gset
+SELECT ok(:'fork'::jsonb @> jsonb_build_object('conflict',true,'replayed',false,'headVersionId',:v2),
+  'stale save forks and preserves later work');
+SELECT is(drive_file_put_version(:u,:nid,repeat('c',64),0,NULL,:v1,'[]',NULL,'laptop'),
+  :'fork'::jsonb || '{"replayed":true}', 'conflict retry retains branch');
+SELECT drive_file_versions_list(:u,:nid) AS versions \gset
+SELECT ok(:'versions'::jsonb->0 @> jsonb_build_object('branchId',:'fork'::jsonb->'branchId',
+  'conflictOf',:v2,'parentVersionId',:v1,'author',:u,'authorName','Morgan','deviceLabel','laptop'),
+  'newest row identifies the real branch, base, author and device');
+SELECT is(:'versions'::jsonb->2->'labels','["Approved","Review"]'::jsonb,'labels sorted');
+SELECT is(:'versions'::jsonb->2->>'createdAt',to_char(now() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+  'timestamps are UTC seconds');
+SELECT drive_file_restore_version(:u,:nid,:v1,:v2) AS restored \gset
+SELECT (:'restored'::jsonb->>'versionId')::bigint AS v3 \gset
+SELECT ok(:'restored'::jsonb @> '{"conflict":false,"replayed":false}' AND :v3 > :v2,
+  'restore creates a new version');
+SELECT is(drive_file_restore_version(:u,:nid,:v1,:v2),:'restored'::jsonb || '{"replayed":true}',
+  'retry of the specified restore keeps the same version');
+SELECT is((SELECT count(*) FROM drive_file_versions WHERE file_node_id=:nid),4::bigint,'no duplicate versions');
+SELECT ok(drive_file_versions_list(:u,:nid)->0 @> jsonb_build_object('id',:v3,'sha256',repeat('a',64),'parentVersionId',:v2),
+  'restored content has the previous main head as parent');
+SELECT is(drive_node_actor_label(:u,:nid,:outsider),'p03-other','manager can resolve policy event actor');
+SELECT drive_branch_resolve(:u,(:'fork'::jsonb->>'branchId')::bigint,'discard',NULL);
+SELECT ok(drive_file_history_query(:u,:nid)->'items' @>
+  '[{"kind":"branch.created","details":{"createdByName":"Morgan"}},{"kind":"branch.resolved","details":{"resolvedByName":"Morgan"}}]',
+  'branch history attributes creation and resolution');
+RESET ROLE;
+
+-- Seed a mailbox-less historical author without granting guests write access.
+INSERT INTO drive_file_versions(file_node_id,space_id,content_sha256,size_bytes,author_user_id)
+VALUES(:nid,:sid,repeat('d',64),0,:guest);
+-- Model an existing Office cohort. No feature flags or launch routes change.
+INSERT INTO office_provider_policies(provider_id,enabled,entitlement_state,route_state,build_id)
+VALUES('p03fake',true,'valid','draining','test-1');
+INSERT INTO office_editor_sessions(space_id,file_node_id,base_version_id,provider_id,cohort_key,lease_expires_at)
+VALUES(:sid,:nid,:v3,'p03fake','p03',now()+interval '1 hour') RETURNING id AS sess \gset
+INSERT INTO office_editor_launches(session_id,space_id,file_node_id,actor_user_id,device_id,action,token_hash,fence_generation,expires_at)
+VALUES(:'sess',:sid,:nid,:u,'p03','edit_online',repeat('1',64),1,now()+interval '1 hour') RETURNING id AS launch \gset
+INSERT INTO office_save_receipts(session_id,space_id,file_node_id,provider_id,operation_key,expected_base_id,content_sha256,response_class)
+VALUES(:'sess',:sid,:nid,'p03fake','reject',:v3,repeat('9',64),'rejected');
+
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT ok(office_save_accept(:'launch',repeat('1',64),'save',:v3,repeat('e',64),0,NULL,'[]')
+  @> '{"replayed":false,"responseClass":"accepted"}','V013 accepts a new save');
+SELECT ok(office_save_accept(:'launch',repeat('1',64),'save',:v3,repeat('e',64),0,NULL,'[]')
+  @> '{"replayed":true,"conflict":false}','V013 replays the same operation');
+SELECT ok(office_save_accept(:'launch',repeat('1',64),'fork',:v3,repeat('f',64),0,NULL,'[]')
+  @> '{"replayed":false,"responseClass":"branched"}','V013 branches stale work');
+-- A restore prepared before the Office save cannot replace the later main head.
+SELECT head_version_id AS office_head FROM drive_files WHERE node_id=:nid \gset
+SELECT drive_file_restore_version(:u,:nid,:v2,:v3) AS stale_restore \gset
+SELECT ok(:'stale_restore'::jsonb @> jsonb_build_object('conflict',true,'replayed',false,'headVersionId',:office_head)
+  AND :'stale_restore'::jsonb->>'branchId' IS NOT NULL, 'stale restore preserves work on a branch');
+SELECT is(drive_file_restore_version(:u,:nid,:v2,:v3),:'stale_restore'::jsonb || '{"replayed":true}',
+  'a stale restore retry reuses its branch');
+SELECT is((SELECT head_version_id FROM drive_files WHERE node_id=:nid),:office_head::bigint,
+  'neither stale restore moves the Office head');
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT drive_file_history_query(:viewer,:nid)->'items' AS events \gset
+SELECT ok(:'events'::jsonb @> jsonb_build_array(
+  jsonb_build_object('kind','office.save','details',jsonb_build_object('authorName','Morgan','authorUserId',:u)),
+  jsonb_build_object('kind','office.save.branch','details',jsonb_build_object('authorName','Morgan','authorUserId',:u))),
+  'accepted and branched receipts use the saved version author');
+SELECT ok(:'events'::jsonb @> '[{"kind":"office.save.reject","details":{"authorUserId":null,"authorName":null}}]',
+  'rejected cohort receipt has no inferred actor');
+SELECT ok(:'events'::jsonb @> '[{"source":"version","details":{"authorName":"Casey"}},{"source":"audit","details":{"actorName":"Morgan","before":null,"after":null}}]',
+  'viewer sees guest author and redacted audit names');
+SELECT ok(NOT EXISTS (SELECT FROM jsonb_array_elements(:'events'::jsonb) e WHERE
+  (e->>'source'='audit' AND (e->'details'->>'before' IS NOT NULL OR e->'details'->>'after' IS NOT NULL
+    OR e->'details'->>'targetType'='space'))
+  OR (e->>'source'='change' AND e->'details' ?| ARRAY['actorName','authorName'])), 'no space audits, audit states or synthetic change actors');
+SELECT is(drive_node_actor_label(:viewer,:nid,:viewer),NULL::text,'a member without a file event cannot be looked up');
+SELECT is(drive_node_actor_label(:viewer,:nid,:outsider),NULL::text,'other-file and hidden policy references confer no lookup');
+SELECT ok(drive_file_versions_list(:viewer,:nid) @> '[{"authorName":"Casey"},{"authorName":"Morgan"}]',
+  'member and mailbox-less guest display names survive identity RLS');
+SELECT throws_ok(format('SELECT drive_file_restore_version(%s,%s,%s)',:viewer,:nid,:v1),'BZ140',NULL,'viewer cannot restore');
+SELECT set_config('app.current_user_id',:'outsider',true);
+SELECT throws_ok(format('SELECT drive_file_restore_version(%s,%s,%s)',:outsider,:nid,:v1),'BZ139',NULL,'outsider cannot inspect source');
+RESET ROLE;
+UPDATE users SET display_name=' ' WHERE id IN (:guest,:u);
+UPDATE mailboxes SET display_name=' Primary name ' WHERE id=:mb;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT is(drive_node_actor_label(:viewer,:nid,:u),'Primary name','primary mailbox fallback');
+SELECT is(drive_node_actor_label(:viewer,:nid,:guest),NULL::text,'blank guest name stays unknown');
+SELECT ok(drive_file_versions_list(:viewer,:nid)::text !~ '(@|Not an author)' AND
+          drive_file_history_query(:viewer,:nid)::text !~ '(@|Not an author)','no email or space fallback');
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT drive_member_revoke(:u,:sid,:viewer);
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:viewer,:nid),'BZ139',NULL,'revoked list');
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:viewer,:nid),'BZ139',NULL,'revoked history');
+SELECT throws_ok(format('SELECT drive_file_restore_version(%s,%s,%s)',:viewer,:nid,:v1),'BZ139',NULL,'revoked restore');
+SELECT throws_ok(format('SELECT drive_require_node_capability(%s,%s,''download'')',:viewer,:nid),'BZ139',NULL,'revoked content authority');
+SELECT is(rust_drive_content_meta(:viewer,:v1),NULL::jsonb,'no manifest on revocation (HTTP maps absence to BZ139)');
+SELECT is(drive_node_actor_label(:viewer,:nid,:guest),NULL::text,'revoked lookup reveals nothing');
+RESET ROLE;
+
+-- An ACL-only reader has metadata access but no space membership. Even an
+-- actor referenced by a file audit is invisible to this reader via the helper.
+UPDATE drive_spaces SET acl_mode='acl' WHERE id=:sid;
+INSERT INTO drive_acl_grants(space_id,node_id,subject_user_id,preset,capabilities,propagation,created_by)
+VALUES(:sid,:nid,:outsider,'viewer',drive_acl_preset_capabilities('viewer'),'self',:u);
+SELECT drive_access_audit(:viewer,:sid,'view','node',:nid,NULL,NULL,NULL,NULL);
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'outsider',true);
+SELECT drive_file_history_query(:outsider,:nid)->'items' AS limited \gset
+SELECT ok(:'limited'::jsonb @> '[{"source":"version","details":{"authorName":"Primary name"}}]',
+  'file-only grant can read version history');
+SELECT ok(NOT EXISTS (SELECT FROM jsonb_array_elements(:'limited'::jsonb) e
+  WHERE e->>'source' IN ('audit','change','office')), 'file-only grant cannot read member-only sources');
+SELECT is(drive_node_actor_label(:outsider,:nid,:viewer),NULL::text,'file-only grant cannot resolve hidden audit actor');
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT drive_node_trash(:u,:nid);
+SELECT ok(jsonb_array_length(drive_file_versions_list(:u,:nid))>0,'tier one retains versions');
+SELECT ok(jsonb_array_length(drive_file_history_query(:u,:nid)->'items')>0,'tier one retains history');
+SELECT drive_node_destroy(:u,:nid);
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:u,:nid),'BZ139',NULL,'tier two hides versions');
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:u,:nid),'BZ139',NULL,'tier two hides history');
+SELECT is(drive_node_actor_label(:u,:nid,:u),NULL::text,'tier two hides actor labels');
+RESET ROLE;
+
+SELECT chat_channel_create(:u,'p03-chat') AS chan \gset
+SELECT chat_channel_join(:viewer,:chan);
+SELECT chat_space_ensure(:u,:chan) AS cs \gset
+SELECT drive_node_create(:u,:cs,NULL,'file','attachment.pdf') AS cn \gset
+SELECT (drive_file_put_version(:u,:cn,repeat('7',64),0,NULL,NULL,'[]',NULL,NULL)->>'versionId')::bigint AS cv \gset
+SELECT (chat_message_send(:u,:chan,'attached')->>'messageId')::bigint AS msg \gset
+INSERT INTO chat_message_attachments(channel_id,message_id,file_node_id,version_id,filename,size_bytes)
+VALUES(:chan,:msg,:cn,:cv,'attachment.pdf',0);
+UPDATE chat_channel_members SET history_floor_seq=(SELECT seq FROM chat_messages WHERE id=:msg)
+ WHERE channel_id=:chan AND user_id=:viewer;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id',:'viewer',true);
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:viewer,:cn),'BZ139',NULL,'floor hides versions');
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:viewer,:cn),'BZ139',NULL,'floor hides history');
+SELECT is(drive_node_actor_label(:viewer,:cn,:u),NULL::text,'floor hides author');
+RESET ROLE;
+UPDATE chat_channel_members SET history_floor_seq=0,joined_at=now()+interval '1 hour'
+ WHERE channel_id=:chan AND user_id=:viewer;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT drive_file_versions_list(%s,%s)',:viewer,:cn),'BZ139',NULL,'pre-join timestamp hides a later sequence');
+SELECT set_config('app.current_user_id',:'u',true);
+SELECT is(jsonb_array_length(drive_file_versions_list(:u,:cn)),1,'eligible chat member can read');
+RESET ROLE;
+UPDATE chat_messages SET deleted_at=now() WHERE id=:msg AND channel_id=:chan;
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT drive_file_history_query(%s,%s)',:u,:cn),'BZ139',NULL,'deleted chat message cannot grant history');
+RESET ROLE;
+SELECT * FROM finish();
+ROLLBACK;

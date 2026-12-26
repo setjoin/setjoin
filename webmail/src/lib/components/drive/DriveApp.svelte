@@ -15,7 +15,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
-	import { driveErrorMessage, isUnauthorizedError, isUnknownOutcomeError } from '$lib/drive/errors';
+	import { driveErrorMessage, editorErrorKey, isAccessLostError, isUnauthorizedError, isUnknownOutcomeError } from '$lib/drive/errors';
 	import SpaceList from './SpaceList.svelte';
 	import DriveTree from './DriveTree.svelte';
 	import FileList from './FileList.svelte';
@@ -44,7 +44,7 @@
 	import { createDriveOnlineSyncAdapter } from '$lib/sync/webmail/adapters/driveOnline';
 	import { createDriveVaultSyncAdapter } from '$lib/sync/webmail/adapters/driveNative';
 	import { uploadOrchestrator, uploadErrorMessage } from '$lib/drive/uploadOrchestrator.svelte';
-	import { VersionSaveFlow, type VersionStatus } from '$lib/drive/versionSave.svelte';
+	import { VersionSaveFlow, versionReceipt, type VersionStatus } from '$lib/drive/versionSave.svelte';
 
 	const POLL_MS = 30_000; // §4.2 floor: SSE nudge is P2's sync engine
 
@@ -143,6 +143,8 @@
 		destroyTarget = null;
 		destroyBusy = false;
 		destroyError = '';
+		exitAsOf();
+		bannerNotice = '';
 		bannerError = t('drive.errors.sessionExpired');
 	}
 
@@ -269,17 +271,42 @@
 		asOfItems = [];
 	}
 
+	let asOfRestoring = $state(false);
+
 	async function restoreAsOfVersion(item: api.DriveAsOfItem) {
-		if (item.versionId === null || !selectedSpace) return;
+		if (item.versionId === null || !selectedSpace || asOfRestoring) return;
+		const spaceId = selectedSpace.id;
+		const snapshot = asOfAt;
+		const current = () => spaceId === selectedSpaceId && snapshot === asOfAt;
+		asOfRestoring = true;
+		bannerError = '';
+		bannerNotice = '';
+		trashedNoticeAction = false;
 		try {
 			const result = await api.restoreVersion(item.id, item.versionId, {
+				baseVersionId: listing.find(row => row.id === item.id)?.headVersionId,
 				note: t('drive.version.restoreAsNew'),
 			});
-			surfaceWormPending(result);
+			if (!current()) return;
+			const receipt = versionReceipt(result, 'drive.version.restored');
+			const message = t(receipt.message);
+			if (receipt.urgent) bannerError = message;
+			else bannerNotice = message;
+			if (result.wormPending) bannerNotice = [bannerNotice, t('drive.version.wormPendingBanner')].filter(Boolean).join(' ');
 			exitAsOf();
 			await loadListing();
 		} catch (e) {
-			bannerError = driveErrorMessage(e);
+			if (!current()) return;
+			if (isUnauthorizedError(e)) return handleSessionExpired();
+			if (isAccessLostError(e) || isUnknownOutcomeError(e)) {
+				exitAsOf();
+				bannerError = t(isUnknownOutcomeError(e) ? 'drive.errors.unknownOutcome' : editorErrorKey(e));
+				await loadListing();
+			} else {
+				bannerError = driveErrorMessage(e);
+			}
+		} finally {
+			asOfRestoring = false;
 		}
 	}
 
@@ -306,8 +333,16 @@
 		getSelectedFile: () => selectedFile,
 		isGxpSpace: () => selectedSpace?.classification === 'gxp',
 		startNewUpload: (file, note) => void startUpload(file, note),
-		onVersionsUpdated: (v) => (versions = v),
-		reloadListing: () => loadListing({ background: true }),
+		onHeadChanged: (head) => {
+			// Invalidate any listing started before the receipt. A conflict or
+			// replay can name a different version from the live main head.
+			listingGen++;
+			listingLoading = false;
+			if (selectedFile) selectedFile.headVersionId = head ?? undefined;
+		},
+		onSessionExpired: handleSessionExpired,
+		onAccessLost: clearFileAccess,
+		refreshSelectedFile,
 		onWormPending: surfaceWormPending,
 		onStatus: (status) => (versionStatus = status),
 		onError: (message) => (versionStatus = { message, urgent: true }),
@@ -392,21 +427,38 @@
 		accessNode = null;
 		deletedView = false;
 		try {
-			const detail = await api.getNodeAccess(nodeId);
 			if (item.nodeKind === 'folder') {
+				const detail = await api.getNodeAccess(nodeId);
+				if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
 				currentFolderId = nodeId;
 				currentFolderCapabilities = detail.capabilities;
 				await loadListing();
 			} else {
 				currentFolderId = null;
 				currentFolderCapabilities = spaces.find((space) => space.id === spaceId)?.rootCapabilities ?? [];
-				await selectFile({ id: nodeId, parentId: null, kind: 'file', name: item.name, branchCount: 0, lock: null, capabilities: detail.capabilities, traverseOnly: detail.traverseOnly });
+				const meta = await sharedFileMeta(nodeId, spaceId);
+				if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
+				await selectFile({
+					id: nodeId, parentId: meta.parentId, kind: 'file', name: meta.name,
+					headVersionId: meta.headVersionId ?? undefined, branchCount: meta.branchCount,
+					lock: null, capabilities: meta.capabilities, traverseOnly: meta.traverseOnly,
+				});
 			}
 		} catch (e) {
+			if (selectedSpaceId !== spaceId || virtualAnchor?.nodeId !== item.nodeId) return;
+			if (isUnauthorizedError(e)) return handleSessionExpired();
 			quickView = item.kind === 'share' ? 'shares' : item.kind === 'request' ? 'requests' : 'shared';
 			virtualAnchor = null;
 			quickError = driveErrorMessage(e);
 		}
+	}
+
+	// A shared file may be visible without permission to list its parent.
+	async function sharedFileMeta(nodeId: number, spaceId: number) {
+		const rows = await api.getNodesMeta([nodeId]);
+		const meta = rows.find(row => row.nodeId === nodeId && row.spaceId === spaceId && row.kind === 'file');
+		if (!meta) throw new api.DriveError({ status: 404, code: 'BZ139', detail: 'notFound' });
+		return meta;
 	}
 
 	let listingGen = 0;
@@ -415,6 +467,15 @@
 	function bumpSpaceRevocationEpoch(spaceId: number): void {
 		listingGen += 1;
 		spaceRevocationEpoch.set(spaceId, (spaceRevocationEpoch.get(spaceId) ?? 0) + 1);
+	}
+
+	function replaceListing(nodes: DriveNode[]) {
+		listing = nodes;
+		if (!selectedFile) return;
+		const fresh = nodes.find(node => node.id === selectedFile?.id);
+		// Shared files can live outside the current folder.
+		if (fresh) selectedFile = fresh;
+		else if (virtualAnchor?.nodeKind !== 'file') void closeVersionDrawer();
 	}
 
 	async function loadListing(opts?: {
@@ -436,7 +497,7 @@
 		try {
 			const nextListing = await api.tree(targetSpaceId, { parent: currentFolderId, deleted: deletedView });
 			if (isStale()) return;
-			listing = nextListing;
+			replaceListing(nextListing);
 		} catch (e) {
 			if (isStale()) return;
 			const status = (e as { status?: unknown } | null)?.status;
@@ -629,6 +690,21 @@
 		void loadListing();
 	}
 
+	function clearFileAccess(error: unknown) {
+		fileVersionGen++;
+		listingGen++;
+		listingLoading = false;
+		if (selectedFile) listing = listing.filter(row => row.id !== selectedFile?.id);
+		fileTrigger = null;
+		selectedFile = null;
+		accessNode = null;
+		versions = [];
+		versionsError = '';
+		versionsLoading = false;
+		versionStatus = undefined;
+		bannerError = t(editorErrorKey(error));
+	}
+
 	async function selectFile(node: DriveNode) {
 		const gen = ++fileVersionGen;
 		const targetNodeId = node.id;
@@ -645,18 +721,8 @@
 			versions = nextVersions;
 		} catch (e) {
 			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
-			const status = (e as { status?: unknown } | null)?.status;
-			if (status === 401) {
-				handleSessionExpired();
-				return;
-			}
-			if (status === 403 || status === 404) {
-				versions = [];
-				selectedFile = null;
-				accessNode = null;
-				bannerError = driveErrorMessage(e);
-				return;
-			}
+			if (isUnauthorizedError(e)) return handleSessionExpired();
+			if (isAccessLostError(e)) return clearFileAccess(e);
 			versions = [];
 			versionsError = t('drive.version.loadFailed', { name: node.name });
 		} finally {
@@ -707,28 +773,27 @@
 		const targetNodeId = targetFile.id;
 		const targetSpaceId = selectedSpaceId;
 		const gen = ++fileVersionGen;
+		const shared = virtualAnchor?.nodeKind === 'file';
 		try {
-			const nextVersions = await api.listVersions(targetNodeId);
+			const [nextVersions, meta] = await Promise.all([
+				api.listVersions(targetNodeId),
+				shared && targetSpaceId !== null ? sharedFileMeta(targetNodeId, targetSpaceId) : null,
+			]);
 			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
+			if (meta) {
+				selectedFile.headVersionId = meta.headVersionId ?? undefined;
+				selectedFile.capabilities = meta.capabilities;
+				selectedFile.branchCount = meta.branchCount;
+			}
 			versions = nextVersions;
 			versionsError = '';
 		} catch (e) {
 			if (gen !== fileVersionGen || selectedFile?.id !== targetNodeId || selectedSpaceId !== targetSpaceId) return;
-			const status = (e as { status?: unknown } | null)?.status;
-			if (status === 401) {
-				handleSessionExpired();
-				return;
-			}
-			if (status === 403 || status === 404) {
-				versions = [];
-				selectedFile = null;
-				accessNode = null;
-				bannerError = driveErrorMessage(e);
-				return;
-			}
+			if (isUnauthorizedError(e)) return handleSessionExpired();
+			if (isAccessLostError(e)) return clearFileAccess(e);
 			versionsError = t('drive.version.loadFailed', { name: targetFile.name });
 		}
-		if (selectedSpaceId === targetSpaceId) await loadListing({ background: true });
+		if (!shared && selectedSpaceId === targetSpaceId) await loadListing({ background: true });
 	}
 
 	$effect(() => { void loadSpaces(); });
@@ -766,7 +831,7 @@
 					replaceListing: (nodes: DriveNode[]) => {
 						listingGen++;
 						listingLoading = false;
-						listing = nodes;
+						replaceListing(nodes);
 					},
 					requestRefresh: () => coord.trigger({ kind: 'space', id: String(spaceId) }, {consumerId: 'drive-online:' + spaceId}),
 					clearSpaceView: () => {
@@ -1099,18 +1164,7 @@
 	// the browser. The reducer binds the source to this file and reuses the
 	// canonical save authority for capability, lock, conflict, quota and WORM.
 	async function handleRestoreAsNew(version: DriveVersion) {
-		if (!selectedFile || !selectedSpace) return;
-		try {
-			const result = await api.restoreVersion(selectedFile.id, version.id, {
-				baseVersionId: selectedFile.headVersionId ?? null,
-				note: t('drive.version.restoreAsNew'),
-			});
-			surfaceWormPending(result);
-			versions = await api.listVersions(selectedFile.id);
-			await loadListing({ background: true });
-		} catch (e) {
-			bannerError = driveErrorMessage(e);
-		}
+		if (!versionStatus?.saving) await versionSave.restoreAsNew(version);
 	}
 
 	function dismissUpload(id: string) {
@@ -1363,7 +1417,7 @@
 													</span>
 												{/if}
 												{#if item.kind === 'file' && item.versionId !== null}
-													<Button variant="ghost" size="sm" onclick={() => restoreAsOfVersion(item)}>
+													<Button variant="ghost" size="sm" disabled={asOfRestoring} onclick={() => restoreAsOfVersion(item)}>
 														{t('drive.asof.restoreVersion')}
 													</Button>
 												{/if}
@@ -1408,6 +1462,8 @@
 									onView={handleViewVersion}
 									onLabelsChanged={refreshSelectedFile}
 									onRetryVersions={retryVersions}
+									onSessionExpired={handleSessionExpired}
+									onAccessLost={clearFileAccess}
 								/>
 								<BranchPanel
 									open={branchDrawerOpen}

@@ -219,6 +219,7 @@ export interface DriveVersion {
 	size: number;
 	contentType?: string;
 	author: number;
+	authorName?: string | null;
 	deviceLabel?: string;
 	note?: string;
 	previewStatus: string;
@@ -233,7 +234,13 @@ export interface DriveHistoryItem {
 	sourceId: string | number;
 	source: string;
 	kind: string;
-	details: Record<string, unknown> | null;
+	details: (Record<string, unknown> & {
+		authorUserId?: number | null;
+		authorName?: string | null;
+		actorName?: string | null;
+		createdByName?: string | null;
+		resolvedByName?: string | null;
+	}) | null;
 }
 
 export interface DriveHistoryCoverage {
@@ -252,6 +259,7 @@ export interface DriveHistoryResult {
 }
 
 export interface PutVersionResult {
+	replayed?: boolean;
 	versionId: number;
 	conflict: boolean;
 	branchId: number | null;
