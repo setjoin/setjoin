@@ -1,6 +1,7 @@
 //! F14 Drive and sharing. Identity is always the sealed verified principal.
 #![forbid(unsafe_code)]
 pub mod core;
+pub mod lfs_pointer;
 pub mod part_b;
 pub mod part_c;
 pub mod sql;
