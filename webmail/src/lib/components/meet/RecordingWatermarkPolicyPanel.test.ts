@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
@@ -61,6 +61,25 @@ describe('Recording watermark policy', () => {
 		const locked = screen.getByText('Download locked');
 		expect(locked).toHaveClass('clearance', 'locked');
 		expect(locked).not.toHaveClass('badge');
+	});
+
+	it('moves focus to the heading when the focused download action is removed', async () => {
+		const { button, rerender } = setup();
+		const heading = screen.getByRole('heading', { name: 'Recording watermark' });
+		expect(heading).toHaveAttribute('tabindex', '-1');
+		button.focus();
+		await rerender({ onDownload: undefined });
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(heading).toHaveFocus();
+	});
+
+	it('leaves focus in another panel when the download action is removed', async () => {
+		const { rerender } = setup();
+		const other = render(Panel, { props: { policy: ready, onDownload: vi.fn() } });
+		const button = within(other.container).getByRole('button');
+		button.focus();
+		await rerender({ onDownload: undefined });
+		expect(button).toHaveFocus();
 	});
 
 	it('starts locked without policy, admits an explicit grant and clears the preview on revocation', async () => {
@@ -218,7 +237,7 @@ describe('Recording watermark styles', () => {
 
 	it('keeps wrapping touch targets and visible focus in both color modes', () => {
 		const button = 'section :global(button)';
-		const focus = 'section :global(button:focus-visible)';
+		const focus = 'h2:focus-visible, section :global(button:focus-visible)';
 		expect(style(sheet.cssRules, button)?.height).toBe('auto');
 		expect(style(sheet.cssRules, button)?.whiteSpace).toBe('normal');
 		const touch = style(media('(pointer: coarse), (max-width: 767px)'), button);
