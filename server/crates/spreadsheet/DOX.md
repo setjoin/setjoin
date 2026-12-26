@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C13, X01–X29)
+# Spreadsheet engine (C01–C09, C11–C14, X01–X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -3180,6 +3180,68 @@ constraint cap, spill errors, invalid models, infeasibility, snapshot and
 search budgets, cancellation, stale confirmation, statistics and
 save/reopen with source edits. **Native Excel LTSC 2024 parity is pending.**
 No isolated reference build or native Solver comparison was used.
+
+## Read-only workbook exchange (C14, #1030)
+
+Use `exchange::inspect(bytes)` before considering a conversion. The returned
+`Exchange` borrows the immutable source. `inspection()` gives the whole-file
+SHA-256, length, inferred format, risk set and protection boundaries.
+`original()` returns the exact input even after a refusal. Compare an
+independent original or exported preservation copy with `verify_original`.
+The receipt uses the same SHA-256 implementation as C08 and covers raw bytes,
+including ZIP metadata. Keep the original under its existing access controls.
+
+- `plan(target)` lists source risks, the requested format change and all
+  boundaries to preserve. `verify_copy(target, candidate_bytes)` independently
+  inspects the candidate. Review both receipts, `missing_risks()`,
+  `added_risks()`, changed part paths and both directions of the boundary
+  difference. An incomplete scan gives partial evidence and blocks approval.
+- Only `verified_copy()` releases a checked candidate. The supported operation
+  is lossless XLSX repackaging. Both scans must identify XLSX without risks,
+  and every member path, uncompressed SHA-256 and protection boundary must
+  agree. This also binds sheet relationships, styles, names, hidden data
+  and unrecognized XML attributes. A stronger-looking change is refused too.
+  Cross-format requests, active content, signatures, encryption, IRM,
+  unsupported edit ranges and any fidelity difference require preservation.
+  This library supplies no cross-format encoder, password prompt, signature
+  validation, macro execution, link fetch, formula evaluation or disk extraction.
+  The editable XLSX reader and its refusal rules remain separate.
+- `src/exchange/package.rs` and `xml.rs` identify canonical workbook parts
+  and content-type overrides for XLSX, XLSM and XLSB, and the ODS media type
+  and spreadsheet root. Other `mimetype` payloads are opaque. Override part
+  names require a leading slash and compare without ASCII case distinctions.
+  Macro-enabled MIME types in defaults and overrides always block verification.
+  Path, relationship, element and formula indicators flag VBA, XLM, ActiveX,
+  DDE, external links and data connections, embedded objects and signatures.
+  Detection is conservative. A clean inventory cannot certify a file safe to
+  execute. Opaque streams and encrypted content are never interpreted as cells.
+  `legacy.rs` recognizes standalone BIFF headers and OLE directory entries
+  such as Book, Workbook, EncryptedPackage, EncryptionInfo and digital
+  signature streams. Standalone BIFF sheet records flag hidden sheets,
+  macro sheets and VB modules. OLE stream bodies, XLSB records and ODS
+  protection semantics remain unverified.
+- OOXML boundaries include file sharing and read-only recommendation,
+  workbook and sheet flags, hidden and very hidden sheets, hidden rows,
+  column intervals, default hidden rows, scoped hidden names and edit-range
+  names and references. Full protection element digests detect credential and
+  ACL changes without printing the values. Hidden workbook views and
+  `DocSecurity` flag unsupported protection. Reports may contain private names
+  and coordinates. Keep them with the source.
+- Inputs over 16 MiB return `Error::LimitExceeded` before hashing. The caller
+  retains those bytes. Smaller malformed or unsupported inputs receive a
+  preservation-only receipt. Limits include 512 ZIP entries, 256-byte paths,
+  8 MiB per member, 32 MiB expanded, UTF-8 XML without DTDs, 250,000 nodes,
+  depth 64, 64 KiB per protection element, 16,384 boundaries, 128 OLE
+  directory sectors and 65,536 raw BIFF records.
+  Before DOM allocation each XML part is limited to 500,000 occurrences
+  each of `<` and `=`, 128 `xmlns` occurrences and 256 equals signs per tag
+  header. Text content counts only toward the part-wide equals limit.
+
+Run `cargo test --locked --package setjoin-spreadsheet --test c14_exchange`
+from `server/` for synthetic classification, protection changes, source
+receipts, repackaging, corruption and limit cases. Native Excel LTSC 2024
+open, protection behavior, conversion and reopen parity remain pending in
+an authorized isolated environment with active content disabled.
 
 ## Unverified and next owners
 

@@ -67,6 +67,9 @@ proptest! {
     #[test]
     fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
         let _ = Workbook::from_bytes_with_limits(&raw, &tight_limits());
+        let source = crate::exchange::inspect(&raw)?;
+        prop_assert!(source.verify_original(&raw));
+        prop_assert_eq!(source.original(), raw.as_slice());
         if let Err(refusal) = crate::data_model::open_xlsx(&raw) {
             prop_assert_eq!(refusal.original(), raw.as_slice());
         }

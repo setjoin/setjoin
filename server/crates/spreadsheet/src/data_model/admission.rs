@@ -1,5 +1,5 @@
 use super::{Aggregate, Expr, Field};
-use crate::{print_pdf::sha256_hex, xlsx, Error, Limits, Workbook};
+use crate::{receipt::sha256, xlsx, Error, Limits, Workbook};
 
 #[derive(Debug)]
 pub enum Feature {
@@ -27,7 +27,7 @@ impl<'a> Refusal<'a> {
     fn new(source: &'a [u8], feature: Feature) -> Self {
         Self {
             source,
-            sha256: sha256_hex(source),
+            sha256: sha256(source),
             feature,
         }
     }
