@@ -282,7 +282,7 @@ impl EasHandler<'_> {
                     execute(MailboxCommand::FolderSync { previous, next })?,
                 ),
                 // FolderHierarchy has its own invalid-key status (MS-ASCMD).
-                Err(Error::InvalidSyncKey) => ("9", SyncKey(0), Vec::new()),
+                Err(Error::InvalidFolderSyncKey) => ("9", SyncKey(0), Vec::new()),
                 Err(error) => return Err(refusal(error)),
             };
             let key = next.0.to_string();

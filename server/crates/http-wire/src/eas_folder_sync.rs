@@ -128,6 +128,12 @@ fn type_text(folder_type: u8) -> Result<&'static str, Error> {
         .ok_or(Error::InvalidType)
 }
 
+// Only generic and user-created types are mutable. Treat unknown type 18
+// conservatively alongside the default folders and recipient cache (19).
+fn is_protected_folder_type(folder_type: u8) -> bool {
+    matches!(folder_type, 2..=11 | 18 | 19)
+}
+
 impl Command<'_> {
     fn tag(self) -> u8 {
         match self {
@@ -343,9 +349,9 @@ fn hierarchy<'a>(folders: &[Folder<'a>], deleting: Option<&str>) -> Result<Hiera
     }
     for folder in folders {
         let ancestors = path(&index, folder.server_id)?;
-        // Inbox, Drafts, Deleted Items and Sent Items. A subtree deletion
-        // must not remove a protected descendant either.
-        if matches!(folder.folder_type, 2..=5) && deleting.is_some_and(|id| ancestors.contains(&id))
+        // The path includes the folder itself and every parent up to the root.
+        if is_protected_folder_type(folder.folder_type)
+            && deleting.is_some_and(|id| ancestors.contains(&id))
         {
             return Err(Error::ProtectedFolder);
         }
@@ -401,10 +407,11 @@ impl<'a> Request<'a> {
                 parent_id,
                 ..
             } => {
-                index
-                    .get_mut(server_id)
-                    .ok_or(Error::FolderNotFound)?
-                    .parent_id = parent_id;
+                let folder = index.get_mut(server_id).ok_or(Error::FolderNotFound)?;
+                if is_protected_folder_type(folder.folder_type) {
+                    return Err(Error::ProtectedFolder);
+                }
+                folder.parent_id = parent_id;
                 // Moving an interior node can overflow the limit at a leaf.
                 for folder in folders {
                     path(&index, folder.server_id)?;
@@ -752,27 +759,54 @@ mod tests {
     }
 
     #[test]
-    fn protected_types_survive_localization_and_subtree_deletion() {
-        for folder_type in 2..=5 {
+    fn protected_folders_reject_deletion_rename_and_move_with_status_three() {
+        for folder_type in (2..=11).chain([18, 19]) {
             let system = Folder {
                 folder_type,
                 display_name: "Localized",
                 ..folder("f", "p")
             };
             let folders = [folder("p", "0"), system, folder("user", "f")];
-            for target in ["p", "f"] {
+            let reparent = Request {
+                command: Command::FolderUpdate {
+                    server_id: system.server_id,
+                    parent_id: ROOT,
+                    display_name: system.display_name,
+                },
+                ..SYNC
+            };
+            for req in [delete("f"), delete("p"), update("f", "p"), reparent] {
                 assert_eq!(
-                    delete(target).validate(KEY, &folders),
-                    Err(Error::ProtectedFolder)
+                    req.validate(KEY, &folders),
+                    Err(Error::ProtectedFolder),
+                    "type {folder_type}: {req:?}"
                 );
             }
             assert!(delete("user").validate(KEY, &folders).is_ok());
         }
-        let named = Folder {
-            display_name: "Inbox",
-            ..folder("ordinary", "0")
-        };
-        assert!(delete("ordinary").validate(KEY, &[named]).is_ok());
+        assert_eq!(Error::ProtectedFolder.status(), 3);
+    }
+
+    #[test]
+    fn user_folder_types_allow_updates_and_deletion_even_when_named_inbox() {
+        for folder_type in [1, 12, 13, 14, 15, 16, 17] {
+            let named = Folder {
+                folder_type,
+                display_name: "Inbox",
+                ..folder("ordinary", "0")
+            };
+            let folders = [named, folder("p", "0")];
+            for req in [
+                update("ordinary", "0"),
+                update("ordinary", "p"),
+                delete("ordinary"),
+            ] {
+                assert!(
+                    req.validate(KEY, &folders).is_ok(),
+                    "type {folder_type}: {req:?}"
+                );
+            }
+        }
     }
 
     #[test]
