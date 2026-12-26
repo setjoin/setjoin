@@ -14,6 +14,7 @@ pub mod dav;
 pub mod http;
 mod ical_wire;
 pub mod imip;
+pub mod org_freebusy;
 pub mod sql;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
