@@ -46,6 +46,7 @@ pub mod drive;
 pub mod drive_git_handler;
 pub mod drive_git_repo_adapter;
 pub mod drive_native;
+pub mod eas_attachment_fetch_adapter;
 pub mod eas_command_adapter;
 pub mod eas_handler;
 pub mod ews_handler;
