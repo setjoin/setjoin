@@ -190,7 +190,7 @@ export function simulateChange(
 			return finish('blocked');
 		}
 		// EmailTemplate/set upserts by name. Never silently replace another row.
-		if (target.kind === 'template' && editor.rows.some(row => row.id !== id && nameOf(row) === target.name.trim())) {
+		if (target.kind === 'template' && editor.rows.some(row => row.id !== id && nameOf(row).trim() === target.name.trim())) {
 			return finish('blocked');
 		}
 		if (target.kind === 'signature') {
@@ -308,7 +308,8 @@ export function welcomeLayout(observation: Readonly<{
 }>) {
 	const { width, dirty, bodyBottom, caretBottom, test, save, discard } = observation;
 	const controls = [test, save, discard];
-	const clipped = controls.filter(c => c.left < 0 || c.left + c.width > width
+	const clipped = controls.filter(c => ![c.left, c.top, c.width, c.height, c.textWidth].every(Number.isFinite)
+		|| c.width <= 0 || c.height <= 0 || c.left < 0 || c.left + c.width > width
 		|| c.width < c.textWidth || !c.label.trim()).map(c => c.label);
 	const unreachable = (dirty ? controls : [test]).filter(c => !c.reachable).map(c => c.label);
 	const overlaps = controls.some((a, index) => a.top < Math.max(bodyBottom, caretBottom)
