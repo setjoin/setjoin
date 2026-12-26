@@ -20,6 +20,7 @@ pub mod dkim_rotation_ledger;
 pub mod dkim_selector_guard;
 pub mod dlp;
 pub mod dmarc;
+pub mod dmarc_align_policy_guard;
 pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;
 pub mod exchange_smime_facade;
