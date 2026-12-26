@@ -16,6 +16,8 @@ mod filter_sort;
 #[path = "functions_x01.rs"]
 pub(crate) mod functions_x01;
 
+mod array_shape;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2238,21 +2240,32 @@ fn read_cell_value(
     sheet_index: usize,
     address: CellAddr,
 ) -> Value {
+    match lookup_cell_value(workbook, overlay, sheet_index, address) {
+        Ok(cell) => Value::from_cell_value(cell),
+        Err(literal) => Value::error(literal),
+    }
+}
+
+/// Borrow first so array operations can budget repeated text before copying.
+fn lookup_cell_value<'a>(
+    workbook: &'a Workbook,
+    overlay: &'a ResultOverlay,
+    sheet_index: usize,
+    address: CellAddr,
+) -> Result<&'a CellValue, &'static str> {
     // Check overlay first so live spilled ghost values shadow absent sheet
     // slots, while formula cells never fall back to untrusted `cell.cached`.
     if let Some(result) = overlay.get(&(sheet_index, address)) {
-        return Value::from_cell_value(result);
+        return Ok(result);
     }
-    let Some(sheet) = workbook.sheet(sheet_index) else {
-        return Value::error(ERR_REF);
-    };
+    let sheet = workbook.sheet(sheet_index).ok_or(ERR_REF)?;
     let Some(cell) = sheet.cell(address) else {
-        return Value::Empty;
+        return Ok(&CellValue::Empty);
     };
     if cell.formula.is_some() {
-        return Value::error(ERR_CYCLE);
+        return Err(ERR_CYCLE);
     }
-    Value::from_cell_value(&cell.value)
+    Ok(&cell.value)
 }
 
 fn evaluate_call(
@@ -2747,6 +2760,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
+        _ if array_shape::arity(name).is_some() => array_result(array_shape::evaluate(name,args,ctx)),
         _ => crate::functions_x03::evaluate(name, args.iter().cloned().map(Value::coerce_number))
             .unwrap_or_else(|| crate::functions_x02::evaluate(name,args)),
     }

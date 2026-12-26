@@ -845,6 +845,69 @@ full results after editing A1, then saves, reopens and shrinks the spills.
 **Native Windows Excel LTSC 2024 parity is pending**, including collation,
 blank and error behavior, spill metadata and recalculation on reopen.
 
+## Array slicing, stacking and reshaping (X08, #1137)
+
+`src/eval/array_shape.rs` evaluates scalars, rectangular literals, ranges,
+spill references and nested arrays through C02 and C04. Calls are
+case-insensitive and accept the XLSX `_xlfn.` prefix. Formula text survives
+save/reopen. Only the final array needs space on the worksheet. C04 places
+multi-cell results, reports `#SPILL!` for obstructions and removes stale
+followers on resize. A one-cell result becomes a scalar reference before
+the enclosing formula evaluates. Scalar functions, error handlers, data
+validation and conditional formatting see the cell value. Aggregates keep
+reference semantics and a selected blank remains an explicit argument.
+Empty arrays give `#CALC!`. Blank cells become zero on output. Errors in
+the input grid stay in their corresponding cells unless filtered out.
+
+Counts, dimensions, indices and ignore flags use scalar numeric coercion
+and must be integral. Invalid arity and failed numeric coercion give
+`#VALUE!`. Errors in scalar controls propagate. A missing optional argument
+uses its default.
+
+- `CHOOSECOLS` and `CHOOSEROWS` accept one or more selectors, including
+  row or column vectors. Positive indices start at 1 and -1 selects the
+  last column or row. Order and duplicates are preserved. Zero or an
+  absolute index greater than the dimension gives `#VALUE!`.
+- `DROP` and `TAKE` count from the start for positive counts and from the
+  end for negative counts. An omitted axis stays intact. At least one
+  count is required. X08 checks an explicit zero on either supplied axis
+  before slicing that axis and returns `#VALUE!`. For example,
+  `TAKE(A1:B2,,1)` selects the first column and `TAKE(A1:B2,0,1)` gives
+  `#VALUE!`. The same distinction applies to `DROP`. Taking beyond the
+  dimension clamps to the full extent. Dropping the full extent or more
+  gives `#CALC!`.
+- `EXPAND(array,rows,[columns],[pad_with])` keeps the source at the top
+  left. Omitted dimensions keep their original size. A smaller dimension
+  gives `#VALUE!`. Padding defaults to `#N/A`.
+- `HSTACK` appends columns at the maximum input height. `VSTACK` appends
+  rows at the maximum input width. Both fill uncovered cells with `#N/A`.
+- `TOCOL` and `TOROW` scan rows first unless `scan_by_column` is true.
+  Ignore flags 0 (default), 1, 2 and 3 retain everything, skip blanks,
+  skip errors or skip both, respectively. Zero and empty text survive
+  blank filtering. An empty result gives `#CALC!`.
+- `TRANSPOSE` maps each input (row, column) to (column, row).
+  `WRAPCOLS` fills down each column and `WRAPROWS` fills across each row.
+  Both require a vector and a positive integer wrap count. A two-dimensional
+  input or a non-numeric or fractional count gives `#VALUE!`. An integer
+  count below 1 gives `#NUM!`. The last group is padded to the count with
+  the supplied scalar or `#N/A`.
+
+Dense buffers are limited to 65,536 cells. Saturating size arithmetic,
+work and element checks precede allocation. Repeated text is charged
+before copying. Limit failures abort recalculation atomically with
+`Error::LimitExceeded`, including inside `IFERROR`. Range slices read only
+selected coordinates from the live calculation overlay and literal cells.
+When ignoring blanks, row-order scans and vector scans can reuse sparse
+range items. Other flattening scans require a bounded dense input.
+
+Run `cargo test -p setjoin-spreadsheet --test x08_array_shape` from
+`server/`. The synthetic suite checks all twelve functions on clean and
+cache-poisoned XLSX data, incremental updates after editing A1, full
+recalculation, save/reopen, blockers and recovery. It also covers a forged
+follower, resizing, grid edges and resource limits. **Native Windows Excel
+LTSC 2024 parity remains pending**, including zero versus omitted counts
+and native reopen of the generated files.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
