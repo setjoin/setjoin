@@ -762,7 +762,9 @@ section. `numbering()` exposes abstract levels and instance overrides.
 Paragraph counter snapshots are keyed by list instance. A section break
 continues the same instance unless `w15:restartNumberingAfterBreak` is set.
 Direct levels precede style associations. `startOverride` precedes the
-replacement or abstract level start.
+replacement or abstract level start. Advancing the ancestor selected by
+`lvlRestart` or any higher ancestor clears the deeper counter immediately.
+The default selects the parent. Zero disables restarts from ancestor advances.
 
 Default package limits apply, with 8 MiB per XML part, 262,144 nodes per
 part, XML depth 64, bounded attributes and namespace declarations, 4,096
@@ -771,7 +773,9 @@ columns. Only the admitted UTF-8 XML parts and internal relationship targets
 are supported. Refusals include DTDs, processing instructions, fields,
 external links, attached templates, macros, ActiveX, scripts, embedded
 objects, secondary relationship files, custom XML bindings and alternate
-style sheets. This is a formatting subset. Unsupported nested formatting
+style sheets. Only DrawingML fonts in `word/theme/theme1.xml` may carry an
+unqualified `script` attribute with a four-letter ASCII writing-system tag.
+This is a formatting subset. Unsupported nested formatting
 such as conditional table rules stays in the XML without contributing to
 preview. There is no theme color computation, list label rendering, section
 pagination, SDT content editing or general Word schema validation.

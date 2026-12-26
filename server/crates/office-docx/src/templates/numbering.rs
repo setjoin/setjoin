@@ -5,7 +5,7 @@ pub struct Level {
     pub start: u32,
     pub format: Option<String>,
     pub text: Option<String>,
-    /// Zero-based triggering level. None means never restart.
+    /// Deepest zero-based ancestor that triggers a restart. None means never restart.
     pub restart_after: Option<u8>,
     pub paragraph_style: Option<String>,
     pub properties: Formatting,
@@ -238,7 +238,7 @@ impl Numbering {
         for i in level + 1..9 {
             if self
                 .level(num_id, i)
-                .is_ok_and(|l| l.restart_after == Some(level))
+                .is_ok_and(|l| l.restart_after.is_some_and(|r| level <= r))
             {
                 counters[usize::from(i)] = None;
             }

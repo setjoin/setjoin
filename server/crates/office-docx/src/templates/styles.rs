@@ -78,17 +78,18 @@ pub(super) fn properties(n: Node<'_, '_>, out: &mut Formatting) -> Result<()> {
         if toggle(&key) {
             flag(p.attribute((W, "val")).unwrap_or("1"))?;
         }
-        if p.attributes().len() == 0 {
+        let mut has_word_attribute = false;
+        for a in p.attributes().filter(|a| a.namespace() == Some(W)) {
+            let attr_key = if a.name() == "val" {
+                key.clone()
+            } else {
+                format!("{key}.{}", a.name())
+            };
+            out.insert(attr_key, a.value().to_owned());
+            has_word_attribute = true;
+        }
+        if !has_word_attribute {
             out.insert(key, "1".into());
-        } else {
-            for a in p.attributes().filter(|a| a.namespace() == Some(W)) {
-                let attr_key = if a.name() == "val" {
-                    key.clone()
-                } else {
-                    format!("{key}.{}", a.name())
-                };
-                out.insert(attr_key, a.value().to_owned());
-            }
         }
         if out.len() > 256 {
             return Err(Error::Limit("properties"));

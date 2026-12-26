@@ -8,6 +8,7 @@ use roxmltree::{Document, ParsingOptions};
 const DOTX: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.template.main+xml";
 pub(super) const THEME: &str = "word/theme/theme1.xml";
+const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 
 pub(super) struct Parts {
     pub xml: BTreeMap<String, String>,
@@ -23,10 +24,18 @@ pub(super) fn header_footer(path: &str) -> Option<&'static str> {
 }
 
 pub(super) fn parse(text: &str) -> Result<Document<'_>> {
+    parse_part(text, false)
+}
+
+fn parse_part(text: &str, is_theme: bool) -> Result<Document<'_>> {
     // Bound attribute comparisons and namespace expansion before tree construction.
-    if text.matches("xmlns").count() > 256 || text.split('<').any(|s| s.matches('=').count() > 128)
-    {
-        return Err(Error::Limit("XML attributes"));
+    let mut namespaces = 0;
+    for fragment in text.split('<').skip(1) {
+        let header = crate::model::tag_header(fragment).unwrap_or(fragment);
+        namespaces += header.matches("xmlns").count();
+        if namespaces > 256 || header.matches('=').count() > 128 {
+            return Err(Error::Limit("XML attributes"));
+        }
     }
     let doc = Document::parse_with_options(
         text,
@@ -78,9 +87,16 @@ pub(super) fn parse(text: &str) -> Result<Document<'_>> {
             || name.ends_with("prchange")
             || n.attributes().any(|a| {
                 let key = a.name().to_ascii_lowercase();
+                // DrawingML supplemental fonts use ISO 15924 writing-system tags.
+                let font_script = is_theme
+                    && n.has_tag_name((DRAWING, "font"))
+                    && a.namespace().is_none()
+                    && a.name() == "script"
+                    && a.value().len() == 4
+                    && a.value().bytes().all(|b| b.is_ascii_alphabetic());
                 key.starts_with("on")
                     || key.contains("macro")
-                    || key.contains("script")
+                    || (key.contains("script") && !font_script)
                     || ["javascript:", "vbscript:", "data:text/"]
                         .iter()
                         .any(|scheme| {
@@ -149,17 +165,15 @@ impl Parts {
                 continue;
             }
             let text = String::from_utf8(data).map_err(|_| Error::Invalid("UTF-8"))?;
-            let doc = parse(&text)?;
+            let doc = parse_part(&text, path == THEME)?;
             for node in doc.descendants().filter(Node::is_element) {
                 // This subset has no secondary relationship files. Never import
                 // a style with a dangling binding into the target package.
-                if let Some(a) = node.attributes().find(|a| a.namespace() == Some(REL)) {
+                for a in node.attributes().filter(|a| a.namespace() == Some(REL)) {
                     if path != DOCUMENT_PART
                         || a.name() != "id"
-                        || !matches!(
-                            node.tag_name().name(),
-                            "headerReference" | "footerReference"
-                        )
+                        || !(node.has_tag_name((W, "headerReference"))
+                            || node.has_tag_name((W, "footerReference")))
                     {
                         return Err(missing("relationship", a.value()));
                     }

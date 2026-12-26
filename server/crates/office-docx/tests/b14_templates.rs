@@ -15,6 +15,8 @@ const NUM: &str = "word/numbering.xml";
 const TYPES: &str = "[Content_Types].xml";
 const RELS: &str = "word/_rels/document.xml.rels";
 const SETTINGS: &str = "word/settings.xml";
+const THEME: &str = "word/theme/theme1.xml";
+const DRAWING: &str = "http://schemas.openxmlformats.org/drawingml/2006/main";
 const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
 const STYLES: &str = r#"
@@ -121,6 +123,114 @@ fn counters(doc: &TemplateDocument) -> Vec<u32> {
         .filter_map(|p| p.list.as_ref())
         .map(|l| l.counters[l.level as usize].unwrap())
         .collect()
+}
+
+#[test]
+fn three_level_restart_thresholds_clear_snapshots_before_the_next_item() {
+    for (restart, levels, expected, after_root) in [
+        (None, &[0, 1, 2, 2, 0, 2][..], &[1, 1, 6, 7, 2, 6][..], None),
+        (
+            Some(0),
+            &[0, 1, 2, 1, 2, 0, 2],
+            &[1, 1, 6, 2, 7, 2, 8],
+            Some(7),
+        ),
+        (
+            Some(1),
+            &[0, 1, 2, 1, 2, 0, 2],
+            &[1, 1, 6, 2, 7, 2, 6],
+            None,
+        ),
+    ] {
+        let restart = restart
+            .map(|v| format!("<w:lvlRestart w:val='{v}'/>"))
+            .unwrap_or_default();
+        let mut files = parts();
+        replace(
+            &mut files,
+            NUM,
+            "</w:abstractNum>",
+            &format!("<w:lvl w:ilvl='2'><w:start w:val='6'/>{restart}</w:lvl></w:abstractNum>"),
+        );
+        let body = levels
+            .iter()
+            .map(|level| {
+                format!(
+                    "<w:p><w:pPr><w:numPr><w:ilvl w:val='{level}'/>\
+                     <w:numId w:val='8'/></w:numPr></w:pPr></w:p>"
+                )
+            })
+            .collect::<String>();
+        files.insert(DOC.into(), support::wrap_document(&body));
+        let doc = TemplateDocument::open(&package(files)).unwrap();
+        let snapshot = doc.structure().paragraphs[levels.len() - 2]
+            .list
+            .as_ref()
+            .unwrap();
+        assert_eq!(snapshot.level, 0);
+        assert_eq!(snapshot.counters[2], after_root, "{restart}");
+        assert_eq!(counters(&doc), expected, "{restart}");
+    }
+}
+
+#[test]
+fn every_relationship_attribute_requires_a_word_reference() {
+    for (from, to) in [
+        ("r:id=\"header\"", "r:id='header' r:embed='lost'"),
+        ("r:id=\"footer\"", "r:id='footer' r:link='lost'"),
+        (
+            "<w:headerReference",
+            "<x:headerReference xmlns:x='urn:other'",
+        ),
+        (
+            "<w:footerReference",
+            "<x:footerReference xmlns:x='urn:other'",
+        ),
+    ] {
+        assert!(
+            matches!(
+                TemplateDocument::open(&changed(DOC, from, to)),
+                Err(Error::Missing {
+                    kind: "relationship",
+                    ..
+                })
+            ),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn text_does_not_consume_xml_header_limits() {
+    let input = changed(DOC, "Report", &"xmlns=value ".repeat(300));
+    assert_eq!(TemplateDocument::open(&input).unwrap().save(), input);
+    let attrs = (0..129).map(|i| format!(" a{i}='0'")).collect::<String>();
+    let declarations = (0..257)
+        .map(|i| format!("<w:t xmlns:p{i}='urn:test'/>"))
+        .collect::<String>();
+    for markup in [
+        format!("<w:t{attrs}/>"),
+        format!("<w:t marker='>'{attrs}/>"),
+        declarations,
+    ] {
+        assert_eq!(
+            TemplateDocument::open(&changed(DOC, "<w:t>Report</w:t>", &markup)).unwrap_err(),
+            Error::Limit("XML attributes")
+        );
+    }
+}
+
+#[test]
+fn foreign_attributes_do_not_mask_word_toggles() {
+    let input = changed(
+        DOC,
+        "<w:rStyle w:val=\"Em\"/>",
+        "<w:b w14:foo='1'/><w:i w14:foo='1' w:val='0'/>",
+    );
+    let doc = TemplateDocument::open(&input).unwrap();
+    let run = doc.effective(0, Some(0)).unwrap();
+    assert_eq!(run["rPr.b"], "1");
+    assert_eq!(run["rPr.i"], "0");
 }
 
 #[test]
@@ -614,7 +724,7 @@ fn corrupt_or_excessive_inputs_are_refused() {
         );
     }
     let deep_xml = format!("{}{}", "<w:x>".repeat(65), "</w:x>".repeat(65));
-    for data in [deep_xml, "xmlns".repeat(257), "x".repeat(8 * 1024 * 1024)] {
+    for data in [deep_xml, "x".repeat(8 * 1024 * 1024)] {
         assert!(TemplateDocument::open(&changed(DOC, "Report", &data)).is_err());
     }
     let huge =
@@ -750,12 +860,57 @@ fn missing_bindings_and_malformed_manifests_are_diagnostic() {
     ));
 }
 
-#[test]
-fn compatible_theme_and_inherited_numbering() {
+fn themed_parts(fonts: &str) -> Parts {
     let mut files = parts();
-    files.insert("word/theme/theme1.xml".into(),"<a:theme xmlns:a='http://schemas.openxmlformats.org/drawingml/2006/main' name='Synthetic'/>".into());
+    files.insert(
+        THEME.into(),
+        format!("<a:theme xmlns:a='{DRAWING}' name='Synthetic'>{fonts}</a:theme>"),
+    );
     replace(&mut files,RELS,"</Relationships>",&format!("<Relationship Id='theme' Type='{REL}/theme' Target='/word/theme/theme1.xml'/></Relationships>"));
     replace(&mut files,TYPES,"</Types>","<Override PartName='/word/theme/theme1.xml' ContentType='application/vnd.openxmlformats-officedocument.theme+xml'/></Types>");
+    files
+}
+
+#[test]
+fn script_is_only_a_font_tag_in_a_drawingml_theme() {
+    let fonts =
+        "<a:font script='Hans' typeface='SimSun'/><a:font script='Jpan' typeface='Meiryo'/>";
+    let original = package(themed_parts(fonts));
+    let mut doc = TemplateDocument::open(&original).unwrap();
+    for invalid in [
+        "<a:font script='Han'/>",
+        "<a:font script='Hans1'/>",
+        "<a:font script='Ha12'/>",
+        "<a:font script='Hän'/>",
+        "<a:font a:script='Hans'/>",
+        "<a:font Script='Hans'/>",
+        "<font script='Hans'/>",
+        "<a:latin script='Hans'/>",
+        "<a:font script='Hans' onclick='x'/>",
+    ] {
+        assert!(
+            matches!(
+                doc.apply(Change::Template(&package(themed_parts(invalid)))),
+                Err(Error::UnsafePart(_))
+            ),
+            "{invalid}"
+        );
+    }
+    let other = changed(
+        STYLE,
+        "<w:b/>",
+        &format!("<a:font xmlns:a='{DRAWING}' script='Hans'/>"),
+    );
+    assert!(matches!(
+        doc.apply(Change::Template(&other)),
+        Err(Error::UnsafePart(_))
+    ));
+    assert_eq!(doc.save(), original);
+}
+
+#[test]
+fn compatible_theme_and_inherited_numbering() {
+    let mut files = themed_parts("<a:font script='Hans' typeface='SimSun'/>");
     let mut doc = TemplateDocument::open(&package(files.clone())).unwrap();
     replace(
         &mut files,
