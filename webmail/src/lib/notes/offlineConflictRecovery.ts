@@ -107,6 +107,10 @@ function sameVersion(a: Version, b: Version): boolean {
 	return a.revision === b.revision && a.body === b.body;
 }
 
+function atOrBefore(a: Version, b: Version): boolean {
+	return a.revision < b.revision || sameVersion(a, b);
+}
+
 function sameDraft(a: Comparison, b: Comparison): boolean {
 	return sameScope(a.scope, b.scope) && sameVersion(a.base, b.base)
 		&& a.local.operationId === b.local.operationId && a.local.body === b.local.body;
@@ -131,9 +135,11 @@ function plan(comparison: Comparison, choice?: Resolution): Write | null {
 
 function matchesReceipt(current: Comparison, receipt: Receipt, choice?: Resolution): boolean {
 	const { comparison, write } = receipt;
-	if (!sameDraft(current, comparison) || write.operationId !== current.local.operationId
-		|| write.expectedRevision !== comparison.remote.revision) return false;
 	// A retry can see a newer head, including the result of its own write.
+	if (!comparison?.remote || !validVersion(comparison.remote)
+		|| !atOrBefore(current.base, comparison.remote) || !atOrBefore(comparison.remote, current.remote)
+		|| !sameDraft(current, comparison) || write?.operationId !== current.local.operationId
+		|| write.expectedRevision !== comparison.remote.revision || typeof write.body !== 'string') return false;
 	if (!choice && comparison.base.revision !== comparison.remote.revision) {
 		// A previously resolved conflict can be reopened without the original
 		// choice. A separate copy must still contain the exact offline draft.
@@ -156,8 +162,7 @@ export function reconnectPage(
 	const { base, local } = page;
 	const { remote, receipt } = check;
 	if (!validVersion(base) || !validVersion(remote) || (local && !validDraft(local))
-		|| remote.revision < base.revision
-		|| (remote.revision === base.revision && remote.body !== base.body)) {
+		|| !atOrBefore(base, remote)) {
 		return Object.freeze({ state: 'inconsistent-revision' } as const);
 	}
 	if (!local) return Object.freeze({ state: 'current', remote: versionSnapshot(remote) } as const);
@@ -173,7 +178,7 @@ export function reconnectPage(
 		const state = matchesReceipt(comparison, receipt, choice) ? 'replayed' : 'operation-collision';
 		return Object.freeze({ state, comparison } as const);
 	}
-	if (local.body === remote.body || local.body === base.body) {
+	if (!choice && (local.body === remote.body || local.body === base.body)) {
 		return Object.freeze({ state: 'no-change', comparison } as const);
 	}
 	if (!editable(check)) return Object.freeze({ state: 'read-only', comparison } as const);
