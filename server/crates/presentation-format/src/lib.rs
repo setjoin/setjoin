@@ -85,6 +85,7 @@
 #![forbid(unsafe_code)]
 
 pub mod a11y_deck_audit;
+pub mod anim_timing_guard;
 pub mod animation;
 pub mod animation_timeline;
 mod archive;
