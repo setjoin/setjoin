@@ -25,7 +25,7 @@
 		de: {
 			checking: 'Zugriff wird geprüft…',
 			unavailable: 'Gruppenräume nicht verfügbar',
-			detail: 'Öffne eine Besprechung in Meet, um Gruppenräume zu nutzen.',
+			detail: 'Öffnen Sie eine Besprechung in Meet, um Gruppenräume zu nutzen.',
 			back: 'Zurück zu Meet'
 		}
 	}[$locale]);
