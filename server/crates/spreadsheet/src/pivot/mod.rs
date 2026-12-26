@@ -287,6 +287,9 @@ impl Workbook {
 
     /// Change the interpretation of serials without changing stored numbers.
     pub fn set_date_1904(&mut self, enabled: bool) -> Result<()> {
+        if self.calculates_on_edit() && enabled != self.date_1904() {
+            return self.automatic_edit(|book| book.set_date_1904(enabled));
+        }
         let raw = self.meta.workbook_pr.as_deref().unwrap_or("<workbookPr/>");
         let start = crate::xml::start_tag_slice(raw, 0).ok_or_else(|| invalid("workbookPr"))?;
         let mut tag = crate::xml::set_attr(start, "date1904", if enabled { "1" } else { "0" });
@@ -294,9 +297,17 @@ impl Workbook {
         self.meta.workbook_pr = Some(tag);
         if self.meta.date_1904 != enabled {
             self.meta.date_1904 = enabled;
-            // Date functions can depend on the epoch even without cell references.
-            // Coupon schedules depend on the calendar behind the raw serials.
-            // Calendar-based depreciation depends on the epoch even when no serial changes.
+            // Changing the epoch reinterprets existing serials, including dates used
+            // by calendar formulas, coupon schedules and depreciation.
+            for sheet in &mut self.sheets {
+                for row in sheet.rows.values_mut() {
+                    for cell in row.cells.values_mut() {
+                        if let CellValue::Date(date) = &mut cell.value {
+                            *date = ExcelDate::from_workbook_serial(date.serial(), enabled)?;
+                        }
+                    }
+                }
+            }
             self.calc.dirty_all = true;
             self.drop_caches_on_save = true;
             self.full_calc_on_load = true;

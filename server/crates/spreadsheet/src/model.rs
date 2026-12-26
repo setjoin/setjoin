@@ -1719,6 +1719,9 @@ impl Workbook {
         addr: CellAddr,
         format: &CellFormat,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.set_cell_format(sheet_index, addr, format));
+        }
         self.ensure_sheet_index(sheet_index)?;
         let date_format = is_date_format_code(&format.number_format);
         let style = self.styles.register_format(format)?;
@@ -1733,6 +1736,9 @@ impl Workbook {
         addr: CellAddr,
         code: &str,
     ) -> Result<()> {
+        if self.calculates_on_edit() {
+            return self.automatic_edit(|book| book.set_number_format(sheet_index, addr, code));
+        }
         self.ensure_sheet_index(sheet_index)?;
         if code.is_empty() {
             return Err(Error::Invalid(

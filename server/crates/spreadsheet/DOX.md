@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C03, C04, C05, C06, C07, C08)
+# Spreadsheet engine (C01–C09, X01–X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -197,9 +197,8 @@ is public.
   copy and move return `Error::Unsupported` so preserved sheet-title metadata
   cannot go stale; content edits and active-tab changes remain allowed.
   `docProps/app.xml` is otherwise preserved byte-for-byte and is never updated.
-- **Not in this slice:** deleting or renaming sheets, copying sheet-scoped
-  names, copying/moving relationships of unsupported objects and rewriting
-  defined names for sheet copy.
+- C05 covers sheet deletion and local name copying. Sheet renaming and
+  copying relationships of unsupported objects remain outside the profile.
 
 ## Row and column edits and reference semantics
 
@@ -268,8 +267,8 @@ the model, source file or existing destinations.
   existing destinations untouched. `save_new` remains no-clobber.
 - **Not covered by translation:** `sheetViews` selections/active cells are
   preserved verbatim (view hints, not data), row/column outline grouping
-  attributes are not resized, and no sheet rename/delete or defined-name
-  creation beyond translated references is offered. Excel's exact
+  attributes are not resized, and grid edits do not create names or
+  rename or delete sheets. Excel's exact
   recalculate/merge/outline behaviour for these edits is not cross-checked
   against a native build here.
 
@@ -291,8 +290,8 @@ parentheses, unary `+`/`-`, postfix `%` (chainable, dividing by 100), `^`
 (left-associative). Numeric literals must be finite decimal/exponent values;
 text literals use doubled `""` escaping; error literals come from
 `ERROR_LITERALS`; `TRUE`/`FALSE` literals and zero-argument `TRUE()`/`FALSE()`
-are supported. Function calls accept omitted arguments between commas
-(evaluated as empty). Parser and evaluator recursion is bounded to 256
+are supported. Calls preserve omitted arguments for defaults and lambda
+parameters. The parser uses precedence climbing. Parser and evaluator recursion is bounded to 256
 expression levels, including nested defined-name expansion and iterative
 binary/postfix chains counted while wrapping AST nodes, and AST drops are
 iterative; a formula over the bound or with invalid syntax evaluates to
@@ -313,9 +312,10 @@ as their numeric workbook-system serial.
 An unqualified reference inside a defined name resolves against the sheet of
 the formula using the name (the same deterministic caller-sheet context used
 by dependency extraction), while qualified references keep their sheet target.
-Defined-name recursion is detected internally (never recursing without bound)
+Ordinary defined-name recursion is detected internally
 and resolves to the native error `#VALUE!` while `RecalcReport::cycle_cells`
-reports the affected cells. Defined-name evaluation is memoized per caller
+reports the affected cells. X10 handles recursive lambda bodies separately.
+Defined-name evaluation is memoized per caller
 sheet and runs under a bounded work budget for each formula cell. Each
 recalculation run enforces per-cell work, materialized-value-element and
 defined-name cache-byte budgets plus overall work and element budgets across all
@@ -336,15 +336,13 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
-`Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
-order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
-the selected/failed arguments as needed, while malformed-arity calls to those
-six functions still evaluate their provided arguments so cycle or missing-cell
-errors are not masked by the arity error.
+Each output cell holds a scalar `CellValue`. Empty references produce zero
+at the top level. C04 places rectangular results and supports explicit
+`@` intersection. Scalar coercion of a multi-cell range gives `#VALUE!`.
+Binary operators propagate errors from left to right. X09 selects branches
+lazily. Malformed calls to conditionals, information predicates, `ERROR.TYPE`
+and `SUBTOTAL` still check arguments for internal cycles before returning
+an arity error.
 
 - Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
   1/0, and text to a trimmed finite decimal/exponent number (including an
@@ -369,109 +367,22 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-The core evaluator supports `SUM`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+The core evaluator supports `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA`, `ISBLANK`, `NOW`, `TODAY`, `RAND` and `RANDBETWEEN`. Aggregate over ranges and single-cell
-references ignores empty, text and boolean items; `COUNT` also ignores error
+`ISERROR`, `ISNA`, `ISBLANK`, `NOW`, `TODAY`, `RAND` and `RANDBETWEEN`. Numeric aggregation over
+ranges and single-cell references ignores empty, text and boolean items; `COUNT` also ignores error
 items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
 returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
 
-### Conditional sums, rounding and aggregation (X01)
-
-The per-function matrix and synthetic ledger in [x01_sum_round.rs](tests/x01_sum_round.rs)
-cover scalar finite numbers and native error literals. The suite checks all
-eleven functions after an edit, full and incremental recalculation, XLSX save
-and reopen, including deliberately wrong numeric and error caches in the
-inputs and outputs. It checks rounded currency and integer examples exactly
-and uses absolute or relative tolerance 1e-12 for other floating comparisons.
-Windows Excel LTSC 2024 comparison remains unverified.
-
-- `SUM` and `SUMSQ` follow the reference and literal coercions above.
-  `SUMPRODUCT` requires equal dimensions and treats nonnumeric array entries
-  as zero. Sparse ranges retain positions, including spill followers. Empty
-  ranges return a blank at every position, even across an entire worksheet.
-- `SUMIF` and `SUMIFS` support numeric and text comparisons, case-insensitive
-  `*`, `?` and `~` escapes. Only selected amounts contribute errors.
-  A truly blank cell matches `""` and `"<>0"`. It fails `0`, `"=0"` and
-  `"<>"`. Numeric zero has the opposite results for these criteria.
-  Direct A1 `SUMIF` sum ranges use the criteria shape from their top-left
-  cell in both evaluation and dependency collection. Other range sources
-  and all `SUMIFS` pairs require matching dimensions.
-- `ROUND`, `ROUNDDOWN` and `ROUNDUP` truncate the digit argument and keep
-  the C02 limit of -15 through 15, returning `#NUM!` for unsupported precision
-  or scaling overflow. They round ties away from zero, truncate toward zero
-  and round away from zero respectively. `MROUND` rounds to a same-sign
-  multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
-  Remainders use the shortest decimal representation of the f64 inputs.
-- `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
-  them. Both skip filtered rows and nested totals. Only codes 1–11 need
-  filter-column values to distinguish the two kinds of hidden rows.
-  Saved table value lists and custom comparisons treat blanks as distinct
-  from zero. A hidden row passing the filter counts as manually hidden.
-  The engine does not reapply filters to visible rows or implement
-  worksheet-level AutoFilter, color, icon or dynamic filters.
-- `AGGREGATE` (also `_xlfn.AGGREGATE`) implements selectors 1–19. Options
-  0, 2, 4 and 6 include filtered and manually hidden rows. Options 1, 3,
-  5 and 7 omit both. Options 0–3 skip nested totals and 4–7 retain them.
-  Options 2, 3, 6 and 7 omit errors. Option 4 ignores nothing. Direct
-  calculated arrays lose row visibility. The 255-argument limit allows
-  253 references for `AGGREGATE` and 254 for `SUBTOTAL`.
-
-### Numeric bounds and transforms (X02, #1081)
-
-`src/functions_x02.rs` handles 26 case-insensitive names, including their
-`_xlfn.` spellings. Results are scalar numbers except for the text returned
-by `BASE` and `ROMAN`. Numeric zeros have a positive sign. Errors keep their
-native type through recalculation.
-
-- `CEILING.MATH`, `CEILING.PRECISE`, `ISO.CEILING`, `FLOOR.MATH` and
-  `FLOOR.PRECISE` use absolute significance. Zero significance returns zero.
-  Nonzero mode reverses rounding for negative inputs in the two MATH variants.
-  If division by the step overflows, the step is too small to change the
-  represented input. The five rounding functions return that input. Overflow
-  in the final rounded product still returns `#NUM!`.
-  `EVEN` and `ODD` round away from zero, `INT` rounds down, and `TRUNC`
-  drops decimal places toward zero, including positions left of the point.
-- `EXP`, `LN`, `LOG`, `LOG10`, `POWER`, `SQRT` and `SQRTPI` return `#NUM!`
-  for non-real or non-finite results. `POWER(0,0)` returns `#NUM!`.
-  Zero to a negative power and a logarithm base of one return `#DIV/0!`.
-- `ABS`, `SIGN`, `PI`, `MOD` (divisor sign), `QUOTIENT` (toward zero)
-  and `PRODUCT` share the evaluator's coercion rules. Both division functions
-  reject zero divisors. `PRODUCT` uses the aggregate reference rules above.
-  Rounding to a step, `MOD` and `QUOTIENT` check apparent decimal multiples
-  by multiplying the shortest decimal representation of the step by the
-  candidate integer and comparing exactly with the input's decimal value.
-  This keeps `0.3/0.1` at three steps and preserves the remainder in
-  `MOD(1+2^-52,0.5)`.
-- `BASE` accepts nonnegative numbers below 2^53 and padding up to 255 digits.
-  `DECIMAL` accepts up to 255 characters and skips leading ASCII spaces.
-  Both support radices 2–36.
-- `ROMAN` emits forms 0–4 for 1–3999 and empty text for zero. `ARABIC`
-  checks the 255 UTF-16 code unit limit before trimming outer ASCII spaces.
-  It accepts case-insensitive Roman symbols, optionally preceded by a single
-  minus sign. It subtracts each symbol smaller than the largest to its right,
-  so `IIV` is 3, `CMIC` is 999 and 255 consecutive `M` symbols give 255000.
-  Empty or all-space input yields zero. Excess length, invalid symbols and a
-  bare minus sign yield `#VALUE!`.
-
-`tests/x02_math_bounds.rs` uses synthetic inputs and checks every function
-through clean and deliberately incorrect XLSX caches, input edits, incremental
-and full recalculation, and save/reopen. The seven exponential, logarithmic,
-power and root functions above use relative tolerance 2e-15 and absolute
-tolerance zero. All other results, types and errors compare exactly.
-Native Excel LTSC 2024 comparison remains pending X32, including sign and
-whitespace handling, noncanonical Roman spellings and rounding near adjacent
-floating-point values.
-
 ### Defined-name API
 
 `Workbook::{defined_names, defined_name, set_defined_name,
-remove_defined_name}` expose workbook-scoped defined names; sheet-scoped
-(`localSheetId`) names remain refused. `validate_defined_name` enforces Excel's
+remove_defined_name}` expose workbook-scoped defined names; C05 also supports
+sheet-scoped names (`localSheetId`). `validate_defined_name` enforces Excel's
 naming shape (1–255 characters; starts with a letter, `_` or `\`; remaining
 letters/digits/`_`/`.`/`\`; not `TRUE`/`FALSE`; not an A1 cell reference;
 XML-safe) and `set_defined_name` validates the formula length, XML safety and
@@ -579,6 +490,693 @@ self-referencing formula that also expands an over-depth name still fails
 closed atomically, and a heavy cell cannot leave permanent clean `#VALUE!`
 caches that downstream `IFERROR` formulas could mask.
 
+## Values, dates and formats
+
+The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
+the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
+`None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
+real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
+`hh:mm`) stay numeric rather than being reported as dates. Format classification
+ignores quoted/escaped literals and colour/condition/locale brackets; see
+`format.rs`. The reader preserves `workbookPr@date1904` and raw serials.
+Use `Workbook::serial_day` for a workbook-aware date. `set_date_1904` changes
+interpretation without converting the numbers. C08 calendar formatting and
+text-date validation have no 1904 parity claim.
+
+Existing styles are never rewritten. If no new style is requested,
+`xl/styles.xml` is emitted byte-for-byte. Setting a format appends only:
+custom `numFmt` when no built-in/existing code matches, `font` when no
+matchable existing font matches, a solid `fill`, and an `xf`; container counts
+are updated and the original entries stay at their indices. `CellFormat`
+covers the number format, bold/italic/single underline, font name/size/RGB
+colour, solid RGB fill, horizontal/vertical alignment and wrap text. Fonts with
+properties outside that vocabulary are marked unmatchable so appending never
+silently adopts strikethrough etc. Borders, diagonals, protection, theme/indexed
+colours and other existing style facets survive by untouched style index but
+are not represented by `cell_format` and are not set by `CellFormat`.
+
+## Calculation modes (C03, #1075)
+
+`src/calc_mode.rs` owns the policy and limits. `Workbook::set_calc_mode`
+selects a mode that also survives save and reopen.
+
+- `Automatic` (`auto`) and `AutomaticExceptTables` (`autoNoTable`) calculate
+  immediately on selection and on subsequent cell, formula, name, table,
+  format, date system and grid edits. The exception applies to Excel what-if data tables, which the
+  reader still refuses. Ordinary C05 structured references recalculate in both.
+  An unsuccessful mode switch or automatic calculation leaves the previous
+  workbook, diagnostics and random stream intact.
+- `Manual` (`manual`) leaves the previous formula and spill display values
+  visible. Pair `effective_value` with `is_stale(sheet, address)` or obtain
+  `dirty_cells()` once for a whole view. The graph expands pending edits
+  through names, ranges, cross-sheet references, known spill followers and
+  their consumers. A formula can be stale without a prior display value.
+  Manual saves retain display caches and request recalculation on edits.
+  Stale spill extents collapse to the anchor so an authored blocker survives
+  follower cleanup. On reopen every imported formula cache is unverified.
+- New workbooks and packages without explicit `calcMode` keep C02 batch
+  editing. `calc_mode()` reports the OOXML default `Automatic`, while
+  `calculates_on_edit()` is false until an automatic mode is selected.
+  Batch saves omit dirty caches. In every mode `calculate_now()` runs
+  incremental calculation and `recalculate()` runs full calculation.
+  `evaluate_cell` remains a separate fresh evaluation on a clone.
+
+### Circular components
+
+`set_iteration_settings` takes `IterationSettings`. Defaults are off, 100
+sweeps and a maximum change of 0.001. The API and XML reader reject counts
+outside 1..=10,000 and non-finite or negative tolerances. With iteration
+enabled, iterative DFS splits the residual graph after Kahn ordering into
+strongly connected components. Each numeric cycle starts at zero and reads a
+complete previous sweep in workbook order (Jacobi). Downstream non-circular
+cells run once against the final values. Per run, each component is limited
+to 1,024 members and all sweeps together to 1,000,000 cell evaluations.
+The existing per-cell, 64,000,000-unit total evaluation and spill budgets
+also apply. Limit errors publish no partial calculation.
+
+`last_recalc_report()` includes automatic runs. In iterative mode
+`RecalcReport::cycle_cells` lists evaluated cycle members and
+`iterations` records each component's coordinates, `iterations_run`,
+`max_delta_observed` (the last sweep's largest absolute change),
+`converged` and `failure`. Equality with the tolerance succeeds. A larger
+change on the final sweep retains the last iterate with `IterationLimit`.
+Errors, nonnumeric results, recursive names and array cycles cannot establish
+numeric convergence and report `NonNumericResult`. Reports are in-memory
+snapshots. XLSX preserves the settings and display caches. Unknown `calcPr`
+attributes including qualified attributes survive, with a 65,536-byte XML
+limit on read and write. The reader also enforces the package part limits.
+
+### Volatile inputs and date bases
+
+`set_volatile_context(VolatileContext::fixed(now, seed))` accepts an
+`ExcelDate` and a u64 seed for replay. Supply them again after reopening.
+The default clock samples UTC once per volatile run. X05 supplies the
+random stream. Each successful volatile run advances an explicit seed once.
+SplitMix64 streams depend on the cell location and generation. Retries and
+sweeps reuse the same sample. Incremental calculations refresh volatile
+calls, including those inside names, and their dependents even with no edits.
+Manual edits and display reads consume no draws. `RAND()` returns [0, 1).
+`RANDBETWEEN` samples the inclusive integral interval from ceil(bottom) through
+floor(top). Empty intervals and endpoints outside ±2⁵³ return `#NUM!`.
+
+`NOW()` returns a serial including time and `TODAY()` its floor.
+`Workbook::with_date1904()` starts a workbook with 1904-01-01 at serial zero.
+The reader honors `workbookPr date1904`. Date literals and the clock use the
+same workbook base. `ExcelDate::from_workbook_serial` accepts either base.
+For 2024-06-15 at noon the serials are 45458.5 and 43996.5 respectively.
+Native Excel LTSC 2024 comparison of iteration, refresh and rounding is pending.
+
+## Formula caches and recalculation handoff
+
+`Cell.value` is a literal (or `Empty` on a formula cell). `Cell.cached` carries
+the file's cached formula result until the engine calculates the cell, and the
+engine's computed result afterwards. A `<v>` cache read from XLSX is never
+treated as authoritative: `evaluate_cell` and both recalculation modes ignore
+it as an input, and `recalculate`/`recalculate_incremental` overwrite it with
+the true result. Only a workbook's first calculation is always full (its
+`has_calculated` state starts false on open), so stale file caches cannot
+satisfy dependencies during incremental work either.
+
+- Clean saves preserve caches and `calcPr`. X28 replaces impossible success
+  caches on directly blocked external calls during import.
+- Active-sheet changes preserve caches. Formatting marks the styled cell
+  dirty. Sheet layout changes invalidate `SHEET`, `SHEETS` and `INFO`, including
+  consumers in defined names. Before recalculation, `write_hints` detects
+  potential `CELL` calls after formatting and sheet metadata calls after
+  layout changes. It omits affected caches and requests recalculation.
+  C03 manual edits retain stale display values as described above.
+- In batch mode, `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite causes every
+  cached result to be omitted on save and `fullCalcOnLoad="1"` is set/added in
+  `calcPr`; other `calcPr` attributes are kept. A sheet copy clears the caches
+  only of rewritten formulas and sets `fullCalcOnLoad` when any changed.
+- In batch mode a successful `insert_rows`/`delete_rows`/`insert_columns`/`delete_columns`
+  edit drops every cached result on save and sets/keeps `fullCalcOnLoad="1"`;
+  rewritten formula cells also lose their in-memory `cached` value.
+- A clean save preserves a source `fullCalcOnLoad` request (and other `calcPr`
+  attributes) instead of silently dropping it, so a reopen followed by save
+  cannot lose a pending recalculation while caches are absent. It still keeps
+  existing caches when no value/formula/grid edit happened.
+- `recalculate` / `recalculate_incremental` compute results in memory, replace
+  `Cell.cached` for the evaluated cells, and clear the pending cache-drop flag
+  so a subsequent save writes the computed caches (with `fullCalcOnLoad`
+  preserved if a prior edit had requested it). A batch edit followed by save
+  without a recalculation still omits formula caches and requests
+  recalculation, matching C01.
+- Deliberately stale or wrong XLSX `<v>` values must never override a
+  recalculation result. Tests poison caches in independent fixtures and in
+  saved packages, verify `evaluate_cell` ignores them, and compare incremental,
+  full and save-reopen recalculation cell by cell (formula text, value/type,
+  cached result and error).
+
+On write, literal `Date` cells require a date format and literal `Number`
+cells require a non-date format (the setters maintain this invariant). Formula
+cached values must be number/text/boolean/error; cached dates are refused.
+Text supports XML 1.0 characters (including CR/LF/tab) up to 32,767 UTF-16
+units, with CR written as `&#13;`. Invalid XML controls and over-long
+text/formulas are refused.
+
+## Safe save and failure boundaries
+
+`Error` distinguishes `Invalid` (corrupt/malformed/inconsistent),
+`Unsupported` (well-formed outside the profile; keep the original),
+`LimitExceeded`, `Conflict` (bad edit/destination exists) and `Io`.
+
+`Workbook::open` and `from_bytes` never write. `to_bytes` does not touch the
+filesystem. `save_new(dest)`:
+
+1. validates and builds the complete package in memory before any file I/O;
+2. refuses an existing destination (`Conflict`) and a missing parent (`Io`);
+3. writes a same-directory temp file with `create_new`, `write_all` + `sync_all`,
+   then publishes it no-clobber with a hard link (rename fallback after
+   re-checking the destination);
+4. removes the temp file on failure.
+
+The input path/bytes are never written through; overwriting an opened file is
+refused because the destination exists. Callers that need replacement (for
+example Drive version commits) must stage a new file at the higher layer.
+
+Corrupt ZIP/CRC, missing parts, malformed XML, out-of-range shared-string or
+style indices, invalid numbers, duplicate names and out-of-range `activeTab`
+all return `Invalid` before any edit. Unsupported objects (`vbaProject`,
+`calcChain`, unsupported drawings, macro content types, unknown relationships/parts, hidden
+or protected sheets, 3D/external/shared formulas, rich text,
+`sheetProtection` and unsupported extensions) return `Unsupported`; tests assert the input bytes and any
+existing destination are unchanged and no temp file remains. ZIP entries are
+never extracted. Failure-path tests cover a CRC flip in stored data, truncated
+ZIP, malformed XML, missing parts, unknown parts/relationships, macro content
+type, shared formula, 3D/external formulas, rich text, hidden/protected sheets,
+invalid date flags, `calcChain`, extension lists, resource limits and existing
+destinations. Failure-path tests also cover forged ZIP uncompressed-size
+headers, explicit DTD/XXE rejection, reversed-column merge refs, attributed
+empty-row round trips and overlong rewritten formulas/defined names.
+
+## Verification
+
+Fixtures and generators live in `tests/fixtures/` (see its README for
+provenance and SHA-256 values). All inputs are synthetic; the crate also reads
+the repository's synthetic `docs/verification/meet-m0-corpus/m0corpus-xlsx-sheets3.xlsx`.
+
+From `server/`:
+
+```bash
+cargo test --locked --offline -p setjoin-spreadsheet
+cargo clippy --locked --offline -p setjoin-spreadsheet --all-targets -- -D warnings
+cargo fmt -p setjoin-spreadsheet -- --check
+```
+
+The suite has unit tests (addresses, 1900 dates, format classification,
+formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
+coercion, defined-name parsing/validation, dependency graph dirty transforms,
+grid range arithmetic, merge/column-group fragment rewriting, styles, XML
+helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
+`tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
+C04–C09 and X01–X29 suites under `tests/`) and deterministic `proptest`
+properties in `src/proptest_test.rs` (256 cases, fixed seed,
+`failure_persistence: None`; `check-proptest-admission.sh` requires this
+crate). C03 tests use synthetic fixed inputs and exact binary fractions for
+the convergence boundary. They compare incremental, full and reopened runs,
+including a poisoned cache, budget failures and qualified XML attributes.
+The calculation mode unit tests cover format-dependent formulas, manual
+staleness and calendar recalculation when the workbook epoch changes.
+Round-trip tests assert
+values/types, formats, active sheet, formula caches and full snapshots across
+save/reopen, and inspect raw parts for layout, defined names and recalculation
+flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
+assert row/column insert/delete translation for single references, ranges,
+anchors, whole-row/column ranges, cross-sheet and quoted qualifiers, literals,
+functions, defined names, merges, column groups and row attributes, plus
+refusal/atomicity/overflow/no-clobber cases. `formula_recalc` covers operator
+precedence, absolute/relative/mixed/cross-sheet/named references, strict
+coercion and error propagation, single-cell aggregate reference semantics
+versus direct literals, deliberately stale/poisoned `<v>` caches, imported
+formula caches never used as evaluator inputs,
+incremental vs full vs save-reopen cell-by-cell comparison (formula text,
+value/type, cached result and error), cross-sheet row insertion and
+row/column deletion with `#REF!`, whole-row/whole-column deletion cache
+invalidation, copy-paste offsets, defined-name updates, deterministic
+single/cross-sheet/named cycles and incremental/full parity for downstream
+cycle dependents, deep non-cyclic defined-name chains bounded by expansion
+depth, fail-closed budget/depth truncation for work, materialized elements,
+name-cache bytes and combined formula/name depth, and malformed-arity cycle
+propagation, plus atomic depth truncation of cycle-blocked formulas. Safety
+tests assert refusal and unchanged
+originals, overlapping whole-column dependency-graph edge/budget limits,
+off-column wide-range graph builds, atomic rollback of grid edits after graph
+budget exhaustion, large collections of wide formulas failing closed during
+incremental graph parsing, bounded defined-name alias chains over text-heavy
+ranges, long undefined-identifier name graphs with reverse-index/dirty-scan
+fallback bounds, and capped range-expansion reverse indexes. The independent `openpyxl`
+read of saved output is a
+workstream evidence step, not a checked-in test; it does not establish native
+Excel reopen.
+
+Run from the repository root (WSL bash):
+
+```bash
+bash scripts/guards/check-proptest-admission.sh
+bash scripts/guards/check-rust-unwrap-ratchet.sh
+bash scripts/guards/check-agent-docs.sh
+```
+
+## Dynamic array spill and `#SPILL!` recovery (C04, #1076)
+
+`src/spill.rs` adds workbook-level dynamic array spill behavior on top of C02
+(individual Excel functions remain owned by the X series):
+
+- **Values and operators:** 2D array literals (`{1,2;3,4}`, empty `{}`),
+  range expressions (`=A1:B3`), element-wise unary (`-`, `+`, `%`) and binary
+  arithmetic/concat/comparison operators with `(1,1)`/`(1,C)`/`(R,1)`
+  broadcasting (`#N/A` on mismatched extents), explicit implicit intersection
+  (`@` prefix: row-match for single column, column-match for single row,
+  top-left for constant literals, `#VALUE!` for 2D ranges or out-of-range
+  callers), and spill-range references (`A1#`, `$A$1#`, `Sheet1!A1#`,
+  `'My Sheet'!A1#`). Empty inputs inside a spilled range evaluate to `0`;
+  empty arrays (`{}`) evaluate to `#CALC!` without inventing stale values.
+  Dense spill materialization is capped at `MAX_SPILL_CELLS` (65,536).
+- **SpillRange and ghost separation:** live spilled ghost cell values live in
+  `CalcState::spill` rather than as authored `Sheet::rows` entries, keeping
+  user values/formulas distinct from ghosts and ensuring XLSX saves never emit
+  ghosts as fake literal cells that could block their own anchor on reopen.
+  Read views on `Workbook` are `spill_range`, `spill_ranges`,
+  `spill_anchor_of`, `is_spilled_cell`, `spill_diagnostic`, `spilled_value`,
+  `effective_value` and `is_array_formula`; `set_array_formula` marks explicit
+  `t="array"` metadata.
+- **Obstructions (`#SPILL!`):** before populating a multi-cell target, the
+  recalculator checks `Boundary` (overflow past `MAX_ROW`/`MAX_COLUMN`, caught
+  without materializing full columns), `Merged` (overlap with `<mergeCells>`),
+  `Occupied` (non-empty literal value or formula; formatted blank cells do not
+  block), and `Overlap` (collision with another live spill range). On any
+  obstruction the anchor evaluates to `#SPILL!`, `spill_diagnostic` records
+  the `SpillBlockerKind`, target shape, concrete blocker coordinates and
+  message, and no blocking or target cell is overwritten.
+- **Recovery and propagation:** clearing blockers, modifying source ranges,
+  shrinking/expanding spills, clearing/overwriting live ghost cells, or
+  removing an overlapping spill anchor automatically clears stale ghosts and
+  propagates recalculation to downstream `A1#` dependents (including
+  cross-sheet `Sheet1!A1#`), direct ghost-cell consumers and recovered
+  blocked anchors.
+- **OOXML round-trip profile:** anchors with live spills write
+  `<f t="array" ref="A1:B2">`, blocked anchors write `<f t="array" ref="A1">`,
+  and explicit `array_anchors` preserve `t="array"` metadata. Cached `<v>`
+  values remain untrusted file caches (`has_calculated` starts `false` on
+  open); when opening a package whose `<f t="array" ref="A1:B2">` contains
+  formula-less follower cells inside `ref`, those follower literals are
+  cleared as cached outputs rather than treated as user-authored blockers
+  (cells carrying their own `<f>` formula or lying outside any imported `ref`
+  remain blockers). Reopening and recalculating reproduces identical live spill
+  ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
+  cells referenced with `#` return `#REF!` (only genuinely blocked spill
+  anchors propagate `#SPILL!`). External/3D/structured dynamic array formulas,
+  overlapping imported `t="array" ref="..."` ranges, `shared`/`dataTable`
+  formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
+  formulas and non-anchor `ref` ranges return `Error::Unsupported`.
+
+## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
+
+C05 adds pure workbook-level table, scope, validation, formatting-priority and
+undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
+
+- **Structured tables (`src/table.rs`):** `TableDef`, `TableColumn`,
+  `TotalsRowFunction` (`none`, `sum`, `average`, `count`, `countNums`, `min`,
+  `max`, `custom`), `StructuredRef`/`StructuredRefSpecifier`, and canonical
+  OOXML round-trip for `xl/tables/tableN.xml` (plus worksheet `<tableParts>`,
+  `xl/worksheets/_rels/sheetN.xml.rels`, and `[Content_Types].xml` overrides),
+  preserving `<autoFilter>` children and `<tableStyleInfo>`.
+  Supports `Table1[Col]`, `Table1[[#Headers],[Col]]`, `Table1[[#Data],[Col]]`,
+  `Table1[[#Totals],[Col]]`, `Table1[[#All],[Col1]:[Col2]]`, `Table1[#All]`,
+  `Table1[#Headers]`, `Table1[#Data]`, `Table1[#Totals]`, and unqualified
+  `[@Col]`, including dependency tracking (without cross-row memoization of
+  caller-cell-dependent expansions) and dynamic incremental recalculation.
+  Built-in totals emit `SUBTOTAL(101..109, ...)` so hidden/filtered rows are
+  excluded during evaluation. `append_table_row` refuses to absorb occupied
+  cells beneath a table without a totals row and validates empty/omitted cells
+  against `allow_blank = false` `Stop` rules, staging the full candidate row
+  (including `calculated_column_formula` cells) before evaluating cross-column
+  `CustomFormula` rules. `insert_rows` inside or directly
+  beneath the data region expand the table range, auto-filter range, totals
+  row position, and calculated column formulas cleanly; deleting data rows
+  shrinks the table, deleting the header alone fails closed (`Error::Conflict`),
+  and deleting the entire table removes it cleanly (references evaluate to
+  `#REF!`). External workbook references (`[Book.xlsx]Sheet1!A1`), R1C1-style
+  `R[1]C[1]`, malformed/overlapping/duplicate tables, and external table
+  relationships are rejected (`Error::Unsupported` / `Error::Invalid`).
+- **Scoped defined names (`src/names.rs`):** supports worksheet-scoped
+  (`localSheetId: Some(usize)`) alongside workbook-scoped (`None`) names
+  without collision (`ScopedDefinedName`, `all_defined_names`,
+  `sheet_defined_names`, `defined_name_in_scope`, `resolve_defined_name`,
+  `set_scoped_defined_name`, `remove_scoped_defined_name`). Lookup precedence
+  is caller worksheet local scope first, then workbook scope. `insert_sheet`,
+  `copy_sheet` (which clones source sheet DV/CF rules and local names),
+  `move_sheet`, `delete_sheet` (which refuses deletion when referenced by
+  remaining formulas/names so `to_bytes()` stays valid), grid edits,
+  `copy_cells`, and XLSX save/reopen preserve and update `localSheetId`
+  accurately; out-of-range or non-integer `localSheetId` values fail closed as
+  `Error::Invalid`.
+- **Data validation (`src/validation.rs`):** `Whole`, `Decimal`, `List`
+  (inline comma-separated or cell/range/name/table source), `Date`,
+  `TextLength`, `CustomFormula`, and `None` rules with `Stop`, `Warning`, and
+  `Information` styles (`add_data_validation`, `validate_cell_input`,
+  `set_cell_value_validated`). `Stop` rejects invalid writes without mutating
+  the cell; `Warning`/`Information` write and return structured diagnostics.
+  Rules round-trip via `<dataValidations>` (`allowBlank` defaults to `false`
+  per ECMA-376 §18.3.1.32, invalid booleans fail closed, `showErrorMessage`
+  round-trips), shift relative refs per candidate cell, and translate both
+  `sqref` and rule formulas on grid edits. Uncalculated `<v>` caches are never
+  trusted by DV or CF evaluation.
+- **Conditional formatting (`src/conditional_format.rs`, `src/styles.rs`):**
+  `CellIs`, `Expression`, `ContainsText`, `NotContainsText`, `BeginsWith`, and
+  `EndsWith` rules evaluated in ascending `(priority, id)` order with
+  `stop_if_true` halt and highest-priority-wins facet merging
+  (`evaluate_conditional_formatting`). Rules round-trip via
+  `<conditionalFormatting>` with bounded per-sheet rule and `sqref` limits,
+  minimal `<dxfs>` differential styling (`bold`, `italic`, `font_color`,
+  `fill_color`, `number_format`), relative ref shifting per candidate cell, and
+  formula/`sqref` translation on grid edits.
+- **Atomic Undo/Redo (`src/undo.rs`):** bounded snapshot history
+  (`MAX_UNDO_DEPTH = 64`) exposed via `save_undo_point`,
+  `with_undo_transaction` (automatic rollback of both workbook state and undo
+  history on `Err`), `undo`, `redo`, `can_undo`, `can_redo`, `undo_depth`,
+  `redo_depth`, and `clear_undo_history`. Snapshots revert/reapply cells,
+  styles, tables, validations, conditional formats, scoped names, and
+  calculation state atomically.
+
+**Unverified native Excel LTSC 2024 items for C05:**
+
+- Native Excel LTSC 2024 reopen and visual styling of generated
+  `xl/tables/tableN.xml`, `<autoFilter>`, `<dataValidations>`,
+  `<conditionalFormatting>` (differential `<dxfs>` styling beyond in-memory
+  `CfStyle` facets), and `localSheetId` defined names.
+- Excel's `SUBTOTAL(109, ...)` vs direct `SUM(Table[Col])` totals semantics
+  when auto-filter rows are hidden by a user in Excel UI.
+- Real Excel table auto-expansion on direct cell typing directly below a table
+  without a totals row (this engine expands deterministically on
+  `insert_rows` / `append_table_row` only so standalone summary formulas below
+  a table never accidentally self-reference).
+
+## Internal pivots (C06, #1133)
+
+Use `pivot::PivotDefinition::new(name, source, sheet, anchor)` with an internal
+`PivotSource::Range` (inclusive with a text header) or `Table` (C05 body,
+excluding headers and totals). Set `rows`, `columns`, `pages` and ordered
+`values` using exact field names. Call `Workbook::add_pivot`, then
+`refresh_pivot(name)`. Use `pivot(name)`, `pivot_tables()`, `update_pivot`
+and `remove_pivot` to inspect and change reports. Sheet names follow workbook
+lookup. Structural edits translate range endpoints and report anchors.
+Deleting the report sheet removes its reports. A missing source or changed
+header fails refresh. For an intentional schema replacement, rebind to a
+new source or recreate the report.
+
+- `src/pivot/mod.rs` owns refresh. Editing cells, formulas, names, tables,
+  sheets or the date system conservatively invalidates reports. Explicit
+  `refresh_pivot` runs full C02 recalculation, including spill cells, then builds the cache,
+  results and display from live rows. Only a complete success advances
+  `version()`, publishes `current()` and clears `stale()` and `last_error()`.
+  Failure returns a typed crate error and retains the last successful
+  definition, records, totals and revision through `previous()`. The
+  length-framed FNV-1a fingerprint identifies source location, schema, date
+  system, body formula text and typed values for diagnostics. Never use it
+  to admit cached data. Undo and redo restore the report with its workbook.
+- `aggregate.rs` builds a sparse ordered grid keyed by row and column paths.
+  Short prefixes select subtotals and empty paths select grand totals.
+  Every intersection aggregates source records in order with compensated
+  summation. Count includes all non-empty values, including empty strings.
+  CountNums includes numbers and serial dates. Sum, average, min and max
+  skip boolean and text inputs, propagate the first error, and return
+  `#NUM!` for arithmetic overflow. Empty average gives `#DIV/0!`. Other
+  empty numeric aggregates give zero. Records preserve original types.
+- Typed items distinguish errors, numbers, dates, booleans and text. Empty
+  strings and missing values share a filterable blank bucket. Year, quarter,
+  month, day and hour include the year. Numeric groups use half-open bins.
+  Filters and slicer selections intersect. `items` lists each placed field's
+  domain and `available` applies the other fields' selections. Selections
+  survive item deletion and reinsertion.
+- `calculate.rs` validates the whole reference graph, including unused
+  calculations. Arithmetic supports exact bare identifiers, constants,
+  parentheses, unary signs, percent, addition, subtraction, multiplication
+  and division. Calculated fields use grouped sums. Calculated items use
+  text members of one ungrouped row or column field, require sum measures,
+  and contribute to totals. Missing, ambiguous or cyclic references fail.
+- `display.rs` isolates the imported location as `imported_display()` for a
+  labelled stale preview. Display cells are outside the formula graph.
+  Inspect `current().display` for the fresh projection. Saving requires every
+  report to be current and writes display cells on a staged copy. Overlap
+  with live inputs, other reports, table bodies or spill ranges fails closed.
+- `package.rs` and `package/{encode,decode}.rs` link worksheet reports,
+  workbook caches, cache records, relationships and content type overrides.
+  Each report owns one internal cache. Native discrete groups and hidden
+  items carry the current selection. A Setjoin extension records bucket rules,
+  filters, slicer selections, revision and fingerprint. It does not create
+  graphical Excel slicer controls. Unknown root children and extension payloads
+  are retained. Unsupported nested constructs, external or shared caches and
+  invalid links are refused. Reopening requires refresh. C07 calculation
+  refreshes linked reports automatically.
+- Limits include 32 reports, 100,000 records, 128 fields including derived
+  ones, 32,768 items per field, 8,192 buckets, 16 axis fields, 32 measures,
+  500,000 source cells and display positions per report, 2,000,000 retained
+  source and display cells per workbook, 16 MiB per pivot XML part, 64 MiB
+  combined on save, and 32 levels and 512 bytes per calculated expression.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
+from `server/` for the synthetic departmental ledger, edit and reopen cases,
+forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
+same operations remains pending in an authorized isolated environment.
+
+## Editable charts (C07, #1162)
+
+Use `charts::ChartDefinition::new(name, sheet, anchor, source)` and
+`Workbook::add_chart`. Inspect `charts()`, `chart(name).definition()` and
+`Chart::current()`. Edit a cloned definition with `update_chart` or remove
+the drawing with `remove_chart`. Names are unique across the workbook under
+the worksheet lookup rules. The library builds series and drawing parts.
+Rendering and native Excel LTSC 2024 comparison remain pending.
+
+- `ChartSource::Ranges` holds ordered `ChartSeries` with a literal or
+  single-cell title and equal-length category and value vectors. Use
+  `ChartRange::parse` with sheet-qualified A1 references. Saving normalizes
+  them to absolute addresses. Grid edits translate endpoints and anchors,
+  refusing deleted or misaligned references atomically. Deleting a sheet
+  removes its charts and refuses broken links from surviving charts.
+- Category and date axes use line charts. A value X axis uses an XY scatter
+  chart with lines and markers. The Y axis is numeric. Dates retain fractional
+  serials and use `serial_day` for ISO day captions. Numeric and date pivot
+  axis items also keep their types in the worksheet display. Choose a legend
+  position or hide it. Data labels combine series, category and value in
+  that order. Captions use deterministic text and numeric formatting.
+- True blanks produce `Gap`, `Zero` or `Connect` (span between adjacent
+  markers). Errors remain distinct. Text values including formula empty
+  strings and booleans plot as zero. `plot_visible_only` defaults to true.
+  It skips a pair if either source row is hidden and retains source indices.
+  `set_row_hidden` and imported row visibility also drive SUBTOTAL 10x.
+  C05 preserves filter criteria. C07 reads the materialized hidden flags,
+  which do not distinguish filter results from manual hiding.
+- `ChartSource::Pivot(name)` reads C06 after filters and slicers. Each leaf
+  column path and measure produces a series. Leaf row paths supply categories.
+  Reference unions skip subtotal rows. An unplaced axis contributes its
+  aggregate. An empty selection can yield zero series while keeping the pivot
+  link. Date axes require a single numeric or date row field. XY PivotCharts
+  are refused. Remove or rebind dependent charts before removing a report.
+- With charts present, `recalculate`, `recalculate_incremental` and
+  `refresh_pivot` stage one formula pass, rebuild linked pivots and publish
+  their snapshots and every chart at one revision. Failure withholds current
+  charts and linked reports and preserves the previous successful pivot
+  revision. Undo and redo restore the complete state. Unlinked reports
+  retain C06's explicit refresh requirement.
+- Save requires current snapshots. The supported package has one chart-only
+  drawing per host sheet with fixed-size `oneCellAnchor` frames, internal
+  relationships and `xl/charts/chartN.xml` with live formulas. PivotCharts
+  include `c:pivotSource`. On reopen the reader validates the canonical C07
+  shape, discards chart caches and requires calculation before serving points.
+  Other layouts, external sources and unsupported drawing content fail closed.
+- Limits are 32 charts, 64 series and 32,768 source positions per chart,
+  131,072 positions per workbook, 1,024 bytes per label, 2 MiB of category
+  and label text per chart, 8 KiB per generated reference, 8 MiB per XML
+  part and 32 MiB across chart and drawing parts.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test charts_c07`
+from `server/` for the synthetic ledger, visibility, spill, rollback, cache
+tampering, reference translation, resource limits and editable reopen checks.
+
+## C08 detail import and print-area PDF (`print_pdf`, #1029)
+
+`src/print_pdf.rs` (pure library, no new dependencies, no runtime wiring) adds
+deterministic C08 capabilities:
+
+- **Strict CSV/detail import** (`parse_csv`, `CsvOptions`, `CsvImport`):
+  RFC 4180 quoting, UTF-8/UTF-16 BOM decoding, explicit delimiter, bounded
+  input/rows/columns/fields, row/column diagnostics, leading-zero preservation,
+  explicit column types (`Text`, `Number`, `Integer`, `Date`, `Boolean`) and
+  per-column previews. A leading `=` stays literal text with a warning unless
+  `allow_formulas` is explicitly enabled; `+`/`-`/`@`/whitespace injection-like
+  prefixes also stay literal text. `to_workbook` writes header/data cells and
+  only creates formulas on explicit opt-in; cached formula values are never
+  treated as calculated results.
+- **Print-area layout and PDF export** (`export_workbook_pdf`,
+  `PrintSettings`, `PdfExport`): explicit `CellRange` print area (or used
+  range), A4/Letter portrait/landscape, margins, percent or fit-to-pages
+  scaling, manual row/column breaks, repeated header rows/columns, header/
+  footer templates with `{page}`/`{pages}`/`{sheet}`, page numbering, and
+  hidden-row/hidden-column omission from preserved XLSX layout. The writer
+  emits deterministic `%PDF-1.4` bytes with an exact xref table and standard
+  Helvetica family fonts (embedded ASCII/WinAnsi width metrics). Text that
+  overflows or is clipped by a page edge is still emitted in full and reported
+  in structured `OverflowDiagnostic` entries; cells are never silently dropped.
+  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new` and
+  fails closed: an existing target (including a dangling symlink) is a
+  `Conflict`, and if the filesystem cannot hard-link the same-directory temp
+  file the call returns `Io` instead of falling back to an overwriting rename.
+  Fit-to-pages scaling searches for the largest scale at which the exact
+  layout paginator's floored whole-item capacity (including repeated bands and
+  manual row/column breaks) satisfies the requested page bound, and returns a
+  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
+  search counts pages without allocating chunk vectors and requires repeated
+  bands to fit the page extent even for all-repeated areas, and at least one
+  body item to fit when body content exists; `max_pages` and
+  `max_printed_cells` are enforced against the exact, zero-allocation chunk
+  counts and rendered grid cells before chunk vectors are materialized.
+- **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
+  `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
+  may supply `SourceBinding { label, revision, sha256 }` (label/revision are
+  optional; `sha256` must be non-empty). When omitted, the exporter computes a
+  canonical SHA-256 digest of the resolved sheet name, print settings, hidden
+  row/column sets, effective breaks and every workbook sheet's cells, values,
+  formulas, caches and resolved cell formats, and returns it with empty
+  label/revision. The effective binding is written deterministically into the
+  PDF `/Info` dictionary (`/Producer`, `/Title`, `/Subject` and `/Keywords`):
+  text strings made only of printable ASCII (`0x20..=0x7E`, which matches
+  PDFDocEncoding) are literal strings, while all other metadata is encoded as
+  UTF-16BE hex (`<FEFF...>`) per ISO 32000-1 §7.9.2.2, never raw WinAnsi/
+  CP1252 bytes. The effective binding is returned on both diagnostics and the
+  export result. This is a content/settings binding only: authoritative
+  upstream server/Drive document version/revision binding is **deferred to the
+  Drive/Office integration owner**, because this pure crate has no server,
+  authentication, Drive or persistence authority and cannot attest to an
+  upstream revision itself.
+
+**Font boundary:** the pure-crate writer has no TrueType/OpenType parser or
+font bytes, so CJK text (and any other character outside WinAnsi/CP1252)
+returns a structured `PrintPdfError::UnsupportedText` naming the sheet, cell
+and code point instead of emitting a corrupt PDF or silently replacing text.
+Cells outside the print area or in hidden rows/columns do not trigger this
+error because they are not printed. Real CJK support needs an approved font
+embedding dependency/profile in a later slice.
+
+**Deferred C08 boundaries (not promised by this slice):**
+
+- CJK font embedding/TrueType subsetting (text outside WinAnsi is refused, not
+  substituted).
+- Excel LTSC 2024 print/layout parity and native Excel/LibreOffice reopen
+  verification of PDF output.
+- Raw `f64` formatting, number-format/currency/percent rendering, merged-cell
+  layout, and per-column/per-row width/height preservation (all columns/rows
+  use `PrintSettings::column_width`/`row_height`; merges are ignored).
+- GBK/GB18030 CSV decoding and locale-specific date parsing/formatting
+  (import accepts UTF-8/UTF-16 BOM with ISO `YYYY-MM-DD` dates and explicit
+  column types).
+- Formula evaluation: formula cells print their formula text, never cached or
+  calculated values.
+- Workbook-embedded print configuration: `_xlnm.Print_Area`, print titles
+  (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
+  XML are not read; only the explicit `PrintSettings` fields above apply.
+
+Regression tests live in `tests/print_pdf_c08.rs` (CSV quoting/BOM/
+formula safety/typing/bounds, print-area clipping, hidden row/column omission,
+repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
+capacity with repeats/manual breaks, page breaks, numbering, overflow
+diagnostics, CJK refusal, valid PDF structure/xref/Info metadata and
+ASCII/UTF-16BE encoding, computed and caller-supplied source binding,
+deterministic bytes and fail-closed no-clobber save), plus the
+`print_pdf::tests::sha256_matches_known_vectors` unit test.
+Run the same crate commands listed under Verification.
+
+## Worksheet functions
+
+### Conditional sums, rounding and aggregation (X01)
+
+The per-function matrix and synthetic ledger in [x01_sum_round.rs](tests/x01_sum_round.rs)
+cover scalar finite numbers and native error literals. The suite checks all
+eleven functions after an edit, full and incremental recalculation, XLSX save
+and reopen, including deliberately wrong numeric and error caches in the
+inputs and outputs. It checks rounded currency and integer examples exactly
+and uses absolute or relative tolerance 1e-12 for other floating comparisons.
+Windows Excel LTSC 2024 comparison remains unverified.
+
+- `SUM` and `SUMSQ` follow the reference and literal coercions above.
+  `SUMPRODUCT` requires equal dimensions and treats nonnumeric array entries
+  as zero. Sparse ranges retain positions, including spill followers. Empty
+  ranges return a blank at every position, even across an entire worksheet.
+- `SUMIF` and `SUMIFS` support numeric and text comparisons, case-insensitive
+  `*`, `?` and `~` escapes. Only selected amounts contribute errors.
+  A truly blank cell matches `""` and `"<>0"`. It fails `0`, `"=0"` and
+  `"<>"`. Numeric zero has the opposite results for these criteria.
+  Direct A1 `SUMIF` sum ranges use the criteria shape from their top-left
+  cell in both evaluation and dependency collection. Other range sources
+  and all `SUMIFS` pairs require matching dimensions.
+- `ROUND`, `ROUNDDOWN` and `ROUNDUP` truncate the digit argument and keep
+  the C02 limit of -15 through 15, returning `#NUM!` for unsupported precision
+  or scaling overflow. They round ties away from zero, truncate toward zero
+  and round away from zero respectively. `MROUND` rounds to a same-sign
+  multiple, returns zero for a zero multiple and `#NUM!` for opposite signs.
+  Remainders use the shortest decimal representation of the f64 inputs.
+- `SUBTOTAL` codes 1–11 include manually hidden rows and 101–111 exclude
+  them. Both skip filtered rows and nested totals. Only codes 1–11 need
+  filter-column values to distinguish the two kinds of hidden rows.
+  Saved table value lists and custom comparisons treat blanks as distinct
+  from zero. A hidden row passing the filter counts as manually hidden.
+  The engine does not reapply filters to visible rows or implement
+  worksheet-level AutoFilter, color, icon or dynamic filters.
+- `AGGREGATE` (also `_xlfn.AGGREGATE`) implements selectors 1–19. Options
+  0, 2, 4 and 6 include filtered and manually hidden rows. Options 1, 3,
+  5 and 7 omit both. Options 0–3 skip nested totals and 4–7 retain them.
+  Options 2, 3, 6 and 7 omit errors. Option 4 ignores nothing. Direct
+  calculated arrays lose row visibility. The 255-argument limit allows
+  253 references for `AGGREGATE` and 254 for `SUBTOTAL`.
+
+### Numeric bounds and transforms (X02, #1081)
+
+`src/functions_x02.rs` handles 26 case-insensitive names, including their
+`_xlfn.` spellings. Results are scalar numbers except for the text returned
+by `BASE` and `ROMAN`. Numeric zeros have a positive sign. Errors keep their
+native type through recalculation.
+
+- `CEILING.MATH`, `CEILING.PRECISE`, `ISO.CEILING`, `FLOOR.MATH` and
+  `FLOOR.PRECISE` use absolute significance. Zero significance returns zero.
+  Nonzero mode reverses rounding for negative inputs in the two MATH variants.
+  If division by the step overflows, the step is too small to change the
+  represented input. The five rounding functions return that input. Overflow
+  in the final rounded product still returns `#NUM!`.
+  `EVEN` and `ODD` round away from zero, `INT` rounds down, and `TRUNC`
+  drops decimal places toward zero, including positions left of the point.
+- `EXP`, `LN`, `LOG`, `LOG10`, `POWER`, `SQRT` and `SQRTPI` return `#NUM!`
+  for non-real or non-finite results. `POWER(0,0)` returns `#NUM!`.
+  Zero to a negative power and a logarithm base of one return `#DIV/0!`.
+- `ABS`, `SIGN`, `PI`, `MOD` (divisor sign), `QUOTIENT` (toward zero)
+  and `PRODUCT` share the evaluator's coercion rules. Both division functions
+  reject zero divisors. `PRODUCT` uses the aggregate reference rules above.
+  Rounding to a step, `MOD` and `QUOTIENT` check apparent decimal multiples
+  by multiplying the shortest decimal representation of the step by the
+  candidate integer and comparing exactly with the input's decimal value.
+  This keeps `0.3/0.1` at three steps and preserves the remainder in
+  `MOD(1+2^-52,0.5)`.
+- `BASE` accepts nonnegative numbers below 2^53 and padding up to 255 digits.
+  `DECIMAL` accepts up to 255 characters and skips leading ASCII spaces.
+  Both support radices 2–36.
+- `ROMAN` emits forms 0–4 for 1–3999 and empty text for zero. `ARABIC`
+  checks the 255 UTF-16 code unit limit before trimming outer ASCII spaces.
+  It accepts case-insensitive Roman symbols, optionally preceded by a single
+  minus sign. It subtracts each symbol smaller than the largest to its right,
+  so `IIV` is 3, `CMIC` is 999 and 255 consecutive `M` symbols give 255000.
+  Empty or all-space input yields zero. Excess length, invalid symbols and a
+  bare minus sign yield `#VALUE!`.
+
+`tests/x02_math_bounds.rs` uses synthetic inputs and checks every function
+through clean and deliberately incorrect XLSX caches, input edits, incremental
+and full recalculation, and save/reopen. The seven exponential, logarithmic,
+power and root functions above use relative tolerance 2e-15 and absolute
+tolerance zero. All other results, types and errors compare exactly.
+Native Excel LTSC 2024 comparison remains pending X32, including sign and
+whitespace handling, noncanonical Roman spellings and rounding near adjacent
+floating-point values.
+
 ### X03 trigonometric and hyperbolic functions
 
 `src/functions_x03.rs` (#1082) uses C02 scalar numeric coercion and returns
@@ -605,7 +1203,7 @@ wrong XLSX caches, exercises an upstream formula and a dependent through
 incremental and full recalculation, and checks saved and reopened values.
 Native Windows Excel LTSC 2024 comparison remains unverified.
 
-## X04 worksheet functions
+### X04 worksheet functions
 
 `src/functions_x04.rs` (#1083) receives evaluated C02 arguments. C04 places
 the resulting arrays. Errors propagate from inputs and non-finite numeric
@@ -646,7 +1244,7 @@ save/reopen and error transitions. Types, errors and spill dimensions are
 exact. Each numeric comparison allows absolute and relative tolerances of
 1e-12. Native Windows Excel LTSC 2024 verification remains pending for all 15.
 
-## Random and sequence functions (X05, #1135)
+### Random and sequence functions (X05, #1135)
 
 `src/eval/random_seq.rs` accepts case-insensitive calls, including
 `_xlfn.RANDARRAY` and `_xlfn.SEQUENCE` in XLSX. Written formulas keep the
@@ -710,7 +1308,7 @@ reopen and recalculation. Native Windows Excel LTSC 2024 parity remains
 pending, including fractional bounds, error codes, spill metadata and
 volatile recalculation. No cross-engine random stream identity is claimed.
 
-## Lookup and reference functions (X06, #1164)
+### Lookup and reference functions (X06, #1164)
 
 `src/functions_x06.rs` owns the following synthetic worksheet profile.
 `tests/x06_lookup.rs` compares exact types, numbers, text, error literals and
@@ -777,7 +1375,7 @@ select row and column prefixes in any order. Page filters already constrain
 the grid. Unsupported selectors and missing intersections give `#REF!`.
 Imported previews and previous revisions are never lookup inputs.
 
-## Dynamic filter, sort and unique (X07, #1136)
+### Dynamic filter, sort and unique (X07, #1136)
 
 `src/eval/filter_sort.rs` accepts ranges, array expressions, spill references
 and scalars. The evaluator recognizes bare function names case-insensitively,
@@ -845,7 +1443,7 @@ full results after editing A1, then saves, reopens and shrinks the spills.
 **Native Windows Excel LTSC 2024 parity is pending**, including collation,
 blank and error behavior, spill metadata and recalculation on reopen.
 
-## Array slicing, stacking and reshaping (X08, #1137)
+### Array slicing, stacking and reshaping (X08, #1137)
 
 `src/eval/array_shape.rs` evaluates scalars, rectangular literals, ranges,
 spill references and nested arrays through C02 and C04. Calls are
@@ -957,7 +1555,7 @@ the edit. Evaluator unit tests enforce branch laziness with a constrained
 work budget and cover every supported error and the argument limits.
 **Native Windows Excel LTSC 2024 parity remains pending** for these cases.
 
-## Lexical functions and array callbacks (X10, #1138)
+### Lexical functions and array callbacks (X10, #1138)
 
 `src/eval/lambda.rs` evaluates closures in memory for one formula. The parser
 accepts immediate and chained application such as
@@ -1133,7 +1731,7 @@ edits the source, compares incremental and full results, then saves, reopens
 and recalculates. **Native Windows Excel LTSC 2024 applicability, locale
 parity and independent reopen remain pending** for all 19 functions.
 
-## Date and time functions (X13, #1087)
+### Date and time functions (X13, #1087)
 
 `src/functions_x13.rs` evaluates the following scalar worksheet functions,
 including case-insensitive names and the OOXML `_xlfn.` prefix. Each returns
@@ -1154,9 +1752,10 @@ a numeric value or an Excel error. Formatting stays with the cell.
 **Epoch and parsing.** `Workbook::with_date_system(DateSystem::Excel1904)`
 creates a 1904 workbook. `date_system()` reports the epoch, including the
 validated `workbookPr@date1904` flag preserved on save. Date-formatted
-literal cells carry raw workbook serials. Standalone `ExcelDate` calendar
-methods use the 1900 epoch, so subtract 1,462 when converting a civil
-`ExcelDate` to a 1904 cell serial and add it back before Gregorian conversion.
+literal cells carry raw workbook serials. `ExcelDate::from_serial` accepts
+a raw serial in the destination workbook’s system. Calendar constructors
+and `from_workbook_serial` identify the source epoch so assigning a date
+converts it once. Changing the workbook epoch reinterprets stored serials.
 The formula evaluator treats serial zero as January day zero in 1900 and
 1904-01-01 in 1904. Only the 1900 system includes 1900-02-29 (serial 60)
 and the continuous Excel weekday sequence through that day. Serial inputs
@@ -1305,7 +1904,7 @@ deliberately poisoned XLSX formula caches including the input formula, an A1
 edit with incremental and full recalculation, and save/reopen for all 23.
 Native Windows Excel LTSC 2024 parity remains **pending**.
 
-## Regression and forecasting (X16, #1090)
+### Regression and forecasting (X16, #1090)
 
 `src/eval/regression.rs` dispatches all 18 names case-insensitively, including
 the OOXML `_xlfn.` prefix. The evaluator reads the current calculation overlay.
@@ -1314,7 +1913,7 @@ followers retain their coordinates. Date inputs use serial numbers. Errors
 propagate, invalid arity gives `#VALUE!`, unequal paired lengths or incompatible
 predictor dimensions give `#N/A`, and non-finite arithmetic gives `#NUM!`.
 
-### Paired samples and least squares
+#### Paired samples and least squares
 
 - `CORREL`, `PEARSON`, `RSQ`, `COVARIANCE.P`, `COVARIANCE.S`, `SLOPE`,
   `INTERCEPT`, `STEYX`, `FORECAST` and `FORECAST.LINEAR` keep a position
@@ -1356,7 +1955,7 @@ predictor dimensions give `#N/A`, and non-finite arithmetic gives `#NUM!`.
   prediction returns a scalar. C04 handles multi-cell spill placement,
   obstruction, recovery, follower invalidation and XLSX save.
 
-### Additive exponential smoothing
+#### Additive exponential smoothing
 
 `regression/ets.rs` shares timeline preparation and a deterministic additive
 error, additive trend, additive seasonality model across `FORECAST.ETS`,
@@ -1405,7 +2004,7 @@ error, additive trend, additive seasonality model across `FORECAST.ETS`,
    as zero. Invalid numeric options, irregular spacing and out-of-range
    horizons return `#NUM!`.
 
-### Bounds and evidence
+#### Bounds and evidence
 
 Each dense input and spill is capped at 65,536 cells (`#VALUE!` for oversized
 input ranges). Fits allow at most 64 predictors. ETS allows 16,384 raw and
@@ -1703,7 +2302,7 @@ Cache and formula snapshots must match exactly. Native Windows Excel
 LTSC 2024 parity, including multiple-root selection and error cases,
 remains pending in the authorized isolated environment.
 
-## X21 securities functions (#1095)
+### X21 securities functions (#1095)
 
 `src/eval/bonds.rs` accepts scalar arguments through the existing evaluator.
 Numeric dates and date cells use the workbook's epoch. Dates, frequency and
@@ -2214,9 +2813,8 @@ Student t and F right tails use log ratios and evaluate the leading
 incomplete beta term in log space when the correction is below machine
 precision. `TINV` and `FINV` use the same tails across the full finite
 positive range. Inverse searches bisect ordered floats in at most 63 steps.
-Nonconvergence and nonfinite results give `#NUM!`. After X14–X20 merge,
-consolidate shared numerical kernels and sample handling with their owners
-while preserving these signature and tail checks.
+Nonconvergence and nonfinite results give `#NUM!`. Any consolidation with X14–X20 must
+preserve these signature and tail checks.
 
 Run `cargo test --locked --offline -p setjoin-spreadsheet --test x27_legacy_compat`
 for synthetic clean and forged XLSX caches, edits to A1, incremental and full
@@ -2292,595 +2890,47 @@ save/reopen. Native Windows Excel LTSC 2024 comparison remains pending.
 The error choices above are local offline policy. Microsoft 365 stock
 data parity is also unverified.
 
-## Values, dates and formats
+### Offline OLAP and cube functions (X29, #1103)
 
-The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
-the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
-`None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
-real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
-`hh:mm`) stay numeric rather than being reported as dates. Format classification
-ignores quoted/escaped literals and colour/condition/locale brackets; see
-`format.rs`. The reader preserves `workbookPr@date1904` and raw serials.
-Use `Workbook::serial_day` for a workbook-aware date. `set_date_1904` changes
-interpretation without converting the numbers. C08 calendar formatting and
-text-date validation have no 1904 parity claim.
+`src/eval/cube.rs` recognizes the following calls case-insensitively, including
+the optional `_xlfn.` prefix. Setjoin has no approved OLAP, Analysis Services
+or Power Pivot connection. The evaluator treats connection names and MDX as
+inert input. It never contacts a provider, runs a command or invents cube data.
+**X29 verifies fail-closed behavior only. It establishes no computed cube
+results or native Windows Excel LTSC 2024 parity.** Native comparison is pending.
 
-Existing styles are never rewritten. If no new style is requested,
-`xl/styles.xml` is emitted byte-for-byte. Setting a format appends only:
-custom `numFmt` when no built-in/existing code matches, `font` when no
-matchable existing font matches, a solid `fill`, and an `xf`; container counts
-are updated and the original entries stay at their indices. `CellFormat`
-covers the number format, bold/italic/single underline, font name/size/RGB
-colour, solid RGB fill, horizontal/vertical alignment and wrap text. Fonts with
-properties outside that vocabulary are marked unmatchable so appending never
-silently adopts strikethrough etc. Borders, diagonals, protection, theme/indexed
-colours and other existing style facets survive by untouched style index but
-are not represented by `cell_format` and are not set by `CellFormat`.
+| Call | Arguments | Additional checks |
+| --- | --- | --- |
+| `CUBEMEMBER(connection, member_expression, [caption])` | 2–3 | Member or tuple |
+| `CUBEMEMBERPROPERTY(connection, member_expression, property)` | 3 | Nonblank property name |
+| `CUBEKPIMEMBER(connection, kpi_name, kpi_property, [caption])` | 3–4 | Nonblank KPI name and integer property 1–6 |
+| `CUBERANKEDMEMBER(connection, set_expression, rank, [caption])` | 3–4 | Integer rank ≥ 1 |
+| `CUBESET(connection, set_expression, [caption], [sort_order], [sort_by])` | 2–5 | Integer order 0–6 when supplied. Orders 1 and 2 require a nonblank sort key |
+| `CUBESETCOUNT(set)` | 1 | Requires a resolved set |
+| `CUBEVALUE(connection, [member_expression1], …)` | ≥ 1 | Checks every supplied member expression |
 
-## Calculation modes (C03, #1075)
+Connections, names and sort keys require nonblank text. Member and set
+expressions accept nonblank text or a fully populated range of such text.
+Captions may be text or omitted. Numeric slots reject booleans and numeric
+strings. The evaluator checks input types without parsing or executing MDX.
 
-`src/calc_mode.rs` owns the policy and limits. `Workbook::set_calc_mode`
-selects a mode that also survives save and reopen.
+- Internal cycles take priority even on malformed calls. The graph reports
+  cycle cells and writes only the native `#VALUE!` to XLSX.
+- Wrong arity gives `#VALUE!`. At valid arity the first argument error
+  propagates before type checks, including errors in references and ranges.
+  Invalid types, missing required values and invalid numeric domains give
+  `#VALUE!` (`ERROR.TYPE` 3). No ordinary cell value represents a resolved
+  set, so `CUBESETCOUNT` rejects even a text caption. It propagates `#N/A`
+  from a well-formed `CUBESET`.
+- Valid connection-dependent calls give `#N/A` (`ERROR.TYPE` 7) because data is
+  unavailable. No retrieval is pending, so `#GETTING_DATA` would be misleading.
+  X25 supplies the complete `ERROR.TYPE` mapping, including code 8 for
+  `#GETTING_DATA`. Wrong arity gives `#VALUE!`.
 
-- `Automatic` (`auto`) and `AutomaticExceptTables` (`autoNoTable`) calculate
-  immediately on selection and on subsequent cell, formula, name, table and
-  grid edits. The exception applies to Excel what-if data tables, which the
-  reader still refuses. Ordinary C05 structured references recalculate in both.
-  An unsuccessful mode switch or automatic calculation leaves the previous
-  workbook, diagnostics and random stream intact.
-- `Manual` (`manual`) leaves the previous formula and spill display values
-  visible. Pair `effective_value` with `is_stale(sheet, address)` or obtain
-  `dirty_cells()` once for a whole view. The graph expands pending edits
-  through names, ranges, cross-sheet references, known spill followers and
-  their consumers. A formula can be stale without a prior display value.
-  Manual saves retain display caches and request recalculation on edits.
-  Stale spill extents collapse to the anchor so an authored blocker survives
-  follower cleanup. On reopen every imported formula cache is unverified.
-- New workbooks and packages without explicit `calcMode` keep C02 batch
-  editing. `calc_mode()` reports the OOXML default `Automatic`, while
-  `calculates_on_edit()` is false until an automatic mode is selected.
-  Batch saves omit dirty caches. In every mode `calculate_now()` runs
-  incremental calculation and `recalculate()` runs full calculation.
-  `evaluate_cell` remains a separate fresh evaluation on a clone.
-
-### Circular components
-
-`set_iteration_settings` takes `IterationSettings`. Defaults are off, 100
-sweeps and a maximum change of 0.001. The API and XML reader reject counts
-outside 1..=10,000 and non-finite or negative tolerances. With iteration
-enabled, iterative DFS splits the residual graph after Kahn ordering into
-strongly connected components. Each numeric cycle starts at zero and reads a
-complete previous sweep in workbook order (Jacobi). Downstream non-circular
-cells run once against the final values. Per run, each component is limited
-to 1,024 members and all sweeps together to 1,000,000 cell evaluations.
-The existing per-cell, 64,000,000-unit total evaluation and spill budgets
-also apply. Limit errors publish no partial calculation.
-
-`last_recalc_report()` includes automatic runs. In iterative mode
-`RecalcReport::cycle_cells` lists evaluated cycle members and
-`iterations` records each component's coordinates, `iterations_run`,
-`max_delta_observed` (the last sweep's largest absolute change),
-`converged` and `failure`. Equality with the tolerance succeeds. A larger
-change on the final sweep retains the last iterate with `IterationLimit`.
-Errors, nonnumeric results, recursive names and array cycles cannot establish
-numeric convergence and report `NonNumericResult`. Reports are in-memory
-snapshots. XLSX preserves the settings and display caches. Unknown `calcPr`
-attributes including qualified attributes survive, with a 65,536-byte XML
-limit on read and write. The reader also enforces the package part limits.
-
-### Volatile inputs and date bases
-
-`set_volatile_context(VolatileContext::fixed(now, seed))` accepts an
-`ExcelDate` and a u64 seed for replay. Supply them again after reopening.
-The default clock samples UTC once per volatile run and the default seed
-is zero. Each successful volatile calculation advances one generation.
-SplitMix64 streams depend on the cell location and generation. Retries and
-sweeps reuse the same sample. Incremental calculations refresh volatile
-calls, including those inside names, and their dependents even with no edits.
-Manual edits and display reads consume no draws. `RAND()` returns [0, 1).
-`RANDBETWEEN` samples the inclusive integral interval from ceil(bottom) through
-floor(top). Empty intervals and endpoints or spans outside the exact integer
-range ±(2^53−1) return `#NUM!`.
-
-`NOW()` returns a serial including time and `TODAY()` its floor.
-`Workbook::with_date1904()` starts a workbook with 1904-01-01 at serial zero.
-The reader honors `workbookPr date1904`. Date literals and the clock use the
-same workbook base. `ExcelDate::from_workbook_serial` accepts either base.
-For 2024-06-15 at noon the serials are 45458.5 and 43996.5 respectively.
-Native Excel LTSC 2024 comparison of iteration, refresh and rounding is pending.
-
-## Formula caches and recalculation handoff
-
-`Cell.value` is a literal (or `Empty` on a formula cell). `Cell.cached` carries
-the file's cached formula result until the engine calculates the cell, and the
-engine's computed result afterwards. A `<v>` cache read from XLSX is never
-treated as authoritative: `evaluate_cell` and both recalculation modes ignore
-it as an input, and `recalculate`/`recalculate_incremental` overwrite it with
-the true result. Only a workbook's first calculation is always full (its
-`has_calculated` state starts false on open), so stale file caches cannot
-satisfy dependencies during incremental work either.
-
-- Clean save (no value/formula edit): caches and `calcPr` are preserved.
-- Formatting or active-sheet edits: caches and `calcPr` are preserved.
-- In batch mode, `set_cell_value`, `set_formula`, `clear_cell` or a formula rewrite causes every
-  cached result to be omitted on save and `fullCalcOnLoad="1"` is set/added in
-  `calcPr`; other `calcPr` attributes are kept. A sheet copy clears the caches
-  only of rewritten formulas and sets `fullCalcOnLoad` when any changed.
-- In batch mode a successful `insert_rows`/`delete_rows`/`insert_columns`/`delete_columns`
-  edit drops every cached result on save and sets/keeps `fullCalcOnLoad="1"`;
-  rewritten formula cells also lose their in-memory `cached` value.
-- A clean save preserves a source `fullCalcOnLoad` request (and other `calcPr`
-  attributes) instead of silently dropping it, so a reopen followed by save
-  cannot lose a pending recalculation while caches are absent. It still keeps
-  existing caches when no value/formula/grid edit happened.
-- `recalculate` / `recalculate_incremental` compute results in memory, replace
-  `Cell.cached` for the evaluated cells, and clear the pending cache-drop flag
-  so a subsequent save writes the computed caches (with `fullCalcOnLoad`
-  preserved if a prior edit had requested it). A batch edit followed by save
-  without a recalculation still omits formula caches and requests
-  recalculation, matching C01.
-- Deliberately stale or wrong XLSX `<v>` values must never override a
-  recalculation result. Tests poison caches in independent fixtures and in
-  saved packages, verify `evaluate_cell` ignores them, and compare incremental,
-  full and save-reopen recalculation cell by cell (formula text, value/type,
-  cached result and error).
-
-On write, literal `Date` cells require a date format and literal `Number`
-cells require a non-date format (the setters maintain this invariant). Formula
-cached values must be number/text/boolean/error; cached dates are refused.
-Text supports XML 1.0 characters (including CR/LF/tab) up to 32,767 UTF-16
-units, with CR written as `&#13;`. Invalid XML controls and over-long
-text/formulas are refused.
-
-## Safe save and failure boundaries
-
-`Error` distinguishes `Invalid` (corrupt/malformed/inconsistent),
-`Unsupported` (well-formed outside the profile; keep the original),
-`LimitExceeded`, `Conflict` (bad edit/destination exists) and `Io`.
-
-`Workbook::open` and `from_bytes` never write. `to_bytes` does not touch the
-filesystem. `save_new(dest)`:
-
-1. validates and builds the complete package in memory before any file I/O;
-2. refuses an existing destination (`Conflict`) and a missing parent (`Io`);
-3. writes a same-directory temp file with `create_new`, `write_all` + `sync_all`,
-   then publishes it no-clobber with a hard link (rename fallback after
-   re-checking the destination);
-4. removes the temp file on failure.
-
-The input path/bytes are never written through; overwriting an opened file is
-refused because the destination exists. Callers that need replacement (for
-example Drive version commits) must stage a new file at the higher layer.
-
-Corrupt ZIP/CRC, missing parts, malformed XML, out-of-range shared-string or
-style indices, invalid numbers, duplicate names and out-of-range `activeTab`
-all return `Invalid` before any edit. Unsupported objects (`vbaProject`,
-`calcChain`, unsupported drawings, macro content types, unknown relationships/parts, hidden
-or protected sheets, 3D/external/shared formulas, rich text,
-`sheetProtection` and unsupported extensions) return `Unsupported`; tests assert the input bytes and any
-existing destination are unchanged and no temp file remains. ZIP entries are
-never extracted. Failure-path tests cover a CRC flip in stored data, truncated
-ZIP, malformed XML, missing parts, unknown parts/relationships, macro content
-type, shared formula, 3D/external formulas, rich text, hidden/protected sheets,
-invalid date flags, `calcChain`, extension lists, resource limits and existing
-destinations. Failure-path tests also cover forged ZIP uncompressed-size
-headers, explicit DTD/XXE rejection, reversed-column merge refs, attributed
-empty-row round trips and overlong rewritten formulas/defined names.
-
-## Verification
-
-Fixtures and generators live in `tests/fixtures/` (see its README for
-provenance and SHA-256 values). All inputs are synthetic; the crate also reads
-the repository's synthetic `docs/verification/meet-m0-corpus/m0corpus-xlsx-sheets3.xlsx`.
-
-From `server/`:
-
-```bash
-cargo test --locked --offline -p setjoin-spreadsheet
-cargo clippy --locked --offline -p setjoin-spreadsheet --all-targets -- -D warnings
-cargo fmt -p setjoin-spreadsheet -- --check
-```
-
-The suite has unit tests (addresses, 1900 dates, format classification,
-formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
-coercion, defined-name parsing/validation, dependency graph dirty transforms,
-grid range arithmetic, merge/column-group fragment rewriting, styles, XML
-helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`) and deterministic `proptest`
-properties in `src/proptest_test.rs` (256 cases, fixed seed,
-`failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). C03 tests use synthetic fixed inputs and exact binary fractions for
-the convergence boundary. They compare incremental, full and reopened runs,
-including a poisoned cache, budget failures and qualified XML attributes.
-Round-trip tests assert
-values/types, formats, active sheet, formula caches and full snapshots across
-save/reopen, and inspect raw parts for layout, defined names and recalculation
-flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
-assert row/column insert/delete translation for single references, ranges,
-anchors, whole-row/column ranges, cross-sheet and quoted qualifiers, literals,
-functions, defined names, merges, column groups and row attributes, plus
-refusal/atomicity/overflow/no-clobber cases. `formula_recalc` covers operator
-precedence, absolute/relative/mixed/cross-sheet/named references, strict
-coercion and error propagation, single-cell aggregate reference semantics
-versus direct literals, deliberately stale/poisoned `<v>` caches, imported
-formula caches never used as evaluator inputs,
-incremental vs full vs save-reopen cell-by-cell comparison (formula text,
-value/type, cached result and error), cross-sheet row insertion and
-row/column deletion with `#REF!`, whole-row/whole-column deletion cache
-invalidation, copy-paste offsets, defined-name updates, deterministic
-single/cross-sheet/named cycles and incremental/full parity for downstream
-cycle dependents, deep non-cyclic defined-name chains bounded by expansion
-depth, fail-closed budget/depth truncation for work, materialized elements,
-name-cache bytes and combined formula/name depth, and malformed-arity cycle
-propagation, plus atomic depth truncation of cycle-blocked formulas. Safety
-tests assert refusal and unchanged
-originals, overlapping whole-column dependency-graph edge/budget limits,
-off-column wide-range graph builds, atomic rollback of grid edits after graph
-budget exhaustion, large collections of wide formulas failing closed during
-incremental graph parsing, bounded defined-name alias chains over text-heavy
-ranges, long undefined-identifier name graphs with reverse-index/dirty-scan
-fallback bounds, and capped range-expansion reverse indexes. The independent `openpyxl`
-read of saved output is a
-workstream evidence step, not a checked-in test; it does not establish native
-Excel reopen.
-
-Run from the repository root (WSL bash):
-
-```bash
-bash scripts/guards/check-proptest-admission.sh
-bash scripts/guards/check-rust-unwrap-ratchet.sh
-bash scripts/guards/check-agent-docs.sh
-```
-
-## C08 detail import and print-area PDF (`print_pdf`, #1029)
-
-`src/print_pdf.rs` (pure library, no new dependencies, no runtime wiring) adds
-deterministic C08 capabilities:
-
-- **Strict CSV/detail import** (`parse_csv`, `CsvOptions`, `CsvImport`):
-  RFC 4180 quoting, UTF-8/UTF-16 BOM decoding, explicit delimiter, bounded
-  input/rows/columns/fields, row/column diagnostics, leading-zero preservation,
-  explicit column types (`Text`, `Number`, `Integer`, `Date`, `Boolean`) and
-  per-column previews. A leading `=` stays literal text with a warning unless
-  `allow_formulas` is explicitly enabled; `+`/`-`/`@`/whitespace injection-like
-  prefixes also stay literal text. `to_workbook` writes header/data cells and
-  only creates formulas on explicit opt-in; cached formula values are never
-  treated as calculated results.
-- **Print-area layout and PDF export** (`export_workbook_pdf`,
-  `PrintSettings`, `PdfExport`): explicit `CellRange` print area (or used
-  range), A4/Letter portrait/landscape, margins, percent or fit-to-pages
-  scaling, manual row/column breaks, repeated header rows/columns, header/
-  footer templates with `{page}`/`{pages}`/`{sheet}`, page numbering, and
-  hidden-row/hidden-column omission from preserved XLSX layout. The writer
-  emits deterministic `%PDF-1.4` bytes with an exact xref table and standard
-  Helvetica family fonts (embedded ASCII/WinAnsi width metrics). Text that
-  overflows or is clipped by a page edge is still emitted in full and reported
-  in structured `OverflowDiagnostic` entries; cells are never silently dropped.
-  `PdfExport::save_new` publishes no-clobber like `Workbook::save_new` and
-  fails closed: an existing target (including a dangling symlink) is a
-  `Conflict`, and if the filesystem cannot hard-link the same-directory temp
-  file the call returns `Io` instead of falling back to an overwriting rename.
-  Fit-to-pages scaling searches for the largest scale at which the exact
-  layout paginator's floored whole-item capacity (including repeated bands and
-  manual row/column breaks) satisfies the requested page bound, and returns a
-  `Layout` error if even `MIN_EFFECTIVE_SCALE` cannot fit. The feasibility
-  search counts pages without allocating chunk vectors and requires repeated
-  bands to fit the page extent even for all-repeated areas, and at least one
-  body item to fit when body content exists; `max_pages` and
-  `max_printed_cells` are enforced against the exact, zero-allocation chunk
-  counts and rendered grid cells before chunk vectors are materialized.
-- **Source binding metadata** (`SourceBinding`, `PrintSettings::source_binding`,
-  `PrintDiagnostics::source_binding`, `PdfExport::source_binding`): callers
-  may supply `SourceBinding { label, revision, sha256 }` (label/revision are
-  optional; `sha256` must be non-empty). When omitted, the exporter computes a
-  canonical SHA-256 digest of the resolved sheet name, print settings, hidden
-  row/column sets, effective breaks and every workbook sheet's cells, values,
-  formulas, caches and resolved cell formats, and returns it with empty
-  label/revision. The effective binding is written deterministically into the
-  PDF `/Info` dictionary (`/Producer`, `/Title`, `/Subject` and `/Keywords`):
-  text strings made only of printable ASCII (`0x20..=0x7E`, which matches
-  PDFDocEncoding) are literal strings, while all other metadata is encoded as
-  UTF-16BE hex (`<FEFF...>`) per ISO 32000-1 §7.9.2.2, never raw WinAnsi/
-  CP1252 bytes. The effective binding is returned on both diagnostics and the
-  export result. This is a content/settings binding only: authoritative
-  upstream server/Drive document version/revision binding is **deferred to the
-  Drive/Office integration owner**, because this pure crate has no server,
-  authentication, Drive or persistence authority and cannot attest to an
-  upstream revision itself.
-
-**Font boundary:** the pure-crate writer has no TrueType/OpenType parser or
-font bytes, so CJK text (and any other character outside WinAnsi/CP1252)
-returns a structured `PrintPdfError::UnsupportedText` naming the sheet, cell
-and code point instead of emitting a corrupt PDF or silently replacing text.
-Cells outside the print area or in hidden rows/columns do not trigger this
-error because they are not printed. Real CJK support needs an approved font
-embedding dependency/profile in a later slice.
-
-**Deferred C08 boundaries (not promised by this slice):**
-
-- CJK font embedding/TrueType subsetting (text outside WinAnsi is refused, not
-  substituted).
-- Excel LTSC 2024 print/layout parity and native Excel/LibreOffice reopen
-  verification of PDF output.
-- Raw `f64` formatting, number-format/currency/percent rendering, merged-cell
-  layout, and per-column/per-row width/height preservation (all columns/rows
-  use `PrintSettings::column_width`/`row_height`; merges are ignored).
-- GBK/GB18030 CSV decoding and locale-specific date parsing/formatting
-  (import accepts UTF-8/UTF-16 BOM with ISO `YYYY-MM-DD` dates and explicit
-  column types).
-- Formula evaluation: formula cells print their formula text, never cached or
-  calculated values.
-- Workbook-embedded print configuration: `_xlnm.Print_Area`, print titles
-  (`_xlnm.Print_Titles`), worksheet `pageSetup`/`pageMargins` and header/footer
-  XML are not read; only the explicit `PrintSettings` fields above apply.
-
-Regression tests live in `tests/print_pdf_c08.rs` (52 tests: CSV quoting/BOM/
-formula safety/typing/bounds, print-area clipping, hidden row/column omission,
-repeat headers, scaling/fit-to-width, exact fit-to-width/fit-to-height
-capacity with repeats/manual breaks, page breaks, numbering, overflow
-diagnostics, CJK refusal, valid PDF structure/xref/Info metadata and
-ASCII/UTF-16BE encoding, computed and caller-supplied source binding,
-deterministic bytes and fail-closed no-clobber save), plus the
-`print_pdf::tests::sha256_matches_known_vectors` unit test.
-Run the same crate commands listed under Verification.
-
-## Dynamic array spill and `#SPILL!` recovery (C04, #1076)
-
-`src/spill.rs` adds workbook-level dynamic array spill behavior on top of C02
-(individual Excel functions remain owned by the X series):
-
-- **Values and operators:** 2D array literals (`{1,2;3,4}`, empty `{}`),
-  range expressions (`=A1:B3`), element-wise unary (`-`, `+`, `%`) and binary
-  arithmetic/concat/comparison operators with `(1,1)`/`(1,C)`/`(R,1)`
-  broadcasting (`#N/A` on mismatched extents), explicit implicit intersection
-  (`@` prefix: row-match for single column, column-match for single row,
-  top-left for constant literals, `#VALUE!` for 2D ranges or out-of-range
-  callers), and spill-range references (`A1#`, `$A$1#`, `Sheet1!A1#`,
-  `'My Sheet'!A1#`). Empty inputs inside a spilled range evaluate to `0`;
-  empty arrays (`{}`) evaluate to `#CALC!` without inventing stale values.
-  Dense spill materialization is capped at `MAX_SPILL_CELLS` (65,536).
-- **SpillRange and ghost separation:** live spilled ghost cell values live in
-  `CalcState::spill` rather than as authored `Sheet::rows` entries, keeping
-  user values/formulas distinct from ghosts and ensuring XLSX saves never emit
-  ghosts as fake literal cells that could block their own anchor on reopen.
-  Read views on `Workbook` are `spill_range`, `spill_ranges`,
-  `spill_anchor_of`, `is_spilled_cell`, `spill_diagnostic`, `spilled_value`,
-  `effective_value` and `is_array_formula`; `set_array_formula` marks explicit
-  `t="array"` metadata.
-- **Obstructions (`#SPILL!`):** before populating a multi-cell target, the
-  recalculator checks `Boundary` (overflow past `MAX_ROW`/`MAX_COLUMN`, caught
-  without materializing full columns), `Merged` (overlap with `<mergeCells>`),
-  `Occupied` (non-empty literal value or formula; formatted blank cells do not
-  block), and `Overlap` (collision with another live spill range). On any
-  obstruction the anchor evaluates to `#SPILL!`, `spill_diagnostic` records
-  the `SpillBlockerKind`, target shape, concrete blocker coordinates and
-  message, and no blocking or target cell is overwritten.
-- **Recovery and propagation:** clearing blockers, modifying source ranges,
-  shrinking/expanding spills, clearing/overwriting live ghost cells, or
-  removing an overlapping spill anchor automatically clears stale ghosts and
-  propagates recalculation to downstream `A1#` dependents (including
-  cross-sheet `Sheet1!A1#`), direct ghost-cell consumers and recovered
-  blocked anchors.
-- **OOXML round-trip profile:** anchors with live spills write
-  `<f t="array" ref="A1:B2">`, blocked anchors write `<f t="array" ref="A1">`,
-  and explicit `array_anchors` preserve `t="array"` metadata. Cached `<v>`
-  values remain untrusted file caches (`has_calculated` starts `false` on
-  open); when opening a package whose `<f t="array" ref="A1:B2">` contains
-  formula-less follower cells inside `ref`, those follower literals are
-  cleared as cached outputs rather than treated as user-authored blockers
-  (cells carrying their own `<f>` formula or lying outside any imported `ref`
-  remain blockers). Reopening and recalculating reproduces identical live spill
-  ranges, ghost values, `#SPILL!` diagnostics and `A1#` dependents. Non-spilling
-  cells referenced with `#` return `#REF!` (only genuinely blocked spill
-  anchors propagate `#SPILL!`). External/3D/structured dynamic array formulas,
-  overlapping imported `t="array" ref="..."` ranges, `shared`/`dataTable`
-  formulas, range spill syntax (`A1:B2#`, `A:A#`, `1:1#`), `ref` on non-array
-  formulas and non-anchor `ref` ranges return `Error::Unsupported`.
-
-## Structured tables, scoped names, validation, conditional formatting & undo (C05, #1077)
-
-C05 adds pure workbook-level table, scope, validation, formatting-priority and
-undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
-
-- **Structured tables (`src/table.rs`):** `TableDef`, `TableColumn`,
-  `TotalsRowFunction` (`none`, `sum`, `average`, `count`, `countNums`, `min`,
-  `max`, `custom`), `StructuredRef`/`StructuredRefSpecifier`, and canonical
-  OOXML round-trip for `xl/tables/tableN.xml` (plus worksheet `<tableParts>`,
-  `xl/worksheets/_rels/sheetN.xml.rels`, and `[Content_Types].xml` overrides),
-  preserving `<autoFilter>` children and `<tableStyleInfo>`.
-  Supports `Table1[Col]`, `Table1[[#Headers],[Col]]`, `Table1[[#Data],[Col]]`,
-  `Table1[[#Totals],[Col]]`, `Table1[[#All],[Col1]:[Col2]]`, `Table1[#All]`,
-  `Table1[#Headers]`, `Table1[#Data]`, `Table1[#Totals]`, and unqualified
-  `[@Col]`, including dependency tracking (without cross-row memoization of
-  caller-cell-dependent expansions) and dynamic incremental recalculation.
-  Built-in totals emit `SUBTOTAL(101..109, ...)` so hidden/filtered rows are
-  excluded during evaluation. `append_table_row` refuses to absorb occupied
-  cells beneath a table without a totals row and validates empty/omitted cells
-  against `allow_blank = false` `Stop` rules, staging the full candidate row
-  (including `calculated_column_formula` cells) before evaluating cross-column
-  `CustomFormula` rules. `insert_rows` inside or directly
-  beneath the data region expand the table range, auto-filter range, totals
-  row position, and calculated column formulas cleanly; deleting data rows
-  shrinks the table, deleting the header alone fails closed (`Error::Conflict`),
-  and deleting the entire table removes it cleanly (references evaluate to
-  `#REF!`). External workbook references (`[Book.xlsx]Sheet1!A1`), R1C1-style
-  `R[1]C[1]`, malformed/overlapping/duplicate tables, and external table
-  relationships are rejected (`Error::Unsupported` / `Error::Invalid`).
-- **Scoped defined names (`src/names.rs`):** supports worksheet-scoped
-  (`localSheetId: Some(usize)`) alongside workbook-scoped (`None`) names
-  without collision (`ScopedDefinedName`, `all_defined_names`,
-  `sheet_defined_names`, `defined_name_in_scope`, `resolve_defined_name`,
-  `set_scoped_defined_name`, `remove_scoped_defined_name`). Lookup precedence
-  is caller worksheet local scope first, then workbook scope. `insert_sheet`,
-  `copy_sheet` (which clones source sheet DV/CF rules and local names),
-  `move_sheet`, `delete_sheet` (which refuses deletion when referenced by
-  remaining formulas/names so `to_bytes()` stays valid), grid edits,
-  `copy_cells`, and XLSX save/reopen preserve and update `localSheetId`
-  accurately; out-of-range or non-integer `localSheetId` values fail closed as
-  `Error::Invalid`.
-- **Data validation (`src/validation.rs`):** `Whole`, `Decimal`, `List`
-  (inline comma-separated or cell/range/name/table source), `Date`,
-  `TextLength`, `CustomFormula`, and `None` rules with `Stop`, `Warning`, and
-  `Information` styles (`add_data_validation`, `validate_cell_input`,
-  `set_cell_value_validated`). `Stop` rejects invalid writes without mutating
-  the cell; `Warning`/`Information` write and return structured diagnostics.
-  Rules round-trip via `<dataValidations>` (`allowBlank` defaults to `false`
-  per ECMA-376 §18.3.1.32, invalid booleans fail closed, `showErrorMessage`
-  round-trips), shift relative refs per candidate cell, and translate both
-  `sqref` and rule formulas on grid edits. Uncalculated `<v>` caches are never
-  trusted by DV or CF evaluation.
-- **Conditional formatting (`src/conditional_format.rs`, `src/styles.rs`):**
-  `CellIs`, `Expression`, `ContainsText`, `NotContainsText`, `BeginsWith`, and
-  `EndsWith` rules evaluated in ascending `(priority, id)` order with
-  `stop_if_true` halt and highest-priority-wins facet merging
-  (`evaluate_conditional_formatting`). Rules round-trip via
-  `<conditionalFormatting>` with bounded per-sheet rule and `sqref` limits,
-  minimal `<dxfs>` differential styling (`bold`, `italic`, `font_color`,
-  `fill_color`, `number_format`), relative ref shifting per candidate cell, and
-  formula/`sqref` translation on grid edits.
-- **Atomic Undo/Redo (`src/undo.rs`):** bounded snapshot history
-  (`MAX_UNDO_DEPTH = 64`) exposed via `save_undo_point`,
-  `with_undo_transaction` (automatic rollback of both workbook state and undo
-  history on `Err`), `undo`, `redo`, `can_undo`, `can_redo`, `undo_depth`,
-  `redo_depth`, and `clear_undo_history`. Snapshots revert/reapply cells,
-  styles, tables, validations, conditional formats, scoped names, and
-  calculation state atomically.
-
-**Unverified native Excel LTSC 2024 items for C05:**
-
-- Native Excel LTSC 2024 reopen and visual styling of generated
-  `xl/tables/tableN.xml`, `<autoFilter>`, `<dataValidations>`,
-  `<conditionalFormatting>` (differential `<dxfs>` styling beyond in-memory
-  `CfStyle` facets), and `localSheetId` defined names.
-- Excel's `SUBTOTAL(109, ...)` vs direct `SUM(Table[Col])` totals semantics
-  when auto-filter rows are hidden by a user in Excel UI.
-- Real Excel table auto-expansion on direct cell typing directly below a table
-  without a totals row (this engine expands deterministically on
-  `insert_rows` / `append_table_row` only so standalone summary formulas below
-  a table never accidentally self-reference).
-
-## Internal pivots (C06, #1133)
-
-Use `pivot::PivotDefinition::new(name, source, sheet, anchor)` with an internal
-`PivotSource::Range` (inclusive with a text header) or `Table` (C05 body,
-excluding headers and totals). Set `rows`, `columns`, `pages` and ordered
-`values` using exact field names. Call `Workbook::add_pivot`, then
-`refresh_pivot(name)`. Use `pivot(name)`, `pivot_tables()`, `update_pivot`
-and `remove_pivot` to inspect and change reports. Sheet names follow workbook
-lookup. Structural edits translate range endpoints and report anchors.
-Deleting the report sheet removes its reports. A missing source or changed
-header fails refresh. For an intentional schema replacement, rebind to a
-new source or recreate the report.
-
-- `src/pivot/mod.rs` owns refresh. Editing cells, formulas, names, tables,
-  sheets or the date system conservatively invalidates reports. Explicit
-  `refresh_pivot` runs full C02 recalculation, including spill cells, then builds the cache,
-  results and display from live rows. Only a complete success advances
-  `version()`, publishes `current()` and clears `stale()` and `last_error()`.
-  Failure returns a typed crate error and retains the last successful
-  definition, records, totals and revision through `previous()`. The
-  length-framed FNV-1a fingerprint identifies source location, schema, date
-  system, body formula text and typed values for diagnostics. Never use it
-  to admit cached data. Undo and redo restore the report with its workbook.
-- `aggregate.rs` builds a sparse ordered grid keyed by row and column paths.
-  Short prefixes select subtotals and empty paths select grand totals.
-  Every intersection aggregates source records in order with compensated
-  summation. Count includes all non-empty values, including empty strings.
-  CountNums includes numbers and serial dates. Sum, average, min and max
-  skip boolean and text inputs, propagate the first error, and return
-  `#NUM!` for arithmetic overflow. Empty average gives `#DIV/0!`. Other
-  empty numeric aggregates give zero. Records preserve original types.
-- Typed items distinguish errors, numbers, dates, booleans and text. Empty
-  strings and missing values share a filterable blank bucket. Year, quarter,
-  month, day and hour include the year. Numeric groups use half-open bins.
-  Filters and slicer selections intersect. `items` lists each placed field's
-  domain and `available` applies the other fields' selections. Selections
-  survive item deletion and reinsertion.
-- `calculate.rs` validates the whole reference graph, including unused
-  calculations. Arithmetic supports exact bare identifiers, constants,
-  parentheses, unary signs, percent, addition, subtraction, multiplication
-  and division. Calculated fields use grouped sums. Calculated items use
-  text members of one ungrouped row or column field, require sum measures,
-  and contribute to totals. Missing, ambiguous or cyclic references fail.
-- `display.rs` isolates the imported location as `imported_display()` for a
-  labelled stale preview. Display cells are outside the formula graph.
-  Inspect `current().display` for the fresh projection. Saving requires every
-  report to be current and writes display cells on a staged copy. Overlap
-  with live inputs, other reports, table bodies or spill ranges fails closed.
-- `package.rs` and `package/{encode,decode}.rs` link worksheet reports,
-  workbook caches, cache records, relationships and content type overrides.
-  Each report owns one internal cache. Native discrete groups and hidden
-  items carry the current selection. A Setjoin extension records bucket rules,
-  filters, slicer selections, revision and fingerprint. It does not create
-  graphical Excel slicer controls. Unknown root children and extension payloads
-  are retained. Unsupported nested constructs, external or shared caches and
-  invalid links are refused. Reopening requires refresh. C07 calculation
-  refreshes linked reports automatically.
-- Limits include 32 reports, 100,000 records, 128 fields including derived
-  ones, 32,768 items per field, 8,192 buckets, 16 axis fields, 32 measures,
-  500,000 source cells and display positions per report, 2,000,000 retained
-  source and display cells per workbook, 16 MiB per pivot XML part, 64 MiB
-  combined on save, and 32 levels and 512 bytes per calculated expression.
-
-Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
-from `server/` for the synthetic departmental ledger, edit and reopen cases,
-forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
-same operations remains pending in an authorized isolated environment.
-
-## Editable charts (C07, #1162)
-
-Use `charts::ChartDefinition::new(name, sheet, anchor, source)` and
-`Workbook::add_chart`. Inspect `charts()`, `chart(name).definition()` and
-`Chart::current()`. Edit a cloned definition with `update_chart` or remove
-the drawing with `remove_chart`. Names are unique across the workbook under
-the worksheet lookup rules. The library builds series and drawing parts.
-Rendering and native Excel LTSC 2024 comparison remain pending.
-
-- `ChartSource::Ranges` holds ordered `ChartSeries` with a literal or
-  single-cell title and equal-length category and value vectors. Use
-  `ChartRange::parse` with sheet-qualified A1 references. Saving normalizes
-  them to absolute addresses. Grid edits translate endpoints and anchors,
-  refusing deleted or misaligned references atomically. Deleting a sheet
-  removes its charts and refuses broken links from surviving charts.
-- Category and date axes use line charts. A value X axis uses an XY scatter
-  chart with lines and markers. The Y axis is numeric. Dates retain fractional
-  serials and use `serial_day` for ISO day captions. Numeric and date pivot
-  axis items also keep their types in the worksheet display. Choose a legend
-  position or hide it. Data labels combine series, category and value in
-  that order. Captions use deterministic text and numeric formatting.
-- True blanks produce `Gap`, `Zero` or `Connect` (span between adjacent
-  markers). Errors remain distinct. Text values including formula empty
-  strings and booleans plot as zero. `plot_visible_only` defaults to true.
-  It skips a pair if either source row is hidden and retains source indices.
-  `set_row_hidden` and imported row visibility also drive SUBTOTAL 10x.
-  C05 preserves filter criteria. C07 reads the materialized hidden flags,
-  which do not distinguish filter results from manual hiding.
-- `ChartSource::Pivot(name)` reads C06 after filters and slicers. Each leaf
-  column path and measure produces a series. Leaf row paths supply categories.
-  Reference unions skip subtotal rows. An unplaced axis contributes its
-  aggregate. An empty selection can yield zero series while keeping the pivot
-  link. Date axes require a single numeric or date row field. XY PivotCharts
-  are refused. Remove or rebind dependent charts before removing a report.
-- With charts present, `recalculate`, `recalculate_incremental` and
-  `refresh_pivot` stage one formula pass, rebuild linked pivots and publish
-  their snapshots and every chart at one revision. Failure withholds current
-  charts and linked reports and preserves the previous successful pivot
-  revision. Undo and redo restore the complete state. Unlinked reports
-  retain C06's explicit refresh requirement.
-- Save requires current snapshots. The supported package has one chart-only
-  drawing per host sheet with fixed-size `oneCellAnchor` frames, internal
-  relationships and `xl/charts/chartN.xml` with live formulas. PivotCharts
-  include `c:pivotSource`. On reopen the reader validates the canonical C07
-  shape, discards chart caches and requires calculation before serving points.
-  Other layouts, external sources and unsupported drawing content fail closed.
-- Limits are 32 charts, 64 series and 32,768 source positions per chart,
-  131,072 positions per workbook, 1,024 bytes per label, 2 MiB of category
-  and label text per chart, 8 KiB per generated reference, 8 MiB per XML
-  part and 32 MiB across chart and drawing parts.
-
-Run `cargo test --locked --offline -p setjoin-spreadsheet --test charts_c07`
-from `server/` for the synthetic ledger, visibility, spill, rollback, cache
-tampering, reference translation, resource limits and editable reopen checks.
+`tests/x29_cube.rs` poisons numeric and string XLSX caches for all seven
+functions. It checks fresh evaluation, full and incremental replacement,
+dirty propagation after editing A1, saved error caches and reopen. Imported
+caches remain untrusted until recalculation under the usual C02 contract.
 
 ## Unverified and next owners
 
@@ -2893,7 +2943,7 @@ tampering, reference translation, resource limits and editable reopen checks.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  C03 covers four volatile functions and C04 covers the dynamic array
+  C03, X05 and X13 cover volatile functions and C04 covers the dynamic array
   profile above. The X series owns full per-function semantics. Locale and
   date formatting parity, General-format text rendering and accounting
   rounding remain unverified. With iteration disabled circular dependencies
@@ -2941,6 +2991,5 @@ Excel LTSC 2024 on the approved isolated reference environment with poisoned
 caches, row insertion, cross-sheet names and copy-paste; (2) decide whether to
 keep the append-only style table and cache-handoff contract; (3) wire a Drive
 version writer around `save_new` only in a separately approved slice; (4) add
-the next explicit unsupported object families (and the X-series function
-library) based on real qualification evidence; (5) qualify grid-edit/copy
+further object families and worksheet functions based on real qualification evidence; (5) qualify grid-edit/copy
 reference rules and dynamic-array/spill behaviour against native Excel.

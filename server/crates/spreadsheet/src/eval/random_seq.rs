@@ -37,15 +37,19 @@ impl RandomStream {
         Self::mix(self.0)
     }
 
-    fn unit(&mut self) -> f64 {
+    fn rand(&mut self) -> f64 {
         (self.next() >> 11) as f64 / (1_u64 << 53) as f64
+    }
+
+    fn between(ctx: &mut EvalContext<'_>, low: f64, high: f64) -> Result<f64, String> {
+        IntegerRange::new(low.ceil(), high.floor())?.sample(ctx)
     }
 
     fn decimal(&mut self, min: f64, max: f64) -> f64 {
         if min == max {
             return min;
         }
-        let u = self.unit();
+        let u = self.rand();
         let width = max - min;
         let sample = if width.is_finite() {
             u.mul_add(width, min)
@@ -136,12 +140,11 @@ impl Generator {
             .map(|(arg, value)| (!matches!(arg, Expr::Missing)).then_some(value));
         let mut next = || inputs.next().flatten();
         match self {
-            Self::Rand if args.is_empty() => Ok(Value::Number(ctx.random.unit())),
+            Self::Rand if args.is_empty() => Ok(Value::Number(ctx.random.rand())),
             Self::Between if args.len() == 2 => {
                 let low = number(next(), None)?;
                 let high = number(next(), None)?;
-                let range = IntegerRange::new(low.ceil(), high.floor())?;
-                range.sample(ctx).map(Value::Number)
+                RandomStream::between(ctx, low, high).map(Value::Number)
             }
             Self::Sequence if (1..=4).contains(&args.len()) => {
                 let rows = dimension(next(), None)?;

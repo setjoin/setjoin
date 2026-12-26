@@ -2075,12 +2075,10 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         {
             return Err(Error::Invalid("unmatched worksheet drawing".into()));
         }
-        if meta.date_1904 {
-            for row in parsed.rows.values_mut() {
-                for cell in row.cells.values_mut() {
-                    if let CellValue::Date(date) = &mut cell.value {
-                        *date = ExcelDate::from_workbook_serial(date.serial(), true)?;
-                    }
+        for row in parsed.rows.values_mut() {
+            for cell in row.cells.values_mut() {
+                if let CellValue::Date(date) = &mut cell.value {
+                    *date = date.in_system(meta.date_1904);
                 }
             }
         }

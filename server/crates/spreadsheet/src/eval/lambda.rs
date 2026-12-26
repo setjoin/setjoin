@@ -39,6 +39,10 @@ pub(super) struct State<'a> {
 }
 
 impl State<'_> {
+    pub(super) fn in_callback(&self) -> bool {
+        self.active != 0
+    }
+
     pub(super) fn enter(&mut self, depth: usize) -> bool {
         self.stopped |= depth >= MAX_CALL_EXPRESSION_DEPTH;
         !self.stopped
@@ -54,7 +58,21 @@ impl State<'_> {
 // workbook retains the original formula text, including its spelling.
 pub(super) fn identifier(text: &str, call: bool) -> String {
     if let Some(prefix) = text.get(..6) {
-        if prefix.eq_ignore_ascii_case("_xlpm.") || (call && prefix.eq_ignore_ascii_case("_xlfn."))
+        if prefix.eq_ignore_ascii_case("_xlpm.")
+            || (call
+                && prefix.eq_ignore_ascii_case("_xlfn.")
+                && matches!(
+                    text[6..].to_ascii_uppercase().as_str(),
+                    "LET"
+                        | "LAMBDA"
+                        | "ISOMITTED"
+                        | "BYCOL"
+                        | "BYROW"
+                        | "MAKEARRAY"
+                        | "MAP"
+                        | "REDUCE"
+                        | "SCAN"
+                ))
         {
             return text[6..].to_owned();
         }

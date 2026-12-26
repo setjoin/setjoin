@@ -11,29 +11,36 @@
 //! Dynamic array functions use the same dense range reads and budgets as
 //! element-wise operators. Unknown functions evaluate to `#NAME?`.
 
-mod filter_sort;
-
-#[path = "functions_x01.rs"]
-pub(crate) mod functions_x01;
-
 mod array_shape;
-
+mod bonds;
+mod continuous;
 #[path = "criteria.rs"]
 mod criteria;
+mod cube;
+mod database;
+mod discrete;
+mod engineering;
+mod external;
+mod filter_sort;
+mod finance;
+mod financial;
+#[path = "functions_x01.rs"]
+pub(crate) mod functions_x01;
+#[path = "functions_x06.rs"]
+pub(crate) mod functions_x06;
+#[path = "functions_x12.rs"]
+mod functions_x12;
+#[path = "functions_x13.rs"]
+pub(crate) mod functions_x13;
 #[path = "functions_x14.rs"]
 mod functions_x14;
-
-mod continuous;
-
-mod financial;
-
-mod engineering;
-
 mod info;
-
-pub(crate) use info::uses_sheet_layout;
-
+mod lambda;
 mod legacy;
+pub(crate) mod random_seq;
+mod regression;
+mod statistics;
+mod stats_var;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -52,24 +59,9 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
-pub(crate) mod random_seq;
-use random_seq::{Generator, RandomStream};
-mod bonds;
-mod discrete;
-mod finance;
-#[path = "functions_x06.rs"]
-pub(crate) mod functions_x06;
-#[path = "functions_x12.rs"]
-mod functions_x12;
-#[path = "functions_x13.rs"]
-pub(crate) mod functions_x13;
-mod lambda;
-mod regression;
-mod statistics;
-mod stats_var;
-mod database;
-mod external;
 pub(crate) use external::guard_imported_cache;
+pub(crate) use info::uses_sheet_layout;
+use random_seq::{Generator, RandomStream};
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2056,12 +2048,14 @@ fn evaluate_spill_ref(
             return Value::error(ERR_VALUE);
         }
         let mut values = Vec::with_capacity(total);
+        let mut addresses = Vec::with_capacity(total);
         for r in range.anchor.row()..=range.end.row() {
             for c in range.anchor.column()..=range.end.column() {
                 let Ok(addr) = CellAddr::new(r, c) else {
                     values.push(Value::error(ERR_REF));
                     continue;
                 };
+                addresses.push(addr);
                 let value = read_cell_value(ctx.workbook, ctx.overlay, target_sheet, addr);
                 if contains_cycle_error(&value) {
                     return Value::error(ERR_CYCLE);
@@ -2076,6 +2070,7 @@ fn evaluate_spill_ref(
         // A spill reference retains its identity. An array computed from
         // it can still carry coordinates for implicit intersection.
         return Value::RangeRef {
+            addresses,
             items: values,
             origin: RangeOrigin {
                 sheet: target_sheet,
@@ -2128,7 +2123,7 @@ fn intersect_origin_with_caller(
     };
     let sheet_index = origin.sheet;
     let value = read_cell_value(ctx.workbook, ctx.overlay, sheet_index, address);
-    Value::reference(Box::new(value),sheet_index,address)
+    Value::reference(Box::new(value), sheet_index, address)
 }
 
 fn evaluate_implicit_intersect(value: Value, ctx: &EvalContext<'_>) -> Value {
@@ -2275,9 +2270,13 @@ fn evaluate_branch<'a>(
     ctx: &mut EvalContext<'a>,
     depth: usize,
 ) -> Value {
-    evaluate_expr(expr, sheet_index, ctx, depth + 1)
-        .scalar()
-        .unwrap_or_else(Value::Error)
+    let value = evaluate_expr(expr, sheet_index, ctx, depth + 1);
+    // A lambda callback validates the shape of its own result.
+    if ctx.lambdas.in_callback() {
+        value.dereference()
+    } else {
+        value.scalar().unwrap_or_else(Value::Error)
+    }
 }
 
 /// Keep ordinary function calls independent of similarly spelled workbook
@@ -2410,7 +2409,26 @@ fn evaluate_call<'a>(
         _ => {}
     }
     let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
-    if (matches!(canonical,"ERROR.TYPE" | "ISREF" | "ISFORMULA" | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT" | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD") && args.len()!=1) || (name=="SUBTOTAL" && !(2..=255).contains(&args.len())) {return malformed_arity_error(args, sheet_index, ctx, depth);}
+    if (matches!(
+        canonical,
+        "ERROR.TYPE"
+            | "ISREF"
+            | "ISFORMULA"
+            | "ISERR"
+            | "ISERROR"
+            | "ISNA"
+            | "ISBLANK"
+            | "ISLOGICAL"
+            | "ISNONTEXT"
+            | "ISNUMBER"
+            | "ISTEXT"
+            | "ISEVEN"
+            | "ISODD"
+    ) && args.len() != 1)
+        || (name == "SUBTOTAL" && !(2..=255).contains(&args.len()))
+    {
+        return malformed_arity_error(args, sheet_index, ctx, depth);
+    }
     let saved_boundary = ctx.boundary_overflow;
     let mut evaluated = Vec::with_capacity(args.len());
     for argument in args {
@@ -2438,7 +2456,9 @@ fn evaluate_call<'a>(
         generator
             .evaluate(args, evaluated, ctx)
             .unwrap_or_else(Value::Error)
-    } else { evaluate_function(name, evaluated, sheet_index,ctx) };
+    } else {
+        evaluate_function(name, evaluated, sheet_index, ctx)
+    };
     // Information predicates can consume an intermediate #SPILL!. A later
     // unrelated error must not inherit that array's boundary diagnostic.
     if result.error_literal() != Some(ERR_SPILL) {
@@ -2471,7 +2491,12 @@ fn malformed_arity_error<'a>(
     Value::error(ERR_VALUE)
 }
 
-fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut EvalContext<'_>) -> Value {
+fn evaluate_function(
+    name: &str,
+    args: Vec<Value>,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Value {
     if let Some(function) = stats_var::Function::lookup(name) {
         return function.evaluate(args, ctx);
     }
@@ -2480,12 +2505,16 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             Ok(value) | Err(value) => value,
         };
     }
+    let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
     // Array builders use Result to short-circuit on a worksheet error.
     // Either outcome is a value to the rest of the evaluator.
     let array_result = |result| match result {
         Ok(value) | Err(value) => value,
     };
     match name {
+        name if name.starts_with("CUBE") || name.starts_with("_XLFN.CUBE") => {
+            cube::evaluate(name, args)
+        }
         "DCOUNT" | "DCOUNTA" | "DGET" | "DAVERAGE" | "DMAX" | "DMIN" | "DSUM" | "DPRODUCT"
         | "DSTDEV" | "DSTDEVP" | "DVAR" | "DVARP" => match database::evaluate(name, args, ctx) {
             Ok(value) | Err(value) => value,
@@ -2498,7 +2527,9 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
         "SUMIF" | "SUMIFS" => functions_x01::conditional_sum(name, args, ctx),
         "SUMPRODUCT" => functions_x01::sumproduct(args, ctx),
         "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MROUND" => functions_x01::round(name, args),
-        "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE" => functions_x01::aggregate(name, args, ctx),
+        "SUBTOTAL" | "AGGREGATE" | "_XLFN.AGGREGATE" => {
+            functions_x01::aggregate(name, args, sheet_index, ctx)
+        }
         "SUM" | "SUMSQ" => {
             if args.is_empty() || args.len() > 255 {
                 return Value::error(ERR_VALUE);
@@ -2590,22 +2621,60 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
                 None => Value::error(ERR_VALUE),
             }
         }
-        "NA" | "TRUE" | "FALSE" => {
-            if !args.is_empty() {
-                return Value::error(ERR_VALUE);
-            }
-            match name {
-                "NA" => Value::error(ERR_NA),
-                _ => Value::Bool(name == "TRUE"),
-            }
+        "TRUE" | "FALSE" if args.is_empty() => Value::Bool(name == "TRUE"),
+        "TRUE" | "FALSE" => Value::error(ERR_VALUE),
+        _ if matches!(
+            canonical,
+            "CALL"
+                | "REGISTER.ID"
+                | "WEBSERVICE"
+                | "RTD"
+                | "IMAGE"
+                | "STOCKHISTORY"
+                | "ENCODEURL"
+                | "FILTERXML"
+        ) =>
+        {
+            external::evaluate(name, args, ctx)
         }
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CALL" | "REGISTER.ID" | "WEBSERVICE" | "RTD" | "IMAGE" | "STOCKHISTORY" | "ENCODEURL" | "FILTERXML") => external::evaluate(name, args, ctx),
-        "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "PERCENTILE" | "PERCENTRANK" | "QUARTILE" | "RANK" | "COVAR" | "FTEST" | "CHITEST" | "TTEST" | "ZTEST" | "NORMSDIST" | "NORMSINV" | "CEILING" | "FLOOR" | "CHIDIST" | "CHIINV" | "TINV" | "CRITBINOM" | "EXPONDIST" | "GAMMAINV" | "NEGBINOMDIST" | "POISSON" | "LOGINV" | "LOGNORMDIST" | "NORMINV" | "CONFIDENCE" | "FDIST" | "FINV" | "TDIST" | "BINOMDIST" | "GAMMADIST" | "HYPGEOMDIST" | "NORMDIST" | "WEIBULL" | "BETADIST" | "BETAINV" => legacy::evaluate(name, args, ctx),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "INFO" | "ISREF" | "ISFORMULA" | "SHEET" | "SHEETS" | "TYPE" | "ERROR.TYPE" | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT" | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD" | "N" | "CELL" | "NA") => info::evaluate(name, args, sheet_index, ctx),
+        "MODE" | "STDEV" | "STDEVP" | "VAR" | "VARP" | "PERCENTILE" | "PERCENTRANK"
+        | "QUARTILE" | "RANK" | "COVAR" | "FTEST" | "CHITEST" | "TTEST" | "ZTEST" | "NORMSDIST"
+        | "NORMSINV" | "CEILING" | "FLOOR" | "CHIDIST" | "CHIINV" | "TINV" | "CRITBINOM"
+        | "EXPONDIST" | "GAMMAINV" | "NEGBINOMDIST" | "POISSON" | "LOGINV" | "LOGNORMDIST"
+        | "NORMINV" | "CONFIDENCE" | "FDIST" | "FINV" | "TDIST" | "BINOMDIST" | "GAMMADIST"
+        | "HYPGEOMDIST" | "NORMDIST" | "WEIBULL" | "BETADIST" | "BETAINV" => {
+            legacy::evaluate(name, args, ctx)
+        }
+        _ if matches!(
+            canonical,
+            "INFO"
+                | "ISREF"
+                | "ISFORMULA"
+                | "SHEET"
+                | "SHEETS"
+                | "TYPE"
+                | "ERROR.TYPE"
+                | "ISERR"
+                | "ISERROR"
+                | "ISNA"
+                | "ISBLANK"
+                | "ISLOGICAL"
+                | "ISNONTEXT"
+                | "ISNUMBER"
+                | "ISTEXT"
+                | "ISEVEN"
+                | "ISODD"
+                | "N"
+                | "CELL"
+                | "NA"
+        ) =>
+        {
+            info::evaluate(name, args, sheet_index, ctx)
+        }
         "PI" if args.is_empty() => Value::Number(std::f64::consts::PI),
         "PI" => Value::error(ERR_VALUE),
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "ERF"
                 | "ERF.PRECISE"
                 | "ERFC"
@@ -2645,7 +2714,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             engineering::evaluate_complex(name, args, ctx).unwrap_or_else(Value::Error)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "CONVERT"
                 | "DELTA"
                 | "GESTEP"
@@ -2681,7 +2750,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             finance::evaluate(name, args, ctx)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "BINOM.DIST"
                 | "BINOM.DIST.RANGE"
                 | "BINOM.INV"
@@ -2696,7 +2765,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             discrete::evaluate(name, args, ctx)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "CHISQ.TEST"
                 | "F.TEST"
                 | "T.TEST"
@@ -2721,7 +2790,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             statistics::evaluate(name, args, ctx)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "BETA.DIST"
                 | "BETA.INV"
                 | "GAMMA"
@@ -2746,7 +2815,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             continuous::evaluate(name, args, ctx)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "CORREL"
                 | "COVARIANCE.P"
                 | "COVARIANCE.S"
@@ -2770,7 +2839,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             regression::evaluate(name, args, ctx).unwrap_or_else(|error| error)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "TODAY"
                 | "NOW"
                 | "DAY"
@@ -2801,7 +2870,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut 
             functions_x13::evaluate(name, args, ctx)
         }
         _ if matches!(
-            name.strip_prefix("_XLFN.").unwrap_or(name),
+            canonical,
             "T" | "BAHTTEXT"
                 | "VALUE"
                 | "ARRAYTOTEXT"
@@ -3985,6 +4054,9 @@ mod tests {
             "IFERROR(IFNA(Loop),10)",
             "IFERROR(ISNA(Loop,1),10)",
             "IFERROR(ISBLANK(Loop,1),10)",
+            "IFERROR(CUBEVALUE(1/0,Loop),10)",
+            "IFERROR(CUBESETCOUNT(1,Loop),10)",
+            "IFERROR(ERROR.TYPE(CUBEMEMBER(Loop,\"x\")),10)",
         ] {
             assert_eq!(
                 evaluate_formula_text_test(formula, 0, &workbook, &definitions),

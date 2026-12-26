@@ -1,6 +1,7 @@
 //! Setjoin's pure spreadsheet-engine seam: the XLSX slice for C01 (#994) plus
 //! formula evaluation and dependency-driven recalculation for C02 (#1028)
-//! and text combination, splitting and formatting for X12 (#1086).
+//! with calculation modes, spills, tables, pivots, charts, print output,
+//! recalculation limits and worksheet functions X01 through X29.
 //!
 //! The crate owns workbook structure, sheet identity, sheet-reference
 //! rewriting, value/format classification and safe XLSX serialization. It has
@@ -20,7 +21,7 @@
 //! - multiple visible worksheets; text via shared or inline strings, finite
 //!   numbers, 1900/1904-system dates/times in date-formatted cells, booleans,
 //!   supported error literals, empty cells and cells with a style only;
-//! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
+//! - normal and single-anchor dynamic array formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
 //!   insert/delete edits translate cell, range, whole-row and whole-column
 //!   references (anchors preserved, deleted targets become `#REF!`), and
@@ -38,7 +39,7 @@
 //! - layout elements (`sheetPr`, `sheetViews`, `sheetFormatPr`, `cols`,
 //!   `mergeCells`, `printOptions`, `pageMargins`, `pageSetup`, `headerFooter`)
 //!   and row attributes, preserved verbatim except that grid edits translate
-//!   `mergeCells`, column groups and row positions. Spill (`A1#`) and
+//!   `mergeCells`, column groups and row positions. Range spill (`A1:B2#`) and
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!

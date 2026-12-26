@@ -54,7 +54,7 @@ impl Workbook {
     }
 }
 
-pub(crate) fn is_volatile(name: &str) -> bool {
+pub(crate) fn volatile_function(name: &str) -> bool {
     let name = match name.split_once('.') {
         Some((prefix, rest)) if prefix.eq_ignore_ascii_case("_xlfn") => rest,
         _ => name,

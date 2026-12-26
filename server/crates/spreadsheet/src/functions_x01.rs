@@ -754,13 +754,19 @@ fn selector(value: Value) -> Result<u32, Value> {
     }
 }
 
-pub(super) fn aggregate(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
-    aggregate_result(name, args, ctx).unwrap_or_else(|err| err)
+pub(super) fn aggregate(
+    name: &str,
+    args: Vec<Value>,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+) -> Value {
+    aggregate_result(name, args, sheet_index, ctx).unwrap_or_else(|err| err)
 }
 
 fn aggregate_result(
     name: &str,
     args: Vec<Value>,
+    sheet_index: usize,
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, Value> {
     let invalid = || Value::error(ERR_VALUE);
@@ -847,7 +853,12 @@ fn aggregate_result(
         _ => None,
     };
     if let Some(func) = base {
-        return Ok(evaluate_function(func, vec![Value::Range(kept)], ctx));
+        return Ok(evaluate_function(
+            func,
+            vec![Value::Range(kept)],
+            sheet_index,
+            ctx,
+        ));
     }
     let mut numbers = Vec::new();
     super::collect_plain_numbers(Value::Range(kept), &mut numbers, false)?;

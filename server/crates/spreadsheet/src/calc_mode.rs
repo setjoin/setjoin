@@ -192,16 +192,13 @@ impl Workbook {
     }
 
     pub fn date1904(&self) -> bool {
-        self.meta.date_1904
+        self.date_1904()
     }
 
     /// Choose the date base before authoring cells, avoiding an implicit
     /// conversion of existing serials, numeric constants and cached dates.
     pub fn with_date1904() -> Self {
-        let mut workbook = Self::new();
-        workbook.meta.date_1904 = true;
-        workbook.meta.workbook_pr = Some("<workbookPr date1904=\"1\"/>".into());
-        workbook
+        Self::with_date_system(crate::DateSystem::Excel1904)
     }
 
     /// Includes imported, unverified caches and stale spill followers.
@@ -339,6 +336,57 @@ pub(crate) fn iterate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_and_manual_modes_track_cell_format_dependencies() -> Result<()> {
+        let mut book = Workbook::new();
+        let input = CellAddr::new(1, 1)?;
+        let output = CellAddr::new(1, 2)?;
+        book.set_calc_mode(CalcMode::Automatic)?;
+        book.set_formula(0, output, r#"CELL("format",A1)"#)?;
+        book.set_number_format(0, input, "0.00%")?;
+        assert_eq!(
+            book.effective_value(0, output),
+            Some(&CellValue::Text("P2".into()))
+        );
+        assert!(!book.is_stale(0, output));
+        book.set_calc_mode(CalcMode::Manual)?;
+        book.set_number_format(0, input, "0.00")?;
+        assert!(book.is_stale(0, output));
+        assert_eq!(
+            book.effective_value(0, output),
+            Some(&CellValue::Text("P2".into()))
+        );
+        book.calculate_now()?;
+        assert_eq!(
+            book.effective_value(0, output),
+            Some(&CellValue::Text("F2".into()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn epoch_edits_keep_serials_and_refresh_calendar_formulas() -> Result<()> {
+        let mut book = Workbook::with_date1904();
+        let input = CellAddr::new(1, 1)?;
+        let output = CellAddr::new(1, 2)?;
+        book.set_cell_value(0, input, CellValue::Date(ExcelDate::from_serial(1.0)?))?;
+        book.set_calc_mode(CalcMode::Automatic)?;
+        book.set_formula(0, output, "YEAR(A1)")?;
+        for (epoch, year) in [(true, 1904), (false, 1900), (true, 1904)] {
+            book.set_date_1904(epoch)?;
+            let Some(CellValue::Date(date)) = book.effective_value(0, input) else {
+                return Err(Error::Invalid("missing date".into()));
+            };
+            assert_eq!(date.serial(), 1.0);
+            assert_eq!(date.to_ymd().map(|d| d.0), Some(year));
+            assert_eq!(
+                book.effective_value(0, output),
+                Some(&CellValue::Number(f64::from(year)))
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn iteration_budget_is_shared_across_components() -> Result<()> {

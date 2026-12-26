@@ -45,7 +45,7 @@ pub(super) fn evaluate(
                 "INFO" => info(arg, ctx),
                 "ISREF" => Value::Bool(location(&arg).is_some()),
                 // A missing argument selected by IF is not a blank cell.
-                "ISBLANK" if matches!(arg, Value::Empty) => Value::Bool(false),
+                "ISBLANK" if matches!(arg, Value::Empty) => Value::Bool(ctx.lambdas.in_callback()),
                 "ISFORMULA" | "SHEET" | "SHEETS" => sheet_attribute(name, arg, ctx),
                 "TYPE" => Value::Number(match arg.dereference() {
                     Value::Empty | Value::Number(_) => 1.0,
@@ -105,7 +105,10 @@ fn scalar(name: &str, value: Value) -> Value {
 /// actual references (including a live spill) identify workbook cells.
 fn location(value: &Value) -> Option<CellLocation> {
     match value {
-        Value::Reference(_, Some((sheet_index,address))) => Some(CellLocation {sheet_index:*sheet_index,address:*address}),
+        Value::Reference(_, Some((sheet_index, address))) => Some(CellLocation {
+            sheet_index: *sheet_index,
+            address: *address,
+        }),
         Value::RangeRef { origin, .. } => Some(CellLocation {
             sheet_index: origin.sheet,
             address: CellAddr::new(origin.row_start, origin.column_start).ok()?,

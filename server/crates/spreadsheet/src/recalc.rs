@@ -851,72 +851,83 @@ impl ExpansionContext<'_> {
                 Ok(())
             }
             Expr::Call { name, args } => {
-                if !crate::eval::is_builtin(&name.to_ascii_uppercase()) {
-                    self.collect_name(name, context_sheet, depth, output)?;
-                }
-                let upper = name.to_ascii_uppercase();
-                let name = functions_x06::canonical(&upper);
-                match name {
-                    "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
-                    "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Pivot),
-                    "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
-                        // Direct areas contribute coordinates only. Leave the
-                        // expressions intact so evaluation checks sheet names.
-                        for area in functions_x06::areas(&args[0]) {
-                            if !matches!(area, Expr::Reference(_)) {
-                                self.collect_expression(area, context_sheet, depth + 1, output)?;
-                            }
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-                output.uses_sheet_layout |= crate::eval::uses_sheet_layout(name);
-                output.uses_caller_cell |= args.len()==1 && name.eq_ignore_ascii_case("CELL");
-                output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
-                output.volatile |= crate::eval::functions_x13::is_volatile(name);
-                // Only the arguments of this aggregate can introduce implicit
-                // table-filter dependencies, never sibling expressions.
-                let filters = if self.workbook.tables.is_empty() {
-                    0..0
-                } else {
-                    functions_x01::filter_arguments(name, args)
-                };
-                for (index, argument) in args.iter().enumerate() {
-                    if !filters.contains(&index) || functions_x01::calculated_array(argument) {
-                        self.collect_expression(argument, context_sheet, depth + 1, output)?;
-                        continue;
-                    }
-                    let mut regions = std::mem::take(&mut output.regions);
-                    self.collect_expression(argument, context_sheet, depth + 1, output)?;
-                    for region in &output.regions {
-                        self.collector.charge(1)?;
-                        for addr in functions_x01::filter_inputs(
-                            self.workbook,
-                            region.sheet,
-                            region.row_start,
-                            region.row_end,
-                            |cost| self.collector.charge(cost),
-                            &mut output.used_tables,
-                        )? {
-                            regions.insert(Region {
-                                sheet: region.sheet,
-                                row_start: addr.row(),
-                                row_end: addr.row(),
-                                column_start: addr.column(),
-                                column_end: addr.column(),
-                            });
-                        }
-                    }
-                    regions.extend(std::mem::take(&mut output.regions));
-                    output.regions = regions;
-                }
-                Ok(())
+                self.collect_call(name, args, context_sheet, depth, output)
             }
             Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Missing => {
                 Ok(())
             }
         }
+    }
+
+    fn collect_call(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        context_sheet: usize,
+        depth: usize,
+        output: &mut Collected,
+    ) -> Result<()> {
+        if !crate::eval::is_builtin(&name.to_ascii_uppercase()) {
+            self.collect_name(name, context_sheet, depth, output)?;
+        }
+        let upper = name.to_ascii_uppercase();
+        let name = functions_x06::canonical(&upper);
+        match name {
+            "OFFSET" | "INDIRECT" => output.runtime = RuntimeDependency::DynamicTarget,
+            "GETPIVOTDATA" => output.runtime = output.runtime.max(RuntimeDependency::Pivot),
+            "ROW" | "COLUMN" | "ROWS" | "COLUMNS" | "AREAS" if args.len() == 1 => {
+                // Direct areas contribute coordinates only. Leave the
+                // expressions intact so evaluation checks sheet names.
+                for area in functions_x06::areas(&args[0]) {
+                    if !matches!(area, Expr::Reference(_)) {
+                        self.collect_expression(area, context_sheet, depth + 1, output)?;
+                    }
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        output.uses_sheet_layout |= crate::eval::uses_sheet_layout(name);
+        output.uses_caller_cell |= args.len() == 1 && name.eq_ignore_ascii_case("CELL");
+        output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
+        output.volatile |= crate::eval::functions_x13::volatile_function(name);
+        // Only the arguments of this aggregate can introduce implicit
+        // table-filter dependencies, never sibling expressions.
+        let filters = if self.workbook.tables.is_empty() {
+            0..0
+        } else {
+            functions_x01::filter_arguments(name, args)
+        };
+        for (index, argument) in args.iter().enumerate() {
+            if !filters.contains(&index) || functions_x01::calculated_array(argument) {
+                self.collect_expression(argument, context_sheet, depth + 1, output)?;
+                continue;
+            }
+            let mut regions = std::mem::take(&mut output.regions);
+            self.collect_expression(argument, context_sheet, depth + 1, output)?;
+            for region in &output.regions {
+                self.collector.charge(1)?;
+                for addr in functions_x01::filter_inputs(
+                    self.workbook,
+                    region.sheet,
+                    region.row_start,
+                    region.row_end,
+                    |cost| self.collector.charge(cost),
+                    &mut output.used_tables,
+                )? {
+                    regions.insert(Region {
+                        sheet: region.sheet,
+                        row_start: addr.row(),
+                        row_end: addr.row(),
+                        column_start: addr.column(),
+                        column_end: addr.column(),
+                    });
+                }
+            }
+            regions.extend(std::mem::take(&mut output.regions));
+            output.regions = regions;
+        }
+        Ok(())
     }
 
     fn collect_name(
@@ -1401,7 +1412,10 @@ impl DependencyGraph {
             }
         }
         for (id, node) in self.nodes.iter().enumerate() {
-            if node.volatile || node.runtime != RuntimeDependency::Static || (state.sheet_layout_changed && node.uses_sheet_layout) {
+            if node.volatile
+                || node.runtime != RuntimeDependency::Static
+                || (state.sheet_layout_changed && node.uses_sheet_layout)
+            {
                 seed(id, &mut dirty, &mut queue);
             }
         }
@@ -2042,7 +2056,7 @@ fn calculate(
                 run.check_spill(range.anchor, range.rows, range.cols)?;
             }
             for (id, node) in graph.nodes.iter().enumerate() {
-                if dirty.contains(&id) || blocked.contains(&id) {
+                if dirty.contains(&id) || (!settings.iterate && blocked.contains(&id)) {
                     continue;
                 }
                 if !retain_result(id) {
