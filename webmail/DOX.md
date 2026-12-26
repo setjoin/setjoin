@@ -1061,6 +1061,21 @@ with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
 
+### Collaborative file conflicts (F13, #1120)
+
+[`collabLockConflict.ts`](src/lib/drive/collabLockConflict.ts) is a pure
+[synthetic model](src/lib/drive/collabLockConflict.test.ts) for DOCX, XLSX
+and PPTX. Desktop and cloud edits require a current base, an allowed editor,
+edit access and a confirmed checkout for this user, session and ref. Expiry
+allows a reclaim request. A stale base or lost checkout leaves the draft
+with its caller. Explicit Save As requires separate permission and plans a
+create-only sibling linked to the source, base, observed head and draft.
+Revocation blocks writes. Downloaded plaintext remains outside remote control.
+
+Live editor and Drive wiring, server-confirmed session and lock generations,
+atomic save checks, durable copy history and isolated OneDrive/Office
+comparison remain pending. The model neither stores edits nor changes rollout.
+
 ### Legacy macro and add-in inventory (#1007)
 
 [`macroInventory.ts`](src/lib/extensions/macroInventory.ts) compares approved
