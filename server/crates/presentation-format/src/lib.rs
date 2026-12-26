@@ -96,6 +96,7 @@ mod master_package;
 pub mod master_theme;
 pub mod media;
 mod model;
+pub mod morph;
 pub mod objects;
 mod ooxml;
 mod slide;
