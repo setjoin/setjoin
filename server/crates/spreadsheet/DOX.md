@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X17)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core C02 built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,73 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. X17 extends this core with the distributions below.
+Unknown functions evaluate to `#NAME?`.
+
+### Continuous distributions (X17, #1091)
+
+`src/eval/continuous.rs` accepts scalar arguments through C02 coercion,
+including numeric or boolean cumulative flags. TRUE selects the CDF and
+FALSE selects the density. Evaluation also recognizes the OOXML `_xlfn.`
+prefix on these functions and preserves the stored formula spelling.
+`src/eval/continuous/special.rs` implements the binary64 methods locally.
+
+- `GAMMA` uses a factorial product for positive integers through 171 and
+  reflection with a reduced sine argument for negative nonintegers. Zero
+  and negative integers are poles. `GAMMALN` and `GAMMALN.PRECISE` require
+  positive arguments. Both use the same nine-term Lanczos log gamma
+  (g = 7) with one recurrence step below 0.5.
+- `BETA.DIST` and `BETA.INV` use optional lower and upper bounds (defaults
+  0 and 1) with lower strictly below upper. The density includes the
+  reciprocal interval width. The CDF uses a modified Lentz continued
+  fraction for the regularized incomplete beta, swapping shapes and
+  complementing above (a+1)/(a+b+2). The inverse reflects upper tails
+  before rescaling unless the quantile lies in the lower half.
+- `GAMMA.DIST` and `GAMMA.INV` use shape and scale. The regularized
+  incomplete gamma uses the lower power series for scaled x below
+  shape + 1 and a modified Lentz fraction for the upper tail otherwise.
+  Both families form densities in log space. For large arguments the
+  kernels use Stirling corrections through the inverse fifteenth power
+  starting at 8 and a series for ln(1+d) minus d near zero.
+- Beta and gamma inverses use bracketed Newton steps with bisection on
+  ordered positive floating-point representations at least every third
+  step. Beta starts on [0,1]. Gamma brackets above by
+  a + sqrt(2at) + t for shape a and t = -ln(1-p), evaluating the upper
+  tail directly for p above 0.5. Solvers stop at adjacent floats or a
+  residual within four machine epsilons of the target tail in relative
+  terms. The limit is 192 steps. Series and fractions use four machine
+  epsilons and at most 16,384 iterations per call. Their iterations
+  count against the existing evaluation work budget.
+- `NORM.S.DIST`, `NORM.DIST` and `LOGNORM.DIST` use the normal density
+  `PHI` or the erfc identity with upper gamma Q(1/2,z²/2). `GAUSS` uses
+  half the signed lower ratio to retain precision near zero. `NORM.S.INV`,
+  `NORM.INV` and `LOGNORM.INV` use Acklam's rational approximation with
+  one Halley refinement in the smaller tail. The lognormal pair applies
+  the natural logarithm and its Jacobian or exponentiates the quantile.
+- `EXPON.DIST` takes a rate. `WEIBULL.DIST` takes shape and scale. Both
+  CDFs use `exp_m1` for small arguments. `FISHER` and `FISHERINV` use
+  inverse hyperbolic tangent and hyperbolic tangent.
+
+All five distribution inverses require 0 < p < 1, including `BETA.INV`.
+Shapes, scales, rates and standard deviations must be positive. Beta
+observations must lie within their bounds, lognormal observations must
+be positive and gamma, exponential and Weibull observations must be
+nonnegative. `FISHER` requires |x| < 1. Domain errors, poles, singular
+endpoint densities, nonconvergence and nonfinite outputs give `#NUM!`.
+Invalid scalar coercions give `#VALUE!`. Input errors propagate.
+
+`tests/x17_dist_continuous.rs` checks closed forms, reference values,
+symmetry, inverse round-trips and seven-point CDF derivatives with an
+absolute error limit of 1e-12 times max(1, |reference|). Selected tail
+and inverse checks require relative error at most 1e-12, including
+p = 1e-10 and a normal round-trip at 1e-100. Upper-tail references use
+the represented binary64 input. These targets cover the tested values.
+Underflow or rounding to an endpoint can lose a tail entirely, so the
+round-trip tolerance does not extend past representable quantiles.
+Clean and deliberately poisoned XLSX packages exercise all 19 functions,
+first evaluation, incremental recalculation after an A1 edit, full
+recalculation and save/reopen. Native Windows Excel LTSC 2024 comparison
+of values, errors and saved formulas remains pending.
 
 ### Defined-name API
 
@@ -620,9 +684,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Run `cargo test --locked --offline -p setjoin-spreadsheet --test
+x17_dist_continuous` for the distribution checks alone. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to

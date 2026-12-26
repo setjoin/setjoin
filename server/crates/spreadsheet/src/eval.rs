@@ -13,6 +13,8 @@
 //! references are refused by the C01 scanner/reader and an unknown function
 //! evaluates to `#NAME?`.
 
+mod continuous;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2806,7 +2808,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => continuous::evaluate(name, args, ctx),
     }
 }
 
