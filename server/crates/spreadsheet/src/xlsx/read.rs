@@ -14,6 +14,7 @@ use super::{
     SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::collab::package as annotations;
 use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
@@ -178,6 +179,7 @@ struct RawSheet {
 }
 
 struct WorkbookRels {
+    annotations: BTreeSet<String>,
     caches: BTreeMap<String, String>,
     worksheets: BTreeMap<String, String>,
     styles: Option<(String, String)>,
@@ -196,6 +198,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
     }
     let mut worksheets: BTreeMap<String, String> = BTreeMap::new();
     let mut caches = BTreeMap::new();
+    let mut annotations = BTreeSet::new();
     let mut worksheet_paths: BTreeSet<String> = BTreeSet::new();
     let mut styles: Option<(String, String)> = None;
     let mut shared_strings: Option<(String, String)> = None;
@@ -236,6 +239,8 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
         let resolved = resolve_target("xl", target)?;
         match rel_type {
+            kind if annotations::is_people(kind, &resolved)
+                && annotations.insert(resolved.clone()) => {}
             pivots::CACHE_REL => {
                 caches.insert(id, resolved);
             }
@@ -299,6 +304,7 @@ fn parse_workbook_rels(xml: &str) -> Result<WorkbookRels> {
         }
     }
     Ok(WorkbookRels {
+        annotations,
         caches,
         worksheets,
         styles,
@@ -622,6 +628,7 @@ fn validate_cols(node: Node<'_, '_>, styles: &StyleTable, context: &str) -> Resu
 }
 
 struct ParsedSheet {
+    note_drawing: bool,
     rows: BTreeMap<u32, Row>,
     layout: SheetLayout,
     array_anchors: ArrayAnchorMap,
@@ -630,7 +637,12 @@ struct ParsedSheet {
     table_part_rel_ids: Vec<String>,
 }
 
-fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
+fn parse_sheet_rels(
+    xml: &str,
+    part: &str,
+    sheet_id: u32,
+    annotations: &mut BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
     let document = parse_xml(xml, part)?;
     let root = document.root_element();
     if root.tag_name().name() != "Relationships" || root.tag_name().namespace() != Some(REL_NS) {
@@ -668,12 +680,16 @@ fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
                 )));
             }
         }
+        let resolved = resolve_target("xl/worksheets", target)?;
+        if annotations::is_annotation(sheet_id, &id, rel_type, &resolved) {
+            annotations.insert(resolved);
+            continue;
+        }
         if rel_type != REL_TYPE_TABLE && rel_type != pivots::TABLE_REL {
             return Err(Error::Unsupported(format!(
                 "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
             )));
         }
-        let resolved = resolve_target("xl/worksheets", target)?;
         if (rel_type == REL_TYPE_TABLE && !is_table_part(&resolved))
             || (rel_type == pivots::TABLE_REL && !pivots::table_path(&resolved))
         {
@@ -818,6 +834,10 @@ fn parse_sheet(
                     .after_data
                     .push((name.to_owned(), raw_of(xml, child)));
             }
+            "legacyDrawing"
+                if raw_of(xml, child) == annotations::DRAWING
+                    && rel_id(child) == Some("sjNotesDrawing")
+                    && seen_layout.insert(name) => {}
             "sheetProtection" => {
                 return Err(Error::Unsupported(format!(
                     "{part}: protected worksheets are not supported for editing"
@@ -843,6 +863,7 @@ fn parse_sheet(
         total_cells,
     )?;
     Ok(ParsedSheet {
+        note_drawing: seen_layout.contains("legacyDrawing"),
         rows,
         layout,
         array_anchors,
@@ -1824,7 +1845,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
 
     validate_content_types(read_part_utf8(&entries, CONTENT_TYPES_PART)?)?;
     let root_rels = parse_root_rels(read_part_utf8(&entries, ROOT_RELS_PART)?)?;
-    let workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
+    let mut workbook_rels = parse_workbook_rels(read_part_utf8(&entries, WORKBOOK_RELS_PART)?)?;
     let (mut meta, raw_sheets, active) = parse_workbook_xml(
         read_part_utf8(&entries, WORKBOOK_PART)?,
         &workbook_rels.worksheets,
@@ -1861,7 +1882,12 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         if let Some(rels_path) = sheet_rels_part(&sheet.part) {
             if entries.contains_key(&rels_path) {
                 let rels_xml = read_part_utf8(&entries, &rels_path)?;
-                let mut table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
+                let mut table_rels = parse_sheet_rels(
+                    rels_xml,
+                    &rels_path,
+                    sheet.sheet_id,
+                    &mut workbook_rels.annotations,
+                )?;
                 table_rels.retain(|_, path| {
                     if pivots::table_path(path) {
                         reports.push((sheet.name.clone(), path.clone()));
@@ -1883,6 +1909,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             }
         }
     }
+    expected.extend(workbook_rels.annotations.iter().cloned());
     meta.pivots = pivots::read(
         &entries,
         &mut expected,
@@ -1966,6 +1993,10 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        if parsed.note_drawing != annotations::has_drawing(&workbook_rels.annotations, raw.sheet_id)
+        {
+            return Err(Error::Invalid("legacy note drawing link mismatch".into()));
+        }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
                 if let Some(style) = styles.dxf(dxf_id) {
@@ -2019,6 +2050,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         data_validations.push(parsed.data_validations);
         conditional_formats.push(parsed.conditional_formats);
         sheets.push(Sheet {
+            annotations: Default::default(),
             name: raw.name,
             sheet_id: raw.sheet_id,
             rel_id: raw.rel_id,
@@ -2099,6 +2131,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         conditional_formats,
         undo: crate::undo::UndoHistory::default(),
     };
+    annotations::read(&mut book, &entries, &workbook_rels.annotations)?;
     crate::pivot::display::quarantine(&mut book)?;
     Ok(book)
 }

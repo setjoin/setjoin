@@ -179,6 +179,32 @@ proptest! {
         }
     }
 
+    /// Annotation text and reply order must survive XML escapes and line endings.
+    #[test]
+    fn annotations_round_trip(
+        text in "[a-zA-Z0-9 &<>\\r\\n\\t]{0,64}",
+        resolved in any::<bool>(),
+        row in 1u32..=CellAddr::MAX_ROW,
+        column in 1u32..=CellAddr::MAX_COLUMN,
+    ) {
+        use crate::collab::{LegacyNote, Message, ThreadedComment};
+        let mut book = Workbook::new();
+        let at = CellAddr::new(row, column)?;
+        let body = Message {
+            author: "A & B".into(),
+            timestamp: "2024-06-15".into(),
+            text: format!("x{text}"),
+        };
+        let thread = ThreadedComment { root: body.clone(), replies: vec![body.clone()], resolved };
+        let note = LegacyNote { body };
+        prop_assert!(book.set_threaded_comment(0, at, Some(thread.clone())).is_ok());
+        prop_assert!(book.set_legacy_note(0, at, Some(note.clone())).is_ok());
+        let reopened = Workbook::from_bytes(&book.to_bytes()?)?;
+        let sheet = &reopened.sheets()[0];
+        prop_assert_eq!(sheet.threaded_comments().get(&at), Some(&thread));
+        prop_assert_eq!(sheet.legacy_notes().get(&at), Some(&note));
+    }
+
     /// Small workbooks with text/numbers/dates survive a write/reopen cycle.
     #[test]
     fn small_workbook_values_round_trip(

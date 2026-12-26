@@ -178,7 +178,7 @@ pub(crate) fn remove_dirty_sheet_index(state: &mut CalcState, deleted_sheet: usi
     state.dirty_all = true;
 }
 
-fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Option<CellAddr> {
+pub(crate) fn transform_addr_for_grid_edit(addr: CellAddr, edit: GridEdit) -> Option<CellAddr> {
     let mut row = addr.row();
     let mut column = addr.column();
     match edit {
@@ -1482,6 +1482,60 @@ pub(crate) fn grid_edit_affected_seeds(
         .collect();
     let names = graph.names_affected_by_grid_edit(workbook, edited_sheet, edit)?;
     Ok(GridEditSeeds { cells, names })
+}
+
+// The parser already bounds AST depth. The static graph cannot determine a
+// range constructed at evaluation time, even inside a defined name.
+fn dynamic_reference(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { name, args } => {
+            let function = name.rsplit('.').next().unwrap_or(name);
+            function.eq_ignore_ascii_case("INDIRECT")
+                || function.eq_ignore_ascii_case("OFFSET")
+                || args.iter().any(dynamic_reference)
+        }
+        Expr::Array { values, .. } => values.iter().any(dynamic_reference),
+        Expr::Unary { operand, .. } | Expr::Percent(operand) | Expr::ImplicitIntersect(operand) => {
+            dynamic_reference(operand)
+        }
+        Expr::Binary { left, right, .. } => dynamic_reference(left) || dynamic_reference(right),
+        _ => false,
+    }
+}
+
+/// Reuse the evaluator's name/table expansion and range indexes. A missing
+/// parse is not proof that a formula has no dependencies.
+pub(crate) fn visit_dependencies(
+    workbook: &Workbook,
+    mut visit: impl FnMut((usize, CellAddr), usize, CellAddr, CellAddr) -> Result<()>,
+) -> Result<()> {
+    let graph = DependencyGraph::build(workbook, &mut RecalcRun::default())?;
+    if graph
+        .nodes
+        .iter()
+        .any(|n| n.expression.as_ref().is_none_or(dynamic_reference) || n.invalid || n.name_cycle)
+        || graph
+            .names
+            .values()
+            .any(|e| e.as_ref().is_none_or(dynamic_reference))
+    {
+        return Err(Error::Unsupported(
+            "incomplete formula dependency graph".into(),
+        ));
+    }
+    for ((sheet, addr), consumers) in graph.cell_rev {
+        for id in consumers {
+            visit(graph.nodes[id].key, sheet, addr, addr)?;
+        }
+    }
+    for (sheet, ranges) in graph.range_rev {
+        for (range, id) in ranges {
+            let start = CellAddr::new(range.row_start, range.column_start)?;
+            let end = CellAddr::new(range.row_end, range.column_end)?;
+            visit(graph.nodes[id].key, sheet, start, end)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

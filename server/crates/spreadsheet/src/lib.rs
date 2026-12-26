@@ -42,7 +42,7 @@
 //!   refuse the package at open.
 //!
 //! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
-//! comments, worksheet-level autofilters outside tables,
+//! comments outside the canonical [collab] profile, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system and require explicit refresh.
@@ -84,6 +84,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod collab;
 mod conditional_format;
 mod date;
 mod error;
@@ -97,6 +98,7 @@ mod names;
 pub mod pivot;
 pub mod print_pdf;
 mod recalc;
+mod receipt;
 mod spill;
 mod styles;
 mod table;
