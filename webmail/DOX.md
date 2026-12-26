@@ -2103,6 +2103,22 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+#### Mail migration failure recovery (T09, #20)
+
+The [Stage-0 contract](src/lib/migration/mailFailureRecoveryDelta.ts) and
+[tests](src/lib/migration/mailFailureRecoveryDelta.test.ts) use pure TypeScript
+and synthetic IDs only. The feature stays OFF by default. One new message
+reaches the target after cutover and before failure. Check the committed
+prefix and resumed inserts, queue delivery, target write ownership and one
+readable copy of every original and new message. DNS rollback alone fails.
+Changed run or source evidence returns `STALE` to root. Missing or historical
+evidence cannot establish a match.
+
+Live Exchange lab status stays pending after a synthetic match. #19, isolated
+old and new servers, a safe failure drill, UI and device readback and a live
+comparison still need verification. This grants no write transfer or source
+retirement and proves no recovery beyond the sample.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
