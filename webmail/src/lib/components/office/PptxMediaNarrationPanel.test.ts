@@ -20,14 +20,14 @@ function setup(options: {
 	readOnly?: boolean;
 	revoked?: boolean;
 } = {}) {
-	const props = {
+	const panelOptions = {
 		slideId: 42, clips: [audio, video],
 		onSave: vi.fn<(slideId: number, clips: PptxMediaClip[]) => Promise<void>>().mockResolvedValue(undefined),
 		onRecord: vi.fn<(slideId: number, signal: AbortSignal) => Promise<void>>().mockResolvedValue(undefined),
 		onExport: vi.fn().mockResolvedValue(undefined),
 		...options
 	};
-	return { ...render(Panel, props), ...props };
+	return { ...render(Panel, panelOptions), ...panelOptions };
 }
 
 const button = (name: string) => screen.getByRole('button', { name });
@@ -56,6 +56,11 @@ describe('PPTX media and narration', () => {
 		expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite');
 		expect(button('Save changes')).toBeDisabled();
 		first.focus();
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+			expect(await fireEvent.keyDown(first, { key: 'ArrowDown', [modifier]: true })).toBe(true);
+			expect(first).toHaveFocus();
+			expect(first).toHaveAttribute('aria-selected', 'true');
+		}
 		await fireEvent.keyDown(first, { key: 'ArrowUp' });
 		expect(second).toHaveFocus();
 		expect(second).toHaveAttribute('tabindex', '0');
@@ -187,6 +192,49 @@ describe('PPTX media and narration', () => {
 		expect(screen.getByRole('status')).toHaveTextContent('Narration saved.');
 	});
 
+	it('keeps recording and selection through host clip updates before and after completion', async () => {
+		const { rerender, onRecord } = setup({ permission: 'granted' });
+		const take = Promise.withResolvers<void>();
+		const narration = { ...audio, objectId: 11, name: 'Narration.wav' };
+		onRecord.mockImplementationOnce(async () => {
+			await rerender({ clips: [narration, audio, video] });
+			await take.promise;
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: /Demo/ }));
+		await fireEvent.click(button('Record narration'));
+		expect(await screen.findByRole('tab', { name: /Narration/ })).toBeInTheDocument();
+		const signal = onRecord.mock.calls[0][1];
+		expect(signal.aborted).toBe(false);
+		expect(button('Cancel recording')).toBeEnabled();
+		expect(button('Export')).toBeDisabled();
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Demo.mp4');
+		take.resolve();
+		expect(await screen.findByText('Narration saved.')).toBeInTheDocument();
+		await rerender({ clips: [audio, video, narration] });
+		expect(screen.getByRole('status')).toHaveTextContent('Narration saved.');
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Demo.mp4');
+		expect(button('Record narration')).toBeEnabled();
+		expect(signal.aborted).toBe(false);
+	});
+
+	it.each([{ slideId: 43 }, { readOnly: true }, { revoked: true }])(
+		'aborts a take and resets selection on %o even if access returns before completion',
+		async (change) => {
+			const { rerender, onRecord } = setup({ permission: 'granted' });
+			const take = Promise.withResolvers<void>();
+			onRecord.mockReturnValueOnce(take.promise);
+			await fireEvent.click(screen.getByRole('tab', { name: /Demo/ }));
+			await fireEvent.click(button('Record narration'));
+			await rerender(change);
+			expect(onRecord.mock.calls[0][1].aborted).toBe(true);
+			await rerender({ readOnly: false, revoked: false });
+			expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Intro.wav');
+			take.resolve();
+			await take.promise;
+			expect(screen.getByRole('status')).not.toHaveTextContent('Narration saved.');
+		}
+	);
+
 	it('aborts an active take on microphone revocation and ignores late success', async () => {
 		const { rerender, onRecord } = setup({ permission: 'granted' });
 		const take = Promise.withResolvers<void>();
@@ -251,6 +299,34 @@ describe('PPTX media and narration', () => {
 		await rerender({ revoked: false });
 		expect(trim('start')).toHaveValue(0);
 		expect(button('Save changes')).toBeDisabled();
+	});
+
+	it('keeps the save lock and uses the latest host clips when the save resolves', async () => {
+		const { rerender, onSave, onExport } = setup();
+		const save = Promise.withResolvers<void>();
+		const normalized = { ...video, startMs: 1500 };
+		onSave.mockImplementationOnce(async () => {
+			await rerender({ clips: [audio, normalized] });
+			await save.promise;
+		});
+		await fireEvent.click(screen.getByRole('tab', { name: /Demo/ }));
+		await input(trim('start'), '1.49');
+		await fireEvent.click(button('Save changes'));
+		expect(trim('start')).toHaveValue(1.5);
+		expect(trim('start')).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveTextContent('Saving changes…');
+		expect(button('Export')).toBeDisabled();
+		await fireEvent.click(button('Save changes'));
+		await fireEvent.click(button('Export'));
+		expect(onSave).toHaveBeenCalledOnce();
+		expect(onExport).not.toHaveBeenCalled();
+		save.resolve();
+		expect(await screen.findByText('Media changes saved.')).toBeInTheDocument();
+		expect(trim('start')).toHaveValue(1.5);
+		expect(button('Export')).toBeEnabled();
+		await rerender({ clips: [audio, { ...normalized }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Media changes saved.');
+		expect(screen.getByRole('tab', { selected: true })).toHaveTextContent('Demo.mp4');
 	});
 
 	it('prevents duplicate saves and keeps failed drafts available for retry', async () => {
