@@ -1050,6 +1050,18 @@ and a reminder up to one day before start. These are synthetic bounds.
 Live DAV integration, UI, persistent device wipe, revocation enforcement
 and isolated Outlook Classic and native client comparisons remain pending.
 
+#### Contact presence and DND (G08, #1176)
+
+`src/lib/collab/presenceDndControl.ts` is a default-OFF, pure Stage 0 model
+with synthetic tests only. It omits cross-tenant, external, federated and
+ungranted views. Local grants expose presence or just free/busy, without
+meeting details or location. A disconnected or stale session (120 seconds
+in the fixture) yields unknown. Manual DND counts as busy and takes priority
+on a live session. Cancellation or expiry restores current calendar and
+device state. Live server authorization and calendar integration, UI,
+multi-device checks and approved isolated comparisons with Skype for Business
+and Teams remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
@@ -1568,6 +1580,34 @@ the reducer-backed pre-storage BZ140 remains the malicious-client authority.
 
 ---
 
+### Collaboration apps and bots (G20, #1168)
+
+[`appsBotsAccess.ts`](src/lib/collab/appsBotsAccess.ts) and its
+[synthetic cases](src/lib/collab/appsBotsAccess.test.ts) are a pure Stage 0
+design. Access defaults OFF. Each self-hosted tab, bot or meeting extension
+requires separate SP-D approval and an administrator grant for its manifest
+revision, entry, exit and actions. Each action checks the organization, current
+user and resource. Posts identify the app and surface. With a fresh snapshot,
+denial, revocation or exit drops the subscription and blocks queued delivery.
+Reapproval requires a new grant generation.
+
+No marketplace, live installation or rollout change. Server enforcement and
+subscription cancellation, admin and user UI, second-device checks and an
+approved isolated Teams and app directory comparison remain unverified.
+
+### Collaboration retention and legal holds (G21, #1153)
+
+[`policyLegalHold.ts`](src/lib/collab/policyLegalHold.ts) and its
+[synthetic tests](src/lib/collab/policyLegalHold.test.ts) are a pure Stage 0
+design, default OFF. Active holds block deletion and automatic expiry without
+changing member visibility. History requires current membership and membership
+at send time. Case access is separate, excludes subjects and limits reports to
+approved fields. Export requires a distinct reviewer for the same case and
+record revision. Unverified preservation stops migration.
+
+Live server enforcement and audit, admin and member UI, second-device checks
+and approved isolated Teams comparison remain pending. No rollout changed.
+
 ### Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appForPath` route guard in `+layout.svelte`, `'chat'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.chat` (DEFAULT OFF, enforced server-side at the reducer/route layer — the client guard here is UX only).
@@ -1611,7 +1651,141 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appFor
 - **Meet↔Chat bridge UX (pipeline-review fixes, webmail-only, consuming already-landed backend keys).** `api.ts`'s `Conversation` gains `meetingId?: number | null` (`chat_conversation_list` has sent it since backend V131 — the meeting whose bridged chat this channel is) — `ChannelList.svelte`'s row icon renders `Video` + the `--accent` color (`.cl__icon--meeting`) instead of the generic `MessageCircle`/`Users` whenever `meetingId != null`, so a meeting-bridged channel reads as a call, not an unlabeled ghost channel with permanent unread. **The chat→meet huddle bridge had no SENDER**: `meeting_create` accepts `chatChannelId` (huddle: post a `'call'` card into the channel) and `MessageRow` already rendered the receiver-side call card, but nothing in webmail ever posted one — `ChatApp.svelte`'s conversation header gains a "Start call" `IconButton` (`Video` icon, next to Search/Pins/Settings), gated on `enabledApps.includes('meet')`, calling `meetApi.createMeeting({ title: activeTitle, chatChannelId: conv.channelId })` then `goto('/meet?slug=' + created.slug)` (design #14's canonical deep-link shape). **`MessageRow.svelte`'s call card** now hides the Join button (replaced by a "Meeting unavailable" caption) whenever `'meet'` is absent from `$effectiveCaps.enabledApps` — with `feature.meet` OFF, Join used to 404 code-less and dead-end into the Mail app via the layout guard's silent bounce to `$firstEnabledApp`, with zero explanation. New i18n: `chat.list.meetingChannel`, `chat.header.startCall`, `chat.call.unavailable` (en/de/zh). Tests: `ChannelList.test.ts` (meeting icon render), `ChatApp.test.ts` (Start-call visibility/gating/click), `MessageRow.test.ts` (meet-off Join guard).
 - **Compliance minimum (Chat A4a Task 13, deliberately minimal per the plan).** A channel-header **WORM badge** (`ShieldCheck`, icon+tooltip) renders when `conversation.classification === 'gxp'`, and a separate **retention indicator** (`Clock`, icon+tooltip) whenever `retentionDays` is non-null — both read from `api.ts`'s `Conversation` type, which gained `classification`/`retentionDays` this task (`chat_conversation_list` has sent both since Task 8; no client type declared them until now, same pattern as `postPermission`/`broadcastPermission` before it). `retentionNotice(classification, retentionDays)` is single-homed in `store.svelte.ts` so the header tooltip and `ChannelSettingsSheet`'s new read-only Retention row can never diverge on the pinned destroy-ceiling-vs-WORM-floor wording (a swap reads as the opposite of what the knob does and destroys customer data — see `internal/chat/AGENTS.md`'s vocabulary block). **`legalHold` is deliberately never projected to end users** (tipping-off — a custodian must not learn their own channel is under hold) and **`last_purged_seq` is deliberately never projected** (provenance, not a client-visible cursor) — both decisions, not oversights. `chatErrorReason`/`chatErrorMessage` map **BZ193** → `chat.error.wormImmutable`, **BZ196** → `chat.error.rateLimited` (any other code passes the server's own `detail` through). Fixed two real gaps this task's design review found: `MessageRow.saveEdit`/`doDelete` used to `await` the store with no `try/catch` (the store re-throws) — a gxp channel's BZ193 used to leave the edit box open with zero signal and a rejected delete raised silently; both now `try/catch` + `showToast(chatErrorMessage(err), {variant:'danger'})`, and the edit box only ever clears on the success path. `#doSend`'s catch now stamps `errorCode` from a `ChatError` onto the failed row, so a BZ196-rate-limited send's Retry button finally shows a reason. i18n `chat.compliance.*`/`chat.error.*` (en/de/zh), retention wording byte-identical to `admin.chatCompliance.retention.destroyCeiling`/`wormFloor`.
 
+#### Channel history by membership interval (#1175)
+
+`src/lib/collab/channelHistoryWindow.ts` is a pure Stage 0 model with synthetic
+fixtures only. Chat remains default OFF. A single current interval admits
+messages from its join through the snapshot sequence. Removal closes access
+immediately. Rejoining excludes earlier memberships and gaps. Missing or
+ambiguous membership denies access even when records are retained.
+Quotes, thread links, search, summary sources, attachments and offline recovery
+use the same visible message metadata. Live server enforcement, UI integration,
+second-device recovery and an authorized isolated Teams comparison remain pending.
+
+#### Cross-organization chat boundary (G18, #1189)
+
+[`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
+[synthetic cases](src/lib/collab/federationBoundary.test.ts) are a pure Stage 0
+model, default OFF. Both organizations must approve the exact partner domain,
+subject and route. Guests stay local. External chat, host-scoped shared channels
+and protocol federation have separate grants. Sends also require consent and
+bilateral message or file permission. Each retry checks both current policy
+revisions. Copy reports keep each side's retention, deletion and missing evidence
+distinct. The model creates no accounts and has no connection to live Chat.
+Server enforcement and cutoff, UI and second-device behavior, and isolated
+Teams and Skype for Business comparisons remain unverified.
+
 ---
+
+### Team and channel membership (G05, #1166)
+
+[`teamChannelMembership.ts`](src/lib/collab/teamChannelMembership.ts) is a
+pure, default-OFF Stage 0 model. Its [synthetic scenarios](src/lib/collab/teamChannelMembership.test.ts)
+replay one team from creation. Standard channels follow the team roster.
+Public discovery exposes metadata only. Private channels have separate owners
+and admit only active team members with explicit grants. Owners must hand off
+each affected role before removal or reassignment. Reassignment keeps team
+membership and clears private grants. Rejoining starts a new history window.
+
+Attachments stay off. The model has no live wiring or authorization role.
+Server enforcement, UI integration, second-device revocation checks and an
+approved isolated Teams comparison remain unverified.
+
+#### Internal direct and group messages (G07, #1167)
+
+`src/lib/collab/directGroupChat.ts` is a pure Stage 0 model for synthetic inputs only.
+Chat stays default OFF. No route, transport, persistent queue or federation is connected.
+Review binds names to internal IDs and membership versions. Offline callers retain the
+command and retry with a fresh snapshot. Exact retries return the original receipt with
+no new recipients. Only the author can edit or withdraw at the expected revision.
+New and returning members cannot read earlier messages. Withdrawal or lost access hides
+the link target and summary and halts the modeled subscription.
+
+Live server authorization, durable idempotency, UI and second-device reconnect and
+revocation checks remain pending. Teams and Skype for Business each require separate
+approved isolated comparisons. Neither has been measured.
+
+---
+
+### Private chat meetings (G09, #1177)
+
+[Model](src/lib/collab/privateChatMeeting.ts) and [tests](src/lib/collab/privateChatMeeting.test.ts)
+cover pure Stage 0 synthetic scenarios only. G09 remains **default OFF** and
+disconnected from the existing Start call flow. Either member of a verified
+two-person DM can start a meeting and invite specific users. A forwarded link
+grants nothing. Invitations grant no chat, file download or recording rights.
+Revocation returns all affected media session IDs with the updated roster.
+Leaving ends one session and preserves chat membership and invitations.
+Live server enforcement, media eviction, UI and second-device checks, and
+isolated Skype for Business and Teams comparisons remain pending.
+
+### Channel meeting roles (G10, #1179)
+
+[Channel meeting roles](src/lib/collab/channelMeetingRoles.ts) and its
+[synthetic cases](src/lib/collab/channelMeetingRoles.test.ts) are a pure Stage 0
+model, default OFF. Only the organizer invites, locks and removes. Presenters
+can present, attendees can publish media and observers can only receive media
+and read live updates. Channel loss leaves only independently granted rights.
+Losing the last grant stops both live paths in the model. Meeting removal
+blocks both sources and old links. These roles have no live Meet API mapping.
+Server enforcement and eviction, UI, second-device checks and approved
+Teams comparison in isolation remain pending.
+
+
+### Collaboration message search and follow-up (G12, #1180)
+
+[`messageSearchFollowup.ts`](src/lib/collab/messageSearchFollowup.ts) is a pure
+Stage 0 model for [synthetic fixtures](src/lib/collab/messageSearchFollowup.test.ts).
+G12 stays OFF by default. Replace the whole view on access changes. Viewer,
+session, membership, history and parent checks precede literal highlighting
+and counts. Jumps recheck references. Personal flags belong to the viewer,
+and channel pin changes require current pin permission. Neither intent writes data.
+Live server enforcement and search parity, UI wiring, second-device revocation
+and an authorized isolated Teams comparison remain unverified.
+
+#### Chat attachment revocation (G13 #1181)
+
+`src/lib/collab/chatAttachmentRevocation.ts` and its synthetic tests describe a
+pure Stage 0 model. Chat attachments are OFF by default and require approval outside
+minimal SP-A. Readable text alone grants no file access. Download, attachment
+search and cached handles require current membership, the admission history
+floor, the bound chat space and the original message and file versions. Removal
+invalidates handles immediately in the model. Rejoining cannot revive old shares.
+External links confer no chat rights. Ordinary Drive grants remain separate.
+There is no claim of recalling plaintext already delivered.
+
+Pending work includes live server enforcement, UI verification of the shared
+version (the UI currently resolves the node head), device cache invalidation
+and an approved comparison with Teams and a controlled file service in isolation.
+
+---
+
+### Guest history scope (G17, #1182)
+
+`src/lib/collab/guestHistoryScope.ts` and its synthetic tests are a pure
+Stage 0 design, default OFF. Accepting an invitation grants no membership.
+Only a unique guest with a current grant for an explicitly listed, guest-eligible
+channel can see content from the latest join. The model exposes no directory.
+Revocation, departure or either expiry immediately signals eviction across
+history, files, search, realtime and meetings.
+
+Live server enforcement and session eviction, invitation UI, second-device
+checks and an approved isolated Teams comparison remain unverified.
+
+### Directory, calendar and device status (G22, #1183)
+
+The [pure model](src/lib/collab/directoryCalendarDeviceSync.ts) and
+[synthetic cases](src/lib/collab/directoryCalendarDeviceSync.test.ts) cover
+Stage 0 design only. The feature stays OFF by default. Directory and recent
+conversations share contact privacy rules. Manual DND takes precedence over
+calendar busy time. Expired observations become unknown. Device telemetry
+requires opt-in for the same organization, user, mailbox, session and device.
+Forwarded links and device switches require separate review. Legacy SIP and
+external services retain their original entry. No path connects or grants access.
+
+Live server authorization, UI integration, second-device and peripheral checks
+remain pending. Comparisons with Skype for Business, Teams and Outlook in an
+approved isolated directory have not run.
 
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
@@ -1699,6 +1873,112 @@ when the admission or reconnect reports an active recording.
 - **MEET plan M3 — document presentation UX (all behind `feature.meet_document_presentation` AND `feature.drive`, the meeting_get `presentationEnabled` projection; default OFF hides every surface).** Components under `src/lib/components/meet/`: `PresentationPicker.svelte` (Drive picker dialog reusing the authorized `listSpaces`/`tree`/`listVersions` APIs — space/file/version → prepare → PRIVATE preview with the fidelity-warning banner → Present; supported launch modes pdf/ppt/pptx/odp/dps filtered client-side; empty/retry/stale-selection/prep-cancel/named-failure states), `PresentationStage.svelte` (the main-stage canvas: presenter + attendee layouts, prev/next + ArrowLeft/Right scoped to the focusable stage region, LOCAL zoom (announced local, never shared), reading view (explicit limitation when a page has no qualified accessible representation), ephemeral pointer/ink overlay (SVG, normalized coords, visibly temporary per R5.5 — cleared on page/source transitions, suspend, tool-off), stale banner + resync (last validated page stays visible, never inferred ended), DEGRADED banner, handoff dialog + authorized takeover, screen-share fallback button), `PresentationRail.svelte` (presenter-only thumbnails/notes rail; notes fetch is presenter-gated client-side AND server-side, bottom-sheet under 1024px). State: `$lib/meet/presentationStore.svelte.ts` (`PresentationStore`, fresh per MeetStore) — the M0 law in code: state promotes ONLY from API responses (the authorized checkpoint read / a mutation's committed fact); data-channel frames and `presentation_state` pushes are hints fed to the frozen `CheckpointRefresher`; `setPresentationContext` is fed exclusively via M2's `presentationFrameContextFromCheckpoint` (terminal ⇒ null context, fail closed) and reset on every teardown (`teardownLiveRoom` → `presentation.reset()`, the D4 genre). Transport: `$lib/meet/presentationApi.ts` — typed wrappers over the LANDED M2 routes (`internal/meet/presentation.go`: prepare/ready/start/page/presenter/end + the checkpoint read; `amPresenter`/`myParticipantId` are SERVER truth) plus the `getManifest` seam for M1's authorized meet-pages-v1 serving (absent on the wire today: the manifest read fails VISIBLY with the generic failure copy + fallback — never fabricated pages; `prepare` pins the manifest digest per M2's body contract). Pure logic: `$lib/meet/presentationClient.ts` (zoom clamp, page bounds incl. `MAX_PAGE_INDEX`, prefetch plan (current+2), pointer TTL/throttle, warning/failure vocabularies→literal i18n keys, throttle-error normalization). Room plane: `room.svelte.ts` gained the EPHEMERAL `t:'stage'` family (`StagePointerEvent`/`StageInkEvent`/`StageInkClearEvent`, per-sender monotonic `seq` dedup, `MAX_STAGE_FRAME_BYTES=2048` send cap, shape-validated receive, watermarks cleared in `moveTo`) — deliberately disjoint from the frozen `t:'presentation'` durable family so an ephemeral frame can never impersonate a durable kind. Integration: `MeetApp.svelte` (whiteboard and document are mutually exclusive MAIN-STAGE modes — opening the whiteboard suspends the stage (`suspend()` clears ephemeral ink, keeps durable truth), closing re-syncs (reloads the checkpoint); the video region collapses to the whiteboard-genre strip so captions keep flowing (the permanent sr-only log persists); breakout moves suspend (no parent-room capability; the room swap nulls the frame context); the connect effect calls `sync()` on every (re)connect — returning participants REAUTHORIZE, never reuse cached grants); `ControlsBar.svelte` gained only the additive `onPresentDocument` entry (hidden when undefined = flag OFF / live session / breakout; CSS-hidden at phone widths — V1 file selection needs a larger viewport; every existing control stays). Known M2-gap honesty: presenter GRANTS target `meeting_attendee` participant ids, which the webmail roster (LiveKit identity/name only) cannot map — the handoff dialog shows its explanatory empty state until a participant-id-bearing roster projection lands; takeover (self-target, server-fenced) works without it. Tests: `presentationStore.svelte.test.ts` (promotion-only-from-responses, hint coalescing + throttle backoff, presenter gate, grant/takeover/end fences, stage-plane TTL/cap/clear, teardown fail-closed), `presentationClient.test.ts` (pure helpers + frozen vocabularies), `room.stage.test.ts` (stage family shape/seq/cap/room-swap), `PresentationStage.test.ts`/`PresentationPicker.test.ts` (the named interaction states), i18n `meet.presentation.*` (en/de/zh).
 
 - **MEET-DP1 — presentation session lifetime:** the existing `PresentationStore` captures the original Meeting identity and retires superseded asynchronous work on cancellation, replacement, suspension and teardown. Checkpoint/manifest/text/mutation success, rejection and finally paths cannot promote departed work; source/page/presenter text checks and monotone checkpoint promotion preserve current authorized state. The store owns the frozen refresher's injected timers (cancelled on retirement) and rendition polling timers. A late accepted preparation drains through the existing authorized end transport using its ORIGINAL Meeting/presentation IDs; no credentials are retained. One attempt runs per cancellation or explicit retry, duplicate attempts coalesce, and failures survive session reset separately from current presentation state. `MeetApp` renders the existing persistent Retry toast for those retained cleanup failures; retry uses current server authorization and success removes the record. The room effect suspends while whiteboard/breakout mode is active and reauthorizes on connected main-stage return even without an existing live session; local checkpoint promotion does not retrigger that effect. Picker dismissal cancels initial pending preparation and PREPARING/READY work, while preserving an already ACTIVE session. An authorized ACTIVE checkpoint finishes preview immediately even when the start reply is still pending; an older reply cannot replace the checkpoint or announce stale state. Controlled deferred transport and actual dialog Close/Escape tests cover cancellation, reordered results, old errors/finally, timer teardown and original-identity retry; they do not qualify the still-absent manifest route or admit rollout. Reducer, frozen-envelope and transport contracts remain required.
+
+#### Controlled meeting recap and search (G24, #1194)
+
+`src/lib/collab/meetingRecapSearch.ts` is a default-OFF, Stage 0 pure model
+with synthetic fixtures only. Indexing and each read require approved membership,
+organization approval for the exact processor and location, AI consent and
+separate recording or transcript consent. Only readable, unexpired source
+versions qualify. Replace both views on every read, clearing them on denial.
+Generated extracts and keyword hits carry citations and require human review.
+The model cannot send messages or create commitments.
+
+Live server authorization, index invalidation, AI processing, UI and second-device
+checks remain pending. No isolated comparison with Teams or an approved recap
+service has run.
+
+---
+
+### Window sharing and control (G11, #1186)
+
+[`screenShareControl.ts`](src/lib/collab/screenShareControl.ts) is a pure,
+default-OFF Stage 0 model. [Synthetic cases](src/lib/collab/screenShareControl.test.ts)
+cover ordinary calls and channel meetings separately. Telephony is out of scope.
+The presenter selects one granted window and explicitly approves one eligible
+requester at a time. Reclaim or pause clears control. Stop, window loss,
+disconnect and grant revocation clear both sharing and control. Reconnecting
+or switching presenters requires a fresh grant and explicit start.
+
+Live server authorization and revocation, UI, capture and input enforcement
+on devices, and isolated two-device comparisons with Teams and Skype for
+Business remain pending. The existing Meet screen-share toggle is unchanged.
+
+### G15 breakout rooms, polls and whiteboards (#1187)
+
+`src/lib/collab/breakoutPollsWhiteboard.ts` is a pure Stage 0 model with
+synthetic fixtures in `breakoutPollsWhiteboard.test.ts`. G15 defaults OFF
+and has no wiring to Meet, chat, media or storage. It models host/cohost
+assignment, disconnect before rejoin, room-scoped publication and fresh
+reader checks for whiteboards and file exports, including after the meeting.
+Existing chat polls carry voter IDs. The anonymous model accepts only final
+counts in fixed option order and withholds unanimous results and distributions
+with a nonzero count below three. This provisional rule needs privacy review.
+
+Live server enforcement, eviction, UI and device checks, post-meeting reader
+verification and approved isolated Teams comparison remain pending.
+
+---
+
+### Meeting recording, transcription and live captions (G16 #1188)
+
+The [pure model](src/lib/collab/recordingTranscriptConsent.ts) and
+[synthetic cases](src/lib/collab/recordingTranscriptConsent.test.ts) cover Stage 0
+only. All three capabilities default OFF. Each needs its own SP-C approval,
+unanimous consent and confirmed audience and expiry. Withdrawal blocks capture
+and access immediately. Stop and deletion require separate confirmation, and
+a legal hold blocks deletion. Hosting confers no investigation rights. External
+transfer stays disabled. Live server enforcement and admin readback, participant
+UI, media and second-device checks, and an approved isolated Teams comparison
+remain pending. No rollout or live authorization is implied.
+
+
+### Webinars and large events (G19, #1198)
+
+[`webinarLargeEvent.ts`](src/lib/collab/webinarLargeEvent.ts) is a pure,
+default-OFF Stage 0 [synthetic preview](src/lib/collab/webinarLargeEvent.test.ts).
+Registration and waiting confer no live rights. Cancellation overrides admission.
+Re-registration needs a fresh generation for both the link and admission.
+Only the organizer sees the minimal roster and pending question IDs. Attendees
+can submit questions for review but cannot publish media or enter backstage.
+Opening requires verified capacity, license and media. The preview counts the
+organizer and admitted participants against capacity.
+
+Live server enforcement and revocation, UI, second-device and media checks,
+licensed load testing and isolated Teams comparison remain pending.
+
+### Telephony, emergency calling and meeting rooms (G23, #1044)
+
+The [Stage 0 contract](src/lib/collab/telephonyRoomsContract.ts) is pure
+TypeScript and default OFF. A virtual provider can declare its scope and room
+device references for one site. Availability stays false.
+The [synthetic cases](src/lib/collab/telephonyRoomsContract.test.ts) specify
+refusal without configuration, failed handoffs and manual fallback. Emergency
+receipts always refuse handoff and identify an independent emergency service
+as the fallback. The contract handles no calls, numbers, emergency addresses,
+routing or hardware. Live server and admin UI integration, device checks and
+independent product comparison remain pending approval and evidence.
+
+---
+
+### Collaboration endpoint accessibility (G25, #1195)
+
+The [Stage 0 matrix](src/lib/collab/endpointA11yMatrix.ts) and
+[synthetic tests](src/lib/collab/endpointA11yMatrix.test.ts) are pure TypeScript.
+G25 stays OFF by default. Web and desktop share member expectations for join,
+mute, captions, share and leave across EN/ZH/DE, including focus, shortcuts,
+screen reader feedback and forced colors. Unavailable captions require a visible
+and announced reason. Checking status never starts captions or transcription.
+
+Live UI, server authorization, licensing, second endpoint and device checks
+remain pending. Track mobile, virtual desktops and meeting hardware separately.
+Isolated Teams and Skype for Business comparisons with Windows assistive devices
+await approval. Replay independent copies of the same synthetic sample with
+matching keyboard, reader, display and headset settings. Retain redacted sample
+ID and digest, builds, role, language, region, configuration, steps, reference
+and observed outcomes, differences and review decisions. Missing evidence stays
+pending. Unexplained differences block acceptance and intentional differences
+need an approved decision reference.
 
 #### Media quality and capacity (G14, #1193)
 
