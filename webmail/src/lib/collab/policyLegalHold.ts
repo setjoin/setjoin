@@ -159,7 +159,7 @@ export function previewPolicyAction(
 		|| !validSnapshot(snapshot)) return 'denied';
 	if (action === 'retain' || action === 'delete') {
 		if (caseId !== null) return 'denied';
-	} else if (!assignedCase(snapshot, actor, caseId)) return 'denied';
+	} else if (caseId === null || !assignedCase(snapshot, actor, caseId)) return 'denied';
 	if (action === 'investigate') return 'allowed';
 	if (action === 'delete') {
 		const disposition = retentionDisposition(snapshot);
