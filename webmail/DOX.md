@@ -2973,6 +2973,27 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### Sales receivables by ordered quantity (T44.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44a.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+It performs no live server, UI, database, Odoo or migration execution and issues
+no external invoices. Integration with T38, T42 and T43 remains pending.
+
+`modelErpCardT44a` replays a complete history for one confirmed sales line
+and checks one proposed draft against its BOOK receipt. Company, sales side,
+order, line and currency must agree throughout. The model checks the current
+grant, lock date, revisions, price version, unique posting identities, journal
+lines and open balances. A blocked result returns no new receivable.
+
+The [synthetic cases](src/lib/erp/erpCardT44a.test.ts) use whole quantities
+and integer minor units in CNY, USD or EUR. Ordered quantity caps cumulative
+invoices. Delivered quantity is informational (T112.c owns delivery billing).
+Credits reference the original invoice and voucher. They reduce its remaining
+quantity and tax, rounded half up on the remaining net amount. A reversal
+requires the entire untouched invoice. Neither operation restores billing
+capacity in this model. Purchase receipts and balances stay separate.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
