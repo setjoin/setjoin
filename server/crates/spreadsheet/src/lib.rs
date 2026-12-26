@@ -91,6 +91,7 @@ mod error;
 mod eval;
 mod format;
 mod formula;
+mod functions_x02;
 mod grid;
 mod limits;
 mod model;
