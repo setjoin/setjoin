@@ -3094,6 +3094,24 @@ applies only to the projected scope. A second app serves as an independent contr
 Absent surfaces remain gaps. Host observations and product checks for T28 and
 T32–T34 remain pending. No live server, UI, database, Odoo or migration runs here.
 
+#### ERP order reservation contract (T06)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpContractReservationGrant.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The caller identifies one confirmation and order. Independent synthetic T04
+current-company authorization and T05 app and grant receipts supply the scope
+and revisions. The provider checks the entire planned line set against the
+current order before proposing goods quantities. Fixtures use positive safe
+integers for IDs, revisions and whole units.
+
+[Synthetic cases](src/lib/erp/erpContractReservationGrant.test.ts) separate sales
+entry, contract execution and inventory access. Service-only orders skip the
+bridge. Goods require the active declared contract and a plan matching the
+current grant generation. Regranting requires a fresh plan.
+A refusal models rollback of the whole confirmation and
+returns no reservations. No live server, UI, database, Odoo or migration runs.
+Host integration and transactional rollback remain unverified.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
