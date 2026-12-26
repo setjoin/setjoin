@@ -10,6 +10,7 @@ pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
 mod tls;
+pub mod vlv_sort_plan;
 mod wire;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
