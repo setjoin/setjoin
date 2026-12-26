@@ -167,6 +167,22 @@ pub fn dispatch<'a>(
             }
             require(mailbox, &[Read])?;
             let Some(expunged) = expunged else {
+                // Validate the hints against an empty snapshot at the cached
+                // checkpoint. Comparing different checkpoints can skip parsing
+                // on a UIDVALIDITY change or MODSEQ rollback. Discard the plan.
+                qresync_plan::plan_delta(current, current, &[], SyncMode::Condstore)
+                    .map_err(Error::Qresync)?;
+                qresync_plan::plan_delta(
+                    cached,
+                    cached,
+                    &[],
+                    SyncMode::Qresync {
+                        expunged: &[],
+                        known_uids,
+                        sequence_match,
+                    },
+                )
+                .map_err(Error::Qresync)?;
                 return Ok(Response::Qresync(Plan::FullResync));
             };
             let mode = SyncMode::Qresync {
@@ -469,6 +485,60 @@ mod tests {
         assert_eq!(
             dispatch(session, sync(TEAM, Some(&conflict)), grants),
             Err(Error::Qresync(PlanError::InconsistentSnapshot))
+        );
+    }
+
+    #[test]
+    fn missing_history_still_requires_valid_checkpoints_and_hints() {
+        let valid = Checkpoint {
+            uid_validity: 2,
+            highest_modseq: 10,
+        };
+        let check = |cached, current, known_uids, sequence_match| {
+            dispatch(
+                selected(true),
+                Command::Qresync {
+                    mailbox: TEAM,
+                    cached,
+                    current,
+                    live: &[],
+                    expunged: None,
+                    known_uids,
+                    sequence_match,
+                },
+                grants,
+            )
+        };
+        for (bad, error) in [
+            (
+                Checkpoint {
+                    uid_validity: 0,
+                    ..valid
+                },
+                PlanError::InvalidUidValidity,
+            ),
+            (
+                Checkpoint {
+                    highest_modseq: 0,
+                    ..valid
+                },
+                PlanError::InvalidModSeq,
+            ),
+        ] {
+            assert_eq!(check(bad, valid, None, None), Err(Error::Qresync(error)));
+            assert_eq!(check(valid, bad, None, None), Err(Error::Qresync(error)));
+        }
+        let reset = Checkpoint {
+            uid_validity: 3,
+            ..valid
+        };
+        assert_eq!(
+            check(valid, reset, Some("5:*"), None),
+            Err(Error::Qresync(PlanError::InvalidSet))
+        );
+        assert_eq!(
+            check(valid, reset, Some("5:9"), Some(("1:2", "5"))),
+            Err(Error::Qresync(PlanError::InvalidSequenceMatch))
         );
     }
 

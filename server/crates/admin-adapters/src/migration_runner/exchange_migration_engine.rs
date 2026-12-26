@@ -340,15 +340,20 @@ impl Folder {
             .collect();
         let plan = self.planner.plan(&items);
         if let Some(batch) = plan.batches.first() {
-            let results = request(budget, scope.mailbox, io, |io| {
-                let results = io.get_items(scope.folder, &batch.ids)?;
-                if results.len() != batch.ids.len()
-                    || batch.ids.iter().any(|id| !results.contains_key(*id))
-                {
-                    return Err(RequestError::InvalidResponse);
-                }
-                Ok(results)
-            })?;
+            let results = request(
+                budget,
+                scope.mailbox,
+                io,
+                |io| io.get_items(scope.folder, &batch.ids),
+                |results| {
+                    if results.len() != batch.ids.len()
+                        || batch.ids.iter().any(|id| !results.contains_key(*id))
+                    {
+                        return Err(EngineError::InvalidResponse);
+                    }
+                    Ok(results)
+                },
+            )?;
             for (id, result) in &results {
                 match result {
                     ItemOutcome::Applied => {
@@ -437,49 +442,56 @@ fn load_page(
     } else {
         None
     };
-    let page = request(budget, scope.mailbox, io, |io| {
-        let page = io.sync_folder_items(scope.folder, previous.as_deref())?;
-        if (!page.last && previous.as_deref() == Some(page.sync_state.as_str()))
-            || page.items.iter().any(|(id, _)| id.trim().is_empty())
-        {
-            return Err(RequestError::InvalidResponse);
-        }
-        Ok(page)
-    })?;
-    // Stage advancement on an independent copy. The exposed checkpoint
-    // continues to describe the last durable page through every retry.
-    let candidate = if let Some(saved) = checkpoint {
-        let mut next = DeltaCheckpoint::decode(&saved.encode(), scope, saved.progress())
-            .map_err(EngineError::Checkpoint)?;
-        next.advance(scope, page.progress, &page.sync_state)
-            .map_err(EngineError::Checkpoint)?;
-        next
-    } else {
-        DeltaCheckpoint::new(scope, page.progress, &page.sync_state)
-            .map_err(EngineError::Checkpoint)?
-    };
-    Ok(PendingPage {
-        page,
-        candidate,
-        applied: 0,
-    })
+    request(
+        budget,
+        scope.mailbox,
+        io,
+        |io| io.sync_folder_items(scope.folder, previous.as_deref()),
+        |page| {
+            if (!page.last && previous.as_deref() == Some(page.sync_state.as_str()))
+                || page.items.iter().any(|(id, _)| id.trim().is_empty())
+            {
+                return Err(EngineError::InvalidResponse);
+            }
+            // Stage advancement on an independent copy. The exposed checkpoint
+            // continues to describe the last durable page through every retry.
+            let candidate = if let Some(saved) = checkpoint {
+                let mut next = DeltaCheckpoint::decode(&saved.encode(), scope, saved.progress())
+                    .map_err(EngineError::Checkpoint)?;
+                next.advance(scope, page.progress, &page.sync_state)
+                    .map_err(EngineError::Checkpoint)?;
+                next
+            } else {
+                DeltaCheckpoint::new(scope, page.progress, &page.sync_state)
+                    .map_err(EngineError::Checkpoint)?
+            };
+            Ok(PendingPage {
+                page,
+                candidate,
+                applied: 0,
+            })
+        },
+    )
 }
 
-fn request<I: ExchangeIo, T>(
+fn request<I: ExchangeIo, T, U>(
     budget: &mut ThrottleBudget,
     mailbox: &str,
     io: &mut I,
     send: impl FnOnce(&mut I) -> Result<T, RequestError>,
-) -> Result<T, EngineError> {
+    validate: impl FnOnce(T) -> Result<U, EngineError>,
+) -> Result<U, EngineError> {
     let now = io.now_ms();
     let slot = budget
         .try_acquire(&[mailbox], now)
         .ok_or_else(|| EngineError::Throttled {
             retry_after_ms: budget.remaining_ms(mailbox, now),
         })?;
-    let result = send(io);
+    // Only a usable response signals recovery. Finish the slot even when
+    // validation fails, preserving the specific checkpoint error for retries.
+    let result = send(io).map(validate);
     let outcome = match &result {
-        Ok(_) => Outcome::Success,
+        Ok(Ok(_)) => Outcome::Success,
         Err(RequestError::ServerBusy {
             scope,
             back_off_milliseconds,
@@ -487,7 +499,7 @@ fn request<I: ExchangeIo, T>(
             scope: *scope,
             back_off_milliseconds: *back_off_milliseconds,
         },
-        Err(_) => Outcome::Failed,
+        Ok(Err(_)) | Err(_) => Outcome::Failed,
     };
     let finished = io.now_ms();
     budget
@@ -500,7 +512,7 @@ fn request<I: ExchangeIo, T>(
         RequestError::ServerBusy { .. } => EngineError::Throttled {
             retry_after_ms: budget.remaining_ms(mailbox, finished),
         },
-    })
+    })?
 }
 
 #[cfg(test)]
@@ -1000,6 +1012,50 @@ mod tests {
             build(&[FOLDER], LIMITS, 0),
             Some(EngineError::Export(PlanError::InvalidVolumeCap))
         );
+    }
+
+    #[test]
+    fn rejected_checkpoints_release_the_slot_without_resetting_backoff() {
+        let busy = RequestError::ServerBusy {
+            scope: ThrottleScope::Mailbox,
+            back_off_milliseconds: None,
+        };
+        for error in [
+            CheckpointError::InvalidCursor,
+            CheckpointError::StaleProgress,
+        ] {
+            let (mut engine, mut budget, mut peer) = fixture(&[FOLDER]);
+            advance(&mut engine, InitialSync);
+            let mut invalid = page(1, true, &[]);
+            if error == CheckpointError::StaleProgress {
+                drain(
+                    &mut engine,
+                    &mut budget,
+                    &mut peer,
+                    FOLDER,
+                    page(1, false, &[]),
+                );
+            } else {
+                invalid.sync_state.clear();
+            }
+            let key = engine.current();
+            peer.fault = Some(busy);
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(EngineError::Throttled { retry_after_ms: 10 })
+            );
+            peer.now = 10;
+            peer.page = Some(invalid);
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(EngineError::Checkpoint(error))
+            );
+            peer.fault = Some(busy);
+            assert_eq!(
+                engine.sync_next(key, FOLDER, &mut budget, &mut peer),
+                Err(EngineError::Throttled { retry_after_ms: 20 })
+            );
+        }
     }
 
     #[test]

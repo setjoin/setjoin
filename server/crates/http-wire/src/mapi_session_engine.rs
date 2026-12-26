@@ -298,9 +298,9 @@ impl<'s> MapiSessionEngine<'s> {
                 return Err(Error::LimitExceeded);
             }
             output.extend(record);
-            if !matches!(
+            if matches!(
                 response,
-                rop::Response::Failure(_) | rop::Response::WrongServer { .. }
+                rop::Response::Logon { .. } | rop::Response::OpenFolder { ghost: None, .. }
             ) {
                 if let Some((slot, id, object)) = reservation {
                     staged.assign(slot, id, object);
@@ -759,6 +759,43 @@ mod tests {
             Err(Error::InvalidHandle)
         );
         engine.release(auth, root).unwrap();
+    }
+
+    #[test]
+    fn ghost_folder_returns_referral_without_a_local_handle() {
+        let auth = owner();
+        let mut engine = connect(auth.dn).unwrap();
+        let requests = [
+            logon(auth.dn),
+            rop::Request::OpenFolder {
+                logon_id: 7,
+                input_handle_index: 0,
+                output_handle_index: 1,
+                folder_id: 42,
+                open_mode_flags: 0,
+            },
+        ];
+        let replies = [
+            store(auth.guid),
+            rop::Response::OpenFolder {
+                has_rules: false,
+                ghost: Some(rop::GhostServers {
+                    cheap_servers: 1,
+                    servers: vec!["remote.example.test"],
+                }),
+            },
+        ];
+        let bytes = execute_bytes(&requests, &[EMPTY_HANDLE; 2], 4096);
+        let mut results = replies.iter().cloned();
+        let reply = engine
+            .execute(auth, &bytes, |_, _, _| {
+                results.next().ok_or(Error::AccessDenied)
+            })
+            .unwrap();
+        let (list, table) = output(&reply);
+        assert_eq!(rop::decode_responses(list, &requests).unwrap(), replies);
+        assert_eq!(table, [1, EMPTY_HANDLE]);
+        assert_eq!(engine.release(auth, 1), Ok(()));
     }
 
     #[test]

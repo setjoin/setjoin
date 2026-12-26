@@ -193,13 +193,23 @@ impl GuardedSession<'_> {
     }
 }
 
+const MAX_HEADER_BYTES: usize = 1024 * 1024;
+
 // Read repeated fields from the final message so an omitted or substituted
 // header list cannot hide a broken chain. Never decode the binary body.
 fn arc_verdict(raw: &[u8], trusted_sealers: &[&str]) -> ArcCv {
     let end = raw
         .split_inclusive(|b| *b == b'\n')
         .take_while(|line| *line != b"\n" && *line != b"\r\n")
-        .try_fold(0usize, |len, line| len.checked_add(line.len()));
+        .try_fold(0usize, |len, line| {
+            let next = len
+                .checked_add(line.len())
+                .filter(|&n| n <= MAX_HEADER_BYTES)?;
+            // MIME unfolding trims ASCII whitespace on continuations, which
+            // could otherwise hide a bare CR or form feed from the validator.
+            let content = line.strip_suffix(b"\r\n").unwrap_or(line);
+            (!content.contains(&b'\r') && !content.contains(&b'\x0c')).then_some(next)
+        });
     let Some(headers) = end.and_then(|n| raw.get(..n)) else {
         return ArcCv::Fail;
     };
@@ -212,19 +222,7 @@ fn arc_verdict(raw: &[u8], trusted_sealers: &[&str]) -> ArcCv {
         let Some((name, value)) = line.split_once(':') else {
             return ArcCv::Fail;
         };
-        // Ordinary fields may contain horizontal tabs. Keep strict ARC
-        // value checks without applying them to unrelated MIME fields.
-        if name
-            .get(..4)
-            .is_some_and(|s| s.eq_ignore_ascii_case("ARC-"))
-        {
-            fields.push((name, value));
-        } else if name.is_empty()
-            || !name.bytes().all(|b| b.is_ascii_graphic())
-            || value.contains(['\r', '\0'])
-        {
-            return ArcCv::Fail;
-        }
+        fields.push((name, value));
     }
     evaluate_arc_chain(&fields, trusted_sealers)
 }
@@ -337,6 +335,34 @@ mod tests {
             })
         );
         json.pointer("/policies/0").unwrap().clone()
+    }
+
+    #[test]
+    fn ordinary_headers_allow_tabs_but_reject_other_controls() {
+        assert_eq!(arc_verdict(UNSIGNED, &[]), ArcCv::None);
+        assert_eq!(
+            arc_verdict(b"Subject: a\r\n\tb\x0c\r\n\r\n", &[]),
+            ArcCv::Fail
+        );
+        assert_eq!(
+            arc_verdict(b"Subject: a\r\n\t\rb\r\n\r\n", &[]),
+            ArcCv::Fail
+        );
+        for c in ['\x01', '\x0b', '\x7f', '\u{85}'] {
+            let header = format!("Subject: one\r\n\ttwo{c}three\r\n");
+            let raw = [header.as_bytes(), SIGNED].concat();
+            assert_eq!(arc_verdict(&raw, &["relay.test"]), ArcCv::Fail);
+        }
+    }
+
+    #[test]
+    fn header_budget_excludes_the_binary_body() {
+        let mut raw = b"Subject: ".to_vec();
+        raw.resize(MAX_HEADER_BYTES - 2, b'a');
+        raw.extend_from_slice(b"\r\n\r\n\xff");
+        assert_eq!(arc_verdict(&raw, &[]), ArcCv::None);
+        raw.insert(9, b'a');
+        assert_eq!(arc_verdict(&raw, &[]), ArcCv::Fail);
     }
 
     #[test]
