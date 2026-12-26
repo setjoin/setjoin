@@ -16,6 +16,9 @@
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import { emailTemplateList } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
+	import OrganizationTemplatePicker from './mail/OrganizationTemplatePicker.svelte';
+	import { organizationTemplates } from '$lib/stores/organizationTemplates';
+	import type { OrganizationTemplate } from '$lib/mail/organizationTemplates';
 	import { sanitizeHTML, escapeHTML } from '$lib/sanitize';
 	import { stripBlobUrlsFromHtml } from '$lib/stores/draftRecovery';
 	import { validate, required, maxLength } from '$lib/validation';
@@ -302,6 +305,7 @@
 	let encryptNoCertRecipients = $state<string[]>([]);
 	let showSignatureMenu = $state(false);
 	let showTemplateMenu = $state(false);
+	let showOrganizationTemplates = $state(false);
 	let templates = $state<EmailTemplate[]>([]);
 	let attachmentWarningShown = $state(false);
 
@@ -1030,6 +1034,12 @@
 		showTemplateMenu = false;
 	}
 
+	function insertOrganizationTemplate(template: OrganizationTemplate) {
+		if (!editorRef || compose.sharedDraftReadOnly) return;
+		editorRef.insertOrganizationTemplate(template);
+		showOrganizationTemplates = false;
+	}
+
 	function applyOwnReplyQuote(quoteHTML: string) {
 		if (!editorRef) return;
 		const before = revision;
@@ -1365,6 +1375,7 @@
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
 		showMore = false; scheduleMode = 'now';
 		showSignatureMenu = false; showTemplateMenu = false; attachmentWarningShown = false;
+		showOrganizationTemplates = false;
 		fromSelectValue = 'own';
 		compose.fromEmail = userEmail;
 		editorRef?.clearContent();
@@ -2014,6 +2025,12 @@
 
 			<!-- ─── Options Sidebar ─── -->
 			<div class="sj-compose-options" data-testid="compose-options">
+				{#if $organizationTemplates.length && tipTapEditor && !compose.sharedDraftReadOnly}
+					<Button variant="secondary" aria-haspopup="dialog"
+						onclick={() => (showOrganizationTemplates = true)}>
+						{t('orgTemplates.title')}
+					</Button>
+				{/if}
 
 				<!-- Task 5: Delivery -->
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
@@ -2158,6 +2175,11 @@
 			</div>
 		</div>
 	</div>
+{/if}
+{#if showOrganizationTemplates && session && !session.minimized && !exitPromptOpen && tipTapEditor && $organizationTemplates.length && !compose.sharedDraftReadOnly}
+	<OrganizationTemplatePicker templates={$organizationTemplates} schema={tipTapEditor.schema}
+		plainTextOnly={compose.plainTextOnly} onInsert={insertOrganizationTemplate}
+		onClose={() => (showOrganizationTemplates = false)} />
 {/if}
 <Dialog
 	open={!!session && !session.minimized && exitPromptOpen}
