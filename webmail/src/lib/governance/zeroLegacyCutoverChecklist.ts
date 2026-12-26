@@ -109,7 +109,7 @@ export function buildZeroLegacyCutoverChecklist(
 	const pendingChecks = Object.freeze(rows.filter((row) => row.result === 'pending').map((row) => row.id));
 	const blockers = Object.freeze(rows.filter((row) => row.result !== 'passed').map((row) => row.id));
 	return Object.freeze({
-		enabled: false,
+		enabled: false as const,
 		candidateSha256,
 		v001Sha256,
 		stage0Ready: !invalidEvidence && blockers.length === 0,
