@@ -1056,6 +1056,26 @@ change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
 
+### Office.js document operations (#1155)
+
+[`officeJsDocSheet.ts`](src/lib/extensions/officeJsDocSheet.ts) binds one
+approved review and one document object to exactly one of `ReadDocument`,
+`WriteDocument` or `ReadWriteDocument`. The trusted shell opens entries with
+an authoritative snapshot. Word supports range text, Excel a zero-based
+rectangle of literal scalar values, and PowerPoint slide shape text. Only
+readers can read content or subscribe to `selected` and `changed` events.
+Only a matching save receipt with a newer revision publishes a change.
+Failed, conflicting or uncertain saves require reopening on fresh state.
+Closing or revoking an entry aborts pending work and clears listeners
+synchronously. The host must enforce authorization, atomic revision checks
+and durable request deduplication across approvals and terminals.
+
+[Synthetic tests](src/lib/extensions/officeJsDocSheet.test.ts) cover the
+adapter. No live bridge or rollout is enabled. Original add-in verification
+remains pending separately for Word, Excel and PowerPoint. Record each
+package digest and version, host builds, role, locale, selection, event order,
+saved and reopened values, failures and permission changes independently.
+
 ### Guest G4 Drive view-only behavior
 
 `SecureViewer.svelte` reads the fail-closed session `allowDownload` hint and
