@@ -62,6 +62,7 @@ proptest! {
     fn open_never_panics_on_arbitrary_bytes(raw in proptest::collection::vec(any::<u8>(), 0..1024)) {
         let _ = Document::open(&raw);
         let _ = crate::flow::FlowDocument::open(&raw);
+        let _ = crate::templates::TemplateDocument::open(&raw);
     }
 
     #[test]
@@ -99,6 +100,7 @@ proptest! {
             bytes.truncate(length);
         }
         let _ = Document::open(&bytes);
+        let _ = crate::templates::TemplateDocument::open(&bytes);
     }
 
     #[test]

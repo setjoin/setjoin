@@ -12,6 +12,8 @@ Save As to an explicit new path.
 The B01 package editor and [B02 fixed-font pagination](#b02-deterministic-cjklatin-pagination-engine-1024)
 share parsing and layout primitives with the opt-in [B03 mixed body editor](#b03-tables-and-pictures-1069).
 The text-only B01 and B02 entry points retain their original contracts.
+For organization styles and long documents use the separate
+[B14 template editor](#b14-templates-and-long-documents-1073).
 
 ## Contract
 
@@ -719,6 +721,67 @@ B02 headers/footers/page numbers, `O(N)` URL scanning on large whitespace,
 non-ASCII auto-detected URLs, and hyperlink escaping plus unsafe-scheme
 refusal.
 
+## B14 templates and long documents (#1073)
+
+`templates::TemplateDocument::open(&bytes)` opens a bounded in-memory DOCX
+or non-macro DOTX with an existing, related `word/styles.xml`. No Word
+process, script engine, extraction, network access or runtime wiring is
+involved. The caller retains both input packages. On `Error::Missing { kind,
+id }`, keep the original and donor bytes, surface the unresolved dependency
+and retry with a complete package. An unsafe or unrecognized part blocks the
+operation. There is no partial import or stripped fallback copy.
+
+Use `styles().chain` for root-first inheritance, `styles().resolve` for an
+individual style plus direct properties and `effective(paragraph, run)` for
+body previews. Indices are zero-based and include paragraphs and runs in
+tables and controls. The cascade covers document defaults, the containing
+table, list paragraph properties, paragraph and character styles, and direct
+formatting. Keys include `rPr.sz`, `pPr.spacing.after` and `tblPr.tblW.w`.
+Default selection is per style type. Only `basedOn` inherits. The editor
+checks `link` and `next` separately and rejects cycles, invalid types and
+missing references. Style-level bold toggles inherited bold, while direct
+bold sets an absolute value.
+
+`preview(Change)` returns a separate candidate. `apply` replaces state only
+after the candidate ZIP has been saved and reopened successfully. `save`
+returns exact current bytes and `undo` restores up to eight prior packages
+within 32 MiB. A failed edit leaves undo history intact. Template switching
+copies the validated style sheet including defaults, keeping the destination
+body, sections, controls, numbering, relationships and other parts. Styles
+that depend on numbering or a theme require matching XML in both packages.
+Other changes patch one selected part and raw-copy all other entries.
+They support style or direct run bold and size, list start overrides, section
+break type and equal column count/spacing. Content locks prevent direct
+run changes. Edits refuse to discard extra properties on a replaced leaf.
+
+`structure()` records half-open section paragraph ranges, including an
+implicit final section, signed vertical margins in twips, column widths and
+spacing, explicit header/footer relationship IDs by type, and SDT IDs,
+aliases, tags and locks. Omitted header/footer slots link to the preceding
+section. `numbering()` exposes abstract levels and instance overrides.
+Paragraph counter snapshots are keyed by list instance. A section break
+continues the same instance unless `w15:restartNumberingAfterBreak` is set.
+Direct levels precede style associations. `startOverride` precedes the
+replacement or abstract level start.
+
+Default package limits apply, with 8 MiB per XML part, 262,144 nodes per
+part, XML depth 64, bounded attributes and namespace declarations, 4,096
+styles, 32 inheritance steps, 65,536 paragraphs, nine list levels and 45
+columns. Only the admitted UTF-8 XML parts and internal relationship targets
+are supported. Refusals include DTDs, processing instructions, fields,
+external links, attached templates, macros, ActiveX, scripts, embedded
+objects, secondary relationship files, custom XML bindings and alternate
+style sheets. This is a formatting subset. Unsupported nested formatting
+such as conditional table rules stays in the XML without contributing to
+preview. There is no theme color computation, list label rendering, section
+pagination, SDT content editing or general Word schema validation.
+
+`tests/b14_templates.rs` exercises synthetic DOCX/DOTX switching, preview,
+undo, hostile inputs, missing dependencies, locked controls, section and list
+changes and reopen. Fixed-seed parser properties also exercise arbitrary and
+mutated packages. Native Word LTSC 2024 comparison remains **pending**
+separate approval and isolation. These tests establish no native parity.
+
 ## Not covered / unverified
 
 - No native Microsoft Word / Office LTSC 2024 reopen, rendering, pagination,
@@ -732,7 +795,7 @@ refusal.
   not parse or write DOCX header/footer parts, section-break paragraphs,
   manual page breaks or pagination fields into a package; callers supply the
   `LayoutDocument`/`Section` model explicitly.
-- No paragraph or run moves/reordering, no style-definition/theme/numbering
+- B01 has no paragraph or run moves/reordering, no style-definition/theme/numbering
   editing, no changes to an existing paragraph's properties (only the style
   reference of an inserted paragraph), and no in-place change of an existing
   run's `w:rPr` (replace runs via `set_paragraph_runs` / insert+delete or edit
