@@ -35,6 +35,8 @@ export interface MailOutboxOptions {
 	accountId: string;
 	/** Abort on account switch, logout or revocation. */
 	signal: AbortSignal;
+	/** Number of recent sent/cancelled fingerprints to retain. Zero disables completed history. */
+	maxTombstones?: number;
 	now?: () => number;
 	onEvent?: (event: MailOutboxEvent) => void;
 }
@@ -52,6 +54,7 @@ export interface MailSendClaim {
 interface PendingMail {
 	clientId: string;
 	body: string;
+	digest: string;
 	attempts: number;
 	dueAt: number;
 	claim: MailSendClaim | null;
@@ -65,15 +68,24 @@ interface PendingMail {
 export function createMailOutbox({
 	accountId,
 	signal,
+	maxTombstones = 1_024,
 	now = Date.now,
 	onEvent,
 }: MailOutboxOptions) {
 	if (typeof accountId !== "string" || !accountId.trim()) throw new Error("missing mail account");
+	if (!Number.isSafeInteger(maxTombstones) || maxTombstones < 0) {
+		throw new Error("invalid mail tombstone limit");
+	}
 
 	const pending = new Map<string, PendingMail>();
-	// Retain only fingerprints after sent/cancelled so replays cannot resurrect mail.
-	const fingerprints = new Map<string, string>();
+	// Map insertion order tracks completion order. Pending digests never enter this FIFO.
+	const tombstones = new Map<string, string>();
 	const lifetime = new AbortController();
+
+	// An earlier session abort listener can run before purgeAccount clears the maps.
+	function inactive(): boolean {
+		return signal.aborted || lifetime.signal.aborted;
+	}
 
 	function emit(event: MailOutboxEvent): void {
 		try {
@@ -103,7 +115,7 @@ export function createMailOutbox({
 		if (lifetime.signal.aborted) return;
 		signal.removeEventListener("abort", purgeAccount);
 		pending.clear();
-		fingerprints.clear();
+		tombstones.clear();
 		lifetime.abort();
 		emit({ type: "status", state: "purged", pending: 0 });
 	}
@@ -111,22 +123,21 @@ export function createMailOutbox({
 	if (signal.aborted) purgeAccount();
 	else signal.addEventListener("abort", purgeAccount, { once: true });
 
-	/** False means an exact replay, including an already completed operation. */
+	/** False means an exact replay of pending mail or a retained completion. */
 	function enqueue(id: string, body: string): boolean {
-		if (signal.aborted || lifetime.signal.aborted) throw new Error("mail account inactive");
+		if (inactive()) throw new Error("mail account inactive");
 		const clientId = canonicalId(id);
 		if (typeof body !== "string" || !body.length || Buffer.byteLength(body) > MAX_MAIL_BODY_BYTES) {
 			throw new Error("invalid mail body size");
 		}
 		const digest = createHash("sha256").update(body).digest("hex");
-		const existing = fingerprints.get(clientId);
+		const existing = pending.get(clientId)?.digest ?? tombstones.get(clientId);
 		if (existing !== undefined) {
 			if (existing !== digest) throw new Error("mail client UUID conflict");
 			return false;
 		}
 		if (pending.size >= MAX_PENDING_MAIL) throw new Error("mail outbox full");
-		const item = { clientId, body, attempts: 0, dueAt: now(), claim: null };
-		fingerprints.set(clientId, digest);
+		const item = { clientId, body, digest, attempts: 0, dueAt: now(), claim: null };
 		pending.set(clientId, item);
 		notify(item, "queued");
 		return true;
@@ -134,6 +145,7 @@ export function createMailOutbox({
 
 	/** Earliest due first, with Map insertion order breaking ties. Never exposes the body. */
 	function peekDue() {
+		if (inactive()) return null;
 		const time = now();
 		let next: PendingMail | undefined;
 		for (const item of pending.values()) {
@@ -144,9 +156,9 @@ export function createMailOutbox({
 	}
 
 	function markSending(id: string): MailSendClaim | null {
+		if (inactive()) return null;
 		const item = pending.get(canonicalId(id));
-		// An earlier abort listener can run before purgeAccount clears the map.
-		if (signal.aborted || !item || item.claim || item.dueAt > now()) return null;
+		if (!item || item.claim || item.dueAt > now()) return null;
 		item.attempts++;
 		item.claim = Object.freeze({
 			accountId,
@@ -159,16 +171,27 @@ export function createMailOutbox({
 		return lifetime.signal.aborted ? null : item.claim;
 	}
 
+	function complete(item: PendingMail, state: "sent" | "cancelled"): void {
+		pending.delete(item.clientId);
+		tombstones.set(item.clientId, item.digest);
+		if (tombstones.size > maxTombstones) {
+			const oldest = tombstones.keys().next();
+			if (!oldest.done) tombstones.delete(oldest.value);
+		}
+		notify(item, state);
+	}
+
 	function markSent(claim: MailSendClaim): boolean {
+		if (inactive()) return false;
 		const item = pending.get(claim.clientId);
 		if (!item || item.claim !== claim) return false;
-		pending.delete(item.clientId);
-		notify(item, "sent");
+		complete(item, "sent");
 		return true;
 	}
 
 	/** Only for known non-submission. A lost response stays claimed pending receipt lookup. */
 	function markRetry(claim: MailSendClaim): number | null {
+		if (inactive()) return null;
 		const item = pending.get(claim.clientId);
 		if (!item || item.claim !== claim) return null;
 		item.dueAt = now() + computeBackoffCeilingMs(item.attempts - 1);
@@ -178,10 +201,10 @@ export function createMailOutbox({
 	}
 
 	function cancel(id: string): boolean {
+		if (inactive()) return false;
 		const item = pending.get(canonicalId(id));
 		if (!item || item.claim) return false;
-		pending.delete(item.clientId);
-		notify(item, "cancelled");
+		complete(item, "cancelled");
 		return true;
 	}
 

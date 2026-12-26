@@ -156,6 +156,7 @@ mod save;
 pub mod templates;
 pub mod three_way_merge;
 pub mod toc;
+pub mod tracked_changes;
 mod wordml;
 
 #[cfg(test)]
