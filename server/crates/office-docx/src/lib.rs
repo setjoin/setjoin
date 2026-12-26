@@ -150,6 +150,7 @@ pub mod flow;
 pub mod mail_merge;
 pub mod mail_merge_eval;
 mod model;
+pub mod numbering_list_plan;
 mod package;
 pub mod pagination;
 pub mod references;

@@ -27,6 +27,7 @@ pub mod ews_throttle_budget;
 mod ews_xml;
 pub mod exchange_migration_engine;
 mod folder_i18n;
+pub mod hybrid_coexistence_plan;
 pub mod imap;
 pub mod m365;
 mod microsoft;
