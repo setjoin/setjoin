@@ -153,6 +153,7 @@ pub mod footnote_integrity_guard;
 pub mod footnote_ref_integrity;
 pub mod header_footer_guard;
 pub mod header_footer_sections;
+pub mod hyperlink_scheme_guard;
 pub mod macro_activex_guard;
 pub mod mail_merge;
 pub mod mail_merge_eval;

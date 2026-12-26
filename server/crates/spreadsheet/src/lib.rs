@@ -99,6 +99,7 @@
 mod address;
 mod calc_mode;
 pub mod chart_axis_bounds;
+pub mod chart_series_budget;
 pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;

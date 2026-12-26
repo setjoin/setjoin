@@ -16,6 +16,7 @@ pub mod canonical;
 pub mod canvas;
 pub mod capture;
 pub mod conflict_merge_plan;
+pub mod export_md_sanitizer;
 pub mod hierarchy_cycle_guard;
 pub mod index_redaction_gate;
 pub mod ink;

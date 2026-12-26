@@ -6,6 +6,7 @@ pub mod channel_export_plan;
 pub mod channel_federation_policy;
 pub mod channels;
 pub mod chat_lifecycle_facade;
+pub mod edit_history_guard;
 pub mod guest_expiry_sweep;
 pub mod guest_invite_fence;
 pub mod members;
