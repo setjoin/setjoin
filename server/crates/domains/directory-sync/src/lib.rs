@@ -10,6 +10,7 @@ pub mod ldap;
 pub mod observers;
 pub mod opath_filter;
 pub mod scim;
+pub mod scim_filter_depth_guard;
 pub mod split_domain;
 pub mod sql;
 
