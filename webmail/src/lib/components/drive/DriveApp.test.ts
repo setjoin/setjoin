@@ -4,7 +4,7 @@ import DriveApp from './DriveApp.svelte';
 
 const h = vi.hoisted(() => ({
 	listSpaces: vi.fn(), tree: vi.fn(), changesPage: vi.fn(), treePage: vi.fn(), listVersions: vi.fn(), changes: vi.fn(), createSpace: vi.fn(), createNode: vi.fn(),
-	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
+	renameNode: vi.fn(), trashNode: vi.fn(), restoreNode: vi.fn(), restoreVersion: vi.fn(), destroyNode: vi.fn(), spaceAsOf: vi.fn(),
 	fetchVersionContent: vi.fn(), searchNodes: vi.fn(), listBranches: vi.fn(), lockFile: vi.fn(), unlockFile: vi.fn(),
 	watch: vi.fn(), unwatch: vi.fn(), loadWatches: vi.fn(), showToast: vi.fn(), subscribeEvent: vi.fn(),
 	watchHandler: undefined as undefined | ((event: { nodeId?: number; op?: string }) => void),
@@ -14,7 +14,7 @@ vi.mock('$lib/drive/api', async () => ({
 	...(await vi.importActual<typeof import('$lib/drive/api')>('$lib/drive/api')),
 	listSpaces: h.listSpaces, tree: h.tree, changesPage: h.changesPage, treePage: h.treePage, listVersions: h.listVersions, changes: h.changes,
 	createSpace: h.createSpace, createNode: h.createNode, renameNode: h.renameNode, trashNode: h.trashNode,
-	restoreNode: h.restoreNode, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
+	restoreNode: h.restoreNode, restoreVersion: h.restoreVersion, destroyNode: h.destroyNode, spaceAsOf: h.spaceAsOf,
 	fetchVersionContent: h.fetchVersionContent, searchNodes: h.searchNodes, listBranches: h.listBranches,
 	lockFile: h.lockFile, unlockFile: h.unlockFile,
 }));
@@ -222,6 +222,70 @@ describe('DriveApp', () => {
 		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
 	});
 
+	it('keeps the original file button mounted during restore as new version and returns focus on Escape', async () => {
+		h.listVersions.mockResolvedValue([version, { ...version, id: 20 }]);
+		h.restoreVersion.mockResolvedValue({ versionId: 22, wormPending: false });
+		render(DriveApp);
+		const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const refresh = Promise.withResolvers<typeof file[]>();
+		h.tree.mockClear().mockReturnValueOnce(refresh.promise);
+		const restore = await screen.findByRole('button', { name: 'Restore as new version' });
+		restore.focus();
+		await fireEvent.click(restore);
+		await vi.waitFor(() => expect(h.tree).toHaveBeenCalledOnce());
+		expect(h.restoreVersion).toHaveBeenCalledWith(file.id, 20, expect.objectContaining({ baseVersionId: 21 }));
+		expect(trigger).toBeInTheDocument();
+		refresh.resolve([{ ...file, headVersionId: 22 }]);
+		await vi.waitFor(() => expect(document.querySelector('[data-drive-node-id="11"]')).toBeNull());
+		expect(restore).toHaveFocus();
+		await fireEvent.keyDown(restore, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+	});
+
+	it.each([false, true])('restores focus after zoom changes inline history to an overlay (row replaced: %s)', async (replaceRow) => {
+		const media = Object.assign(new EventTarget(), { matches: false });
+		vi.stubGlobal('matchMedia', (query: string) => query.includes('1279') ? media : new EventTarget());
+		try {
+			render(DriveApp);
+			const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+			trigger.focus();
+			await fireEvent.click(trigger);
+			expect(screen.getByRole('heading', { name: /Roadmap.docx/ })).toHaveFocus();
+			media.matches = true;
+			media.dispatchEvent(Object.assign(new Event('change'), { matches: true }));
+			const overlay = await screen.findByRole('dialog', { name: /Roadmap.docx/ });
+			expect(overlay).toHaveFocus();
+			const target = replaceRow ? trigger.cloneNode(true) as HTMLButtonElement : trigger;
+			if (replaceRow) trigger.replaceWith(target);
+			await fireEvent.keyDown(overlay, { key: 'Escape' });
+			expect(overlay).not.toBeInTheDocument();
+			expect(target).toHaveFocus();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('clears the previous file trigger when opening a search result', async () => {
+		h.searchNodes.mockResolvedValue({ items: [{ ...file, sizeBytes: file.size }] });
+		render(DriveApp);
+		const trigger = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		await fireEvent.click(trigger);
+		const search = screen.getByRole('searchbox', { name: 'Search files' });
+		await fireEvent.input(search, { target: { value: 'road' } });
+		await vi.waitFor(() => expect(document.querySelector('.drive-app__search-row')).toBeTruthy());
+		await fireEvent.click(document.querySelector('.drive-app__search-row')!);
+		await vi.waitFor(() => expect(h.listVersions).toHaveBeenCalledTimes(2));
+		const row = await screen.findByRole('button', { name: /Roadmap.docx/ });
+		expect(row).not.toBe(trigger);
+		const heading = screen.getByRole('heading', { name: /Roadmap.docx/ });
+		heading.focus();
+		await fireEvent.keyDown(heading, { key: 'Escape' });
+		expect(heading).not.toBeInTheDocument();
+		expect(row).not.toHaveFocus();
+	});
+
 	it('on narrow viewports (<=1279px), opens VersionDrawer as overlay and opens BranchPanel on demand with stacked Escape', async () => {
 		vi.stubGlobal(
 			'matchMedia',
@@ -241,7 +305,7 @@ describe('DriveApp', () => {
 			await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
 			await fireEvent.click(screen.getByText('Roadmap.docx'));
 
-			const versionDialog = await screen.findByRole('dialog', { name: 'Version history' });
+			const versionDialog = await screen.findByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' });
 			expect(versionDialog).toBeTruthy();
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
 
@@ -251,10 +315,10 @@ describe('DriveApp', () => {
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
-			expect(screen.getByRole('dialog', { name: 'Version history' })).toBeTruthy();
+			expect(screen.getByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeTruthy();
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
-			expect(screen.queryByRole('dialog', { name: 'Version history' })).toBeNull();
+			expect(screen.queryByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeNull();
 		} finally {
 			vi.unstubAllGlobals();
 		}

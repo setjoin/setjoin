@@ -1,4 +1,4 @@
-# Spreadsheet engine slice (C01 #994, C02 #1028)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -35,15 +35,16 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   template) with canonical parts: `[Content_Types].xml`, `_rels/.rels`,
   `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, `xl/worksheets/sheetN.xml`,
   optional `xl/styles.xml`, `xl/sharedStrings.xml`, `xl/theme/themeN.xml`,
-  `docProps/core.xml`, `docProps/app.xml`. Any other ZIP entry is refused.
+  `docProps/core.xml`, `docProps/app.xml`, and the table and internal pivot
+  parts below. Other ZIP entries are refused.
 - One or more **visible** worksheets, each selected by `sheetId`, `r:id`, and
   canonical part name. Hidden/veryHidden sheets, duplicate names (case
   insensitive), duplicate ids and missing relationships are refused.
 - Values: plain text (shared or inline strings; normalized to shared strings
-  on write), finite numbers, 1900-system dates/times (numeric cells with a
+  on write), finite numbers, workbook serial dates/times (numeric cells with a
   date number format), booleans, the supported error literals in `value.rs`,
   empty cells and explicit blanks. Rich-text runs, phonetic runs, ISO
-  `t="d"` cells, the 1904 date system and unknown cell types are refused.
+  `t="d"` worksheet cells and unknown cell types are refused.
 - Formulas: plain `normal` `<f>` and single-anchor dynamic array
   `<f t="array" ref="...">` formulas (`shared` and `dataTable` are refused;
   non-anchor `ref` is refused as `Unsupported`, reversed/invalid `ref` as
@@ -82,12 +83,12 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   (except the derived `spans` hint) and root namespace declarations such as
   `mc:Ignorable`/`x14ac`. Row/column edits translate `mergeCells` ranges and
   column groups as described in the grid-edit section; all other layout
-  fragments stay verbatim. Unsupported worksheet children, non-table worksheet
-  relationship parts, `sheetProtection`, worksheet-level autofilters outside
+  fragments stay verbatim. Unsupported worksheet children, worksheet relationships
+  other than tables and internal pivot tables, `sheetProtection`, worksheet-level autofilters outside
   tables, drawings, comments, extensions and any dangling `r:` attributes are
   refused.
-- Refused workbook features include protection, external references, pivot
-  caches, macros/VBA, calculation chains, additional views, hidden sheets and
+- Refused workbook features include protection, external references, external
+  pivot caches, macros/VBA, calculation chains, additional views, hidden sheets and
   unknown elements. `xl/calcChain.xml` is refused rather than dropped. Theme
   and `docProps` parts are preserved opaque; `docProps/app.xml` containing
   `TitlesOfParts`/`HeadingPairs` blocks sheet-structure edits (see below).
@@ -495,13 +496,16 @@ caches that downstream `IFERROR` formulas could mask.
 
 ## Values, dates and formats
 
-Dates use the Excel 1900 system: serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
+`ExcelDate` calendar helpers use the Excel 1900 system. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
 the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
 `None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
 real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
 `hh:mm`) stay numeric rather than being reported as dates. Format classification
 ignores quoted/escaped literals and colour/condition/locale brackets; see
-`format.rs`.
+`format.rs`. The reader preserves `workbookPr@date1904` and raw serials.
+Use `Workbook::serial_day` for a workbook-aware date. `set_date_1904` changes
+interpretation without converting the numbers. C08 calendar formatting and
+text-date validation have no 1904 parity claim.
 
 Existing styles are never rewritten. If no new style is requested,
 `xl/styles.xml` is emitted byte-for-byte. Setting a format appends only:
@@ -582,14 +586,13 @@ Corrupt ZIP/CRC, missing parts, malformed XML, out-of-range shared-string or
 style indices, invalid numbers, duplicate names and out-of-range `activeTab`
 all return `Invalid` before any edit. Unsupported objects (`vbaProject`,
 `calcChain`, charts, macro content types, unknown relationships/parts, hidden
-or protected sheets, 3D/external/structured/shared formulas, rich text, 1904
-dates, sheet-scoped names, `sheetProtection`, conditional formatting and
-extensions, etc.) return `Unsupported`; tests assert the input bytes and any
+or protected sheets, 3D/external/shared formulas, rich text,
+`sheetProtection` and unsupported extensions) return `Unsupported`; tests assert the input bytes and any
 existing destination are unchanged and no temp file remains. ZIP entries are
 never extracted. Failure-path tests cover a CRC flip in stored data, truncated
 ZIP, malformed XML, missing parts, unknown parts/relationships, macro content
 type, shared formula, 3D/external formulas, rich text, hidden/protected sheets,
-1904 dates, `calcChain`, extension lists, resource limits and existing
+invalid date flags, `calcChain`, extension lists, resource limits and existing
 destinations. Failure-path tests also cover forged ZIP uncompressed-size
 headers, explicit DTD/XXE rejection, reversed-column merge refs, attributed
 empty-row round trips and overlong rewritten formulas/defined names.
@@ -926,6 +929,73 @@ save/reopen and error transitions. Types, errors and spill dimensions are
 exact. Each numeric comparison allows absolute and relative tolerances of
 1e-12. Native Windows Excel LTSC 2024 verification remains pending for all 15.
 
+## Internal pivots (C06, #1133)
+
+Use `pivot::PivotDefinition::new(name, source, sheet, anchor)` with an internal
+`PivotSource::Range` (inclusive with a text header) or `Table` (C05 body,
+excluding headers and totals). Set `rows`, `columns`, `pages` and ordered
+`values` using exact field names. Call `Workbook::add_pivot`, then
+`refresh_pivot(name)`. Use `pivot(name)`, `pivot_tables()`, `update_pivot`
+and `remove_pivot` to inspect and change reports. Sheet names follow workbook
+lookup. Structural edits translate range endpoints and report anchors.
+Deleting the report sheet removes its reports. A missing source or changed
+header fails refresh. For an intentional schema replacement, rebind to a
+new source or recreate the report.
+
+- `src/pivot/mod.rs` owns refresh. Editing cells, formulas, names, tables,
+  sheets or the date system conservatively invalidates reports. Refresh
+  runs full C02 recalculation, including spill cells, then builds the cache,
+  results and display from live rows. Only a complete success advances
+  `version()`, publishes `current()` and clears `stale()` and `last_error()`.
+  Failure returns a typed crate error and retains the last successful
+  definition, records, totals and revision through `previous()`. The
+  length-framed FNV-1a fingerprint identifies source location, schema, date
+  system, body formula text and typed values for diagnostics. Never use it
+  to admit cached data. Undo and redo restore the report with its workbook.
+- `aggregate.rs` builds a sparse ordered grid keyed by row and column paths.
+  Short prefixes select subtotals and empty paths select grand totals.
+  Every intersection aggregates source records in order with compensated
+  summation. Count includes all non-empty values, including empty strings.
+  CountNums includes numbers and serial dates. Sum, average, min and max
+  skip boolean and text inputs, propagate the first error, and return
+  `#NUM!` for arithmetic overflow. Empty average gives `#DIV/0!`. Other
+  empty numeric aggregates give zero. Records preserve original types.
+- Typed items distinguish errors, numbers, dates, booleans and text. Empty
+  strings and missing values share a filterable blank bucket. Year, quarter,
+  month, day and hour include the year. Numeric groups use half-open bins.
+  Filters and slicer selections intersect. `items` lists each placed field's
+  domain and `available` applies the other fields' selections. Selections
+  survive item deletion and reinsertion.
+- `calculate.rs` validates the whole reference graph, including unused
+  calculations. Arithmetic supports exact bare identifiers, constants,
+  parentheses, unary signs, percent, addition, subtraction, multiplication
+  and division. Calculated fields use grouped sums. Calculated items use
+  text members of one ungrouped row or column field, require sum measures,
+  and contribute to totals. Missing, ambiguous or cyclic references fail.
+- `display.rs` isolates the imported location as `imported_display()` for a
+  labelled stale preview. Display cells are outside the formula graph.
+  Inspect `current().display` for the fresh projection. Saving requires every
+  report to be current and writes display cells on a staged copy. Overlap
+  with live inputs, other reports, table bodies or spill ranges fails closed.
+- `package.rs` and `package/{encode,decode}.rs` link worksheet reports,
+  workbook caches, cache records, relationships and content type overrides.
+  Each report owns one internal cache. Native discrete groups and hidden
+  items carry the current selection. A Setjoin extension records bucket rules,
+  filters, slicer selections, revision and fingerprint. It does not create
+  graphical Excel slicer controls. Unknown root children and extension payloads
+  are retained. Unsupported nested constructs, external or shared caches and
+  invalid links are refused. Reopening always requires explicit refresh.
+- Limits include 32 reports, 100,000 records, 128 fields including derived
+  ones, 32,768 items per field, 8,192 buckets, 16 axis fields, 32 measures,
+  500,000 source cells and display positions per report, 2,000,000 retained
+  source and display cells per workbook, 16 MiB per pivot XML part, 64 MiB
+  combined on save, and 32 levels and 512 bytes per calculated expression.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
+from `server/` for the synthetic departmental ledger, edit and reopen cases,
+forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
+same operations remains pending in an authorized isolated environment.
+
 ## Unverified and next owners
 
 - **Native Excel / LibreOffice reopen of edited output: UNVERIFIED.** C01's
@@ -946,9 +1016,9 @@ exact. Each numeric comparison allows absolute and relative tolerances of
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
 - Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
-  rich text, comments, charts/drawings, pivot tables, worksheet-level
+  rich text, comments, charts/drawings, external pivots, worksheet-level
   autofilters outside tables, protection, macros, external links,
-  `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
+  `calcChain`, custom XML/metadata parts, hidden sheets, templates
   and non-canonical package layouts. (C05 adds structured tables with table
   `autoFilter`, sheet-scoped defined names, `delete_sheet`, `copy_sheet`
   rule/local-name cloning, data validation, and conditional formatting with

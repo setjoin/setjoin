@@ -22,6 +22,27 @@ export function driveErrorMessage(e: unknown, fallbackKey = 'common.error'): str
 	return t(fallbackKey);
 }
 
+/** Localize editor and version failures without reading provider diagnostics aloud. */
+export function editorErrorKey(error: unknown, fallback = 'common.error'): string {
+	if (error instanceof DriveError) {
+		const { code } = error;
+		if (/^BZ(?:139|14[0-8]|150)$/.test(code)) return `drive.errors.${code}`;
+		if (code === 'BZ149') return 'drive.errors.BZ145';
+		if (code === 'BZ321') return 'drive.errors.BZ139';
+		if (code === 'BZ323') return 'drive.errors.BZ140';
+		if (/^BZ32[4-6]$/.test(code)) return 'drive.office.conflict';
+		if (code === 'BZ327') return 'admin.unavailable.service_unavailable.title';
+	}
+	const status = (error as { status?: number } | null)?.status;
+	if (status === 401 || status === 410) return 'drive.errors.sessionExpired';
+	if (status === 403) return 'drive.errors.BZ140';
+	if (status === 404) return 'drive.errors.BZ139';
+	if (status === 409 || status === 412) return 'drive.office.conflict';
+	if (status === 423) return 'drive.errors.BZ145';
+	if (status === 503) return 'admin.unavailable.service_unavailable.title';
+	return fallback;
+}
+
 /** True when a write failed with an ambiguous outcome (abort, timeout, 502, 504)
  *  after the server may already have committed it. */
 export function isUnknownOutcomeError(e: unknown): boolean {

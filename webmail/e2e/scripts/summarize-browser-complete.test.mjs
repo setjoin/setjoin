@@ -70,11 +70,16 @@ function createFullFixture() {
 		onboarding: 4200,
 		meet: 65000,
 	};
+	let start = Date.parse('2026-12-20T04:01:00.000Z');
 	for (const [phase, cases] of Object.entries(phaseCases)) {
-		writeJSON(path.join(dir, `${phase}.json`), makePlaywrightReport(cases, { statsDurationMs: durations[phase] }));
+		const report = makePlaywrightReport(cases, { statsDurationMs: durations[phase] });
+		report.stats.startTime = new Date(start).toISOString();
+		start += durations[phase] + 100;
+		writeJSON(path.join(dir, `${phase}.json`), report);
 	}
 	writeJSON(path.join(dir, 'verdict.json'), {
 		status: 'pass',
+		manifest: 'webmail/e2e/browser-complete-coverage.json',
 		phases: {
 			main: { expected: 3, passed: 2, skipped: 1 },
 			'user-parallel': { expected: 2, passed: 2, skipped: 0 },
@@ -115,7 +120,7 @@ test('a passing six-phase matrix leaves the workflow budget pending', () => {
 		assert.match(summary.markdown, /matrix.*20m 00s/i);
 		assertWorkflowPending(summary.markdown);
 		assert.match(summary.markdown, /- \[x\] Zero retry-flakes across all 6 phases \(0\)/);
-		assert.match(summary.markdown, /- \[ \] 3 consecutive green dispatches on one revision or 7 qualifying nights on `main`, then administrator review \(#707\)/);
+		assert.match(summary.markdown, /Administrator approved merge-queue promotion on 2026-12-26 \(#707\)/);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
@@ -433,3 +438,48 @@ test('CLI appends markdown summary to GITHUB_STEP_SUMMARY', () => {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+// #707 ties queue success to a complete, source-bound first attempt. The
+// summary still runs on a failed matrix and must retain safe diagnostics.
+for (const [label, file, change] of [
+	['all six ordered phases'],
+	['missing verdict', 'verdict'],
+	['wrong manifest', 'verdict', (v) => { v.manifest = 'other.json'; }],
+	['unlisted phase', 'verdict', (v) => { v.phases.extra = v.phases.main; }],
+	['wrong pass count', 'verdict', (v) => { v.phases.main.passed++; }],
+	['missing meeting report', 'meet'],
+	['malformed suite', 'meet', (v) => { v.suites = { message: 'private diagnostic' }; }],
+	['runner error', 'meet', (v) => { v.errors.push({ message: 'private diagnostic' }); }],
+	['passing retry', 'meet', (v) => { v.suites[0].specs[0].tests[0].results[0].retry = 1; }],
+	['overlapping phases', 'meet', (v) => { v.stats.startTime = '2026-12-20T04:01:01.000Z'; }],
+	['missing timing despite override', 'timing'],
+	['zero seconds', 'timing', (v) => { v.wallClockSeconds = 0; }],
+	['shorter than the matrix', 'timing', (v) => { v.wallClockSeconds = 1; }],
+]) {
+	test(`hosted --gate checks ${label}`, (t) => {
+		const dir = createFullFixture();
+		t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+		if (file) {
+			const dest = path.join(dir, file + '.json');
+			if (change) {
+				const data = JSON.parse(fs.readFileSync(dest, 'utf8'));
+				change(data);
+				writeJSON(dest, data);
+			} else {
+				fs.unlinkSync(dest);
+			}
+		}
+		const summary = path.join(dir, 'step.md');
+		const script = fileURLToPath(new URL('./summarize-browser-complete.mjs', import.meta.url));
+		const result = spawnSync(process.execPath, [script, '--gate', dir], {
+			env: { ...process.env, GITHUB_STEP_SUMMARY: summary, BROWSER_COMPLETE_WALL_SECONDS: '1200' },
+			encoding: 'utf8',
+		});
+		assert.ifError(result.error);
+		assert.equal(result.status, file ? 1 : 0, result.stderr);
+		assert.match(result.stdout, file ? /\*\*FAIL\*\*/ : /\*\*PASS\*\*/);
+		assert.equal(fs.readFileSync(summary, 'utf8'), `${result.stdout}\n`);
+		assert.doesNotMatch(result.stdout + result.stderr, /private diagnostic/);
+		assertWorkflowPending(result.stdout);
+	});
+}

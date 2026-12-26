@@ -7,7 +7,7 @@ Every workflow runs on GitHub-hosted runners. `scripts/guards/check-workflow-log
 
 | Label | Used by |
 |---|---|
-| `ubuntu-24.04` | webmail, clients, rust-floor (x86_64 on push, LoongArch by request), meet-renderer-qualification |
+| `ubuntu-24.04` | webmail, browser-complete, clients, rust-floor (x86_64 on push, LoongArch by request), meet-renderer-qualification |
 | `ubuntu-24.04-arm` | rust-floor (ARM64 by request) |
 
 `webmail.yml` runs svelte-check and the Vitest coverage ratchet on `webmail/**` changes
@@ -16,6 +16,24 @@ Rust workspace tests/clippy, Electron typecheck/build/Vitest/patch-cadence, and 
 conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual). The server-rust lane's
 `guards` job runs the structural guards previously covered by the retired Xinchuang
 workflow (#142). Run individual guards locally.
+
+## Browser Complete
+
+GitHub [uses the same required check names for PRs and merge groups](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue#configuring-continuous-integration-ci-workflows-for-merge-queues).
+The [administrator decision](https://github.com/setjoin/setjoin/issues/707#issuecomment-8082802261)
+calls for both `aggregate` and `browser-complete` from GitHub Actions on `main`.
+
+| Event | Source of `browser-complete` | Evidence |
+|---|---|---|
+| `pull_request` | [PR pre-check](workflows/pr-precheck.yml) | Node 26 runs the browser evidence tests with synthetic inputs. |
+| `merge_group` | [Browser Complete E2E](workflows/browser-complete.yml) | All [six phases](../webmail/e2e/COVERAGE.md#canonical-phases) run on the queue SHA. |
+
+Both paths run without file filters. An older PR missing the new check needs
+a synchronize or reopen event. Verify both contexts and their GitHub Actions
+source in the active `main` ruleset and branch protection. On the queue SHA,
+check the event, job result and artifact for the same run and attempt.
+A PR pass alone cannot establish a six-phase result. Nightly and manual runs
+use a distinct job name and retain their own evidence.
 
 ## Client dependency checks
 
@@ -102,7 +120,7 @@ commits of a batch are not tested one by one: the batch tip's lane is their test
 Rollback and rollout: `server/DOX.md#parallel-full-lane-550`.
 A push to `main` only refreshes the cache (`build`; no tests, summary
 "cache refresh only, no tests"), and a nightly `schedule` (02:30 UTC) runs the full lane plus coverage as the backstop,
-skipping cleanly when main has no commit in the last 26 hours. It never runs on `pull_request`; PRs get only `.github/workflows/pr-precheck.yml`
+skipping cleanly when main has no commit in the last 26 hours. On `pull_request` the Rust checks come from `.github/workflows/pr-precheck.yml`
 (jobs `light` = `scripts/ci/quick-check.sh` and `integration` = the changed packages' integration tests selected by
 `scripts/ci/precheck-integration.py`, gated by a job also named `aggregate`). The rows above do not apply to either. Images come from `ghcr.io/setjoin` as pinned
 in `.github/ci/images.lock`. See `server/DOX.md#parallel-full-lane-550`.
@@ -116,12 +134,12 @@ passes fails the run until its line is removed; a name with no guard file is an 
 ## quick check (agent branches)
 
 `.github/workflows/quick-check.yml` is one `ubuntu-latest` job (pinned lane image, `scripts/ci/quick-check.sh`) on `workflow_dispatch` only (`packages`, `tests`; pull requests get the same script from `pr-precheck.yml`): `cargo clippy --all-targets` (errors fail, lints are warnings) + `cargo test --lib` for changed packages, cheap guards, rustfmt on added files.
-It stays one job so it never competes with the 19-job full lane for the 20-job concurrency limit; pull requests run only `pr-precheck` and the merge queue runs the full lane (per batch head when batching is on; waiting entries run none).
+It uses one hosted runner. The merge queue runs the full Rust lane on the batch head when batching is on.
 
 ## PR pre-check (`pr-precheck.yml`)
 
-On every pull-request update: `light` (as quick check above) and `integration` run side by side (peak two jobs per PR),
-then a ~10 s gate job `aggregate`, the ruleset's required check, is red unless both succeeded. `integration` ends at once
+On each PR update `light`, `integration` and the independent [browser tooling check](#browser-complete) run in parallel.
+The Rust gate `aggregate` requires both `light` and `integration` to succeed. `integration` ends at once
 when no `server/` file other than `*.md` changed. Otherwise `scripts/ci/precheck-integration.py plan` selects test targets
 (rule in its docstring, fixtures in `selftest`, which runs first in the job): every `tests/*.rs` target of each changed
 package and of its normal/build reverse dependents when there are at most 5 of them; for `setjoind` and

@@ -1,4 +1,4 @@
-# Office DOCX slice (#993 B01, #1024 B02 pagination)
+# Office DOCX library
 
 `crates/office-docx` (`setjoin-office-docx`) is the first pure, independently
 testable slice of the native Office engine direction in accepted ADR-043
@@ -9,11 +9,9 @@ compression primitives (`zip`, `flate2`, `roxmltree`); there is no
 authentication, database, migration, network, or filesystem authority beyond
 Save As to an explicit new path.
 
-The crate has two pure layers: the B01 DOCX package/body slice below, and the
-separate B02 deterministic fixed-font pagination layout engine
-[`pagination`](#b02-deterministic-cjklatin-pagination-engine-1024). B02 does
-not change B01's package edit/read-only contract and is not wired into any
-runtime surface.
+The B01 package editor and [B02 fixed-font pagination](#b02-deterministic-cjklatin-pagination-engine-1024)
+share parsing and layout primitives with the opt-in [B03 mixed body editor](#b03-tables-and-pictures-1069).
+The text-only B01 and B02 entry points retain their original contracts.
 
 ## Contract
 
@@ -274,6 +272,68 @@ and failed edits are atomic); calling `layout` after any edit reflows every
 section, page number, total-pages field and paragraph mapping. Geometry/
 configuration errors are structured `LayoutError` variants; malformed font
 metric text is `FontTableError`.
+
+## B03 tables and pictures (#1069)
+
+Use `flow::FlowDocument::open` and `save` for independent DOCX copies.
+Unmodified copies preserve the input bytes. Edits patch the original
+`word/document.xml` and validate the complete candidate before publishing it.
+Media, relationships and other ZIP parts pass through B01 raw copy. The
+package reader additionally admits internal raster pictures under
+`word/media/` with unique document relationship IDs and bound `r:embed`
+references. It never fetches or decodes images. Unsupported packages return
+an error before editing. For standalone parts, `from_xml` and `xml` leave
+relationship resolution and packaging to the caller.
+
+Block indices count body paragraphs and tables together. Re-read `blocks()`
+after each structural edit. `set_text` addresses individual text nodes,
+`set_cell_text` replaces the selected cell's paragraphs, and deleting an
+anchor paragraph requires moving its pictures first. Inserted rows supply
+one value per grid column with empty values inside existing vertical merges.
+Deleting a restart promotes its next continuation and carries the label.
+Horizontal and vertical merge commands combine simple cells and retain their
+paragraphs in source order. Splitting leaves collected content in the first
+cell. The parser checks complete rows against a fixed positive-width grid
+and requires matching column and span for every vertical continuation.
+
+`layout` takes a caller-supplied B02 `Section`, font metrics and configuration.
+It recomputes ordered page fragments in integer twips. The section's body
+excludes margin, header and footer reservations. Table columns use cumulative
+grid proportions across that width. Each row breaks on whole line bands.
+Minimum height padding can split at any twip. A fitting `cantSplit` row
+moves intact and an oversized one uses the same bounded fragmentation.
+Only a contiguous leading header group repeats, only on overflow and only
+when the copies leave room for the next line or kept row. Repeated rows
+and continuations reference source indices and never enter saved XML.
+
+Inline pictures occupy run width and line height. Floating pictures use
+signed EMU offsets from page, body margin, column or paragraph origins.
+Line-relative offsets use the paragraph origin. `set_anchor_offset`,
+`move_image`, `set_wrap` and `set_alt_text` address the unique `wp:docPr` ID.
+Source offsets and extents survive visual clamping and proportional fitting.
+Square and tight wrap choose one available side per line, honoring the
+requested side and clearance. Tight wrap projects the supplied polygon,
+falling back to a rectangle. Top-and-bottom wrap clears the full width.
+Unwrapped objects carry `behindDoc` and `relativeHeight` for painting.
+Following tables clear wrapping floats. Layering and drawing payloads
+remain separate from text reading order.
+
+Limits include 8 MiB document XML, 262,144 tree nodes, depth 64, 1 MiB
+body and cell text, 32,768 blocks, 16,384 total rows, 128 columns per
+table, 65,536 cells, 512 drawings and image relationships each, 128
+polygon points, 16,384 pages, 262,144 pagination work units and 8 MiB
+of materialized cell text including repeated headers. Exhaustion fails
+the operation. The subset requires a stable `w` binding, one explicit
+body, and offset-based pictures in body runs. Nested tables, drawings
+inside cells, aligned anchors, automatic column sizing, multi-section
+flow, native font shaping, full Word keep/widow behavior and mixed
+PDF rendering remain outside this model.
+
+`tests/flow_b03.rs` exercises the synthetic two-row insertion and anchor
+shift, raw ZIP part identity, reopen and subsequent edits, all four wrap
+modes, inline reading order, malformed input and resource ceilings.
+`src/proptest_test.rs` checks generated grid admission and layout after
+reopen. Native Word LTSC 2024 comparison remains pending isolated review.
 
 ## Dual-author review slice (B04 / #1025)
 

@@ -221,6 +221,28 @@ impl DecompressionBudget {
 
 /// Inspect a DOCX package and decide whether it is inside the supported slice.
 pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection, OpenError> {
+    inspect_parts(bytes, limits, None)
+}
+
+fn image_part(name: &str) -> bool {
+    name.strip_prefix("word/media/").is_some_and(|file| {
+        !file.contains('/')
+            && file.rsplit_once('.').is_some_and(|(stem, extension)| {
+                !stem.is_empty()
+                    && matches!(
+                        extension.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tif" | "tiff"
+                    )
+            })
+    })
+}
+
+/// Only the mixed-body editor opts in to internal raster image relationships.
+pub(crate) fn inspect_parts(
+    bytes: &[u8],
+    limits: &Limits,
+    images: Option<&mut BTreeSet<String>>,
+) -> Result<PackageInspection, OpenError> {
     if bytes.len() > limits.max_package_bytes {
         return Err(OpenError::PackageTooLarge {
             bytes: bytes.len(),
@@ -280,6 +302,9 @@ pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection
                 limit: limits.max_total_uncompressed_bytes as u64,
             });
         }
+        if images.is_some() && (name == "word/media/" || image_part(&name)) {
+            continue;
+        }
         if let Some(reason) = entry_read_only_reason(&name) {
             push_reason(&mut reasons, reason);
         }
@@ -311,6 +336,7 @@ pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection
             &names,
             PACKAGE_REL_TYPES,
             &mut reasons,
+            None,
         )?;
     }
 
@@ -321,6 +347,7 @@ pub(crate) fn inspect(bytes: &[u8], limits: &Limits) -> Result<PackageInspection
             &names,
             DOCUMENT_REL_TYPES,
             &mut reasons,
+            images,
         )?;
     }
 
@@ -413,8 +440,10 @@ fn inspect_relationships(
     entries: &BTreeSet<String>,
     allowed_types: &[&str],
     reasons: &mut Vec<ReadOnlyReason>,
+    mut images: Option<&mut BTreeSet<String>>,
 ) -> Result<(), OpenError> {
     let document = parse_xml(rels_part, text)?;
+    let mut ids = BTreeSet::new();
     let root = document.root_element();
     if root.tag_name().namespace() != Some(PACKAGE_RELS_NS)
         || root.tag_name().name() != "Relationships"
@@ -468,7 +497,16 @@ fn inspect_relationships(
             );
             continue;
         }
-        if !allowed_types.contains(&rel_type) {
+        let id = child.attribute("Id").unwrap_or_default();
+        if images.is_some() && (id.is_empty() || id.len() > 256 || !ids.insert(id)) {
+            return Err(OpenError::InvalidDocument(
+                "invalid or duplicate relationship Id".into(),
+            ));
+        }
+        let image = images.is_some()
+            && rel_type
+                == "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image";
+        if !image && !allowed_types.contains(&rel_type) {
             let lower = rel_type.to_ascii_lowercase();
             if lower.contains("vba") || lower.contains("activex") || lower.contains("macro") {
                 push_reason(
@@ -494,6 +532,16 @@ fn inspect_relationships(
             );
             continue;
         };
+        if image {
+            if let Some(set) = &mut images {
+                if !image_part(&resolved) || set.len() >= crate::flow::MAX_IMAGES {
+                    return Err(OpenError::InvalidDocument(
+                        "unsupported image relationship".into(),
+                    ));
+                }
+                set.insert(id.to_owned());
+            }
+        }
         if !entries.contains(&resolved) {
             push_reason(
                 reasons,

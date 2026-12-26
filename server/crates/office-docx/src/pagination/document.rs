@@ -316,6 +316,10 @@ fn apply_docx_paragraph_properties(paragraph: &mut LayoutParagraph, ppr_raw: &st
     else {
         return;
     };
+    apply_properties(paragraph, ppr);
+}
+
+pub(crate) fn apply_properties(paragraph: &mut LayoutParagraph, ppr: Node<'_, '_>) {
     for child in ppr.children().filter(Node::is_element) {
         if child.tag_name().namespace() != Some(WML_NS) {
             continue;
