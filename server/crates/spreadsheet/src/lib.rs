@@ -129,6 +129,7 @@ pub mod power_query;
 pub mod print_pdf;
 mod recalc;
 mod receipt;
+pub mod sparkline_data_plan;
 mod spill;
 pub mod spill_dependency_guard;
 mod styles;
