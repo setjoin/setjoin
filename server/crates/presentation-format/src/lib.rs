@@ -108,6 +108,7 @@ pub mod slide_diff;
 mod slideshow;
 mod spatial;
 mod spatial_render;
+pub mod theme_color_resolve;
 mod transition;
 mod transition_mask;
 mod transition_patterns;
