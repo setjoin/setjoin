@@ -123,7 +123,7 @@
 <section aria-labelledby="{id}-title">
 	<h2 id="{id}-title">{copy.title}</h2>
 	<div role="status" aria-atomic="true" id="{id}-status">
-		<span class="badge" class:locked={!allowed}>
+		<span class="clearance" class:locked={!allowed}>
 			<Icon name={allowed ? 'Unlock' : 'Lock'} size={16} aria-hidden="true" />
 			{allowed ? copy.allowed : copy.locked}
 		</span>
@@ -170,19 +170,28 @@
 	}
 	h2, figure, p, dl, dd { margin: 0; }
 	h2 { font-size: var(--text-lg); font-weight: var(--weight-semibold); }
-	[role='status'], .badge, figure {
+	[role='status'], .clearance, figure {
 		display: flex;
 		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--space-2);
 	}
-	.badge {
+	.clearance {
+		max-width: 100%;
+		height: auto;
 		gap: var(--space-1);
 		padding: var(--space-0-5) var(--space-2);
+		color: var(--text-primary);
 		background: var(--success-bg);
 		border: 1px solid var(--border-default);
 		border-radius: var(--radius-sm);
+		font-size: var(--text-sm);
 		font-weight: var(--weight-semibold);
+		line-height: var(--leading-normal);
+		text-transform: none;
+		letter-spacing: normal;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 	.locked { background: var(--warning-bg); }
 	p, figcaption { flex-basis: 100%; }
@@ -193,7 +202,7 @@
 		column-gap: var(--space-4);
 	}
 	figure svg {
-		width: min(100%, 10rem);
+		width: min(100%, calc(var(--space-16) * 2.5));
 		background: var(--surface-sunken);
 		color: var(--accent-fg-on-subtle);
 		border: 1px solid var(--border-strong);
@@ -236,7 +245,7 @@
 	}
 
 	@media (forced-colors: active) {
-		section, .badge, figure, figure svg { border-color: CanvasText; color: CanvasText; }
+		section, .clearance, figure, figure svg { border-color: CanvasText; color: CanvasText; }
 		section :global(button) { border-color: ButtonBorder; box-shadow: none; }
 		section :global(button[aria-disabled='true']) { border-color: GrayText; color: GrayText; }
 		section :global(button:focus-visible) {

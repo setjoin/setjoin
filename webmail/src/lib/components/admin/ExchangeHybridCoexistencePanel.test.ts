@@ -164,6 +164,55 @@ describe('Hybrid migration readiness', () => {
 	});
 });
 
+describe('Focus during live updates outside the dialog', () => {
+	it.each([
+		['Start wave 2', 2, { batches: null }],
+		['Start wave 2', 2, { onStartBatch: undefined }],
+		['Review MX cutover', 1, { batches: [] }],
+		['Review MX cutover', 1, { batches: [staff] }]
+	] as const)('moves focus to status when %s disappears (boundary %i, update %o)', async (name, mxFlipAfter, update) => {
+		const { rerender } = setup({ mxFlipAfter });
+		const action = button(name);
+		action.focus();
+		expect(action).toHaveFocus();
+		await rerender(update);
+		expect(action).not.toBeInTheDocument();
+		expect(screen.getByRole('status')).toHaveFocus();
+	});
+
+	it.each([
+		['Start wave 2', 2, { plan: { ...plan, mxFlipAfter: 2, mailFlow: 'degraded' } }],
+		['Start wave 2', 2, { plan }],
+		['Review MX cutover', 1, { plan: { ...plan, freeBusy: 'down' } }],
+		['Review MX cutover', 1, { plan: { ...plan, mxTarget: 'setjoin' } }],
+		['Review MX cutover', 1, { onMxCutover: undefined }]
+	] as const)('moves focus to status when %s becomes disabled (boundary %i, update %o)', async (name, mxFlipAfter, update) => {
+		const { rerender } = setup({ mxFlipAfter });
+		const action = button(name);
+		action.focus();
+		expect(action).toHaveFocus();
+		await rerender(update);
+		expect(action).toBeDisabled();
+		expect(screen.getByRole('status')).toHaveFocus();
+	});
+
+	it('leaves focus on an enabled action when its sibling disappears', async () => {
+		const { rerender } = setup();
+		review().focus();
+		await rerender({ batches: [pilot] });
+		expect(review()).toHaveFocus();
+	});
+
+	it('leaves focus in another panel when this panel loses its actions', async () => {
+		const { rerender } = setup();
+		const other = setup();
+		const opener = within(other.container).getByRole('button', { name: 'Review MX cutover' });
+		opener.focus();
+		await rerender({ batches: null });
+		expect(opener).toHaveFocus();
+	});
+});
+
 describe('Irreversible MX cutover', () => {
 	it('requires the exact reviewed domain and suppresses duplicate requests through a poll', async () => {
 		const { onMxCutover, rerender } = setup();

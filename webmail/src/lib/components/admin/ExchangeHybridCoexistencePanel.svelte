@@ -192,6 +192,15 @@
 	let review = $state.raw<typeof evidence>();
 	const open = $derived(review === evidence && gate === 'eligible');
 	let status: HTMLParagraphElement;
+	let actions = $state<HTMLDivElement>();
+
+	$effect.pre(() => {
+		// Start and review are mutually exclusive. Track eligibility even before focus enters.
+		const enabledAction = canStart ? 'start' : gate === 'eligible' ? 'review' : null;
+		const active = document.activeElement;
+		if (!open && active instanceof HTMLButtonElement && actions?.contains(active)
+			&& active.dataset.action !== enabledAction) status.focus();
+	});
 
 	$effect(() => {
 		if (review && !open) {
@@ -265,13 +274,13 @@
 	<p id="{uid}-status" role="status" tabindex="-1" bind:this={status}
 		class:problem={gate === 'failed' || gate === 'invalid' || gate === 'noPlan'}>{text[gate]}</p>
 	{#if typeof waves !== 'string'}
-		<div class="actions">
+		<div class="actions" bind:this={actions}>
 			{#if waves.next && onStartBatch}
-				<Button disabled={!canStart} aria-describedby="{uid}-status" onclick={start}>
+				<Button data-action="start" disabled={!canStart} aria-describedby="{uid}-status" onclick={start}>
 					{text.start.replace('{wave}', text.number.format(waves.next.wave))}
 				</Button>
 			{/if}
-			<Button variant="secondary" aria-haspopup="dialog" aria-describedby="{uid}-status"
+			<Button data-action="review" variant="secondary" aria-haspopup="dialog" aria-describedby="{uid}-status"
 				disabled={gate !== 'eligible'} onclick={(event) => {
 					event.currentTarget.focus();
 					review = evidence;

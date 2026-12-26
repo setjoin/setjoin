@@ -51,6 +51,18 @@ describe('Recording watermark policy', () => {
 		expect(screen.queryByRole('img')).toBeNull();
 	});
 
+	it('keeps both clearance states separate from the global badge styles', async () => {
+		const { rerender } = setup();
+		const allowed = screen.getByText('Download allowed');
+		expect(allowed).toHaveClass('clearance');
+		expect(allowed).not.toHaveClass('badge');
+		expect(allowed).not.toHaveClass('locked');
+		await rerender({ policy: null });
+		const locked = screen.getByText('Download locked');
+		expect(locked).toHaveClass('clearance', 'locked');
+		expect(locked).not.toHaveClass('badge');
+	});
+
 	it('starts locked without policy, admits an explicit grant and clears the preview on revocation', async () => {
 		const { rerender, button, status, onDownload } = setup(null);
 		expect(status).toHaveTextContent('Watermark policy unavailable');
@@ -178,15 +190,33 @@ describe('Recording watermark policy', () => {
 		expect(button).toHaveAccessibleName('下载录制文件');
 		expect(button).toHaveFocus();
 	});
+});
+
+describe('Recording watermark styles', () => {
+	const sheet = new CSSStyleSheet();
+	sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+	const media = (query: string) => Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+		rule instanceof CSSMediaRule && rule.conditionText === query)?.cssRules;
+	const style = (rules: CSSRuleList | undefined, selector: string) =>
+		Array.from(rules ?? []).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
+
+	it('wraps clearance text in sentence case with a distinct background for each state', () => {
+		const clearance = style(sheet.cssRules, '.clearance');
+		expect(clearance?.height).toBe('auto');
+		expect(clearance?.maxWidth).toBe('100%');
+		expect(clearance?.whiteSpace).toBe('normal');
+		expect(clearance?.overflowWrap).toBe('anywhere');
+		expect(clearance?.fontSize).toBe('var(--text-sm)');
+		expect(clearance?.lineHeight).toBe('var(--leading-normal)');
+		expect(clearance?.textTransform).toBe('none');
+		expect(clearance?.letterSpacing).toBe('normal');
+		expect(clearance?.color).toBe('var(--text-primary)');
+		expect(clearance?.background).toBe('var(--success-bg)');
+		expect(style(sheet.cssRules, '.locked')?.background).toBe('var(--warning-bg)');
+	});
 
 	it('keeps wrapping touch targets and visible focus in both color modes', () => {
-		const sheet = new CSSStyleSheet();
-		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
-		const media = (query: string) => Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
-			rule instanceof CSSMediaRule && rule.conditionText === query)?.cssRules;
-		const style = (rules: CSSRuleList | undefined, selector: string) =>
-			Array.from(rules ?? []).find((rule): rule is CSSStyleRule =>
-				rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
 		const button = 'section :global(button)';
 		const focus = 'section :global(button:focus-visible)';
 		expect(style(sheet.cssRules, button)?.height).toBe('auto');
