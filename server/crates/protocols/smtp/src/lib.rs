@@ -4,6 +4,7 @@ mod admission;
 mod delivery;
 mod envelope;
 pub mod dsn_generator;
+pub mod exchange_transport_policy;
 mod framing;
 pub mod inbound;
 pub mod mail_auth;

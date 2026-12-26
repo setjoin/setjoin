@@ -10,6 +10,7 @@ pub mod dynamic_dl_eval;
 mod filter;
 pub mod gal_filter;
 pub mod paged_cookie_guard;
+pub mod proxy_address_resolver;
 mod tls;
 mod wire;
 use futures_util::{SinkExt, StreamExt};

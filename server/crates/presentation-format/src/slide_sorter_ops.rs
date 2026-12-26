@@ -11,6 +11,8 @@ pub use crate::SectionSnapshot as Section;
 use crate::{PresentationSnapshot, SlideId, SlideSnapshot};
 
 const MAX_SLIDES: usize = 1_000;
+// Empty sections count too, so the slide limit alone cannot bound the partition.
+const MAX_SECTIONS: usize = 1_000;
 const MAX_SLIDE_ID: u32 = 2_147_483_647;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +22,7 @@ pub enum SorterError {
     MissingSlide(SlideId),
     InvalidPermutation,
     SlideLimit,
+    SectionLimit,
     SlideIdExhausted,
     InvalidPartition,
     DuplicateSectionId,
@@ -35,6 +38,7 @@ impl fmt::Display for SorterError {
             Self::MissingSlide(id) => write!(f, "missing slide {id}"),
             Self::InvalidPermutation => f.write_str("order must contain every slide exactly once"),
             Self::SlideLimit => write!(f, "presentation exceeds {MAX_SLIDES} slides"),
+            Self::SectionLimit => write!(f, "presentation exceeds {MAX_SECTIONS} sections"),
             Self::SlideIdExhausted => f.write_str("no higher slide ID available"),
             Self::InvalidPartition => f.write_str("sections must partition the slides in order"),
             Self::DuplicateSectionId => f.write_str("duplicate section ID"),
@@ -69,6 +73,9 @@ impl SlideSorter {
         if snapshot.slides.len() > MAX_SLIDES {
             return Err(SorterError::SlideLimit);
         }
+        if snapshot.sections.len() > MAX_SECTIONS {
+            return Err(SorterError::SectionLimit);
+        }
         let mut ids = BTreeSet::new();
         for slide in &snapshot.slides {
             if !(256..=MAX_SLIDE_ID).contains(&slide.id.get()) {
@@ -99,6 +106,9 @@ impl SlideSorter {
     /// Group an unsectioned deck or replace the grouping. An empty list clears
     /// grouping. Anonymous and empty sections are allowed.
     pub fn set_sections(&mut self, sections: Vec<Section>) -> Result<(), SorterError> {
+        if sections.len() > MAX_SECTIONS {
+            return Err(SorterError::SectionLimit);
+        }
         if !sections.is_empty()
             && sections
                 .iter()
@@ -249,6 +259,9 @@ impl SlideSorter {
         name: String,
         id: Option<String>,
     ) -> Result<(), SorterError> {
+        if self.sections.len() >= MAX_SECTIONS {
+            return Err(SorterError::SectionLimit);
+        }
         let next = index
             .checked_add(1)
             .ok_or(SorterError::InvalidSectionIndex)?;
@@ -366,6 +379,32 @@ mod tests {
         assert_eq!(
             deck.set_sections(sections),
             Err(SorterError::DuplicateSectionId)
+        );
+        assert_eq!(deck, original);
+    }
+
+    #[test]
+    fn empty_sections_count_toward_the_limit_on_load_replacement_and_split() {
+        let mut snapshot = standard_deck().snapshot();
+        let empty = Section {
+            name: String::new(),
+            id: None,
+            slide_ids: Vec::new(),
+        };
+        snapshot.sections.resize(MAX_SECTIONS, empty.clone());
+        let mut deck = SlideSorter::new(snapshot.clone()).unwrap();
+        assert_eq!(deck.sections().len(), MAX_SECTIONS);
+        let original = deck.clone();
+
+        snapshot.sections.push(empty);
+        assert_eq!(
+            deck.set_sections(snapshot.sections.clone()),
+            Err(SorterError::SectionLimit)
+        );
+        assert_eq!(SlideSorter::new(snapshot), Err(SorterError::SectionLimit));
+        assert_eq!(
+            deck.split_section(0, 1, String::new(), None),
+            Err(SorterError::SectionLimit)
         );
         assert_eq!(deck, original);
     }
