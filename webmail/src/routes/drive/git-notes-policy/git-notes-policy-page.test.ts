@@ -271,7 +271,7 @@ describe(path, () => {
 		expect(style('a', forced)?.borderColor).toMatch(/^ButtonBorder$/i);
 		expect(style('a:hover', forced)?.borderColor).toMatch(/^Highlight$/i);
 		expect(style('p[role="alert"]', forced)?.color).toMatch(/^CanvasText$/i);
-		for (const focus of ['h1:focus-visible', 'a:focus-visible']) {
+		for (const focus of ['h1:focus', 'a:focus-visible']) {
 			expect(style(focus, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
 			expect(style(focus, forced)?.outline).toMatch(/solid Highlight/i);
 			expect(style(focus, forced)?.boxShadow).toBe('none');

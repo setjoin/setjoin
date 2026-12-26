@@ -104,7 +104,7 @@
 	a:active { background: var(--surface-active); }
 
 	@media (forced-colors: none) {
-		h1:focus-visible, a:focus-visible {
+		h1:focus, a:focus-visible {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -114,7 +114,7 @@
 		h1, p[role="alert"] { color: CanvasText; }
 		a { border-color: ButtonBorder; box-shadow: none; }
 		a:hover { border-color: Highlight; }
-		h1:focus-visible, a:focus-visible {
+		h1:focus, a:focus-visible {
 			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
