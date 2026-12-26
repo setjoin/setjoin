@@ -43,7 +43,7 @@ fn name_key(name: &str) -> Result<String> {
     if name.chars().nth(255).is_some() {
         return Err(Error::LimitExceeded("defined name length".into()));
     }
-    validate_defined_name(name)?;
+    validate_defined_name(name).map_err(|_| Error::Invalid("invalid defined name".into()))?;
     let key = name.to_lowercase();
     // Either coordinate can be omitted in R1C1 notation (RC, R2C, RC3).
     let rc = key
@@ -87,7 +87,7 @@ pub fn validate_named_ranges(
         if sheet.chars().nth(31).is_some() {
             return Err(Error::LimitExceeded("worksheet name length".into()));
         }
-        validate_sheet_name(sheet)?;
+        validate_sheet_name(sheet).map_err(|_| Error::Invalid("invalid worksheet name".into()))?;
         if sheet_ids.insert(sheet.to_lowercase(), id).is_some() {
             return Err(Error::Conflict("duplicate worksheet".into()));
         }
@@ -400,6 +400,22 @@ mod tests {
 
     fn check(formula: &str) -> Result<()> {
         validate_named_ranges(&["Data", "Other"], &[binding("Total", formula, None)])
+    }
+
+    #[test]
+    fn validation_errors_redact_names_and_formula_tokens() {
+        for (result, expected) in [
+            (validate_name("secret-name"), "invalid defined name"),
+            (check("=Data!123_secret"), "invalid defined name"),
+            (
+                validate_named_ranges(&["secret/sheet"], &[]),
+                "invalid worksheet name",
+            ),
+        ] {
+            let error = result.unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+            assert_eq!(error, Error::Invalid(expected.into()));
+        }
     }
 
     #[test]
