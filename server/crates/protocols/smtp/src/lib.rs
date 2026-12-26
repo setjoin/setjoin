@@ -3,6 +3,7 @@
 mod admission;
 pub mod arc_sealing_policy;
 pub mod auth_rate_guard;
+pub mod bdat_chunk_limit_guard;
 pub mod bdat_chunking_guard;
 pub mod bounce_suppression_ledger;
 pub mod chunking_pipeline_guard;
