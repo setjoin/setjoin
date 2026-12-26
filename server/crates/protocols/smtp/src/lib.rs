@@ -28,6 +28,7 @@ mod message;
 pub mod mta_sts_policy_guard;
 mod oauth;
 pub mod outbound;
+pub mod pipelining_sync_guard;
 pub mod queue_fairness_plan;
 pub mod rcpt_limit_window_guard;
 pub mod receive_connector;
