@@ -17,6 +17,7 @@ pub mod eas_wbxml_vectors;
 pub mod ews_availability;
 pub mod ews_conversation;
 pub mod ews_create_item;
+pub mod ews_delegate_ops;
 pub mod ews_dispatch;
 pub mod ews_impersonation_guard;
 pub mod ews_oof_settings;
