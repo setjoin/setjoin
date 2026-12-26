@@ -33,6 +33,7 @@ pub mod proxy_address_resolver;
 pub mod range_retrieval_guard;
 pub mod referral_ssrf_guard;
 pub mod sasl_ssf_floor_guard;
+pub mod schema_attr_acl_guard;
 pub mod schema_attr_validator;
 pub mod schema_query_cap_guard;
 pub mod search_base_scope_guard;
