@@ -2133,10 +2133,14 @@ The [pure Stage 0 model](src/lib/rules/triageNoiseCleanup.ts) and
 [synthetic tests](src/lib/rules/triageNoiseCleanup.test.ts) are **default OFF**.
 Three distinct messages sharing a list or sender and the same manual action
 and target in 14 days trigger checks in List-ID, address, then domain order.
-Each triage proposal needs its own zero-HURT 90-day replay.
+Triage and cleanup each require a complete, read-only 90-day replay for the
+exact subject and action (archive for cleanup) at the current snapshot.
+It must show at least one match and zero HURT. Conflicting reports veto
+the proposal. Confirmation rechecks the current evidence.
 Cleanup considers lists and unlisted bulk senders with at least five messages
 in 30 days. Any open, read, reply, Safe Sender, personal contact or VIP vetoes
-the group.
+the group. A sender domain opt-out also vetoes any address or list group
+containing mail from that domain in the same mailbox.
 
 Confirmation returns an intent only. Cleanup offers reversible auto-archive
 first, bundling, eligible RFC 8058 unsubscribe, dismissal and opt-out. Nothing

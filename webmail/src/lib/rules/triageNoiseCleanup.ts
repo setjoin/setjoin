@@ -31,6 +31,9 @@ export interface ReplayEvidence {
 	readonly action: OrganizeAction;
 	readonly asOfMs: number;
 	readonly windowDays: number;
+	readonly readOnly: boolean;
+	readonly complete: boolean;
+	readonly matchCount: number;
 	readonly hurtCount: number;
 }
 
@@ -122,14 +125,20 @@ function ruleKey(subject: SuggestionSubject, action: OrganizeAction): string {
 	return JSON.stringify([subjectKey(subject), action.kind, target]);
 }
 
-function safeReplays(input: TriageNoiseInput): ReadonlyMap<string, boolean> {
-	const safe = new Map<string, boolean>();
+// A positive match count identifies a clear replay. A veto survives later reports.
+type ReplayIndex = ReadonlyMap<string, number | false>;
+
+function safeReplays(input: TriageNoiseInput): ReplayIndex {
+	const safe = new Map<string, number | false>();
 	for (const replay of input.replays) {
 		if (replay.subject.mailboxId !== input.mailboxId || replay.asOfMs !== input.nowMs ||
 			replay.windowDays !== 90) continue;
 		const key = ruleKey(replay.subject, replay.action);
-		// Conflicting reports for the same snapshot fail closed in either order.
-		safe.set(key, safe.get(key) !== false && replay.hurtCount === 0);
+		const previous = safe.get(key);
+		const clear = replay.readOnly === true && replay.complete === true &&
+			Number.isSafeInteger(replay.matchCount) && replay.matchCount > 0 && replay.hurtCount === 0 &&
+			(previous === undefined || previous === replay.matchCount);
+		safe.set(key, clear ? replay.matchCount : false);
 	}
 	return safe;
 }
@@ -141,7 +150,7 @@ interface Candidate {
 	readonly domains: Set<string | undefined>;
 }
 
-function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>): HygieneSuggestion[] {
+function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: ReplayIndex): HygieneSuggestion[] {
 	const groups = new Map<string, Candidate>();
 	const blocked = new Set<string>();
 	// Build all three indexes, but a domain alone cannot trigger a probe.
@@ -164,7 +173,6 @@ function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>): Hygie
 		}
 	}
 
-	const safe = safeReplays(input);
 	const results: HygieneSuggestion[] = [];
 	const eligibleDomains = new Set<string>();
 	for (const field of PROBE_ORDER) {
@@ -188,7 +196,7 @@ function triage(input: TriageNoiseInput, suppressed: ReadonlySet<string>): Hygie
 	return results;
 }
 
-function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>): HygieneSuggestion[] {
+function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>, safe: ReplayIndex): HygieneSuggestion[] {
 	type Group = { readonly subject: SuggestionSubject; readonly rows: NoiseMessage[] };
 	const groups = new Map<string, Group>();
 	for (const message of input.messages) {
@@ -205,7 +213,11 @@ function cleanup(input: TriageNoiseInput, suppressed: ReadonlySet<string>): Hygi
 	}
 	const results: HygieneSuggestion[] = [];
 	for (const [id, { subject, rows }] of groups) {
-		if (suppressed.has(id)) continue;
+		if (suppressed.has(id) || !safe.get(ruleKey(subject, { kind: 'archive' }))) continue;
+		if (rows.some(row => {
+			const domain = subjectFor(row, 'sender_domain');
+			return domain && suppressed.has(subjectKey(domain));
+		})) continue;
 		// Never widen a list to an address or hide personal mail from a mixed sender.
 		if (subject.field === 'from_addr' && rows.some(row => row.bulk !== true || row.listId !== null)) continue;
 		// Inspect every observation, even duplicates, before counting unique messages.
@@ -225,7 +237,8 @@ export function suggestTriageNoiseCleanup(input: TriageNoiseInput): readonly Hyg
 	if (input.enabled !== true || !validId(input.mailboxId) ||
 		!Number.isSafeInteger(input.nowMs) || input.nowMs < 0) return Object.freeze([]);
 	const suppressed = new Set(input.suppressed?.map(subjectKey));
-	const suggestions = [...triage(input, suppressed), ...cleanup(input, suppressed)];
+	const safe = safeReplays(input);
+	const suggestions = [...triage(input, suppressed, safe), ...cleanup(input, suppressed, safe)];
 	return Object.freeze(suggestions.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 }
 
