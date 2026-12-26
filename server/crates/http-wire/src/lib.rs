@@ -9,6 +9,7 @@ pub mod eas_meeting_response;
 pub mod eas_policy;
 pub mod eas_provision;
 pub mod eas_search;
+pub mod eas_session_engine;
 pub mod eas_sync;
 pub mod ews_availability;
 pub mod ews_conversation;
