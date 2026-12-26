@@ -3,6 +3,7 @@
 mod ldap;
 mod ldap_paged_signer;
 pub mod routes;
+mod srs_hmac_signer;
 pub mod workers;
 
 use std::sync::Arc;
