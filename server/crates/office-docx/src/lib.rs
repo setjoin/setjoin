@@ -146,6 +146,7 @@ pub mod comment_anchor_guard;
 pub mod comment_threads;
 pub mod complex_objects;
 pub mod content_control_guard;
+pub mod drawing_rel_guard;
 mod error;
 pub mod exchange;
 pub mod export_pdf;
