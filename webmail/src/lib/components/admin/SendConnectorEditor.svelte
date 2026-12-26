@@ -15,6 +15,17 @@
 		return { ...value, addressSpaces: [...value.addressSpaces] };
 	}
 
+	function sameConnector(a: SendConnector, b: SendConnector): boolean {
+		return a.name === b.name &&
+			a.enabled === b.enabled &&
+			a.routingMode === b.routingMode &&
+			(a.routingMode !== 'smart_host' || a.smartHost === b.smartHost) &&
+			a.tlsMode === b.tlsMode &&
+			a.maxMessageSizeMiB === b.maxMessageSizeMiB &&
+			a.addressSpaces.length === b.addressSpaces.length &&
+			a.addressSpaces.every((space, index) => space === b.addressSpaces[index]);
+	}
+
 	function validDomain(value: string): boolean {
 		const labels = value.split('.');
 		return value.length <= 253 && labels.length >= 2 && /[a-z]/i.test(labels[labels.length - 1])
@@ -59,22 +70,12 @@
 	let saved = $state.raw(untrack(() => copy(connector)));
 	let draft = $state(untrack(() => copy(saved)));
 	let pendingSpace = $state('');
-	let saving = $state(false);
+	let saving = $state.raw<SendConnector>();
 	let notice = $state('');
 	let problem = $state<{ field: string; message: string }>();
 	let form: HTMLFormElement | undefined;
-	let locked = $derived(readOnly || saving);
-	let dirty = $derived(
-		pendingSpace !== '' ||
-		draft.name !== saved.name ||
-		draft.enabled !== saved.enabled ||
-		draft.routingMode !== saved.routingMode ||
-		(draft.routingMode === 'smart_host' && draft.smartHost !== saved.smartHost) ||
-		draft.tlsMode !== saved.tlsMode ||
-		draft.maxMessageSizeMiB !== saved.maxMessageSizeMiB ||
-		draft.addressSpaces.length !== saved.addressSpaces.length ||
-		draft.addressSpaces.some((space, index) => space !== saved.addressSpaces[index])
-	);
+	let locked = $derived(readOnly || !!saving);
+	let dirty = $derived(pendingSpace.trim() !== '' || !sameConnector(draft, saved));
 
 	function clearFeedback() {
 		problem = undefined;
@@ -89,8 +90,10 @@
 
 	$effect(() => {
 		const incoming = copy(connector);
+		// A controlled parent can echo the submitted value before or after onsave resolves.
+		if (untrack(() => sameConnector(incoming, saving ?? saved))) return;
 		saved = incoming;
-		saving = false;
+		saving = undefined;
 		reset(incoming);
 	});
 
@@ -184,22 +187,22 @@
 		}
 
 		// A parent can switch connectors while a save is in flight.
-		const previous = saved;
-		saving = true;
+		saving = value;
 		try {
 			await onsave(copy(value));
-			if (saved !== previous) return;
+			if (saving !== value) return;
 			saved = value;
 			reset(value);
 			notice = 'Connector saved.';
 		} catch {
-			if (saved !== previous) return;
+			if (saving !== value) return;
 			problem = { field: '', message: 'Could not save the connector. Try again.' };
 		} finally {
-			if (saved === previous || saved === value) saving = false;
+			if (saving === value) saving = undefined;
 		}
+		const current = saved;
 		await tick();
-		if (!readOnly) focusField('name');
+		if (!readOnly && saved === current) focusField('name');
 	}
 </script>
 
@@ -308,8 +311,8 @@
 			{/if}
 		</p>
 		{#if dirty && !readOnly}
-			<button class="btn btn--secondary" type="button" disabled={saving} onclick={cancel}>Cancel</button>
-			<button class="btn btn--primary" type="submit" disabled={saving}>Save changes</button>
+			<button class="btn btn--secondary" type="button" disabled={locked} onclick={cancel}>Cancel</button>
+			<button class="btn btn--primary" type="submit" disabled={locked}>Save changes</button>
 		{/if}
 	</footer>
 </form>
