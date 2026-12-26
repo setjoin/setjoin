@@ -107,6 +107,16 @@ describe('T34 and T35 • settings lists and draft ownership', () => {
 		expect(simulateChange(current, { operation: 'save', id: 't1' }).result).toBe('blocked');
 	});
 
+	it('trims both template names for collisions but allows editing the same row', () => {
+		const stored = { ...template, name: ' Thanks ' };
+		const draft = { ...template, name: 'Thanks\t' };
+		const request = { operation: 'save', id: draft.id } as const;
+		const receipt = { ...request, kind: draft.kind, ok: true };
+		const current = editor({ ...stored, id: 't2' }, draft);
+		expect(simulateChange(current, request, receipt)).toMatchObject({ result: 'blocked', editor: current });
+		expect(simulateChange(editor(stored, draft), request, receipt).result).toBe('success');
+	});
+
 	it('shows named icons and ordered targets, with position and purpose on remove', () => {
 		const summary = stepSummary(step);
 		expect(stepIcons.every(choice => choice.icon && choice.name)).toBe(true);
@@ -303,6 +313,22 @@ describe('T65 • inert welcome mail', () => {
 			});
 		});
 	}
+
+	it('reports non-finite measurements and non-positive control dimensions as clipped', () => {
+		const test = { label: 'Test', left: 0, top: 10, width: 100, height: 40, textWidth: 0, reachable: true };
+		const observation = {
+			width: 320, dirty: true, bodyBottom: 0, caretBottom: 0, test,
+			save: { ...test, label: 'Save', top: 60 },
+			discard: { ...test, label: 'Discard', top: 110 }
+		} as const;
+		for (const field of ['left', 'top', 'width', 'height', 'textWidth'] as const) {
+			const values = [NaN, Infinity, -Infinity];
+			if (field === 'width' || field === 'height') values.push(0, -1);
+			for (const value of values) {
+				expect(welcomeLayout({ ...observation, test: { ...test, [field]: value } }).clipped).toEqual(['Test']);
+			}
+		}
+	});
 
 	for (const width of [320, 390, 768] as const) {
 		for (const dirty of [false, true]) {
