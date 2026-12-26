@@ -192,12 +192,12 @@ impl Identity<'_> {
     }
 }
 
-// Reject Git delimiters, line separators and bidirectional display controls
+// Reject Git delimiters, line separators and invisible or bidi controls
 // in addition to the C0/C1 controls (including CR, LF and NUL).
 fn unsafe_header_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '<' | '>' | '\u{061c}' | '\u{200e}' | '\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c, '<' | '>' | '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 #[cfg(test)]
@@ -339,8 +339,11 @@ mod tests {
     fn reject_header_injection_in_every_identity_field() {
         for ch in [
             '\r', '\n', '\0', '\t', '\u{1b}', '\u{7f}', '\u{85}', '\u{2028}', '\u{202e}',
-            '\u{2066}', '<', '>',
-        ] {
+            '\u{200b}', '\u{2066}', '\u{feff}', '<', '>',
+        ]
+        .into_iter()
+        .chain('\u{2060}'..='\u{2065}')
+        {
             let name = format!("A{ch}B");
             let email = format!("a{ch}b@example.invalid");
             for bad in [

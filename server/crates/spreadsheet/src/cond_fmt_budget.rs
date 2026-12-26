@@ -21,7 +21,7 @@ pub struct CondFmtLimits {
     /// Unicode characters per operand, excluding one optional leading '='.
     pub max_formula_chars: usize,
     /// Sum of operand lengths times their rule's expanded area. Both
-    /// operands of a between comparison count, as do text predicates.
+    /// operands of a between comparison count. Text costs at least one unit per cell.
     pub max_predicate_work: usize,
 }
 
@@ -47,6 +47,9 @@ impl CondFmtLimits {
         sheet: usize,
         extra: &'a [RangeRule],
     ) -> Result<Evaluator<'a>> {
+        if workbook.sheet(sheet).is_none() {
+            return Err(Error::Conflict(format!("unknown sheet index {sheet}")));
+        }
         let hard = Self::default();
         let stored = workbook.conditional_formats(sheet);
         let count = stored.len().checked_add(extra.len());
@@ -85,7 +88,7 @@ impl CondFmtLimits {
                         return Err(Error::LimitExceeded("conditional formatting text".into()));
                     }
                     crate::value::validate_text(text)?;
-                    charge_work(text.chars().count(), area, &mut work)?;
+                    charge_work(text.chars().count().max(1), area, &mut work)?;
                 }
             }
             rule.validate()?;
@@ -200,6 +203,41 @@ mod tests {
             },
             style: CfStyle::default(),
         })
+    }
+
+    #[test]
+    fn unknown_sheet_precedes_extra_rule_limits() -> Result<()> {
+        let limits = CondFmtLimits {
+            max_rules: 0,
+            ..Default::default()
+        };
+        let book = Workbook::new();
+        assert!(matches!(
+            limits.evaluator(&book, usize::MAX, &[scale(0.0, 1.0)?]),
+            Err(Error::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_text_predicate_costs_one_unit_per_cell() -> Result<()> {
+        let mut book = Workbook::new();
+        let mut rule = expression("1", 1)?;
+        rule.kind = CfRuleKind::ContainsText {
+            text: String::new(),
+        };
+        book.add_conditional_format(0, rule)?;
+        let mut limits = CondFmtLimits {
+            max_predicate_work: 4,
+            ..Default::default()
+        };
+        limits.evaluator(&book, 0, &[])?;
+        limits.max_predicate_work = 3;
+        assert!(matches!(
+            limits.evaluator(&book, 0, &[]),
+            Err(Error::LimitExceeded(_))
+        ));
+        Ok(())
     }
 
     #[test]
