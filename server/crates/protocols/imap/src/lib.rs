@@ -15,6 +15,7 @@ mod folders;
 mod hooks;
 mod idle;
 pub mod idle_notify;
+pub mod idle_rate_guard;
 pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;
