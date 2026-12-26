@@ -58,7 +58,11 @@ describe('H08 synthetic file batch freeze', () => {
 		]) {
 			const blocked = freezeFileBatch({ ...plan, ...change }, proof);
 			expect(blocked).toMatchObject({ phase: 'blocked', authority: 'source', writer: 'source' });
+			expect(fileBatchWriteVerdict(blocked, sourceWrite)).toBe('reject');
+			expect(fileBatchWriteVerdict(blocked, targetWrite)).toBe('reject');
 			expect(cutoverFileBatch(blocked, review)).toBe(blocked);
+			expect(cancelFileBatch(blocked)).toBe(blocked);
+			expect(rollbackFileBatch(blocked, fenced)).toBe(blocked);
 		}
 	});
 
@@ -98,6 +102,10 @@ describe('H08 synthetic file batch freeze', () => {
 		expect(state.authority).toBe('source');
 		expect(fileBatchWriteVerdict(state, sourceWrite)).toBe('reject');
 		expect(fileBatchWriteVerdict(state, targetWrite)).toBe('reject');
+		expect(rollbackFileBatch(state, fenced)).toBe(state);
+		expect(cancelFileBatch(state)).toEqual({
+			phase: 'cancelled', scope: state.scope, authority: 'source', writer: 'source',
+		});
 	});
 
 	it('pauses for old clients, offline replay and browser writes even with matching files', () => {
