@@ -12,6 +12,7 @@ pub mod mail_auth;
 pub mod mailflow_diagnostic;
 pub mod mailflow_probe;
 mod message;
+pub mod mta_sts_policy_guard;
 mod oauth;
 pub mod outbound;
 pub mod receive_connector;
