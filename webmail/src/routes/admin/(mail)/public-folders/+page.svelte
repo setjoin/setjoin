@@ -63,8 +63,8 @@
 
 <div lang={$locale}>
 	<h1 class="sr-only">{copy.title}</h1>
-	<p role="status">{checking ? copy.checking : visible ? copy.preview : ''}</p>
-	<p role="alert">{!checking && !visible ? copy.denied : ''}</p>
+	<p role="status" aria-atomic="true">{checking ? copy.checking : visible ? copy.preview : ''}</p>
+	<p role="alert" aria-atomic="true">{!checking && !visible ? copy.denied : ''}</p>
 	{#if checking}
 		<div aria-hidden="true">
 			<ListSkeleton variant="table" rows={2} label={copy.checking} />

@@ -27,24 +27,22 @@
 	const allowed = $derived($sessionResolved && !!$user && $user.accountType !== 'guest'
 		&& !$isGuestSession && $effectiveCaps.enabledApps.includes('mail'));
 	const owner = $derived(allowed
-		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision } : null);
-	let revoked = $state(false);
-	const showPanel = $derived(!!owner && !revoked);
+		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
+		: null);
+	let endedLogin = $state.raw<AbortSignal>();
+	const showPanel = $derived(!!owner && !owner.login.aborted && owner.login !== endedLogin);
 
 	// Logout can precede discovery. Stop listening when this owner is replaced.
 	$effect.pre(() => {
-		if (!owner) return;
-		const login = mailLoginSignal();
-		revoked = login.aborted;
-		if (!login.aborted) {
-			login.addEventListener('abort', () => { revoked = true; }, { once: true, signal: getAbortSignal() });
-		}
+		const login = owner?.login;
+		if (!login || login.aborted) return;
+		login.addEventListener('abort', () => { endedLogin = login; }, { once: true, signal: getAbortSignal() });
 	});
 </script>
 
 <div class="impersonation-policy">
 	<h1 class="sr-only">{text.title}</h1>
-	<p role="status" aria-atomic="true" aria-busy={!$sessionResolved}>
+	<p role="status" aria-atomic="true">
 		{#if !$sessionResolved}{t('common.loading')}{/if}
 	</p>
 	<p role="alert" aria-atomic="true">{#if $sessionResolved && !showPanel}{text.denied}{/if}</p>
