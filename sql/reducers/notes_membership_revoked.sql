@@ -39,7 +39,7 @@ BEGIN
     v_reason := CASE WHEN OLD.can_download_attachments AND NOT NEW.can_download_attachments
                 THEN 'notes_attachment_revoked' ELSE 'notes_role_changed' END;
   END IF;
-  PERFORM public.emit_scope_revoked(OLD, v_acl, v_reason);
+  PERFORM public.notes_emit_scope_revoked(OLD, v_acl, v_reason);
   RETURN NULL;
 END;
 $$;

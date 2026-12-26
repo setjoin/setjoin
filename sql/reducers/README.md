@@ -86,7 +86,7 @@ internal helpers inaccessible to the app role.
 
 | Entry points | Inputs and authority | Effects |
 |---|---|---|
-| `notes_shared_notebook_create`, `notes_members_list`, `notes_member_set`, `notes_member_revoke` | Owner, notebook, visible member, role, download decision, expected ACL | Shared standard notebooks only. Writes record receipts and audit. The membership trigger is the sole revocation emitter. |
+| `notes_shared_notebook_create`, `notes_members_list`, `notes_member_set`, `notes_member_revoke` | Owner, notebook, visible member, role, download decision, expected ACL | Shared standard notebooks only. Writes record receipts and audit. Only `notes_membership_revoked` calls the worker-only `notes_emit_scope_revoked` to journal a change and enqueue its notification. |
 | `notes_page_save`, `notes_authorized_replay` | Owner or authorized editor, live target and closed operation selectors | Private `notes_receipt_replay` checks physical rows and current grant. Saved content and conflicts notify owner and actor. |
 | `notes_page_create_attached`, `notes_attachment_add`, `notes_attachment_remove`, `notes_page_share_copy` | Section or page, verified uploads or selected locked IDs, revisions and explicit copy confirmation | Private `notes_publish` and `notes_lock_blobs` commit page, references, version, audit, receipt and notifications together. |
 | `notes_attachments_list`, `notes_attachment_resolve` | Actor, page, independent file permission and current generation for a download | Safe list or internal descriptor. Only the final `notes_attachment_download` check audits authorization. |

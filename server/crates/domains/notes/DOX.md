@@ -98,7 +98,7 @@ the original operations and later additions.
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
 - PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
-  assertions), `sql/tests/rls_notes.pg` (54 assertions, live RLS denial/allow
+  assertions), `sql/tests/rls_notes.pg` (59 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).
 - Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):

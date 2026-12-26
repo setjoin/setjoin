@@ -168,6 +168,9 @@ impl Transfers {
         response
             .headers_mut()
             .insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+        // Dropping the registration cancels the token. Keep it alive until
+        // we distinguish revocation from a range preparation failure.
+        let guard = Arc::new(guard);
         match setjoin_blobs::content::serve_live_ranges(
             req,
             response,
@@ -175,12 +178,13 @@ impl Transfers {
             &descriptor.sha256,
             descriptor.size,
             token.clone(),
-            (guard, session),
+            (Arc::clone(&guard), session),
         )
         .await
         {
-            Ok(response) if !token.is_cancelled() => response,
-            _ => unavailable(),
+            _ if token.is_cancelled() => ctx.error(NotesError::NotFound),
+            Ok(response) => response,
+            Err(_) => unavailable(),
         }
     }
 

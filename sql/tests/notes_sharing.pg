@@ -103,7 +103,7 @@ SELECT ok(notes_page_get(:ub,:'pg') IS NULL AND notes_search(:ub,'Needle')->'ite
   'page and snippet disappear together');
 SELECT set_config('app.current_user_id', :ua::text, true), set_config('app.current_mailbox_id', :ma::text, true);
 SELECT notes_member_set(:ua,:'nb',:ub,'editor',true,3,gen_random_uuid(),repeat('e',64))->>'memberScopeId' AS sc2 \gset
-SELECT isnt(:'sc2',:'sc','reinvitation receives new scope');
+SELECT isnt(:'sc2'::bigint,:'sc'::bigint,'reinvitation receives new scope');
 SELECT set_config('app.current_user_id', :ub::text, true), set_config('app.current_mailbox_id', :mb::text, true);
 SELECT throws_ok(:'save_sql','BZ339',NULL,'old operation cannot be reinserted');
 SELECT throws_ok(format('SELECT notes_attachment_resolve(%s,%L,%L,%L)',:ub,:'pg',:'att',:'generation'),

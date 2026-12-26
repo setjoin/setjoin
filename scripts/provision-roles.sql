@@ -729,7 +729,7 @@ BEGIN
         'public.notes_account_active_internal(bigint)',
         'public.notes_receipt_replay(bigint,uuid,text,text)',
         'public.notes_notify_edit(bigint,bigint,text)',
-        'public.emit_scope_revoked(public.notes_notebook_members,bigint,text)',
+        'public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text)',
         'public.notes_membership_revoked()',
         'public.notes_sync_snapshot(bigint)',
         'public.notes_lock_blobs(bigint,jsonb,boolean)',

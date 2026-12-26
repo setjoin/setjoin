@@ -1873,7 +1873,8 @@ impl SyncWakeupHub {
             self.send_control_for_conn(
                 conn_id,
                 ControlMessage::ScopeRevoked(ScopeRevokedWire {
-                    scope_kind: key.kind,
+                    scope_kind: key.kind.into(),
+                    acl_version: None,
                     scope_id: key.id.to_string(),
                     subtree_anchor_id: None,
                     reason: (!reason.is_empty()).then_some(reason.clone()),

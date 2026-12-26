@@ -1166,7 +1166,7 @@ END;
 $$;
 
 -- Source: sql/reducers/notes_emit_scope_revoked.sql
-CREATE OR REPLACE FUNCTION public.emit_scope_revoked(
+CREATE OR REPLACE FUNCTION public.notes_emit_scope_revoked(
   p_member public.notes_notebook_members, p_acl_version bigint, p_reason text
 )
 RETURNS bigint
@@ -1236,7 +1236,7 @@ BEGIN
     v_reason := CASE WHEN OLD.can_download_attachments AND NOT NEW.can_download_attachments
                 THEN 'notes_attachment_revoked' ELSE 'notes_role_changed' END;
   END IF;
-  PERFORM public.emit_scope_revoked(OLD, v_acl, v_reason);
+  PERFORM public.notes_emit_scope_revoked(OLD, v_acl, v_reason);
   RETURN NULL;
 END;
 $$;
@@ -5450,6 +5450,14 @@ BEGIN
            AND length(him.raw_ref) = 64
            AND him.raw_ref ~ '^[0-9a-f]{64}$'
     ) OR EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) OR EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence'
+           AND ar.payload->>'p_raw_ref' = p_sha256
+    ) OR EXISTS (
         SELECT 1 FROM public.ediscovery_searches es
          WHERE es.export_ref IS NOT NULL
            AND es.export_ref = p_sha256
@@ -5502,6 +5510,14 @@ AS $$
         UNION
         SELECT him.raw_ref FROM public.held_inbound_messages him
          WHERE length(him.raw_ref) = 64 AND him.raw_ref ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT sa.payload->>'prepared_raw_ref' FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing')
+           AND sa.payload->>'prepared_raw_ref' ~ '^[0-9a-f]{64}$'
+        UNION
+        SELECT ar.payload->>'p_raw_ref' FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence'
+           AND ar.payload->>'p_raw_ref' ~ '^[0-9a-f]{64}$'
         UNION
         SELECT es.export_ref FROM public.ediscovery_searches es
          WHERE es.export_ref IS NOT NULL
@@ -5590,6 +5606,18 @@ BEGIN
         v_sources := array_append(v_sources, 'held_inbound_messages.raw_ref');
     END IF;
     IF EXISTS (
+        SELECT 1 FROM public.scheduled_actions sa
+         WHERE sa.action_kind='send' AND sa.status IN ('pending','enqueued','processing') AND sa.payload->>'prepared_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'scheduled_actions.payload');
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM public.approval_requests ar
+         WHERE ar.consumer_type='mail.external_send' AND ar.status IN ('pending','approved') AND ar.payload ? 'evidence' AND ar.payload->>'p_raw_ref' = p_sha256
+    ) THEN
+        v_sources := array_append(v_sources, 'approval_requests.payload');
+    END IF;
+    IF EXISTS (
         SELECT 1 FROM public.ediscovery_searches es
          WHERE es.export_ref IS NOT NULL
            AND es.export_ref = p_sha256
@@ -5621,7 +5649,7 @@ BEGIN
     ALTER FUNCTION public.notes_receipt_replay(bigint,uuid,text,text) OWNER TO setjoin_worker;
     ALTER FUNCTION public.notes_authorized_replay(bigint,uuid,text,text,jsonb) OWNER TO setjoin_worker;
     ALTER FUNCTION public.notes_notify_edit(bigint,bigint,text) OWNER TO setjoin_worker;
-    ALTER FUNCTION public.emit_scope_revoked(public.notes_notebook_members,bigint,text) OWNER TO setjoin_worker;
+    ALTER FUNCTION public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text) OWNER TO setjoin_worker;
     ALTER FUNCTION public.notes_membership_revoked() OWNER TO setjoin_worker;
     ALTER FUNCTION public.notes_shared_notebook_create(bigint,text,uuid,text,text,inet) OWNER TO setjoin_worker;
     ALTER FUNCTION public.notes_members_list(bigint,uuid) OWNER TO setjoin_worker;
@@ -5726,8 +5754,8 @@ REVOKE ALL ON FUNCTION public.notes_notify_edit(bigint,bigint,text) FROM PUBLIC,
 GRANT EXECUTE ON FUNCTION public.notes_notify_edit(bigint,bigint,text) TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_scope_next_position(bigint,uuid,uuid,uuid) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.notes_scope_next_position(bigint,uuid,uuid,uuid) TO setjoin_app, setjoin_worker;
-REVOKE ALL ON FUNCTION public.emit_scope_revoked(public.notes_notebook_members,bigint,text) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.emit_scope_revoked(public.notes_notebook_members,bigint,text) TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text) TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_membership_revoked() FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.notes_membership_revoked() TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.notes_shared_notebook_create(bigint,text,uuid,text,text,inet) FROM PUBLIC, setjoin_app;
@@ -5802,6 +5830,7 @@ REVOKE ALL ON FUNCTION public.blob_has_live_reference(text) FROM PUBLIC, setjoin
 GRANT EXECUTE ON FUNCTION public.blob_has_live_reference(text) TO setjoin_worker;
 REVOKE ALL ON FUNCTION public.blob_live_catalog() FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.blob_live_catalog() TO setjoin_worker;
+GRANT EXECUTE ON FUNCTION public.blob_live_catalog() TO setjoin_owner;
 REVOKE ALL ON FUNCTION public.blob_gc_live_sources(text) FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.blob_gc_live_sources(text) TO setjoin_worker;
 
@@ -5834,7 +5863,7 @@ BEGIN
               ('public.notes_receipt_replay(bigint,uuid,text,text)'::regprocedure, false, 's'),
               ('public.notes_authorized_replay(bigint,uuid,text,text,jsonb)'::regprocedure, true, 's'),
               ('public.notes_notify_edit(bigint,bigint,text)'::regprocedure, false, 'v'),
-              ('public.emit_scope_revoked(public.notes_notebook_members,bigint,text)'::regprocedure, false, 'v'),
+              ('public.notes_emit_scope_revoked(public.notes_notebook_members,bigint,text)'::regprocedure, false, 'v'),
               ('public.notes_membership_revoked()'::regprocedure, false, 'v'),
               ('public.notes_shared_notebook_create(bigint,text,uuid,text,text,inet)'::regprocedure, true, 'v'),
               ('public.notes_members_list(bigint,uuid)'::regprocedure, true, 's'),

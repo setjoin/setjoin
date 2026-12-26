@@ -1,5 +1,5 @@
 -- audit: EXEMPT Notes mutations audit within the calling transaction.
-CREATE OR REPLACE FUNCTION public.emit_scope_revoked(
+CREATE OR REPLACE FUNCTION public.notes_emit_scope_revoked(
   p_member public.notes_notebook_members, p_acl_version bigint, p_reason text
 )
 RETURNS bigint

@@ -29,7 +29,8 @@ Membership and attachment DELETE require one strong `If-Match` tag
 accept multipart data with strict JSON `metadata` and up to eight `files`
 totalling at most 100 MiB. The caller needs live access before upload and
 again at publication. Downloads check the current generation even for
-HEAD, Range and conditional requests. All download responses use
+HEAD, Range and conditional requests. Cancellation before headers returns
+404. Storage failures return 503. All download responses use
 `Cache-Control: private, no-store`.
 See the [Notes contract](../domains/notes/DOX.md).
 

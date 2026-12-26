@@ -41,6 +41,10 @@ EMIT_RE = re.compile(
     r"\b(?:PERFORM|SELECT)\s+(?:public\.)?emit_scope_revoked\s*\(",
     re.I,
 )
+NOTES_EMIT_RE = re.compile(
+    r"\b(?:PERFORM|SELECT)\s+(?:public\.)?notes_emit_scope_revoked\s*\(",
+    re.I,
+)
 FUNC_HDR_RE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+(?:public\.)?([a-zA-Z0-9_]+)\s*\(",
     re.I,
@@ -92,7 +96,7 @@ if membership.exists() or (reducers_dir / "notes_member_set.sql").exists():
         migration, re.I,
     )) != 1:
         problems.append("notes membership requires one UPDATE/DELETE revocation trigger")
-    if len(EMIT_RE.findall(trigger)) != 1 or not all(term in trigger for term in (
+    if len(NOTES_EMIT_RE.findall(trigger)) != 1 or EMIT_RE.search(trigger) or not all(term in trigger for term in (
         "SECURITY DEFINER", "NEW.grant_id = OLD.grant_id", "NEW.acl_version <= OLD.acl_version",
         "'notes_member_revoked'", "'notes_role_changed'", "'notes_attachment_revoked'",
     )):
@@ -113,6 +117,8 @@ for path in sorted(reducers_dir.glob("*.sql")):
             )
         continue
     for func_name, body in funcs:
+        if func_name != "notes_membership_revoked" and NOTES_EMIT_RE.search(body):
+            problems.append(f"{path.name}:{func_name}: only the membership trigger may emit Notes revocations")
         if re.search(r"\b(?:DELETE\s+FROM|UPDATE)\s+(?:public\.)?notes_notebook_members\b", body, re.I):
             if EMIT_RE.search(body) or func_name not in {"notes_member_set", "notes_member_revoke", "notes_purge_user"}:
                 problems.append(f"{path.name}:{func_name}: unexpected membership writer or duplicate emission")
@@ -207,7 +213,7 @@ SQL
   for defect in trigger duplicate reason generation; do
     case "$defect" in
       trigger) sed -i 's/AFTER UPDATE OR DELETE/AFTER DELETE/' "$migration" ;;
-      duplicate) sed -i '/UPDATE public.notes_notebook_members/i      PERFORM public.emit_scope_revoked(NULL, NULL, NULL);' "$notes/notes_member_set.sql" ;;
+      duplicate) sed -i '/UPDATE public.notes_notebook_members/i      PERFORM public.notes_emit_scope_revoked(NULL, NULL, NULL);' "$notes/notes_member_set.sql" ;;
       reason) sed -i 's/notes_role_changed/incorrect/' "$notes/notes_membership_revoked.sql" ;;
       generation) sed -i 's/NEW.grant_id = OLD.grant_id/false/' "$notes/notes_membership_revoked.sql" ;;
     esac
