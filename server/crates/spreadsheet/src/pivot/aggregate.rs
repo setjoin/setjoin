@@ -13,8 +13,7 @@ fn number(value: &CellValue) -> Option<f64> {
 struct Acc {
     count: u32,
     numbers: u32,
-    sum: f64,
-    correction: f64,
+    sum: crate::sum::CompensatedSum,
     min: f64,
     max: f64,
     error: Option<String>,
@@ -36,14 +35,7 @@ impl Acc {
             self.numbers += 1;
             self.min = self.min.min(n);
             self.max = self.max.max(n);
-            // Neumaier compensation, in source order.
-            let next = self.sum + n;
-            self.correction += if self.sum.abs() >= n.abs() {
-                (self.sum - next) + n
-            } else {
-                (n - next) + self.sum
-            };
-            self.sum = next;
+            self.sum.add(n);
         }
     }
 
@@ -55,8 +47,8 @@ impl Acc {
                 return CellValue::Error(self.error.clone().unwrap_or_default())
             }
             Function::Average if self.numbers == 0 => return CellValue::Error("#DIV/0!".into()),
-            Function::Average => (self.sum + self.correction) / f64::from(self.numbers),
-            Function::Sum => self.sum + self.correction,
+            Function::Average => self.sum.total() / f64::from(self.numbers),
+            Function::Sum => self.sum.total(),
             Function::Min => self.min,
             Function::Max => self.max,
             _ => return CellValue::Empty,

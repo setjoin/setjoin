@@ -47,6 +47,7 @@
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system and require explicit refresh.
 //! See [`pivot`] for the public model.
+//! [`whatif`] provides in-memory scenarios, data tables and bounded solving.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -99,10 +100,12 @@ pub mod print_pdf;
 mod recalc;
 mod spill;
 mod styles;
+mod sum;
 mod table;
 mod undo;
 mod validation;
 mod value;
+pub mod whatif;
 mod xlsx;
 mod xml;
 

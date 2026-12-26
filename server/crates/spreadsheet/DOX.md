@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, C09, C13)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -620,9 +620,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The C13 integration suite is described under
+[What-if analysis](#what-if-analysis-c13-1079). Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -955,6 +954,78 @@ Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
 from `server/` for the synthetic departmental ledger, edit and reopen cases,
 forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
 same operations remains pending in an authorized isolated environment.
+
+## What-if analysis (C13, #1079)
+
+`whatif` is an in-memory API. Saved workbooks contain confirmed values and
+normal recalculated formula results. Named scenarios, data tables and solver
+models live only in the caller's session. OOXML `<f t="dataTable">` remains
+unsupported. There is no runtime wiring or add-in execution.
+
+- `ScenarioManager::new` borrows a workbook exclusively and takes an ordered
+  set of 1–32 distinct changing cells. Each must be an existing, populated
+  literal. Formula cells, spill followers, blanks, errors and cells covered
+  by worksheet validation rules are refused. Custom validation expressions
+  have a separate evaluator budget. `validate` and `create` accept one valid
+  nonblank, non-error value per cell in that order. Names are case-insensitive,
+  up to 128 UTF-8 bytes. `list` includes the immutable `Original` and up to 64
+  named scenarios. Use `compare` with one or several names to preview the
+  inputs and typed formula outputs without editing the workbook.
+- `data_table` varies the first axis down rows. A single axis can evaluate
+  1–32 formulas across columns. A second distinct input varies across columns
+  for one formula. At most 4,096 result cells are returned. Each records
+  the source location, formula text and exact `CellValue`, including worksheet
+  errors. A failed calculation returns no partial grid.
+- `goal_seek` works on one numeric changing cell. It samples both finite
+  endpoints and the quarter, half and three-quarter points, brackets the
+  target and bisects. Each observation must respect the sampled monotone
+  order. This does not establish monotonicity between samples. A target
+  outside the observed range or a bracket with no representable interior
+  point fails as infeasible unless the absolute output tolerance is met.
+- `solve` handles up to six continuous, finite, box-bounded numeric changing
+  cells and 32 linear constraints. Coefficients follow variable order.
+  Supported relations are ≤, = and ≥. The objective must be a numeric
+  formula. The affine check follows arithmetic, signs, percentages, scalar
+  references across sheets and `SUM` over numeric cells or finite rectangles
+  to depth 32. Multiplication requires a constant factor and division a
+  constant denominator. Nonlinear objectives, names, other functions and
+  integer optimization are outside this profile.
+
+  The solver enumerates intersections of active constraint and bound planes
+  with scaled partial pivoting. It recalculates the objective at feasible
+  vertices, then selects an extremum or interpolates a target along the
+  segment joining the extrema. It verifies bounds, constraint residuals
+  and the recalculated objective before returning. Tolerance is positive,
+  finite and absolute. Near-singular pivots and non-finite arithmetic fail
+  closed. Enumeration may exhaust its budget before visiting every vertex.
+- Both searches return `Solved`, `Infeasible`, `LimitExceeded`, `Cancelled`
+  or `InvalidModel`. Only `Solved` carries a single-use proposal. Inspect
+  `changes()` and `value()` before calling `confirm`. The manager rejects a
+  foreign, superseded or cancelled proposal. Scenario `apply` and solution
+  `confirm` swap in a fully staged workbook while preserving undo history.
+  Formula errors block publication. `restore` reinstates the exact initial
+  state, including styles, dirty flags and any untrusted file caches, even
+  when another calculation would fail. Dropping the manager ends restoration
+  and keeps the last applied state.
+- Every trial uses strict full recalculation on a scratch workbook. No
+  imported `<v>` supplies an answer. `RunLimits` shares a `CancelToken` and
+  at most 16,000,000 work units across the operation, including copy charges
+  for cell and text data, solver work and engine telemetry. The hard iteration
+  ceiling is 65,536 scenario rows, table trials, goal samples or active sets,
+  including final search verification. Copies admit at most 256 sheets and
+  100,000 explicit cells. Engine memory and calculation limits also apply.
+- `describe` accepts 1–100,000 finite numeric observations and up to 255
+  increasing finite bin boundaries. It returns count, mean, population
+  variance, minimum, maximum, median and histogram counts with inclusive
+  upper edges and a final overflow bucket. It shares compensated summation
+  with pivot aggregation and rejects overflow.
+
+`tests/c13_whatif.rs` exercises synthetic poisoned intermediate and objective
+caches, typed tables and errors, scenario restoration, increasing and
+decreasing goals, fractional equality targets, extrema, invalid models,
+infeasibility, budgets, cancellation, stale confirmation, statistics and
+save/reopen with source edits. **Native Excel LTSC 2024 parity is pending.**
+No isolated reference build or native Solver comparison was used.
 
 ## Unverified and next owners
 
