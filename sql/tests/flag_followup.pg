@@ -1,6 +1,6 @@
 -- pgTAP: flag-for-follow-up due/reminder fields on Email/set + Email/get (A2).
 BEGIN;
-SELECT plan(10);
+SELECT plan(17);
 
 INSERT INTO domains (name, is_local) VALUES ('fu.test', TRUE);
 INSERT INTO mailboxes (id, domain_id, email, display_name, type)
@@ -67,5 +67,52 @@ SELECT pg_temp.arm_flag();
 SELECT jmap_email_set_destroy(910, ARRAY[6001::bigint]);
 SELECT ok(pg_temp.flag_withdrawn() AND (SELECT flag_reminder_at IS NULL FROM messages WHERE id=6001 AND mailbox_id=910),
   'Trash move withdraws flag reminders and prevents rescan');
+SELECT mk_account('flag-rls') AS mb, mk_account('flag-other') AS foreign_mb \gset
+SELECT user_id AS actor FROM public.mailboxes WHERE id=:mb \gset
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,size_bytes,thread_id,raw_ref,received_at,is_flagged)
+SELECT id,get_tag_id('Inbox',id),'flag-'||id,'Scoped','a@example.test',10,'t-'||id,'s3://flag-'||id,now(),true
+ FROM public.mailboxes WHERE id IN (:mb,:foreign_mb);
+SELECT id AS owned FROM public.messages WHERE mailbox_id=:mb AND message_id='flag-'||:mb \gset
+SELECT id AS foreign_id FROM public.messages WHERE mailbox_id=:foreign_mb AND message_id='flag-'||:foreign_mb \gset
+CREATE FUNCTION pg_temp.update_flag(p_actor bigint,p_mb bigint,p_id bigint)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF current_user <> 'setjoin_app' OR NOT pg_catalog.row_security_active('public.messages'::regclass) THEN
+    RAISE EXCEPTION 'expected constrained mail caller';
+  END IF;
+  PERFORM set_config('app.current_user_id',p_actor::text,true);
+  PERFORM set_config('app.current_mailbox_id',p_mb::text,true);
+  RETURN public.jmap_email_set_update(p_mb,jsonb_build_object(p_id::text,jsonb_build_object('flagReminderAt',now())));
+END;
+$$;
+ALTER FUNCTION pg_temp.update_flag(bigint,bigint,bigint) OWNER TO setjoin_app;
+SELECT ok(pg_temp.update_flag(:actor,:mb,:owned)->'updated' ? :'owned','app updates its own message');
+SELECT is(pg_temp.update_flag(:actor,:mb,:foreign_id) #>> ARRAY['notUpdated',:'foreign_id','type'],
+  'notFound','app cannot modify a different mailbox');
+SELECT ok((SELECT flag_reminder_at IS NULL FROM public.messages WHERE id=:foreign_id AND mailbox_id=:foreign_mb),
+  'foreign follow-up is unchanged');
+SELECT count(*) FROM public.scan_due_reminders();
+SELECT public.scheduled_action_remind(sa) FROM public.scheduled_actions sa WHERE mailbox_id=:mb
+  AND payload->>'source_type'='flag' AND payload->>'source_id'=:'owned';
+UPDATE public.scheduled_actions SET status='done' WHERE mailbox_id=:mb
+  AND payload->>'source_type'='flag' AND payload->>'source_id'=:'owned';
+SELECT public.jmap_email_set_update(:mb,jsonb_build_object(:'owned',jsonb_build_object('flagReminderAt',NULL)));
+SELECT pg_temp.update_flag(:actor,:mb,:owned);
+SELECT count(*) FROM public.scan_due_reminders();
+SELECT is((SELECT count(*) FROM public.scheduled_actions WHERE mailbox_id=:mb AND status='pending'
+  AND payload->>'source_type'='flag' AND payload->>'source_id'=:'owned'),1::bigint,'same flag instant re-arms after done');
+SELECT public.scheduled_action_remind(sa) FROM public.scheduled_actions sa WHERE mailbox_id=:mb AND status='pending'
+  AND payload->>'source_type'='flag' AND payload->>'source_id'=:'owned';
+SELECT is((SELECT count(*) FROM public.reminders WHERE mailbox_id=:mb AND source_type='flag'
+  AND source_id=:owned AND dismissed_at IS NULL AND fired_at IS NOT NULL),1::bigint,'one active flag ledger row after re-arm');
+SELECT tag_message(:owned,now(),'Trash',:mb,'user',true);
+SELECT pg_temp.update_flag(:actor,:mb,:owned);
+SELECT ok((SELECT flag_reminder_at IS NULL FROM public.messages WHERE id=:owned AND mailbox_id=:mb),
+  'already trashed mail ignores a reminder patch');
+UPDATE public.messages SET flag_reminder_at=now() WHERE mailbox_id=:mb AND id=:owned;
+SELECT count(*) FROM public.scan_due_reminders();
+SELECT ok(NOT EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=:mb AND action_kind='remind'
+  AND status IN ('pending','enqueued','processing')
+  AND payload->>'source_type'='flag' AND payload->>'source_id'=:'owned'), 'scan skips historical Trash flags');
 SELECT * FROM finish();
 ROLLBACK;

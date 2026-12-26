@@ -11,8 +11,8 @@ DECLARE
     v_list  JSONB;
     v_state BIGINT;
 BEGIN
-    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
-    SELECT jmap_reminder_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
+    p_allowed_source_types := public.reminder_sources(p_mailbox_id, p_allowed_source_types);
+    SELECT jmap_reminder_state INTO v_state FROM public.mailboxes WHERE id = p_mailbox_id;
 
     WITH active AS (
         SELECT r.* FROM public.reminders r
@@ -28,6 +28,11 @@ BEGIN
                r.snoozed_until, COALESCE(m.subject, 'Follow up'), NULL::TEXT
         FROM active r INNER JOIN public.messages m ON m.id = r.source_id
           AND m.mailbox_id = p_mailbox_id AND m.is_flagged AND NOT m.is_deleted
+          AND NOT EXISTS (
+              SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+              WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+                AND t.mailbox_id = m.mailbox_id AND t.tag_type = 'system' AND t.name = 'Trash'
+          )
         WHERE r.source_type = 'flag'
     )
     SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -46,4 +51,4 @@ BEGIN
         'list', v_list
     );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

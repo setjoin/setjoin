@@ -1605,6 +1605,12 @@ function verifiedTaskWrite(
   destroy: string[] | null,
 ): JmapMethodResponse {
   const response = taskResponse(data, method, scope);
+  const key = create && Object.keys(create)[0];
+  if (key && response.notCreated?.[key]?.type === "alreadyExists" &&
+      Object.keys(response.notCreated).length === 1 &&
+      [response.created, response.updated, response.destroyed, response.notUpdated, response.notDestroyed].every(emptyTaskSection)) {
+    throw new JmapMethodError("alreadyExists");
+  }
   if (![response.notUpdated, response.notCreated, response.notDestroyed].every(emptyTaskSection)) {
     throw new Error("Unconfirmed task operation");
   }

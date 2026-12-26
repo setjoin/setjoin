@@ -16,6 +16,7 @@ const h = vi.hoisted(() => ({
 	reminderGet: vi.fn(),
 	reminderDismiss: vi.fn(),
 	reminderSnooze: vi.fn(),
+	revoke: null as null | (() => Promise<void>),
 	refresh: null as null | (() => Promise<void>),
 }));
 
@@ -24,7 +25,7 @@ vi.mock('$lib/jmap/client', () => ({
 }));
 vi.mock('$lib/sync/webmail/runtime.svelte', () => ({
 	getWebmailSyncCoordinator: () => ({
-		register: (adapter: { refresh: () => Promise<void> }) => { h.refresh = adapter.refresh; return () => {}; },
+		register: (adapter: { refresh: () => Promise<void>; onRevoke: () => Promise<void> }) => { h.refresh = adapter.refresh; h.revoke = adapter.onRevoke; return () => {}; },
 	}),
 }));
 vi.mock('$lib/sync/webmail/adapters/jmapOnline', () => ({
@@ -105,6 +106,29 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		expect(view.queryByText(flag.title)).toBeNull();
 		next.dispose();
 		store.dispose();
+	});
+
+	it('drops an old response after narrowing scope and reloads the remaining sources', async () => {
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		const old = Promise.withResolvers<typeof first[]>();
+		const fresh = Promise.withResolvers<typeof second[]>();
+		h.reminderGet.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+		const stale = h.refresh!();
+		const reload = h.revoke!();
+		await settled();
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(screen.getByRole('status').textContent).toBe('');
+		fresh.resolve([second]);
+		await reload;
+		old.resolve([first]);
+		await stale;
+		await settled();
+		expect(screen.queryByText('Prepare launch')).toBeNull();
+		expect(screen.getByText('Board review')).toBeVisible();
+		h.reminderGet.mockResolvedValue([third]);
+		await h.refresh!();
+		await screen.findByText('Notify support');
 	});
 
 	it('persists only firing keys across remounts and announces a new snooze once', async () => {

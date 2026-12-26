@@ -103,10 +103,10 @@ CREATE OR REPLACE FUNCTION app_notify(
 ) RETURNS VOID AS $$
 BEGIN
   IF coalesce(current_setting('app.capture_notify', TRUE), '') = 'on' THEN
-    INSERT INTO _test_notify_log(channel, payload, seq)
-      VALUES (p_channel, p_payload, nextval('_test_notify_log_seq'));
+    INSERT INTO public._test_notify_log(channel, payload, seq)
+      VALUES (p_channel, p_payload, pg_catalog.nextval('public._test_notify_log_seq'::regclass));
   END IF;
 
   PERFORM public.app_notify_enqueue_intent(p_channel, p_payload);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

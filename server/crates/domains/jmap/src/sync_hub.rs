@@ -2583,7 +2583,7 @@ fn dispatch_sync_bell(reg: &Registry, payload: &str) {
                 .unwrap_or(MailboxDataTypes::ALL)
                 .filter(&bell.data_types);
             if conn.is_guest || conn.primary_mailbox != Some(bell.key.id) {
-                allowed.retain(|dt| !matches!(dt.as_str(), "AgentPending" | "Rule"));
+                allowed.retain(|dt| !matches!(dt.as_str(), "AgentPending" | "Rule" | "Reminder"));
             }
             if allowed.is_empty() {
                 continue;
@@ -2954,28 +2954,58 @@ mod tests {
         assert!(conn.detached_at.is_empty());
     }
 
+    fn make_conn(user_id: i64, primary_mailbox: Option<i64>, is_guest: bool) -> ConnEntry {
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(1);
+        let restart_close: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
+        ConnEntry {
+            notes: notes::ConnectionState::default(),
+            user_id,
+            primary_mailbox,
+            is_guest,
+            scopes: HashMap::new(),
+            op_seq: 0,
+            active_attach_ops: BTreeSet::new(),
+            detached_at: HashMap::new(),
+            control_tx,
+            wakeups: Arc::new(WakeupMailbox::new()),
+            ephemeral_tx,
+            restart_close,
+        }
+    }
+
+    #[test]
+    fn reminder_bells_only_reach_the_primary_owner() {
+        let mut reg = Registry::default();
+        let key = ScopeKey {
+            kind: ScopeKind::Mailbox,
+            id: 11,
+        };
+        let mut queues = Vec::new();
+        for (id, primary, guest, types) in [
+            (1, 11, false, MailboxDataTypes::ALL),
+            (2, 22, false, MailboxDataTypes::ALL),
+            (3, 33, false, MailboxDataTypes::CALENDAR_ONLY),
+            (4, 11, true, MailboxDataTypes::ALL),
+        ] {
+            let entry = make_conn(100 + primary, Some(primary), guest);
+            queues.push(entry.wakeups.clone());
+            reg.connections.insert(id, entry);
+            reg.attach_scope(id, key, "11".into(), id, Some(types), 1);
+        }
+        dispatch_sync_bell(&reg, "mailbox:11:0:Reminder");
+        let owner = queues[0].take_all();
+        assert_eq!(owner.len(), 1);
+        assert_eq!(owner[0].data_types, vec!["Reminder"]);
+        for queue in &queues[1..] {
+            assert!(queue.take_all().is_empty());
+        }
+        dispatch_sync_bell(&reg, "mailbox:11:0:Calendar");
+        assert_eq!(queues[2].take_all().len(), 1);
+    }
+
     #[test]
     fn agent_pending_notify_wakes_only_owner_primary_mailbox_and_skips_guests_and_delegates() {
-        let make_conn = |user_id: i64, primary_mailbox: Option<i64>, is_guest: bool| {
-            let (control_tx, _control_rx) = mpsc::channel(1);
-            let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(1);
-            let restart_close: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
-            ConnEntry {
-                notes: notes::ConnectionState::default(),
-                user_id,
-                primary_mailbox,
-                is_guest,
-                scopes: HashMap::new(),
-                op_seq: 0,
-                active_attach_ops: BTreeSet::new(),
-                detached_at: HashMap::new(),
-                control_tx,
-                wakeups: Arc::new(WakeupMailbox::new()),
-                ephemeral_tx,
-                restart_close,
-            }
-        };
-
         let mut reg = Registry::default();
         // Alice (user 101, primary mailbox 11) attaches her own primary mailbox.
         let alice_wakeups = {

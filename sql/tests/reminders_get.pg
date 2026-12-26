@@ -131,21 +131,29 @@ RETURNING id AS msg \gset
 INSERT INTO reminders(mailbox_id,source_type,source_id,fire_at,fired_at,title)
 VALUES (:mb,'flag',:msg,now(),now(),'Follow up');
 
-SET LOCAL SESSION AUTHORIZATION setjoin_app;
-SELECT set_config('app.current_user_id', :'actor', true);
-SELECT set_config('app.current_mailbox_id', :'mb', true);
-SELECT diag(pg_temp.flag_join_plan(:mb));
-SELECT is(reminders_get(:mb,1,ARRAY['flag']) #>> '{list,0,title}', 'Live subject', 'RLS allows live owner subject');
-SELECT is(reminders_get(:mb, 1, ARRAY['event']) #>> '{list,0,id}', '8705',
+CREATE FUNCTION pg_temp.reminder_requests(p_actor bigint,p_mb bigint) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $test$
+BEGIN
+  IF current_user <> 'setjoin_app' OR NOT pg_catalog.row_security_active('public.reminders'::regclass) THEN
+    RAISE EXCEPTION 'expected constrained request role';
+  END IF;
+  PERFORM set_config('app.current_user_id', p_actor::text, true);
+  PERFORM set_config('app.current_mailbox_id', p_mb::text, true);
+  RETURN NEXT diag(pg_temp.flag_join_plan(p_mb));
+  RETURN NEXT is(reminders_get(p_mb,1,ARRAY['flag']) #>> '{list,0,title}', 'Live subject', 'RLS allows live owner subject');
+  RETURN NEXT is(reminders_get(p_mb, 1, ARRAY['event']) #>> '{list,0,id}', '8705',
   'scope filtering precedes LIMIT even with a more recent task');
-SELECT throws_ok(format($$SELECT reminder_dismiss(%s,8701,ARRAY['event'])$$, :mb),
+  RETURN NEXT throws_ok(format($$SELECT reminder_dismiss(%s,8701,ARRAY['event'])$$, p_mb),
   'BZ038', NULL, 'disallowed dismiss is indistinguishable from a missing ID');
-SELECT throws_ok(format($$SELECT reminder_snooze(%s,8701,now()+interval '1 hour',ARRAY['event'])$$, :mb),
+  RETURN NEXT throws_ok(format($$SELECT reminder_snooze(%s,8701,now()+interval '1 hour',ARRAY['event'])$$, p_mb),
   'BZ038', NULL, 'disallowed snooze is indistinguishable from a missing ID');
-SELECT is(reminder_dismiss_all(:mb, ARRAY['event'])->>'dismissed', '2', 'only allowed sources dismissed');
-SELECT is(reminders_get(:mb, 1, ARRAY['task']) #>> '{list,0,id}', '8701', 'disallowed task unchanged');
-SELECT is(reminder_snooze(:mb,8701,now()+interval '1 hour',ARRAY['task'])->>'snoozed', 'true',
+  RETURN NEXT is(reminder_dismiss_all(p_mb, ARRAY['event'])->>'dismissed', '2', 'only allowed sources dismissed');
+  RETURN NEXT is(reminders_get(p_mb, 1, ARRAY['task']) #>> '{list,0,id}', '8701', 'disallowed task unchanged');
+  RETURN NEXT is(reminder_snooze(p_mb,8701,now()+interval '1 hour',ARRAY['task'])->>'snoozed', 'true',
   'request role can enqueue a scoped wakeup');
-RESET SESSION AUTHORIZATION;
+END;
+$test$;
+ALTER FUNCTION pg_temp.reminder_requests(bigint,bigint) OWNER TO setjoin_app;
+SELECT * FROM pg_temp.reminder_requests(:actor,:mb);
 SELECT * FROM finish();
 ROLLBACK;

@@ -32,18 +32,18 @@ DECLARE
                  ELSE 'updated'
                END;
 BEGIN
-  IF p_mailbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM mailboxes WHERE id = p_mailbox_id) THEN
+  IF p_mailbox_id IS NULL OR NOT EXISTS (SELECT 1 FROM public.mailboxes WHERE id = p_mailbox_id) THEN
     RETURN;  -- parent-table join found nothing or mailbox deleted (cascade) — nothing to journal
   END IF;
-  PERFORM append_change(p_mailbox_id, p_datatype,
-                        bump_entity_state(p_mailbox_id, p_datatype),
+  PERFORM public.append_change(p_mailbox_id, p_datatype,
+                        public.bump_entity_state(p_mailbox_id, p_datatype),
                         p_entity_id, v_op, p_collection_id, p_resource_uid);
 EXCEPTION WHEN insufficient_privilege THEN
   -- best-effort under FORCE RLS (F5): cross-mailbox / no-GUC write on the app pool
   -- can't write the mailbox-scoped journal — skip the delta, don't break the mutation.
   NULL;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- journal_resync: append the coarse/bulk resync sentinel (entity_id=0) for a datatype,
 -- best-effort. Used by the calendar-delete trigger (its cascaded events can't be named)

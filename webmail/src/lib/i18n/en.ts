@@ -4368,6 +4368,7 @@ const en: Record<string, string> = {
   "triage.follow_up": "Flag for follow-up",
   "triage.print": "Print",
   "triage.create_task": "Create task",
+  "triage.task_exists": "A task already exists for this email",
   "triage.task_created": "Task created",
   "triage.followup.title": "Follow up",
   "triage.followup.today": "Today",

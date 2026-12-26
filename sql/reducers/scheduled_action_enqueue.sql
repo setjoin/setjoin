@@ -35,12 +35,14 @@ BEGIN
     INSERT INTO public.scheduled_actions (id, action_kind, fire_at, payload, mailbox_id, dedup_key)
     VALUES (v_id, p_kind, p_fire_at, COALESCE(p_payload, '{}'::JSONB), p_mailbox_id,
             COALESCE(p_dedup_key, CASE WHEN p_kind IN ('send', 'chat_send') THEN v_id::TEXT END))
-    ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING;
+    ON CONFLICT (mailbox_id, dedup_key)
+        WHERE dedup_key IS NOT NULL AND status IN ('pending','enqueued','processing')
+        DO NOTHING;
     IF NOT FOUND THEN RETURN NULL; END IF;
 
     RETURN v_id;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- cancel_scheduled_action: delete the matching pending/enqueued action for this owner.
 -- Matches on action_kind + a payload subset (e.g. {message_id}); ownership via
@@ -84,4 +86,4 @@ BEGIN
     SELECT count(*) INTO v_count FROM del;
     RETURN v_count;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

@@ -2,7 +2,14 @@
 // personalSession lifetime without importing their own initialization path.
 import { readonly, writable } from 'svelte/store';
 
-const login = writable(0);
+const generationKey = 'setjoin.mail.loginGeneration';
+export function savedLoginGeneration(): number {
+	try {
+		const saved = Number(sessionStorage.getItem(generationKey));
+		return Number.isSafeInteger(saved) && saved > 0 ? saved : 0;
+	} catch { return 0; }
+}
+const login = writable(savedLoginGeneration());
 export const mailLoginGeneration = readonly(login);
 let activity = new AbortController();
 
@@ -16,6 +23,7 @@ export function rotateLoginActivity() {
 	const expired = activity;
 	activity = new AbortController();
 	return (generation: number) => {
+		try { sessionStorage.setItem(generationKey, String(generation)); } catch { /* tab storage unavailable */ }
 		login.set(generation);
 		expired.abort();
 	};

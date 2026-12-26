@@ -32,7 +32,7 @@ BEGIN
     WHERE id = p_mailbox_id
     RETURNING jmap_reminder_state INTO v_state;
 
-    PERFORM app_notify(
+    PERFORM public.app_notify(
         'tag:' || p_mailbox_id,
         (COALESCE(p_detail, '{}'::JSONB)
            || jsonb_build_object('event', COALESCE(p_event, 'reminder_changed'),
@@ -40,7 +40,7 @@ BEGIN
     PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Reminder');
     RETURN v_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- Restrict even legacy callers that omit the new scope parameter.
 CREATE OR REPLACE FUNCTION reminder_sources(p_mailbox_id BIGINT, p_requested TEXT[])
@@ -53,21 +53,34 @@ BEGIN
           AND public.check_user_app_entitlement(mb.user_id, s.app)
     );
 END;
-$$;
+$$ SET search_path = pg_catalog, public;
 
 -- Caller holds the source row. Processing actions revalidate it on dispatch.
 CREATE OR REPLACE FUNCTION cancel_source_reminders(
     p_mailbox_id BIGINT, p_source_type TEXT, p_source_id BIGINT
 ) RETURNS VOID AS $$
 BEGIN
-    PERFORM cancel_scheduled_action(p_mailbox_id, 'remind',
+    PERFORM public.cancel_scheduled_action(p_mailbox_id, 'remind',
         jsonb_build_object('source_type', p_source_type, 'source_id', p_source_id));
     UPDATE public.reminders SET dismissed_at = now()
     WHERE mailbox_id = p_mailbox_id AND source_type = p_source_type
       AND source_id = p_source_id AND dismissed_at IS NULL;
-    IF FOUND THEN PERFORM bump_reminder_state(p_mailbox_id); END IF;
+    IF FOUND THEN PERFORM public.bump_reminder_state(p_mailbox_id); END IF;
+
+    -- Only a real source edit can re-arm a previously delivered instant.
+    -- Keep its ledger identity. Ordinary scans and dismissals cannot reopen it.
+    UPDATE public.reminders r SET dismissed_at = NULL, fired_at = NULL, snoozed_until = NULL
+    WHERE r.mailbox_id = p_mailbox_id AND r.source_type = p_source_type
+      AND r.source_id = p_source_id AND r.dismissed_at IS NOT NULL AND (
+        (p_source_type = 'task' AND EXISTS (
+            SELECT 1 FROM public.tasks t WHERE t.mailbox_id = p_mailbox_id AND t.id = p_source_id
+              AND t.status NOT IN ('completed','cancelled') AND t.reminder_at = r.fire_at))
+        OR (p_source_type = 'flag' AND EXISTS (
+            SELECT 1 FROM public.messages m WHERE m.mailbox_id = p_mailbox_id AND m.id = p_source_id
+              AND NOT m.is_deleted AND m.is_flagged AND m.flag_reminder_at = r.fire_at))
+      );
 END;
-$$ LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- reminder_dismiss: mark a single reminder dismissed (owner-scoped, R3).
 CREATE OR REPLACE FUNCTION reminder_dismiss(
@@ -78,10 +91,10 @@ CREATE OR REPLACE FUNCTION reminder_dismiss(
 DECLARE
     v_found INT;
 BEGIN
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
-    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
+    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := public.reminder_sources(p_mailbox_id, p_allowed_source_types);
     WITH upd AS (
-        UPDATE reminders
+        UPDATE public.reminders
         SET dismissed_at = now()
         WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
           AND source_type = ANY(p_allowed_source_types)
@@ -95,10 +108,12 @@ BEGIN
                   HINT = jsonb_build_object('type','reminder_not_found','reminder_id',p_reminder_id)::TEXT;
     END IF;
 
-    PERFORM bump_reminder_state(p_mailbox_id);
+    PERFORM public.cancel_scheduled_action(p_mailbox_id, 'remind',
+        jsonb_build_object('kind','snooze_wakeup','reminder_id',p_reminder_id));
+    PERFORM public.bump_reminder_state(p_mailbox_id);
     RETURN jsonb_build_object('dismissed', TRUE, 'reminderId', p_reminder_id::TEXT);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- reminder_dismiss_all: dismiss every active reminder for the owner.
 CREATE OR REPLACE FUNCTION reminder_dismiss_all(
@@ -106,25 +121,27 @@ CREATE OR REPLACE FUNCTION reminder_dismiss_all(
     p_allowed_source_types TEXT[] DEFAULT '{event,task,flag}'::TEXT[]
 ) RETURNS JSONB AS $$
 DECLARE
-    v_count INT;
+    v_count INT := 0;
+    v_id BIGINT;
 BEGIN
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
-    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
-    WITH upd AS (
-        UPDATE reminders
-        SET dismissed_at = now()
+    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := public.reminder_sources(p_mailbox_id, p_allowed_source_types);
+    FOR v_id IN
+        UPDATE public.reminders SET dismissed_at = now()
         WHERE mailbox_id = p_mailbox_id AND dismissed_at IS NULL
           AND source_type = ANY(p_allowed_source_types)
-        RETURNING 1
-    )
-    SELECT count(*) INTO v_count FROM upd;
-
+        RETURNING id
+    LOOP
+        PERFORM public.cancel_scheduled_action(p_mailbox_id, 'remind',
+            jsonb_build_object('kind','snooze_wakeup','reminder_id',v_id));
+        v_count := v_count + 1;
+    END LOOP;
     IF v_count > 0 THEN
-        PERFORM bump_reminder_state(p_mailbox_id);
+        PERFORM public.bump_reminder_state(p_mailbox_id);
     END IF;
     RETURN jsonb_build_object('dismissed', v_count);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- reminder_snooze: re-arm a reminder for a later time (owner-scoped, R3). Rejects
 -- a non-future snooze time with BZ039. Clears dismissed_at so the reminder
@@ -137,10 +154,12 @@ CREATE OR REPLACE FUNCTION reminder_snooze(
 ) RETURNS JSONB AS $$
 DECLARE
     v_row public.reminders%ROWTYPE;
-    v_id UUID;
+    v_wakeup UUID;
+    v_match JSONB := jsonb_build_object('kind','snooze_wakeup','reminder_id',p_reminder_id);
+    v_response JSONB := jsonb_build_object('snoozed', TRUE, 'reminderId', p_reminder_id::TEXT, 'until', p_until);
 BEGIN
-    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
-    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
+    PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := public.reminder_sources(p_mailbox_id, p_allowed_source_types);
     SELECT * INTO v_row FROM public.reminders
     WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
       AND source_type = ANY(p_allowed_source_types) FOR UPDATE;
@@ -153,17 +172,39 @@ BEGIN
             USING ERRCODE = 'BZ039', HINT = '{"type":"reminder_snooze_past"}';
     END IF;
 
-    v_id := enqueue_scheduled_action('remind', p_until,
-        jsonb_build_object('kind','snooze_wakeup','reminder_id',p_reminder_id,
-                           'source_type',v_row.source_type,'source_id',v_row.source_id,
-                           'mailbox_id',p_mailbox_id,'fire_at',p_until),
-        p_mailbox_id, concat_ws(':','wake',p_mailbox_id,p_reminder_id,extract(epoch FROM p_until)));
-    IF v_id IS NOT NULL THEN
-        UPDATE public.reminders SET snoozed_until = p_until, dismissed_at = NULL
-        WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
-          AND source_type = ANY(p_allowed_source_types);
-        PERFORM bump_reminder_state(p_mailbox_id);
+    -- The mailbox and reminder locks serialize requests. Processing work cannot
+    -- stand in for a fresh wakeup, even when it carries the same timestamp.
+    IF v_row.snoozed_until = p_until AND v_row.dismissed_at IS NULL AND EXISTS (
+        SELECT 1 FROM public.scheduled_actions a
+        WHERE a.mailbox_id = p_mailbox_id AND a.action_kind = 'remind'
+          AND a.status IN ('pending','enqueued') AND a.fire_at = p_until
+          AND a.payload @> v_match
+          AND a.payload @> jsonb_build_object('source_type',v_row.source_type,'source_id',v_row.source_id)
+          AND (a.payload->>'fire_at')::TIMESTAMPTZ = p_until
+        FOR UPDATE SKIP LOCKED
+    ) THEN RETURN v_response; END IF;
+
+    PERFORM public.cancel_scheduled_action(p_mailbox_id, 'remind', v_match);
+    -- A fresh arm must not collide with an earlier processing arm. The locked
+    -- ledger provides idempotency here. Only the periodic scan needs a key.
+    v_wakeup := public.enqueue_scheduled_action('remind', p_until,
+        v_match || jsonb_build_object('source_type',v_row.source_type,'source_id',v_row.source_id,
+                                      'mailbox_id',p_mailbox_id,'fire_at',p_until),
+        p_mailbox_id);
+    UPDATE public.reminders SET snoozed_until = p_until, dismissed_at = NULL
+    WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
+      AND source_type = ANY(p_allowed_source_types)
+      AND EXISTS (
+          SELECT 1 FROM public.scheduled_actions a
+          WHERE a.id = v_wakeup AND a.mailbox_id = p_mailbox_id
+            AND a.status IN ('pending','enqueued') AND a.fire_at = p_until
+            AND a.action_kind = 'remind' AND a.payload @> v_match
+      );
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Reminder not found'
+            USING ERRCODE = 'BZ038', HINT = '{"type":"reminder_not_found"}';
     END IF;
-    RETURN jsonb_build_object('snoozed', TRUE, 'reminderId', p_reminder_id::TEXT, 'until', p_until);
+    PERFORM public.bump_reminder_state(p_mailbox_id);
+    RETURN v_response;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

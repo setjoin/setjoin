@@ -21,6 +21,11 @@ BEGIN
         SELECT 'flag', m.id, m.mailbox_id, NULL, m.flag_reminder_at
         FROM public.messages m
         WHERE m.is_flagged AND NOT m.is_deleted AND m.flag_reminder_at <= now()
+          AND NOT EXISTS (
+              SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+              WHERE mt.message_id = m.id AND mt.received_at = m.received_at
+                AND t.mailbox_id = m.mailbox_id AND t.tag_type = 'system' AND t.name = 'Trash'
+          )
     LOOP
         BEGIN
             v_fire := COALESCE(v_rec.fire_at, v_rec.trigger_at::TIMESTAMPTZ);
@@ -32,6 +37,7 @@ BEGIN
             SELECT 1 FROM public.reminders r
             WHERE r.mailbox_id = v_rec.mailbox_id AND r.source_type = v_rec.source_type
               AND r.source_id = v_rec.source_id AND r.fire_at = v_fire
+              AND (r.fired_at IS NOT NULL OR r.dismissed_at IS NOT NULL)
         ) THEN CONTINUE; END IF;
 
         -- A pre-upgrade queue entry can still be awaiting dispatch without a key.
@@ -42,7 +48,7 @@ BEGIN
               AND a.fire_at = v_fire AND a.payload @> jsonb_build_object(
                   'source_type', v_rec.source_type, 'source_id', v_rec.source_id)
         ) THEN CONTINUE; END IF;
-        v_id := enqueue_scheduled_action('remind', v_fire,
+        v_id := public.enqueue_scheduled_action('remind', v_fire,
             jsonb_build_object('source_type', v_rec.source_type, 'source_id', v_rec.source_id,
                                'mailbox_id', v_rec.mailbox_id, 'fire_at', v_fire),
             v_rec.mailbox_id, concat_ws(':', 'remind', v_rec.mailbox_id,
@@ -50,7 +56,7 @@ BEGIN
         IF v_id IS NOT NULL THEN RETURN NEXT v_id; END IF;
     END LOOP;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 REVOKE ALL ON FUNCTION public.scan_due_reminders() FROM PUBLIC, setjoin_app;
 GRANT EXECUTE ON FUNCTION public.scan_due_reminders() TO setjoin_worker;

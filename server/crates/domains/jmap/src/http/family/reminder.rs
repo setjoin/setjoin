@@ -115,6 +115,10 @@ fn dismiss<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     })
 }
 
+fn snooze_instant(raw: &str) -> Result<String, MethodError> {
+    parse_rfc3339(raw).ok_or_else(|| MethodError::new("invalidArguments", "until must be RFC 3339"))
+}
+
 fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
     Box::pin(async move {
         const FIELDS: &[(&str, Kind)] = &[
@@ -127,8 +131,7 @@ fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let sources = allowed_sources(cx).await;
         let rid = super::parse_id(args.str("reminderId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid reminderId"))?;
-        let until = parse_rfc3339(args.str("until"))
-            .ok_or_else(|| MethodError::new("invalidArguments", "until must be RFC 3339"))?;
+        let until = snooze_instant(args.str("until"))?;
         let raw = write(
             cx,
             &scope,
@@ -150,6 +153,14 @@ fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snooze_requires_an_offset() {
+        let error = snooze_instant("2030-02-03T10:30:00").unwrap_err();
+        assert_eq!(error.kind, "invalidArguments");
+        assert_eq!(error.detail, "until must be RFC 3339");
+        assert!(snooze_instant("2030-02-03T10:30:00+08:00").is_ok());
+    }
 
     #[test]
     fn methods_match_go_metadata() {

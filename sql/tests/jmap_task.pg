@@ -544,30 +544,42 @@ VALUES (5101, get_tag_id('Inbox', 5101), '<a08@tsk.test>', 'Private mail', 'a@ts
   'thr-a08', 's3://raw-a08', now(), true, now(), now()) RETURNING id AS mid \gset
 SELECT jsonb_build_object('a',jsonb_build_object('title','Follow up',
   'linkedMessageId',:mid::text,'linkedMessageReceivedAt',now())) AS linked \gset
-SET LOCAL SESSION AUTHORIZATION setjoin_app;
-SELECT set_config('app.current_user_id','105101',true);
-SELECT set_config('app.current_mailbox_id','5101',true);
-SELECT is(jmap_task_set_create(5101, :'linked'::jsonb #- '{a,linkedMessageReceivedAt}') #>> '{notCreated,a,type}',
+-- Keep owner fixtures and request calls in one rolled-back transaction.
+CREATE FUNCTION pg_temp.linked_writes(p_linked jsonb,p_mid bigint) RETURNS SETOF text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $test$
+DECLARE
+  v_linked_id text;
+  v_second_id text;
+BEGIN
+  IF current_user <> 'setjoin_app' OR NOT pg_catalog.row_security_active('public.tasks'::regclass) THEN
+    RAISE EXCEPTION 'expected constrained request role';
+  END IF;
+  PERFORM set_config('app.current_user_id','105101',true);
+  PERFORM set_config('app.current_mailbox_id','5101',true);
+  RETURN NEXT is(jmap_task_set_create(5101, p_linked #- '{a,linkedMessageReceivedAt}') #>> '{notCreated,a,type}',
   'notFound', 'partition key required');
-SELECT jmap_task_set_create(5101, :'linked'::jsonb) #>> '{created,a,id}' AS linked_id \gset
-SELECT is(jmap_task_get(5101,ARRAY[:linked_id::bigint]) #>> '{list,0,linkedMessageId}', :'mid', 'live owner link');
-SELECT is(jmap_task_set_create(5101, :'linked'::jsonb) #>> '{notCreated,a,type}',
+  SELECT jmap_task_set_create(5101, p_linked) #>> '{created,a,id}' INTO v_linked_id;
+  RETURN NEXT is(jmap_task_get(5101,ARRAY[v_linked_id::bigint]) #>> '{list,0,linkedMessageId}', p_mid::text, 'live owner link');
+  RETURN NEXT is(jmap_task_set_create(5101, p_linked) #>> '{notCreated,a,type}',
   'alreadyExists', 'accessible duplicate is reported');
-SELECT ok(NOT (jmap_task_get(5101,ARRAY[:linked_id::bigint]) #> '{list,0}') ?| ARRAY['sourceDedupKey','source_dedup_key'],
+  RETURN NEXT ok(NOT (jmap_task_get(5101,ARRAY[v_linked_id::bigint]) #> '{list,0}') ?| ARRAY['sourceDedupKey','source_dedup_key'],
   'private creation key is never returned');
-SELECT is(jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('linkedMessageId',:'mid')))
-  #>> ARRAY['notUpdated',:'linked_id','type'], 'notFound', 'incomplete relink fails closed');
-SELECT jmap_task_set_create(5101,'{"b":{"title":"Second task"}}') #>> '{created,b,id}' AS second_id \gset
-SELECT jmap_task_set_update(5101,jsonb_build_object(:'second_id',:'linked'::jsonb->'a'));
-SELECT jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('status','completed')));
-SELECT ok((SELECT is_flagged FROM messages WHERE mailbox_id=5101 AND id=:mid), 'another open link preserves the flag');
-SELECT jmap_task_set_update(5101,jsonb_build_object(:'second_id',jsonb_build_object('status','cancelled')));
-SELECT ok((SELECT NOT is_flagged AND flag_reminder_at IS NULL AND flag_due_at IS NULL
-  FROM messages WHERE mailbox_id=5101 AND id=:mid), 'last open link clears follow-up metadata');
-SELECT jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('linkedMessageId',NULL)));
-SELECT ok((SELECT linked_message_id IS NULL AND linked_message_received_at IS NULL AND length(source_dedup_key)=64
-  FROM tasks WHERE mailbox_id=5101 AND id=:linked_id), 'detach retains only the creation key');
-RESET SESSION AUTHORIZATION;
+  RETURN NEXT is(jmap_task_set_update(5101,jsonb_build_object(v_linked_id,jsonb_build_object('linkedMessageId',p_mid::text)))
+  #>> ARRAY['notUpdated',v_linked_id,'type'], 'notFound', 'incomplete relink fails closed');
+  SELECT jmap_task_set_create(5101,'{"b":{"title":"Second task"}}') #>> '{created,b,id}' INTO v_second_id;
+  PERFORM jmap_task_set_update(5101,jsonb_build_object(v_second_id,p_linked->'a'));
+  PERFORM jmap_task_set_update(5101,jsonb_build_object(v_linked_id,jsonb_build_object('status','completed')));
+  RETURN NEXT ok((SELECT is_flagged FROM messages WHERE mailbox_id=5101 AND id=p_mid), 'another open link preserves the flag');
+  PERFORM jmap_task_set_update(5101,jsonb_build_object(v_second_id,jsonb_build_object('status','cancelled')));
+  RETURN NEXT ok((SELECT NOT is_flagged AND flag_reminder_at IS NULL AND flag_due_at IS NULL
+  FROM messages WHERE mailbox_id=5101 AND id=p_mid), 'last open link clears follow-up metadata');
+  PERFORM jmap_task_set_update(5101,jsonb_build_object(v_linked_id,jsonb_build_object('linkedMessageId',NULL)));
+  RETURN NEXT ok((SELECT linked_message_id IS NULL AND linked_message_received_at IS NULL AND length(source_dedup_key)=64
+  FROM tasks WHERE mailbox_id=5101 AND id=v_linked_id::bigint), 'detach retains only the creation key');
+END;
+$test$;
+ALTER FUNCTION pg_temp.linked_writes(jsonb,bigint) OWNER TO setjoin_app;
+SELECT * FROM pg_temp.linked_writes(:'linked'::jsonb,:mid);
 INSERT INTO user_app_entitlements (user_id,app,enabled) VALUES (105101,'mail',false)
   ON CONFLICT (user_id,app) DO UPDATE SET enabled=false;
 SELECT is(jmap_task_set_create(5101, :'linked'::jsonb) #>> '{notCreated,a,type}',

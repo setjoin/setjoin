@@ -432,8 +432,11 @@ flag subjects under worker ownership.
 
 The [role provisioner](../scripts/provision-roles.sql) keeps reminder scans,
 reminder dispatch and mail-work dispatch worker-only after every reload.
-The two permanent definers use worker ownership, explicit public relations
-and a pinned search path. The assignee status writer also admits setjoin_app
+The worker owns the definers. Task, reminder, notification and journal
+functions bind application objects to public and pin pg_catalog and public.
+The migration checks each delivered signature, owner posture and runtime grants.
+The scope checks in [the assignee suite](tests/tasks_assigned.pg) use
+transaction-local app-owned functions and decoy relations. The assignee status writer also admits setjoin_app
 with the authenticated user check. [Role assertions](tests/reminders_get.pg)
 cover the final grants. The mailbox-scoped
 partial unique index covers new message-derived task creations. The original SHA-256
@@ -446,7 +449,11 @@ snapshot as its title. Only mail_work_action_links holds the shared reference.
 Owner completion or cancellation clears follow-up fields after the last open
 linked task, including any recurring successor. A change to a reminder instant,
 unflag, Trash move or task closure cancels pending work and dismisses active rows.
-Processing actions take the source lock before the ledger lock and recheck liveness.
+Processing actions lock the source before the ledger and recheck its grant,
+live state and Trash membership where applicable. Active keys are unique per
+mailbox across pending, enqueued and processing work. Completed work cannot
+block a new arm. A new snooze replaces unclaimed wakeups. A retry is inert
+only while the same live reminder has a matching unclaimed wakeup.
 Snooze reuses the original row and only a successful delivery bumps reminder state.
 The Rust and SQL source filters intersect before limiting rows or mutating them.
 On PG17 check the flag join across received_at partitions with EXPLAIN ANALYZE
@@ -535,8 +542,8 @@ guard makes them immutable. The runner drops it in the same transaction.
 
 **"Intent deferred to a future moment", not a clock.** One infrastructure replaces the scattered per-kind timer reducers (snooze, scheduled-send/undo-send) and the never-firing reminder scan. Spec: `retired-docs:superpowers/specs/2026-06-16-scheduled-actions-design.md`. CONTEXT.md → ScheduledAction. Vocabulary: `scheduled_action`, `action_kind`, `fire_at`, **dispatcher**, **handler** — never "timer".
 
-- **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (dedup_key) WHERE dedup_key IS NOT NULL`, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
-- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Rust worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
+- **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|enqueued|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (mailbox_id, dedup_key)` on non-null keys for pending, enqueued and processing actions, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
+- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Rust worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. The worker connection performs cross-mailbox dispatch. The request pool uses mailbox predicates and forced RLS. Four functions:
   - `claim_scheduled_actions(p_worker_id, p_batch)` — the optimistic claim (`UPDATE … WHERE status='pending' AND fire_at<=now() … FOR UPDATE SKIP LOCKED RETURNING`). **Exactly-once**: two concurrent workers never claim the same row.
   - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`send_handed_off_at` and `dedup_key`).
   - `run_scheduled_action(p_action)` — the thin kind→handler router (the ONLY place that knows kinds). **Adding a kind never edits the dispatcher** — it edits this switch + adds a handler. `BZ036` on an unknown kind. A `_test_outcome` payload key is a documented test hook (production payloads never set it).

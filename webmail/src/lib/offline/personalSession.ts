@@ -11,7 +11,7 @@ import { parsePreviewProjection } from './e5AdminPreview';
 import { MAIL_SCHEMA_VERSION } from './migrations';
 import { metadataHostCurrent, metadataOnlyHost } from './metadataBridge';
 
-import { rotateLoginActivity } from './mailLogin';
+import { rotateLoginActivity, savedLoginGeneration } from './mailLogin';
 export { mailLoginGeneration, mailLoginSignal } from './mailLogin';
 
 const MAIL = 'urn:ietf:params:jmap:mail';
@@ -49,7 +49,7 @@ function loginHistory() {
 }
 let pairing = loginHistory();
 
-let generation = 0;
+let generation = savedLoginGeneration();
 
 let credentials = 0;
 let readGeneration = 0;

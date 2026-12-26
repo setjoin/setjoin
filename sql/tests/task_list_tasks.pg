@@ -2,7 +2,7 @@
 -- task_activity membership arm + personal-view split (jmap_task.sql).
 -- Plan: 2026-07-08-shared-team-task-lists.md, Task 4.
 BEGIN;
-SELECT plan(28);
+SELECT plan(29);
 
 -- A = owner/creator, B = member, C = stranger.
 SELECT mk_account('lttA') AS mba \gset
@@ -190,8 +190,12 @@ UPDATE tasks SET assignee_user_id=:ua WHERE id=:linked_id AND mailbox_id=:mbb;
 SELECT ok((SELECT e->>'linkedMessageId' IS NULL AND e->>'linkedMessageReceivedAt' IS NULL
   FROM jsonb_array_elements(task_list_tasks(:ua,:lid)->'list') e WHERE e->>'id'=:'linked_id'),
   'other members cannot read the reference');
-SELECT ok((SELECT NOT e ?| ARRAY['linkedMessageId','linkedMessageReceivedAt','source_dedup_key','sourceDedupKey']
-  FROM jsonb_array_elements(tasks_assigned_to_me(:ua)->'list') e WHERE e->>'id'=:'linked_id'),
-  'assignee projection has no mail reference or creation key');
+WITH assigned AS (
+  SELECT e FROM jsonb_array_elements(public.tasks_assigned_to_me(:ua)) e WHERE e->>'id'=:'linked_id'
+)
+SELECT ok(COALESCE((SELECT NOT (e ?| ARRAY['linkedMessageId','linkedMessageReceivedAt','source_dedup_key','sourceDedupKey'])
+  FROM assigned), FALSE), 'assignee projection has no mail reference or creation key');
+SELECT is((SELECT count(*) FROM jsonb_array_elements(public.tasks_assigned_to_me(:ua)) e
+  WHERE e->>'id'=:'linked_id'), 1::bigint, 'linked assignment is present exactly once');
 SELECT * FROM finish();
 ROLLBACK;

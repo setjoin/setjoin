@@ -60,7 +60,7 @@ vi.mock('$lib/stores/taskLists', () => ({
 	loadLists: h.loadLists, setActiveView: h.setActiveView, createTaskList: h.createTaskList, renameTaskList: h.renameTaskList,
 	deleteTaskList: h.deleteTaskList, createListTask: h.createListTask, updateListTask: h.updateListTask,
 	deleteListTask: h.deleteListTask, refreshListTaskTarget: h.refreshListTaskTarget,
-	setAssignedStatus: h.setAssignedStatus, onTaskListPush: h.onTaskListPush,
+	setAssignedStatus: h.setAssignedStatus, onTaskListPush: h.onTaskListPush, revokeTaskMailLinks: vi.fn(),
 }));
 
 vi.mock('$lib/jmap/client', () => ({

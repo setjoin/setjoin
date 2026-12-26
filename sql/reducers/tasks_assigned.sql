@@ -31,11 +31,11 @@ BEGIN
     SELECT t.id, t.title, t.description, t.status, t.priority, t.start_at, t.due_at,
            t.completed_at, t.checklist, t.list_id, t.updated_at, tl.name AS list_name,
            mb.email AS owner_email, mb.display_name AS owner_name
-    FROM tasks t
-    LEFT JOIN task_lists tl ON tl.id = t.list_id
-    JOIN mailboxes mb ON mb.id = t.mailbox_id
+    FROM public.tasks t
+    LEFT JOIN public.task_lists tl ON tl.id = t.list_id
+    JOIN public.mailboxes mb ON mb.id = t.mailbox_id
     WHERE t.assignee_user_id = p_user_id
-      AND (t.list_id IS NULL OR task_list_role(t.list_id, p_user_id) IS NOT NULL)
+      AND (t.list_id IS NULL OR public.task_list_role(t.list_id, p_user_id) IS NOT NULL)
     ORDER BY (t.status IN ('completed','cancelled')), t.due_at NULLS LAST, t.priority DESC, t.created_at DESC
   LOOP
     v_out := v_out || jsonb_build_object(
@@ -49,7 +49,7 @@ BEGIN
   END LOOP;
   RETURN v_out;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- task_assignee_set_status: the assignee's ONE legal mutation — status.
 -- Single R3 statement carries the ownership/membership predicate in the same
@@ -121,8 +121,10 @@ BEGIN
       USING ERRCODE = 'BZ132', HINT = '{"type":"notFound"}';
   END IF;
 
-  IF p_status IN ('completed','cancelled') AND v_prev_status NOT IN ('completed','cancelled') THEN
+  IF (p_status IN ('completed','cancelled')) <> (v_prev_status IN ('completed','cancelled')) THEN
     PERFORM public.cancel_source_reminders(v_mailbox_id, 'task', p_task_id);
+  END IF;
+  IF p_status IN ('completed','cancelled') AND v_prev_status NOT IN ('completed','cancelled') THEN
     PERFORM public.finish_task_followup(v_mailbox_id, p_task_id, p_user_id);
   END IF;
 

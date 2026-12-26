@@ -533,3 +533,13 @@ describe('personal mailbox admission', () => {
 		expect(get(personalLease)).toBeNull();
 	});
 });
+
+it('preserves the last login generation across a module reload', async () => {
+	endMailLogin();
+	const last = get(mailLoginGeneration);
+	vi.resetModules();
+	const reloaded = await import('./personalSession');
+	expect(get(reloaded.mailLoginGeneration)).toBe(last);
+	reloaded.endMailLogin();
+	expect(get(reloaded.mailLoginGeneration)).toBe(last + 1);
+});

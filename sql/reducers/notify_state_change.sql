@@ -35,7 +35,7 @@ BEGIN
             HINT = jsonb_build_object('type', 'missing_mailbox')::TEXT;
   END IF;
 
-  v_email_state := bump_email_state(p_mailbox_id);
+  v_email_state := public.bump_email_state(p_mailbox_id);
 
   -- Offline #3: id-bearing callers thread (message_id, op) → precise journal row
   -- in the SAME txn as the bump. NULL callers (transition_message_location et al.)
@@ -47,23 +47,23 @@ BEGIN
   -- NULL from bump_email_state → skip the append (no-op, not a crash).
   IF v_email_state IS NOT NULL THEN
     IF p_message_id IS NOT NULL AND p_op IS NOT NULL THEN
-      PERFORM append_email_change(p_mailbox_id, v_email_state, p_message_id, p_op, p_tag_id);
+      PERFORM public.append_email_change(p_mailbox_id, v_email_state, p_message_id, p_op, p_tag_id);
     ELSE
-      PERFORM append_email_change(p_mailbox_id, v_email_state, NULL, 'resync');
+      PERFORM public.append_email_change(p_mailbox_id, v_email_state, NULL, 'resync');
     END IF;
   END IF;
 
   IF p_tag_id IS NOT NULL THEN
-    PERFORM bump_tag_mailbox_state(p_mailbox_id);
+    PERFORM public.bump_tag_mailbox_state(p_mailbox_id);
     IF v_email_state IS NOT NULL THEN
-      UPDATE tags
+      UPDATE public.tags
          SET imap_modseq = GREATEST(COALESCE(imap_modseq, 0), GREATEST(v_email_state, 0) + 1)
        WHERE id = p_tag_id
          AND mailbox_id = p_mailbox_id;
     END IF;
   END IF;
 
-  PERFORM app_notify(
+  PERFORM public.app_notify(
     'tag:' || p_mailbox_id,
     json_build_object(
       'event',  'state_change',
@@ -75,4 +75,4 @@ BEGIN
 
   RETURN v_email_state;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

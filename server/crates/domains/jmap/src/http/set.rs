@@ -460,6 +460,19 @@ mod tests {
     }
 
     #[test]
+    fn followup_rejects_an_offsetless_reminder() {
+        let request = classify_call(
+            r#"{"accountId":"12","update":{"17":{"flagReminderAt":"2030-02-03T10:30:00"}}}"#,
+            "c1",
+        )
+        .expect("Email/set request");
+        assert_eq!(
+            request.args,
+            SetArgs::Invalid("flagReminderAt must be RFC 3339".into())
+        );
+    }
+
+    #[test]
     fn wave2a_claims_create_snooze_mixed_and_zero_phase() {
         let r = classify_call(
             r#"{"accountId":"12","create":{"a":{}},"update":{"1":{"snoozeUntil":"2026-12-01T08:00:00.000Z"},"2":{"snoozeUntil":null},"3":{"keywords":{"$seen":true}}},"destroy":["4","bad"]}"#,

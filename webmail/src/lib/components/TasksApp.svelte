@@ -34,7 +34,7 @@
 		taskLists, activeView, assignedTasks, listTasks, listLoadError, listViewLoading,
 		loadLists, setActiveView, createTaskList, renameTaskList, deleteTaskList,
 		createListTask, updateListTask, deleteListTask, refreshListTaskTarget,
-		setAssignedStatus, onTaskListPush
+		setAssignedStatus, onTaskListPush, revokeTaskMailLinks
 	} from '$lib/stores/taskLists';
 	import type { Task, ContactCard, TaskActivity, ChecklistItem, TaskList } from '$lib/types/jmap';
 	import {
@@ -321,7 +321,7 @@
 							...task, linkedMessageId: undefined, linkedMessageReceivedAt: undefined,
 						});
 						tasks.update(rows => rows.map(redact));
-						listTasks.update(rows => rows.map(redact));
+						revokeTaskMailLinks();
 						if (editingTask) editingTask = redact(editingTask);
 					},
 					debounceMs: PIM_DEBOUNCE_MS,

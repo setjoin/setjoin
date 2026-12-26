@@ -14,6 +14,7 @@
 		FULL_EMAIL_PROPS,
 		getAccountId,
 		getDelegatedAccounts,
+		isJmapMethodError,
 	} from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import type { ComposeOpts } from '$lib/stores/compose';
@@ -857,11 +858,17 @@
 		const em = store.selectedEmail;
 		if (!em || !guardMutate()) return;
 		const task = taskFromEmail(em, inSharedContext);
-		if (!task) return;
+		const current = workspace();
+		if (!task || !current()) return;
 		try {
 			await createTask(task);
-			showToast(t('triage.task_created'));
+			if (current()) showToast(t('triage.task_created'));
 		} catch (e) {
+			if (!current()) return;
+			if (isJmapMethodError(e, 'alreadyExists')) {
+				showToast(t('triage.task_exists'));
+				return;
+			}
 			store.error = parseError(e).message;
 		}
 	}

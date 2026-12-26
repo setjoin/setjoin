@@ -26,7 +26,8 @@
 				dataTypes: ['Reminder', 'Email', 'Task', 'Calendar'],
 				onRevoke: () => {
 					clearAnnouncements();
-					store.dispose();
+					store.resetForRevoke();
+					return store.load();
 				},
 				debounceMs: REMINDERS_DEBOUNCE_MS,
 				refresh: () => store.load(),
