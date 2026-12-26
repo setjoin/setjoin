@@ -85,18 +85,18 @@ impl fmt::Debug for PlaybackGrant {
 }
 
 impl PlaybackGrant {
-    /// Clamp the requested duration to 1..=MAX_TTL at issuance only.
+    /// Require a positive duration and cap it at MAX_TTL at issuance only.
     pub fn issue(
         policy: PlaybackPolicy,
         now_secs: i64,
         requested_ttl_secs: i64,
     ) -> Result<Self, GrantError> {
-        policy.check(now_secs)?;
-        if now_secs < 0 {
+        if now_secs < 0 || requested_ttl_secs <= 0 {
             return Err(GrantError::InvalidTime);
         }
+        policy.check(now_secs)?;
         let expires_at_secs = now_secs
-            .checked_add(requested_ttl_secs.clamp(1, MAX_TTL))
+            .checked_add(requested_ttl_secs.min(MAX_TTL))
             .ok_or(GrantError::InvalidTime)?;
         Ok(Self {
             binding: policy.binding,
@@ -117,12 +117,12 @@ impl PlaybackGrant {
     /// viewer cannot revoke another viewer's grant. Within the same scope, a
     /// policy denial or generation change permanently retires this grant.
     pub fn validate(&mut self, current: PlaybackPolicy, now_secs: i64) -> Result<(), GrantError> {
-        let access = current.check(self.issued_at_secs);
-        let regressed = now_secs < self.last_checked_secs;
-        self.last_checked_secs = self.last_checked_secs.max(now_secs);
         if current.binding.scope != self.binding.scope {
             return Err(GrantError::ScopeMismatch);
         }
+        let access = current.check(self.issued_at_secs);
+        let regressed = now_secs < self.last_checked_secs;
+        self.last_checked_secs = self.last_checked_secs.max(now_secs);
         // None sorts before every cutoff, so losing revocation history also fails.
         if access.is_err()
             || current.binding != self.binding
@@ -169,11 +169,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_nonpositive_ttls() {
+        for ttl in [i64::MIN, -1, 0] {
+            assert_eq!(
+                PlaybackGrant::issue(policy(), 100, ttl).unwrap_err(),
+                GrantError::InvalidTime
+            );
+        }
+    }
+
+    #[test]
     fn clamps_once_and_expires_at_the_exclusive_deadline() {
         for (requested, ttl) in [
-            (i64::MIN, 1),
-            (-1, 1),
-            (0, 1),
             (1, 1),
             (29, 29),
             (MAX_TTL, MAX_TTL),
@@ -204,7 +211,13 @@ mod tests {
 
     #[test]
     fn issuance_rejects_negative_time_and_overflow_after_clamping() {
-        for (now, ttl) in [(i64::MIN, 1), (-1, 10), (i64::MAX, 0), (i64::MAX - 1, 2)] {
+        let mut revoked = policy();
+        revoked.revoked_through_secs = Some(0);
+        assert_eq!(
+            PlaybackGrant::issue(revoked, -1, 10).unwrap_err(),
+            GrantError::InvalidTime
+        );
+        for (now, ttl) in [(i64::MIN, 1), (-1, 10), (i64::MAX, 1), (i64::MAX - 1, 2)] {
             assert_eq!(
                 PlaybackGrant::issue(policy(), now, ttl).unwrap_err(),
                 GrantError::InvalidTime
@@ -215,8 +228,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_each_scope_substitution_without_retiring_the_real_viewers_grant() {
+    fn scope_mismatches_cannot_advance_the_real_viewers_clock() {
         let mut grant = PlaybackGrant::issue(policy(), 100, 10).unwrap();
+        let future = grant.expires_at_secs().checked_add(100).unwrap();
         let scope = policy().binding.scope;
         for other in [
             Scope {
@@ -234,7 +248,11 @@ mod tests {
         ] {
             let mut current = policy();
             current.binding.scope = other;
-            assert_eq!(grant.validate(current, 101), Err(GrantError::ScopeMismatch));
+            assert_eq!(grant.validate(current, -1), Err(GrantError::ScopeMismatch));
+            assert_eq!(
+                grant.validate(current, future),
+                Err(GrantError::ScopeMismatch)
+            );
         }
         assert_eq!(grant.validate(policy(), 101), Ok(()));
     }
@@ -272,7 +290,7 @@ mod tests {
     }
 
     fn assert_refused(current: PlaybackPolicy, error: GrantError) {
-        assert_eq!(PlaybackGrant::issue(current, 100, 0).unwrap_err(), error);
+        assert_eq!(PlaybackGrant::issue(current, 100, 10).unwrap_err(), error);
         let mut grant = PlaybackGrant::issue(policy(), 100, 10).unwrap();
         assert_eq!(grant.validate(current, 100), Err(error));
         assert_eq!(grant.validate(policy(), 100), Err(GrantError::Denied));
@@ -337,7 +355,7 @@ mod tests {
             let mut invalid = policy();
             invalid.binding.scope.tenant_id = tenant;
             assert_eq!(
-                PlaybackGrant::issue(invalid, 100, 0).unwrap_err(),
+                PlaybackGrant::issue(invalid, 100, 10).unwrap_err(),
                 GrantError::InvalidPolicy
             );
         }

@@ -146,7 +146,7 @@ fn has_broadcast(
         return Err(PolicyError::InvalidBroadcast);
     }
     if body.chars().any(|c| {
-        c.is_control()
+        (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
             || matches!(
                 c,
                 '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
@@ -579,13 +579,25 @@ mod tests {
     }
 
     #[test]
+    fn line_breaks_and_tabs_preserve_broadcast_detection() {
+        let check = |body: &str| SNAPSHOT.check_mentions(USER, Message { body, ..TEXT });
+        for body in ["one\ntwo", "one\rtwo", "one\r\ntwo", "one\ttwo"] {
+            assert_eq!(check(body), Ok(false));
+        }
+        for body in ["update\n@channel", "update\n@all", "update\r\n\t@here"] {
+            assert_eq!(check(body), Ok(true));
+        }
+        assert_eq!(check("@channel\n@all"), Err(InvalidBroadcast));
+    }
+
+    #[test]
     fn malformed_or_conflicting_inputs_never_charge_a_cooldown() -> Result<(), PolicyError> {
         let mut guard = MentionFanoutGuard::default();
         let mut check = |message| guard.admit(OWNER, SNAPSHOT, message, 0);
         let oversized = "x".repeat(MAX_BODY_BYTES + 1);
         for body in [
-            "x\0", "\n", "\u{85}", "\u{061c}", "\u{200f}", "\u{2028}", "\u{2029}", "\u{202e}",
-            "\u{2066}", "\u{2069}", &oversized,
+            "x\0", "\u{b}", "\u{85}", "\u{061c}", "\u{200b}", "\u{200f}", "\u{2028}", "\u{2029}",
+            "\u{202e}", "\u{2066}", "\u{2069}", "\u{feff}", &oversized,
         ] {
             assert_eq!(
                 check(Message {
