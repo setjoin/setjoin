@@ -2477,6 +2477,22 @@ OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
 cloud sync needs separate approval. Retain redacted steps, values, differences,
 approved decisions and reviewer conclusions with the external evidence.
 
+### Migration project authorization (H01, #1006)
+
+The [Stage 0 model](src/lib/migration/migrationProjectAuth.ts) and
+[tests](src/lib/migration/migrationProjectAuth.test.ts) are pure and synthetic.
+H01 stays **default OFF**. The creating organization admin owns the project.
+File and team inventories require separate, unexpired grants with explicit
+object IDs. Mailbox access and desktop sign-in confer no inventory rights.
+Each review checks the current in-memory project snapshot, scope and grant ID.
+Replace the snapshot on cancellation or source change and use a fresh grant ID
+on renewal. Denial, revocation, expiry, incomplete scans and confirmed empty
+results are distinct.
+
+There are no OAuth or Graph calls or target writes. Live server enforcement,
+UI and device checks, and an approved isolated source comparison covering
+read, write denial, expiry and cancellation remain unverified.
+
 ### Shared / library (`src/lib/`)
 
 **JMAP client (`src/lib/jmap/`):**
