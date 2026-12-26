@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 pub mod bdat_chunking_guard;
+pub mod bounce_suppression_ledger;
 mod delivery;
 pub mod dmarc_alignment_eval;
 pub mod dsn_delivery_status;
@@ -28,6 +29,7 @@ pub mod submission;
 mod tls;
 pub mod tls_downgrade_ledger;
 pub mod tnef_summary;
+pub mod verp_bounce_classifier;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use envelope::Envelope;
 use std::{io, sync::Arc, time::Duration};

@@ -6,6 +6,7 @@ mod accepted_drain_adapter_tests;
 pub mod breakout_room_plan;
 pub mod chapter_marker_index;
 pub mod consent_withdrawal_plan;
+pub mod dvr_seek_window;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;

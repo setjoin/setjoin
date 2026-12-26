@@ -10,6 +10,7 @@
 pub mod archive_mailbox_policy;
 pub mod cutover_preflight;
 pub mod cutover_receipt;
+pub mod delegate_send_audit;
 pub mod delegate_send_policy;
 pub mod delegation_drift_diff;
 pub mod distribution_group;
@@ -29,6 +30,7 @@ pub mod migration_shadow;
 pub mod move_throttle_budget;
 pub mod oab_v4;
 pub mod oof_engine;
+pub mod oof_suppression_ledger;
 pub mod permission_migrator;
 pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
