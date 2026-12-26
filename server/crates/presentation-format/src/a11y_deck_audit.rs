@@ -305,19 +305,18 @@ impl<'a> Styles<'a> {
             }
         }
         let mut map = ColorMap::new();
-        let mapping = [page, layout]
-            .into_iter()
-            .find_map(|n| child(n, PM_NS, "clrMapOvr"))
-            .and_then(|n| child(n, A_NS, "overrideClrMapping"))
-            .or_else(|| child(master, PM_NS, "clrMap"));
-        if let Some(node) = mapping {
+        let overrides = [layout, page].into_iter().filter_map(|layer| {
+            child(layer, PM_NS, "clrMapOvr").and_then(|n| child(n, A_NS, "overrideClrMapping"))
+        });
+        for node in child(master, PM_NS, "clrMap").into_iter().chain(overrides) {
             for attr in node.attributes() {
-                if attr.namespace().is_none() {
-                    if map.len() >= 16 || attr.value().len() > 32 {
-                        return Err(LIMIT);
-                    }
-                    map.insert(attr.name(), attr.value());
+                if attr.namespace().is_some() {
+                    continue;
                 }
+                if attr.value().len() > 32 || (map.len() >= 16 && !map.contains_key(attr.name())) {
+                    return Err(LIMIT);
+                }
+                map.insert(attr.name(), attr.value());
             }
         }
         let elements = required(theme, A_NS, "themeElements")?;
@@ -751,9 +750,20 @@ impl SlideAudit<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::fixture::{Fixture, PRESENTATION_PART, PRESENTATION_RELS_PART};
+    use crate::tests::fixture::{
+        Fixture, LAYOUT_PART, MASTER_PART, PRESENTATION_PART, PRESENTATION_RELS_PART,
+    };
 
     const FIRST: &str = "ppt/slides/slide1.xml";
+    const LOW_CONTRAST_TITLE: Finding = Finding {
+        slide: SlideId(256),
+        object: Some(ObjectId(2)),
+        issue: Issue::LowContrast {
+            run: 0,
+            ratio: 1.0,
+            required: 3.0,
+        },
+    };
 
     fn page(objects: &str) -> String {
         format!(
@@ -849,23 +859,70 @@ mod tests {
         let mut deck = Fixture::placeholders();
         deck.replace(FIRST, r#"val="tx1""#, r#"val="bg1""#);
         let report = audit_deck(&deck.bytes()).unwrap();
-        assert_eq!(
-            report.findings.first(),
-            Some(&Finding {
-                slide: SlideId(256),
-                object: Some(ObjectId(2)),
-                issue: Issue::LowContrast {
-                    run: 0,
-                    ratio: 1.0,
-                    required: 3.0
-                },
-            })
-        );
+        assert_eq!(report.findings.first(), Some(&LOW_CONTRAST_TITLE));
         assert!(report.findings.contains(&Finding {
             slide: SlideId(257),
             object: None,
             issue: Issue::MissingTitle,
         }));
+    }
+
+    #[test]
+    fn slide_master_mapping_inherits_layout_override() {
+        let mut deck = Fixture::placeholders();
+        assert!(deck.text(FIRST).contains("<a:masterClrMapping/>"));
+        deck.replace(
+            LAYOUT_PART,
+            "<a:masterClrMapping/>",
+            r#"<a:overrideClrMapping tx1="lt1"/>"#,
+        );
+        let report = audit_deck(&deck.bytes()).unwrap();
+        assert_eq!(report.findings.first(), Some(&LOW_CONTRAST_TITLE));
+    }
+
+    #[test]
+    fn partial_overrides_preserve_master_background_and_layout_text() {
+        let mut deck = Fixture::placeholders();
+        deck.replace(MASTER_PART, r#"bg1="lt1""#, r#"bg1="dk2""#);
+        deck.replace(
+            LAYOUT_PART,
+            "<a:masterClrMapping/>",
+            r#"<a:overrideClrMapping tx1="dk2"/>"#,
+        );
+        deck.replace(
+            FIRST,
+            "<a:masterClrMapping/>",
+            r#"<a:overrideClrMapping tx2="lt1"/>"#,
+        );
+        let report = audit_deck(&deck.bytes()).unwrap();
+        assert_eq!(report.findings.first(), Some(&LOW_CONTRAST_TITLE));
+
+        deck.replace(FIRST, r#"tx2="lt1""#, r#"tx1="lt1""#);
+        let report = audit_deck(&deck.bytes()).unwrap();
+        assert!(!report
+            .findings
+            .iter()
+            .any(|f| { f.slide == SlideId(256) && f.object == Some(ObjectId(2)) }));
+    }
+
+    #[test]
+    fn color_map_limits_count_distinct_keys_across_layers() {
+        let mut deck = Fixture::placeholders();
+        // Four new keys fill the remaining space after the twelve master mappings.
+        deck.replace(
+            LAYOUT_PART,
+            "<a:masterClrMapping/>",
+            r#"<a:overrideClrMapping x1="dk1" x2="dk1" x3="dk1" x4="dk1"/>"#,
+        );
+        deck.replace(
+            FIRST,
+            "<a:masterClrMapping/>",
+            r#"<a:overrideClrMapping tx1="lt1"/>"#,
+        );
+        let report = audit_deck(&deck.bytes()).unwrap();
+        assert_eq!(report.findings.first(), Some(&LOW_CONTRAST_TITLE));
+        deck.replace(FIRST, r#"tx1="lt1""#, r#"x5="lt1""#);
+        assert_eq!(audit_deck(&deck.bytes()), Err(LIMIT));
     }
 
     fn picture(id: u32, attrs: &str, marker: &str, y: i32) -> String {
