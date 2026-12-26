@@ -56,6 +56,21 @@ describe('W19 T40 — risk reset receipts', () => {
 		])).toEqual([]);
 	});
 
+	it('retries skipped users only with unique, current evidence after an interrupted batch', () => {
+		const run = batch([204]);
+		expect(run.accessLost).toBe(false);
+		expect(run.receipts.slice(1).every(row => row.kind === 'skipped')).toBe(true);
+		const retry = riskRetrySelection(run, [checks[4], checks[0], checks[1]]);
+		expect(retry).toEqual([12, 15]);
+		expect(Object.isFrozen(retry)).toBe(true);
+		expect(riskRetrySelection(run, null)).toEqual([]);
+		expect(riskRetrySelection(run, [checks[1], checks[1]])).toEqual([]);
+		expect(riskRetrySelection(run, [
+			{ ...checks[1], permitted: false }, { ...checks[2], verifiedIncomplete: false },
+			{ ...checks[3], updated_at: '2024-06-16T12:00:00Z' }, { ...checks[4], level: 'medium' }
+		])).toEqual([]);
+	});
+
 	it('snapshots reviewed targets and refuses to assign an out-of-order reply to another user', () => {
 		const selected = targets.map(row => ({ ...row }));
 		const plan = reviewRiskBatch(selected, true);
@@ -105,7 +120,19 @@ describe('T40 — device lookup and waiting queue', () => {
 		expect(queueCount(8, 100, true)).toEqual({ matches: 8, possiblyTruncated: false, queueTotal: null });
 		expect(queueCount(100, 100, false)).toEqual({ matches: 100, possiblyTruncated: true, queueTotal: null });
 		expect(queueCount(100, 100, true, 201).queueTotal).toBe(201);
+		expect(queueCount(0, 0, false, 0)).toEqual({ matches: 0, possiblyTruncated: false, queueTotal: 0 });
 	});
+
+	it.each([-1, 0.5, Number.NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+		'withholds the queue total for invalid matches or limit %s', invalid => {
+			const count = queueCount(invalid, 100, false);
+			expect(count).toEqual({ matches: null, possiblyTruncated: true, queueTotal: null });
+			expect(Object.isFrozen(count)).toBe(true);
+			expect(queueCount(8, invalid, false, 20)).toEqual({
+				matches: 8, possiblyTruncated: true, queueTotal: null
+			});
+		}
+	);
 });
 
 describe('T41 — policy impact and lockout', () => {
@@ -170,6 +197,11 @@ describe('T41 — diagnostics, templates and recovery', () => {
 		expect(templateState([], true)).toEqual({ phase: 'empty', manualCreate: true });
 		expect(templateState([], false).manualCreate).toBe(false);
 		expect(templateState(null, true)).toEqual({ phase: 'retry', manualCreate: false });
+	});
+
+	it.each(['   ', '__no_policies__', ' \t__no_policies__\n'])('keeps gap %j in diagnostics', detail => {
+		const gap = { kind: 'scope', detail, severity: 'warning' } as const;
+		expect(coverageDestination(gap, [], true)).toEqual({ view: 'diagnostics' });
 	});
 
 	it('uses the reread policy state after 204 and the location receipt ID after 200', () => {
