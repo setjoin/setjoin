@@ -2477,6 +2477,17 @@ OneNote import, edit, save, reopen and re-edit comparison remain pending. Native
 cloud sync needs separate approval. Retain redacted steps, values, differences,
 approved decisions and reviewer conclusions with the external evidence.
 
+### Webmail 22 health, backup and restore (#912)
+
+The [Stage-0 contract](src/lib/acceptance/webmail22HealthBackup.ts) and
+[tests](src/lib/acceptance/webmail22HealthBackup.test.ts) use pure TypeScript
+and synthetic receipts only. They model localized times, stale reads, job
+tracking and confirmation. A completed backup or scan cannot establish
+[isolated restore evidence](../docs/guides/RESTORE_REHEARSAL.md). The contract
+is OFF by default and performs no system operations. Live server contract
+checks, UI integration and desktop and narrow-screen E2E verification remain
+pending. Use isolated fixtures for deployment, import, backup and restore.
+
 ### Shared / library (`src/lib/`)
 
 **JMAP client (`src/lib/jmap/`):**
