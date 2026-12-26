@@ -151,6 +151,7 @@ pub mod mail_merge_eval;
 mod model;
 mod package;
 pub mod pagination;
+pub mod redline_review_gate;
 pub mod references;
 pub mod review;
 pub mod review_pipeline;
