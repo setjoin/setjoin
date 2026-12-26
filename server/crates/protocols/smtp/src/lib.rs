@@ -27,6 +27,7 @@ pub mod srs_envelope_rewrite;
 pub mod submission;
 mod tls;
 pub mod tls_downgrade_ledger;
+pub mod tlsrpt_dispatch_budget;
 pub mod tnef_summary;
 pub mod verp_bounce_classifier;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
