@@ -27,7 +27,7 @@ BEGIN
         AND m.received_at=(v_p->>'p_source_received_at')::timestamptz
         AND m.message_id=v_p->>'p_message_id' AND m.is_draft AND NOT m.is_deleted
         AND m.submission_handed_off IS FALSE
-        AND NOT public.mail_submission_held(m.mailbox_id,m.id,m.received_at)
+        AND NOT m.held
         AND public.mail_source_fingerprint(m.mailbox_id,m.id,m.received_at)=v_p#>>'{evidence,source_fingerprint}'
       FOR UPDATE;
     IF FOUND THEN

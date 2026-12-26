@@ -89,9 +89,6 @@ BEGIN
     END IF;
 
     IF v_effective_send IS NOT NULL THEN
-        IF public.mail_submission_held(p_mailbox_id,p_message_id,v_received_at) THEN
-            RAISE EXCEPTION 'Cannot schedule held mail' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
-        END IF;
         IF public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
                 v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
             RAISE invalid_parameter_value USING MESSAGE = 'Message has already been submitted';

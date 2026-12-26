@@ -3196,11 +3196,14 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     )
                     .await
                     .expect("owner row visible");
-                    let err = app.execute(
-                        "UPDATE approval_requests SET payload=jsonb_build_object('evidence','{}'::jsonb)
-                         WHERE id=930071 AND requester_user_id=910001",
-                        &[],
-                    ).await.expect_err("mail preparation requires worker authority");
+                    let err = app
+                        .execute(
+                            "UPDATE approval_requests SET payload=jsonb_build_object('evidence','{}'::jsonb)
+                             WHERE id=930071 AND requester_user_id=910001",
+                            &[],
+                        )
+                        .await
+                        .expect_err("mail preparation requires worker authority");
                     assert_eq!(err.code().map(|c| c.code()), Some("42501"));
                     assert_eq!(
                         err.as_db_error().map(|e| e.message()),
@@ -3369,17 +3372,39 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                         .await,
                         1
                     );
-                    assert_eq!(app.execute("UPDATE mailboxes SET jmap_email_state=jmap_email_state+1 WHERE id=920003",&[]).await.expect("authorized mailbox state bump"),1);
-                    assert_eq!(app.execute("DELETE FROM mailbox_delegates WHERE mailbox_id=920003 AND user_id=910003",&[]).await.expect("unbound delegate delete"),0);
-                    assert_insert_denied_42501(app,probe.table,"INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES(920003,910002,'read',910003)","unbound mailbox").await;
+                    assert_eq!(
+                        app.execute(
+                            "UPDATE mailboxes SET jmap_email_state=jmap_email_state+1 WHERE id=920003",
+                            &[],
+                        )
+                        .await
+                        .expect("authorized mailbox state bump"),
+                        1
+                    );
+                    assert_eq!(
+                        app.execute(
+                            "DELETE FROM mailbox_delegates WHERE mailbox_id=920003 AND user_id=910003",
+                            &[],
+                        )
+                        .await
+                        .expect("unbound delegate delete"),
+                        0
+                    );
+                    assert_insert_denied_42501(
+                        app,
+                        probe.table,
+                        "INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES(920003,910002,'read',910003)",
+                        "unbound mailbox",
+                    )
+                    .await;
                     rollback_tx(app).await;
                     for stmt in [
                         "UPDATE mailboxes SET delegated_sent_policy='shared_only' WHERE id=920003",
                         "INSERT INTO scheduled_actions(mailbox_id,action_kind,fire_at) VALUES(920003,'send','2024-06-15')",
-                    ]{
-                        set_scope(app,Some(910003),Some(920003)).await;
-                        let err=app.execute(stmt,&[]).await.expect_err("worker-only change");
-                        assert_eq!(err.code().map(|c|c.code()),Some("42501"));
+                    ] {
+                        set_scope(app, Some(910003), Some(920003)).await;
+                        let err = app.execute(stmt, &[]).await.expect_err("worker-only change");
+                        assert_eq!(err.code().map(|c| c.code()), Some("42501"));
                         rollback_tx(app).await;
                     }
                     set_scope(app, Some(USER_B), Some(MAILBOX_A)).await;
@@ -3395,7 +3420,15 @@ async fn run_live_scoped_matrix(owner: &Client, app: &Client, app_unset: &Client
                     .await;
                     rollback_tx(app).await;
                     set_scope(app, Some(USER_A), Some(MAILBOX_B)).await;
-                    assert_eq!(app.execute("UPDATE mailbox_delegates SET permission=permission WHERE mailbox_id=920001 AND user_id=910003 AND permission='read'", &[]).await.expect("owner retains grant authority"), 1);
+                    assert_eq!(
+                        app.execute(
+                            "UPDATE mailbox_delegates SET permission=permission WHERE mailbox_id=920001 AND user_id=910003 AND permission='read'",
+                            &[],
+                        )
+                        .await
+                        .expect("owner retains grant authority"),
+                        1
+                    );
                     assert_insert_admitted_and_rollback(
                         app,
                         probe.table,

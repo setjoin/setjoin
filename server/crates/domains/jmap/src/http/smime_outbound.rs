@@ -1256,7 +1256,10 @@ mod tests {
         auth["mode"] = json!("send_on_behalf");
         auth["sender_addr"] = json!("actor@example.test");
         let wire = delegated_wire(&wire, &auth).expect("normalized behalf");
-        assert_eq!(wire,b"From: \"Shared\" <shared@example.test>\r\nSender: actor@example.test\r\nSubject: test\r\n\r\n\xff\r\n\r\nbinary");
+        assert_eq!(
+            wire,
+            b"From: \"Shared\" <shared@example.test>\r\nSender: actor@example.test\r\nSubject: test\r\n\r\n\xff\r\n\r\nbinary",
+        );
         assert!(delegated_wire(b"opaque", &auth).is_err());
     }
 

@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(15);
+SELECT plan(23);
 \ir _a03_shared.sql
 
 SELECT mail_delegation_policy_set(:reviewer,:s,'delegate_only','account policy');
@@ -34,6 +34,86 @@ SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','new policy');
 SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('y',:'item'::jsonb))->'notCreated',
   '{}'::jsonb,'shared-only succeeds');
 SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d),1::bigint,'shared-only adds no personal copy');
+
+-- The mailbox policy controls whether S must retain a Sent copy. Only
+-- the source row's own held flag prevents retirement of an existing draft.
+RESET ROLE;
+CREATE FUNCTION pg_temp.a03_draft(p_mb bigint, p_label text, p_held boolean DEFAULT false)
+RETURNS bigint LANGUAGE sql AS $$
+  INSERT INTO public.messages(mailbox_id,folder_id,message_id,from_addr,to_addrs,thread_id,
+                              raw_ref,is_draft,submission_handed_off,held,received_at)
+  SELECT mb.id, get_tag_id('Drafts',mb.id), '<'||p_label||'@mk.test>', mb.email,
+         '[{"email":"out@outside.example"}]', p_label,
+         E'From: '||mb.email||E'\r\nSubject: hold test\r\n\r\nbody', true, false, p_held, '2024-06-15'
+    FROM public.mailboxes mb WHERE mb.id=p_mb
+  RETURNING id
+$$;
+
+CREATE FUNCTION pg_temp.a03_dispatch(p_mb bigint, p_actor bigint, p_personal bigint, p_label text)
+RETURNS jsonb LANGUAGE plpgsql AS $$
+DECLARE
+  v_draft bigint := pg_temp.a03_draft(p_mb,p_label);
+  v_result jsonb;
+  v_action public.scheduled_actions%ROWTYPE;
+BEGIN
+  v_result := public.jmap_email_submission_set(p_mb,p_actor,jsonb_build_object('x',
+    jsonb_build_object('emailId',v_draft::text,'delegateMode','send_as','sendAt',now()+interval '1 hour')));
+  IF v_result#>>'{created,x,undoStatus}' IS DISTINCT FROM 'pending' THEN
+    RETURN v_result;
+  END IF;
+  UPDATE public.scheduled_actions SET fire_at='2024-06-15'
+    WHERE mailbox_id=p_mb AND action_kind='send' AND payload->>'message_id'=v_draft::text
+    RETURNING * INTO STRICT v_action;
+  v_result := public.scheduled_action_send(v_action);
+  IF v_result->>'status' IS DISTINCT FROM 'ok' THEN RETURN v_result; END IF;
+  RETURN (SELECT jsonb_build_array(count(*) FILTER (WHERE mailbox_id=p_mb),
+                                   count(*) FILTER (WHERE mailbox_id=p_personal))
+    FROM public.messages WHERE mailbox_id IN (p_mb,p_personal)
+      AND message_id='<'||p_label||'@mk.test>' AND submission_handed_off
+      AND folder_id=public.get_tag_id('Sent',mailbox_id));
+END;
+$$;
+
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:s,:actor,'full_access',:reviewer);
+SELECT pg_temp.a03_draft(:d,'owner-litigation') AS owner_lit,
+       pg_temp.a03_draft(:d,'owner-retention') AS owner_ret,
+       pg_temp.a03_draft(:s,'held-source',true) AS held_source \gset
+
+UPDATE public.mailboxes SET litigation_hold=true WHERE id IN (:s,:d);
+SELECT is(pg_temp.a03_dispatch(:s,:actor,:d,'shared-litigation'),'[1,0]'::jsonb,
+  'shared_only dispatch retains shared Sent under litigation hold');
+SELECT mail_delegation_policy_set(:reviewer,:s,'both','litigation test');
+SELECT is(pg_temp.a03_dispatch(:s,:actor,:d,'both-litigation'),'[1,1]'::jsonb,
+  'both dispatch retains shared Sent under litigation hold');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',jsonb_build_object(
+  'emailId',:held_source::text,'delegateMode','send_as','sendAt',now()+interval '1 hour')))
+  #>>'{notCreated,x,type}','forbidden','a held delegated source cannot be scheduled for retirement');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',
+  :'item'::jsonb||'{"onSendUndoWindowSeconds":30}'))#>>'{notCreated,x,type}',
+  'forbidden','inline undo cannot create a held stage');
+
+SET LOCAL ROLE setjoin_app;
+SET LOCAL app.current_user_id = :'actor';
+SET LOCAL app.current_mailbox_id = :'d';
+SELECT is(message_schedule(:d,:owner_lit,now()+interval '1 hour')->>'scheduled','true',
+  'owner can schedule an unheld draft under litigation hold');
+
+SET LOCAL ROLE setjoin_worker;
+UPDATE public.mailboxes SET litigation_hold=false WHERE id IN (:s,:d);
+INSERT INTO retention_policies(name,domain_id,action) VALUES ('A03 domain hold',:domain,'hold');
+SELECT is(pg_temp.a03_dispatch(:s,:actor,:d,'both-retention'),'[1,1]'::jsonb,
+  'both dispatch retains shared Sent under domain retention hold');
+SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','retention test');
+SELECT is(pg_temp.a03_dispatch(:s,:actor,:d,'shared-retention'),'[1,0]'::jsonb,
+  'shared_only dispatch retains shared Sent under domain retention hold');
+
+SET LOCAL ROLE setjoin_app;
+SELECT message_schedule(:d,:owner_ret,now()+interval '1 hour')->>'actionId' AS owner_job \gset
+SELECT ok(EXISTS (SELECT 1 FROM public.scheduled_actions WHERE id=:'owner_job'::uuid
+  AND mailbox_id=:d AND action_kind='send' AND dedup_key=id::text),
+  'owner schedule under domain retention hold inserts its UUID dedup key in one write');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -696,6 +696,23 @@ BEGIN
 END;
 $notes_ownership$;
 
+-- V017 owner scheduling relies on the worker-owned SECURITY DEFINER entry.
+DO $schedule_ownership$
+DECLARE
+  v_had_create boolean := has_schema_privilege('setjoin_worker', 'public', 'CREATE');
+BEGIN
+  IF to_regprocedure('public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)') IS NOT NULL THEN
+    IF NOT v_had_create THEN
+      GRANT CREATE ON SCHEMA public TO setjoin_worker;
+    END IF;
+    ALTER FUNCTION public.message_schedule(bigint,bigint,timestamptz,integer,jsonb) OWNER TO setjoin_worker;
+    IF NOT v_had_create THEN
+      REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+    END IF;
+  END IF;
+END;
+$schedule_ownership$;
+
 -- Mark-and-Sweep S3 Blob GC companion tables (V292, #550): FORCE RLS with zero policies
 -- and worker-only table/sequence ACLs. The blanket GRANT above re-widens them whenever
 -- this script runs after V292, so the worker-only posture is restated here (idempotent).

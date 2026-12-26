@@ -723,9 +723,14 @@ BEGIN
     v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
       NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
   END IF;
-  IF (v_future OR (v_delegated AND (v_fire OR v_mailbox.delegated_sent_policy='delegate_only'
-          OR v_source.id IS NOT NULL)))
+  IF v_delegated AND v_mailbox.delegated_sent_policy='delegate_only'
      AND public.mail_submission_held(p_mailbox_id,p_source_message_id,p_source_received_at) THEN
+    RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF v_delegated AND (
+       (v_source.id IS NOT NULL AND v_source.held AND (v_fire OR v_future OR (v_approved AND p_context->>'submit_only'='true')))
+       OR (p_context ? 'inline' AND v_future AND v_mailbox.litigation_hold)
+     ) THEN
     RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
@@ -911,7 +916,7 @@ BEGIN
               RAISE EXCEPTION 'Policy now requires approval' USING ERRCODE='BZ003';
             END IF;
             IF p_context ? 'inline' AND NOT v_future THEN
-              IF public.mail_submission_held(p_mailbox_id,NULL,NULL) THEN
+              IF v_mailbox.litigation_hold THEN
                 RAISE EXCEPTION 'Cannot retire a held inline stage' USING ERRCODE='BZ003';
               END IF;
               v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_unprocessed,false);

@@ -287,11 +287,19 @@ async fn run_case(case: &str) -> Result<(), common::BoxError> {
         }
         if case == "delegate-revoked" {
             // Identical personal bytes must not authorize the revoked account.
-            let inserted = owner.execute(
-                "INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,size_bytes) \
-                 SELECT id,received_at,$1,'personal.txt','text/plain',$2 FROM messages WHERE mailbox_id=$3 AND id=$4",
-                &[&hash,&(SAMPLE.len() as i64),&caller.mailbox,&caller.two_labels]).await?;
-            assert_eq!(inserted,1);
+            let inserted = owner
+                .execute(
+                    "INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,size_bytes) \
+                     SELECT id,received_at,$1,'personal.txt','text/plain',$2 FROM messages WHERE mailbox_id=$3 AND id=$4",
+                    &[
+                        &hash,
+                        &(SAMPLE.len() as i64),
+                        &caller.mailbox,
+                        &caller.two_labels,
+                    ],
+                )
+                .await?;
+            assert_eq!(inserted, 1);
             let window = ReadWindow::open(&db, &owner, &accounts, &hash).await?;
             let first = common::send(
                 address,
@@ -303,7 +311,7 @@ async fn run_case(case: &str) -> Result<(), common::BoxError> {
             )
             .await;
             Representation::Full
-                .check_attachment(first, SAMPLE, Some(&hash), false,true)
+                .check_attachment(first, SAMPLE, Some(&hash), false, true)
                 .await?;
             source.check(&[Read::Head, Read::Full])?;
             window.check().await?;

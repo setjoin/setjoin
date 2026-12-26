@@ -1002,12 +1002,29 @@ impl Submission {
             tx.query(
                 "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
                  FROM smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
-                &[(&user,Type::INT8),(&mailbox,Type::INT8),(&raw_ref,Type::TEXT),(&message_id,Type::TEXT),
-                  (&from_addr,Type::TEXT),(&to_addrs,Type::TEXT),(&cc_addrs,Type::TEXT),(&subject,Type::TEXT),
-                  (&in_reply_to,Type::TEXT),(&references,Type::TEXT),(&body_text,Type::TEXT),(&body_html,Type::TEXT),
-                  (&size,Type::INT8),(&has_attachments,Type::BOOL),(&envelope,Type::TEXT),(&mode,Type::TEXT),
-                  (&header_from,Type::TEXT),(&auth_email,Type::TEXT),(&c.mail_grant,Type::TEXT)]
-            ).await
+                &[
+                    (&user, Type::INT8),
+                    (&mailbox, Type::INT8),
+                    (&raw_ref, Type::TEXT),
+                    (&message_id, Type::TEXT),
+                    (&from_addr, Type::TEXT),
+                    (&to_addrs, Type::TEXT),
+                    (&cc_addrs, Type::TEXT),
+                    (&subject, Type::TEXT),
+                    (&in_reply_to, Type::TEXT),
+                    (&references, Type::TEXT),
+                    (&body_text, Type::TEXT),
+                    (&body_html, Type::TEXT),
+                    (&size, Type::INT8),
+                    (&has_attachments, Type::BOOL),
+                    (&envelope, Type::TEXT),
+                    (&mode, Type::TEXT),
+                    (&header_from, Type::TEXT),
+                    (&auth_email, Type::TEXT),
+                    (&c.mail_grant, Type::TEXT),
+                ],
+            )
+            .await
         } else {
             tx.query(
                 "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
@@ -1095,16 +1112,21 @@ async fn submission_address(
     user: i64,
     address: &str,
 ) -> Option<(i64, String, String, Option<String>)> {
-    let rows=tx.run_user_read_pipelined(principal,
-        "SELECT mb.id,u.email,CASE WHEN mb.user_id=$2 THEN 'owner' ELSE g.permission END,g.instance \
-         FROM public.mailboxes mb JOIN public.users u ON u.id=$2 AND u.enabled \
-         LEFT JOIN LATERAL (SELECT CASE WHEN d.permission='send_on_behalf' THEN d.permission ELSE 'send_as' END permission, \
-             d.grant_instance::text AS instance FROM public.mailbox_delegates d \
-             WHERE d.mailbox_id=mb.id AND d.user_id=$2 AND d.permission IN ('send_as','full_access','send_on_behalf') \
-             ORDER BY CASE d.permission WHEN 'send_as' THEN 1 WHEN 'full_access' THEN 2 ELSE 3 END LIMIT 1) g ON true \
-         WHERE (mb.user_id=$2 OR g.permission IS NOT NULL) AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id) \
-         AND (lower(mb.email)=lower($1) OR EXISTS (SELECT 1 FROM aliases a WHERE a.mailbox_id=mb.id AND lower(a.email)=lower($1)))",
-        &[( &address,Type::TEXT),(&user,Type::INT8)]).await.ok()?;
+    let rows = tx
+        .run_user_read_pipelined(
+            principal,
+            "SELECT mb.id,u.email,CASE WHEN mb.user_id=$2 THEN 'owner' ELSE g.permission END,g.instance \
+             FROM public.mailboxes mb JOIN public.users u ON u.id=$2 AND u.enabled \
+             LEFT JOIN LATERAL (SELECT CASE WHEN d.permission='send_on_behalf' THEN d.permission ELSE 'send_as' END permission, \
+                 d.grant_instance::text AS instance FROM public.mailbox_delegates d \
+                 WHERE d.mailbox_id=mb.id AND d.user_id=$2 AND d.permission IN ('send_as','full_access','send_on_behalf') \
+                 ORDER BY CASE d.permission WHEN 'send_as' THEN 1 WHEN 'full_access' THEN 2 ELSE 3 END LIMIT 1) g ON true \
+             WHERE (mb.user_id=$2 OR g.permission IS NOT NULL) AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id) \
+             AND (lower(mb.email)=lower($1) OR EXISTS (SELECT 1 FROM aliases a WHERE a.mailbox_id=mb.id AND lower(a.email)=lower($1)))",
+            &[(&address, Type::TEXT), (&user, Type::INT8)],
+        )
+        .await
+        .ok()?;
     let [row] = rows.as_slice() else { return None };
     Some((
         row.try_get(0).ok()?,

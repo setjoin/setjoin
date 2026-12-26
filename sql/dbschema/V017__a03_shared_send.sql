@@ -372,7 +372,7 @@ BEGIN
 
   -- message_schedule runs as the worker only after checking the bound owner.
   IF v_send AND NOT public.rls_caller_is_privileged() AND (
-       current_user <> 'setjoin_worker' OR NEW.action_kind <> 'send'
+       TG_OP <> 'INSERT' OR current_user <> 'setjoin_worker' OR NEW.action_kind <> 'send'
        OR NEW.mailbox_id IS DISTINCT FROM NULLIF(current_setting('app.current_mailbox_id',true),'')::bigint
        OR NEW.send_handed_off_at IS NOT NULL OR NEW.status <> 'pending'
        OR NEW.payload - ARRAY['message_id','received_at','undo'] <> '{}'::jsonb
@@ -2357,6 +2357,36 @@ BEGIN
   RETURN true;
 END $$;
 
+CREATE OR REPLACE FUNCTION enqueue_scheduled_action(
+    p_kind       TEXT,
+    p_fire_at    TIMESTAMPTZ,
+    p_payload    JSONB,
+    p_mailbox_id BIGINT,
+    p_dedup_key  TEXT DEFAULT NULL
+) RETURNS UUID AS $$
+DECLARE
+    v_id UUID := gen_random_uuid();
+BEGIN
+    IF p_kind IS NULL OR p_kind NOT IN ('send','snooze','remind','dsn','chat_send') THEN
+        RAISE EXCEPTION 'Unknown action_kind %', p_kind
+            USING ERRCODE = 'BZ036',
+                  HINT = jsonb_build_object('type','bad_action_kind','kind',p_kind)::TEXT;
+    END IF;
+
+    IF p_fire_at IS NULL THEN
+        RAISE EXCEPTION 'fire_at is required'
+            USING ERRCODE = 'BZ037',
+                  HINT = jsonb_build_object('type','fire_at_required')::TEXT;
+    END IF;
+
+    INSERT INTO public.scheduled_actions (id, action_kind, fire_at, payload, mailbox_id, dedup_key)
+    VALUES (v_id, p_kind, p_fire_at, COALESCE(p_payload, '{}'::JSONB), p_mailbox_id,
+            COALESCE(p_dedup_key, CASE WHEN p_kind IN ('send', 'chat_send') THEN v_id::TEXT END));
+
+    RETURN v_id;
+END;
+$$ LANGUAGE plpgsql;
+
 CREATE OR REPLACE FUNCTION message_schedule(
     p_mailbox_id    BIGINT,
     p_message_id    BIGINT,
@@ -2433,9 +2463,6 @@ BEGIN
     END IF;
 
     IF v_effective_send IS NOT NULL THEN
-        IF public.mail_submission_held(p_mailbox_id,p_message_id,v_received_at) THEN
-            RAISE EXCEPTION 'Cannot schedule held mail' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
-        END IF;
         IF public.rule_replay_eligible(p_mailbox_id, p_message_id, v_received_at,
                 v_msg.is_draft, v_msg.scheduled_at, v_msg.submission_handed_off, true) THEN
             RAISE invalid_parameter_value USING MESSAGE = 'Message has already been submitted';
@@ -3211,9 +3238,14 @@ BEGIN
     v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
       NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
   END IF;
-  IF (v_future OR (v_delegated AND (v_fire OR v_mailbox.delegated_sent_policy='delegate_only'
-          OR v_source.id IS NOT NULL)))
+  IF v_delegated AND v_mailbox.delegated_sent_policy='delegate_only'
      AND public.mail_submission_held(p_mailbox_id,p_source_message_id,p_source_received_at) THEN
+    RAISE EXCEPTION 'Shared copy required by hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF v_delegated AND (
+       (v_source.id IS NOT NULL AND v_source.held AND (v_fire OR v_future OR (v_approved AND p_context->>'submit_only'='true')))
+       OR (p_context ? 'inline' AND v_future AND v_mailbox.litigation_hold)
+     ) THEN
     RAISE EXCEPTION 'Submission conflicts with hold' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
   END IF;
   PERFORM set_config('app.smtp_dlp_attachments','',true);
@@ -3399,7 +3431,7 @@ BEGIN
               RAISE EXCEPTION 'Policy now requires approval' USING ERRCODE='BZ003';
             END IF;
             IF p_context ? 'inline' AND NOT v_future THEN
-              IF public.mail_submission_held(p_mailbox_id,NULL,NULL) THEN
+              IF v_mailbox.litigation_hold THEN
                 RAISE EXCEPTION 'Cannot retire a held inline stage' USING ERRCODE='BZ003';
               END IF;
               v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_unprocessed,false);
@@ -4497,7 +4529,7 @@ BEGIN
         AND m.received_at=(v_p->>'p_source_received_at')::timestamptz
         AND m.message_id=v_p->>'p_message_id' AND m.is_draft AND NOT m.is_deleted
         AND m.submission_handed_off IS FALSE
-        AND NOT public.mail_submission_held(m.mailbox_id,m.id,m.received_at)
+        AND NOT m.held
         AND public.mail_source_fingerprint(m.mailbox_id,m.id,m.received_at)=v_p#>>'{evidence,source_fingerprint}'
       FOR UPDATE;
     IF FOUND THEN
@@ -5934,6 +5966,7 @@ BEGIN
     ('public.message_to_jmap_email(public.messages)',true,false),
     ('public.jmap_email_set_create(bigint,jsonb)',true,false),
     ('public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)',false,true),
+    ('public.enqueue_scheduled_action(text,timestamptz,jsonb,bigint,text)',true,false),
     ('public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)',true,true),
     ('public.message_cancel(bigint,bigint)',true,false),
     ('public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)',true,false),

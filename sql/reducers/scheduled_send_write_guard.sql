@@ -15,7 +15,7 @@ BEGIN
 
   -- message_schedule runs as the worker only after checking the bound owner.
   IF v_send AND NOT public.rls_caller_is_privileged() AND (
-       current_user <> 'setjoin_worker' OR NEW.action_kind <> 'send'
+       TG_OP <> 'INSERT' OR current_user <> 'setjoin_worker' OR NEW.action_kind <> 'send'
        OR NEW.mailbox_id IS DISTINCT FROM NULLIF(current_setting('app.current_mailbox_id',true),'')::bigint
        OR NEW.send_handed_off_at IS NOT NULL OR NEW.status <> 'pending'
        OR NEW.payload - ARRAY['message_id','received_at','undo'] <> '{}'::jsonb

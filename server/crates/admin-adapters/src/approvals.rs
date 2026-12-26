@@ -109,7 +109,9 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     };
                     return match outcome {
                         CommandOutcome::Committed(status) => {
- let verb = if status == "apply_failed" { "approved, but sending authority is unavailable and delivery failed" } else if cap.decision() == "approve" {
+                            let verb = if status == "apply_failed" {
+                                "approved, but sending authority is unavailable and delivery failed"
+                            } else if cap.decision() == "approve" {
                                 "approved"
                             } else {
                                 "denied"

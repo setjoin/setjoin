@@ -1482,6 +1482,7 @@ The [dispatch contract](../DOX.md#delegated-send-v017) and [PG17 checks](../A03_
 | `public.message_to_jmap_email(public.messages)` | [message_to_jmap_email.sql](message_to_jmap_email.sql) | application and worker |
 | `public.jmap_email_set_create(bigint,jsonb)` | [jmap_email.sql](jmap_email.sql) | application and worker |
 | `public.mail_draft_submission_authorize(bigint,bigint,uuid,bigint,bigint,bigint,timestamptz)` | [mail_draft_submission_authorize.sql](mail_draft_submission_authorize.sql) | worker |
+| `public.enqueue_scheduled_action(text,timestamptz,jsonb,bigint,text)` | [scheduled_action_enqueue.sql](scheduled_action_enqueue.sql) | application and worker |
 | `public.message_schedule(bigint,bigint,timestamptz,integer,jsonb)` | [message_lifecycle.sql](message_lifecycle.sql) | application and worker |
 | `public.message_cancel(bigint,bigint)` | [message_lifecycle.sql](message_lifecycle.sql) | application and worker |
 | `public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz)` | [send.sql](send.sql) | application and worker |
