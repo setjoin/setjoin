@@ -7,6 +7,7 @@
 
 use crate::inbound::dmarc_align;
 pub use dmarc_align::{Alignment, Evaluation, ParseError, Policy, MAX_RECORD_BYTES};
+use std::fmt;
 
 /// Same budget as the SMTP transport policy. Never truncate verified signatures.
 pub const MAX_DKIM_PASSES: usize = 64;
@@ -48,7 +49,7 @@ pub enum DomainStatus {
     NxDomain,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     /// One ASCII DNS name per author across all From fields, without deduplication.
     pub from_domains: &'a [&'a str],
@@ -61,6 +62,17 @@ pub struct Request<'a> {
     pub dkim_passes: &'a [&'a str],
     /// Uniform per-message value chosen by the receiver, independent of the sender.
     pub sample_seed: u64,
+}
+
+impl fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("from_count", &self.from_domains.len())
+            .field("from_status", &self.from_status)
+            .field("has_spf_pass", &self.spf_pass.is_some())
+            .field("dkim_pass_count", &self.dkim_passes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +136,31 @@ mod tests {
             spf_pass: None,
             dkim_passes: &[],
             sample_seed: 0,
+        }
+    }
+
+    #[test]
+    fn request_debug_omits_all_identities_and_sampling_seed() {
+        let input = Request {
+            from_domains: &["sender@author.test"],
+            policy_domain: "policy.test",
+            spf_pass: Some("bounce.test"),
+            dkim_passes: &["signer.test"],
+            sample_seed: 123456,
+            ..request()
+        };
+        for debug in [format!("{input:?}"), format!("{input:#?}")] {
+            assert!(debug.contains("Request"));
+            for private in [
+                "sender",
+                "author",
+                "policy.test",
+                "bounce",
+                "signer",
+                "123456",
+            ] {
+                assert!(!debug.contains(private));
+            }
         }
     }
 

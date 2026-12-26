@@ -112,9 +112,9 @@ pub fn validate_arc_chain(headers: &[(&str, &str)]) -> Result<Option<ArcChain>, 
         let results = results.ok_or(ArcError::MissingHeader)?;
         let signature = signature.ok_or(ArcError::MissingHeader)?;
         let seal = seal.ok_or(ArcError::MissingHeader)?;
-        check_seal(payload(seal, instance)?, instance)?;
-        check_signature(payload(signature, instance)?)?;
-        check_results(payload(results, instance)?)?;
+        check_seal(seal, instance)?;
+        check_signature(signature, instance)?;
+        check_results(results, instance)?;
 
         // No value can inject a delimiter. Collapsing spaces only shrinks it.
         for (name, value) in [(RESULTS, results), (SIGNATURE, signature), (SEAL, seal)] {
@@ -137,12 +137,9 @@ pub fn validate_arc_chain(headers: &[(&str, &str)]) -> Result<Option<ArcChain>, 
     }))
 }
 
-fn payload(value: &str, expected: usize) -> Result<&str, ArcError> {
-    let (prefix, rest) = value.split_once(';').ok_or(ArcError::InvalidInstance)?;
-    let (name, digits) = prefix.split_once('=').ok_or(ArcError::InvalidInstance)?;
+fn check_instance(digits: &str, expected: usize) -> Result<(), ArcError> {
     let digits = digits.trim();
-    if name.trim() != "i"
-        || !(1..=2).contains(&digits.len())
+    if !(1..=2).contains(&digits.len())
         || digits.starts_with('0')
         || !digits.bytes().all(|b| b.is_ascii_digit())
     {
@@ -157,7 +154,7 @@ fn payload(value: &str, expected: usize) -> Result<&str, ArcError> {
     if instance != expected {
         return Err(ArcError::UnexpectedInstance);
     }
-    Ok(rest.trim())
+    Ok(())
 }
 
 fn dns_name(name: &str) -> bool {
@@ -174,14 +171,28 @@ fn dns_name(name: &str) -> bool {
 
 // Split once so base64 padding remains part of the value. Only lowercase
 // tag names are admitted, including extensions, to avoid ambiguous aliases.
-fn tags(input: &str) -> Result<BTreeMap<&str, &str>, ArcError> {
+fn tags(input: &str, instance: usize) -> Result<BTreeMap<&str, &str>, ArcError> {
+    let input = input.trim();
+    let pairs = input.strip_suffix(';').unwrap_or(input).split(';');
+    // AMS and AS carry i as an ordinary tag, outside the other tags' budget.
+    let mut instances = pairs.clone().filter_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name.trim() == "i").then_some(value)
+    });
+    check_instance(instances.next().ok_or(ArcError::InvalidInstance)?, instance)?;
+    if instances.next().is_some() {
+        return Err(ArcError::DuplicateTag);
+    }
     let mut tags = BTreeMap::new();
-    for pair in input.strip_suffix(';').unwrap_or(input).split(';') {
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').ok_or(ArcError::InvalidTag)?;
+        let (name, value) = (name.trim(), value.trim());
+        if name == "i" {
+            continue;
+        }
         if tags.len() >= MAX_TAGS {
             return Err(ArcError::TooManyTags);
         }
-        let (name, value) = pair.split_once('=').ok_or(ArcError::InvalidTag)?;
-        let (name, value) = (name.trim(), value.trim());
         if !name.starts_with(|c: char| c.is_ascii_lowercase())
             || !name
                 .bytes()
@@ -190,7 +201,7 @@ fn tags(input: &str) -> Result<BTreeMap<&str, &str>, ArcError> {
         {
             return Err(ArcError::InvalidTag);
         }
-        if name == "i" || tags.insert(name, value).is_some() {
+        if tags.insert(name, value).is_some() {
             return Err(ArcError::DuplicateTag);
         }
     }
@@ -223,7 +234,7 @@ fn tags(input: &str) -> Result<BTreeMap<&str, &str>, ArcError> {
 }
 
 fn check_seal(input: &str, instance: usize) -> Result<(), ArcError> {
-    let tags = tags(input)?;
+    let tags = tags(input, instance)?;
     if tags
         .keys()
         .any(|k| !matches!(*k, "a" | "b" | "cv" | "d" | "s" | "t"))
@@ -241,8 +252,8 @@ fn check_seal(input: &str, instance: usize) -> Result<(), ArcError> {
     Ok(())
 }
 
-fn check_signature(input: &str) -> Result<(), ArcError> {
-    let tags = tags(input)?;
+fn check_signature(input: &str, instance: usize) -> Result<(), ArcError> {
+    let tags = tags(input, instance)?;
     let signed = tags.get("h").ok_or(ArcError::MissingTag)?;
     if !tags.contains_key("bh") {
         return Err(ArcError::MissingTag);
@@ -267,7 +278,13 @@ fn check_signature(input: &str) -> Result<(), ArcError> {
 
 // AAR methods can repeat. Semicolons inside comments or quoted property
 // values are data, so only check for additional i= at method boundaries.
-fn check_results(input: &str) -> Result<(), ArcError> {
+fn check_results(input: &str, instance: usize) -> Result<(), ArcError> {
+    let (prefix, input) = input.split_once(';').ok_or(ArcError::InvalidInstance)?;
+    let (name, digits) = prefix.split_once('=').ok_or(ArcError::InvalidInstance)?;
+    if name.trim() != "i" {
+        return Err(ArcError::InvalidInstance);
+    }
+    check_instance(digits, instance)?;
     let (service, results) = input.split_once(';').ok_or(ArcError::InvalidResults)?;
     if !dns_name(service.trim()) {
         return Err(ArcError::InvalidResults);
@@ -416,7 +433,31 @@ mod tests {
     }
 
     #[test]
-    fn strict_instance_prefix_on_all_fields() {
+    fn instance_is_an_unordered_tag_only_in_signatures_and_seals() {
+        for index in [0, 1] {
+            let mut fields = chain(1);
+            let rest = fields[index].1.strip_prefix("i=1; ").unwrap().to_owned();
+            fields[index].1 = rest.clone();
+            assert_eq!(validate(&fields).unwrap_err(), InvalidInstance);
+            for value in [rest.replacen("; ", "; i = 1; ", 1), format!("{rest}; i=1")] {
+                fields[index].1 = value.clone();
+                let parsed = validate(&fields).unwrap().unwrap();
+                assert!(std::str::from_utf8(parsed.canonical_headers())
+                    .unwrap()
+                    .contains(&value));
+                fields[index].1.push_str("; i=1");
+                assert_eq!(validate(&fields).unwrap_err(), DuplicateTag);
+            }
+            fields[index].1 = format!("{rest}; i=2");
+            assert_eq!(validate(&fields).unwrap_err(), UnexpectedInstance);
+        }
+        let mut fields = FIRST;
+        fields[2].1 = "mx.test; i=1; none";
+        assert_eq!(validate_arc_chain(&fields).unwrap_err(), InvalidInstance);
+    }
+
+    #[test]
+    fn strict_instance_syntax_on_all_fields() {
         for bad in [
             "",
             "I=1",

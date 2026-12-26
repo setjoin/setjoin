@@ -29,7 +29,7 @@ pub struct Snapshot<'a> {
     pub limit_bytes: u64,
     /// All additional RFC 9208 limits. Empty means explicitly no other roots.
     pub quota_roots: &'a [QuotaRoot<'a>],
-    /// Non-system keywords accepted by this destination.
+    /// Keywords and client-settable system flags accepted by this destination.
     pub allowed_flags: &'a [&'a str],
 }
 
@@ -39,6 +39,7 @@ pub struct Snapshot<'a> {
 pub struct Entry<'a> {
     pub key: FolderKey,
     pub literal_bytes: u64,
+    /// Every flag must be allowlisted and authorized for this principal.
     pub flags: &'a [&'a str],
     /// Decoded RFC 3501 date-time without quotes. None uses delivery time.
     pub internal_date: Option<&'a str>,
@@ -90,7 +91,7 @@ pub fn plan_multiappend<'a>(
     if entries.is_empty() || entries.len() > MAX_MESSAGES {
         return Err(Error::InvalidCount);
     }
-    validate_keywords(snapshot.allowed_flags)?;
+    validate_flags(snapshot.allowed_flags)?;
     let mut total_bytes = 0_u64;
     for entry in entries {
         if entry.key != key {
@@ -105,11 +106,18 @@ pub fn plan_multiappend<'a>(
         if total_bytes > MAX_BATCH_BYTES {
             return Err(Error::BatchTooLarge);
         }
-        if !entry.flags.is_empty() && !snapshot.rights.allows(Permission::WriteFlags) {
-            return Err(Error::AccessDenied);
-        }
-        validate_keywords(entry.flags)?;
+        validate_flags(entry.flags)?;
         for flag in entry.flags {
+            let permission = if flag.eq_ignore_ascii_case(r"\Seen") {
+                Permission::SetSeen
+            } else if flag.eq_ignore_ascii_case(r"\Deleted") {
+                Permission::SetDeleted
+            } else {
+                Permission::WriteFlags
+            };
+            if !snapshot.rights.allows(permission) {
+                return Err(Error::AccessDenied);
+            }
             if !snapshot
                 .allowed_flags
                 .iter()
@@ -173,20 +181,29 @@ fn check_quota(snapshot: Snapshot<'_>, bytes: u64, count: u64) -> Result<(), Err
     Ok(())
 }
 
-// RFC 3501 flag-keyword is an atom. A backslash cannot be authorized by
-// adding a system flag to the keyword allowlist.
-fn validate_keywords(mut flags: &[&str]) -> Result<(), Error> {
+// RFC 3501 §2.3.2. Only the server may set \Recent.
+const SYSTEM_FLAGS: [&str; 5] = [r"\Seen", r"\Answered", r"\Flagged", r"\Deleted", r"\Draft"];
+
+fn validate_flags(mut flags: &[&str]) -> Result<(), Error> {
     if flags.len() > MAX_FLAGS {
         return Err(Error::InvalidFlag);
     }
     while let Some((flag, rest)) = flags.split_first() {
         if flag.is_empty()
             || flag.len() > MAX_FLAG_BYTES
-            || !flag
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b))
             || rest.iter().any(|other| other.eq_ignore_ascii_case(flag))
         {
+            return Err(Error::InvalidFlag);
+        }
+        let valid = if flag.starts_with('\\') {
+            SYSTEM_FLAGS
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(flag))
+        } else {
+            flag.bytes()
+                .all(|b| b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b))
+        };
+        if !valid {
             return Err(Error::InvalidFlag);
         }
         flags = rest;
@@ -498,11 +515,59 @@ mod tests {
     }
 
     #[test]
-    fn only_distinct_allowlisted_keywords_are_accepted() {
+    fn system_flags_require_destination_support_and_individual_rights() {
+        let rights = evaluate(DelegateRole::Editor.grant(), "");
+        let mut dest = snapshot(&rights);
+        dest.allowed_flags = &SYSTEM_FLAGS;
+        let entry = Entry {
+            flags: &[r"\seen", r"\ANSWERED", r"\Flagged", r"\Deleted", r"\Draft"],
+            ..ENTRY
+        };
+        assert!(plan_multiappend(dest, &[ENTRY, entry]).is_ok());
+        for (flag, removed) in [(r"\Seen", "-s"), (r"\Deleted", "-t"), (r"\Draft", "-w")] {
+            let entries = [
+                ENTRY,
+                Entry {
+                    flags: &[flag],
+                    ..ENTRY
+                },
+            ];
+            assert_eq!(
+                plan_multiappend(snapshot(&rights), &entries),
+                Err(Error::InvalidFlag)
+            );
+            let limited = evaluate(DelegateRole::Editor.grant(), removed);
+            let denied = Snapshot {
+                rights: &limited,
+                ..dest
+            };
+            assert_eq!(plan_multiappend(denied, &entries), Err(Error::AccessDenied));
+        }
+        let duplicate = Entry {
+            flags: &[r"\Seen", r"\SEEN"],
+            ..ENTRY
+        };
+        assert_eq!(
+            plan_multiappend(dest, &[duplicate]),
+            Err(Error::InvalidFlag)
+        );
+    }
+
+    #[test]
+    fn only_distinct_allowlisted_flags_are_accepted() {
         let rights = evaluate(DelegateRole::Editor.grant(), "");
         let dest = snapshot(&rights);
         for flag in [
-            "", "\\Seen", "\\Recent", "\\*", "a b", "a\r\n", "a]", "(a)", "a*",
+            "",
+            r"\Unknown",
+            r"\Recent",
+            r"\*",
+            r"a\b",
+            "a b",
+            "a\r\n",
+            "a]",
+            "(a)",
+            "a*",
         ] {
             let flags = &[flag];
             let entry = Entry { flags, ..ENTRY };
@@ -524,11 +589,11 @@ mod tests {
             );
         }
         assert_eq!(
-            validate_keywords(&["project"; MAX_FLAGS + 1]),
+            validate_flags(&["project"; MAX_FLAGS + 1]),
             Err(Error::InvalidFlag)
         );
         assert_eq!(
-            validate_keywords(&[&"x".repeat(MAX_FLAG_BYTES + 1)]),
+            validate_flags(&[&"x".repeat(MAX_FLAG_BYTES + 1)]),
             Err(Error::InvalidFlag)
         );
     }
