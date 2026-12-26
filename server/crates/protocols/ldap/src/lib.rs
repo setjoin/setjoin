@@ -26,6 +26,7 @@ pub mod proxy_address_resolver;
 pub mod range_retrieval_guard;
 pub mod referral_ssrf_guard;
 pub mod schema_attr_validator;
+pub mod search_timeout_guard;
 mod tls;
 pub mod vlv_cursor_cap;
 pub mod vlv_sort_plan;
