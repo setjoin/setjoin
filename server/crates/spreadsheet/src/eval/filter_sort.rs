@@ -14,10 +14,10 @@ enum Axis {
     Columns,
 }
 
-struct Grid {
-    rows: usize,
-    cols: usize,
-    cells: Vec<Value>,
+pub(super) struct Grid {
+    pub(super) rows: usize,
+    pub(super) cols: usize,
+    pub(super) cells: Vec<Value>,
 }
 
 fn invalid() -> Value {
@@ -25,7 +25,7 @@ fn invalid() -> Value {
 }
 
 impl Grid {
-    fn read(arg: Option<Value>, ctx: &mut EvalContext<'_>) -> Result<Self, Value> {
+    pub(super) fn read(arg: Option<Value>, ctx: &mut EvalContext<'_>) -> Result<Self, Value> {
         let value = arg.ok_or_else(invalid)?;
         if matches!(value, Value::Empty) {
             return Err(invalid());
@@ -200,7 +200,7 @@ fn filter_matches(
 // Equality uses the actual error code and keeps blank distinct from zero.
 // Floating point inputs are finite. Normalize signed zero before hashing.
 #[derive(PartialEq, Eq, Hash)]
-enum Key {
+pub(super) enum Key {
     Number(u64),
     Text(String),
     Logical(bool),
@@ -209,7 +209,11 @@ enum Key {
 }
 
 impl Key {
-    fn new(value: &Value, ctx: &mut EvalContext<'_>, passes: usize) -> Result<Self, Value> {
+    pub(super) fn new(
+        value: &Value,
+        ctx: &mut EvalContext<'_>,
+        passes: usize,
+    ) -> Result<Self, Value> {
         let units = match value {
             Value::Text(text) | Value::Error(text) => text.len().saturating_add(1),
             _ => 1,
@@ -227,7 +231,7 @@ impl Key {
         }
     }
 
-    fn compare(&self, other: &Self, descending: bool) -> Ordering {
+    pub(super) fn compare(&self, other: &Self, descending: bool) -> Ordering {
         use Key::*;
         let order = match (self, other) {
             (Blank, Blank) | (Error(_), Error(_)) => Ordering::Equal,

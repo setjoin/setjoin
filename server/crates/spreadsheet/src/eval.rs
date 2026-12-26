@@ -34,6 +34,8 @@ mod functions_x12;
 pub(crate) mod functions_x13;
 #[path = "functions_x14.rs"]
 mod functions_x14;
+#[path = "functions_x31.rs"]
+pub(crate) mod functions_x31;
 mod info;
 mod lambda;
 mod legacy;
@@ -515,6 +517,7 @@ impl<'a> Parser<'a> {
                         functions_x01::align_sum_range(&mut args);
                     }
                     return Ok(if self.bind_calls {
+                        functions_x31::bind_aggregate(&name, &mut args);
                         functions_x06::bind_call(name, args)
                     } else {
                         Expr::Call { name, args }
@@ -2307,6 +2310,7 @@ pub(crate) fn is_builtin(upper: &str) -> bool {
 }
 
 enum Builtin {
+    Microsoft365,
     Reference(std::ops::RangeInclusive<usize>),
     Lambda,
     Filter,
@@ -2322,6 +2326,7 @@ fn resolve_call(upper: &str) -> Option<Builtin> {
         return Some(Builtin::Reference(arity));
     }
     Some(match upper {
+        _ if functions_x31::is_function(canonical) => Builtin::Microsoft365,
         _ if lambda::is_function(canonical) => Builtin::Lambda,
         "FILTER" | "_XLFN._XLWS.FILTER" | "_XLFN.FILTER" => Builtin::Filter,
         "IF" | "IFS" | "SWITCH" | "_XLFN.IFS" | "_XLFN.SWITCH" => Builtin::Conditional,
@@ -2459,6 +2464,10 @@ fn evaluate_call<'a>(
         evaluated.push(value);
     }
     let result = match call {
+        Some(Builtin::Microsoft365) => {
+            functions_x31::evaluate(canonical, evaluated, sheet_index, ctx, depth)
+                .unwrap_or_else(|error| error)
+        }
         Some(Builtin::Generate(generator)) => generator
             .evaluate(args, evaluated, ctx)
             .unwrap_or_else(Value::Error),

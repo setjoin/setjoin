@@ -13,7 +13,7 @@ fn blocked_error(name: &str) -> Option<&'static str> {
     match name {
         "CALL" | "REGISTER.ID" | "WEBSERVICE" => Some(ERR_VALUE),
         "RTD" => Some(ERR_NA),
-        "IMAGE" | "STOCKHISTORY" => Some("#BLOCKED!"),
+        "IMAGE" | "STOCKHISTORY" | "DETECTLANGUAGE" | "TRANSLATE" => Some("#BLOCKED!"),
         _ => None,
     }
 }
