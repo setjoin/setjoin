@@ -35,6 +35,7 @@ pub mod rsvp_authority_guard;
 pub mod scheduling_engine;
 pub mod series_dst_verifier;
 pub mod sql;
+pub mod sync_token_guard;
 pub mod task_dependency_dag;
 pub mod vcard_merge;
 pub mod vtimezone_validator;
