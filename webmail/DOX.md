@@ -3112,6 +3112,28 @@ A refusal models rollback of the whole confirmation and
 returns no reservations. No live server, UI, database, Odoo or migration runs.
 Host integration and transactional rollback remain unverified.
 
+#### ERP semantic writer registry (T07)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpSemanticWriterRegistry.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+It checks a fixture's model, field, dynamic value and auxiliary unique structure
+inventory against declarations and scanned write points from one build. Each
+fact has one domain responsible for Rust calculation and SQL commit through a
+reducer or an explicitly allowed single statement. A change trace requires a
+current company grant, matching row and fact revisions, and a bound receipt.
+
+Static ownership is independent of the physical database owner and shared
+roles. The [synthetic cases](src/lib/erp/erpSemanticWriterRegistry.test.ts)
+compare effective grants before and after reconfiguration with the minimum
+derived from the supplied T04 classifications. They cover omitted declarations,
+wrong owners, second writers, cross-domain writes and excess privileges.
+
+Scan completeness is a fixture assumption. No live server, UI, database, Odoo
+or migration execution occurs. T07 remains on hold for authorized host evidence.
+For `rescan_writers`, the integrator must repeat the actual write-point scan and
+negative controls on the same build as T09 and T10 and after later write-path
+changes. This follow-up does not gate T09 or T10 or grant G0 acceptance.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
