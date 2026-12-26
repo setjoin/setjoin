@@ -14,6 +14,7 @@ pub mod eas_policy;
 pub mod eas_provision;
 pub mod eas_search;
 pub mod eas_session_engine;
+pub mod eas_smart_reply_mime;
 pub mod eas_sync;
 pub mod eas_wbxml_vectors;
 pub mod ews_availability;
