@@ -2033,6 +2033,59 @@ incremental and full recalculation and save/reopen. **Native Windows
 Excel LTSC 2024 parity remains pending**, including text formatting,
 domain errors and numerical agreement on these fixtures.
 
+### Information and sheet attributes (X25, #1099)
+
+`src/eval/info.rs` uses the workbook, formula location and current calculation
+overlay. It never reads the filesystem, environment, OS, user identity, machine
+name, memory statistics or server configuration. Selectors are case-insensitive.
+Imported formula caches remain untrusted until recalculation.
+
+- `CELL(key, reference)` uses the upper-left cell. `address` gives absolute
+  A1 text such as `$AA$7` without any sheet, workbook or path prefix.
+  `row` and `col` are one-based. `contents` gives the evaluated value, with
+  blanks as zero and dates as serials. `type` gives `b` for a blank, `l` for
+  text and `v` otherwise. `filename` always gives empty text, including after
+  open, save and reopen. This models an unsaved workbook.
+- `CELL("format", reference)` returns a classification only. Supported codes
+  include fixed (`F0`, `F2`), grouped (`,0`, `,2`), dollar currency (`C0`,
+  `C2`), percent (`P0`, `P2`), scientific (`S2`) and common date and time
+  patterns (`D1`–`D9`). A red negative section adds `-`, and parentheses
+  add `()`. General and unrecognized formats give `G`. Custom and localized
+  format parity is limited to the patterns in `format_code`.
+- Without a reference, `CELL` uses the formula cell for coordinates and
+  formatting because there is no interactive selection. `filename` still
+  gives empty text. Omitted-reference `contents` and `type`, unsupported
+  selectors and non-reference arguments give `#VALUE!`. A broken reference
+  gives `#REF!`.
+- `INFO("numfile")` counts worksheets in this workbook alone.
+  `INFO("recalc")` returns `Manual` for workbook `calcMode="manual"` and
+  `Automatic` otherwise. All other selectors, including `directory`, `origin`,
+  `osversion`, `release`, `system`, `memavail`, `memused` and `totmem`, give
+  `#VALUE!`. No host fallback exists.
+- `SHEET()` gives the caller's one-based position. A reference selects its
+  sheet and a text name uses case-insensitive lookup (unknown gives `#N/A`).
+  `SHEETS()` counts workbook sheets. A valid single-sheet reference gives
+  one and an invalid reference gives `#REF!`. The existing external and 3D
+  reference restrictions still apply. `ISREF` recognizes cells, ranges and
+  live spill references, including named references. Computed arrays and
+  literals give false. `ISFORMULA` inspects the first referenced cell's
+  formula and rejects non-references with `#VALUE!`.
+- `NA()` returns `#N/A`. `ERROR.TYPE` assigns 1 through 8 in order to
+  `#NULL!`, `#DIV/0!`, `#VALUE!`, `#REF!`, `#NAME?`, `#NUM!`, `#N/A` and
+  `#GETTING_DATA`. Other inputs give `#N/A`. `ISERROR` recognizes all
+  supported errors, `ISERR` excludes `#N/A`, and `ISNA` recognizes only
+  `#N/A`. Internal cycles bypass these handlers and retain C02 reporting.
+- `TYPE` returns 1 for numbers and blanks, 2 for text, 4 for logicals,
+  16 for errors and 64 for arrays and multi-cell ranges. `N` preserves
+  numbers, serials and errors, converts true to one and other values to
+  zero. `ISBLANK`, `ISLOGICAL`, `ISNUMBER`, `ISTEXT` and `ISNONTEXT` inspect
+  the value without coercion. Empty text is text. `ISEVEN` and `ISODD`
+  reject logicals with `#VALUE!` and truncate numeric inputs toward zero.
+
+`tests/x25_info.rs` covers clean and deliberately poisoned XLSX caches,
+A1 edits, incremental and full recalculation, metadata edits, cycle recovery
+and save/reopen. **Native Windows Excel LTSC 2024 parity is pending.**
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

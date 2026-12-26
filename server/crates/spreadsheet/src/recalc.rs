@@ -92,6 +92,9 @@ pub(crate) struct CalcState {
     /// Conservative full-recalculation request (for example when pending dirty
     /// seeds cannot be shifted safely by a grid edit).
     pub(crate) dirty_all: bool,
+    /// Sheet positions/counts can change without changing any cell.
+    pub(crate) sheet_layout_changed: bool,
+    pub(crate) format_changed: bool,
     /// Formula cells explicitly marked as dynamic array (`t="array"`) formulas
     /// and their optional declared range end address from OOXML `ref`.
     pub(crate) array_anchors: BTreeMap<(usize, CellAddr), Option<CellAddr>>,
@@ -100,6 +103,16 @@ pub(crate) struct CalcState {
 }
 
 impl CalcState {
+    pub(crate) fn is_clean(&self) -> bool {
+        self.has_calculated
+            && self.dirty_cells.is_empty()
+            && self.dirty_names.is_empty()
+            && self.dirty_tables.is_empty()
+            && !self.sheet_layout_changed
+            && !self.format_changed
+            && !self.dirty_all
+    }
+
     pub(crate) fn mark_cell(&mut self, sheet_index: usize, address: CellAddr) {
         self.dirty_cells.insert((sheet_index, address));
     }
@@ -116,6 +129,7 @@ impl CalcState {
 /// Shift pending dirty cell sheet indices after inserting a worksheet at
 /// `inserted_at`.
 pub(crate) fn shift_dirty_sheet_indices(state: &mut CalcState, inserted_at: usize) {
+    state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
     for (sheet_index, address) in old {
@@ -136,6 +150,7 @@ pub(crate) fn remap_dirty_sheet_indices_for_move(state: &mut CalcState, from: us
     if from == to {
         return;
     }
+    state.sheet_layout_changed = true;
     let old = std::mem::take(&mut state.dirty_cells);
     let mut updated = BTreeSet::new();
     for (sheet_index, address) in old {
@@ -409,6 +424,7 @@ enum RuntimeDependency {
 #[derive(Clone, Default)]
 struct NameExpansion {
     runtime: RuntimeDependency,
+    uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -423,6 +439,7 @@ struct NameExpansion {
 #[derive(Default)]
 struct Collected {
     runtime: RuntimeDependency,
+    uses_sheet_layout: bool,
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
@@ -634,6 +651,8 @@ fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Resul
 
 struct GraphNode {
     runtime: RuntimeDependency,
+    uses_sheet_layout: bool,
+    uses_caller_cell: bool,
     key: (usize, CellAddr),
     expression: Option<Expr>,
     volatile: bool,
@@ -852,6 +871,8 @@ impl ExpansionContext<'_> {
                     }
                     _ => {}
                 }
+                output.uses_sheet_layout |= crate::eval::uses_sheet_layout(name);
+                output.uses_caller_cell |= args.len()==1 && name.eq_ignore_ascii_case("CELL");
                 output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
                 output.volatile |= crate::eval::functions_x13::is_volatile(name);
                 // Only the arguments of this aggregate can introduce implicit
@@ -1010,6 +1031,7 @@ impl ExpansionContext<'_> {
             };
             let expansion = Rc::new(NameExpansion {
                 runtime: collected.runtime,
+                uses_sheet_layout: collected.uses_sheet_layout,
                 regions: collected.regions,
                 used_names: collected.used_names,
                 used_tables: collected.used_tables,
@@ -1062,6 +1084,7 @@ impl ExpansionContext<'_> {
         output.name_cycle |= expansion.name_cycle;
         output.volatile |= expansion.volatile;
         output.runtime = output.runtime.max(expansion.runtime);
+        output.uses_sheet_layout |= expansion.uses_sheet_layout;
         output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
@@ -1126,6 +1149,8 @@ impl DependencyGraph {
                 let id = nodes.len();
                 nodes.push(GraphNode {
                     runtime: RuntimeDependency::Static,
+                    uses_sheet_layout: false,
+                    uses_caller_cell: false,
                     key: (sheet_index, address),
                     expression: None,
                     volatile: false,
@@ -1190,6 +1215,8 @@ impl DependencyGraph {
                 node.name_cycle = collected.name_cycle;
                 node.volatile = collected.volatile;
                 node.runtime = collected.runtime;
+                node.uses_sheet_layout = collected.uses_sheet_layout;
+                node.uses_caller_cell = collected.uses_caller_cell;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
                     regions,
@@ -1374,7 +1401,7 @@ impl DependencyGraph {
             }
         }
         for (id, node) in self.nodes.iter().enumerate() {
-            if node.volatile || node.runtime != RuntimeDependency::Static {
+            if node.volatile || node.runtime != RuntimeDependency::Static || (state.sheet_layout_changed && node.uses_sheet_layout) {
                 seed(id, &mut dirty, &mut queue);
             }
         }
@@ -1532,6 +1559,11 @@ impl DependencyGraph {
         let start = edit.at();
         let end = edit.end();
         let mut affected = BTreeSet::new();
+        for (id, node) in self.nodes.iter().enumerate() {
+            if node.uses_caller_cell && node.key.0 == edited_sheet {
+                affected.insert(id);
+            }
+        }
         for ((sheet, address), node_ids) in &self.cell_rev {
             if *sheet != edited_sheet {
                 continue;
@@ -2733,6 +2765,8 @@ fn calculate(
     workbook.calc.dirty_names.clear();
     workbook.calc.dirty_tables.clear();
     workbook.calc.dirty_all = false;
+    workbook.calc.sheet_layout_changed = false;
+    workbook.calc.format_changed = false;
     workbook.drop_caches_on_save = false;
 
     let report = RecalcReport {

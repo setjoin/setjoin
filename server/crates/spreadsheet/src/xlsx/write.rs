@@ -766,6 +766,8 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
     };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
+    // A load-time calculation request alone keeps existing caches. Edits
+    // affecting formula results, including metadata reads, discard them.
     let write_caches = !drop_caches;
     // A manual edit can leave a prior spill over a newly authored literal.
     // Do not serialize that literal as an array follower to erase on reopen.

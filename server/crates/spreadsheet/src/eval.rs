@@ -29,6 +29,10 @@ mod financial;
 
 mod engineering;
 
+mod info;
+
+pub(crate) use info::uses_sheet_layout;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2064,17 +2068,17 @@ fn evaluate_spill_ref(
                 values.push(value);
             }
         }
-        return Value::Array {
-            rows,
-            cols,
-            values,
-            origin: Some(RangeOrigin {
+        // A spill reference retains its identity. An array computed from
+        // it can still carry coordinates for implicit intersection.
+        return Value::RangeRef {
+            items: values,
+            origin: RangeOrigin {
                 sheet: target_sheet,
                 row_start: range.anchor.row(),
                 row_end: range.end.row(),
                 column_start: range.anchor.column(),
                 column_end: range.end.column(),
-            }),
+            },
         };
     }
     let value = read_cell_value(ctx.workbook, ctx.overlay, target_sheet, anchor);
@@ -2098,61 +2102,28 @@ fn intersect_origin_with_caller(
     current_cell: Option<(usize, CellAddr)>,
     ctx: &EvalContext<'_>,
 ) -> Value {
-    if origin.row_start == origin.row_end && origin.column_start == origin.column_end {
-        let Ok(addr) = CellAddr::new(origin.row_start, origin.column_start) else {
-            return Value::error(ERR_REF);
-        };
-        return Value::reference(
-            Box::new(read_cell_value(
-                ctx.workbook,
-                ctx.overlay,
-                origin.sheet,
-                addr,
-            )),
-            origin.sheet,
-            addr,
-        );
-    }
-    let Some((_caller_sheet, caller)) = current_cell else {
-        return Value::error(ERR_VALUE);
+    let single_row = origin.row_start == origin.row_end;
+    let single_col = origin.column_start == origin.column_end;
+    let (row, column) = match (single_row, single_col, current_cell) {
+        (true, true, _) => (origin.row_start, origin.column_start),
+        (true, false, Some((_, caller)))
+            if (origin.column_start..=origin.column_end).contains(&caller.column()) =>
+        {
+            (origin.row_start, caller.column())
+        }
+        (false, true, Some((_, caller)))
+            if (origin.row_start..=origin.row_end).contains(&caller.row()) =>
+        {
+            (caller.row(), origin.column_start)
+        }
+        _ => return Value::error(ERR_VALUE),
     };
-    if origin.row_start == origin.row_end {
-        if caller.column() >= origin.column_start && caller.column() <= origin.column_end {
-            let Ok(addr) = CellAddr::new(origin.row_start, caller.column()) else {
-                return Value::error(ERR_REF);
-            };
-            return Value::reference(
-                Box::new(read_cell_value(
-                    ctx.workbook,
-                    ctx.overlay,
-                    origin.sheet,
-                    addr,
-                )),
-                origin.sheet,
-                addr,
-            );
-        }
-        return Value::error(ERR_VALUE);
-    }
-    if origin.column_start == origin.column_end {
-        if caller.row() >= origin.row_start && caller.row() <= origin.row_end {
-            let Ok(addr) = CellAddr::new(caller.row(), origin.column_start) else {
-                return Value::error(ERR_REF);
-            };
-            return Value::reference(
-                Box::new(read_cell_value(
-                    ctx.workbook,
-                    ctx.overlay,
-                    origin.sheet,
-                    addr,
-                )),
-                origin.sheet,
-                addr,
-            );
-        }
-        return Value::error(ERR_VALUE);
-    }
-    Value::error(ERR_VALUE)
+    let Ok(address) = CellAddr::new(row, column) else {
+        return Value::error(ERR_REF);
+    };
+    let sheet_index = origin.sheet;
+    let value = read_cell_value(ctx.workbook, ctx.overlay, sheet_index, address);
+    Value::reference(Box::new(value),sheet_index,address)
 }
 
 fn evaluate_implicit_intersect(value: Value, ctx: &EvalContext<'_>) -> Value {
@@ -2431,65 +2402,11 @@ fn evaluate_call<'a>(
             ctx.boundary_overflow = saved_boundary;
             return evaluate_branch(fallback, sheet_index, ctx, depth);
         }
-        "ISERROR" | "ISNA" => {
-            if args.len() != 1 {
-                return malformed_arity_error(args, sheet_index, ctx, depth);
-            }
-            let Some(argument) = args.first() else {
-                return Value::error(ERR_VALUE);
-            };
-            let saved_boundary = ctx.boundary_overflow.take();
-            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
-            ctx.boundary_overflow = saved_boundary;
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            if contains_cycle_error(&value) {
-                return Value::error(ERR_CYCLE);
-            }
-            let value = value.dereference();
-            if matches!(
-                value,
-                Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. }
-            ) {
-                return Value::error(ERR_VALUE);
-            }
-            return match value.error_literal() {
-                Some(literal) => {
-                    if name == "ISNA" {
-                        Value::Bool(literal == ERR_NA)
-                    } else {
-                        Value::Bool(true)
-                    }
-                }
-                None => Value::Bool(false),
-            };
-        }
-        "ISBLANK" => {
-            if args.len() != 1 {
-                return malformed_arity_error(args, sheet_index, ctx, depth);
-            }
-            let Some(argument) = args.first() else {
-                return Value::error(ERR_VALUE);
-            };
-            let value = evaluate_expr(argument, sheet_index, ctx, depth + 1);
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            if contains_cycle_error(&value) {
-                return Value::error(ERR_CYCLE);
-            }
-            let value = value.dereference();
-            return match value {
-                Value::Empty => Value::Bool(true),
-                Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. } => {
-                    Value::error(ERR_VALUE)
-                }
-                _ => Value::Bool(false),
-            };
-        }
         _ => {}
     }
+    let canonical = name.strip_prefix("_XLFN.").unwrap_or(name);
+    if (matches!(canonical,"ERROR.TYPE" | "ISREF" | "ISFORMULA" | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT" | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD") && args.len()!=1) || (name=="SUBTOTAL" && !(2..=255).contains(&args.len())) {return malformed_arity_error(args, sheet_index, ctx, depth);}
+    let saved_boundary = ctx.boundary_overflow;
     let mut evaluated = Vec::with_capacity(args.len());
     for argument in args {
         if ctx.truncated {
@@ -2512,12 +2429,17 @@ fn evaluate_call<'a>(
         }
         evaluated.push(value);
     }
-    if let Some(generator) = Generator::parse(&upper) {
-        return generator
+    let result = if let Some(generator) = Generator::parse(&upper) {
+        generator
             .evaluate(args, evaluated, ctx)
-            .unwrap_or_else(Value::Error);
+            .unwrap_or_else(Value::Error)
+    } else { evaluate_function(name, evaluated, sheet_index,ctx) };
+    // Information predicates can consume an intermediate #SPILL!. A later
+    // unrelated error must not inherit that array's boundary diagnostic.
+    if result.error_literal() != Some(ERR_SPILL) {
+        ctx.boundary_overflow = saved_boundary;
     }
-    evaluate_function(name, evaluated, ctx)
+    result
 }
 
 /// Arguments of a malformed-arity call are still evaluated in order so a
@@ -2544,7 +2466,7 @@ fn malformed_arity_error<'a>(
     Value::error(ERR_VALUE)
 }
 
-fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+fn evaluate_function(name: &str, args: Vec<Value>, sheet_index:usize, ctx: &mut EvalContext<'_>) -> Value {
     if let Some(function) = stats_var::Function::lookup(name) {
         return function.evaluate(args, ctx);
     }
@@ -2668,6 +2590,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "INFO" | "ISREF" | "ISFORMULA" | "SHEET" | "SHEETS" | "TYPE" | "ERROR.TYPE" | "ISERR" | "ISERROR" | "ISNA" | "ISBLANK" | "ISLOGICAL" | "ISNONTEXT" | "ISNUMBER" | "ISTEXT" | "ISEVEN" | "ISODD" | "N" | "CELL" | "NA") => info::evaluate(name, args, sheet_index, ctx),
         "PI" if args.is_empty() => Value::Number(std::f64::consts::PI),
         "PI" => Value::error(ERR_VALUE),
         _ if matches!(
@@ -3337,20 +3260,10 @@ pub(crate) fn parse_defined_name_expressions(
     parsed
 }
 
-/// True when `workbook` has valid, up-to-date calculated caches and spill state.
-fn is_clean_calc_state(workbook: &Workbook) -> bool {
-    workbook.calc.has_calculated
-        && workbook.calc.dirty_cells.is_empty()
-        && workbook.calc.dirty_names.is_empty()
-        && workbook.calc.dirty_tables.is_empty()
-        && !workbook.calc.dirty_all
-}
-
-/// Build an overlay seeded with valid calculated caches AND live spilled ghost
-/// values. Only called after ensuring `is_clean_calc_state(workbook)`.
+/// Build an overlay from valid calculated caches and live spill values.
 fn build_effective_overlay(workbook: &Workbook) -> ResultOverlay {
     let mut overlay = ResultOverlay::new();
-    if is_clean_calc_state(workbook) {
+    if workbook.calc.is_clean() {
         for (sheet_index, sheet) in workbook.sheets.iter().enumerate() {
             for (addr, cell) in sheet.cells() {
                 if cell.formula.is_some() {
@@ -3371,7 +3284,7 @@ fn build_effective_overlay(workbook: &Workbook) -> ResultOverlay {
 pub(crate) fn fresh_eval_workbook(
     workbook: &Workbook,
 ) -> crate::error::Result<std::borrow::Cow<'_, Workbook>> {
-    if is_clean_calc_state(workbook) {
+    if workbook.calc.is_clean() {
         return Ok(std::borrow::Cow::Borrowed(workbook));
     }
     let has_formulas = workbook
