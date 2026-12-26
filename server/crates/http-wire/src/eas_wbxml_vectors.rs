@@ -120,11 +120,14 @@ fn text<'a>(doc: &Document<'a>, field: &Element<'a>) -> Result<&'a str, Error> {
     }
 }
 
+fn canonical_decimal(value: &str, max_digits: usize) -> bool {
+    (1..=max_digits).contains(&value.len())
+        && (value.len() == 1 || !value.starts_with('0'))
+        && value.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn parse_key(value: &str) -> Result<SyncKey, Error> {
-    if !(1..=20).contains(&value.len())
-        || (value.len() > 1 && value.starts_with('0'))
-        || !value.bytes().all(|b| b.is_ascii_digit())
-    {
+    if !canonical_decimal(value, 20) {
         return Err(Error::InvalidSyncKey);
     }
     value
@@ -188,7 +191,7 @@ pub fn validate_frame(bytes: &[u8], expected_root: Tag) -> Result<Frame<'_>, Err
             }
             (SYNC, WINDOW_SIZE) if size.is_none() => {
                 let value = text(&doc, field)?;
-                if value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+                if !canonical_decimal(value, 10) {
                     return Err(Error::InvalidSyncScope);
                 }
                 let window = value
@@ -409,6 +412,19 @@ mod tests {
             b"\x03\x01\x6a\0\0\x07\x56\0\0\x52\x031\0\x01\x01",
         ] {
             assert!(validate_frame(bytes, FOLDER_SYNC).is_err());
+        }
+    }
+
+    #[test]
+    fn window_size_rejects_zero_padding_before_clamping() {
+        for value in ["01", "025", "0513"] {
+            let bytes = format!(
+                "\x03\x01\x6a\0\x45\x5c\x4f\x4b\x030\0\x01\x52\x03i\0\x01\x55\x03{value}\0\x01\x01\x01\x01"
+            );
+            assert_eq!(
+                validate_frame(bytes.as_bytes(), SYNC),
+                Err(Error::InvalidSyncScope)
+            );
         }
     }
 

@@ -122,6 +122,7 @@ pub struct InvalidationPlan {
 
 struct Pending {
     remaining: usize,
+    depth: usize,
     dirty: bool,
     volatile: bool,
 }
@@ -255,7 +256,7 @@ fn check_inventory(
 ///
 /// The entire graph must be acyclic. Ties in the full topological order
 /// break by sheet, row and column. Clean formulas are omitted from the result.
-/// Uses the audit graph's cell, formula-byte and reference-visit budgets.
+/// Uses the audit graph's cell, depth, formula-byte and reference-visit budgets.
 pub fn plan_invalidation(
     book: &Workbook,
     changed: &[CellLocation],
@@ -290,6 +291,7 @@ pub fn plan_invalidation(
                 dirty: seeds.contains(&location),
                 volatile: !info.volatile_functions.is_empty(),
                 remaining: 0,
+                depth: 0,
             };
             // Count distinct referenced coordinates, even when multiple
             // followers share the same producer. Release each exactly once.
@@ -304,6 +306,9 @@ pub fn plan_invalidation(
                         .remaining
                         .checked_add(1)
                         .ok_or(AuditError::WorkLimitExceeded)?;
+                } else {
+                    // Literal inputs are ready, but still contribute one edge.
+                    node.depth = 1;
                 }
             }
             if node.remaining == 0 {
@@ -316,6 +321,9 @@ pub fn plan_invalidation(
     let mut plan = InvalidationPlan::default();
     while let Some(cell) = ready.pop_first() {
         let node = pending.remove(&cell).ok_or(AuditError::InvalidReference)?;
+        if node.depth > limits.max_depth {
+            return Err(AuditError::DepthLimitExceeded);
+        }
         if node.volatile {
             plan.volatile_taint.insert(cell);
         }
@@ -330,6 +338,11 @@ pub fn plan_invalidation(
                     .ok_or(AuditError::InvalidReference)?;
                 next.dirty |= node.dirty;
                 next.volatile |= node.volatile;
+                let depth = node
+                    .depth
+                    .checked_add(1)
+                    .ok_or(AuditError::DepthLimitExceeded)?;
+                next.depth = next.depth.max(depth);
                 next.remaining = next
                     .remaining
                     .checked_sub(1)
@@ -549,6 +562,28 @@ mod tests {
         let plan = plan_invalidation(&book, &[follower]).unwrap();
         assert_eq!(plan.order, [anchor, follower, reader]);
         assert_eq!(plan.volatile_taint, BTreeSet::from([follower, reader]));
+    }
+
+    #[test]
+    fn longest_path_counts_literals_and_live_spill_edges_even_when_clean() {
+        let mut book = book(&[(0, "A1", "SEQUENCE(2)+C1")]);
+        book.recalculate().unwrap();
+        let limit = AuditLimits::default().max_depth;
+        // A2 is a follower of A1. Reading it adds one edge after C1 -> A1.
+        for row in 3..=limit + 1 {
+            let cell = at(0, &format!("A{row}"));
+            book.set_formula(0, cell.address, &format!("A{}", row - 1))
+                .unwrap();
+        }
+        let exact = plan_invalidation(&book, &[at(0, "C1")]).unwrap();
+        assert_eq!(exact.order.len(), limit);
+        let last = at(0, &format!("A{}", limit + 2));
+        book.set_formula(0, last.address, &format!("A{}+C1", limit + 1))
+            .unwrap();
+        assert_eq!(
+            plan_invalidation(&book, &[]),
+            Err(AuditError::DepthLimitExceeded)
+        );
     }
 
     #[test]
