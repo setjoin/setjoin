@@ -98,6 +98,7 @@ pub mod deck_playback_facade;
 mod document;
 pub mod embedded_media_guard;
 pub mod master_layout;
+pub mod master_layout_bind;
 mod master_package;
 pub mod master_theme;
 pub mod media;

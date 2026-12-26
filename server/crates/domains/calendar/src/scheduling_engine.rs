@@ -17,6 +17,11 @@ use crate::{
 use jiff::{civil::DateTime, tz::TimeZone, SignedDuration, Span, Timestamp};
 use std::ops::Range;
 
+/// Limit independent recurrence scans even when no occurrences overlap.
+pub const MAX_BUSY_SERIES: usize = 256;
+/// Shared by snapshot intervals and expanded occurrences, before merging.
+pub const MAX_BUSY_INTERVALS: usize = recurrence_dst::MAX_OCCURRENCES;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SchedulingError {
     Expansion(ExpansionError),
@@ -144,11 +149,50 @@ pub struct SchedulingEngine {
     busy: Vec<Range<Timestamp>>,
 }
 
+// Match generate_slots' elapsed-day horizon, including across DST. Apply
+// margins only after intersecting the query with the bookable interval.
+fn busy_window(
+    page: &BookingPage<'_>,
+    now: Timestamp,
+    window: &Range<Timestamp>,
+) -> Result<Option<Range<Timestamp>>, SlotError> {
+    use SlotError::OutOfRange;
+    if window.is_empty() {
+        return Err(SlotError::InvalidWindow);
+    }
+    if !(1..=365).contains(&page.max_advance_days) {
+        return Err(SlotError::InvalidHorizon);
+    }
+    let notice = SignedDuration::from_mins(i64::from(page.min_notice_minutes));
+    let hours = i64::from(page.max_advance_days)
+        .checked_mul(24)
+        .ok_or(OutOfRange)?;
+    let horizon = SignedDuration::from_hours(hours);
+    let earliest = window
+        .start
+        .max(now.checked_add(notice).map_err(|_| OutOfRange)?);
+    let latest = window
+        .end
+        .min(now.checked_add(horizon).map_err(|_| OutOfRange)?);
+    if earliest >= latest {
+        return Ok(None);
+    }
+    let before = SignedDuration::from_mins(i64::from(page.buffer_before_minutes));
+    let after = SignedDuration::from_mins(i64::from(page.buffer_after_minutes));
+    Ok(Some(
+        earliest.checked_sub(before).map_err(|_| OutOfRange)?
+            ..latest.checked_add(after).map_err(|_| OutOfRange)?,
+    ))
+}
+
 impl SchedulingEngine {
     /// Include holds and buffer margins. For resource updates exclude the
     /// reservation being replaced. Unknown availability must fail upstream.
     /// Supply a whole-second clock for delegate and resource decisions.
     pub fn new(now: Timestamp, busy: &[Range<Timestamp>]) -> Result<Self, SchedulingError> {
+        if busy.len() > MAX_BUSY_INTERVALS {
+            return Err(SchedulingError::Expansion(ExpansionError::OccurrenceLimit));
+        }
         if busy.iter().any(|span| span.end < span.start) {
             return Err(SchedulingError::Slots(SlotError::InvalidBusyInterval));
         }
@@ -186,8 +230,8 @@ impl SchedulingEngine {
         Ok(DelegateSchedule::Details { access, plan })
     }
 
-    /// Expand additional busy series across both margins before applying the
-    /// page's own grid, DST rules, notice, horizon and result limit.
+    /// Expand busy series only across the bookable window and its margins.
+    /// Exceeding either busy limit fails the whole preview.
     pub fn available_slots(
         &self,
         page: &BookingPage<'_>,
@@ -195,29 +239,37 @@ impl SchedulingEngine {
         series: &[Series<'_>],
         limit: usize,
     ) -> Result<Vec<Range<Timestamp>>, SchedulingError> {
+        const EXCEEDED: SchedulingError =
+            SchedulingError::Expansion(ExpansionError::OccurrenceLimit);
+        if series.len() > MAX_BUSY_SERIES {
+            return Err(EXCEEDED);
+        }
+        let generate = |busy: &[Range<Timestamp>]| {
+            generate_slots(page, self.now, window.clone(), busy, limit)
+                .map_err(SchedulingError::Slots)
+        };
         if series.is_empty() {
-            return generate_slots(page, self.now, window, &self.busy, limit)
-                .map_err(SchedulingError::Slots);
+            return generate(&self.busy);
         }
-        if window.is_empty() {
-            return Err(SchedulingError::Slots(SlotError::InvalidWindow));
-        }
-        let before = SignedDuration::from_mins(i64::from(page.buffer_before_minutes));
-        let after = SignedDuration::from_mins(i64::from(page.buffer_after_minutes));
-        let bounds = window
-            .start
-            .checked_sub(before)
-            .map_err(|_| SchedulingError::Slots(SlotError::OutOfRange))?
-            ..window
-                .end
-                .checked_add(after)
-                .map_err(|_| SchedulingError::Slots(SlotError::OutOfRange))?;
+        let Some(bounds) = busy_window(page, self.now, &window).map_err(SchedulingError::Slots)?
+        else {
+            // Preserve page validation even when the intersection is empty.
+            return generate(&self.busy);
+        };
         let mut busy = self.busy.clone();
         for source in series {
-            let plan = EventPlan::expand(source, bounds.clone(), recurrence_dst::MAX_OCCURRENCES)?;
-            busy.extend(plan.occurrences.into_iter().map(|o| o.start..o.end));
+            let remaining = MAX_BUSY_INTERVALS.checked_sub(busy.len()).ok_or(EXCEEDED)?;
+            // The expander requires a positive limit. At capacity, still allow
+            // a series with no overlaps and reject its first actual occurrence.
+            let occurrences = source
+                .expand(bounds.clone(), remaining.max(1))
+                .map_err(SchedulingError::Expansion)?;
+            if occurrences.len() > remaining {
+                return Err(EXCEEDED);
+            }
+            busy.extend(occurrences.into_iter().map(|o| o.start..o.end));
         }
-        generate_slots(page, self.now, window, &busy, limit).map_err(SchedulingError::Slots)
+        generate(&busy)
     }
 
     /// Excluded indices on a master reply refer to the supplied plan's order.
@@ -694,6 +746,76 @@ mod tests {
                 ts("2026-03-08T07:30Z")..ts("2026-03-08T08:00Z"),
             ]
         );
+    }
+
+    #[test]
+    fn booking_clamps_extreme_windows_before_expanding_both_margins() {
+        let page = BookingPage {
+            zone: &TimeZone::UTC,
+            working_hours: &[WorkingHours {
+                weekday: Weekday::Monday,
+                start_minute: 540,
+                end_minute: 630,
+            }],
+            duration_minutes: 30,
+            buffer_before_minutes: 10,
+            buffer_after_minutes: 10,
+            min_notice_minutes: 1350,
+            max_advance_days: 1,
+        };
+        let now = ts("2026-01-04T10:30Z");
+        let engine = SchedulingEngine::new(now, &[]).unwrap();
+        let sources = [
+            series(page.zone, "2026-01-05T08:25", ""),
+            series(page.zone, "2026-01-05T10:35", ""),
+        ];
+        assert_eq!(
+            engine
+                .available_slots(&page, Timestamp::MIN..Timestamp::MAX, &sources, 10)
+                .unwrap(),
+            [ts("2026-01-05T09:30Z")..ts("2026-01-05T10:00Z")]
+        );
+        assert_eq!(
+            engine.available_slots(&page, Timestamp::MIN..now, &sources, 10),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    fn booking_limits_series_and_combined_busy_intervals_without_truncation() {
+        let page = BookingPage {
+            zone: &TimeZone::UTC,
+            working_hours: &[WorkingHours {
+                weekday: Weekday::Monday,
+                start_minute: 540,
+                end_minute: 600,
+            }],
+            duration_minutes: 30,
+            buffer_before_minutes: 0,
+            buffer_after_minutes: 0,
+            min_notice_minutes: 0,
+            max_advance_days: 1,
+        };
+        let now = ts("2026-01-05T00:00Z");
+        let window = now..ts("2026-01-06T00:00Z");
+        let busy = vec![window.clone(); MAX_BUSY_INTERVALS + 1];
+        let error = SchedulingError::Expansion(ExpansionError::OccurrenceLimit);
+        assert_eq!(SchedulingEngine::new(now, &busy).err(), Some(error.clone()));
+        let engine = SchedulingEngine::new(now, &busy[..MAX_BUSY_INTERVALS - 1]).unwrap();
+        let mut sources = vec![series(page.zone, "2026-01-05T09:00", "")];
+        assert_eq!(
+            engine.available_slots(&page, window.clone(), &sources, 1),
+            Ok(vec![])
+        );
+        sources.push(series(page.zone, "2026-01-05T09:30", ""));
+        assert_eq!(
+            engine.available_slots(&page, window.clone(), &sources, 1),
+            Err(error.clone())
+        );
+        let empty: Vec<_> = (0..=MAX_BUSY_SERIES)
+            .map(|_| series(page.zone, "2026-01-07T00:00", ""))
+            .collect();
+        assert_eq!(engine.available_slots(&page, window, &empty, 1), Err(error));
     }
 
     #[test]

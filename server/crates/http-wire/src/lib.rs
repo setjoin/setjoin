@@ -7,6 +7,8 @@ pub mod autodiscover;
 #[cfg(feature = "wire")]
 pub mod autodiscover_conformance;
 pub mod autodiscover_mobile_config;
+pub mod autodiscover_scp_plan;
+pub mod eas_activesync_air_filter;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
 pub mod eas_oof_and_settings;
@@ -24,10 +26,12 @@ pub mod ews_folder_perms;
 pub mod ews_impersonation_guard;
 pub mod ews_oof_settings;
 pub mod ews_soap;
+pub mod ews_streaming_notify;
 pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
 #[cfg(feature = "wire")]
 pub mod input;
+pub mod mapi_emsmdb_rop_table;
 pub mod mapi_freebusy;
 pub mod mapi_http;
 pub mod mapi_ics_sync_state;

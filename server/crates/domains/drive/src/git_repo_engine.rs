@@ -18,7 +18,7 @@ use crate::sync_conflict_policy::{
     Access, ConflictError, Resolution, SyncConflict, SyncConflictPolicy,
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoError {
@@ -104,7 +104,7 @@ impl BlobMapping {
 pub struct GitRepoEngine {
     graph: VersionGraph,
     trees: BTreeMap<Oid, Vec<TreeEntry>>,
-    subtrees: BTreeSet<Oid>,
+    subtrees: HashSet<Oid>,
     blobs: BTreeMap<Oid, BlobMapping>,
     policy: SyncConflictPolicy,
     // Project only accepted observations for operations without a SyncConflict.
@@ -118,7 +118,7 @@ impl GitRepoEngine {
         Self {
             graph: VersionGraph::default(),
             trees: BTreeMap::new(),
-            subtrees: BTreeSet::new(),
+            subtrees: HashSet::new(),
             blobs: BTreeMap::new(),
             policy: SyncConflictPolicy::new(grant),
             grant,
@@ -399,27 +399,54 @@ impl GitRepoEngine {
     }
 }
 
-// A pack can list implicit directories independently of the root. In a
-// sorted, validated snapshot, each prefix covers one contiguous run. Hash
-// each run relative to its directory using the graph's Git ordering rules.
-fn subtree_ids(entries: &[TreeEntry]) -> Result<BTreeSet<Oid>, RepoError> {
-    let mut seen = BTreeSet::new();
-    let mut ids = BTreeSet::new();
-    for (start, entry) in entries.iter().enumerate() {
-        for (slash, _) in entry.path.match_indices('/') {
-            let prefix = entry
-                .path
-                .get(..=slash)
+// FileTree has validated the paths, depth and node count. Sorted full paths
+// put each directory's children in Git order (including the virtual '/').
+// Close each directory once, passing only its tree entry up to its parent.
+fn subtree_ids<'a>(
+    entries: impl IntoIterator<Item = &'a TreeEntry>,
+) -> Result<Vec<Oid>, RepoError> {
+    fn append(body: &mut Vec<u8>, mode: &[u8], name: &str, oid: Oid) {
+        body.extend_from_slice(mode);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&oid.0);
+    }
+
+    let mut open: Vec<(&str, Vec<u8>)> = Vec::new();
+    let mut ids = Vec::new();
+    let mut close_to = |open: &mut Vec<(&str, Vec<u8>)>, depth| {
+        while open.len() > depth {
+            let (name, body) = open
+                .pop()
                 .ok_or(RepoError::Graph(GraphError::InvalidPath))?;
-            if seen.insert(prefix) {
-                let files = entries
-                    .iter()
-                    .skip(start)
-                    .map_while(|e| e.path.strip_prefix(prefix).map(|path| (path, e.oid)));
-                ids.insert(FileTree::from_files(files).map_err(RepoError::Graph)?.oid());
+            let mut hash = Sha256::new();
+            hash.update(format!("tree {}\0", body.len()));
+            hash.update(body);
+            let oid = Oid(hash.finalize().into());
+            ids.push(oid);
+            if let Some((_, parent)) = open.last_mut() {
+                append(parent, b"40000 ", name, oid);
             }
         }
+        Ok::<(), RepoError>(())
+    };
+    for entry in entries {
+        let mut parts = entry.path.split('/');
+        let file = parts
+            .next_back()
+            .ok_or(RepoError::Graph(GraphError::InvalidPath))?;
+        let shared = open
+            .iter()
+            .zip(parts.clone())
+            .take_while(|((name, _), part)| name == part)
+            .count();
+        close_to(&mut open, shared)?;
+        open.extend(parts.skip(shared).map(|name| (name, Vec::new())));
+        if let Some((_, body)) = open.last_mut() {
+            append(body, b"100644 ", file, entry.oid);
+        }
     }
+    close_to(&mut open, 0)?;
     Ok(ids)
 }
 
@@ -486,6 +513,37 @@ mod tests {
         wire::encode_pkt_line(&mut body, wire::PktLine::Data(line.as_bytes())).unwrap();
         wire::encode_pkt_line(&mut body, wire::PktLine::Flush).unwrap();
         body
+    }
+
+    #[test]
+    fn subtree_ids_close_nested_siblings_in_git_order_and_reuse_identical_trees() {
+        let mut repo = repo();
+        let files = [
+            plain("z/d/a", b"a"),
+            plain("top/d0", b"after"),
+            plain("top/d/a", b"a"),
+            plain("top/d.txt", b"before"),
+            plain("top/e/b", b"b"),
+            plain("x", b"root"),
+        ];
+        let root = stage(&mut repo, &[], &files);
+        let top = commit(
+            &[],
+            &[
+                plain("d.txt", b"before"),
+                plain("d/a", b"a"),
+                plain("d0", b"after"),
+                plain("e/b", b"b"),
+            ],
+        );
+        let d = commit(&[], &[plain("a", b"a")]).tree;
+        let e = commit(&[], &[plain("b", b"b")]).tree;
+        let z = commit(&[], &[plain("d/a", b"a")]).tree;
+        // A single forward traversal emits one ID per directory, children
+        // before parents. Only the repository index deduplicates equal IDs.
+        let entries = repo.tree(FENCE, root).unwrap();
+        assert_eq!(subtree_ids(entries.iter()).unwrap(), [d, e, top.tree, d, z]);
+        assert_eq!(repo.subtrees, HashSet::from([d, e, top.tree, z]));
     }
 
     #[test]
