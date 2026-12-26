@@ -2127,6 +2127,23 @@ The preview always covers up to 1,000 messages in 90 days, independent of
 the chosen execution window. Use the [browser journey](e2e/rule-replay.spec.ts)
 and `src/routes/settings/rules/replay.test.ts` to verify the behavior.
 
+#### Triage and low-engagement cleanup (SR4, #768)
+
+The [pure Stage 0 model](src/lib/rules/triageNoiseCleanup.ts) and
+[synthetic tests](src/lib/rules/triageNoiseCleanup.test.ts) are **default OFF**.
+Three distinct messages sharing a list or sender and the same manual action
+and target in 14 days trigger checks in List-ID, address, then domain order.
+Each triage proposal needs its own zero-HURT 90-day replay.
+Cleanup considers lists and unlisted bulk senders with at least five messages
+in 30 days. Any open, read, reply, Safe Sender, personal contact or VIP vetoes
+the group.
+
+Confirmation returns an intent only. Cleanup offers reversible auto-archive
+first, bundling, eligible RFC 8058 unsubscribe, dismissal and opt-out. Nothing
+is created, deleted, sent or persisted. Live server enforcement, FORCE RLS
+event and opt-out storage, archive undo, UI wiring, disposable PostgreSQL
+integration tests and Playwright E2E verification remain pending.
+
 ### Admin console (`src/routes/admin/`)
 
 The LDAP connection test maps only the three public Rust dry-run failure classes to localized operator guidance. Unknown server errors keep the generic fallback. The address-policy journey confirms the saved policy and checks that cancellation sends no apply request before a single confirmed enqueue.
