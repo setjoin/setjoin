@@ -146,6 +146,27 @@ describe('SharedCalendarAclDialog', () => {
 		expect(screen.queryByText('Unsaved changes')).toBeNull();
 	});
 
+	it('returns focus to the original trigger after confirming discard', async () => {
+		const trigger = document.createElement('button');
+		document.body.append(trigger);
+		try {
+			trigger.focus();
+			const { onClose, rerender } = setup();
+			onClose.mockImplementationOnce(() => rerender({ open: false }));
+			await addPerson(sam);
+			const cancel = button('Cancel');
+			cancel.focus();
+			await fireEvent.click(cancel);
+			expect(screen.getByRole('dialog', { name: 'Unsaved changes' })).toHaveFocus();
+			await fireEvent.click(button('Discard changes'));
+			expect(onClose).toHaveBeenCalledOnce();
+			expect(screen.queryByRole('dialog')).toBeNull();
+			expect(trigger).toHaveFocus();
+		} finally {
+			trigger.remove();
+		}
+	});
+
 	it('shows only persisted access and removes all edit controls when management is revoked', async () => {
 		const { rerender, onSave, onClose } = setup();
 		await addPerson(sam);
@@ -181,6 +202,39 @@ describe('SharedCalendarAclDialog', () => {
 		await fireEvent.click(save);
 		expect(onSave).toHaveBeenCalledTimes(2);
 		expect(screen.getByRole('status')).toHaveTextContent('Saved');
+	});
+
+	it('refreshes clean rows but preserves a draft across background updates', async () => {
+		const { entries, onSave, rerender } = setup();
+		await rerender({ entries: [{ email: alex, role: 'delegate' }] });
+		expect(roleFor(alex)).toHaveValue('delegate');
+		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
+		await rerender({ entries: [...entries] });
+		expect(roleFor(alex)).toHaveValue('write');
+		expect(button('Save changes')).toBeEnabled();
+		expect(onSave).not.toHaveBeenCalled();
+	});
+
+	it('keeps the error and announces a successful retry when onSave replaces entries', async () => {
+		const { entries, onSave, rerender } = setup();
+		await fireEvent.change(roleFor(alex), { target: { value: 'write' } });
+		onSave.mockImplementationOnce(async () => {
+			await rerender({ entries: [...entries] });
+			throw new Error('rejected');
+		});
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Could not save the change. Try again.');
+		expect(roleFor(alex)).toHaveValue('write');
+
+		onSave.mockImplementationOnce(async next => {
+			await rerender({ entries: next });
+		});
+		await fireEvent.click(button('Save changes'));
+		await screen.findByText('Saved');
+		await rerender({ entries: [{ email: alex, role: 'write' }] });
+		expect(screen.getByRole('status')).toHaveTextContent('Saved');
+		expect(screen.queryByText('Unsaved changes')).toBeNull();
+		expect(roleFor(alex)).toHaveValue('write');
 	});
 
 	it('ignores a late save after switching calendars', async () => {
