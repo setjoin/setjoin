@@ -223,25 +223,47 @@ impl RcptDomainRelayGuard {
         self.route(source, address)
     }
 
+    fn check_submission(&self, tls_active: bool, actor: SubmissionActor) -> Result<(), Rejection> {
+        if !tls_active {
+            return Err(Rejection::TlsRequired);
+        }
+        if actor.domain_id != Some(self.tenant_id)
+            || actor.user_generation != self.generation
+            || actor.user_guest
+            || actor.user_impersonated
+            || actor.user_agent
+            || actor.mailbox_actor != actor.user_actor
+            || actor.mailbox_generation != self.generation
+            || actor.mailbox_impersonated
+            || actor.mailbox_agent
+            || !actor.mailbox_can_submit
+        {
+            return Err(Rejection::RelayDenied);
+        }
+        Ok(())
+    }
+
     fn require_direct_user(
         &self,
         user: &UserPrincipal,
         mailbox: &MailboxPrincipal,
     ) -> Result<(), Rejection> {
-        if user.domain_id() != Some(self.tenant_id)
-            || user.generation() != self.generation
-            || user.is_guest()
-            || user.impersonator().is_some()
-            || user.agent_grant_id().is_some()
-            || mailbox.actor() != user.user()
-            || mailbox.generation() != self.generation
-            || mailbox.impersonator().is_some()
-            || mailbox.agent_grant_id().is_some()
-            || mailbox.require_submit().is_err()
-        {
-            return Err(Rejection::RelayDenied);
-        }
-        Ok(())
+        self.check_submission(
+            true,
+            SubmissionActor {
+                domain_id: user.domain_id(),
+                user_actor: user.user().get(),
+                user_generation: user.generation(),
+                user_guest: user.is_guest(),
+                user_impersonated: user.impersonator().is_some(),
+                user_agent: user.agent_grant_id().is_some(),
+                mailbox_actor: mailbox.actor().get(),
+                mailbox_generation: mailbox.generation(),
+                mailbox_impersonated: mailbox.impersonator().is_some(),
+                mailbox_agent: mailbox.agent_grant_id().is_some(),
+                mailbox_can_submit: mailbox.require_submit().is_ok(),
+            },
+        )
     }
 
     fn route(&self, source: Access, address: &str) -> Result<Admission, Rejection> {
@@ -347,6 +369,21 @@ fn host(name: &str, allow_literals: bool) -> Result<Option<Host>, Rejection> {
         return Ok(None);
     }
     lowercase(name).map(Host::Dns).map(Some)
+}
+
+#[derive(Clone, Copy)]
+struct SubmissionActor {
+    domain_id: Option<i64>,
+    user_actor: i64,
+    user_generation: Generation,
+    user_guest: bool,
+    user_impersonated: bool,
+    user_agent: bool,
+    mailbox_actor: i64,
+    mailbox_generation: Generation,
+    mailbox_impersonated: bool,
+    mailbox_agent: bool,
+    mailbox_can_submit: bool,
 }
 
 #[cfg(test)]
@@ -469,6 +506,75 @@ mod tests {
             ("a@remote.test", Route::Outbound),
         ] {
             assert_eq!(decision(guard.route(Access::Submit, address)), Ok(route));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn submission_actor_enforces_tls_and_all_ten_principal_checks() -> Result<(), Rejection> {
+        let guard = RcptDomainRelayGuard::new(POLICY)?;
+        let valid = SubmissionActor {
+            domain_id: Some(POLICY.tenant_id),
+            user_actor: 11,
+            user_generation: POLICY.generation,
+            user_guest: false,
+            user_impersonated: false,
+            user_agent: false,
+            mailbox_actor: 11,
+            mailbox_generation: POLICY.generation,
+            mailbox_impersonated: false,
+            mailbox_agent: false,
+            mailbox_can_submit: true,
+        };
+        assert_eq!(guard.check_submission(false, valid), Err(TlsRequired));
+        assert_eq!(guard.check_submission(true, valid), Ok(()));
+        for denied in [
+            SubmissionActor {
+                domain_id: None,
+                ..valid
+            },
+            SubmissionActor {
+                domain_id: Some(POLICY.tenant_id + 1),
+                ..valid
+            },
+            SubmissionActor {
+                user_generation: Generation(POLICY.generation.0 + 1),
+                ..valid
+            },
+            SubmissionActor {
+                user_guest: true,
+                ..valid
+            },
+            SubmissionActor {
+                user_impersonated: true,
+                ..valid
+            },
+            SubmissionActor {
+                user_agent: true,
+                ..valid
+            },
+            SubmissionActor {
+                mailbox_actor: 12,
+                ..valid
+            },
+            SubmissionActor {
+                mailbox_generation: Generation(POLICY.generation.0 + 1),
+                ..valid
+            },
+            SubmissionActor {
+                mailbox_impersonated: true,
+                ..valid
+            },
+            SubmissionActor {
+                mailbox_agent: true,
+                ..valid
+            },
+            SubmissionActor {
+                mailbox_can_submit: false,
+                ..valid
+            },
+        ] {
+            assert_eq!(guard.check_submission(true, denied), Err(RelayDenied));
         }
         Ok(())
     }
