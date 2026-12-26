@@ -67,9 +67,9 @@ export function riskRetrySelection(
 	run: ReturnType<typeof riskDisposition>,
 	refreshed: readonly RiskCheck[] | null
 ): readonly number[] {
-	if (run.accessLost || !refreshed) return Object.freeze([]);
+	if (run.accessLost !== false || !refreshed) return Object.freeze([]);
 	return Object.freeze(run.receipts.flatMap(receipt => {
-		if (receipt.kind !== 'failed' && receipt.kind !== 'unknown') return [];
+		if (receipt.kind !== 'failed' && receipt.kind !== 'unknown' && receipt.kind !== 'skipped') return [];
 		const matches = refreshed.filter(row => row.user_id === receipt.user_id);
 		const [row] = matches;
 		return matches.length === 1 && row.permitted === true && row.verifiedIncomplete === true &&
@@ -92,7 +92,11 @@ export function deviceLookup(
 }
 
 export function queueCount(matches: number, limit: number, filtered: boolean, total?: number) {
-	const known = total !== undefined && Number.isSafeInteger(total) && total >= matches;
+	const validMatches = isCount(matches);
+	if (!validMatches || !isCount(limit)) {
+		return Object.freeze({ matches: validMatches ? matches : null, possiblyTruncated: true, queueTotal: null });
+	}
+	const known = isCount(total) && total >= matches;
 	const truncated = matches >= limit && (!known || total > matches);
 	return Object.freeze({
 		matches, possiblyTruncated: truncated,
@@ -127,7 +131,8 @@ export function coverageDestination(link: CoverageLink, activeIds: readonly numb
 	const fallback = Object.freeze({ view: 'diagnostics' } as const);
 	if (canWrite !== true) return fallback;
 	if ('detail' in link) {
-		if (!link.detail.trim() || link.detail === '__no_policies__') return fallback;
+		const detail = link.detail.trim();
+		if (!detail || detail === '__no_policies__') return fallback;
 		return Object.freeze({
 			view: 'draft', source: 'coverage', state: 'off',
 			gap_kind: link.kind, gap_value: link.detail, severity: link.severity
