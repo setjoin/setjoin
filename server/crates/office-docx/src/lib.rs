@@ -170,6 +170,7 @@ pub mod redline_review_gate;
 pub mod references;
 pub mod review;
 pub mod review_pipeline;
+pub mod revision_id_guard;
 mod save;
 pub mod style_cascade;
 pub mod style_cascade_guard;
