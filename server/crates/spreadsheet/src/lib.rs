@@ -103,6 +103,7 @@ pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;
 pub mod compat_365;
+pub mod cond_fmt_budget;
 pub mod conditional_format;
 pub mod data_model;
 pub mod data_validation_eval;

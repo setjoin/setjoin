@@ -163,6 +163,7 @@ pub mod review;
 pub mod review_pipeline;
 mod save;
 pub mod style_cascade;
+pub mod style_cascade_guard;
 pub mod table_cell_merge;
 pub mod templates;
 pub mod three_way_merge;
