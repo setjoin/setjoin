@@ -107,6 +107,45 @@ fn stale_ghosts_and_direct_range_consumers_recover() -> Result<()> {
 }
 
 #[test]
+fn manual_spill_release_marks_blocked_anchor_and_cross_sheet_dependents_stale() -> Result<()> {
+    let mut book = Workbook::new();
+    book.add_sheet("Out")?;
+    book.set_calc_mode(CalcMode::Manual)?;
+    book.set_formula(0, a1("B1"), "{1;2}")?;
+    book.set_formula(0, a1("A2"), "{10,20}")?;
+    book.set_formula(1, a1("A1"), "Sheet1!A2+1")?;
+    book.set_formula(1, a1("A2"), "A1*2")?;
+    book.calculate_now()?;
+    assert_eq!(number(&book, 0, "B2"), 2.0);
+    assert_eq!(
+        book.effective_value(0, a1("A2")),
+        Some(&CellValue::Error("#SPILL!".into()))
+    );
+    assert!(book.dirty_cells()?.is_empty());
+
+    for clear in [true, false] {
+        let mut edited = book.clone();
+        if clear {
+            edited.clear_cell(0, a1("B1"))?;
+        } else {
+            edited.set_formula(0, a1("B1"), "1")?;
+        }
+        assert!(edited.is_stale(0, a1("A2")));
+        assert!(edited.is_stale(1, a1("A1")));
+        assert!(edited.is_stale(1, a1("A2")));
+        assert_eq!(number(&edited, 0, "B2"), 2.0);
+
+        edited.calculate_now()?;
+        assert_eq!(number(&edited, 0, "A2"), 10.0);
+        assert_eq!(number(&edited, 0, "B2"), 20.0);
+        assert_eq!(number(&edited, 1, "A1"), 11.0);
+        assert_eq!(number(&edited, 1, "A2"), 22.0);
+        assert!(edited.dirty_cells()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn cross_sheet_jacobi_stops_on_exact_epsilon_and_reopens_without_trusting_caches() -> Result<()> {
     let mut book = Workbook::new();
     book.add_sheet("Other")?;

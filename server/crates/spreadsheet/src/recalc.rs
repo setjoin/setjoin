@@ -1674,11 +1674,18 @@ pub(crate) fn stale_cells(workbook: &Workbook) -> Result<BTreeSet<CellLocation>>
                     .get(&sheet_index)
                     .map_or(&[][..], Vec::as_slice);
                 charge_scan(&mut work, ranges.len())?;
-                for &next in direct.chain(
-                    ranges
-                        .iter()
-                        .filter_map(|(region, id)| region.contains(ghost).then_some(id)),
-                ) {
+                let range_users = ranges
+                    .iter()
+                    .filter_map(|(region, id)| region.contains(ghost).then_some(id));
+                // Releasing this ghost can unblock a spill without any formula
+                // reference from the blocked anchor to the old spill.
+                charge_scan(&mut work, state.spill.blocked.len())?;
+                let overlapping = state
+                    .spill
+                    .anchors_overlapping_cell(sheet_index, ghost)
+                    .into_iter()
+                    .filter_map(|anchor| graph.node_by_cell.get(&(sheet_index, anchor)));
+                for &next in direct.chain(range_users).chain(overlapping) {
                     if dirty.insert(next) {
                         queue.push_back(graph.nodes[next].key);
                     }
