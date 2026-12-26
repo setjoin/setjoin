@@ -29,6 +29,7 @@ pub mod rtc_session_policy;
 pub mod screen_annot_rate_guard;
 pub mod screen_share_guard;
 pub mod screen_share_office_policy;
+pub mod screen_share_policy_guard;
 pub mod sql;
 pub mod waiting_room_cap_guard;
 pub mod waiting_room_guard;

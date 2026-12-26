@@ -243,7 +243,6 @@ fn parse_tags(value: &str) -> Result<BTreeMap<&str, &str>, Denial> {
         // Restrict extensions to lowercase names too, so no case-insensitive
         // downstream parser can reinterpret an alias as a second l= or a=.
         if tags.len() >= MAX_TAGS
-            || (tags.is_empty() && (name, data) != ("v", "1"))
             || !name.starts_with(|c: char| c.is_ascii_lowercase())
             || !name
                 .bytes()
@@ -255,6 +254,9 @@ fn parse_tags(value: &str) -> Result<BTreeMap<&str, &str>, Denial> {
         if tags.insert(name, data).is_some() {
             return Err(Denial::DuplicateTag);
         }
+    }
+    if tags.get("v") != Some(&"1") {
+        return Err(Denial::InvalidHeader);
     }
     Ok(tags)
 }
@@ -722,6 +724,16 @@ mod tests {
                 Err(InvalidSelector)
             );
         }
+    }
+
+    #[test]
+    fn requires_exactly_one_version_one_tag_in_any_position() {
+        let value = rsa("").replacen("v=1;", "", 1);
+        let verify = |header: &str| check(Policy::default(), header, b"", RSA);
+        assert_eq!(verify(&format!("{value}v=1")), Ok(Coverage::Full));
+        assert_eq!(verify(&value), Err(InvalidHeader));
+        assert_eq!(verify(&format!("{value}v=2")), Err(InvalidHeader));
+        assert_eq!(verify(&format!("{value}v=1; v=1")), Err(DuplicateTag));
     }
 
     #[test]

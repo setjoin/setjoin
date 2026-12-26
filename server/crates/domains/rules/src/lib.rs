@@ -21,6 +21,7 @@ pub mod mail_rule_conflict_lint;
 pub mod mailflow_loop_depth_guard;
 pub mod priority_reorder_guard;
 pub mod recipient_expand_cap;
+pub mod recipient_expand_cap_guard;
 pub mod rule_action_throttle;
 pub mod rule_eval_budget;
 pub mod sender_domain_guard;

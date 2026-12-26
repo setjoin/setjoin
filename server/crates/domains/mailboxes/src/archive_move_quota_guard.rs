@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use crate::archive_mailbox_policy::{
-    ArchiveMailbox, Binding, Error as ArchiveError, Mailbox, SourceAction,
+    ArchiveMailbox, Binding, Error as ArchiveError, Mailbox, SourceAction, State,
 };
 use crate::recoverable_items::Hold;
 use std::collections::HashMap;
@@ -191,7 +191,16 @@ impl Plan {
         if live.binding != self.attempt.binding || current.mailbox != primary {
             return Err(Error::InvalidScope);
         }
-        live.plan_expansion(primary, 0).map_err(Error::Archive)?;
+        // Primary cleanup consumes no archive quota, even if limits fell after the copy.
+        if primary != live.binding.primary {
+            return Err(Error::Archive(ArchiveError::InvalidScope));
+        }
+        match live.state {
+            State::Active => {}
+            State::Disabled => return Err(Error::Archive(ArchiveError::Disabled)),
+            State::Revoked => return Err(Error::Archive(ArchiveError::Revoked)),
+            State::Unprovisioned => return Err(Error::Archive(ArchiveError::Unprovisioned)),
+        }
         let original = self
             .items
             .get(&current.message_id)
@@ -227,7 +236,7 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::archive_mailbox_policy::{AutoExpand, State};
+    use crate::archive_mailbox_policy::AutoExpand;
     use crate::mailbox_quota::{MailboxQuotas, Thresholds};
 
     const PRIMARY: Mailbox = Mailbox {
@@ -610,6 +619,27 @@ mod tests {
     }
 
     #[test]
+    fn quota_drop_blocks_new_copies_but_not_audited_cleanup() -> Result<(), Error> {
+        let mut live = active();
+        let admitted = plan(PRIMARY, &live, POLICY, ATTEMPT, &[ITEM], 10)?;
+        live.archive_used_bytes = admitted.projected_archive_bytes;
+        live.quotas.in_place_archive = Thresholds::new(70, 75, 80).expect("reduced limits");
+        assert_eq!(
+            plan(PRIMARY, &live, POLICY, ATTEMPT, &[SECOND], 11),
+            Err(Error::Archive(ArchiveError::ArchiveFull))
+        );
+        assert_eq!(
+            admitted.source_action(PRIMARY, &live, ITEM, Some(COPY), 11),
+            Ok(SourceAction::Remove)
+        );
+        assert_eq!(
+            admitted.source_action(PRIMARY, &live, ITEM, None, 11),
+            Err(Error::UnconfirmedCopy)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn cleanup_requires_current_scope_revision_and_exact_audited_commit() -> Result<(), Error> {
         let mut live = active();
         let admitted = plan(PRIMARY, &live, POLICY, ATTEMPT, &[ITEM], 10)?;
@@ -667,10 +697,24 @@ mod tests {
         }
         let cleanup =
             |live: &ArchiveMailbox| admitted.source_action(PRIMARY, live, ITEM, Some(COPY), 11);
+        let foreign = Item {
+            mailbox: FOREIGN,
+            ..ITEM
+        };
+        assert_eq!(
+            admitted.source_action(FOREIGN, &live, foreign, Some(COPY), 11),
+            Err(Error::Archive(ArchiveError::InvalidScope))
+        );
         live.archive_used_bytes = 0;
         assert_eq!(cleanup(&live), Err(Error::UnconfirmedCopy));
-        live.state = State::Disabled;
-        assert_eq!(cleanup(&live), Err(Error::Archive(ArchiveError::Disabled)));
+        for (state, error) in [
+            (State::Disabled, ArchiveError::Disabled),
+            (State::Revoked, ArchiveError::Revoked),
+            (State::Unprovisioned, ArchiveError::Unprovisioned),
+        ] {
+            live.state = state;
+            assert_eq!(cleanup(&live), Err(Error::Archive(error)));
+        }
         live.binding.generation = 2;
         assert_eq!(cleanup(&live), Err(Error::InvalidScope));
         Ok(())

@@ -21,6 +21,7 @@ pub mod delegate_window_cap;
 pub mod delegated_series_edit_guard;
 pub mod freebusy_cache_guard;
 pub mod freebusy_horizon_guard;
+pub mod freebusy_publish_scope_guard;
 pub mod freebusy_sharing_policy;
 pub mod http;
 pub mod ical_alarm_cap_guard;

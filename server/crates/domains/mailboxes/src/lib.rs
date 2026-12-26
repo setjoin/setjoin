@@ -47,6 +47,7 @@ pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
+pub mod public_folder_quota_guard;
 pub mod recoverable_items;
 pub mod recoverable_quota_guard;
 pub mod recovery_deleted_items;
