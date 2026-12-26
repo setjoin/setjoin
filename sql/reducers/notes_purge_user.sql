@@ -7,6 +7,7 @@
 --
 -- Revoke memberships and delete doomed roots before pages and receipts.
 -- Clear surviving attribution. Retain audit and revocation history.
+-- Remove import items, batches and sources before deleting pages.
 -- audit: EXEMPT account erasure purge is called inside audited user deletion.
 CREATE OR REPLACE FUNCTION public.notes_purge_user(p_user_id BIGINT)
 RETURNS void
@@ -35,6 +36,9 @@ BEGIN
   DELETE FROM public.notes_page_attachments a
    WHERE a.page_id IN (SELECT id FROM public.notes_pages WHERE owner_user_id = p_user_id)
       OR a.notebook_id IN (SELECT id FROM public.notes_notebooks WHERE owner_user_id = p_user_id);
+  DELETE FROM public.notes_import_items WHERE owner_user_id = p_user_id;
+  DELETE FROM public.notes_import_batches WHERE owner_user_id = p_user_id;
+  DELETE FROM public.notes_page_import_sources WHERE owner_user_id = p_user_id;
   DELETE FROM public.notes_page_email_refs r
    WHERE r.owner_user_id = p_user_id
       OR r.page_id IN (

@@ -93,6 +93,14 @@ internal helpers inaccessible to the app role.
 | `notes_author_projection`, `notes_permissions`, `notes_attachment_access` | Authenticated actor, notebook and referenced identity when applicable | Directory-safe attribution and caller-specific rights. |
 | `notes_sync_snapshot` | Worker only, connection user | Journal bounds and current membership versions without content or grant IDs. |
 
+### Outlook Notes (E02 / V021, #1036)
+
+[Import reducers](../DOX.md#outlook-imports) use `notes_import_batch_create`,
+`notes_import_batch_run`, `notes_import_batch_cancel`, `notes_import_item_correct`
+and `notes_import_item_resolve` for transactional writes. Read with
+`notes_import_batches_list`, `notes_import_batch_get` and `notes_import_items_list`.
+Only the worker executes `notes_prune_import_batches`.
+
 ### Account provisioning (identity lifecycle)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |

@@ -327,12 +327,18 @@ async fn spool(
     let constraints = multer::Constraints::new()
         .size_limit(limits)
         .allowed_fields(vec!["metadata", "files"]);
-    // Multer drains all immediately ready frames on each poll. Yield between
-    // frames so the spool consumes data even on a continuously ready socket.
+    // Multer 3.1 can poll twice before rechecking the opening boundary.
+    // Yield after each frame (including the last, before EOF) so it cannot
+    // consume the opening delimiter and EOF together on that second poll.
+    // This also keeps a continuously ready socket from filling its buffer.
     use futures_util::StreamExt;
-    let stream = request.into_body().into_data_stream().then(|frame| async {
-        tokio::task::yield_now().await;
-        frame
+    let body = request.into_body().into_data_stream();
+    let stream = futures_util::stream::unfold((body, false), |(mut body, pause)| async move {
+        if pause {
+            tokio::task::yield_now().await;
+        }
+        let frame = body.next().await?;
+        Some((frame, (body, true)))
     });
     let mut fields = multer::Multipart::with_constraints(stream, boundary, constraints);
     let mut document = None;
@@ -410,6 +416,29 @@ mod tests {
                     .boxed(),
             )
             .expect("request")
+    }
+
+    #[tokio::test]
+    async fn multipart_split_boundary_and_truncated_body() {
+        let (parts, body) = form(r#"{"baseRevision":5}"#, 1).into_parts();
+        let data = body.collect().await.expect("fixture").to_bytes();
+        let chunks = [data.slice(..1), data.slice(1..)];
+        let frames = chunks
+            .into_iter()
+            .map(|chunk| Ok(hyper::body::Frame::data(chunk)));
+        let split = http_body_util::StreamBody::new(futures_util::stream::iter(frames)).boxed();
+        let (_, files, _) = spool(Request::from_parts(parts.clone(), split), false)
+            .await
+            .expect("split opening boundary");
+        assert_eq!(files[0].size_bytes, 3);
+
+        let truncated = http_body_util::Full::new(data.slice(..data.len() - b"--x--\r\n".len()))
+            .map_err(|never| match never {})
+            .boxed();
+        assert!(matches!(
+            spool(Request::from_parts(parts, truncated), false).await,
+            Err(NotesError::InvalidRequest)
+        ));
     }
 
     #[tokio::test]

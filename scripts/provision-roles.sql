@@ -338,6 +338,7 @@ BEGIN
         -- #999 (V012): Notes account purge and receipt retention sweeps stay worker-only.
         ('public.notes_purge_user(bigint)'),
         ('public.notes_prune_operation_receipts(integer)'),
+        ('public.notes_prune_import_batches(integer)'),
         ('public.prune_rule_applications(integer)'),
         ('public.rule_rescue_deferred_reply()'),
         -- #546c: worker/admin-only system_config & outbound_queue owning reducers.
@@ -655,6 +656,24 @@ BEGIN
     ALTER TABLE public.notes_page_email_refs OWNER TO setjoin_owner;
     REVOKE ALL ON TABLE public.notes_page_email_refs FROM PUBLIC, setjoin_app, setjoin_worker;
     GRANT SELECT, INSERT, DELETE ON TABLE public.notes_page_email_refs TO setjoin_app, setjoin_worker;
+  END IF;
+  IF to_regprocedure('public.notes_import_origin(bigint,uuid)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.notes_import_origin(bigint,uuid) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.notes_import_origin(bigint,uuid) TO setjoin_app, setjoin_worker;
+  END IF;
+  IF to_regclass('public.notes_import_batches') IS NOT NULL THEN
+    ALTER TABLE public.notes_import_batches OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_page_import_sources OWNER TO setjoin_owner;
+    ALTER TABLE public.notes_import_items OWNER TO setjoin_owner;
+    REVOKE ALL ON TABLE public.notes_import_batches FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.notes_import_batches TO setjoin_app;
+    GRANT SELECT, DELETE ON TABLE public.notes_import_batches TO setjoin_worker;
+    REVOKE ALL ON TABLE public.notes_page_import_sources FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.notes_page_import_sources TO setjoin_app;
+    GRANT SELECT, DELETE ON TABLE public.notes_page_import_sources TO setjoin_worker;
+    REVOKE ALL ON TABLE public.notes_import_items FROM PUBLIC, setjoin_app, setjoin_worker;
+    GRANT SELECT, INSERT, UPDATE ON TABLE public.notes_import_items TO setjoin_app;
+    GRANT SELECT, DELETE ON TABLE public.notes_import_items TO setjoin_worker;
   END IF;
   IF to_regclass('public.notes_operation_receipts') IS NOT NULL THEN
     ALTER TABLE public.notes_operation_receipts OWNER TO setjoin_owner;

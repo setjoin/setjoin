@@ -8334,6 +8334,633 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Notes
+  /api/notes/imports:
+    post:
+      operationId: NotesOperations_importBatchCreate
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '201':
+          description: The request has succeeded and a new resource has been created as a result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.ImportPackage'
+    get:
+      operationId: NotesOperations_importBatchesList
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportBatchList'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+  /api/notes/imports/{batchId}:
+    get:
+      operationId: NotesOperations_importBatchGet
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportBatch'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+  /api/notes/imports/{batchId}/cancel:
+    post:
+      operationId: NotesOperations_importBatchCancel
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.ImportCancel'
+  /api/notes/imports/{batchId}/items:
+    get:
+      operationId: NotesOperations_importItemsList
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportItemList'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+  /api/notes/imports/{batchId}/items/{itemId}:
+    patch:
+      operationId: NotesOperations_importItemCorrect
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.ImportCorrection'
+  /api/notes/imports/{batchId}/items/{itemId}/resolve:
+    post:
+      operationId: NotesOperations_importItemResolve
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.ImportResolution'
+  /api/notes/imports/{batchId}/run:
+    post:
+      operationId: NotesOperations_importBatchRun
+      parameters:
+        - name: batchId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notes.ImportResult'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '413':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Notes
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notes.ImportRun'
   /api/notes/notebooks:
     get:
       operationId: NotesOperations_listNotebooks
@@ -20949,6 +21576,304 @@ components:
           anyOf:
             - type: string
             - type: 'null'
+    Notes.ImportBatch:
+      type: object
+      required:
+        - batchId
+        - revision
+        - status
+        - targetMode
+        - targetNotebookId
+        - targetSectionId
+        - packageSha256
+        - totalItems
+        - importedCount
+        - duplicateCount
+        - conflictCount
+        - invalidCount
+        - skippedCount
+        - resolvedCount
+        - pendingCount
+        - rawBytesTotal
+        - createdAt
+        - updatedAt
+      properties:
+        batchId:
+          type: string
+        revision:
+          type: integer
+          format: int64
+        status:
+          type: string
+        targetMode:
+          type: string
+        targetNotebookId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        targetSectionId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        packageSha256:
+          type: string
+        totalItems:
+          type: integer
+          format: int32
+        importedCount:
+          type: integer
+          format: int32
+        duplicateCount:
+          type: integer
+          format: int32
+        conflictCount:
+          type: integer
+          format: int32
+        invalidCount:
+          type: integer
+          format: int32
+        skippedCount:
+          type: integer
+          format: int32
+        resolvedCount:
+          type: integer
+          format: int32
+        pendingCount:
+          type: integer
+          format: int32
+        rawBytesTotal:
+          type: integer
+          format: int32
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+    Notes.ImportBatchList:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.ImportBatch'
+        nextCursor:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Notes.ImportCancel:
+      type: object
+      required:
+        - expectedRevision
+      properties:
+        expectedRevision:
+          type: integer
+          format: int64
+    Notes.ImportCorrection:
+      type: object
+      required:
+        - expectedRevision
+        - record
+      properties:
+        expectedRevision:
+          type: integer
+          format: int64
+        record:
+          $ref: '#/components/schemas/Notes.ImportRecord'
+    Notes.ImportItem:
+      type: object
+      required:
+        - itemId
+        - ordinal
+        - revision
+        - state
+        - reason
+        - pageId
+        - pageRevision
+        - diffSummary
+        - rawPayload
+      properties:
+        itemId:
+          type: string
+        ordinal:
+          type: integer
+          format: int32
+        revision:
+          type: integer
+          format: int64
+        state:
+          type: string
+        reason:
+          anyOf:
+            - type: string
+            - type: 'null'
+        pageId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        pageRevision:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        diffSummary:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: 'null'
+        rawPayload: {}
+    Notes.ImportItemList:
+      type: object
+      required:
+        - items
+        - nextCursor
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.ImportItem'
+        nextCursor:
+          anyOf:
+            - type: integer
+              format: int32
+            - type: 'null'
+    Notes.ImportOrigin:
+      type: object
+      required:
+        - source
+        - sourceCreatedAt
+        - sourceModifiedAt
+        - lastImportedRevision
+        - lastImportBatchId
+      properties:
+        source:
+          type: string
+          enum:
+            - outlook
+        sourceCreatedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        sourceModifiedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        lastImportedRevision:
+          type: integer
+          format: int64
+        lastImportBatchId:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Notes.ImportPackage:
+      type: object
+      required:
+        - targetMode
+        - items
+      properties:
+        targetMode:
+          type: string
+          enum:
+            - quick_notes
+            - section
+        targetNotebookId:
+          type: string
+        targetSectionId:
+          type: string
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Notes.ImportRecord'
+          minItems: 1
+          maxItems: 500
+      description: Up to 2 MiB. A section target requires both IDs. Quick Notes takes neither.
+    Notes.ImportRecord:
+      type: object
+      properties:
+        sourceAccountKey:
+          type: string
+        sourceItemId:
+          type: string
+        sourceCreatedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        sourceModifiedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        title:
+          type: string
+        content:
+          type: object
+          additionalProperties: {}
+        categories:
+          type: array
+          items:
+            type: string
+        color:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Outlook source identity and canonical Notes v1 content. Missing identity and invalid records are quarantined. Mail references are forbidden.
+    Notes.ImportResolution:
+      type: object
+      required:
+        - expectedRevision
+        - resolution
+      properties:
+        expectedRevision:
+          type: integer
+          format: int64
+        resolution:
+          type: string
+          enum:
+            - keep_existing
+            - apply_update
+            - save_as_copy
+        expectedPageRevision:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Required for apply_update. Omit for keep_existing and save_as_copy.
+    Notes.ImportResult:
+      type: object
+      required:
+        - batchId
+        - revision
+        - status
+        - outcome
+      properties:
+        batchId:
+          type: string
+        revision:
+          type: integer
+          format: int64
+        status:
+          type: string
+        outcome:
+          type: string
+        itemId:
+          type: string
+        itemRevision:
+          type: integer
+          format: int64
+        pageId:
+          type: string
+    Notes.ImportRun:
+      type: object
+      required:
+        - expectedRevision
+      properties:
+        expectedRevision:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 50
     Notes.MovePageRequest:
       type: object
       required:
@@ -21363,6 +22288,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Notes.NoteMailRef'
+        importOrigin:
+          $ref: '#/components/schemas/Notes.ImportOrigin'
       description: Full page projection including canonical v1 content.
     Notes.NotePageSummary:
       type: object
@@ -21500,6 +22427,8 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Notes.NoteMailRef'
+        importOrigin:
+          $ref: '#/components/schemas/Notes.ImportOrigin'
       description: Quick-note card projection with live-resolved mail references.
     Notes.NoteQuickList:
       type: object

@@ -18,17 +18,17 @@ fn audit_actions_and_operation_catalogues_are_closed_and_unique() {
     actions.sort_unstable();
     actions.dedup();
     assert_eq!(actions.len(), AUDIT_ACTIONS.len());
-    assert_eq!(AUDIT_ACTIONS.len(), 22);
+    assert_eq!(AUDIT_ACTIONS.len(), 27);
     let mut kinds = OPERATION_KINDS.to_vec();
     kinds.sort_unstable();
     kinds.dedup();
     assert_eq!(kinds.len(), OPERATION_KINDS.len());
-    assert_eq!(OPERATION_KINDS.len(), 22);
+    assert_eq!(OPERATION_KINDS.len(), 27);
     let mut outcomes = RECEIPT_OUTCOMES.to_vec();
     outcomes.sort_unstable();
     outcomes.dedup();
     assert_eq!(outcomes.len(), RECEIPT_OUTCOMES.len());
-    assert_eq!(RECEIPT_OUTCOMES.len(), 14);
+    assert_eq!(RECEIPT_OUTCOMES.len(), 19);
     assert_eq!(FEATURE_KEY, "feature.notes");
 }
 
@@ -375,7 +375,7 @@ fn sql_contract_catalog_is_unique_and_typed() {
         assert!(contract.columns[0].name.is_none());
         assert!(contract.params.len() <= 13);
     }
-    assert_eq!(SQL_CONTRACTS.len(), 36);
+    assert_eq!(SQL_CONTRACTS.len(), 44);
 }
 
 #[test]

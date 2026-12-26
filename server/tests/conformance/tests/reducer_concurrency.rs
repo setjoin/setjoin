@@ -2294,3 +2294,45 @@ async fn notes_concurrent_save_and_delete_serialize_without_orphans() {
     cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
     settle(run, cleanup).expect("notes_concurrent_save_and_delete_serialize_without_orphans");
 }
+
+#[tokio::test]
+async fn notes_import_quota_and_source_dedup_are_serialized() {
+    let Some(db) = Db::for_case("race-notes-e02") else {
+        return;
+    };
+    let owner = notes_owner_session(&db).await.expect("notes owner");
+    let acct = fixture::account(&owner, "race-notes-e02")
+        .await
+        .expect("notes account");
+    let run = async {
+        notes_setup_owner(&owner,&acct).await?;
+        let user = acct.user;
+        let a = notes_racer_client(&db,user).await?;
+        let b = notes_racer_client(&db,user).await?;
+        let stage = r#"SELECT notes_import_batch_create($1::bigint,
+            '{"targetMode":"quick_notes","items":[{"sourceAccountKey":"account","sourceItemId":"key","content":{"type":"doc","content":[]}}]}',
+            repeat('a',64),gen_random_uuid(),repeat('b',64))->>'batchId'"#;
+        let args: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&user];
+        let mut batches = Vec::<String>::new();
+        for _ in 0..4 {
+            batches.push(a.query_one(stage,args).await?.get(0));
+        }
+        let (left,right) = tokio::join!(a.query_one(stage,args),b.query_one(stage,args));
+        let err = match (left,right) {
+            (Ok(_),Err(e)) | (Err(e),Ok(_)) => e,
+            _ => panic!("exactly one concurrent fifth batch must be admitted"),
+        };
+        assert_eq!(err.code().map(|c| c.code()),Some("BZ335"));
+        let execute = "SELECT notes_import_batch_run($1::bigint,$2::text::uuid,1,50,gen_random_uuid(),repeat('c',64))->>'status'";
+        let args_a: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&user,&batches[0]];
+        let args_b: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&user,&batches[1]];
+        let (left,right) = tokio::join!(a.query_one(execute,args_a),b.query_one(execute,args_b));
+        for row in [left?,right?] { assert_eq!(row.get::<_,String>(0),"completed"); }
+        let row = owner.query_one("SELECT count(*) FILTER (WHERE state='imported'), count(*) FILTER (WHERE state='duplicate') FROM notes_import_items WHERE owner_user_id = $1",args).await?;
+        assert_eq!((row.get::<_,i64>(0),row.get::<_,i64>(1)),(1,1));
+        Ok::<(),BoxError>(())
+    }.await;
+    let cleanup = notes_cleanup(&owner, &acct).await;
+    let cleanup = settle(cleanup, cleanup_account(&owner, &acct).await);
+    settle(run, cleanup).expect("notes import quota and dedup");
+}

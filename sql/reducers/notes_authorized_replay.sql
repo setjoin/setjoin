@@ -22,6 +22,12 @@ BEGIN
     RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
   END IF;
   v_keys := CASE p_kind
+    -- Check import targets against receipt IDs even after the batch is pruned.
+    WHEN 'import_batch_create' THEN ARRAY[]::text[]
+    WHEN 'import_batch_run' THEN ARRAY['batchId']::text[]
+    WHEN 'import_batch_cancel' THEN ARRAY['batchId']::text[]
+    WHEN 'import_item_correct' THEN ARRAY['batchId','itemId']::text[]
+    WHEN 'import_item_resolve' THEN ARRAY['batchId','itemId']::text[]
     WHEN 'notebook_create' THEN ARRAY[]::text[]
     WHEN 'notebook_rename' THEN ARRAY['notebookId']::text[]
     WHEN 'notebook_delete' THEN ARRAY['notebookId']::text[]
@@ -111,7 +117,9 @@ BEGIN
   END IF;
   v_replay := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
   IF v_replay IS NOT NULL AND (
-      (v_page IS NOT NULL AND p_kind <> 'page_copy' AND (v_replay->>'pageId')::uuid IS DISTINCT FROM v_page)
+      (p_target ? 'batchId' AND v_replay->>'batchId' IS DISTINCT FROM p_target->>'batchId')
+      OR (p_target ? 'itemId' AND v_replay->>'itemId' IS DISTINCT FROM p_target->>'itemId')
+      OR (v_page IS NOT NULL AND p_kind <> 'page_copy' AND (v_replay->>'pageId')::uuid IS DISTINCT FROM v_page)
       OR (v_section IS NOT NULL AND (v_replay->>'sectionId')::uuid IS DISTINCT FROM v_section)
       OR (v_notebook IS NOT NULL AND (v_replay->>'notebookId')::uuid IS DISTINCT FROM v_notebook)
       OR (p_kind = 'page_copy' AND (v_replay->>'copiedFromPageId')::uuid IS DISTINCT FROM v_page)

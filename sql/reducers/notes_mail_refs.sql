@@ -971,7 +971,9 @@ BEGIN
              'createdAt', public.notes_iso_utc(p.created_at),
              'updatedAt', public.notes_iso_utc(p.updated_at),
              'mailRefs', public.notes_page_mail_refs_json(p_user_id, p.id)
-           ) AS item
+           ) || CASE WHEN p.owner_user_id = p_user_id
+                      AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
+                     THEN public.notes_import_origin(p_user_id,p.id) ELSE '{}'::jsonb END AS item
       FROM public.notes_pages p
       JOIN public.notes_notebooks n ON n.id = p.notebook_id
      WHERE n.kind = 'quick_notes'
@@ -1011,7 +1013,7 @@ DO $notes_mail_ref_ownership$
 DECLARE
   v_had_create boolean := false;
 BEGIN
-  SELECT has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
+  SELECT pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE') INTO v_had_create;
   IF NOT v_had_create THEN
     GRANT CREATE ON SCHEMA public TO setjoin_worker;
   END IF;

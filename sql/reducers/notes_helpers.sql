@@ -40,7 +40,12 @@ AS $$
     'page.create_attached',
     'attachment.add',
     'attachment.remove',
-    'attachment.download'
+    'attachment.download',
+    'import.batch_create',
+    'import.batch_run',
+    'import.batch_cancel',
+    'import.item_correct',
+    'import.item_resolve'
   ]::text[]
 $$;
 
@@ -95,10 +100,20 @@ $$;
 
 REVOKE ALL ON FUNCTION public.notes_account_active(BIGINT) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.notes_notebook_role(BIGINT, UUID) FROM PUBLIC;
-GRANT CREATE ON SCHEMA public TO setjoin_worker;
-ALTER FUNCTION public.notes_account_active(BIGINT) OWNER TO setjoin_worker;
-ALTER FUNCTION public.notes_notebook_role(BIGINT, UUID) OWNER TO setjoin_worker;
-REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+DO $notes_scope_ownership$
+DECLARE
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.notes_account_active(BIGINT) OWNER TO setjoin_worker;
+  ALTER FUNCTION public.notes_notebook_role(BIGINT, UUID) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$notes_scope_ownership$;
 GRANT EXECUTE ON FUNCTION public.notes_account_active(BIGINT) TO setjoin_app, setjoin_worker;
 GRANT EXECUTE ON FUNCTION public.notes_notebook_role(BIGINT, UUID) TO setjoin_app, setjoin_worker;
 

@@ -486,7 +486,7 @@ pre-upgrade backup to recover scrubbed content.
 - **RLS/helpers:** helper functions live in `sql/reducers/notes_helpers.sql` (codec/categories/title/colour/link/search/position helpers, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions`) and `notes_audit_write.sql` (worker-owned SECURITY DEFINER audit append with actor GUC check and no content); policies use `notes_account_active`/`notes_notebook_role` plus owner predicates (`notes_notebooks_select` admits the owner directly for `INSERT ... RETURNING`; receipts require active Notes). Reducer files `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_tree.sql`, `notes_search.sql`, `notes_receipts.sql`, `notes_quick_notes.sql`, `notes_purge_user.sql`, and `notes_prune_operation_receipts.sql` are embedded verbatim into V012. Preserve historical migrations and deliver subsequent reducer changes in a forward migration.
 - **Authority/transactions:** notebook/section/page writes lock `(owner, operation_id)` advisory, target section, and page/parent/subtree rows in deterministic order (scoped to locked sections); page delete locks every affected section (including conflict/copied reference holders) before locking descendants and referencing pages in ascending UUID order. Move tree-version expectations (including the same-section `expectedTreeVersion` shorthand) resolve inside the reducer after receipt replay; state bumps, audit append, and `app_notify` on the affected Notes channels commit in the same transaction. Stale save creates a conflict copy and bumps `tree_version` once, while `baseRevision` ahead of the current revision raises BZ335; replay of the same key/digest rebuilds the full first-response JSON shape and changed digest raises BZ339. Reads (`notes_tree`, `notes_page_get`, `notes_notebooks_list`) bind `p_user_id` to the actor GUC; page delete and user purge clear conflict metadata (and purge clears self-parent references) before FK `SET NULL`; empty standard notebooks project `"sections": []`; error band BZ334–BZ343 is documented in [reducer error codes](../docs/reducer-error-codes.md#BZ334).
 - **Lifecycle:** `rust_admin_user_delete` and `scim_delete_user` call `notes_purge_user(bigint)` before deleting users (worker-only, clears notes tables + receipts); `notes_prune_operation_receipts(integer)` is the bounded retention sweep (worker-only). `scripts/provision-roles.sql` restates Notes table/sequence carve-outs, worker-only function revocation and `setjoin_worker` ownership of Notes SECURITY DEFINER helpers after blanket grants.
-- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (59 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (29 routes after V018, family 23, feature `feature.notes`).
+- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (69 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (37 routes after V021, family 23, feature `feature.notes`).
 
 ### Notes sharing V018
 
@@ -517,6 +517,53 @@ guard makes them immutable. The runner drops it in the same transaction.
   grants, cascade and erasure. Use `REDUCER_UPGRADE_WORKTREE=1` with
   `scripts/guards/check-reducer-upgrade-delivery.sh` for uncommitted SQL.
   Source markers in V018 bind each definition to its canonical reducer.
+
+### Outlook imports
+
+[V021](dbschema/V021__notes_outlook_import.sql) embeds the E02 (#1036) reducers.
+The preflight takes mailctl's (21322, 21840) operator lock and the V021
+secondary lock (21322, 21850). Only an isolated migration owner or a direct
+bootstrap login with unrestricted visibility of its empty users and mailboxes
+can proceed. The migration login requires USAGE and SET on the worker role.
+The worker must have BYPASSRLS without superuser privileges and must lack
+CREATE on the public schema before and after the migration.
+The app must lack superuser, BYPASSRLS and role creation.
+
+Keep the three owner-scoped tables under mandatory FORCE RLS. Only the active
+owner can see the batch, items or page source. The app has SELECT, INSERT and
+UPDATE. The worker has SELECT and DELETE. Account erasure removes items, batches
+and sources before pages. The package SHA-256 identifies request bytes and
+never participates in blob retention. Invoker page reads require both runtime
+roles to have EXECUTE on `notes_import_origin`.
+
+Each write locks the operation before the batch. Creation serializes quota
+admission per owner. Runs lock distinct source hashes in ascending order before
+ensuring Quick Notes or locking a standard section, then lock pages by UUID.
+Updates lock the observed section and recheck it and the page revision after
+locking the page. A deleted target fails closed. The owner, source account key
+and source item ID identify a single page. The SHA-256 digest covers normalized
+title, canonical v1 content, normalized categories and color. Timestamp drift
+alone is a duplicate. A changed digest requires explicit resolution in either
+time direction. Copies inherit neither provenance nor mail references. A copy
+entering a different shared notebook also omits the original page ID.
+
+Only canonical v1 content can become a page. Unsupported fields, HTML bodies,
+tag-like markup, attachment references and file paths quarantine the record.
+Source identifiers are opaque and never used as paths. An invalid correction
+leaves the quarantined record unchanged.
+
+Raw JSONB text is limited to 256 KiB per item and 2 MiB per batch, including
+corrections. Terminal states erase raw payloads. Batch counters, revisions,
+receipt metadata, audit and notifications commit together. Invoker reducers call
+`notes_authorized_replay` with the request batch ID and, for item commands,
+the item ID. Creation alone has an empty target. Replay checks those IDs
+against the receipt in addition to actor, entitlement, kind and digest, even
+after pruning. Notebook operations retain V018 role, attachment and grant checks.
+Worker-only
+`notes_prune_import_batches` uses `notes_import_batches_retain_days` (default 30)
+and removes terminal batches only. Source links clear the batch ID on pruning
+and cascade on page deletion. See [pgTAP](tests/notes_e02.pg) and the
+[HTTP contract](../server/crates/domains/notes/DOX.md#outlook-imports).
 
 ### Inbound delivery
 

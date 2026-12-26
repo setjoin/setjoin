@@ -15,10 +15,10 @@ and the delegated Auth service. Return the request ID, no-store directive
 and API headers on success and on refusal. Keep the CSRF check before
 credential processing and forward PolicyGate challenges unchanged.
 
-[Notes](src/notes.rs) serves the 29 `/api/notes/*` routes (family 23) behind
+[Notes](src/notes.rs) serves the 37 `/api/notes/*` routes (family 23) behind
 `feature.notes` (missing/off -> 404) and the explicit fail-closed `notes`
 entitlement (403 + best-effort `app_blocked` audit; a lookup error returns
-503 without an audit). Writes require an
+503 without an audit). Writes require exactly one nonzero
 `Idempotency-Key` UUID and strict bounded JSON; errors use no-store RFC 9457
 Problem Details with uniform 404 `notes_not_found`, the BZ334–BZ345 mapping and
 unexpected privilege errors mapped to 500. Cross-section moves require an
@@ -32,7 +32,8 @@ again at publication. Downloads check the current generation even for
 HEAD, Range and conditional requests. Cancellation before headers returns
 404. Storage failures return 503. All download responses use
 `Cache-Control: private, no-store`.
-See the [Notes contract](../domains/notes/DOX.md).
+JSON bodies use a 512 KiB cap except POST `/api/notes/imports` (2 MiB).
+See [Outlook imports](../domains/notes/DOX.md#outlook-imports) and the [Notes contract](../domains/notes/DOX.md).
 
 The [CardDAV directory](../domains/calendar/carddav.DOX.md#global-address-list)
 uses the worker credential for visibility-filtered reads. Propagate query, row
