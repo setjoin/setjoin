@@ -25,6 +25,7 @@ pub mod srs_envelope_rewrite;
 pub mod submission;
 mod tls;
 pub mod tnef_summary;
+pub mod verp_bounce_classifier;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use envelope::Envelope;
 use std::{io, sync::Arc, time::Duration};
