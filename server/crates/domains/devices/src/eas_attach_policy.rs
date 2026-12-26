@@ -7,7 +7,9 @@
 
 use crate::exchange_mobile_policy::State;
 use crate::remote_wipe_ledger::Binding;
-use setjoin_http_wire::eas_attachment_fetch::{FetchPlan, MAX_ATTACHMENT_BYTES};
+use setjoin_http_wire::eas_attachment_fetch::{
+    FetchPlan, MAX_ATTACHMENT_BYTES, MAX_TRANSFER_BYTES,
+};
 
 /// Only concrete types identified by the wire inspector are eligible. Exclude
 /// archives and opaque binaries as well as executable and macro-enabled types,
@@ -97,7 +99,8 @@ impl Policy<'_> {
             Classification::MobileAllowed => {}
         }
         if !(1..=MAX_ATTACHMENT_BYTES).contains(&plan.total)
-            || plan.length == 0
+            || !(1..=MAX_TRANSFER_BYTES).contains(&plan.length)
+            || (!plan.ranged && (plan.offset != 0 || plan.length != plan.total))
             || plan
                 .offset
                 .checked_add(plan.length)
@@ -108,7 +111,10 @@ impl Policy<'_> {
         if plan.total > self.max_attachment_bytes {
             return Err(Denial::TooLarge);
         }
-        if !self.allows_mime(plan.content_type) {
+        if plan.content_disposition != "attachment"
+            || plan.x_content_type_options != "nosniff"
+            || !self.allows_mime(plan.content_type)
+        {
             return Err(Denial::MimeBlocked);
         }
         Ok(())
@@ -310,6 +316,60 @@ mod tests {
                 ..range
             };
             assert_eq!(check(large, &bad), Err(Denial::InvalidSize));
+        }
+    }
+
+    #[test]
+    fn transfer_cap_and_range_flag_must_match_wire_plans() {
+        let policy = Policy {
+            max_attachment_bytes: MAX_ATTACHMENT_BYTES,
+            ..POLICY
+        };
+        let range = FetchPlan {
+            length: MAX_TRANSFER_BYTES,
+            total: MAX_TRANSFER_BYTES + 1,
+            ranged: true,
+            ..PLAN
+        };
+        assert_eq!(check(policy, &range), Ok(()));
+        // An explicit range may cover the entire object.
+        let full_range = FetchPlan {
+            ranged: true,
+            ..PLAN
+        };
+        assert_eq!(check(policy, &full_range), Ok(()));
+        for invalid in [
+            FetchPlan {
+                length: range.total,
+                ..range
+            },
+            FetchPlan {
+                ranged: false,
+                ..range
+            },
+            FetchPlan {
+                offset: 1,
+                length: 99,
+                ..PLAN
+            },
+        ] {
+            assert_eq!(check(policy, &invalid), Err(Denial::InvalidSize));
+        }
+    }
+
+    #[test]
+    fn safe_mime_still_requires_attachment_and_nosniff() {
+        for invalid in [
+            FetchPlan {
+                content_disposition: "inline",
+                ..PLAN
+            },
+            FetchPlan {
+                x_content_type_options: "",
+                ..PLAN
+            },
+        ] {
+            assert_eq!(check(POLICY, &invalid), Err(Denial::MimeBlocked));
         }
     }
 
