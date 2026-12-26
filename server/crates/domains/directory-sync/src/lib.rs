@@ -5,6 +5,7 @@
 //! `TxFactory`; request ids name targets but never grant authority.
 #![forbid(unsafe_code)]
 pub mod ad;
+pub mod ad_diff_planner;
 pub mod ldap;
 pub mod observers;
 pub mod opath_filter;
