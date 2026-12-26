@@ -10,6 +10,7 @@ pub mod mailflow_probe;
 mod message;
 mod oauth;
 pub mod outbound;
+pub mod receive_connector;
 mod reducer_reply;
 pub mod smime;
 pub mod smime_policy;
