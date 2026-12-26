@@ -3,6 +3,7 @@
 
 pub mod docx_handoff;
 pub mod sql;
+pub mod xlsx_handoff;
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::Value;

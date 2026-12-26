@@ -6316,9 +6316,11 @@ dependencies = [
  "setjoin-db",
  "setjoin-office-docx",
  "setjoin-pg",
+ "setjoin-spreadsheet",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
  "tokio",
+ "tokio-postgres",
  "zip",
 ]
 

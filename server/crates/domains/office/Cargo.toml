@@ -14,11 +14,13 @@ setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 setjoin-authz = { path = "../../authz" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+setjoin-spreadsheet = { path = "../../spreadsheet" }
 zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 setjoin-conformance = { path = "../../../tests/conformance" }
 tokio = { version = "=1.54.1", features = ["macros", "rt"] }
+tokio-postgres = "0.7.18"
 
 [lints]
 workspace = true
