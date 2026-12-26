@@ -263,7 +263,7 @@ describe('/admin/hybrid-coexistence', () => {
 		expect(style('a', forced)).toMatchObject({ borderColor: 'buttonborder', boxShadow: 'none' });
 		for (const focus of ['h1:focus-visible', 'a:focus-visible']) {
 			expect(style(focus, '(forced-colors: none)')?.boxShadow).toBe('var(--focus-ring)');
-			expect(style(focus, forced)?.outline).toMatch(/solid CanvasText/i);
+			expect(style(focus, forced)?.outline).toMatch(/solid Highlight/i);
 			expect(style(focus, forced)?.boxShadow).toBe('none');
 		}
 	});
