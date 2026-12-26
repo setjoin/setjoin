@@ -1699,6 +1699,21 @@ history, files, search, realtime and meetings.
 Live server enforcement and session eviction, invitation UI, second-device
 checks and an approved isolated Teams comparison remain unverified.
 
+### Directory, calendar and device status (G22, #1183)
+
+The [pure model](src/lib/collab/directoryCalendarDeviceSync.ts) and
+[synthetic cases](src/lib/collab/directoryCalendarDeviceSync.test.ts) cover
+Stage 0 design only. The feature stays OFF by default. Directory and recent
+conversations share contact privacy rules. Manual DND takes precedence over
+calendar busy time. Expired observations become unknown. Device telemetry
+requires opt-in for the same organization, user, mailbox, session and device.
+Forwarded links and device switches require separate review. Legacy SIP and
+external services retain their original entry. No path connects or grants access.
+
+Live server authorization, UI integration, second-device and peripheral checks
+remain pending. Comparisons with Skype for Business, Teams and Outlook in an
+approved isolated directory have not run.
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
