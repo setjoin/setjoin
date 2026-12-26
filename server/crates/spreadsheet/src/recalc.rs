@@ -9,13 +9,14 @@
 //! are never used as inputs for dirty formulas and are overwritten by the
 //! recomputed result. Defined-name expansions are memoized per caller sheet
 //! and bounded by a hard work budget; circular dependencies are tracked
-//! internally, reported through `RecalcReport::cycle_cells` and cached as the
-//! native Excel error `#VALUE!` so no non-native `#CYCLE!` literal is written.
+//! internally and reported through `RecalcReport::cycle_cells`. With iteration
+//! disabled, they cache the native Excel error `#VALUE!`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
 use crate::address::CellAddr;
+use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings, VolatileContext};
 use crate::error::{Error, Result};
 use crate::eval::{
     evaluate_for_spill_with_budget, parse_defined_name_expressions, parse_formula, EvalBudget,
@@ -42,7 +43,7 @@ pub struct CellLocation {
 }
 
 /// Summary of one recalculation run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RecalcReport {
     /// Total formula cells in the workbook after the run.
     pub total_formulas: usize,
@@ -52,10 +53,11 @@ pub struct RecalcReport {
     /// Formula cells selected as dirty before evaluation.
     pub dirty: usize,
     /// Evaluated cells that are circular dependencies or their affected
-    /// dependents, in workbook order. Their stored/cached value is the native
-    /// Excel error `#VALUE!`; cycle state is kept here rather than in a
-    /// non-native error literal.
+    /// dependents, in workbook order. In iterative mode only actual cycle
+    /// members are listed. See `iterations` for their termination status.
     pub cycle_cells: Vec<CellLocation>,
+    /// One entry per evaluated circular component, in dependency order.
+    pub iterations: Vec<IterationDiagnostic>,
 }
 
 impl RecalcReport {
@@ -69,6 +71,10 @@ impl RecalcReport {
 /// Calculation state carried by a [`Workbook`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CalcState {
+    pub(crate) mode: Option<CalcMode>,
+    pub(crate) last_report: Option<RecalcReport>,
+    pub(crate) iteration: Option<IterationSettings>,
+    pub(crate) volatile: VolatileContext,
     /// False until the engine has calculated every formula at least once. A
     /// workbook opened from XLSX starts false, so stale `<v>` caches can never
     /// satisfy an incremental calculation on their own.
@@ -390,6 +396,7 @@ struct NameExpansion {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
+    volatile: bool,
     uses_caller_cell: bool,
     name_cycle: bool,
     min_cycle_stack: Option<usize>,
@@ -402,6 +409,7 @@ struct Collected {
     regions: BTreeSet<Region>,
     used_names: BTreeSet<u32>,
     used_tables: BTreeSet<String>,
+    volatile: bool,
     uses_caller_cell: bool,
     max_depth: usize,
     name_cycle: bool,
@@ -613,6 +621,7 @@ fn charge_reverse_entry(entries: &mut usize, collector: &mut Collector) -> Resul
 struct GraphNode {
     key: (usize, CellAddr),
     expression: Option<Expr>,
+    volatile: bool,
     name_cycle: bool,
     invalid: bool,
 }
@@ -770,7 +779,8 @@ impl ExpansionContext<'_> {
                 self.collect_expression(left, context_sheet, depth + 1, output)?;
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
-            Expr::Call { args, .. } => {
+            Expr::Call { name, args } => {
+                output.volatile |= calc_mode::volatile_function(name);
                 for argument in args {
                     self.collect_expression(argument, context_sheet, depth + 1, output)?;
                 }
@@ -886,6 +896,7 @@ impl ExpansionContext<'_> {
                 regions: collected.regions,
                 used_names: collected.used_names,
                 used_tables: collected.used_tables,
+                volatile: collected.volatile,
                 uses_caller_cell: collected.uses_caller_cell,
                 name_cycle: collected.name_cycle,
                 min_cycle_stack,
@@ -931,6 +942,7 @@ impl ExpansionContext<'_> {
         output.max_depth = output
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
+        output.volatile |= expansion.volatile;
         output.name_cycle |= expansion.name_cycle;
         output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
@@ -990,6 +1002,7 @@ impl DependencyGraph {
                 nodes.push(GraphNode {
                     key: (sheet_index, address),
                     expression: None,
+                    volatile: false,
                     name_cycle: false,
                     invalid: false,
                 });
@@ -1046,6 +1059,7 @@ impl DependencyGraph {
                         node.expression = Some(expression);
                     }
                 }
+                node.volatile = collected.volatile;
                 node.name_cycle = collected.name_cycle;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
@@ -1216,6 +1230,11 @@ impl DependencyGraph {
         fn seed(id: usize, dirty: &mut BTreeSet<usize>, queue: &mut VecDeque<usize>) {
             if dirty.insert(id) {
                 queue.push_back(id);
+            }
+        }
+        for (id, node) in self.nodes.iter().enumerate() {
+            if node.volatile {
+                seed(id, &mut dirty, &mut queue);
             }
         }
         let mut range_scan_work = 0usize;
@@ -1593,6 +1612,83 @@ fn discover_ghost_edges(
     Ok(added)
 }
 
+/// Read the same dirty closure as incremental evaluation without sampling
+/// the clock, advancing the generator or trusting a file cache.
+pub(crate) fn stale_cells(workbook: &Workbook) -> Result<BTreeSet<CellLocation>> {
+    let state = &workbook.calc;
+    if state.has_calculated
+        && !state.dirty_all
+        && state.dirty_cells.is_empty()
+        && state.dirty_names.is_empty()
+        && state.dirty_tables.is_empty()
+    {
+        return Ok(BTreeSet::new());
+    }
+    let graph = DependencyGraph::build(workbook)?;
+    let mut dirty = match graph.dirty_nodes(state, false) {
+        DirtyNodes::All => (0..graph.nodes.len()).collect(),
+        DirtyNodes::Selected(ids) => ids,
+    };
+    let mut cells = BTreeSet::new();
+    // Follow the last known spill footprint, including a removed anchor.
+    let mut queue: VecDeque<_> = dirty.iter().map(|id| graph.nodes[*id].key).collect();
+    queue.extend(
+        state
+            .dirty_cells
+            .iter()
+            .copied()
+            .filter(|key| !graph.node_by_cell.contains_key(key)),
+    );
+    let mut work = 0;
+    while let Some((sheet_index, address)) = queue.pop_front() {
+        if let Some(id) = graph.node_by_cell.get(&(sheet_index, address)) {
+            cells.insert(CellLocation {
+                sheet_index,
+                address,
+            });
+            for &next in &graph.dependents[*id] {
+                if dirty.insert(next) {
+                    queue.push_back(graph.nodes[next].key);
+                }
+            }
+        }
+        if let Some(range) = state.spill.ranges.get(&(sheet_index, address)) {
+            for ghost in range.ghost_cells() {
+                charge_scan(&mut work, 1)?;
+                if workbook
+                    .cell(sheet_index, ghost)
+                    .is_none_or(|cell| cell.value.is_empty())
+                {
+                    cells.insert(CellLocation {
+                        sheet_index,
+                        address: ghost,
+                    });
+                }
+                let direct = graph
+                    .cell_rev
+                    .get(&(sheet_index, ghost))
+                    .into_iter()
+                    .flatten();
+                let ranges = graph
+                    .range_rev
+                    .get(&sheet_index)
+                    .map_or(&[][..], Vec::as_slice);
+                charge_scan(&mut work, ranges.len())?;
+                for &next in direct.chain(
+                    ranges
+                        .iter()
+                        .filter_map(|(region, id)| region.contains(ghost).then_some(id)),
+                ) {
+                    if dirty.insert(next) {
+                        queue.push_back(graph.nodes[next].key);
+                    }
+                }
+            }
+        }
+    }
+    Ok(cells)
+}
+
 /// Recalculate formulas on `workbook`.
 pub(crate) fn recalculate(workbook: &mut Workbook, mode: RecalcMode) -> Result<RecalcReport> {
     recalculate_with_limits(workbook, mode, RecalcEvalLimits::DEFAULT)
@@ -1650,6 +1746,14 @@ fn recalculate_with_limits(
     }
 
     let mut final_assignments: Vec<((usize, CellAddr), CellValue)> = Vec::new();
+    let settings = workbook.iteration_settings();
+    let sample = graph
+        .nodes
+        .iter()
+        .any(|node| node.volatile)
+        .then(|| workbook.calc.volatile.sample(workbook.date1904()));
+    let mut iteration_budget = calc_mode::MAX_ITERATION_EVALUATIONS;
+    let mut final_iterations = Vec::new();
     let mut final_cycle_cells: Vec<CellLocation> = Vec::new();
     let mut final_dirty_count = 0usize;
     let mut final_spill = SpillState::default();
@@ -1663,14 +1767,21 @@ fn recalculate_with_limits(
             .copied()
             .filter(|id| !blocked.contains(id))
             .collect();
+        // Kahn handles the acyclic prefix exactly as in C02. In iterative
+        // mode its residual graph also needs upstream values in the overlay.
+        let consumers_needed = if settings.iterate {
+            &dirty
+        } else {
+            &active_dirty
+        };
         let has_active_dirty_consumer = |id: usize| {
             graph
                 .dependents
                 .get(id)
-                .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+                .is_some_and(|consumers| consumers.iter().any(|c| consumers_needed.contains(c)))
                 || dyn_dependents
                     .get(id)
-                    .is_some_and(|consumers| consumers.iter().any(|c| active_dirty.contains(c)))
+                    .is_some_and(|consumers| consumers.iter().any(|c| consumers_needed.contains(c)))
         };
 
         let mut overlay: ResultOverlay = BTreeMap::new();
@@ -1780,69 +1891,149 @@ fn recalculate_with_limits(
             .collect();
         let mut evaluated: BTreeSet<usize> = BTreeSet::new();
 
-        while let Some(id) = ready.pop_first() {
+        let mut evaluate = |expression: &Expr,
+                            (sheet_index, anchor): (usize, CellAddr),
+                            overlay: &ResultOverlay,
+                            next_spill: &SpillState|
+         -> Result<EvalOutput> {
+            let remaining_work = limits.total_work.saturating_sub(total_work);
+            let remaining_elements = limits
+                .total_value_elements
+                .saturating_sub(total_value_elements);
+            if remaining_work == 0 || remaining_elements == 0 {
+                return Err(Error::LimitExceeded(format!(
+                    "recalculation exceeded {} work units or {} materialized value elements",
+                    limits.total_work, limits.total_value_elements
+                )));
+            }
+            let node_work_limit = limits.node_work.min(remaining_work);
+            let node_element_limit = limits.node_value_elements.min(remaining_elements);
+            let mut node_budget = EvalBudget::with_value_limit(node_work_limit, node_element_limit);
+            node_budget.sample = sample.map(|s| s.for_cell((sheet_index, anchor)));
+            let output = evaluate_for_spill_with_budget(
+                expression,
+                CellLocation {
+                    sheet_index,
+                    address: anchor,
+                },
+                workbook,
+                &graph.names,
+                overlay,
+                &next_spill.ranges,
+                &next_spill.blocked,
+                &mut node_budget,
+            );
+            if node_budget.exhausted() {
+                let reason = if node_budget.remaining_name_cache_bytes() == 0 {
+                    "defined-name cache byte budget"
+                } else if node_budget.remaining_value_elements() == 0 {
+                    "materialized value element budget"
+                } else if node_budget.remaining() == 0 {
+                    "work budget"
+                } else if node_budget.is_truncated() {
+                    "formula depth limit"
+                } else {
+                    "evaluation budget"
+                };
+                return Err(Error::LimitExceeded(format!(
+                    "recalculation cell evaluation exhausted the {reason}"
+                )));
+            }
+            let node_work = node_work_limit.saturating_sub(node_budget.remaining());
+            let node_value_elements =
+                node_element_limit.saturating_sub(node_budget.remaining_value_elements());
+            total_work = total_work.saturating_add(node_work);
+            total_value_elements = total_value_elements.saturating_add(node_value_elements);
+            if total_work > limits.total_work || total_value_elements > limits.total_value_elements
+            {
+                return Err(Error::LimitExceeded(format!(
+                    "recalculation exceeded {} work units or {} materialized value elements",
+                    limits.total_work, limits.total_value_elements
+                )));
+            }
+            Ok(output)
+        };
+        let mut iterations = Vec::new();
+        let mut residual = if settings.iterate && !blocked.is_empty() {
+            let nodes = dirty.intersection(&blocked).copied().collect();
+            calc_mode::components(
+                &nodes,
+                &graph.forward,
+                &graph.dependents,
+                &dyn_forward,
+                &dyn_dependents,
+            )?
+        } else {
+            Vec::new()
+        }
+        .into_iter();
+
+        loop {
+            let id = if let Some(id) = ready.pop_first() {
+                id
+            } else if let Some(members) = residual.next() {
+                let id = members[0];
+                if members.len() > 1
+                    || graph.forward[id].contains(&id)
+                    || dyn_forward[id].contains(&id)
+                    || graph.nodes[id].name_cycle
+                {
+                    let cells = members
+                        .iter()
+                        .map(|&id| {
+                            let (sheet_index, address) = graph.nodes[id].key;
+                            CellLocation {
+                                sheet_index,
+                                address,
+                            }
+                        })
+                        .collect();
+                    let diagnostic = calc_mode::iterate(
+                        cells,
+                        settings,
+                        &mut iteration_budget,
+                        &mut overlay,
+                        |index, overlay| {
+                            let node = &graph.nodes[members[index]];
+                            if let Some(expr) = &node.expression {
+                                if !node.name_cycle {
+                                    if let EvalOutput::Scalar(value) =
+                                        evaluate(expr, node.key, overlay, &next_spill)?
+                                    {
+                                        return Ok(value);
+                                    }
+                                }
+                            }
+                            Ok(CellValue::Error("#VALUE!".into()))
+                        },
+                    )?;
+                    iterations.push(diagnostic);
+                    for member in members {
+                        let key = graph.nodes[member].key;
+                        cycle_keys.insert(key);
+                        evaluated.insert(member);
+                        let value = &overlay[&key];
+                        charge_cache_bytes(
+                            &mut total_cache_bytes,
+                            2 * cell_value_payload_bytes(value),
+                            limits.total_cache_bytes,
+                        )?;
+                        assignments.push((key, value.clone()));
+                    }
+                    continue;
+                }
+                // A downstream singleton sees the final values of its SCC inputs.
+                id
+            } else {
+                break;
+            };
             let node = &graph.nodes[id];
             let (sheet_index, anchor) = node.key;
             let (result, is_cycle) = if node.name_cycle {
                 next_spill.clear_anchor(sheet_index, anchor);
                 (CellValue::Error("#VALUE!".to_owned()), true)
             } else if let Some(expression) = &node.expression {
-                let remaining_work = limits.total_work.saturating_sub(total_work);
-                let remaining_elements = limits
-                    .total_value_elements
-                    .saturating_sub(total_value_elements);
-                if remaining_work == 0 || remaining_elements == 0 {
-                    return Err(Error::LimitExceeded(format!(
-                        "recalculation exceeded {} work units or {} materialized value elements",
-                        limits.total_work, limits.total_value_elements
-                    )));
-                }
-                let node_work_limit = limits.node_work.min(remaining_work);
-                let node_element_limit = limits.node_value_elements.min(remaining_elements);
-                let mut node_budget =
-                    EvalBudget::with_value_limit(node_work_limit, node_element_limit);
-                let output = evaluate_for_spill_with_budget(
-                    expression,
-                    CellLocation {
-                        sheet_index,
-                        address: anchor,
-                    },
-                    workbook,
-                    &graph.names,
-                    &overlay,
-                    &next_spill.ranges,
-                    &next_spill.blocked,
-                    &mut node_budget,
-                );
-                if node_budget.exhausted() {
-                    let reason = if node_budget.remaining_name_cache_bytes() == 0 {
-                        "defined-name cache byte budget"
-                    } else if node_budget.remaining_value_elements() == 0 {
-                        "materialized value element budget"
-                    } else if node_budget.remaining() == 0 {
-                        "work budget"
-                    } else if node_budget.is_truncated() {
-                        "formula depth limit"
-                    } else {
-                        "evaluation budget"
-                    };
-                    return Err(Error::LimitExceeded(format!(
-                        "recalculation cell evaluation exhausted the {reason}"
-                    )));
-                }
-                let node_work = node_work_limit.saturating_sub(node_budget.remaining());
-                let node_value_elements =
-                    node_element_limit.saturating_sub(node_budget.remaining_value_elements());
-                total_work = total_work.saturating_add(node_work);
-                total_value_elements = total_value_elements.saturating_add(node_value_elements);
-                if total_work > limits.total_work
-                    || total_value_elements > limits.total_value_elements
-                {
-                    return Err(Error::LimitExceeded(format!(
-                        "recalculation exceeded {} work units or {} materialized value elements",
-                        limits.total_work, limits.total_value_elements
-                    )));
-                }
+                let output = evaluate(expression, node.key, &overlay, &next_spill)?;
                 let anchor_value = match output {
                     EvalOutput::Scalar(value) => {
                         next_spill.clear_anchor(sheet_index, anchor);
@@ -2234,6 +2425,7 @@ fn recalculate_with_limits(
 
         final_assignments = assignments;
         final_cycle_cells = cycle_cells;
+        final_iterations = iterations;
         final_dirty_count = dirty.len();
         final_spill = next_spill;
         converged = true;
@@ -2262,6 +2454,9 @@ fn recalculate_with_limits(
         }
     }
 
+    if sample.is_some() {
+        workbook.calc.volatile.advance();
+    }
     workbook.calc.spill = final_spill;
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
@@ -2270,12 +2465,15 @@ fn recalculate_with_limits(
     workbook.calc.dirty_all = false;
     workbook.drop_caches_on_save = false;
 
-    Ok(RecalcReport {
+    let report = RecalcReport {
         total_formulas,
         recalculated,
         dirty: final_dirty_count,
         cycle_cells: final_cycle_cells,
-    })
+        iterations: final_iterations,
+    };
+    workbook.calc.last_report = Some(report.clone());
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2345,6 +2543,7 @@ mod tests {
             total_formulas: 2,
             recalculated: 2,
             dirty: 2,
+            iterations: Vec::new(),
             cycle_cells: Vec::new(),
         };
         assert!(!clean.has_cycles());
@@ -2352,6 +2551,7 @@ mod tests {
             total_formulas: 1,
             recalculated: 1,
             dirty: 1,
+            iterations: Vec::new(),
             cycle_cells: vec![CellLocation {
                 sheet_index: 0,
                 address: addr("A1"),

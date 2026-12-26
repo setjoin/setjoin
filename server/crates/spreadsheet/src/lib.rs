@@ -17,7 +17,7 @@
 //!   `xl/sharedStrings.xml`, `xl/theme/themeN.xml` and `docProps/core.xml`/
 //!   `docProps/app.xml` parts, plus their package relationships;
 //! - multiple visible worksheets; text via shared or inline strings, finite
-//!   numbers, 1900-system dates/times in date-formatted cells, booleans,
+//!   numbers, 1900/1904-system dates/times in date-formatted cells, booleans,
 //!   supported error literals, empty cells and cells with a style only;
 //! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
@@ -44,15 +44,14 @@
 //! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
 //! pivot tables, comments, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
-//! formula references, shared/dataTable formulas, ISO `t="d"` cells and the
-//! 1904 date system are refused.
+//! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
 //! [`Workbook::recalculate_incremental`] (dirty closure in topological order
 //! over parsed single-cell, range, cross-sheet and defined-name dependencies).
 //! Cached `<v>` values read from an XLSX package are never used as inputs to a
-//! calculation and are overwritten with real results; cycles resolve
+//! calculation and are overwritten with real results. Unless iteration is enabled, cycles resolve
 //! deterministically to the native Excel error `#VALUE!` and are listed in
 //! `RecalcReport::cycle_cells`; the non-native `#CYCLE!` literal is never
 //! accepted, cached or written to OOXML. Defined-name evaluation and
@@ -61,7 +60,9 @@
 //! row/column formula indexes, and recalculation bounds each cell separately
 //! plus the overall run, failing closed with `Error::LimitExceeded` without
 //! committing partial caches when a budget is exhausted.
-//! Editing a literal value or formula, or inserting/deleting rows or columns,
+//! Explicit automatic modes refresh formulas on edits. Manual mode preserves
+//! visible caches with freshness available through [`Workbook::is_stale`].
+//! In the default batch API, editing a literal value or formula, or inserting/deleting rows or columns,
 //! discards every cached formula result on save and sets `fullCalcOnLoad`;
 //! sheet copies clear only rewritten formulas' caches and also request
 //! recalculation. After a recalculation, save writes the computed caches. A
@@ -79,6 +80,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod calc_mode;
 mod conditional_format;
 mod date;
 mod error;
@@ -104,6 +106,10 @@ mod xml;
 mod proptest_test;
 
 pub use address::CellAddr;
+pub use calc_mode::{
+    CalcMode, IterationDiagnostic, IterationFailure, IterationSettings, VolatileContext,
+    MAX_ITERATIONS, MAX_ITERATION_CELLS,
+};
 pub use conditional_format::{
     AppliedCfRule, CfOperator, CfRuleKind, CfStyle, ConditionalFormatRule, EffectiveFormat,
 };

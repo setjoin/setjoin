@@ -1,6 +1,4 @@
-//! Excel 1900-system serial dates for the narrow C01 slice.
-//!
-//! The 1904 date system is rejected by the reader instead of being guessed.
+//! Excel serial dates. Calendar constructors default to the 1900 system.
 //! Serial 60 is Excel's fictitious 1900-02-29: it stays representable as a
 //! serial but has no calendar date, so `to_ymd` returns `None`.
 
@@ -9,10 +7,11 @@ use crate::error::{Error, Result};
 /// Excel's maximum serial for 9999-12-31 in the 1900 system.
 const MAX_SERIAL: i64 = 2_958_465;
 
-/// A finite serial value interpreted in the Excel 1900 date system.
+/// A finite serial value with its workbook date base.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExcelDate {
     serial: f64,
+    date1904: bool,
 }
 
 impl ExcelDate {
@@ -25,13 +24,17 @@ impl ExcelDate {
                 "date serial must be finite, got {serial}"
             )));
         }
-        Ok(Self { serial })
+        Ok(Self {
+            serial,
+            date1904: false,
+        })
     }
 
     /// Build a date from a Gregorian calendar day in 1900..=9999.
     pub fn from_ymd(year: i32, month: u32, day: u32) -> Result<Self> {
         validate_ymd(year, month, day)?;
         Ok(Self {
+            date1904: false,
             serial: serial_from_ymd(year, month, day) as f64,
         })
     }
@@ -54,8 +57,34 @@ impl ExcelDate {
         let fraction =
             (f64::from(hour) * 3600.0 + f64::from(minute) * 60.0 + f64::from(second)) / 86_400.0;
         Ok(Self {
+            date1904: false,
             serial: serial_from_ymd(year, month, day) as f64 + fraction,
         })
+    }
+
+    /// Interpret a raw serial using the specified workbook date system.
+    pub fn from_workbook_serial(serial: f64, date1904: bool) -> Result<Self> {
+        Ok(Self {
+            date1904,
+            ..Self::from_serial(serial)?
+        })
+    }
+
+    pub(crate) fn in_system(self, date1904: bool) -> Self {
+        if self.date1904 == date1904 {
+            return self;
+        }
+        let serial = if date1904 {
+            self.serial - if self.serial < 60.0 { 1461.0 } else { 1462.0 }
+        } else {
+            self.serial
+                + if self.serial < -1401.0 {
+                    1461.0
+                } else {
+                    1462.0
+                }
+        };
+        Self { serial, date1904 }
     }
 
     /// The raw Excel serial value.
@@ -69,7 +98,7 @@ impl ExcelDate {
     /// representable range return `None`. A fractional time component is
     /// ignored for the calendar day.
     pub fn to_ymd(self) -> Option<(i32, u32, u32)> {
-        let whole = self.serial.floor();
+        let whole = self.in_system(false).serial.floor();
         if !whole.is_finite() || whole < 1.0 || whole > MAX_SERIAL as f64 {
             return None;
         }
@@ -291,15 +320,20 @@ mod tests {
 
     #[test]
     fn non_finite_serials_cannot_report_time_and_fail_value_validation() {
-        let nan = ExcelDate { serial: f64::NAN };
+        let nan = ExcelDate {
+            serial: f64::NAN,
+            date1904: false,
+        };
         assert!(!nan.has_time());
         assert_eq!(nan.to_ymd(), None);
         assert_eq!(nan.to_ymd_hms(), None);
         let negative = ExcelDate {
+            date1904: false,
             serial: f64::NEG_INFINITY,
         };
         assert!(!negative.has_time());
         let error = crate::value::CellValue::Date(ExcelDate {
+            date1904: false,
             serial: f64::INFINITY,
         })
         .validate()

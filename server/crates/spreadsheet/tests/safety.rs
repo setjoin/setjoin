@@ -280,12 +280,12 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
         }),
         "workbook extension list",
     );
-    assert_unsupported(
-        &replace_part_text(&base, "xl/workbook.xml", |xml| {
-            xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
-        }),
-        "1904 date system",
-    );
+    let mac = replace_part_text(&base, "xl/workbook.xml", |xml| {
+        xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
+    });
+    assert!(Workbook::from_bytes(&mac)
+        .expect("1904 workbook")
+        .date1904());
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
             xml.replace("name=\"First\"", "name=\"First\" state=\"hidden\"")
