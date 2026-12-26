@@ -1223,6 +1223,22 @@ Live server, UI and device integration and comparison with an approved original
 on isolated Windows Office remain pending. COM, Office.js and rewrites cannot
 establish VSTO parity. Rollout stays off.
 
+### Original COM add-in boundary (#1125)
+
+[`inspectComAddinBoundary`](src/lib/extensions/comAddinBoundary.ts) compares
+redacted synthetic traces for one command, from discovery and load through
+object calls, ordered events, release and unload. It checks the original
+package, signer, Office bitness, isolation and per-member grants against
+supplied evidence. Browser and Electron hosts are blocked. A crash or denial
+stops comparison at that step and preserves the observed session state.
+Office.js mappings describe separate web capabilities only.
+
+The [pure tests](src/lib/extensions/comAddinBoundary.test.ts) exercise fixture
+policy and trace differences. No code loads a plugin or verifies a signature.
+Native compatibility remains unverified. Live server policy, UI and device
+wiring and comparison with the approved original in isolated Windows Office
+remain pending.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
