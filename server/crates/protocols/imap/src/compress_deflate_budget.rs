@@ -22,6 +22,7 @@ pub const MAX_COMMAND_BYTES: u64 =
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
     pub max_expansion_ratio: u64,
+    /// Caps compressed input and inflated output independently per command.
     pub max_command_bytes: u64,
 }
 
@@ -92,7 +93,7 @@ pub struct DeflateBudget {
     policy: Policy,
     state: State,
     window: [Bytes; WINDOW_STEPS],
-    command_bytes: u64,
+    command_bytes: Bytes,
 }
 
 impl DeflateBudget {
@@ -106,7 +107,7 @@ impl DeflateBudget {
             policy,
             state: State::Disabled,
             window: [Bytes::default(); WINDOW_STEPS],
-            command_bytes: 0,
+            command_bytes: Bytes::default(),
         })
     }
 
@@ -167,11 +168,11 @@ impl DeflateBudget {
         {
             return Err(Error::InvalidStep);
         }
-        let command_bytes = self
-            .command_bytes
-            .checked_add(step.inflated)
-            .ok_or(Error::Overflow)?;
-        if command_bytes > self.policy.max_command_bytes {
+        // Empty DEFLATE blocks consume input without producing command bytes.
+        let command_bytes = self.command_bytes.checked_add(step)?;
+        if command_bytes.compressed > self.policy.max_command_bytes
+            || command_bytes.inflated > self.policy.max_command_bytes
+        {
             return Err(Error::CommandLimit);
         }
 
@@ -204,7 +205,7 @@ impl DeflateBudget {
     /// and continuations. Split pipelined output there and charge input once.
     pub fn finish_command(&mut self) -> Result<(), Error> {
         self.require_active()?;
-        self.command_bytes = 0;
+        self.command_bytes = Bytes::default();
         Ok(())
     }
 }
@@ -318,6 +319,33 @@ mod tests {
         );
         budget.charge(1, 4)?;
         assert_eq!(budget.charge(1, 1), Err(Error::CommandLimit));
+        assert_aborted(&mut budget);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_zero_output_input_aborts_at_command_limit() -> Result<(), Error> {
+        let mut budget = active(Policy {
+            max_command_bytes: 8192,
+            ..Policy::default()
+        })?;
+        budget.charge(4096, 0)?;
+        budget.charge(4096, 0)?;
+        assert_eq!(budget.charge(4096, 0), Err(Error::CommandLimit));
+        assert_aborted(&mut budget);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_command_resets_compressed_and_inflated_totals() -> Result<(), Error> {
+        let mut budget = active(Policy {
+            max_command_bytes: 10,
+            ..Policy::default()
+        })?;
+        budget.charge(10, 10)?;
+        budget.finish_command()?;
+        budget.charge(10, 10)?;
+        assert_eq!(budget.charge(1, 0), Err(Error::CommandLimit));
         assert_aborted(&mut budget);
         Ok(())
     }
