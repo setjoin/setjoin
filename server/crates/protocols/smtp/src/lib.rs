@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 mod delivery;
+pub mod dsn_generator;
 mod framing;
 pub mod inbound;
 pub mod mail_auth;
