@@ -2731,6 +2731,17 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### First Core GA waves and Exchange qualification (#796)
+
+The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
+[synthetic tests](src/lib/governance/gaWaveQualificationMatrix.test.ts) are
+default OFF. Recorded [wave decisions](../docs/agents/PROGRAM_STATUS.md#first-core-ga)
+stay separate from the checklist. W0 still needs administrator review. W4's
+signed V340 evidence cannot qualify the [W6 baseline and first patch](../docs/verification/2026-12-20-first-core-ga-w6.md).
+Core GA remains on hold. Exchange #1 separately requires the customer estate,
+client builds, AD setup and migration and recovery evidence. Live server, UI,
+E2E and customer lab verification remain pending. No result authorizes rollout.
+
 #### Collaboration acceptance evidence (#1122)
 
 `src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
