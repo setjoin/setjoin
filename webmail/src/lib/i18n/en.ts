@@ -600,7 +600,7 @@ const en: Record<string, string> = {
   "compose.sentCopySchedule": "For scheduled mail, select the default Sent folder or switch to Send now.",
   "compose.sentCopyRefresh": "Refresh folders",
   "compose.sentCopyFiling": "Message sent. Filing the copy…",
-  "compose.sentCopyFailed": "Message sent. The copy could not be filed in the selected folder. Retrying saves only the copy.",
+  "compose.sentCopyFailed": "Message sent. The copy could not be moved and remains in Sent. You can retry filing the copy without resending the message until you close or reload this window.",
   "compose.sentCopyRetry": "Retry filing copy",
   "compose.sentCopyUndo": "Undo sending within {n}s",
   "compose.sentCopyFiled": "Message sent and copy filed.",

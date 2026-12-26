@@ -106,6 +106,7 @@
 		return compose.pendingDelivery;
 	});
 	let filing = $state<SentCopy | null>(null);
+	let sentCopyPicker = $state<SentCopyPicker>();
 	let writeBlocked = $derived(sending || compose.draftSaving || !!writeState || !!filing);
 	let error = $state('');
 	let formErrors = $state<Record<string, string>>({});
@@ -1294,7 +1295,10 @@
 			showToast(toastMsg, { actionLabel, onAction: () => undoSend(ticket), durationMs: onSendUndoWindowSeconds * 1000 });
 			if (filing) void fileSentCopy();
 		} catch (e) {
-			if (e instanceof SentCopyUnavailable) return; // The picker owns reselection.
+			if (e instanceof SentCopyUnavailable) {
+				if (current()) void sentCopyPicker?.focusDestination();
+				return;
+			}
 			if (e instanceof MailWriteIssue && (e.reason === 'unknown' || e.reason === 'draft')) {
 				outcome = e.reason;
 				return;
@@ -1359,8 +1363,9 @@
 		cancelTicket = null;
 		undoSendEmailId = null;
 		try {
-			await emailSubmissionCancel(ticket.id, ticket.account);
+			const result = await emailSubmissionCancel(ticket.id, ticket.account);
 			if (!ticket.current()) return;
+			if (result?.cancelled !== true) throw new MailWriteIssue('rejected');
 			filing = null;
 			composeStore.open(
 				ticket.account
@@ -1504,7 +1509,7 @@
 	// Paste-to-attach (Gmail parity): when the clipboard carries files (e.g. a
 	// screenshot), route them through onFiles instead of the default text paste.
 	function handlePaste(e: ClipboardEvent) {
-		if (filing) return;
+		if (filing || (sending && compose.sentCopy.choice !== null)) return;
 		const files = e.clipboardData?.files;
 		if (files && files.length > 0) {
 			e.preventDefault();
@@ -1971,7 +1976,7 @@
 				</div>
 
 				{#if replyContextFailed}<span class="reply-context-indicator">{t('compose.replyContextUnavailable')}</span>{/if}
-				{#if error}<p class="compose-error-text" role="alert">{error}</p>{/if}
+				{#if error && !filing}<p class="compose-error-text" role="alert">{error}</p>{/if}
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
@@ -2059,13 +2064,28 @@
 				<h3 class="cp-section-head">{t('compose.delivery')}</h3>
 				{#if !filing}
 					{#key compose.sentCopy}
-						<SentCopyPicker copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
+						<SentCopyPicker bind:this={sentCopyPicker} copy={compose.sentCopy} disabled={writeBlocked} scheduled={scheduleMode !== 'now'} />
 					{/key}
 				{/if}
 				<label class="cp-opt-row">
 					<span class="cp-opt-cap">{t('compose.when')}</span>
 					<Select options={scheduleOptions} value={scheduleMode} onchange={(e) => {
-						const v = (e.target as HTMLSelectElement).value; scheduleMode = v as 'now' | 'mon8' | 'fri17' | 'custom'; if (v === 'mon8') { const d = new Date(); d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7)); d.setHours(8, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); } else if (v === 'fri17') { const d = new Date(); d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7)); d.setHours(17, 0, 0, 0); compose.scheduledAt = d.toISOString().slice(0, 16); }
+						const v = e.currentTarget.value;
+						if (v !== 'now' && v !== 'mon8' && v !== 'fri17' && v !== 'custom') return;
+						scheduleMode = v;
+						if (v === 'now') {
+							compose.scheduledAt = '';
+						} else if (v === 'mon8') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((8 - d.getDay() + 7) % 7 || 7));
+							d.setHours(8, 0, 0, 0);
+							setScheduledAt(d);
+						} else if (v === 'fri17') {
+							const d = new Date();
+							d.setDate(d.getDate() + ((5 - d.getDay() + 7) % 7 || 7));
+							d.setHours(17, 0, 0, 0);
+							setScheduledAt(d);
+						}
 					}} />
 				</label>
 				{#if scheduleMode === 'custom'}

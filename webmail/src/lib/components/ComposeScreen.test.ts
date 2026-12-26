@@ -64,7 +64,7 @@ vi.mock('$lib/jmap/client', async (orig) => {
 		contactQuery: vi.fn(async () => ({ ids: [] })),
 		contactGet: vi.fn(async () => []),
 		uploadBlob: vi.fn(async () => ({ blobId: 'b1', size: 1 })),
-		emailSubmissionCancel: vi.fn(async () => ({})),
+		emailSubmissionCancel: vi.fn(async () => ({ cancelled: true })),
 		assistComplete: vi.fn(async () => ''),
 		getDelegatedAccounts: getDelegatedAccountsMock,
 	};
@@ -964,7 +964,7 @@ describe('ComposeScreen', () => {
 				const [id] = ids;
 				if (id === sharedSavedId && account === '9200') {
 					if (props?.length === 2 && props.includes('id') && props.includes('receivedAt')) {
-						return [{ id, receivedAt: '2026-01-01T00:00:00Z', mailboxIds: {} }];
+						return [{ id, receivedAt: '2024-06-15T00:00:00Z', mailboxIds: {} }];
 					}
 					return [draftEmail(id, 'Shared saved subject', 'Shared saved body')];
 				}
@@ -977,7 +977,7 @@ describe('ComposeScreen', () => {
 				if (method === 'EmailTemplate/list') return { methodResponses: [[method, { list: [] }, id]] };
 				if (method === 'MailDraft/open') {
 					const lease = {
-						id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2026-01-01T00:00:00Z',
+						id: 'shared-lease', messageId: sharedSavedId, receivedAt: '2024-06-15T00:00:00Z',
 						contentRevision: '1', leaseEpoch: '1', leaseExpiresAt: '2030-01-01T00:02:00Z',
 					};
 					return { methodResponses: [[method, lease, id]] };
@@ -1169,7 +1169,7 @@ describe('ComposeScreen', () => {
 			const writes = emailSetMock.mock.calls.length;
 			vi.mocked(emailGet).mockResolvedValueOnce([{
 				id: 'eid-1', subject: 'For approval', bodyText: stagedBody, from: [{ email: sender }],
-				mailboxIds: { 'drafts-mb': true }, receivedAt: '2026-01-01T00:00:00Z',
+				mailboxIds: { 'drafts-mb': true }, receivedAt: '2024-06-15T00:00:00Z',
 			}]);
 			const view = render(ComposeScreen, { props: { session: restored } });
 			const editor = within(view.container);
@@ -1206,7 +1206,7 @@ describe('ComposeScreen', () => {
 				await fireEvent.change(screen.getByLabelText('From'), { target: { value: 's:9200:as' } });
 				expect(screen.getByLabelText('From')).toHaveValue('s:9200:as');
 			}
-			pending.resolve({});
+			pending.resolve({ cancelled: true });
 			await done;
 			await tick();
 			expect(get(composeStore).sessions).toHaveLength(1);

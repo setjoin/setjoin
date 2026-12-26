@@ -1,7 +1,7 @@
 import { SvelteSet } from 'svelte/reactivity';
 import { jmapCall, loadSession } from '$lib/jmap/client';
 import { emailSet } from '$lib/jmap/offline-client';
-import { captureMailLogin } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { confirmedEdit, requireCurrent, type Current } from '$lib/stores/mailWrite';
 import type { JmapSession, Mailbox } from '$lib/types/jmap';
 
@@ -43,9 +43,12 @@ export function writableFolders(rows: Folder[], accountId: string) {
 		if (!owned) return false;
 		if (seen.has(folder.id)) throw new SentCopyUnavailable();
 		seen.add(folder.id);
-		return rights?.mayAddItems === true && rights.mayReadItems !== false &&
+		// Some system tags have no role. Unlike user tags they cannot be renamed.
+		const filing = folder.role === 'sent' || folder.role === 'inbox' || folder.role === 'archive' ||
+			(folder.role == null && rights?.mayRename !== false && folder.isSubscribed !== false);
+		return filing && rights?.mayAddItems === true && rights.mayReadItems !== false &&
 			!folder.isReadOnly && !folder.deleted && !folder.isDeleted && !folder.deletedAt &&
-			!folder.revoked && !folder.isRevoked && folder.role !== 'trash';
+			!folder.revoked && !folder.isRevoked;
 	});
 }
 
@@ -92,12 +95,13 @@ export class SentCopy {
 
 	async #readFolders(current: Current) {
 		try {
-			const session = await loadSession({ fresh: true, stillCurrent: current });
+			const signal = mailLoginSignal();
+			const session = await loadSession({ fresh: true, stillCurrent: current, signal });
 			requireCurrent(current);
 			const accountId = writableAccount(session, this.shared);
 			if (!accountId || (this.#accountId && accountId !== this.#accountId)) throw new SentCopyUnavailable();
 			const { methodResponses } = await jmapCall(
-				[['Mailbox/get', { accountId }, '0']], undefined, undefined, current,
+				[['Mailbox/get', { accountId }, '0']], undefined, signal, current,
 			);
 			requireCurrent(current);
 			const [name, response, tag] = methodResponses[0];
@@ -112,7 +116,7 @@ export class SentCopy {
 			this.#accountId = accountId;
 			this.#source = sources[0].id;
 			this.folders = folders;
-			if (this.choice !== null && !folders.some(f => f.id === this.choice)) this.invalid = true;
+			this.invalid = this.choice !== null && !folders.some(f => f.id === this.choice);
 			return !this.invalid;
 		} catch {
 			this.folders = [];

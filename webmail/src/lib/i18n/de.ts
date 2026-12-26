@@ -623,7 +623,7 @@ const de: Record<string, string> = {
   "compose.sentCopySchedule": "Wählen Sie für den geplanten Versand den Standardordner oder wechseln Sie zu „Jetzt senden“.",
   "compose.sentCopyRefresh": "Ordner aktualisieren",
   "compose.sentCopyFiling": "Nachricht gesendet. Die Kopie wird abgelegt…",
-  "compose.sentCopyFailed": "Nachricht gesendet. Die Kopie konnte nicht im gewählten Ordner abgelegt werden. Beim erneuten Versuch wird nur die Kopie gespeichert.",
+  "compose.sentCopyFailed": "Nachricht gesendet. Die Kopie konnte nicht verschoben werden und bleibt in „Gesendet“. Sie können die Ablage ohne erneuten Versand wiederholen, bis Sie dieses Fenster schließen oder neu laden.",
   "compose.sentCopyRetry": "Kopie erneut ablegen",
   "compose.sentCopyUndo": "Versand innerhalb von {n} s rückgängig machen",
   "compose.sentCopyFiled": "Nachricht gesendet und Kopie abgelegt.",

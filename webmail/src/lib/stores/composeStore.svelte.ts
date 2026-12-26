@@ -499,7 +499,7 @@ export class ComposeStore {
 	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
 		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
 		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
-		if (copy && (copy.invalid || (copy.custom && this.scheduledAt && scheduleMode !== 'now'))) {
+		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
 			throw new SentCopyUnavailable();
 		}
 		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);

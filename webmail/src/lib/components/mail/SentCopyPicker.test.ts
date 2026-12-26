@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { get } from 'svelte/store';
+import { registerEscapeLayer } from '$lib/actions/focusTrap';
+import { SentCopy } from '$lib/mail/sentCopy.svelte';
 import { stubFetchRoutes } from '$lib/test-utils';
-import { t } from '$lib/i18n';
+import { switchLocale, t } from '$lib/i18n';
 import { clearToasts } from '$lib/components/ui';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
 import { emailSubmissionCancel, jmapCall } from '$lib/jmap/client';
@@ -10,6 +13,7 @@ import { composeStore } from '$lib/stores/compose';
 import { user } from '$lib/stores/auth';
 import { endMailLogin } from '$lib/offline/personalSession';
 import ComposeScreen from '../ComposeScreen.svelte';
+import SentCopyPicker from './SentCopyPicker.svelte';
 
 vi.mock('$lib/jmap/client', async original => ({
 	...await original<typeof import('$lib/jmap/client')>(),
@@ -18,7 +22,7 @@ vi.mock('$lib/jmap/client', async original => ({
 	})),
 	mailboxGet: vi.fn(async () => [{ id: 'drafts', role: 'drafts', name: 'Drafts' }]),
 	getDelegatedAccounts: vi.fn(async () => []),
-	emailSubmissionCancel: vi.fn(async () => ({})),
+	emailSubmissionCancel: vi.fn(async () => ({ cancelled: true })),
 	jmapCall: vi.fn(),
 }));
 vi.mock('$lib/jmap/offline-client', () => ({ emailSet: vi.fn(), emailSubmissionSet: vi.fn() }));
@@ -69,6 +73,7 @@ describe('Sent copy picker in Compose', () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		vi.useRealTimers();
 		composeStore.reset();
 		clearToasts();
@@ -76,11 +81,93 @@ describe('Sent copy picker in Compose', () => {
 		user.set(null);
 	});
 
+	it('keeps focus on When across a scheduling conflict and clears the time on Send now', async () => {
+		await mount();
+		const when = screen.getByText(t('compose.sendNow')).closest('select')!;
+		when.focus();
+		const focus = vi.spyOn(picker(), 'focus');
+		await fireEvent.change(when, { target: { value: 'mon8' } });
+		await tick();
+		expect(screen.getByText(t('compose.sentCopySchedule'))).toHaveAttribute('role', 'alert');
+		expect(when).toHaveFocus();
+		expect(focus).not.toHaveBeenCalled();
+		expect(picker()).toHaveValue(target.id);
+		expect(screen.getByRole('button', { name: t('compose.scheduleSend') })).toBeEnabled();
+		await fireEvent.change(when, { target: { value: 'now' } });
+		expect(when).toHaveFocus();
+		expect(send()).toBeEnabled();
+		expect(composeStore.collectLiveSnapshots()[0].scheduledAt).toBe('');
+		expect(screen.queryByText(t('compose.sentCopySchedule'))).toBeNull();
+		expect(picker()).toHaveValue(target.id);
+	});
+
+	it.each(['invalid', 'blocked'])('ignores disabled transitions while %s', async state => {
+		const copy = new SentCopy(null);
+		const view = render(SentCopyPicker, { props: { copy, disabled: false } });
+		await screen.findByRole('option', { name: target.name });
+		copy.select(target.id);
+		const focus = vi.spyOn(picker(), 'focus');
+		if (state === 'invalid') copy.invalid = true;
+		await view.rerender({ scheduled: state === 'blocked' });
+		expect(picker()).toHaveAttribute('aria-invalid', 'true');
+		await view.rerender({ disabled: true });
+		expect(picker()).toBeDisabled();
+		await view.rerender({ disabled: false });
+		await tick();
+		expect(picker()).toBeEnabled();
+		expect(focus).not.toHaveBeenCalled();
+	});
+
+	it('leaves focus with an active overlay when filing fails and does not defer a focus grab', async () => {
+		const copy = new SentCopy(null);
+		const view = render(SentCopyPicker, { props: { copy } });
+		await screen.findByRole('option', { name: target.name });
+		const focus = vi.spyOn(picker(), 'focus');
+		const release = registerEscapeLayer(() => {});
+		try {
+			copy.accept('copy');
+			copy.failed = true;
+			await tick();
+			await tick();
+			expect(focus).not.toHaveBeenCalled();
+		} finally {
+			release();
+		}
+		await view.rerender({ disabled: true });
+		await view.rerender({ disabled: false });
+		expect(focus).not.toHaveBeenCalled();
+		expect(picker()).not.toHaveFocus();
+	});
+
+	it('localizes known roles while preserving user folder names', async () => {
+		folders = [
+			{ ...sent, name: 'Server Sent' },
+			{ ...sent, id: 'inbox', role: 'inbox', name: 'Server Inbox' },
+			{ ...sent, id: 'archive', role: 'archive', name: 'Server Archive' },
+			{ ...target, name: 'Inbox' },
+		];
+		render(SentCopyPicker, { props: { copy: new SentCopy(null) } });
+		await screen.findByRole('option', { name: t('compose.sentCopyDefault', { name: t('tags.Sent') }) });
+		try {
+			for (const locale of ['zh', 'de'] as const) {
+				await switchLocale(locale);
+				await tick();
+				expect(screen.getByRole('option', { name: t('compose.sentCopyDefault', { name: t('tags.Sent') }) })).toHaveValue(sent.id);
+				expect(screen.getByRole('option', { name: t('tags.Inbox') })).toHaveValue('inbox');
+				expect(screen.getByRole('option', { name: t('tags.Archive') })).toHaveValue('archive');
+				expect(screen.getByRole('option', { name: 'Inbox' })).toHaveValue(target.id);
+			}
+		} finally {
+			await switchLocale('en');
+		}
+	});
+
 	it('prompts for another writable folder before submission and keeps the message intact', async () => {
 		await mount();
 		folders = [sent, replacement];
 		await fireEvent.click(send());
 		expect(await screen.findByText(t('compose.sentCopyInvalid'))).toHaveAttribute('role', 'alert');
+		await waitFor(() => expect(picker()).toHaveFocus());
 		expect(picker()).toHaveAttribute('aria-invalid', 'true');
 		expect(picker()).toHaveValue('');
 		expect(screen.queryByRole('option', { name: 'Project' })).toBeNull();
@@ -99,6 +186,7 @@ describe('Sent copy picker in Compose', () => {
 		await fireEvent.click(send());
 		await vi.advanceTimersByTimeAsync(0);
 		expect(screen.getByText(t('compose.sentCopyFailed'))).toHaveAttribute('role', 'alert');
+		expect(picker()).toHaveFocus();
 		expect(emailSubmissionSet).toHaveBeenCalledOnce();
 		expect(emailSet).toHaveBeenLastCalledWith(null, { copy: { 'mailboxIds/1': null, 'mailboxIds/2': true } },
 			null, 'owner', { onlineOnly: true, current: expect.any(Function) });
@@ -121,6 +209,23 @@ describe('Sent copy picker in Compose', () => {
 			null, 'owner', { onlineOnly: true, current: expect.any(Function) });
 		expect(emailSubmissionSet).toHaveBeenCalledTimes(0);
 		expect(screen.queryByTestId('compose-screen')).toBeNull();
+	});
+
+	it.each([{ cancelled: false }, {}])('keeps copy-only recovery after unconfirmed Undo, case %#', async result => {
+		await mount();
+		vi.mocked(emailSubmissionCancel).mockResolvedValueOnce(result);
+		await fireEvent.click(send());
+		await screen.findByText(t('compose.sentCopyFailed'));
+		await fireEvent.click(screen.getByRole('button', { name: t('compose.undo') }));
+		expect(await screen.findByText(t('mail.cancel_failed'))).toBeVisible();
+		expect(get(composeStore).sessions).toHaveLength(1);
+		expect(retry()).toBeEnabled();
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { copy: null } } });
+		await fireEvent.click(retry());
+		await waitFor(() => expect(get(composeStore).sessions).toHaveLength(0));
+		expect(emailSet).toHaveBeenLastCalledWith(null, { copy: { 'mailboxIds/1': null, 'mailboxIds/2': true } },
+			null, 'owner', { onlineOnly: true, current: expect.any(Function) });
+		expect(emailSubmissionSet).toHaveBeenCalledOnce();
 	});
 
 	it('detects a mid-flight deletion and invalidates recovery on successful cancellation', async () => {

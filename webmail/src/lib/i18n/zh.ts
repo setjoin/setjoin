@@ -567,7 +567,7 @@ const zh: Record<string, string> = {
   "compose.sentCopySchedule": "定时发送请使用默认的已发送文件夹，或改为立即发送。",
   "compose.sentCopyRefresh": "刷新文件夹",
   "compose.sentCopyFiling": "邮件已发送。正在保存副本…",
-  "compose.sentCopyFailed": "邮件已发送，但副本未能保存到所选文件夹。重试只会保存副本，不会重新发送邮件。",
+  "compose.sentCopyFailed": "邮件已发送。副本未能移至所选文件夹，仍在“已发送”中。重试只会移动副本，不会重新发送邮件。关闭或刷新此撰写窗口后将无法重试。",
   "compose.sentCopyRetry": "重试保存副本",
   "compose.sentCopyUndo": "可在 {n} 秒内撤销发送",
   "compose.sentCopyFiled": "邮件已发送，副本已保存。",

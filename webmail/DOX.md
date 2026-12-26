@@ -632,15 +632,18 @@ uses [per-compose state](src/lib/mail/sentCopy.svelte.ts). Untouched messages
 keep server-managed Sent. Switching sender mailboxes clears the selection.
 Explicit destinations require online verification after staging. Mailbox/get
 can include delegated rows, so check the account, ownership and add rights
-separately. Shared filing requires full access. Scheduled mail uses the default
-because its creation receipt identifies a draft. Held and queued messages
-have no confirmed Sent copy to move.
+separately. Shared filing requires full access. Destinations are Sent, Inbox,
+Archive and subscribed user tags. Scheduling, including a custom time still
+being chosen, requires the default because the scheduled creation receipt
+identifies a draft. Held and queued messages have no confirmed Sent copy to move.
 
 After immediate acceptance, only the creation receipt's `id` identifies the
 Sent message. Recheck access and patch its two folder memberships with
 online Email/set, preserving other labels. If filing fails, the window
 keeps a copy-only retry past the undo timeout. Closing it or reloading ends
-that in-memory recovery. No recovery path submits a message.
+that in-memory recovery. Undo retires recovery and reopens a draft only on
+`cancelled: true`. No recovery path submits a message. Only a refused Send or
+a new filing failure can focus the picker, and active overlays retain focus.
 
 Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `position: relative` root. Opened by `composeStore` (`src/lib/stores/compose.ts`) on `c` shortcut or compose button. Minimize keeps the editor mounted.
 

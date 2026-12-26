@@ -99,6 +99,44 @@ describe('per-message Sent copy', () => {
 		expect(jmapCall).not.toHaveBeenCalled();
 	});
 
+	it('offers only filing roles and visible user tags, excluding unlabelled system tags', () => {
+		const inbox = { ...project, id: 'inbox', role: 'inbox' };
+		const archive = { ...project, id: 'archive', role: 'archive' };
+		const workflow = ['drafts', 'trash', 'spam', 'junk', 'snoozed', 'scheduled', 'templates', 'unknown'];
+		expect(writableFolders([
+			sent, inbox, archive, project,
+			...workflow.map(role => ({ ...project, id: role, role })),
+			{ ...project, id: 'other', name: 'Other', myRights: { ...rights, mayRename: false } },
+			{ ...project, id: 'quarantine', name: 'Quarantined', myRights: { ...rights, mayRename: false } },
+			{ ...project, id: 'hidden', isSubscribed: false },
+		], 'owner')).toEqual([sent, inbox, archive, project]);
+	});
+
+	it('restores the chosen folder after a transient lookup failure only if it is writable again', async () => {
+		const { sentCopy: copy } = await message();
+		copy.select(project.id);
+		vi.mocked(jmapCall).mockRejectedValueOnce(new Error('Offline'));
+		expect(await copy.refresh()).toBe(false);
+		expect(copy.invalid).toBe(true);
+		expect(copy.destination).toBe('');
+		directory([sent]);
+		expect(await copy.refresh()).toBe(false);
+		expect(copy.invalid).toBe(true);
+		directory([sent, project]);
+		expect(await copy.refresh()).toBe(true);
+		expect(copy.invalid).toBe(false);
+		expect(copy.destination).toBe(project.id);
+	});
+
+	it('cancels folder discovery when the login ends', async () => {
+		await message();
+		const signal = vi.mocked(loadSession).mock.calls[0][0]?.signal;
+		expect(signal?.aborted).toBe(false);
+		expect(vi.mocked(jmapCall).mock.calls[0][2]).toBe(signal);
+		endMailLogin();
+		expect(signal?.aborted).toBe(true);
+	});
+
 	it.each([
 		[project],
 		[sent, project, { ...sent, id: 'other' }],
@@ -120,6 +158,7 @@ describe('per-message Sent copy', () => {
 	it('blocks an account mismatch and refuses to queue a custom scheduled destination', async () => {
 		const store = await message();
 		store.sentCopy.select(project.id);
+		await expect(store.createAndSubmit(null, 'sender@example.test', 'custom', 30)).rejects.toBeInstanceOf(SentCopyUnavailable);
 		store.scheduledAt = '2024-06-15T12:00';
 		await expect(store.createAndSubmit(null, 'sender@example.test', 'custom', 30)).rejects.toBeInstanceOf(SentCopyUnavailable);
 		expect(emailSet).not.toHaveBeenCalled();

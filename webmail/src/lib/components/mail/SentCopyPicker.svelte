@@ -2,6 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
+	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
 	import { Button, Select } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import type { SentCopy } from '$lib/mail/sentCopy.svelte';
@@ -21,12 +22,27 @@
 		if (!copy.sent) void copy.refresh();
 	});
 
+	// Wait for Send to release the editor and for the recovery controls to mount.
+	export async function focusDestination() {
+		await tick();
+		if (disabled || copy.busy || hasActiveEscapeLayer()) return;
+		document.getElementById(copy.folders.length ? id : id + '-refresh')?.focus();
+	}
+
+	let wasFailed = false;
 	$effect(() => {
-		if (!disabled && !copy.busy && (copy.invalid || copy.failed || blocked)) {
-			const focusId = copy.folders.length ? id : id + '-refresh';
-			void tick().then(() => document.getElementById(focusId)?.focus());
-		}
+		if (!wasFailed && copy.failed) void focusDestination();
+		wasFailed = copy.failed;
 	});
+
+	function folderLabel(role: string | undefined, name: string) {
+		switch (role) {
+			case 'sent': return t('compose.sentCopyDefault', { name: t('tags.Sent') });
+			case 'inbox': return t('tags.Inbox');
+			case 'archive': return t('tags.Archive');
+			default: return name;
+		}
+	}
 </script>
 
 <div class="sent-copy" aria-busy={copy.busy}>
@@ -52,7 +68,7 @@
 				{/if}
 				{#each copy.folders as folder (folder.id)}
 					<option value={folder.id} disabled={scheduled && folder.role !== 'sent'}>
-						{folder.role === 'sent' ? t('compose.sentCopyDefault', { name: folder.name }) : folder.name}
+						{folderLabel(folder.role, folder.name)}
 					</option>
 				{/each}
 			</Select>
@@ -83,9 +99,14 @@
 	}
 
 	.warning {
+		border: 1px solid transparent;
 		background: var(--warning-bg);
 		color: var(--warning-fg);
 		padding: var(--space-2);
 		border-radius: var(--radius-sm);
+	}
+
+	@media (forced-colors: active) {
+		.warning { border-color: ButtonBorder; }
 	}
 </style>
