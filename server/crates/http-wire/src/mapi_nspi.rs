@@ -1,0 +1,1201 @@
+//! Bounded MS-OXCMAPIHTTP Address Book bodies for /mapi/nspi. The HTTP layer
+//! supplies X-RequestType, strips response metadata and looks up one handle per
+//! authenticated session. Neither the server GUID nor any STAT or MID is authority.
+//! The directory must resolve all IDs and names within the current tenant and ABP.
+//!
+//! Each request starts one exchange. Only a complete, successful Bind response
+//! activates the handle. Discard it on transport loss or session revocation.
+//! The row profile supports unflagged Integer32 and Unicode columns.
+#![forbid(unsafe_code)]
+
+use crate::mapi_http::{self, Frame, MAX_AUXILIARY_BYTES};
+
+pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+pub const MAX_ROWS: usize = 256;
+pub const MAX_COLUMNS: usize = 64;
+pub const MAX_NAMES: usize = 128;
+pub const MAX_STRING_UNITS: usize = 2048;
+pub const MAX_SEGMENT_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    InvalidScope,
+    InvalidSession,
+    InvalidSequence,
+    UnsupportedRequestType,
+    LimitExceeded,
+    Truncated,
+    TrailingBytes,
+    InvalidPresence,
+    InvalidString,
+    InvalidRow,
+    UnsupportedProperty,
+    InvalidStatus,
+    Auxiliary(mapi_http::Error),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestType {
+    Bind,
+    Unbind,
+    QueryRows,
+    ResolveNames,
+}
+
+impl TryFrom<&str> for RequestType {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self, Error> {
+        match value {
+            "Bind" => Ok(Self::Bind),
+            "Unbind" => Ok(Self::Unbind),
+            "QueryRows" => Ok(Self::QueryRows),
+            "ResolveNames" => Ok(Self::ResolveNames),
+            _ => Err(Error::UnsupportedRequestType),
+        }
+    }
+}
+
+/// Construct from fresh authentication data for each call. The server assigns
+/// a unique, nonzero session ID and must never recycle it across bindings.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SessionContext<'a> {
+    tenant_id: i64,
+    abp_segment: &'a str,
+    session_id: [u8; 16],
+}
+
+impl<'a> SessionContext<'a> {
+    pub fn new(tenant_id: i64, abp_segment: &'a str, session_id: [u8; 16]) -> Result<Self, Error> {
+        if tenant_id <= 0
+            || abp_segment.is_empty()
+            || abp_segment.len() > MAX_SEGMENT_BYTES
+            || abp_segment.trim() != abp_segment
+            || abp_segment.contains('*')
+            || abp_segment.contains(char::is_control)
+        {
+            return Err(Error::InvalidScope);
+        }
+        if session_id == [0; 16] {
+            return Err(Error::InvalidSession);
+        }
+        Ok(Self {
+            tenant_id,
+            abp_segment,
+            session_id,
+        })
+    }
+
+    pub fn tenant_id(&self) -> i64 {
+        self.tenant_id
+    }
+
+    pub fn abp_segment(&self) -> &'a str {
+        self.abp_segment
+    }
+}
+
+/// MS-OXNSPI STAT, in wire order. Delta is a signed displacement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stat {
+    pub sort_type: u32,
+    pub container_id: u32,
+    pub current_rec: u32,
+    pub delta: i32,
+    pub num_pos: u32,
+    pub total_recs: u32,
+    pub code_page: u32,
+    pub template_locale: u32,
+    pub sort_locale: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Bind {
+        flags: u32,
+        state: Option<Stat>,
+    },
+    Unbind {
+        reserved: u32,
+    },
+    QueryRows {
+        flags: u32,
+        state: Option<Stat>,
+        explicit_table: Option<Vec<u32>>,
+        row_count: u32,
+        columns: Option<Vec<u32>>,
+    },
+    ResolveNames {
+        reserved: u32,
+        state: Option<Stat>,
+        columns: Option<Vec<u32>>,
+        names: Vec<String>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Value {
+    Integer32(i32),
+    Unicode(String),
+}
+
+/// Scope is local metadata. Supply each directory row's original ownership
+/// on output. On input it describes the authenticated transport scope only.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Row<'a> {
+    pub tenant_id: i64,
+    pub abp_segment: &'a str,
+    pub values: Vec<Value>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RowSet<'a> {
+    pub columns: Vec<u32>,
+    pub rows: Vec<Row<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Response<'a> {
+    Bind {
+        error_code: u32,
+        /// GUID bytes in wire order.
+        server_guid: [u8; 16],
+    },
+    Unbind {
+        error_code: u32,
+    },
+    QueryRows {
+        error_code: u32,
+        state: Option<Stat>,
+        rows: Option<RowSet<'a>>,
+    },
+    ResolveNames {
+        error_code: u32,
+        code_page: u32,
+        minimal_ids: Option<Vec<u32>>,
+        rows: Option<RowSet<'a>>,
+    },
+    Failure {
+        status_code: u32,
+    },
+}
+
+fn bounded(value: u32, max: usize) -> Result<usize, Error> {
+    usize::try_from(value)
+        .ok()
+        .filter(|&n| n <= max)
+        .ok_or(Error::LimitExceeded)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(Error::LimitExceeded);
+        }
+        Ok(Self(bytes))
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (field, rest) = self.0.split_first_chunk().ok_or(Error::Truncated)?;
+        self.0 = rest;
+        Ok(*field)
+    }
+
+    fn dword(&mut self) -> Result<u32, Error> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn present(&mut self) -> Result<bool, Error> {
+        match self.array()? {
+            [0] => Ok(false),
+            [1] | [0xff] => Ok(true),
+            _ => Err(Error::InvalidPresence),
+        }
+    }
+
+    fn state(&mut self) -> Result<Option<Stat>, Error> {
+        if !self.present()? {
+            return Ok(None);
+        }
+        Ok(Some(Stat {
+            sort_type: self.dword()?,
+            container_id: self.dword()?,
+            current_rec: self.dword()?,
+            delta: i32::from_le_bytes(self.array()?),
+            num_pos: self.dword()?,
+            total_recs: self.dword()?,
+            code_page: self.dword()?,
+            template_locale: self.dword()?,
+            sort_locale: self.dword()?,
+        }))
+    }
+
+    fn dwords(&mut self, max: usize) -> Result<Vec<u32>, Error> {
+        let count = bounded(self.dword()?, max)?;
+        (0..count).map(|_| self.dword()).collect()
+    }
+
+    fn optional_dwords(&mut self, max: usize) -> Result<Option<Vec<u32>>, Error> {
+        self.present()?.then(|| self.dwords(max)).transpose()
+    }
+
+    fn unicode(&mut self) -> Result<String, Error> {
+        let mut units = Vec::new();
+        loop {
+            let unit = u16::from_le_bytes(self.array()?);
+            if unit == 0 {
+                return String::from_utf16(&units).map_err(|_| Error::InvalidString);
+            }
+            if units.len() == MAX_STRING_UNITS {
+                return Err(Error::LimitExceeded);
+            }
+            units.push(unit);
+        }
+    }
+
+    fn request(&mut self, kind: RequestType) -> Result<Request, Error> {
+        Ok(match kind {
+            RequestType::Bind => Request::Bind {
+                flags: self.dword()?,
+                state: self.state()?,
+            },
+            RequestType::Unbind => Request::Unbind {
+                reserved: self.dword()?,
+            },
+            RequestType::QueryRows => {
+                let flags = self.dword()?;
+                let state = self.state()?;
+                let explicit_table = self.optional_dwords(MAX_ROWS)?;
+                let row_count = self.dword()?;
+                bounded(row_count, MAX_ROWS)?;
+                Request::QueryRows {
+                    flags,
+                    state,
+                    explicit_table,
+                    row_count,
+                    columns: self.optional_dwords(MAX_COLUMNS)?,
+                }
+            }
+            RequestType::ResolveNames => {
+                let reserved = self.dword()?;
+                let state = self.state()?;
+                let columns = self.optional_dwords(MAX_COLUMNS)?;
+                let count = bounded(self.dword()?, MAX_NAMES)?;
+                let names = (0..count)
+                    .map(|_| self.unicode())
+                    .collect::<Result<_, _>>()?;
+                Request::ResolveNames {
+                    reserved,
+                    state,
+                    columns,
+                    names,
+                }
+            }
+        })
+    }
+
+    fn rows<'s>(
+        &mut self,
+        owner: SessionContext<'s>,
+        limit: usize,
+    ) -> Result<Option<RowSet<'s>>, Error> {
+        if !self.present()? {
+            return Ok(None);
+        }
+        let columns = self.dwords(MAX_COLUMNS)?;
+        let count = bounded(self.dword()?, limit)?;
+        let mut rows = Vec::with_capacity(count);
+        for _ in 0..count {
+            if self.array::<1>()? != [0] {
+                return Err(Error::UnsupportedProperty);
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for tag in &columns {
+                values.push(match tag & 0xffff {
+                    0x0003 => Value::Integer32(i32::from_le_bytes(self.array()?)),
+                    0x001f => Value::Unicode(self.unicode()?),
+                    _ => return Err(Error::UnsupportedProperty),
+                });
+            }
+            rows.push(Row {
+                tenant_id: owner.tenant_id,
+                abp_segment: owner.abp_segment,
+                values,
+            });
+        }
+        Ok(Some(RowSet { columns, rows }))
+    }
+
+    fn response<'s>(
+        &mut self,
+        owner: SessionContext<'s>,
+        pending: Pending,
+    ) -> Result<Response<'s>, Error> {
+        let status_code = self.dword()?;
+        if status_code != 0 {
+            return Ok(Response::Failure { status_code });
+        }
+        let error_code = self.dword()?;
+        Ok(match pending.kind {
+            RequestType::Bind => Response::Bind {
+                error_code,
+                server_guid: self.array()?,
+            },
+            RequestType::Unbind => Response::Unbind { error_code },
+            RequestType::QueryRows => Response::QueryRows {
+                error_code,
+                state: self.state()?,
+                rows: self.rows(owner, pending.limit)?,
+            },
+            RequestType::ResolveNames => Response::ResolveNames {
+                error_code,
+                code_page: self.dword()?,
+                minimal_ids: self.optional_dwords(pending.limit)?,
+                rows: self.rows(owner, pending.limit)?,
+            },
+        })
+    }
+
+    fn finish<T>(mut self, body: T) -> Result<Frame<'a, T>, Error> {
+        let len = bounded(self.dword()?, MAX_AUXILIARY_BYTES)?;
+        let (aux, tail) = self.0.split_at_checked(len).ok_or(Error::Truncated)?;
+        if !tail.is_empty() {
+            return Err(Error::TrailingBytes);
+        }
+        let auxiliary = mapi_http::parse_auxiliary(aux).map_err(Error::Auxiliary)?;
+        Ok(Frame { body, auxiliary })
+    }
+}
+
+#[derive(Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn put(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.0
+            .len()
+            .checked_add(bytes.len())
+            .filter(|&size| size <= MAX_FRAME_BYTES)
+            .ok_or(Error::LimitExceeded)?;
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn dword(&mut self, value: u32) -> Result<(), Error> {
+        self.put(&value.to_le_bytes())
+    }
+
+    fn count(&mut self, count: usize, max: usize) -> Result<(), Error> {
+        if count > max {
+            return Err(Error::LimitExceeded);
+        }
+        self.dword(u32::try_from(count).map_err(|_| Error::LimitExceeded)?)
+    }
+
+    fn present(&mut self, present: bool) -> Result<(), Error> {
+        self.put(&[if present { 0xff } else { 0 }])
+    }
+
+    fn state(&mut self, state: Option<Stat>) -> Result<(), Error> {
+        self.present(state.is_some())?;
+        if let Some(s) = state {
+            self.dword(s.sort_type)?;
+            self.dword(s.container_id)?;
+            self.dword(s.current_rec)?;
+            self.put(&s.delta.to_le_bytes())?;
+            for n in [
+                s.num_pos,
+                s.total_recs,
+                s.code_page,
+                s.template_locale,
+                s.sort_locale,
+            ] {
+                self.dword(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn dwords(&mut self, values: &[u32], max: usize) -> Result<(), Error> {
+        self.count(values.len(), max)?;
+        for &value in values {
+            self.dword(value)?;
+        }
+        Ok(())
+    }
+
+    fn optional_dwords(&mut self, values: Option<&[u32]>, max: usize) -> Result<(), Error> {
+        self.present(values.is_some())?;
+        if let Some(values) = values {
+            self.dwords(values, max)?;
+        }
+        Ok(())
+    }
+
+    fn unicode(&mut self, value: &str) -> Result<(), Error> {
+        for (index, unit) in value.encode_utf16().enumerate() {
+            if index >= MAX_STRING_UNITS {
+                return Err(Error::LimitExceeded);
+            }
+            if unit == 0 {
+                return Err(Error::InvalidString);
+            }
+            self.put(&unit.to_le_bytes())?;
+        }
+        self.put(&[0, 0])
+    }
+
+    fn request(&mut self, request: &Request) -> Result<(), Error> {
+        match request {
+            Request::Bind { flags, state } => {
+                self.dword(*flags)?;
+                self.state(*state)
+            }
+            Request::Unbind { reserved } => self.dword(*reserved),
+            Request::QueryRows {
+                flags,
+                state,
+                explicit_table,
+                row_count,
+                columns,
+            } => {
+                self.dword(*flags)?;
+                self.state(*state)?;
+                self.optional_dwords(explicit_table.as_deref(), MAX_ROWS)?;
+                self.dword(*row_count)?;
+                self.optional_dwords(columns.as_deref(), MAX_COLUMNS)
+            }
+            Request::ResolveNames {
+                reserved,
+                state,
+                columns,
+                names,
+            } => {
+                self.dword(*reserved)?;
+                self.state(*state)?;
+                self.optional_dwords(columns.as_deref(), MAX_COLUMNS)?;
+                self.count(names.len(), MAX_NAMES)?;
+                for name in names {
+                    self.unicode(name)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn rows(
+        &mut self,
+        owner: SessionContext<'_>,
+        set: Option<&RowSet<'_>>,
+        limit: usize,
+    ) -> Result<(), Error> {
+        self.present(set.is_some())?;
+        let Some(set) = set else { return Ok(()) };
+        self.dwords(&set.columns, MAX_COLUMNS)?;
+        self.count(set.rows.len(), limit)?;
+        for row in &set.rows {
+            if row.tenant_id != owner.tenant_id || row.abp_segment != owner.abp_segment {
+                return Err(Error::InvalidScope);
+            }
+            if row.values.len() != set.columns.len() {
+                return Err(Error::InvalidRow);
+            }
+            self.put(&[0])?; // StandardPropertyRow
+            for (tag, value) in set.columns.iter().zip(&row.values) {
+                match (tag & 0xffff, value) {
+                    (0x0003, Value::Integer32(n)) => self.put(&n.to_le_bytes())?,
+                    (0x001f, Value::Unicode(s)) => self.unicode(s)?,
+                    (0x0003 | 0x001f, _) => return Err(Error::InvalidRow),
+                    _ => return Err(Error::UnsupportedProperty),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn response(
+        &mut self,
+        owner: SessionContext<'_>,
+        pending: Pending,
+        response: &Response<'_>,
+    ) -> Result<(), Error> {
+        if let Response::Failure { status_code } = response {
+            if *status_code == 0 {
+                return Err(Error::InvalidStatus);
+            }
+            return self.dword(*status_code);
+        }
+        self.dword(0)?;
+        match (pending.kind, response) {
+            (
+                RequestType::Bind,
+                Response::Bind {
+                    error_code,
+                    server_guid,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.put(server_guid)
+            }
+            (RequestType::Unbind, Response::Unbind { error_code }) => self.dword(*error_code),
+            (
+                RequestType::QueryRows,
+                Response::QueryRows {
+                    error_code,
+                    state,
+                    rows,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.state(*state)?;
+                self.rows(owner, rows.as_ref(), pending.limit)
+            }
+            (
+                RequestType::ResolveNames,
+                Response::ResolveNames {
+                    error_code,
+                    code_page,
+                    minimal_ids,
+                    rows,
+                },
+            ) => {
+                self.dword(*error_code)?;
+                self.dword(*code_page)?;
+                self.optional_dwords(minimal_ids.as_deref(), pending.limit)?;
+                self.rows(owner, rows.as_ref(), pending.limit)
+            }
+            _ => Err(Error::InvalidSequence),
+        }
+    }
+
+    fn finish(mut self, auxiliary: &[mapi_http::AuxBlock<'_>]) -> Result<Vec<u8>, Error> {
+        let bytes = mapi_http::encode_auxiliary(auxiliary).map_err(Error::Auxiliary)?;
+        self.count(bytes.len(), MAX_AUXILIARY_BYTES)?;
+        self.put(&bytes)?;
+        Ok(self.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Client,
+    Server,
+}
+
+#[derive(Clone, Copy)]
+struct Pending {
+    kind: RequestType,
+    limit: usize,
+    side: Side,
+}
+
+impl Request {
+    fn pending(&self, side: Side) -> Result<Pending, Error> {
+        let (kind, limit) = match self {
+            Self::Bind { .. } => (RequestType::Bind, 0),
+            Self::Unbind { .. } => (RequestType::Unbind, 0),
+            Self::QueryRows { row_count, .. } => {
+                (RequestType::QueryRows, bounded(*row_count, MAX_ROWS)?)
+            }
+            Self::ResolveNames { names, .. } => (RequestType::ResolveNames, names.len()),
+        };
+        Ok(Pending { kind, limit, side })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    New,
+    Bound,
+    Closed,
+}
+
+/// Server use pairs parse_request with encode_response. Client use pairs
+/// encode_request with parse_response. A rejected frame never advances state.
+pub struct SessionHandle<'s> {
+    owner: SessionContext<'s>,
+    phase: Phase,
+    pending: Option<Pending>,
+}
+
+impl<'s> SessionHandle<'s> {
+    pub fn new(owner: SessionContext<'s>) -> Self {
+        Self {
+            owner,
+            phase: Phase::New,
+            pending: None,
+        }
+    }
+
+    fn check(&self, current: SessionContext<'_>) -> Result<(), Error> {
+        if self.owner != current || self.phase == Phase::Closed {
+            return Err(Error::InvalidSession);
+        }
+        Ok(())
+    }
+
+    fn begin(&self, current: SessionContext<'_>, kind: RequestType) -> Result<(), Error> {
+        self.check(current)?;
+        match (&self.phase, kind, self.pending) {
+            (Phase::New, RequestType::Bind, None) => Ok(()),
+            (
+                Phase::Bound,
+                RequestType::Unbind | RequestType::QueryRows | RequestType::ResolveNames,
+                None,
+            ) => Ok(()),
+            _ => Err(Error::InvalidSequence),
+        }
+    }
+
+    fn awaiting(&self, current: SessionContext<'_>, side: Side) -> Result<Pending, Error> {
+        self.check(current)?;
+        self.pending
+            .filter(|p| p.side == side)
+            .ok_or(Error::InvalidSequence)
+    }
+
+    fn complete(&mut self, response: &Response<'_>) {
+        match response {
+            Response::Bind { error_code: 0, .. } => self.phase = Phase::Bound,
+            // NSPI UnbindSuccess is 1. Also retire on generic success.
+            Response::Unbind { error_code: 0 | 1 } => self.phase = Phase::Closed,
+            _ => {}
+        }
+        self.pending = None;
+    }
+
+    pub fn parse_request<'a>(
+        &mut self,
+        current: SessionContext<'_>,
+        kind: RequestType,
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a, Request>, Error> {
+        self.begin(current, kind)?;
+        let mut reader = Reader::new(bytes)?;
+        let body = reader.request(kind)?;
+        let frame = reader.finish(body)?;
+        self.pending = Some(frame.body.pending(Side::Server)?);
+        Ok(frame)
+    }
+
+    pub fn encode_request(
+        &mut self,
+        current: SessionContext<'_>,
+        frame: &Frame<'_, Request>,
+    ) -> Result<Vec<u8>, Error> {
+        let pending = frame.body.pending(Side::Client)?;
+        self.begin(current, pending.kind)?;
+        let mut writer = Writer::default();
+        writer.request(&frame.body)?;
+        let bytes = writer.finish(&frame.auxiliary)?;
+        self.pending = Some(pending);
+        Ok(bytes)
+    }
+
+    pub fn parse_response<'a>(
+        &mut self,
+        current: SessionContext<'_>,
+        bytes: &'a [u8],
+    ) -> Result<Frame<'a, Response<'s>>, Error> {
+        let pending = self.awaiting(current, Side::Client)?;
+        let mut reader = Reader::new(bytes)?;
+        let body = reader.response(self.owner, pending)?;
+        let frame = reader.finish(body)?;
+        self.complete(&frame.body);
+        Ok(frame)
+    }
+
+    pub fn encode_response(
+        &mut self,
+        current: SessionContext<'_>,
+        frame: &Frame<'_, Response<'_>>,
+    ) -> Result<Vec<u8>, Error> {
+        let pending = self.awaiting(current, Side::Server)?;
+        let mut writer = Writer::default();
+        writer.response(self.owner, pending, &frame.body)?;
+        let bytes = writer.finish(&frame.auxiliary)?;
+        self.complete(&frame.body);
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RequestType::*;
+
+    const BIND: &[u8] = &[0; 9];
+    const UNBIND: &[u8] = &[0; 8];
+    const QUERY: &[u8] = &[
+        0, 0, 0, 0, 0, // flags, absent STAT
+        0xff, 1, 0, 0, 0, 0x78, 0x56, 0x34, 0x12, // explicit MID
+        1, 0, 0, 0, 0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // one row, display name
+        0, 0, 0, 0,
+    ];
+    const RESOLVE: &[u8] = &[
+        0, 0, 0, 0, 0, 0, // reserved, no STAT or columns
+        2, 0, 0, 0, b'A', 0, 0, 0, 0x3d, 0xd8, 0, 0xde, 0, 0, // A and U+1F600
+        0, 0, 0, 0,
+    ];
+    const QUERY_REPLY: &[u8] = &[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, // success, no STAT
+        0xff, 1, 0, 0, 0, 0x1f, 0, 1, 0x30, // column
+        1, 0, 0, 0, 0, b'A', 0, 0, 0, // one standard row
+        0, 0, 0, 0,
+    ];
+    const RESOLVE_REPLY: &[u8] = &[
+        0, 0, 0, 0, 0, 0, 0, 0, 0xe4, 4, 0, 0, // code page 1252
+        0xff, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, // unresolved, ambiguous
+        0, 0, 0, 0, 0,
+    ];
+
+    fn context() -> SessionContext<'static> {
+        SessionContext::new(7, "Sales", [1; 16]).unwrap()
+    }
+
+    fn frame<T>(body: T) -> Frame<'static, T> {
+        Frame {
+            body,
+            auxiliary: vec![],
+        }
+    }
+
+    fn bound() -> SessionHandle<'static> {
+        let mut handle = SessionHandle::new(context());
+        handle.parse_request(context(), Bind, BIND).unwrap();
+        let reply = frame(Response::Bind {
+            error_code: 0,
+            server_guid: [9; 16],
+        });
+        handle.encode_response(context(), &reply).unwrap();
+        handle
+    }
+
+    #[test]
+    fn exchanges_match_wire_fixtures_and_reject_every_short_or_extended_frame() {
+        let ctx = context();
+        let mut client = SessionHandle::new(ctx);
+        let mut server = SessionHandle::new(ctx);
+        for (name, request, response) in [
+            ("Bind", BIND, [0; 28].as_slice()),
+            ("QueryRows", QUERY, QUERY_REPLY),
+            ("ResolveNames", RESOLVE, RESOLVE_REPLY),
+            ("Unbind", UNBIND, &[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let kind = RequestType::try_from(name).unwrap();
+            for n in 0..request.len() {
+                assert!(server
+                    .parse_request(ctx, kind, request.get(..n).unwrap())
+                    .is_err());
+            }
+            assert_eq!(
+                server.parse_request(ctx, kind, &[request, &[0]].concat()),
+                Err(Error::TrailingBytes)
+            );
+            let decoded = server.parse_request(ctx, kind, request).unwrap();
+            match &decoded.body {
+                Request::QueryRows {
+                    explicit_table,
+                    columns,
+                    ..
+                } => {
+                    assert_eq!(explicit_table, &Some(vec![0x1234_5678]));
+                    assert_eq!(columns, &Some(vec![0x3001_001f]));
+                }
+                Request::ResolveNames { names, .. } => assert_eq!(names, &["A", "\u{1f600}"]),
+                _ => {}
+            }
+            assert_eq!(client.encode_request(ctx, &decoded).unwrap(), request);
+            for n in 0..response.len() {
+                assert!(client
+                    .parse_response(ctx, response.get(..n).unwrap())
+                    .is_err());
+            }
+            assert_eq!(
+                client.parse_response(ctx, &[response, &[1]].concat()),
+                Err(Error::TrailingBytes)
+            );
+            let reply = client.parse_response(ctx, response).unwrap();
+            assert_eq!(server.encode_response(ctx, &reply).unwrap(), response);
+        }
+        assert_eq!(
+            server.parse_request(ctx, Bind, BIND),
+            Err(Error::InvalidSession)
+        );
+        assert_eq!(
+            client.encode_request(ctx, &frame(Request::Unbind { reserved: 0 })),
+            Err(Error::InvalidSession)
+        );
+        assert_eq!(
+            RequestType::try_from("Execute"),
+            Err(Error::UnsupportedRequestType)
+        );
+    }
+
+    #[test]
+    fn stat_and_auxiliary_are_preserved() {
+        let ctx = context();
+        let mut client = SessionHandle::new(ctx);
+        let mut server = SessionHandle::new(ctx);
+        let input = Frame {
+            body: Request::Bind {
+                flags: 1,
+                state: Some(Stat {
+                    sort_type: 1,
+                    container_id: 2,
+                    current_rec: 3,
+                    delta: -2,
+                    num_pos: 5,
+                    total_recs: 6,
+                    code_page: 1252,
+                    template_locale: 1033,
+                    sort_locale: 1031,
+                }),
+            },
+            auxiliary: vec![mapi_http::AuxBlock {
+                version: 1,
+                kind: 2,
+                data: &[3, 4, 5, 6],
+            }],
+        };
+        let encoded = client.encode_request(ctx, &input).unwrap();
+        assert_eq!(encoded.get(17..21), Some((-2i32).to_le_bytes().as_slice()));
+        assert_eq!(server.parse_request(ctx, Bind, &encoded).unwrap(), input);
+    }
+
+    #[test]
+    fn scope_is_mandatory_and_exact_on_both_halves() {
+        for segment in [
+            "",
+            " ",
+            "North*",
+            " Sales",
+            "Sales ",
+            "a\0b",
+            "a\nb",
+            &"x".repeat(MAX_SEGMENT_BYTES + 1),
+        ] {
+            assert!(matches!(
+                SessionContext::new(1, segment, [1; 16]),
+                Err(Error::InvalidScope)
+            ));
+        }
+        for id in [0, -1] {
+            assert!(SessionContext::new(id, "Sales", [1; 16]).is_err());
+        }
+        assert!(SessionContext::new(1, "Sales", [0; 16]).is_err());
+        let mut handle = bound();
+        let others = [
+            SessionContext::new(8, "Sales", [1; 16]).unwrap(),
+            SessionContext::new(7, "sales", [1; 16]).unwrap(),
+            SessionContext::new(7, "Sales", [2; 16]).unwrap(),
+        ];
+        for ctx in others {
+            for (kind, bytes) in [
+                (QueryRows, QUERY),
+                (ResolveNames, RESOLVE),
+                (Unbind, UNBIND),
+            ] {
+                assert_eq!(
+                    handle.parse_request(ctx, kind, bytes),
+                    Err(Error::InvalidSession)
+                );
+            }
+            assert_eq!(
+                handle.encode_request(ctx, &frame(Request::Unbind { reserved: 0 })),
+                Err(Error::InvalidSession)
+            );
+        }
+        handle.parse_request(context(), Unbind, UNBIND).unwrap();
+        let reply = frame(Response::Unbind { error_code: 1 });
+        for ctx in others {
+            assert_eq!(
+                handle.encode_response(ctx, &reply),
+                Err(Error::InvalidSession)
+            );
+            assert_eq!(
+                handle.parse_response(ctx, &[0; 12]),
+                Err(Error::InvalidSession)
+            );
+        }
+        handle.encode_response(context(), &reply).unwrap();
+        assert_eq!(
+            handle.parse_request(context(), QueryRows, QUERY),
+            Err(Error::InvalidSession)
+        );
+    }
+
+    #[test]
+    fn failed_or_incomplete_bind_never_grants_access() {
+        let ctx = context();
+        let mut handle = SessionHandle::new(ctx);
+        for reply in [
+            Response::Failure { status_code: 5 },
+            Response::Bind {
+                error_code: 1,
+                server_guid: [0; 16],
+            },
+        ] {
+            handle.parse_request(ctx, Bind, BIND).unwrap();
+            assert_eq!(
+                handle.parse_response(ctx, &[0; 28]),
+                Err(Error::InvalidSequence)
+            );
+            assert_eq!(
+                handle.encode_response(ctx, &frame(Response::Unbind { error_code: 0 })),
+                Err(Error::InvalidSequence)
+            );
+            assert_eq!(
+                handle.parse_request(ctx, QueryRows, QUERY),
+                Err(Error::InvalidSequence)
+            );
+            handle.encode_response(ctx, &frame(reply)).unwrap();
+            assert_eq!(
+                handle.parse_request(ctx, QueryRows, QUERY),
+                Err(Error::InvalidSequence)
+            );
+        }
+        assert_eq!(
+            handle.parse_request(ctx, Bind, &[0, 0, 0, 0, 2, 0, 0, 0, 0]),
+            Err(Error::InvalidPresence)
+        );
+        assert_eq!(
+            handle.parse_request(ctx, Bind, &[0, 0, 0, 0, 0, 1, 0, 0, 0, 0]),
+            Err(Error::Auxiliary(mapi_http::Error::Truncated))
+        );
+        assert_eq!(
+            bound().parse_request(ctx, Bind, BIND),
+            Err(Error::InvalidSequence)
+        );
+    }
+
+    fn resolve(names: Vec<String>) -> Request {
+        Request::ResolveNames {
+            reserved: 0,
+            state: None,
+            columns: None,
+            names,
+        }
+    }
+
+    #[test]
+    fn utf16_rejects_unpaired_surrogates_odd_lengths_and_embedded_nuls() {
+        let mut handle = bound();
+        let prefix = &[0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        for malformed in [
+            [0, 0xd8, 0, 0].as_slice(),
+            &[0, 0xdc, 0, 0],
+            &[0, 0xd8, b'A', 0, 0, 0],
+            &[b'A', 0, 0, 0, b'B', 0, 0, 0],
+            &[b'A', 0, 0],
+        ] {
+            let wire = [prefix.as_slice(), malformed, &[0; 4]].concat();
+            assert!(handle
+                .parse_request(context(), ResolveNames, &wire)
+                .is_err());
+        }
+        for (name, error) in [
+            ("a\0b".to_owned(), Error::InvalidString),
+            (
+                "\u{1f600}".repeat(MAX_STRING_UNITS / 2 + 1),
+                Error::LimitExceeded,
+            ),
+        ] {
+            assert_eq!(
+                handle.encode_request(context(), &frame(resolve(vec![name]))),
+                Err(error)
+            );
+        }
+        let long = [1, 0].repeat(MAX_STRING_UNITS + 1);
+        let wire = [prefix.as_slice(), &long, &[0; 6]].concat();
+        assert_eq!(
+            handle.parse_request(context(), ResolveNames, &wire),
+            Err(Error::LimitExceeded)
+        );
+        let input = frame(resolve(vec![
+            "\u{1f600}".repeat(MAX_STRING_UNITS / 2);
+            MAX_NAMES
+        ]));
+        let bytes = handle.encode_request(context(), &input).unwrap();
+        assert_eq!(
+            bound()
+                .parse_request(context(), ResolveNames, &bytes)
+                .unwrap(),
+            input
+        );
+    }
+
+    #[test]
+    fn counts_checked_before_allocating_or_reading_elements() {
+        let mut handle = bound();
+        for (kind, prefix) in [
+            (QueryRows, [0, 0, 0, 0, 0, 0xff].as_slice()), // explicit table
+            (QueryRows, &[0, 0, 0, 0, 0, 0]),              // row count
+            (QueryRows, &[0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0xff]), // columns
+            (ResolveNames, &[0, 0, 0, 0, 0, 0xff]),        // columns
+            (ResolveNames, &[0, 0, 0, 0, 0, 0]),           // names
+            (Unbind, &[0; 4]),                             // auxiliary size
+        ] {
+            let wire = [prefix, &[0xff; 4]].concat();
+            assert_eq!(
+                handle.parse_request(context(), kind, &wire),
+                Err(Error::LimitExceeded)
+            );
+        }
+        assert_eq!(
+            handle.parse_request(context(), QueryRows, &vec![0; MAX_FRAME_BYTES + 1]),
+            Err(Error::LimitExceeded)
+        );
+        for (table, count, columns) in [
+            (MAX_ROWS + 1, 1, 1),
+            (0, u32::MAX, 1),
+            (0, 1, MAX_COLUMNS + 1),
+        ] {
+            let request = Request::QueryRows {
+                flags: 0,
+                state: None,
+                explicit_table: Some(vec![1; table]),
+                row_count: count,
+                columns: Some(vec![1; columns]),
+            };
+            assert_eq!(
+                handle.encode_request(context(), &frame(request)),
+                Err(Error::LimitExceeded)
+            );
+        }
+        assert_eq!(
+            handle.encode_request(
+                context(),
+                &frame(resolve(vec![String::new(); MAX_NAMES + 1]))
+            ),
+            Err(Error::LimitExceeded)
+        );
+    }
+
+    #[test]
+    fn malformed_replies_do_not_complete_the_exchange() {
+        let ctx = context();
+        let mut client = bound();
+        let request = frame(resolve(vec!["A".into()]));
+        client.encode_request(ctx, &request).unwrap();
+        // Two IDs exceed the single requested name.
+        assert_eq!(
+            client.parse_response(ctx, RESOLVE_REPLY),
+            Err(Error::LimitExceeded)
+        );
+        let prefix = [0; 14]; // success, CodePage, absent IDs, absent rows
+        let good = [prefix.as_slice(), &[0; 4]].concat();
+        let mut bad = good.clone();
+        bad.push(0);
+        assert_eq!(client.parse_response(ctx, &bad), Err(Error::TrailingBytes));
+        assert!(client.parse_response(ctx, &good).is_ok());
+
+        let mut server = bound();
+        let query = server.parse_request(ctx, QueryRows, QUERY).unwrap();
+        client.encode_request(ctx, &query).unwrap();
+        let head = QUERY_REPLY.get(..18).unwrap();
+        for (tail, error) in [
+            ([2, 0, 0, 0].as_slice(), Error::LimitExceeded),
+            (&[1, 0, 0, 0, 1], Error::UnsupportedProperty),
+            (&[1, 0, 0, 0, 0, 0, 0xd8, 0, 0], Error::InvalidString),
+        ] {
+            let input = [head, tail, &[0; 4]].concat();
+            assert_eq!(client.parse_response(ctx, &input), Err(error));
+        }
+        assert!(client.parse_response(ctx, QUERY_REPLY).is_ok());
+    }
+
+    #[test]
+    fn aggregate_response_limit_applies_even_when_each_cell_fits() {
+        let ctx = context();
+        let mut server = bound();
+        let mut client = bound();
+        let request = frame(Request::QueryRows {
+            flags: 0,
+            state: None,
+            explicit_table: None,
+            row_count: u32::try_from(MAX_ROWS).unwrap(),
+            columns: Some(vec![0x3001_001f]),
+        });
+        let bytes = client.encode_request(ctx, &request).unwrap();
+        server.parse_request(ctx, QueryRows, &bytes).unwrap();
+        let rows = (0..MAX_ROWS)
+            .map(|_| Row {
+                tenant_id: 7,
+                abp_segment: "Sales",
+                values: vec![Value::Unicode("x".repeat(MAX_STRING_UNITS))],
+            })
+            .collect();
+        let reply = frame(Response::QueryRows {
+            error_code: 0,
+            state: None,
+            rows: Some(RowSet {
+                columns: vec![0x3001_001f],
+                rows,
+            }),
+        });
+        assert_eq!(
+            server.encode_response(ctx, &reply),
+            Err(Error::LimitExceeded)
+        );
+        let failure = frame(Response::Failure { status_code: 5 });
+        let wire = server.encode_response(ctx, &failure).unwrap();
+        assert_eq!(client.parse_response(ctx, &wire).unwrap(), failure);
+    }
+
+    #[test]
+    fn reject_foreign_rows_shape_mismatches_and_excess_results() {
+        let mut handle = bound();
+        handle.parse_request(context(), QueryRows, QUERY).unwrap();
+        let mut reply = frame(Response::QueryRows {
+            error_code: 0,
+            state: None,
+            rows: Some(RowSet {
+                columns: vec![0x3001_001f],
+                rows: vec![],
+            }),
+        });
+        for (tenant_id, abp_segment, values, error) in [
+            (8, "Sales", vec![], Error::InvalidScope),
+            (7, "sales", vec![], Error::InvalidScope),
+            (7, "Sales", vec![], Error::InvalidRow),
+            (7, "Sales", vec![Value::Integer32(1)], Error::InvalidRow),
+            (
+                7,
+                "Sales",
+                vec![Value::Unicode("a\0b".into())],
+                Error::InvalidString,
+            ),
+        ] {
+            if let Response::QueryRows {
+                rows: Some(set), ..
+            } = &mut reply.body
+            {
+                set.rows = vec![Row {
+                    tenant_id,
+                    abp_segment,
+                    values,
+                }];
+            }
+            assert_eq!(handle.encode_response(context(), &reply), Err(error));
+        }
+        if let Response::QueryRows {
+            rows: Some(set), ..
+        } = &mut reply.body
+        {
+            set.rows = (0..2)
+                .map(|_| Row {
+                    tenant_id: 7,
+                    abp_segment: "Sales",
+                    values: vec![Value::Unicode("A".into())],
+                })
+                .collect();
+        }
+        assert_eq!(
+            handle.encode_response(context(), &reply),
+            Err(Error::LimitExceeded)
+        );
+    }
+}

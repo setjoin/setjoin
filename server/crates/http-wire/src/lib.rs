@@ -12,6 +12,7 @@ pub mod ews_subscription;
 #[cfg(feature = "wire")]
 pub mod input;
 pub mod mapi_http;
+pub mod mapi_nspi;
 pub mod mapi_rop;
 #[cfg(feature = "wire")]
 pub mod problem;
