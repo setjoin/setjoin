@@ -2973,6 +2973,28 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP intercompany fulfillment rehearsal (T29)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpIntercompanyFulfillmentRehearsal.ts)
+and [scenarios](src/lib/erp/erpIntercompanyFulfillmentRehearsal.test.ts) default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+One buyer order line requires a matching employee sample and configuration,
+two current company grants and both T27 field policies. Administrator observations
+cannot establish employee access. Only the shared line and price fields appear
+in the bilateral projection. Stock availability stays supplier-local.
+
+The synthetic T10 snapshot must match the stock key and revision, show rollback
+evidence and exclude competing or prior effects. The preview uses whole units
+and integer minor currency units. It pairs a reservation and mirrored payable
+and receivable amounts with their reversals. Atomicity stops at each company.
+Refusals have no preview. Carry the returned history forward for the same buyer
+line to retain refusals and block repeated attempts or a second projection.
+Malformed scope or history returns no replacement history.
+
+No live server, UI, database, Odoo, migration or T47 execution occurs. The model
+provides no durable replay protection or cross-company transaction. Same-scope
+T10 and T27 integration evidence and separate approval remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
