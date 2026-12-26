@@ -381,6 +381,29 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		expect(checkOut).toHaveBeenCalled();
 	});
 
+	it('ignores an old checkout rejection after write access returns on the same file', async () => {
+		const old = Promise.withResolvers<void>();
+		const current = Promise.withResolvers<void>();
+		openForEdit.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise);
+		listBranches.mockResolvedValue([]);
+		history.mockRejectedValue({ status: 404 });
+		const { rerender } = render(VersionDrawer, {
+			node: node(), versions: [version()], loading: false, classification: 'regular',
+			canWrite: true, onClose: noop, onRestoreAsNew: noop, onUploadNewVersion: noop, onView: noop,
+		});
+		await rerender({ canWrite: false });
+		await rerender({ canWrite: true });
+		expect(openForEdit).toHaveBeenCalledTimes(2);
+		const checkout = screen.getByRole('button', { name: 'Check out' });
+		old.reject({ status: 403 });
+		// Let the stale catch/finally and Svelte's DOM update both settle.
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		expect(checkout).toHaveAttribute('aria-disabled', 'true');
+		expect(screen.queryByRole('alert')).toBeNull();
+		current.resolve();
+		await vi.waitFor(() => expect(checkout).toHaveAttribute('aria-disabled', 'false'));
+	});
+
 	it('keeps a hard checkout through a head refresh', async () => {
 		listBranches.mockResolvedValue([]);
 		mockMode = 'hard';

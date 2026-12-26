@@ -512,16 +512,24 @@
 	// Keep the checkout through listing and head refreshes of the same file.
 	const checkoutId = $derived(canWrite ? fileId : null);
 	let checkoutBusy = $state(false);
+	let lockRequestSeq = 0;
 	$effect(() => {
 		const id = checkoutId;
+		lockRequestSeq++;
 		checkoutBusy = false;
 		if (id === null) return;
 		untrack(() => void acquireLock(id, false));
-		return () => untrack(() => driveLocks.close());
+		return () => {
+			lockRequestSeq++;
+			untrack(() => driveLocks.close());
+		};
 	});
 
 	async function acquireLock(id: number, hard: boolean) {
 		if (checkoutBusy) return;
+		// The same file can be reopened while a previous request settles.
+		const req = ++lockRequestSeq;
+		const current = () => req === lockRequestSeq && id === checkoutId;
 		checkoutBusy = true;
 		try {
 			// Check-in releases the store's file identity as well as the lock.
@@ -530,13 +538,13 @@
 				name: node.name, versionId: node.headVersionId ?? null, branchId: null,
 				...(hard && { hardRequired: true }),
 			});
-			if (id !== checkoutId) return;
+			if (!current()) return;
 			if (hard && driveLocks.presence) notice = { action: 'lock', message: 'drive.errors.BZ145', urgent: true };
 			else if (notice?.action === 'lock') notice = undefined;
 		} catch (error) {
-			if (id === checkoutId) reject('lock', error);
+			if (current()) reject('lock', error);
 		} finally {
-			if (id === checkoutId) checkoutBusy = false;
+			if (current()) checkoutBusy = false;
 		}
 	}
 
@@ -647,10 +655,10 @@
 		</div>
 	{/if}
 	<div id={uid + '-notice'}>
-		<div role="status" aria-live="polite" aria-atomic="true">{!notice?.urgent && !notice?.saving && !notice?.action ? message : ''}</div>
+		<div role="status" aria-live="polite" aria-atomic="true">{!notice?.urgent && !notice?.saving ? message : ''}</div>
 		{#if notice?.urgent}
 			<div class="vd__error" role="alert">{message}</div>
-		{:else if notice?.saving || notice?.action}
+		{:else if notice?.saving}
 			{message}
 		{/if}
 	</div>

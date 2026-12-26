@@ -7,13 +7,13 @@ import { DriveError, type PutVersionResult } from '$lib/drive/api';
 
 const api = vi.hoisted(() => ({
 	listSpaces: vi.fn(), tree: vi.fn(), listVersions: vi.fn(), officeChoices: vi.fn(),
-	officeLaunch: vi.fn(), uploadFile: vi.fn(), setLabel: vi.fn(), createBranch: vi.fn(),
+	history: vi.fn().mockRejectedValue({ status: 404 }),
+	officeLaunch: vi.fn(), uploadFile: vi.fn(), setLabel: vi.fn(), removeLabel: vi.fn(), createBranch: vi.fn(),
 	lockFile: vi.fn().mockResolvedValue({ status: 'acquired' }), unlockFile: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('$lib/drive/api', async (original) => ({
 	...await original<typeof import('$lib/drive/api')>(), ...api,
 	listBranches: async () => [], listWatches: async () => [],
-	history: vi.fn().mockRejectedValue({ status: 404 }),
 	changes: async () => ({ changed: [], newState: 2 }),
 }));
 vi.mock('$lib/drive/upload', async (original) => ({
@@ -227,6 +227,23 @@ describe('Office entry in Drive', () => {
 		await exit();
 	});
 
+	it('announces label changes politely without adding them to the Save description', async () => {
+		const { controls, save, polite } = await open('Draft.docx', 'word', 'Word document (DOCX)', false);
+		const context = 'Word document (DOCX) · Draft.docx';
+		api.listVersions.mockResolvedValueOnce([{ id: 21, labels: ['Review'], branchId: null, size: 12, createdAt: '2024-06-15T10:00:00Z' }]);
+		await activate(controls.getByRole('button', { name: 'Add label' }));
+		const field = controls.getByRole('textbox', { name: 'Add label · Version 21' });
+		await fireEvent.input(field, { target: { value: 'Review' } });
+		expect(polite.textContent).toBe('');
+		await fireEvent.keyDown(field, { key: 'Enter' });
+		await vi.waitFor(() => expect(polite).toHaveTextContent('Label added.'));
+		expect(save).toHaveAccessibleDescription(context);
+		await activate(await controls.findByRole('button', { name: 'Remove label Review' }));
+		await vi.waitFor(() => expect(polite).toHaveTextContent('Label removed.'));
+		expect(save).toHaveAccessibleDescription(context);
+		expect(controls.queryByRole('alert')).toBeNull();
+	});
+
 	it('keeps focus on the same button while changing checkout mode, then closes to the file', async () => {
 		const { controls, trigger, polite } = await open('Mode.docx', 'word', 'Word document (DOCX)', false);
 		const mode = controls.getByRole('button', { name: 'Check out' });
@@ -272,6 +289,25 @@ describe('Office entry in Drive', () => {
 		expect(save).toHaveFocus();
 		expect(screen.queryByRole('alert')).toBeNull();
 		await exit();
+	});
+
+	it.each([
+		[401, 'Change note'],
+		[403, 'Save as a branch instead'],
+	] as const)('dismisses the active save prompt on a background history %s', async (status, name) => {
+		const history = Promise.withResolvers<never>();
+		api.history.mockReturnValueOnce(history.promise);
+		const { pick } = await open('Private.docx', 'word', 'Word document (DOCX)', true, status === 401);
+		if (status === 403) {
+			api.uploadFile.mockRejectedValueOnce(new DriveError({ status: 423, code: 'BZ149', detail: 'locked', extensions: {} }));
+		}
+		await pick();
+		expect(await screen.findByRole('dialog', { name })).toHaveFocus();
+		history.reject({ status });
+		await vi.waitFor(() => expect(screen.queryAllByRole('dialog')).toHaveLength(0));
+		expect(document.activeElement).toHaveAccessibleName('Close');
+		expect(document.activeElement).toHaveAccessibleDescription(screen.getByRole('alert').textContent!);
+		expect(api.createBranch).not.toHaveBeenCalled();
 	});
 
 	it('focuses the described error control when revoked access removes the trigger', async () => {

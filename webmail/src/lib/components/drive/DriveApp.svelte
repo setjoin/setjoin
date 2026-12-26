@@ -126,7 +126,7 @@
 	}
 
 	function handleSessionExpired() {
-		if (selectedFile) void focusAccessError();
+		void focusAccessError();
 		fileTrigger = null;
 		listingGen += 1;
 		fileVersionGen += 1;
@@ -510,6 +510,7 @@
 			if (status === 403 || status === 404) {
 				// Revoked folder / subtree: never leave stale revoked rows or write
 				// capabilities visible (#555, #903).
+				if (selectedFile) void focusAccessError();
 				listing = [];
 				currentFolderCapabilities = [];
 				selectedFile = null;
@@ -569,6 +570,7 @@
 						return;
 					}
 					if (capStatus === 403 || capStatus === 404) {
+						if (selectedFile) void focusAccessError();
 						listing = [];
 						currentFolderCapabilities = [];
 						selectedFile = null;
@@ -604,6 +606,7 @@
 				return;
 			}
 			if (status === 403 || status === 404) {
+				if (selectedFile) void focusAccessError();
 				listing = [];
 				currentFolderCapabilities = [];
 				selectedFile = null;
@@ -692,14 +695,18 @@
 		void loadListing();
 	}
 
-	// Revocation removes the triggering row. Wait until the drawer trap releases.
+	// Revocation removes the triggering row. Release nested save traps before
+	// focusing the alert, including a new-file note opened without a drawer.
 	async function focusAccessError() {
+		if (!selectedFile && !versionSave.showChangeNote && !versionSave.saveAsBranchPrompt) return;
+		versionSave.cancelChangeNote();
+		versionSave.dismissSaveAsBranch();
 		await tick();
 		if (!selectedFile) errorBanner?.querySelector('button')?.focus();
 	}
 
 	function clearFileAccess(error: unknown) {
-		if (selectedFile) void focusAccessError();
+		void focusAccessError();
 		fileVersionGen++;
 		listingGen++;
 		listingLoading = false;
@@ -1213,16 +1220,16 @@
 <div class="drive-app">
 	<h1 class="sr-only">{t('app.drive')}</h1>
 	<div class="sr-only" aria-live="polite" aria-atomic="true">{closedEntry}</div>
-	<div class="drive-app__banner">
-		{#if bannerError}
-			<div class="drive-app__error" bind:this={errorBanner}>
-				<Icon name="AlertTriangle" size={14} />
-				<span id={errorId} role="alert">{bannerError}</span>
-				<Button variant="ghost" size="sm" aria-describedby={errorId} onclick={() => (bannerError = '')}>{t('common.close')}</Button>
-			</div>
-		{/if}
+	{#if bannerError}
+		<div class="drive-app__error" bind:this={errorBanner}>
+			<Icon name="AlertTriangle" size={14} />
+			<span id={errorId} role="alert">{bannerError}</span>
+			<Button variant="ghost" size="sm" aria-describedby={errorId} onclick={() => (bannerError = '')}>{t('common.close')}</Button>
+		</div>
+	{/if}
+	<div class="drive-app__banner" role="status" aria-live="polite">
 		{#if bannerNotice}
-			<div class="drive-app__notice" role="status">
+			<div class="drive-app__notice">
 				<Icon name="Lock" size={14} />
 				<span>{bannerNotice}</span>
 				{#if trashedNoticeAction && !deletedView}
@@ -1687,9 +1694,6 @@
 			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 		}
-	}
-	.drive-app__banner:empty {
-		display: none;
 	}
 	.drive-app__error {
 		display: flex;
