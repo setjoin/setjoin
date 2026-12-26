@@ -14,6 +14,7 @@ pub mod forward_target_guard;
 pub mod header_mod_allowlist;
 pub mod header_size_cap_guard;
 pub mod header_stamp_guard;
+pub mod header_stamp_overwrite_guard;
 pub mod health;
 pub mod hygiene;
 pub mod input;

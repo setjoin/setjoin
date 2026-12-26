@@ -23,6 +23,7 @@ pub mod eas_ping_heartbeat_guard;
 pub mod eas_policy_ack_guard;
 pub mod eas_policykey_guard;
 pub mod eas_provision_nonce;
+pub mod eas_resolve_recipients_guard;
 pub mod eas_sync_folder_cap;
 pub mod eas_sync_window_guard;
 pub mod eas_task_sync_cap;

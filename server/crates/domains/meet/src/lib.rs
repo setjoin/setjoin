@@ -9,6 +9,7 @@ pub mod breakout_roster_cap;
 pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
 pub mod caption_stream_rate_guard;
+pub mod cohost_limit_acl_guard;
 pub mod cohost_quota_guard;
 pub mod dial_in_pstn_policy;
 pub mod hand_raise_queue;
