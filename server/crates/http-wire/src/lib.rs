@@ -29,6 +29,7 @@ pub mod mapi_freebusy;
 pub mod mapi_http;
 pub mod mapi_notification;
 pub mod mapi_nspi;
+pub mod mapi_oof_rule_props;
 pub mod mapi_rop;
 pub mod mapi_rop_bounds;
 pub mod mapi_rop_codec;
