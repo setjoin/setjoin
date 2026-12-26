@@ -196,6 +196,7 @@ fn external_defaults_flag_mapping_and_unknown_preservation() {
         );
     }
     let too_long = "x".repeat(4097);
+    let max_attr = "x".repeat(4096);
     let invalid = [
         r#"<p14:flip dir="u"/>"#,
         r#"<p14:pan dir="lu"/>"#,
@@ -213,7 +214,7 @@ fn external_defaults_flag_mapping_and_unknown_preservation() {
         r#"<p14:cube/>"#,
         r#"<p14:pan><p159:morph/></p14:pan>"#,
         r#"<p159:morph/>"#,
-        &format!(r#"<p15:prstTrans prst="{too_long}"/>"#),
+        &format!(r#"<p15:prstTrans prst="{max_attr}"/>"#),
     ];
     for child in invalid {
         let raw = format!("<p:transition>{child}</p:transition>");
@@ -233,9 +234,31 @@ fn external_defaults_flag_mapping_and_unknown_preservation() {
         assert!(transition(PAN).with_sound(sound).to_xml().is_err());
     }
     assert!(parse(&format!(
-        r#"<p:transition advTm="{too_long}"><p14:pan/></p:transition>"#
+        r#"<p:transition advTm="{max_attr}"><p14:pan/></p:transition>"#
     ))
     .is_unknown());
+
+    // Above the opaque-token boundary the package itself is read-only.
+    for raw in [
+        format!(
+            r#"<p:transition><p15:prstTrans xmlns:p15="{P15_NS}" prst="{too_long}"/></p:transition>"#
+        ),
+        format!(
+            r#"<p:transition advTm="{too_long}"><p14:pan xmlns:p14="{P14_NS}"/></p:transition>"#
+        ),
+    ] {
+        let mut fixture = Fixture::standard();
+        fixture.replace(PART, "</p:sld>", &format!("{raw}</p:sld>"));
+        let bytes = fixture.bytes();
+        let OpenOutcome::ReadOnly(ro) = open(bytes.clone()) else {
+            panic!("oversized spatial attribute")
+        };
+        assert_eq!(ro.original_bytes(), bytes);
+        assert!(ro
+            .reasons()
+            .iter()
+            .any(|r| r.code == ReadOnlyCode::LimitExceeded));
+    }
 
     let wrapped = transition(SpatialTransition::Preset {
         preset: PaperPreset::Wind,

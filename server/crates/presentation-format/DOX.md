@@ -19,8 +19,10 @@ timeline, the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
 compositing model (`src/transition_render.rs`), the D07 (#1142) pattern
-catalog and mask compositor, and the D08 (#1143) spatial transition
-catalog, preflight and CPU compositor are implemented and tested
+catalog and mask compositor, the D08 (#1143) spatial transition
+catalog, preflight and CPU compositor and the D09 (#1144)
+[complex transitions and gap inventory](#complex-transitions-and-gap-inventory-1144)
+are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -404,7 +406,7 @@ the pattern default. This is a library round-trip convention. OOXML has no
 separate renderer field. Preflight never substitutes a pattern for a spatial
 effect when 3D support is missing.
 
-For `uses_pattern_mask` frames from preview or `current_transition_frame()`,
+For D07 mask frames from preview or `current_transition_frame()`,
 call `TransitionFrameDescriptor::composite_pattern` with two audience-only
 `SlideSurface` buffers. It selects each opaque page pixel after source-over
 on that page's RGB background. Incoming descriptor opacity is the fallback
@@ -481,6 +483,58 @@ inventory, preset and direction mappings, frame-by-frame visual and timing
 parity, and hardware acceleration still require isolated PowerPoint LTSC
 2024 comparison. UI integration and rasterizing slide objects into host
 surfaces remain outside this library.
+
+### Complex transitions and gap inventory (#1144)
+
+`complex_transition_variant_catalog()` in `src/complex_transition.rs` exposes
+32 typed `TransitionEffect::Complex` variants for inspection, editing and
+playback through the existing slide transition API.
+
+The D07 and D09 catalogs share 26 choices with identical OOXML. `SlideTransition::new`
+and the reader use `TransitionEffect::Texture` or `TransitionEffect::Newsflash`
+for these choices. `TransitionEffect::as_complex()` recovers the D09 parameters
+from either representation. Shared frames support both `composite_pattern`
+and `complex_frame()` during playback. The six D09-only variants use the RGB
+sampler and `composite_pattern` returns false without writing.
+
+| XML | Options |
+| --- | --- |
+| `p14:ripple` | `dir` of `center`, `lu`, `ru`, `ld` or `rd` |
+| `p14:vortex` | `dir` of `l`, `r`, `u` or `d` |
+| `p14:shred` | `strip` or `rectangle` × `in` or `out` (default `strip` and `in`) |
+| `p14:glitter` | `diamond` or `hexagon` × `l`, `r`, `u` or `d` |
+| `p14:warp` | `in` or `out` (default `out`) |
+| `p14:honeycomb`, `p14:flash`, `p:newsflash`, `p:random` | No attributes |
+| `p15:prstTrans` | `prst` of `fracture`, `crush`, `fallOver`, `curtains` or `wind` |
+
+Direct elements and canonical compatibility wrappers preserve sound references,
+advance settings and explicit `p14:dur`. The choice must require the namespace
+of its effect and have a matching fade fallback. For fallOver and wind, enabled inversions or an
+explicit pair of numeric zero axes select D08, as for the three shared D07
+presets. Otherwise these two effects select D09. Unrecognized presets,
+invalid inversions, unknown effects in any namespace
+(including `p159:morph`) and mismatched wrappers remain verbatim D05 unknowns.
+`PresentationSnapshot::transition_inventory()` and the same method on
+`SlideshowDeck` return one borrowed `UnknownTransitionRecord` per opaque
+block, including hidden slides and duplicates. Each record identifies its
+slide, complete raw XML and namespace hints. Any gap blocks whole-group
+acceptance through `blocks_group_pass()`. An empty list gives no native parity
+verdict. Transition blocks exceeding 128 KiB, 256 elements, 32 attributes or
+64 in-scope namespaces per element, or 4096-byte attribute names, values or
+namespace URIs leave the package read-only with original bytes. The D07
+wheel and reverse wheel `spokes` tokens over 32 bytes remain opaque within
+the block limit, including tokens longer than 4096 bytes.
+
+`TransitionFrameDescriptor::complex_frame()` supplies the same seeded sampler
+for preview and playback between endpoints. `ComplexTransition::frame(t)`
+also supports direct seeking and exact endpoint copies. The caller supplies
+opaque row-major RGB slides and an equal output buffer to `render_rgb`
+in `src/complex_transition_render.rs`. Each side is capped at 4096 pixels.
+Fixed grids (up to 32 × 14 shred pieces or 12 × 8 × 2 fracture shards)
+and coordinate hashing require no per-particle storage. Cancel, jump and
+exit use the D05 timeline with no other retained pixels, timers or notes.
+Rendering is a deterministic approximation. Native PowerPoint LTSC 2024
+menu enumeration, preset spellings, imagery and timing remain unverified.
 
 ## Verification
 

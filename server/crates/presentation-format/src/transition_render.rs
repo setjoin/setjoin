@@ -102,6 +102,7 @@ impl SlideLayerFrame {
 /// family yield distinct, reproducible [`TransitionFrameDescriptor`] values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransitionPatternParam {
+    Complex(crate::ComplexTransition),
     Orientation(TransitionOrientation),
     Corner(OrdinalDirection),
     WheelSpokes(u8),
@@ -547,6 +548,16 @@ pub fn evaluate_transition_frame(
             let outgoing = SlideLayerFrame::stationary(t < 1.0, 1.0, 0);
             let incoming = SlideLayerFrame::stationary(t > 0.0, t, 1);
             (outgoing, incoming, 0.0)
+        }
+        TransitionEffect::Complex(effect) => {
+            uses_pattern_mask = t > 0.0 && t < 1.0;
+            pattern_param = uses_pattern_mask.then_some(TransitionPatternParam::Complex(*effect));
+            // The sampler selects a single opaque source at every pixel.
+            (
+                SlideLayerFrame::stationary(t < 1.0, 1.0, 0),
+                SlideLayerFrame::stationary(t > 0.0, 1.0, 1),
+                0.0,
+            )
         }
         TransitionEffect::Unknown { .. } => cross_fade_layers(t),
     };
