@@ -150,9 +150,9 @@
 				let distance = Infinity;
 				for (let i = index + step; controls[i]; i += step) {
 					const { top, left } = controls[i].getBoundingClientRect();
-					if (top === origin.top) continue;
+					if (Math.abs(top - origin.top) < 1) continue;
 					row ??= top;
-					if (top !== row) break;
+					if (Math.abs(top - row) >= 1) break;
 					if (Math.abs(left - origin.left) < distance) {
 						next = i;
 						distance = Math.abs(left - origin.left);
@@ -187,7 +187,7 @@
 		{#if url}
 			{#key url}
 				<img src={url} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"
-					onerror={(event) => { event.currentTarget.hidden = true; }} />
+					onerror={(event) => { if (event.currentTarget instanceof HTMLElement) event.currentTarget.hidden = true; }} />
 			{/key}
 		{/if}
 		<span class="badge">{item.kind === 'photo' ? copy.photoBadge : copy.scanBadge}</span>
