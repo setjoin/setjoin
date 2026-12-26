@@ -57,7 +57,7 @@ fn dns_name(name: &str) -> Result<DnsName<'_>, Error> {
     }) {
         return Err(Error::InvalidHostname);
     }
-    let last = name.rsplit('.').next().ok_or(Error::InvalidHostname)?;
+    let (_, last) = name.rsplit_once('.').ok_or(Error::InvalidHostname)?;
     if last
         .strip_prefix("0x")
         .or_else(|| last.strip_prefix("0X"))
@@ -272,6 +272,8 @@ mod tests {
             "",
             ".",
             ".test",
+            "localhost",
+            "host",
             "a..test",
             "mail.example.test.",
             " mail.test",

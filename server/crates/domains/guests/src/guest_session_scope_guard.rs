@@ -183,6 +183,8 @@ impl GuestSessionScopeGuard {
         {
             return Err(Denied);
         }
+        // Monotonically latch shortened deadlines so stale reads cannot widen them.
+        self.expires_at_secs = self.expires_at_secs.min(current.expires_at_secs);
         let grant = resolve_grant().ok_or(Denied)?;
         if !grant.granted || grant.scope != request {
             return Err(Denied);

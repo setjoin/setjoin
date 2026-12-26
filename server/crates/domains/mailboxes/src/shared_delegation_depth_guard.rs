@@ -139,16 +139,19 @@ pub fn evaluate<'a>(
         .domain_id()
         .filter(|id| *id > 0)
         .ok_or(Denial::Forbidden)?;
-    let authorize = || match authority {
-        Authority::Owner(owner) => owner_allowed(user.user(), owner.mailbox(), proposed, || {
-            owner.impersonator().is_none()
-                && owner.agent_grant_id().is_none()
-                && owner.require_owner().is_ok()
-        }),
+    let (principal_ok, check_reach) = match authority {
+        Authority::Owner(owner) => (
+            owner_allowed(user.user(), owner.mailbox(), proposed, || {
+                owner.impersonator().is_none()
+                    && owner.agent_grant_id().is_none()
+                    && owner.require_owner().is_ok()
+            }),
+            None,
+        ),
         Authority::Admin {
             principal,
             check_reach,
-        } => {
+        } => (
             admin_allowed(
                 tenant,
                 principal.enforced_domain_scope(),
@@ -156,9 +159,14 @@ pub fn evaluate<'a>(
                 principal.sod_enforced(),
                 principal.active_sod_classes().contains("security"),
                 |permission| principal.require_permission(permission).is_ok(),
-            ) && check_reach(user.user(), proposed.mailbox)
-        }
+            ),
+            Some(check_reach),
+        ),
     };
+    if !principal_ok || user.user() == proposed.delegate.actor_id {
+        return Err(Denial::Forbidden);
+    }
+    let authorize = || check_reach.is_none_or(|f| f(user.user(), proposed.mailbox));
     evaluate_for(
         (tenant, user.user()),
         authorize,
