@@ -144,6 +144,16 @@ export function emptyMailView(scope: string, appliedQuery: string, sharedFilter:
 
 type Rect = Readonly<{ x: number; y: number; width: number; height: number }>;
 
+function nonNegative(value: number): boolean {
+	return Number.isFinite(value) && value >= 0;
+}
+
+function validRect({ x, y, width, height }: Rect): boolean {
+	return nonNegative(x) && nonNegative(y) &&
+		Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0 &&
+		Number.isFinite(x + width) && Number.isFinite(y + height);
+}
+
 function separate(a: Rect, b: Rect): boolean {
 	return a.x + a.width <= b.x || b.x + b.width <= a.x ||
 		a.y + a.height <= b.y || b.y + b.height <= a.y;
@@ -151,10 +161,10 @@ function separate(a: Rect, b: Rect): boolean {
 
 /** Synthetic CSS-pixel measurements for Skip and the visible quick filters. */
 export function usableTouchTargets(width: number, skip: Rect, filters: readonly Rect[]): boolean {
+	if (!nonNegative(width) || filters.length === 0) return false;
 	const targets = [skip, ...filters];
-	return filters.length > 0 && targets.every((a, i) =>
-		[a.x, a.y, a.width, a.height].every(Number.isFinite) &&
-		a.x >= 0 && a.y >= 0 && a.width >= 44 && a.height >= 44 && a.x + a.width <= width &&
+	return targets.every((a, i) =>
+		validRect(a) && a.width >= 44 && a.height >= 44 && a.x + a.width <= width &&
 		targets.slice(i + 1).every(b => separate(a, b)));
 }
 
@@ -178,11 +188,12 @@ type Guidance = Readonly<{
 export function usableGuidance(sample: Guidance): boolean {
 	const controls = [sample.compose, sample.sortField, sample.direction, sample.view];
 	const { pointer, tourTarget: target } = sample;
-	return controls.every((control, i) => control.name.trim() && control.width > 0 && control.height > 0 &&
+	if (!validRect(target) || !nonNegative(pointer.x) || !nonNegative(pointer.y)) return false;
+	return controls.every((control, i) => control.name.trim() && validRect(control) &&
 		controls.slice(i + 1).every(other => separate(control, other))) &&
 		sample.arrowAttached && sample.currentFilterVisible && !!sample.searchLabel.trim() &&
 		!!sample.copyableOperator.trim() && [sample.lightContrast, sample.darkContrast].every(
-			ratio => ratio >= 4.5 && ratio <= 21) &&
+			ratio => Number.isFinite(ratio) && ratio >= 4.5 && ratio <= 21) &&
 		pointer.x >= target.x && pointer.x < target.x + target.width &&
 		pointer.y >= target.y && pointer.y < target.y + target.height;
 }
@@ -282,9 +293,10 @@ export function notificationClick(
 	origin: string, discovery: Discovery | null, receipt: MailReceipt | null,
 ) {
 	const id = click.messageId;
+	const focusId = id?.trim() ?? '';
 	const link = (value: string) => `/inbox?t=${encodeURIComponent(value)}`;
-	if (click.action !== 'archive' || !id?.trim()) {
-		return report(items, 'focus', null, link(click.threadId ?? id ?? ''));
+	if (click.action !== 'archive' || !id || !focusId) {
+		return report(items, 'focus', null, link(click.threadId ?? focusId));
 	}
 	if (inFlight.includes(id)) return report(items, 'in-flight');
 	const accountId = discovery?.primaryAccounts?.[MAIL];
@@ -294,6 +306,6 @@ export function notificationClick(
 		!accountId || !/^[1-9]\d{0,18}$/.test(accountId) ||
 		(accountId.length === 19 && accountId > '9223372036854775807') ||
 		!account || account.isPersonal !== true || account.isReadOnly !== false ||
-		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link(id));
-	return move(items, { accountId, messageId: id }, null, receipt, link(id));
+		!account.accountCapabilities?.[MAIL]) return report(items, 'session-failed', null, link(focusId));
+	return move(items, { accountId, messageId: id }, null, receipt, link(focusId));
 }
