@@ -56,6 +56,7 @@ mod regression;
 mod statistics;
 mod discrete;
 mod finance;
+mod bonds;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2661,6 +2662,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "PRICE" | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE" | "RECEIVED" | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => bonds::evaluate(name, args, ctx),
         "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
         | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
         | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {

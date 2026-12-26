@@ -1703,6 +1703,85 @@ Cache and formula snapshots must match exactly. Native Windows Excel
 LTSC 2024 parity, including multiple-root selection and error cases,
 remains pending in the authorized isolated environment.
 
+## X21 securities functions (#1095)
+
+`src/eval/bonds.rs` accepts scalar arguments through the existing evaluator.
+Numeric dates and date cells use the workbook's epoch. Dates, frequency and
+basis truncate toward zero. Negative serials, non-calendar dates (including
+1900 serial 60), out-of-range schedule dates, settlement on or after maturity,
+invalid domains and nonfinite results return `#NUM!`. Wrong arity and failed
+numeric coercion return `#VALUE!`. Existing formula errors propagate.
+
+`src/eval/bonds/calendar.rs` anchors `COUPPCD`, `COUPNCD`, `COUPNUM`,
+`COUPDAYBS`, `COUPDAYSNC` and `COUPDAYS` at maturity. Frequency 1, 2 or 4
+gives steps of 12, 6 or 3 months. A month-end anchor always selects month
+end. Other anchors clip the original day only in months that require it.
+The previous coupon includes settlement itself. The next coupon and the
+count of remaining payments exclude settlement.
+
+| Basis | Day count | Days per coupon period |
+| --- | --- | --- |
+| 0 (default) | US 30/360. Change a starting 31 or last day of February to 30. Change an ending 31 to 30 if the adjusted start is 30. Change the end to 30 when both dates end February. | 360 / frequency |
+| 1 | Actual/actual | Actual serial difference between adjacent coupons |
+| 2 | Actual/360 | 360 / frequency |
+| 3 | Actual/365 | 365 / frequency |
+| 4 | European 30/360. Cap both days at 30. | 360 / frequency |
+
+For bases 0 and 4 the day count is 30 times the month difference plus the
+adjusted day difference. Count each side of settlement directly using the
+selected basis. Month-end adjustments on bases 0 and 4 and actual days on
+bases 2 and 3 can make the sum differ from the nominal coupon length. A
+single payment with zero days remaining has zero duration and no unique
+yield (`#NUM!`).
+
+For annual fractions without a coupon schedule, basis 1 uses the calendar year's length
+within one year, 366 for a cross-year interval of at most a year containing
+February 29 (365 otherwise), and the mean length of all calendar years
+touched for longer terms. Other bases use 360 except basis 3, which uses 365.
+
+- `PRICE` and `YIELD` use clean prices per 100 face value, compound coupon
+  discounting and simple interest for a single remaining payment. `DURATION`
+  weights payment times in years by present value. `MDURATION` divides that
+  result by `1 + yield / frequency`.
+- `ODDFPRICE` and `ODDFYIELD` require issue before settlement and a first
+  coupon after settlement on the maturity schedule, strictly before maturity.
+  `ODDLPRICE` and `ODDLYIELD` anchor at the last interest date before
+  settlement and discount one final payment using simple interest. For
+  coupon amounts, accrued interest and odd-last payment time, basis 1 sums
+  each interval's actual days divided by its quasi-coupon length. Each full
+  period contributes one. Bases 0, 2, 3 and 4 divide the entire interval's
+  day count by the fixed coupon length. Odd-first discount time uses
+  `N_q + DSC/E`, the whole periods from the next scheduled coupon to first
+  interest plus days to the next coupon divided by the current period length.
+- `src/eval/bonds/valuation.rs` inverts all three price functions on
+  nonnegative yields. A zero-yield price bounds the target. At most 64
+  upper-bound probes starting at 1 and doubling bracket the root, followed
+  by at most 100 bisections. An exact price match ends the search. Otherwise
+  the best candidate must reprice within `1e-13 * target`. Unbracketed or
+  unconverged solves return `#NUM!`. Iterations and duration payments charge
+  the evaluator's work budget.
+- `PRICEDISC`, `YIELDDISC`, `DISC`, `INTRATE`, `RECEIVED` and `ACCRINTM`
+  use annual fractions. For distinct dates with zero 30/360 days,
+  `PRICEDISC` returns redemption and `RECEIVED` returns investment.
+  `YIELDDISC`, `DISC` and `INTRATE` return `#NUM!` because they divide by
+  the year fraction. `PRICEMAT` and `YIELDMAT` use the settlement-to-maturity
+  year denominator for all three intervals. `ACCRINT` anchors at first
+  interest and accrues from issue unless the method is false and settlement
+  follows first interest, in which case accrual starts at first interest.
+  Both accrued-interest functions default omitted par to 1,000.
+- `TBILLPRICE` and `TBILLYIELD` use actual days over 360, with maturity
+  through the first calendar anniversary. `TBILLEQ` annualizes on 365 days
+  through day 182. Longer terms use the positive semiannual equivalent root
+  on 365 days (366 for a 366-day bill).
+
+Run `cargo test -p setjoin-spreadsheet --test x21_bonds` from `server/`.
+The tests check repricing at the solver tolerance, other numeric examples
+within `1e-10 * max(1, abs(expected))`, and exact error and workbook
+snapshots. They compare clean and poisoned XLSX caches, A1 edits, incremental
+and full recalculation, and save/reopen for all 26 functions. **Native
+Windows Excel LTSC 2024 parity remains pending**, including month ends,
+odd coupons, day-count boundaries, errors and the cache handoff.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
