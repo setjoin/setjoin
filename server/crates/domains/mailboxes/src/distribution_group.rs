@@ -21,8 +21,9 @@ impl Address {
     }
 }
 
-/// Only a verified directory identity may match a sender rule. Leave it
-/// absent for an unresolved sender, even when the From header looks local.
+/// Only authenticated senders can gain posting or moderation privileges.
+/// A supplied identity still participates in reject rules. Leave it absent
+/// for an unresolved sender, even when the From header looks local.
 #[derive(Clone, Copy, Debug)]
 pub struct Sender<'a> {
     pub authenticated: bool,
@@ -50,7 +51,7 @@ pub struct DeliveryPolicy {
     pub accept_messages_only_from_senders_or_members: Vec<Member>,
     pub reject_messages_from_senders_or_members: Vec<Member>,
     pub moderation_enabled: bool,
-    /// Effective approvers, including any owner fallback resolved by the caller.
+    /// Approver mailboxes, including any owner fallback resolved by the caller.
     pub moderated_by: BTreeSet<Address>,
     pub bypass_moderation_from_senders_or_members: Vec<Member>,
 }
@@ -81,7 +82,7 @@ pub struct ExpansionLimits {
     pub max_depth: usize,
     /// Maximum distinct deliverable mailboxes across the entire message.
     pub max_members: usize,
-    /// Total member and rule entries visited, plus approvers copied into holds.
+    /// Total member and rule entries visited, plus approvers checked.
     pub max_visits: usize,
 }
 
@@ -187,6 +188,13 @@ impl<'a> Evaluator<'a> {
         Ok(())
     }
 
+    fn require_mailbox(&self, address: &Address) -> Result<(), ExpansionError> {
+        if self.groups.contains_key(address) {
+            return Err(ExpansionError::GroupAsMailbox(address.clone()));
+        }
+        Ok(())
+    }
+
     fn matches(&mut self, rules: &'a [Member]) -> Result<bool, ExpansionError> {
         let Some(identity) = self.sender.identity else {
             return Ok(false);
@@ -194,7 +202,10 @@ impl<'a> Evaluator<'a> {
         for rule in rules {
             self.charge(1)?;
             let matched = match rule {
-                Member::Mailbox(address) => address == identity,
+                Member::Mailbox(address) => {
+                    self.require_mailbox(address)?;
+                    address == identity
+                }
                 Member::Group(group) => self.walk(group, Mode::Membership)?.contains_sender,
             };
             if matched {
@@ -210,16 +221,16 @@ impl<'a> Evaluator<'a> {
         policy: &'a DeliveryPolicy,
     ) -> Result<bool, ExpansionError> {
         let allowed = &policy.accept_messages_only_from_senders_or_members;
-        let rejection =
-            if policy.require_sender_authentication_enabled && !self.sender.authenticated {
-                Some(Rejection::AuthenticationRequired)
-            } else if self.matches(&policy.reject_messages_from_senders_or_members)? {
-                Some(Rejection::SenderRejected)
-            } else if !allowed.is_empty() && !self.matches(allowed)? {
-                Some(Rejection::SenderNotAllowed)
-            } else {
-                None
-            };
+        let sender = self.sender;
+        let rejection = if policy.require_sender_authentication_enabled && !sender.authenticated {
+            Some(Rejection::AuthenticationRequired)
+        } else if self.matches(&policy.reject_messages_from_senders_or_members)? {
+            Some(Rejection::SenderRejected)
+        } else if !allowed.is_empty() && (!sender.authenticated || !self.matches(allowed)?) {
+            Some(Rejection::SenderNotAllowed)
+        } else {
+            None
+        };
         if let Some(reason) = rejection {
             self.plan.rejected.insert(address.clone(), reason);
             return Ok(false);
@@ -229,18 +240,19 @@ impl<'a> Evaluator<'a> {
             return Ok(true);
         }
         let moderators = &policy.moderated_by;
-        if self
-            .sender
-            .identity
-            .is_some_and(|id| moderators.contains(id))
-            || self.matches(&policy.bypass_moderation_from_senders_or_members)?
+        self.charge(moderators.len())?;
+        for moderator in moderators {
+            self.require_mailbox(moderator)?;
+        }
+        if sender.authenticated
+            && (sender.identity.is_some_and(|id| moderators.contains(id))
+                || self.matches(&policy.bypass_moderation_from_senders_or_members)?)
         {
             return Ok(true);
         }
         if moderators.is_empty() {
             return Err(ExpansionError::MissingModerators(address.clone()));
         }
-        self.charge(moderators.len())?;
         self.plan
             .pending_approval
             .insert(address.clone(), moderators.clone());
@@ -289,9 +301,7 @@ impl<'a> Evaluator<'a> {
                     self.charge(1)?;
                     // Returning a group to transport as a leaf would start a
                     // fresh expansion outside this walk's cycle and depth guards.
-                    if self.groups.contains_key(address) {
-                        return Err(ExpansionError::GroupAsMailbox(address.clone()));
-                    }
+                    self.require_mailbox(address)?;
                     if mode == Mode::Membership {
                         frame.summary.contains_sender |= self.sender.identity == Some(address);
                     } else if self.plan.recipients.insert(address.clone())
@@ -405,6 +415,101 @@ mod tests {
             .unwrap();
             assert_eq!(plan.recipients, BTreeSet::from([addr("recipient")]));
         }
+    }
+
+    fn run_unauthenticated(mut root: Group) -> DeliveryPlan {
+        root.policy.require_sender_authentication_enabled = false;
+        let directory = BTreeMap::from([
+            (addr("root"), root),
+            (addr("staff"), group(vec![mailbox("alice")])),
+        ]);
+        let sender = Sender {
+            authenticated: false,
+            identity: Some(&addr("alice")),
+        };
+        let limits = ExpansionLimits::default();
+        evaluate(&directory, &addr("root"), sender, limits).unwrap()
+    }
+
+    #[test]
+    fn unauthenticated_identity_cannot_satisfy_an_allowlist() {
+        for rule in [mailbox("alice"), nested("staff")] {
+            let mut root = group(vec![mailbox("recipient")]);
+            root.policy.accept_messages_only_from_senders_or_members = vec![rule];
+            let plan = run_unauthenticated(root);
+            assert_eq!(plan.rejected[&addr("root")], Rejection::SenderNotAllowed);
+            assert!(plan.recipients.is_empty() && plan.pending_approval.is_empty());
+        }
+    }
+
+    #[test]
+    fn unauthenticated_identity_still_matches_reject_rules() {
+        let mut root = group(vec![mailbox("recipient")]);
+        root.policy.reject_messages_from_senders_or_members = vec![nested("staff")];
+        let plan = run_unauthenticated(root);
+        assert_eq!(plan.rejected[&addr("root")], Rejection::SenderRejected);
+        assert!(plan.recipients.is_empty());
+    }
+
+    #[test]
+    fn unauthenticated_identity_cannot_act_as_a_moderator() {
+        let mut root = moderated();
+        root.policy.moderated_by.insert(addr("alice"));
+        let moderators = root.policy.moderated_by.clone();
+        let plan = run_unauthenticated(root);
+        assert_eq!(plan.pending_approval[&addr("root")], moderators);
+        assert!(plan.recipients.is_empty());
+    }
+
+    #[test]
+    fn unauthenticated_identity_cannot_bypass_moderation() {
+        for rule in [mailbox("alice"), nested("staff")] {
+            let mut root = moderated();
+            root.policy.bypass_moderation_from_senders_or_members = vec![rule];
+            let plan = run_unauthenticated(root);
+            assert_eq!(
+                plan.pending_approval[&addr("root")],
+                BTreeSet::from([addr("moderator")])
+            );
+            assert!(plan.recipients.is_empty());
+        }
+    }
+
+    #[test]
+    fn mislabeled_group_in_reject_rules_fails_closed() {
+        let mut root = group(vec![mailbox("recipient")]);
+        root.policy.reject_messages_from_senders_or_members = vec![mailbox("BLOCKED")];
+        let groups = [("root", root), ("blocked", group(vec![mailbox("alice")]))];
+        assert_eq!(
+            run(&groups, ExpansionLimits::default()),
+            Err(ExpansionError::GroupAsMailbox(addr("blocked")))
+        );
+    }
+
+    #[test]
+    fn group_cannot_be_a_moderator() {
+        let mut root = moderated();
+        root.policy.moderated_by.insert(addr("STAFF"));
+        let groups = [("root", root), ("staff", group(vec![mailbox("bob")]))];
+        assert_eq!(
+            run(&groups, ExpansionLimits::default()),
+            Err(ExpansionError::GroupAsMailbox(addr("staff")))
+        );
+    }
+
+    #[test]
+    fn moderator_validation_counts_against_the_visit_limit_even_on_bypass() {
+        let mut root = moderated();
+        root.policy.moderated_by.insert(addr("alice"));
+        let groups = [("root", root)];
+        let mut limits = ExpansionLimits {
+            max_visits: 2,
+            ..ExpansionLimits::default()
+        };
+        assert_eq!(run(&groups, limits), Err(ExpansionError::VisitLimit));
+        limits.max_visits = 3;
+        let plan = run(&groups, limits).unwrap();
+        assert_eq!(plan.recipients, BTreeSet::from([addr("recipient")]));
     }
 
     #[test]
