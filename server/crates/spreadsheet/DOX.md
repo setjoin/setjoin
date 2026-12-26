@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -373,15 +373,57 @@ Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
+`ISERROR`, `ISNA`, `ISBLANK` and `ERROR.TYPE`. Aggregate over ranges and single-cell
 references ignores empty, text and boolean items; `COUNT` also ignores error
 items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. The X series extends this core set. Unknown functions
+evaluate to `#NAME?`.
+
+### Offline OLAP and cube functions (X29, #1103)
+
+`src/eval/cube.rs` recognizes the following calls case-insensitively, including
+the optional `_xlfn.` prefix. Setjoin has no approved OLAP, Analysis Services
+or Power Pivot connection. The evaluator treats connection names and MDX as
+inert input. It never contacts a provider, runs a command or invents cube data.
+**X29 verifies fail-closed behavior only. It establishes no computed cube
+results or native Windows Excel LTSC 2024 parity.** Native comparison is pending.
+
+| Call | Arguments | Additional checks |
+| --- | --- | --- |
+| `CUBEMEMBER(connection, member_expression, [caption])` | 2–3 | Member or tuple |
+| `CUBEMEMBERPROPERTY(connection, member_expression, property)` | 3 | Nonblank property name |
+| `CUBEKPIMEMBER(connection, kpi_name, kpi_property, [caption])` | 3–4 | Nonblank KPI name and integer property 1–6 |
+| `CUBERANKEDMEMBER(connection, set_expression, rank, [caption])` | 3–4 | Integer rank ≥ 1 |
+| `CUBESET(connection, set_expression, [caption], [sort_order], [sort_by])` | 2–5 | Integer order 0–6 when supplied. Orders 1 and 2 require a nonblank sort key |
+| `CUBESETCOUNT(set)` | 1 | Requires a resolved set |
+| `CUBEVALUE(connection, [member_expression1], …)` | ≥ 1 | Checks every supplied member expression |
+
+Connections, names and sort keys require nonblank text. Member and set
+expressions accept nonblank text or a fully populated range of such text.
+Captions may be text or omitted. Numeric slots reject booleans and numeric
+strings. The evaluator checks input types without parsing or executing MDX.
+
+- Internal cycles take priority even on malformed calls. The graph reports
+  cycle cells and writes only the native `#VALUE!` to XLSX.
+- Wrong arity gives `#VALUE!`. At valid arity the first argument error
+  propagates before type checks, including errors in references and ranges.
+  Invalid types, missing required values and invalid numeric domains give
+  `#VALUE!` (`ERROR.TYPE` 3). No ordinary cell value represents a resolved
+  set, so `CUBESETCOUNT` rejects even a text caption. It propagates `#N/A`
+  from a well-formed `CUBESET`.
+- Valid connection-dependent calls give `#N/A` (`ERROR.TYPE` 7) because data is
+  unavailable. No retrieval is pending, so `#GETTING_DATA` would be misleading.
+  `ERROR.TYPE` accepts one scalar and maps `#NULL!`, `#DIV/0!`, `#VALUE!`,
+  `#REF!`, `#NAME?`, `#NUM!` and `#N/A` to 1–7 respectively. Other scalars
+  give `#N/A`. Wrong arity and nonscalar inputs give `#VALUE!`.
+
+`tests/x29_cube.rs` poisons numeric and string XLSX caches for all seven
+functions. It checks fresh evaluation, full and incremental replacement,
+dirty propagation after editing A1, saved error caches and reopen. Imported
+caches remain untrusted until recalculation under the usual C02 contract.
 
 ### Defined-name API
 
@@ -620,9 +662,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). The [X29 tests](tests/x29_cube.rs) exercise the offline cube contract.
+Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to

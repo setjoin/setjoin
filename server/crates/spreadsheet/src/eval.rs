@@ -13,6 +13,8 @@
 //! references are refused by the C01 scanner/reader and an unknown function
 //! evaluates to `#NAME?`.
 
+mod cube;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2331,7 +2333,7 @@ fn evaluate_call(
             }
             return evaluate_function(base_fn, filtered_args, ctx);
         }
-        "ISERROR" | "ISNA" => {
+        "ISERROR" | "ISNA" | "ERROR.TYPE" => {
             if args.len() != 1 {
                 return malformed_arity_error(args, sheet_index, ctx, depth);
             }
@@ -2353,6 +2355,18 @@ fn evaluate_call(
                 Value::Range(_) | Value::RangeRef { .. } | Value::Array { .. }
             ) {
                 return Value::error(ERR_VALUE);
+            }
+            if upper == "ERROR.TYPE" {
+                return match value.error_literal() {
+                    Some("#NULL!") => Value::Number(1.0),
+                    Some(ERR_DIV0) => Value::Number(2.0),
+                    Some(ERR_VALUE) => Value::Number(3.0),
+                    Some(ERR_REF) => Value::Number(4.0),
+                    Some(ERR_NAME) => Value::Number(5.0),
+                    Some(ERR_NUM) => Value::Number(6.0),
+                    Some(ERR_NA) => Value::Number(7.0),
+                    _ => Value::error(ERR_NA),
+                };
             }
             return match value.error_literal() {
                 Some(literal) => {
@@ -2433,6 +2447,9 @@ fn malformed_arity_error(
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
     match name {
+        name if name.starts_with("CUBE") || name.starts_with("_XLFN.CUBE") => {
+            cube::evaluate(name, args)
+        }
         "SUM" => {
             let mut total = 0.0;
             for arg in args {
@@ -3886,6 +3903,9 @@ mod tests {
             "IFERROR(IFNA(Loop),10)",
             "IFERROR(ISNA(Loop,1),10)",
             "IFERROR(ISBLANK(Loop,1),10)",
+            "IFERROR(CUBEVALUE(1/0,Loop),10)",
+            "IFERROR(CUBESETCOUNT(1,Loop),10)",
+            "IFERROR(ERROR.TYPE(CUBEMEMBER(Loop,\"x\")),10)",
         ] {
             assert_eq!(
                 evaluate_formula_text_test(formula, 0, &workbook, &definitions),
