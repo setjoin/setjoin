@@ -200,9 +200,11 @@ impl Guard {
         max_ttl_secs: i64,
         now: i64,
     ) -> Result<(Self, AuditDescriptor), Denial> {
-        Self::open(request, max_ttl_secs, now, |tenant| {
-            administrator(tenant, user, admin, MANAGE)
-        })
+        let requester = administrator(request.binding.tenant_id, user, admin, MANAGE)?;
+        if requester != request.requester {
+            return Err(Denial::Forbidden);
+        }
+        Self::open(request, max_ttl_secs, now, |_| Ok(requester))
     }
 
     fn open(
@@ -215,10 +217,6 @@ impl Guard {
         if binding.tenant_id <= 0 || binding.request_id <= 0 {
             return Err(Denial::Forbidden);
         }
-        let requester = authenticate(binding.tenant_id)?;
-        if requester != request.requester {
-            return Err(Denial::Forbidden);
-        }
         if !(1..=MAX_TTL_SECS).contains(&max_ttl_secs) {
             return Err(Denial::InvalidPolicy);
         }
@@ -229,6 +227,10 @@ impl Guard {
             .checked_add(max_ttl_secs)
             .filter(|_| now >= 0)
             .ok_or(Denial::InvalidTime)?;
+        let requester = authenticate(binding.tenant_id)?;
+        if requester != request.requester {
+            return Err(Denial::Forbidden);
+        }
         let guard = Self {
             binding,
             requester,
