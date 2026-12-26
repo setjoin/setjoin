@@ -16,6 +16,7 @@ pub mod dsn_generator;
 pub mod dsn_policy_gate;
 pub mod dsn_rate_guard;
 pub mod dsn_receipt_policy_guard;
+pub mod dsn_relay_cap_guard;
 pub mod ehlo_verb_allowlist_guard;
 mod envelope;
 pub mod envelope_sender_size_guard;
