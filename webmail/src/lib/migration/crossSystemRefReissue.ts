@@ -98,18 +98,17 @@ function resolveReferences(review: CrossSystemReview, problems: Set<Problem>) {
 		return null;
 	}
 
-	return Object.freeze(references.map((ref) => {
+	return references.map((ref) => {
 		const { channelId, messageId, oldUri, fileId, versionId } = ref;
 		const mapping = mappings.get(oldUri);
 		const reason = referenceProblem(ref, mapping);
 		if (reason) problems.add('broken-reference');
 		if (!mapping) problems.add('old-link-unknown');
-		return Object.freeze({
+		return {
 			channelId, messageId, fileId, versionId, oldUri: validUri(oldUri) ? oldUri : null, reason,
-			newUri: reason === null && mapping ? mapping.newUri : null,
 			disposition: mapping?.disposition ?? 'unknown',
-		});
-	}));
+		} as const;
+	});
 }
 
 function checkLinks(review: CrossSystemReview, problems: Set<Problem>): void {
@@ -146,13 +145,17 @@ function within(source: Access | null, observed: Access | null): boolean {
 
 function compareReaders(review: CrossSystemReview, problems: Set<Problem>) {
 	const people = new Map<string, ShareRecipient>();
+	const duplicates = new Set<string>();
 	function index<T extends ShareRecipient>(rows: readonly T[]) {
 		const entries = new Map<string, T>();
 		for (const row of rows) {
 			const { kind, id } = row;
 			if ((kind !== 'member' && kind !== 'external') || !validId(id)) problems.add('invalid-identity');
 			const key = `${kind}:${id}`;
-			if (entries.has(key)) problems.add('duplicate-identity');
+			if (entries.has(key)) {
+				duplicates.add(key);
+				continue;
+			}
 			entries.set(key, row);
 			people.set(key, { kind, id });
 		}
@@ -171,6 +174,7 @@ function compareReaders(review: CrossSystemReview, problems: Set<Problem>) {
 		const after = target.get(key)?.access ?? null;
 		const visible = client.get(key)?.access ?? null;
 		const issues: Problem[] = [];
+		if (duplicates.has(key)) issues.push('duplicate-identity');
 		if ([before, after, visible].some((access) =>
 			access !== 'denied' && access !== 'revoked' && !canRead(access)
 		)) issues.push('unverified-reader');
@@ -190,7 +194,7 @@ function compareReaders(review: CrossSystemReview, problems: Set<Problem>) {
 export function reconcileCrossSystemRefs(review: CrossSystemReview) {
 	const problems = new Set<Problem>();
 	if (review.syntheticReviewApproved !== true) problems.add('review-off');
-	const references = resolveReferences(review, problems);
+	const resolved = resolveReferences(review, problems);
 	checkLinks(review, problems);
 	const readers = compareReaders(review, problems);
 	const { target } = review;
@@ -202,5 +206,8 @@ export function reconcileCrossSystemRefs(review: CrossSystemReview) {
 				approved && canRead(access) ? [Object.freeze({ kind, id, access })] : []
 			)),
 		}) : null;
+	const references = Object.freeze(resolved.map((ref) =>
+		Object.freeze({ ...ref, newUri: reissue?.uri ?? null })
+	));
 	return Object.freeze({ references, readers, problems: Object.freeze([...problems]), reissue });
 }
