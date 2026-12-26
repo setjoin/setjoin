@@ -66,6 +66,7 @@ function reference({ id }: MailReference): MailReference {
 }
 
 function snapshot(page: CachedNote, accountId: number): CachedNote {
+	if (page === null || typeof page !== "object") throw new TypeError("Invalid offline note");
 	if (
 		("accountId" in page && page.accountId !== accountId) ||
 		("account_id" in page && page.account_id !== accountId)

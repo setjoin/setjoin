@@ -7,6 +7,17 @@ type Work = "flushOutbox" | "readMail";
 type Result = "complete" | "retry" | "revoked";
 const MAX_RETRIES = 3;
 
+function checkAccountId(accountId: string): void {
+	if (
+		typeof accountId !== "string" ||
+		!accountId ||
+		accountId.trim() !== accountId ||
+		accountId.includes("\0")
+	) {
+		throw new TypeError("Invalid account");
+	}
+}
+
 /** Main-process adapters must check ctx.fence immediately before each durable write. */
 export interface OfflineSyncDependencies {
 	/** Use the enrolled readNativeMail transport with ctx.signal and ctx.budget. */
@@ -18,6 +29,8 @@ export interface OfflineSyncDependencies {
 	flushOutbox(accountId: string, ctx: SyncStepContext): Promise<Result | "unconfirmed">;
 	/** One native transaction for this account's cache, checkpoints and outbox. */
 	purgeAccount(accountId: string): Promise<void>;
+	/** Background revocation failed. Admission stays closed until purge succeeds. */
+	onPurgeError?(accountId: string): void;
 	networkCost?(): Promise<Exclude<Network, "offline">>;
 	allowMeteredOutbox?: boolean;
 }
@@ -32,13 +45,25 @@ export class OfflineSyncCoordinator {
 	#purging: Promise<void> | null = null;
 	#engine: SyncCoordinator | null = null;
 	#drained = Promise.resolve();
+	#disposed = false;
 
 	constructor(deps: OfflineSyncDependencies) {
 		this.#deps = deps;
 	}
 
+	/** Stop this session permanently without initiating a purge. Drain any work already started. */
+	async dispose(): Promise<void> {
+		this.#disposed = true;
+		this.#observation++;
+		this.#account = null;
+		this.#engine?.dispose();
+		this.#engine = null;
+		await Promise.allSettled([this.#drained, this.#purging]);
+	}
+
 	/** An older OS query must never reopen a link after a newer offline event. */
 	async updateNetwork(online: boolean): Promise<void> {
+		if (this.#disposed) return;
 		const observation = ++this.#observation;
 		let network: Network = "offline";
 		if (online) {
@@ -55,7 +80,8 @@ export class OfflineSyncCoordinator {
 
 	/** A switch fences the old account synchronously. Only the latest target may start. */
 	switchAccount(accountId: string | null): Promise<void> {
-		if (accountId !== null && !accountId.trim()) throw new Error("Invalid account");
+		if (accountId !== null) checkAccountId(accountId);
+		if (this.#disposed) return Promise.resolve();
 		if (accountId === this.#account && !this.#pendingPurge) return Promise.resolve();
 		this.#pendingPurge ??= this.#account;
 		this.#account = accountId;
@@ -87,6 +113,7 @@ export class OfflineSyncCoordinator {
 
 	/** Revoke the current or incoming account. A late revoke must not evict its successor. */
 	purgeAccount(accountId: string): Promise<void> {
+		checkAccountId(accountId);
 		if (accountId === this.#account) return this.switchAccount(null);
 		if (accountId === this.#pendingPurge) return this.#purging ?? this.switchAccount(null);
 		return Promise.resolve();
@@ -136,7 +163,12 @@ export class OfflineSyncCoordinator {
 					const result = await this.#run(work, ctx);
 					// A confirmed revocation still applies if the link changed during the request.
 					if (result === "revoked") {
-						await this.purgeAccount(scope.id);
+						try {
+							await this.purgeAccount(scope.id);
+						} catch {
+							// Only report the affected account, never private adapter diagnostics.
+							await this.#deps.onPurgeError?.(scope.id);
+						}
 					} else if (result === "retry" && attempt < MAX_RETRIES && ctx.fence.isCommitAllowed()) {
 						canRetry = true;
 						throw new Error("Offline sync retry");
