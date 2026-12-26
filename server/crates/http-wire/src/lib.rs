@@ -16,6 +16,7 @@ pub mod ews_sync_hierarchy;
 #[cfg(feature = "wire")]
 pub mod input;
 pub mod mapi_http;
+pub mod mapi_nspi;
 pub mod mapi_rop;
 pub mod mapi_rop_codec;
 pub mod oab_binpatch;
