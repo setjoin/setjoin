@@ -12,8 +12,9 @@ use super::delta_checkpoint::Progress;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-/// Reserve a separate slot for MX even when the delta journal is full.
+/// Maximum number of delta batches, excluding the reserved MX slot.
 pub const MAX_BATCHES: usize = 65_536;
+const MAX_JOURNAL_ENTRIES: usize = MAX_BATCHES + 1;
 pub type Sha256Digest = [u8; 32];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -154,7 +155,7 @@ impl ResumeGuard {
         journal: &[CutoverCheckpoint],
         trusted_head: Sha256Digest,
     ) -> Result<Self, CheckpointError> {
-        if journal.len() > MAX_BATCHES + 1 {
+        if journal.len() > MAX_JOURNAL_ENTRIES {
             return Err(CheckpointError::JournalFull);
         }
         let mut guard = Self::new(scope)?;
@@ -543,6 +544,8 @@ mod tests {
             Ok(ResumeDecision::SkipDuplicate)
         );
         guard.record_committed(Event::MxCommit).unwrap();
+        assert_eq!(guard.journal().len(), MAX_JOURNAL_ENTRIES);
+        assert!(ResumeGuard::restore(SCOPE, guard.journal(), guard.head()).is_ok());
         let mut oversized = guard.journal().to_vec();
         oversized.push(*guard.journal().last().unwrap());
         assert_eq!(
