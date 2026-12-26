@@ -133,7 +133,7 @@ fn require_direct_user(
     impersonator: Option<ActorId>,
     agent_grant: Option<&str>,
 ) -> Result<(), Denial> {
-    if user != admin || guest || impersonator.is_some() || agent_grant.is_some() {
+    if user.1.0 == 0 || user != admin || guest || impersonator.is_some() || agent_grant.is_some() {
         return Err(Denial::Forbidden);
     }
     Ok(())
@@ -186,7 +186,10 @@ impl TenantGrant<'_> {
         session: (ActorId, Generation),
         allowed: impl Fn(&str) -> bool,
     ) -> Result<Scopes, Denial> {
-        if self.tenant_id != tenant || (self.actor, self.generation) != session {
+        if self.tenant_id != tenant
+            || self.generation.0 == 0
+            || (self.actor, self.generation) != session
+        {
             return Err(Denial::Forbidden);
         }
         let scopes = Scopes::parse(self.permissions)?;
@@ -352,9 +355,9 @@ impl ApiKeyRotationGuard {
         now: i64,
     ) -> Result<Receipt, Denial> {
         self.check_latch(key)?;
+        let ceiling = authorize(self.tenant_id)?;
         let (issue, rotation) = match change {
             Change::Revoke => {
-                authorize(self.tenant_id)?;
                 let record = self
                     .records
                     .iter_mut()
@@ -396,7 +399,7 @@ impl ApiKeyRotationGuard {
             }
         };
         let scopes = Scopes::parse(issue.scopes)?;
-        if !scopes.subset_of(authorize(self.tenant_id)?) {
+        if !scopes.subset_of(ceiling) {
             return Err(Denial::Forbidden);
         }
         let fingerprint = Fingerprint::new(issue.credential)?;

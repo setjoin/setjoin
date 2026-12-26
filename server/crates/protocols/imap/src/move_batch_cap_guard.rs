@@ -189,23 +189,21 @@ impl<'a> Guard<'a> {
     }
 
     fn require_direct_user(&self, actor: Actor, now: i64) -> Result<(), Error> {
+        if actor.binding != self.binding {
+            return Err(Error::AccessDenied);
+        }
         self.check_revocation()?;
         if actor.revoked {
             self.revoke(actor.binding)?;
             return Err(Error::Revoked);
         }
-        if actor.binding != self.binding {
+        if !actor.active || actor.guest || actor.impersonated || actor.agent {
             return Err(Error::AccessDenied);
         }
         if now < 0 {
             return Err(Error::InvalidTime);
         }
-        if !actor.active
-            || actor.guest
-            || actor.impersonated
-            || actor.agent
-            || now >= actor.expires_at
-        {
+        if now >= actor.expires_at {
             return Err(Error::AccessDenied);
         }
         Ok(())
@@ -289,12 +287,8 @@ impl Snapshot<'_> {
             || source.folder == target.folder
             || !source.rights.allows(Permission::Read)
             || !target.rights.allows(Permission::Insert)
-            || target.read_only
-            || source.locked
-            || target.locked
             || (moving
-                && (source.read_only
-                    || !source.rights.allows(Permission::SetDeleted)
+                && (!source.rights.allows(Permission::SetDeleted)
                     || !source.rights.allows(Permission::Expunge)))
         {
             return Err(Error::AccessDenied);
@@ -303,6 +297,13 @@ impl Snapshot<'_> {
         // a copy. Never infer a hold exemption from a tag or quota root.
         if moving && source.legal_hold {
             return Err(Error::LegalHold);
+        }
+        if target.read_only
+            || source.locked
+            || target.locked
+            || (moving && source.read_only)
+        {
+            return Err(Error::AccessDenied);
         }
         if target.used_bytes > target.limit_bytes {
             return Err(Error::OverQuota);

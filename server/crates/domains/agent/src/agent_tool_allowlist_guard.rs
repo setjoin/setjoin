@@ -155,6 +155,9 @@ impl<'a> AgentToolAllowlistGuard<'a> {
     }
 
     pub fn register(&mut self, policy: Policy<'a>) -> Result<(), Denial> {
+        if policy.binding.tenant_id != self.tenant_id {
+            return Err(Denial::Forbidden);
+        }
         if self.killed {
             return Err(Denial::Terminated);
         }
@@ -191,11 +194,14 @@ impl<'a> AgentToolAllowlistGuard<'a> {
     // The sole lookup needed to apply a fence. Use only trusted evidence,
     // never a tool argument or a target supplied by an agent.
     fn grant(&mut self, binding: Binding<'_>) -> Result<&mut Grant<'a>, Denial> {
-        if binding.tenant_id != self.tenant_id || binding.grant_id.len() != 36 {
+        if binding.tenant_id != self.tenant_id {
             return Err(Denial::Forbidden);
         }
         if self.killed {
             return Err(Denial::Terminated);
+        }
+        if binding.grant_id.len() != 36 {
+            return Err(Denial::Forbidden);
         }
         self.grants
             .get_mut(binding.grant_id)
