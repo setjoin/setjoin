@@ -1014,6 +1014,8 @@ const en: Record<string, string> = {
   "tasks.form.list": "List view",
   "tasks.form.start": "Start date",
   "tasks.form.due": "Due date",
+  "tasks.form.invalidDate": "Enter a valid date and time.",
+  "tasks.keyboard.verifyFailed": "Could not verify access to tasks. Try again when connected.",
   "tasks.form.reminder": "Reminder",
   "tasks.form.categories": "Categories",
   "tasks.form.category": "Category",

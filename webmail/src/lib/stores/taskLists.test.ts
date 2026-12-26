@@ -78,6 +78,13 @@ beforeEach(() => {
 });
 
 describe('view switching', () => {
+	it('only confirms the summary that published after unlock', async () => {
+		const stale = loadLists();
+		const current = loadLists();
+		await expect(stale).resolves.toBe(false);
+		await expect(current).resolves.toBe(true);
+	});
+
 	it('checks assigned rows before publishing and clears a confirmed read denial', async () => {
 		activeView.set({ kind: 'assigned' });
 		assignedTasks.set([assignedRow('42')]);
