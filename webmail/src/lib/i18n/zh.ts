@@ -1733,7 +1733,7 @@ const zh: Record<string, string> = {
   "shell.page.calendar_resources": "日历资源",
   "shell.page.meet_recordings": "会议录制",
   "shell.page.drive_conflicts": "云盘冲突",
-  "shell.page.admin_supervision_review": "监管审查",
+  "shell.page.admin_supervision_review": "监督审核",
   "shell.page.settings_oof_schedule": "外出自动回复计划",
   "shell.page.office_excel_validation": "数据验证",
   "shell.page.office_powerpoint_slides": "幻灯片浏览",
