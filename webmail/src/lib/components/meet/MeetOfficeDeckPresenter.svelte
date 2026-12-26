@@ -68,6 +68,7 @@
 	const cue = $derived.by(() => {
 		if (typeof recordingCue === 'string') return recordingCue;
 		if (!current || !cp || recordingCue.presentationId !== cp.presentationId) return 'unavailable';
+		if (!Number.isSafeInteger(recordingCue.checkpointSeq) || recordingCue.checkpointSeq < 0) return 'unavailable';
 		return recordingCue.checkpointSeq === cp.checkpointSeq ? 'synced' : 'pending';
 	});
 
@@ -83,18 +84,23 @@
 		positiveId(participantId) && participantId !== cp?.myParticipantId));
 	let choosingFor = $state<string | null>(null);
 	let pendingFor = $state<string | null>(null);
+	let failedFor = $state<string | null>(null);
 	const ready = $derived(current && epoch !== null && pendingFor !== epoch && presentation.pendingGrant === null);
 
 	$effect(() => {
 		if (!ready || choosingFor !== epoch) choosingFor = null;
+		if (failedFor !== epoch) failedFor = null;
 	});
 
 	async function run(action: () => Promise<void>) {
 		if (!ready || !epoch) return;
 		const started = epoch;
 		pendingFor = started;
+		failedFor = null;
 		try {
 			await action();
+		} catch {
+			if (pendingFor === started && epoch === started) failedFor = started;
 		} finally {
 			if (pendingFor === started) pendingFor = null;
 		}
@@ -137,6 +143,8 @@
 			<div class="notice">{t('meet.presentation.failureStaleGeneration')}</div>
 		{:else if authorized && presentation.handoffReason}
 			<div class="notice">{presentation.handoffReason}</div>
+		{:else if authorized && failedFor === epoch}
+			<div class="notice">{t('meet.presentation.failureGeneric')}</div>
 		{/if}
 	</div>
 	{#if live}
@@ -188,7 +196,7 @@
 			<div class="targets">
 				{#each targets as target (target.participantId)}
 					<Button variant="secondary" onclick={() => handoff(target.participantId)}>
-						{target.displayName || target.participantId}
+						{target.displayName.trim() || target.participantId}
 					</Button>
 				{:else}
 					<span>{t('meet.presentation.stage.handoffEmpty')}</span>

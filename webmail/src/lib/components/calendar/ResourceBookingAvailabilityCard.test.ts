@@ -138,6 +138,40 @@ describe('ResourceBookingAvailabilityCard', () => {
 		expect(screen.getByRole('radio', { name: /01:00.*01:30 GMT-5/ })).toBeEnabled();
 	});
 
+	it.each(['', '   ', 'Not/AZone', '+05:30', '-08', 'PST', 'CST'])('blocks selection for an invalid resource zone %j', async (timeZone) => {
+		const { onSelect, rerender } = setup([first], { timeZone });
+		const radio = screen.getByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(radio).toBeDisabled();
+		await fireEvent.click(radio);
+		expect(onSelect).not.toHaveBeenCalled();
+		await rerender({ resource });
+		expect(screen.getByRole('radio', { name: /09:00.*Available/ })).toBeEnabled();
+	});
+
+	it('requires an explicit ISO offset on each endpoint and converts signed offsets to the room zone', () => {
+		setup([
+			{ ...first, start: '2026-12-03T09:00:00' },
+			{ ...second, end: '2026-12-03T10:30:00' },
+			{ ...first, id: 'compact', start: '2026-12-03T09:00:00+0000' },
+			{ ...second, id: 'offsets', start: '2026-12-03T15:30:00+05:30', end: '2026-12-03T06:30:00-04:00' }
+		]);
+		const invalid = screen.getAllByRole('radio', { name: /Invalid time.*Unknown/ });
+		expect(invalid).toHaveLength(3);
+		for (const radio of invalid) expect(radio).toBeDisabled();
+		expect(screen.getByRole('radio', { name: /10:00.*10:30.*Available/ })).toBeEnabled();
+	});
+
+	it.each([NaN, Infinity, -1])('fails closed for a lead time or clock of %s', async (value) => {
+		const { rerender } = setup([first], { minimumLeadMinutes: value });
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+		expect(screen.queryByText(/Short notice/)).toBeNull();
+		await rerender({ resource, nowMs: value });
+		expect(screen.getByRole('radio', { name: /Unknown/ })).toBeDisabled();
+		expect(screen.queryByText(/Short notice/)).toBeNull();
+		await rerender({ resource: { ...resource, minimumLeadMinutes: 0 }, nowMs: 0 });
+		expect(screen.getByRole('radio', { name: /Available/ })).toBeEnabled();
+	});
+
 	it('never suggests malformed intervals or missing conflict evidence as free', async () => {
 		const { rerender } = setup([{ ...first, end: first.start }, { ...second, conflictPercentage: NaN }]);
 		for (const radio of screen.getAllByRole('radio')) expect(radio).toBeDisabled();

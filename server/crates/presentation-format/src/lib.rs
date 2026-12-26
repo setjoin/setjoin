@@ -100,6 +100,7 @@ pub mod master_theme;
 pub mod media;
 mod model;
 pub mod morph;
+pub mod notes_handout;
 pub mod objects;
 mod ooxml;
 pub mod review;

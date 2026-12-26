@@ -91,21 +91,57 @@ impl IncidentReport {
     }
 }
 
-/// Check the effective action and bound the entire input in Unicode scalar
-/// values. Padding counts toward the maximum but cannot satisfy the minimum.
+// Unicode General_Category=Cf (Format). char::is_control covers only Cc.
+fn is_format_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00ad}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061c}'
+            | '\u{06dd}'
+            | '\u{070f}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
+}
+
+fn valid_sit_id(id: &str) -> bool {
+    !id.is_empty() && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+/// Count Unicode scalar values. Whitespace anywhere in the justification
+/// counts toward the maximum only.
 pub fn validate_override(action: Action, justification: &str) -> Result<(), OverrideError> {
     if action != Action::OverrideWithJustification {
         return Err(OverrideError::NotAllowed);
     }
+    let mut required = MIN_JUSTIFICATION_CHARS;
     for (index, ch) in justification.chars().enumerate() {
         if index >= MAX_JUSTIFICATION_CHARS {
             return Err(OverrideError::TooLong);
         }
-        if ch.is_control() {
+        if ch.is_control() || is_format_control(ch) {
             return Err(OverrideError::ControlCharacter);
         }
+        if !ch.is_whitespace() {
+            required = required.saturating_sub(1);
+        }
     }
-    if justification.trim().chars().count() < MIN_JUSTIFICATION_CHARS {
+    if required > 0 {
         return Err(OverrideError::TooShort);
     }
     Ok(())
@@ -123,14 +159,14 @@ pub fn evaluate(
 ) -> Result<Option<IncidentReport>, EvaluationError> {
     if matches
         .iter()
-        .any(|m| m.sit_id.trim().is_empty() || m.confidence > 100)
+        .any(|m| !valid_sit_id(m.sit_id) || m.confidence > 100)
     {
         return Err(EvaluationError::InvalidMatch);
     }
 
     let mut matched_rules = Vec::new();
     for (rule_index, rule) in rules.iter().enumerate() {
-        if rule.sit_id.trim().is_empty() || rule.min_confidence > 100 || rule.min_count == 0 {
+        if !valid_sit_id(rule.sit_id) || rule.min_confidence > 100 || rule.min_count == 0 {
             return Err(EvaluationError::InvalidRule);
         }
         let mut count = 0_u64;
@@ -327,6 +363,9 @@ mod tests {
         let validate = |text: &str| validate_override(OverrideWithJustification, text);
         assert_eq!(validate("            "), Err(OverrideError::TooShort));
         assert_eq!(validate(" 123456789 "), Err(OverrideError::TooShort));
+        assert_eq!(validate("1        2"), Err(OverrideError::TooShort));
+        assert_eq!(validate("12345\u{2003}6789"), Err(OverrideError::TooShort));
+        assert_eq!(validate("12345 67890"), Ok(()));
         assert_eq!(validate(&"文".repeat(10)), Ok(()));
         let max = "文".repeat(500);
         assert_eq!(validate(&max), Ok(()));
@@ -335,7 +374,22 @@ mod tests {
 
     #[test]
     fn rejects_controls_even_at_trimmed_edges() {
-        for control in ['\0', '\n', '\r', '\t', '\u{7f}', '\u{85}'] {
+        for control in [
+            '\0',
+            '\n',
+            '\r',
+            '\t',
+            '\u{7f}',
+            '\u{85}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{202e}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{e007f}',
+        ] {
             for text in [
                 format!("{control}valid reason"),
                 format!("valid{control}reason"),
@@ -346,6 +400,25 @@ mod tests {
                     Err(OverrideError::ControlCharacter)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_padded_or_control_bearing_sit_ids_on_both_inputs() {
+        for sit_id in [
+            " payment-card",
+            "payment-card\u{a0}",
+            "pay\0ment",
+            "pay\u{85}ment",
+        ] {
+            assert_eq!(
+                evaluate(&[DlpRule { sit_id, ..RULE }], &[HIT], None),
+                Err(EvaluationError::InvalidRule)
+            );
+            assert_eq!(
+                evaluate(&[RULE], &[SitMatch { sit_id, ..HIT }], None),
+                Err(EvaluationError::InvalidMatch)
+            );
         }
     }
 

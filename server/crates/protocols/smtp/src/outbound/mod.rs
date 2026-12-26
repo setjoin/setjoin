@@ -27,6 +27,7 @@ pub mod arc_chain_validator;
 pub mod connector_policy;
 pub mod dane;
 pub mod exchange_pipeline;
+pub mod mta_sts_policy;
 mod mtasts;
 pub use mtasts::PolicyFetch;
 mod network;

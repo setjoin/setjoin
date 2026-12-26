@@ -4,6 +4,15 @@
 //! the cell's effective value. Higher-priority rules win per style facet, and a
 //! matching rule with `stop_if_true = true` halts evaluation of lower-priority
 //! rules while recording `stopped_at_rule` for inspection.
+//!
+//! [`Evaluator`] combines stored cell and formula rules with in-memory
+//! [`RangeRule`]s. Reuse it across a sheet to share the recalculated snapshot
+//! and range statistics. Extra rules are never written to the XLSX package.
+
+#![forbid(unsafe_code)]
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use roxmltree::Node;
 
@@ -12,6 +21,7 @@ use crate::error::{Error, Result};
 use crate::eval;
 use crate::format::{CellFormat, Rgb};
 use crate::model::Workbook;
+use crate::sum::CompensatedSum;
 use crate::validation::{
     apply_grid_edit_to_sqref, format_sqref, parse_sqref, parse_xml_bool, shift_for_rule_anchor,
     shift_rule_formula_for_cell, translate_rule_formula_for_grid_edit, MAX_SQREF_RANGES_PER_RULE,
@@ -21,7 +31,10 @@ use crate::value::{is_xml_safe_text, CellValue};
 use crate::xml::{attr_value, escape_attr, escape_text, leaf_text, MAIN_NS};
 
 /// Maximum conditional formatting rules per worksheet.
-pub(crate) const MAX_CF_RULES_PER_SHEET: usize = 2_048;
+pub const MAX_CF_RULES_PER_SHEET: usize = 2_048;
+
+/// Total cells in distinct rectangles supplied to an evaluator, including blanks.
+pub const MAX_RANGE_CELLS: usize = 1_000_000;
 
 /// Comparison operator for `cellIs` conditional formatting rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +112,23 @@ pub struct CfStyle {
 }
 
 impl CfStyle {
+    fn validate(&self) -> Result<()> {
+        if let Some(code) = &self.number_format {
+            if code.len() > crate::styles::MAX_FORMAT_CODE_BYTES {
+                return Err(Error::LimitExceeded(format!(
+                    "conditional format number_format exceeds {} bytes",
+                    crate::styles::MAX_FORMAT_CODE_BYTES
+                )));
+            }
+            if !is_xml_safe_text(code) {
+                return Err(Error::Unsupported(
+                    "conditional format number_format contains XML-unsafe text".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Overlay unset facets from a lower-priority rule (existing facets win).
     fn merge_lower_priority(&mut self, lower: &CfStyle) {
         if self.bold.is_none() {
@@ -240,20 +270,7 @@ impl ConditionalFormatRule {
                 }
             }
         }
-        if let Some(code) = &self.style.number_format {
-            if !is_xml_safe_text(code) {
-                return Err(Error::Unsupported(
-                    "conditional format number_format contains XML-unsafe text".to_owned(),
-                ));
-            }
-            if code.len() > crate::styles::MAX_FORMAT_CODE_BYTES {
-                return Err(Error::LimitExceeded(format!(
-                    "conditional format number_format exceeds {} bytes",
-                    crate::styles::MAX_FORMAT_CODE_BYTES
-                )));
-            }
-        }
-        Ok(())
+        self.style.validate()
     }
 }
 
@@ -273,10 +290,199 @@ pub struct EffectiveFormat {
     pub base_format: Option<CellFormat>,
     /// Effective merged conditional-formatting facets (highest priority wins).
     pub resolved_style: CfStyle,
+    /// Highest-priority matching bar, independent of fill colour.
+    pub data_bar: Option<DataBar>,
+    /// Zero-based icon from the highest-priority matching set, lowest first.
+    pub icon_index: Option<usize>,
     /// Matched rules in deterministic execution order.
     pub matched_rules: Vec<AppliedCfRule>,
     /// Rule id that halted further evaluation via `stop_if_true`.
     pub stopped_at_rule: Option<u32>,
+}
+
+/// Number of observations to select. Percentages round up to a whole cell.
+/// Both modes include all ties at the cutoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rank {
+    Count(usize),
+    Percent(u8),
+}
+
+/// Numeric rules evaluated against one inclusive worksheet rectangle.
+/// Omitted bounds use the finite minimum and maximum in that rectangle.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RangeRuleKind {
+    TopN(Rank),
+    BottomN(Rank),
+    AboveAverage,
+    BelowAverage,
+    /// Optional third colour at the arithmetic midpoint.
+    ColorScale {
+        low: Rgb,
+        middle: Option<Rgb>,
+        high: Rgb,
+        bounds: Option<(f64, f64)>,
+    },
+    DataBar {
+        color: Rgb,
+        bounds: Option<(f64, f64)>,
+    },
+    /// Two to four strictly increasing numeric cutoffs for three to five
+    /// icons. A value equal to a cutoff receives the higher icon.
+    IconSet {
+        thresholds: Vec<f64>,
+    },
+}
+
+/// An additional rule for [`Evaluator`]. A colour scale supplies its own fill.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RangeRule {
+    pub range: (CellAddr, CellAddr),
+    pub priority: u32,
+    pub stop_if_true: bool,
+    pub kind: RangeRuleKind,
+    pub style: CfStyle,
+}
+
+/// A bar's length as a fraction of the available width.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DataBar {
+    pub color: Rgb,
+    pub ratio: f64,
+}
+
+impl RangeRule {
+    fn validate(&self) -> Result<()> {
+        self.style.validate()?;
+        match &self.kind {
+            RangeRuleKind::TopN(Rank::Count(0) | Rank::Percent(0 | 101..))
+            | RangeRuleKind::BottomN(Rank::Count(0) | Rank::Percent(0 | 101..)) => {
+                Err(Error::Invalid("invalid conditional format rank".into()))
+            }
+            RangeRuleKind::ColorScale {
+                bounds: Some((lo, hi)),
+                ..
+            }
+            | RangeRuleKind::DataBar {
+                bounds: Some((lo, hi)),
+                ..
+            } if !lo.is_finite() || !hi.is_finite() || lo >= hi => {
+                Err(Error::Invalid("invalid conditional format bounds".into()))
+            }
+            RangeRuleKind::IconSet { thresholds }
+                if !(2..=4).contains(&thresholds.len())
+                    || !thresholds.iter().all(|n| n.is_finite())
+                    || !thresholds.is_sorted_by(|a, b| a < b) =>
+            {
+                Err(Error::Invalid("invalid icon thresholds".into()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn numeric(value: &CellValue) -> Option<f64> {
+    let n = match value {
+        CellValue::Number(n) => *n,
+        CellValue::Date(date) => date.serial(),
+        _ => return None,
+    };
+    n.is_finite().then_some(n)
+}
+
+/// Clamp to the endpoints before subtracting. Halving avoids overflow when
+/// finite endpoints of opposite signs span more than f64::MAX.
+fn normalized_ratio(value: f64, (low, high): (f64, f64)) -> f64 {
+    if !value.is_finite() || !low.is_finite() || !high.is_finite() || low >= high || value <= low {
+        return 0.0;
+    }
+    if value >= high {
+        return 1.0;
+    }
+    let width = high - low;
+    let ratio = if width.is_finite() {
+        (value - low) / width
+    } else {
+        (value * 0.5 - low * 0.5) / (high * 0.5 - low * 0.5)
+    };
+    ratio.clamp(0.0, 1.0)
+}
+
+fn gradient(low: Rgb, middle: Option<Rgb>, high: Rgb, ratio: f64) -> Rgb {
+    let (from, to, t) = match middle {
+        Some(mid) if ratio <= 0.5 => (low, mid, ratio * 2.0),
+        Some(mid) => (mid, high, (ratio - 0.5) * 2.0),
+        None => (low, high, ratio),
+    };
+    let channel = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * t).round() as u8;
+    let Rgb([r, g, b]) = from;
+    let Rgb([red, green, blue]) = to;
+    Rgb::new(channel(r, red), channel(g, green), channel(b, blue))
+}
+
+struct RangeStats {
+    sorted: Vec<f64>,
+    bounds: (f64, f64),
+    mean: f64,
+}
+
+impl RangeStats {
+    // Only called for a finite candidate inside this rectangle, so the
+    // population always contains at least the candidate.
+    fn read(wb: &Workbook, sheet: usize, (start, end): (CellAddr, CellAddr)) -> Result<Self> {
+        let mut sorted = Vec::new();
+        let mut sum = CompensatedSum::default();
+        for row in start.row()..=end.row() {
+            for col in start.column()..=end.column() {
+                if let Some(n) = wb
+                    .effective_value(sheet, CellAddr::new(row, col)?)
+                    .and_then(numeric)
+                {
+                    sorted.push(n);
+                    sum.add(n);
+                }
+            }
+        }
+        sorted.sort_unstable_by(f64::total_cmp);
+        let (Some(&low), Some(&high)) = (sorted.first(), sorted.last()) else {
+            return Err(Error::Invalid(
+                "empty numeric conditional format range".into(),
+            ));
+        };
+        let count = sorted.len() as f64;
+        let mean = if low == high {
+            low
+        } else if sum.total().is_finite() {
+            sum.total() / count
+        } else {
+            // An overflowing sum can still have a finite average.
+            let scale = low.abs().max(high.abs());
+            let mut scaled = CompensatedSum::default();
+            for n in &sorted {
+                scaled.add(n / scale);
+            }
+            (scaled.total() / count).clamp(-1.0, 1.0) * scale
+        };
+        Ok(Self {
+            sorted,
+            bounds: (low, high),
+            mean,
+        })
+    }
+
+    fn cutoff(&self, rank: Rank, top: bool) -> Option<f64> {
+        let len = self.sorted.len();
+        let count = match rank {
+            Rank::Count(n) => n.min(len),
+            Rank::Percent(p) => len.checked_mul(usize::from(p))?.div_ceil(100),
+        };
+        let index = if top {
+            len.checked_sub(count)?
+        } else {
+            count.checked_sub(1)?
+        };
+        self.sorted.get(index).copied()
+    }
 }
 
 fn value_as_text(value: &CellValue) -> String {
@@ -300,11 +506,8 @@ fn eval_cf_number(
     if let Ok(n) = trimmed.parse::<f64>() {
         return n.is_finite().then_some(n);
     }
-    match eval::evaluate_formula_text(workbook, sheet_index, Some(addr), trimmed) {
-        Ok(CellValue::Number(n)) => n.is_finite().then_some(n),
-        Ok(CellValue::Date(d)) => Some(d.serial()),
-        _ => None,
-    }
+    let value = eval::evaluate_formula_text(workbook, sheet_index, Some(addr), trimmed).ok()?;
+    numeric(&value)
 }
 
 fn cell_matches_rule(
@@ -316,10 +519,12 @@ fn cell_matches_rule(
 ) -> Result<bool> {
     match &rule.kind {
         CfRuleKind::CellIs { operator, formulas } => {
-            let candidate = match value {
-                CellValue::Number(n) if n.is_finite() => *n,
-                CellValue::Date(d) => d.serial(),
-                _ => {
+            let candidate = match numeric(value) {
+                Some(n) => n,
+                None if matches!(value, CellValue::Number(_) | CellValue::Date(_)) => {
+                    return Ok(false)
+                }
+                None => {
                     // Fallback to case-insensitive text equality for Equal/NotEqual,
                     // evaluating formula operands (shifted to candidate cell) first.
                     let first = match formulas.first() {
@@ -386,9 +591,7 @@ fn cell_matches_rule(
             let result = eval::evaluate_formula_text(workbook, sheet_index, Some(addr), &shifted)?;
             Ok(match result {
                 CellValue::Boolean(b) => b,
-                CellValue::Number(n) => n != 0.0,
-                CellValue::Date(d) => d.serial() != 0.0,
-                _ => false,
+                _ => numeric(&result).is_some_and(|n| n != 0.0),
             })
         }
         CfRuleKind::ContainsText { text } => Ok(value_as_text(value)
@@ -406,49 +609,225 @@ fn cell_matches_rule(
     }
 }
 
-/// Evaluate all conditional formatting rules covering `(sheet_index, addr)`
-/// in ascending `(priority, id)` order, respecting `stop_if_true`.
+enum RuleRef<'a> {
+    Stored(&'a ConditionalFormatRule),
+    Range(&'a RangeRule),
+}
+
+/// Evaluates worksheet rules and additional range rules together. Numeric
+/// populations include date serials and fresh formula results, skipping blanks,
+/// text, booleans, errors and non-finite numbers. Uniform ranges use the
+/// low colour and zero bar length when bounds are automatic.
+///
+/// ```
+/// use setjoin_spreadsheet::{CellAddr, CellValue, Rgb, Workbook};
+/// use setjoin_spreadsheet::conditional_format::{Evaluator, RangeRule, RangeRuleKind};
+///
+/// let mut book = Workbook::new();
+/// let start = CellAddr::from_a1("A1")?;
+/// let end = CellAddr::from_a1("A2")?;
+/// book.set_cell_value(0, start, CellValue::Number(5.0))?;
+/// book.set_cell_value(0, end, CellValue::Number(10.0))?;
+/// let rules = [RangeRule {
+///     range: (start, end),
+///     priority: 1,
+///     stop_if_true: false,
+///     kind: RangeRuleKind::DataBar { color: Rgb::new(0, 100, 200), bounds: None },
+///     style: Default::default(),
+/// }];
+/// let mut evaluator = Evaluator::new(&book, 0, &rules)?;
+/// assert_eq!(evaluator.evaluate(end)?.data_bar.map(|bar| bar.ratio), Some(1.0));
+/// # Ok::<(), setjoin_spreadsheet::Error>(())
+/// ```
+pub struct Evaluator<'a> {
+    workbook: Cow<'a, Workbook>,
+    sheet: usize,
+    rules: Vec<(u32, u32, RuleRef<'a>)>,
+    ranges: BTreeMap<(CellAddr, CellAddr), Option<RangeStats>>,
+}
+
+impl<'a> Evaluator<'a> {
+    /// Validate the combined budget before recalculation. Additional rules
+    /// receive consecutive ids after the highest stored id, in input order.
+    pub fn new(workbook: &'a Workbook, sheet: usize, extra: &'a [RangeRule]) -> Result<Self> {
+        if workbook.sheet(sheet).is_none() {
+            return Err(Error::Conflict(format!("unknown sheet index {sheet}")));
+        }
+        let stored = workbook.conditional_formats(sheet);
+        if stored.len().saturating_add(extra.len()) > MAX_CF_RULES_PER_SHEET {
+            return Err(Error::LimitExceeded(
+                "too many conditional formatting rules".into(),
+            ));
+        }
+        let mut rules = Vec::new();
+        let mut id = 0u32;
+        for rule in stored {
+            id = id.max(rule.id);
+            rules.push((rule.priority, rule.id, RuleRef::Stored(rule)));
+        }
+        let mut ranges = BTreeMap::new();
+        let mut remaining = MAX_RANGE_CELLS;
+        for rule in extra {
+            rule.validate()?;
+            if let std::collections::btree_map::Entry::Vacant(entry) = ranges.entry(rule.range) {
+                let (start, end) = rule.range;
+                let span = |first: u32, last: u32| {
+                    last.checked_sub(first)
+                        .and_then(|n| n.checked_add(1))
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or_else(|| Error::Invalid("reversed conditional format range".into()))
+                };
+                let rows = span(start.row(), end.row())?;
+                let cols = span(start.column(), end.column())?;
+                remaining = rows
+                    .checked_mul(cols)
+                    .and_then(|cells| remaining.checked_sub(cells))
+                    .ok_or_else(|| Error::LimitExceeded("conditional format range cells".into()))?;
+                entry.insert(None);
+            }
+            id = id
+                .checked_add(1)
+                .ok_or_else(|| Error::LimitExceeded("conditional format rule id".into()))?;
+            rules.push((rule.priority, id, RuleRef::Range(rule)));
+        }
+        rules.sort_unstable_by_key(|(priority, id, _)| (*priority, *id));
+        Ok(Self {
+            workbook: eval::fresh_eval_workbook(workbook)?,
+            sheet,
+            rules,
+            ranges,
+        })
+    }
+
+    /// Resolve a single address. Ranges are scanned only when a rule that
+    /// needs their statistics is reached, and at most once per evaluator.
+    pub fn evaluate(&mut self, addr: CellAddr) -> Result<EffectiveFormat> {
+        let wb = self.workbook.as_ref();
+        let mut effective = EffectiveFormat {
+            base_format: wb.cell_format(self.sheet, addr),
+            ..EffectiveFormat::default()
+        };
+        let value = wb
+            .effective_value(self.sheet, addr)
+            .unwrap_or(&CellValue::Empty);
+        for &(priority, rule_id, ref source) in &self.rules {
+            let (style, stop_if_true) = match source {
+                RuleRef::Stored(rule) => {
+                    if !rule.covers(addr) || !cell_matches_rule(wb, self.sheet, addr, value, rule)?
+                    {
+                        continue;
+                    }
+                    (rule.style.clone(), rule.stop_if_true)
+                }
+                RuleRef::Range(rule) => {
+                    let (start, end) = rule.range;
+                    if !(start.row()..=end.row()).contains(&addr.row())
+                        || !(start.column()..=end.column()).contains(&addr.column())
+                    {
+                        continue;
+                    }
+                    let Some(n) = numeric(value) else { continue };
+                    let sheet = self.sheet;
+                    let slot = self.ranges.entry(rule.range).or_default();
+                    let stats = move || -> Result<&RangeStats> {
+                        let cache = slot;
+                        Ok(match cache {
+                            Some(cached) => cached,
+                            None => cache.insert(RangeStats::read(wb, sheet, rule.range)?),
+                        })
+                    };
+                    let Some(style) = rule.apply(n, stats, &mut effective)? else {
+                        continue;
+                    };
+                    (style, rule.stop_if_true)
+                }
+            };
+            effective.resolved_style.merge_lower_priority(&style);
+            effective.matched_rules.push(AppliedCfRule {
+                rule_id,
+                priority,
+                stop_if_true,
+                style,
+            });
+            if stop_if_true {
+                effective.stopped_at_rule = Some(rule_id);
+                break;
+            }
+        }
+        Ok(effective)
+    }
+}
+
+impl RangeRule {
+    fn apply<'a>(
+        &self,
+        n: f64,
+        stats: impl FnOnce() -> Result<&'a RangeStats>,
+        effective: &mut EffectiveFormat,
+    ) -> Result<Option<CfStyle>> {
+        let mut fill = None;
+        let matched = match &self.kind {
+            RangeRuleKind::TopN(rank) => stats()?.cutoff(*rank, true).is_some_and(|cut| n >= cut),
+            RangeRuleKind::BottomN(rank) => {
+                stats()?.cutoff(*rank, false).is_some_and(|cut| n <= cut)
+            }
+            RangeRuleKind::AboveAverage => n > stats()?.mean,
+            RangeRuleKind::BelowAverage => n < stats()?.mean,
+            RangeRuleKind::ColorScale {
+                low,
+                middle,
+                high,
+                bounds,
+            } => {
+                let limits = match bounds {
+                    Some(b) => *b,
+                    None => stats()?.bounds,
+                };
+                fill = Some(gradient(*low, *middle, *high, normalized_ratio(n, limits)));
+                true
+            }
+            RangeRuleKind::DataBar { color, bounds } => {
+                let limits = match bounds {
+                    Some(b) => *b,
+                    None => stats()?.bounds,
+                };
+                effective.data_bar.get_or_insert(DataBar {
+                    color: *color,
+                    ratio: normalized_ratio(n, limits),
+                });
+                true
+            }
+            RangeRuleKind::IconSet { thresholds } => {
+                effective
+                    .icon_index
+                    .get_or_insert(thresholds.partition_point(|&t| n >= t));
+                true
+            }
+        };
+        Ok(matched.then(|| {
+            let mut style = self.style.clone();
+            style.fill_color = fill.or(style.fill_color);
+            style
+        }))
+    }
+}
+
 pub(crate) fn evaluate_conditional_formatting(
     workbook: &Workbook,
     sheet_index: usize,
     addr: CellAddr,
 ) -> Result<EffectiveFormat> {
-    let base_format = workbook.cell_format(sheet_index, addr);
-    let mut effective = EffectiveFormat {
-        base_format,
-        ..EffectiveFormat::default()
-    };
-    let Some(rules) = workbook.conditional_formats.get(sheet_index) else {
-        return Ok(effective);
-    };
-    let mut matching: Vec<&ConditionalFormatRule> =
-        rules.iter().filter(|rule| rule.covers(addr)).collect();
-    if matching.is_empty() {
-        return Ok(effective);
+    if !workbook
+        .conditional_formats(sheet_index)
+        .iter()
+        .any(|rule| rule.covers(addr))
+    {
+        return Ok(EffectiveFormat {
+            base_format: workbook.cell_format(sheet_index, addr),
+            ..EffectiveFormat::default()
+        });
     }
-    matching.sort_by_key(|rule| (rule.priority, rule.id));
-    let effective_wb = eval::fresh_eval_workbook(workbook)?;
-    let wb = effective_wb.as_ref();
-    let value = wb
-        .effective_value(sheet_index, addr)
-        .cloned()
-        .unwrap_or(CellValue::Empty);
-    for rule in matching {
-        if cell_matches_rule(wb, sheet_index, addr, &value, rule)? {
-            effective.resolved_style.merge_lower_priority(&rule.style);
-            effective.matched_rules.push(AppliedCfRule {
-                rule_id: rule.id,
-                priority: rule.priority,
-                stop_if_true: rule.stop_if_true,
-                style: rule.style.clone(),
-            });
-            if rule.stop_if_true {
-                effective.stopped_at_rule = Some(rule.id);
-                break;
-            }
-        }
-    }
-    Ok(effective)
+    Evaluator::new(workbook, sheet_index, &[])?.evaluate(addr)
 }
 
 /// Parse one `<conditionalFormatting sqref="...">` element, enforcing cumulative
@@ -733,6 +1112,295 @@ mod tests {
 
     fn a1(text: &str) -> CellAddr {
         CellAddr::from_a1(text).expect("addr")
+    }
+
+    fn range_rule(kind: RangeRuleKind) -> RangeRule {
+        RangeRule {
+            range: (a1("A1"), a1("A8")),
+            priority: 2,
+            stop_if_true: false,
+            kind,
+            style: CfStyle::default(),
+        }
+    }
+
+    fn numbers(values: &[f64]) -> Result<Workbook> {
+        let mut wb = Workbook::new();
+        for (row, &value) in (1..=CellAddr::MAX_ROW).zip(values) {
+            wb.set_cell_value(0, CellAddr::new(row, 1)?, CellValue::Number(value))?;
+        }
+        Ok(wb)
+    }
+
+    #[test]
+    fn comparisons_use_inclusive_between_and_relative_operands() -> Result<()> {
+        use CfOperator::*;
+        let mut wb = numbers(&[1.0, 2.0, 3.0])?;
+        wb.set_cell_value(0, a1("B2"), CellValue::Number(2.0))?;
+        for (operator, expected) in [
+            (LessThan, false),
+            (LessThanOrEqual, true),
+            (Equal, true),
+            (NotEqual, false),
+            (GreaterThanOrEqual, true),
+            (GreaterThan, false),
+            (Between, true),
+            (NotBetween, false),
+        ] {
+            let mut formulas = vec!["=B1".to_owned()];
+            if matches!(operator, Between | NotBetween) {
+                formulas.push("1".to_owned());
+            }
+            wb.clear_conditional_formats(0)?;
+            wb.add_conditional_format(
+                0,
+                ConditionalFormatRule::new(
+                    vec![(a1("A1"), a1("A3"))],
+                    1,
+                    false,
+                    CfRuleKind::CellIs { operator, formulas },
+                    CfStyle::default(),
+                ),
+            )?;
+            let format = wb.evaluate_conditional_formatting(0, a1("A2"))?;
+            assert_eq!(!format.matched_rules.is_empty(), expected, "{operator:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ranks_include_ties_and_only_count_finite_numeric_results() -> Result<()> {
+        use RangeRuleKind::*;
+        let mut wb = numbers(&[1.0, 1.0, 3.0, 4.0])?;
+        wb.set_formula(0, a1("A5"), "=A4+1")?;
+        wb.set_cell_value(0, a1("A6"), CellValue::Text("999".into()))?;
+        wb.set_cell_value(0, a1("A7"), CellValue::Boolean(true))?;
+        let rules = [
+            range_rule(TopN(Rank::Count(1))),
+            range_rule(BottomN(Rank::Count(1))),
+            range_rule(TopN(Rank::Percent(21))),
+            range_rule(BottomN(Rank::Percent(41))),
+            range_rule(AboveAverage),
+            range_rule(BelowAverage),
+        ];
+        let mut evaluator = Evaluator::new(&wb, 0, &rules)?;
+        for (cell, expected) in [
+            ("A1", vec![2, 4, 6]),
+            ("A2", vec![2, 4, 6]),
+            ("A3", vec![4, 5]),
+            ("A4", vec![3, 5]),
+            ("A5", vec![1, 3, 5]),
+            ("A6", vec![]),
+            ("A7", vec![]),
+            ("A8", vec![]),
+            ("B1", vec![]),
+        ] {
+            let format = evaluator.evaluate(a1(cell))?;
+            let ids: Vec<_> = format.matched_rules.iter().map(|r| r.rule_id).collect();
+            assert_eq!(ids, expected, "{cell}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gradients_bars_and_icons_resolve_independent_facets() -> Result<()> {
+        let wb = numbers(&[-10.0, -5.0, 0.0, 5.0, 10.0])?;
+        let red = Rgb::new(255, 0, 0);
+        let blue = Rgb::new(0, 0, 255);
+        let green = Rgb::new(0, 255, 0);
+        let rules = [
+            range_rule(RangeRuleKind::ColorScale {
+                low: red,
+                middle: Some(green),
+                high: blue,
+                bounds: None,
+            }),
+            range_rule(RangeRuleKind::DataBar {
+                color: red,
+                bounds: Some((-5.0, 5.0)),
+            }),
+            range_rule(RangeRuleKind::IconSet {
+                thresholds: vec![-5.0, 5.0],
+            }),
+            range_rule(RangeRuleKind::DataBar {
+                color: blue,
+                bounds: None,
+            }),
+            range_rule(RangeRuleKind::IconSet {
+                thresholds: vec![1.0, 2.0],
+            }),
+        ];
+        let mut evaluator = Evaluator::new(&wb, 0, &rules)?;
+        for (cell, fill, ratio, icon) in [
+            ("A1", red, 0.0, 0),
+            ("A2", Rgb::new(128, 128, 0), 0.0, 1),
+            ("A3", green, 0.5, 1),
+            ("A4", Rgb::new(0, 128, 128), 1.0, 2),
+            ("A5", blue, 1.0, 2),
+        ] {
+            let format = evaluator.evaluate(a1(cell))?;
+            assert_eq!(format.resolved_style.fill_color, Some(fill));
+            assert_eq!(format.data_bar, Some(DataBar { color: red, ratio }));
+            assert_eq!(format.icon_index, Some(icon));
+        }
+        assert!(evaluator.evaluate(a1("A6"))?.matched_rules.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn finite_extremes_and_uniform_ranges() -> Result<()> {
+        let low = Rgb::new(255, 0, 0);
+        let high = Rgb::new(0, 0, 255);
+        let rules = [
+            range_rule(RangeRuleKind::ColorScale {
+                low,
+                middle: None,
+                high,
+                bounds: None,
+            }),
+            range_rule(RangeRuleKind::DataBar {
+                color: low,
+                bounds: None,
+            }),
+            range_rule(RangeRuleKind::AboveAverage),
+            range_rule(RangeRuleKind::BelowAverage),
+        ];
+        let wb = numbers(&[-f64::MAX, 0.0, f64::MAX])?;
+        let center = Evaluator::new(&wb, 0, &rules)?.evaluate(a1("A2"))?;
+        assert_eq!(
+            center.resolved_style.fill_color,
+            Some(Rgb::new(128, 0, 128))
+        );
+        assert_eq!(center.data_bar.map(|bar| bar.ratio), Some(0.5));
+        assert_eq!(center.matched_rules.len(), 2);
+        let wb = numbers(&[f64::MAX, f64::MAX, 0.0])?;
+        let mut evaluator = Evaluator::new(&wb, 0, &rules)?;
+        assert_eq!(
+            evaluator
+                .evaluate(a1("A1"))?
+                .matched_rules
+                .last()
+                .map(|r| r.rule_id),
+            Some(3)
+        );
+        assert_eq!(
+            evaluator
+                .evaluate(a1("A3"))?
+                .matched_rules
+                .last()
+                .map(|r| r.rule_id),
+            Some(4)
+        );
+        let wb = numbers(&[0.1, 0.1, 0.1])?;
+        let flat = Evaluator::new(&wb, 0, &rules)?.evaluate(a1("A1"))?;
+        assert_eq!(flat.matched_rules.len(), 2);
+        assert_eq!(flat.data_bar.map(|bar| bar.ratio), Some(0.0));
+        assert_eq!(flat.resolved_style.fill_color, Some(low));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(numeric(&CellValue::Number(bad)), None);
+            assert_eq!(normalized_ratio(bad, (0.0, 1.0)), 0.0);
+            let invalid = range_rule(RangeRuleKind::ColorScale {
+                low,
+                middle: None,
+                high,
+                bounds: Some((0.0, bad)),
+            });
+            assert!(matches!(
+                Evaluator::new(&wb, 0, &[invalid]),
+                Err(Error::Invalid(_))
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn formula_stop_skips_scans_and_range_stop_skips_lower_priority_rules() -> Result<()> {
+        let mut wb = numbers(&[1.0, 2.0])?;
+        for (priority, formula) in [(3, "=TRUE"), (1, "=A1=1")] {
+            wb.add_conditional_format(
+                0,
+                ConditionalFormatRule::new(
+                    vec![(a1("A1"), a1("A2"))],
+                    priority,
+                    true,
+                    CfRuleKind::Expression {
+                        formula: formula.into(),
+                    },
+                    CfStyle {
+                        bold: Some(true),
+                        ..CfStyle::default()
+                    },
+                ),
+            )?;
+        }
+        let mut rule = range_rule(RangeRuleKind::TopN(Rank::Count(1)));
+        rule.stop_if_true = true;
+        rule.style.italic = Some(true);
+        let rules = [rule];
+        let mut evaluator = Evaluator::new(&wb, 0, &rules)?;
+        let first = evaluator.evaluate(a1("A1"))?;
+        assert_eq!(first.stopped_at_rule, Some(2));
+        assert_eq!(first.resolved_style.bold, Some(true));
+        assert!(evaluator.ranges.values().all(Option::is_none));
+        let second = evaluator.evaluate(a1("A2"))?;
+        assert_eq!(second.stopped_at_rule, Some(3));
+        assert_eq!(second.resolved_style.italic, Some(true));
+        assert_eq!(second.resolved_style.bold, None);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_rules_and_cumulative_limits_fail_before_scanning() {
+        use RangeRuleKind::*;
+        let wb = Workbook::new();
+        for kind in [
+            TopN(Rank::Percent(0)),
+            BottomN(Rank::Percent(101)),
+            TopN(Rank::Count(0)),
+            IconSet {
+                thresholds: vec![1.0, 1.0],
+            },
+            IconSet {
+                thresholds: vec![2.0, 1.0],
+            },
+            IconSet {
+                thresholds: vec![1.0, f64::INFINITY],
+            },
+            IconSet {
+                thresholds: vec![0.0; 5],
+            },
+            DataBar {
+                color: Rgb::new(0, 0, 0),
+                bounds: Some((2.0, 1.0)),
+            },
+        ] {
+            assert!(matches!(
+                Evaluator::new(&wb, 0, &[range_rule(kind)]),
+                Err(Error::Invalid(_))
+            ));
+        }
+        let mut rule = range_rule(AboveAverage);
+        let too_many = vec![rule.clone(); MAX_CF_RULES_PER_SHEET + 1];
+        assert!(matches!(
+            Evaluator::new(&wb, 0, &too_many),
+            Err(Error::LimitExceeded(_))
+        ));
+        rule.range = (a1("A2"), a1("A1"));
+        assert!(matches!(
+            Evaluator::new(&wb, 0, &[rule.clone()]),
+            Err(Error::Invalid(_))
+        ));
+        rule.range = (a1("A1"), a1("XFD1048576"));
+        assert!(matches!(
+            Evaluator::new(&wb, 0, &[rule.clone()]),
+            Err(Error::LimitExceeded(_))
+        ));
+        rule.range = (a1("A1"), a1("A1000000"));
+        assert!(Evaluator::new(&wb, 0, &[rule.clone(), rule.clone()]).is_ok());
+        assert!(matches!(
+            Evaluator::new(&wb, 0, &[rule, range_rule(BelowAverage)]),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 
     #[test]
