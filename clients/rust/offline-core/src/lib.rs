@@ -2,6 +2,7 @@ pub mod a01;
 pub mod a02;
 pub mod blob;
 pub mod cipher;
+pub mod conflict;
 pub mod drive;
 pub mod migrations;
 pub mod schema;
