@@ -5,7 +5,7 @@
 //! authorize any continuation search against the original request.
 #![forbid(unsafe_code)]
 
-use setjoin_authz::ssrf::blocked;
+use setjoin_authz::ssrf::{blocked, valid_url};
 use std::net::{IpAddr, SocketAddr};
 
 pub const MAX_URI_BYTES: usize = 4096;
@@ -149,13 +149,10 @@ fn referral_host(uri: &str) -> Result<String, ReferralError> {
     Ok(host.to_ascii_lowercase())
 }
 
-// DNS labels only. An alphabetic final label excludes numeric IP spellings.
-// This also excludes userinfo, escaped authority delimiters and extra ports.
+// Check ASCII DNS labels before using the shared URL parser for IDNA validation.
+// The synthetic HTTPS scheme is only for parsing. Never resolve a rewritten name.
 fn valid_dns_name(name: &str) -> bool {
     name.len() <= 253
-        && name
-            .rsplit_once('.')
-            .is_some_and(|(_, tld)| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
         && name.split('.').all(|label| {
             (1..=63).contains(&label.len())
                 && !label.starts_with('-')
@@ -163,6 +160,11 @@ fn valid_dns_name(name: &str) -> bool {
                 && label
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && name.rsplit_once('.').is_some_and(|(_, tld)| {
+            (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+                || (tld.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("xn--"))
+                    && valid_url(&format!("https://{name}")))
         })
 }
 
@@ -258,6 +260,22 @@ mod tests {
     }
 
     #[test]
+    fn punycode_suffixes_still_require_an_exact_dns_label_boundary() -> Result<(), ReferralError> {
+        let mut chain =
+            ReferralGuard::new("root.example.xn--p1ai", ORIGIN, &["example.XN--P1AI"], 1)?;
+        assert_eq!(
+            chain.prepare("ldaps://notexample.xn--p1ai").err(),
+            Some(ReferralError::HostDenied)
+        );
+        let plan = chain
+            .prepare("ldaps://DC.example.Xn--P1ai")?
+            .pin(&[PUBLIC])?;
+        assert_eq!(plan.tls_name(), "dc.example.xn--p1ai");
+        assert!(valid_dns_name("dc.example.xn--fiqs8s"));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_or_unbounded_policy() {
         for suffix in [
             "",
@@ -328,6 +346,12 @@ mod tests {
             "1.1.1.1",
             "2130706433",
             "0x7f.0.0.1",
+            "dc.123",
+            "dc.0x7f",
+            "dc.xn--",
+            "dc.xn--a",
+            "dc.xn--999999999999999",
+            "dc.xn--p1ai-",
             "[::1]",
             "[2606:4700:4700::1111]",
             "dc.example.org.",

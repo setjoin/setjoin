@@ -1,0 +1,116 @@
+<svelte:options runes={true} />
+
+<script lang="ts">
+	import { getAbortSignal } from 'svelte';
+	import MailTransportRuleDlpPanel from '$lib/components/admin/MailTransportRuleDlpPanel.svelte';
+	import { ListSkeleton } from '$lib/components/ui';
+	import { locale, t } from '$lib/i18n';
+	import { mailLoginSignal } from '$lib/offline/mailLogin';
+	import {
+		adminConsoles, adminPermissions, authenticated, authGeneration, authInitializing,
+		hasPermission, impersonating, user
+	} from '$lib/stores/auth';
+	import { discoveryRevision, isGuestSession, jmapSession, sessionResolved } from '$lib/stores/session';
+
+	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
+	const allowed = $derived($authenticated && $sessionResolved && $user?.accountType === 'member'
+		&& !$isGuestSession && !$impersonating && $user.isAdmin === true
+		&& $adminConsoles.includes('mail') && hasPermission($adminPermissions, 'mail.security')
+		&& !!$jmapSession?.username && $jmapSession.username === $user.email);
+	const owner = $derived(!checking && allowed
+		? { user: $user, auth: $authGeneration, discovery: $discoveryRevision, login: mailLoginSignal() }
+		: null);
+
+	// Login teardown can precede store updates. Retire the listener with its owner.
+	let endedLogin = $state.raw<AbortSignal>();
+	const view = $derived(checking ? 'checking'
+		: owner && !owner.login.aborted && owner.login !== endedLogin ? owner : 'denied');
+	$effect.pre(() => {
+		const login = owner?.login;
+		if (!login || login.aborted) return;
+		login.addEventListener('abort', () => { endedLogin = login; }, { once: true, signal: getAbortSignal() });
+	});
+
+	let heading: HTMLHeadingElement;
+	let content: HTMLDivElement;
+	$effect.pre(() => {
+		// Move focus before keyed controls disappear. Translation updates keep the same view.
+		void view;
+		if (content?.contains(document.activeElement)) heading.focus();
+	});
+</script>
+
+<div class="transport-dlp-page" lang={$locale}>
+	<h1 class="sr-only" bind:this={heading} tabindex="-1">
+		<bdi dir="auto">{t('shell.page.admin_transport_dlp').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '')}</bdi>
+	</h1>
+	<p role="status" aria-atomic="true">
+		{#if view === 'checking'}{t('shell.checking_access')}
+		{:else if view !== 'denied'}{t('shell.admin_transport_dlp_hint')}{/if}
+	</p>
+	<p role="alert" aria-atomic="true">{#if view === 'denied'}{t('shell.admin_transport_dlp_denied')}{/if}</p>
+	<div bind:this={content}>
+		{#key view}
+			{#if view === 'checking'}
+				<div aria-hidden="true">
+					<ListSkeleton variant="table" rows={2} label={t('shell.checking_access')} />
+				</div>
+			{:else if view === 'denied'}
+				<a href="/apps">{t('shell.back_to_apps')}</a>
+			{:else}
+				<MailTransportRuleDlpPanel report={null} />
+			{/if}
+		{/key}
+	</div>
+</div>
+
+<style>
+	.transport-dlp-page {
+		color: var(--text-primary);
+		font-size: var(--text-md);
+		overflow-wrap: anywhere;
+	}
+	h1:focus {
+		position: static;
+		width: auto;
+		height: auto;
+		overflow: visible;
+		clip-path: none;
+		margin: 0 0 var(--space-3);
+		font-size: var(--text-xl);
+	}
+	p { margin: 0; }
+	p:not(:empty) { margin-block-end: var(--space-3); }
+	p[role="alert"] { color: var(--danger-fg); }
+	a {
+		display: inline-flex;
+		align-items: center;
+		min-width: var(--touch-target-min);
+		min-height: var(--touch-target-min);
+		max-width: 100%;
+		height: auto;
+		white-space: normal;
+		padding: var(--space-1) var(--space-3);
+		border: 1px solid var(--text-caption);
+		border-radius: var(--radius-sm);
+	}
+	a:hover { background: var(--surface-hover); }
+	a:active { background: var(--surface-active); }
+
+	@media (forced-colors: none) {
+		h1:focus-visible, a:focus-visible {
+			outline: none;
+			box-shadow: var(--focus-ring);
+		}
+	}
+
+	@media (forced-colors: active) {
+		h1, p[role="alert"] { color: CanvasText; }
+		a { border: 1px solid ButtonBorder; box-shadow: none; }
+		h1:focus-visible, a:focus-visible {
+			outline: var(--space-0-5) solid Highlight;
+			outline-offset: var(--space-0-5);
+			box-shadow: none;
+		}
+	}
+</style>

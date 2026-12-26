@@ -148,6 +148,9 @@ fn scan(
     Ok(hits)
 }
 
+// Input must already be unfolded. Reject even tabs, joiners, variation
+// selectors and the full tag/selector range (including reserved gaps) in
+// every field so invisible distinctions cannot hide an identity boundary.
 fn control(c: char) -> bool {
     c.is_control()
         || matches!(c,
@@ -389,7 +392,14 @@ fn domain_key(domain: &str, hits: &mut BTreeSet<Finding>) -> Option<String> {
         if !key.is_empty() {
             key.push('.');
         }
-        key.extend(text.chars().flat_map(char::to_lowercase).map(confusable));
+        // Lowercasing U+0130 adds a combining dot. Keep only label characters
+        // in the collision key, preserving hyphens and the original address.
+        key.extend(
+            text.chars()
+                .flat_map(char::to_lowercase)
+                .filter(|c| c.is_alphanumeric() || *c == '-')
+                .map(confusable),
+        );
     }
     Some(key)
 }
@@ -575,6 +585,18 @@ mod tests {
         );
         assert_eq!(scan_from("x@例子.test"), complete(&[UnicodeDomain]));
         assert_eq!(scan_from("x@notxn--abc.test"), complete(&[]));
+    }
+
+    #[test]
+    fn lowercase_expansion_cannot_hide_a_domain_collision() {
+        assert_eq!(
+            scan_from("x@off\u{130}ce.test"),
+            complete(&[UnicodeDomain, LookalikeDomain])
+        );
+        assert_eq!(
+            scan_from("x@off-\u{130}ce.test"),
+            complete(&[UnicodeDomain])
+        );
     }
 
     #[test]
