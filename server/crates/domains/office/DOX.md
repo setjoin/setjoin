@@ -22,6 +22,36 @@ checks configuration, permissions, audits and provider qualification.
 [office_recorded](../../../bins/setjoind/tests/office_recorded.rs) exercises
 live WOPI sessions with HTTPS discovery, storage and Drive revisions.
 
+## Offline recovery (#1065)
+
+[`offline::OfflineCopy`](src/offline.rs) models one document in memory.
+The trusted host supplies the active user and account, time and current
+offline policy on every call. Never source these from the document or renderer.
+Use `Denied` if permission is unknown. Admission requires an explicit grant
+for that owner, space, node and version, plus a writable P02 `Launch` matching
+the actor, file, version, byte count and SHA-256. P02 alone grants no offline
+access. The host must bind the account to the authenticated session.
+
+The original grant and confirmed bytes stay pinned. An owner mismatch
+blocks access before reporting any document state. Revocation and reaching
+the expiry timestamp permanently close that copy, including preview and
+upload. Revalidate policy on reconnect and discard borrowed views when
+the session changes. The engine cannot discover remote revocation offline.
+
+`stage` reserves simulated free space for a separate temporary write.
+`commit` verifies its digest before replacing the previous local edit.
+`recover` discards uncommitted bytes. A full disk or interrupted write
+leaves both committed slots intact. With a fresh writable projection,
+`reconnect` offers a modified edit only against its exact base. A changed
+version freezes both copies and returns both SHA-256 digests and version
+IDs. Use authorized `preview` to recover them. Only P02 can accept a save
+and resolve a race after the check.
+
+Run `cargo test --locked -p setjoin-office --lib offline::` in `server/`.
+The [tests](src/offline/offline_tests.rs) simulate failures. There is no
+filesystem, upload, SQL or desktop integration here. Feature defaults stay
+OFF. Real Windows desktop crash, disk-full and reconnect parity remain **pending**.
+
 ## PPTX version handoff (#1068)
 
 `pptx_handoff` is a library entry point for [D01 edits](../../presentation-format/DOX.md) and P02 saves.
