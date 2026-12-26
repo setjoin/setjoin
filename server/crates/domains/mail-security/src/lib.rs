@@ -13,6 +13,7 @@ pub mod certificate;
 pub mod dkim_key_rotation_plan;
 pub mod dlp;
 pub mod dmarc;
+pub mod dmarc_rua_parser;
 pub mod exchange_smime_facade;
 pub mod http;
 pub mod quarantine;
