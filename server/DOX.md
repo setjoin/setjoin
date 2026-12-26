@@ -1470,6 +1470,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - Protected audit GUCs: [named foundation allowlist](crates/pg/DOX.md#protected-audit-gucs).
 - F16 defaults ON with qualified replays; [family contract](crates/domains/blobs/DOX.md).
 - `crates/domains/office` (`setjoin-office`, #270) — F15 Office with the shared curated-app response format, [desktop handoff checks](crates/domains/office/DOX.md#desktop-handoff-1062), [offline recovery](crates/domains/office/DOX.md#offline-recovery-1065) and native Drive version handoffs for [DOCX](crates/domains/office/DOX.md#native-docx-version-handoff-1066), [XLSX](crates/domains/office/DOX.md#pinned-xlsx-handoff-1067) and [PPTX](crates/domains/office/DOX.md#pptx-version-handoff-1068).
+  - [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) checks isolated callbacks and models session admission and exit without changing admin intent. Probe receipts cannot authorize production. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
 - Authenticated Drive user scope: [foundation contract](crates/pg/DOX.md#authenticated-user-scope), used by F15.
 - [Direct database tests](bins/mailctl/DOX.md#direct-database-commands-354) verify V003 through V006 retirements, including rollback and unchanged migration, device, timer and quarantine data. Fixture restoration releases partition locks between DDL statements.
 - `crates/domains/approvals` (`setjoin-approvals`, #269) — F10; read its [DOX.md](crates/domains/approvals/DOX.md).
@@ -1484,6 +1485,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
 - `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/notes` (`setjoin-notes`, #999) — E03/V012 Notes notebooks, sections, pages, conflict copies, same-source search and `/api/notes/*` HTTP adapter; `feature.notes` defaults OFF. [Contract](crates/domains/notes/DOX.md).
+  - [E11 OneNote import planning](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) covers permission checks, per-item losses and in-memory retries. A real parser, native parity (E12, #1149) and live server/SQL wiring remain pending.
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 - [Complete query results](crates/pg/DOX.md#complete-query-results-760) are required before returning a successful list.

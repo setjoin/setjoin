@@ -1,7 +1,8 @@
 //! Setjoin's pure spreadsheet-engine seam: the XLSX slice for C01 (#994) plus
 //! formula evaluation and dependency-driven recalculation for C02 (#1028)
 //! with calculation modes, spills, tables, pivots, charts, print output,
-//! recalculation limits and worksheet functions X01 through X29.
+//! recalculation limits, worksheet functions X01 through X29 and the
+//! separate Microsoft 365 increment X31.
 //!
 //! The crate owns workbook structure, sheet identity, sheet-reference
 //! rewriting, value/format classification and safe XLSX serialization. It has
@@ -115,6 +116,7 @@ mod grid;
 mod limits;
 mod model;
 pub mod monthly_report;
+pub mod monthly_report_recovery;
 mod names;
 pub mod pivot;
 pub mod power_query;
@@ -146,6 +148,7 @@ pub use conditional_format::{
 pub use date::ExcelDate;
 pub use error::{Error, Result};
 pub use eval::functions_x13::DateSystem;
+pub use eval::functions_x31::LanguageRequest;
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
 pub use formula::{
     quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,
