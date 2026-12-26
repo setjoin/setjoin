@@ -1,5 +1,5 @@
 //! D07 pattern inventory and Office extension parameters.
-use crate::ooxml::{P14_NS, PM_NS};
+use crate::ooxml::PM_NS;
 use crate::{
     basic_transition_variant_catalog, CardinalDirection, OrdinalDirection, SplitDirection,
     TransitionEffect, TransitionVariantDescriptor, DEFAULT_WHEEL_SPOKES,
@@ -54,7 +54,15 @@ impl TextureEffect {
         }
     }
 
+    pub(crate) const fn is_preset(self) -> bool {
+        matches!(self, Self::Fracture | Self::Crush | Self::Curtains)
+    }
+
     pub(crate) fn append_xml(self, xml: &mut String) {
+        if self.is_preset() {
+            xml.push_str(&format!("<p15:prstTrans prst=\"{}\"/>", self.label()));
+            return;
+        }
         xml.push_str("<p14:");
         xml.push_str(self.label());
         let mut attr = |name: &str, value: &str| xml.push_str(&format!(" {name}=\"{value}\""));
@@ -88,7 +96,7 @@ impl TextureEffect {
         xml.push_str("/>");
     }
 
-    pub(crate) fn parse(node: Node<'_, '_>) -> Option<Self> {
+    pub(crate) fn parse_p14(node: Node<'_, '_>) -> Option<Self> {
         let name = node.tag_name().name();
         for attr in node.attributes() {
             if attr.namespace().is_some()
@@ -109,10 +117,10 @@ impl TextureEffect {
                     "rectangle" => ShredPattern::Rectangle,
                     _ => return None,
                 },
-                dir: SplitDirection::parse(dir.unwrap_or("out"))?,
+                dir: SplitDirection::parse(dir.unwrap_or("in"))?,
             },
             "glitter" => Self::Glitter {
-                pattern: match pattern.unwrap_or("hexagon") {
+                pattern: match pattern.unwrap_or("diamond") {
                     "hexagon" => GlitterPattern::Hexagon,
                     "diamond" => GlitterPattern::Diamond,
                     _ => return None,
@@ -129,9 +137,6 @@ impl TextureEffect {
                 dir: CardinalDirection::parse(dir.unwrap_or("l"))?,
             },
             "honeycomb" => Self::Honeycomb,
-            "fracture" => Self::Fracture,
-            "crush" => Self::Crush,
-            "curtains" => Self::Curtains,
             _ => return None,
         })
     }
@@ -157,7 +162,7 @@ pub fn pattern_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
         entries.push(TransitionVariantDescriptor {
             family: effect.label(),
             ooxml_element,
-            namespace_uri: if effect.uses_p14() { P14_NS } else { PM_NS },
+            namespace_uri: effect.extension_ns().map_or(PM_NS, |(_, uri)| uri),
             variant_key,
             is_default,
             thru_blk: false,
@@ -171,9 +176,9 @@ pub fn pattern_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
         (Wedge, "p:wedge"),
         (Newsflash, "p:newsflash"),
         (Texture(Honeycomb), "p14:honeycomb"),
-        (Texture(Fracture), "p14:fracture"),
-        (Texture(Crush), "p14:crush"),
-        (Texture(Curtains), "p14:curtains"),
+        (Texture(Fracture), "p15:prstTrans"),
+        (Texture(Crush), "p15:prstTrans"),
+        (Texture(Curtains), "p15:prstTrans"),
     ] {
         add(effect, tag, "default", true);
     }
@@ -218,7 +223,7 @@ pub fn pattern_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
             }),
             "p14:glitter",
             hex,
-            dir == CardinalDirection::Left,
+            false,
         );
         add(
             Texture(Glitter {
@@ -227,7 +232,7 @@ pub fn pattern_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
             }),
             "p14:glitter",
             diamond,
-            false,
+            dir == CardinalDirection::Left,
         );
     }
     for dir in SplitDirection::ALL {
@@ -242,7 +247,7 @@ pub fn pattern_transition_variant_catalog() -> Vec<TransitionVariantDescriptor> 
             }),
             "p14:shred",
             strip,
-            dir == SplitDirection::Out,
+            dir == SplitDirection::In,
         );
         add(
             Texture(Shred {

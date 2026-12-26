@@ -385,9 +385,13 @@ fracture, crush and curtains. The catalog describes library support. Native
 menu availability and extension interoperability remain unverified.
 
 `src/transition_patterns.rs` owns texture parameters. New extension effects
-use a locally bound `p14` choice and matching fade fallback on slide insertion
-and replacement. Unknown options and mismatched fallbacks remain opaque.
-Effect elements admit at most two parameter attributes of at most 32 bytes each.
+use a locally bound choice and matching fade fallback. Fracture, crush and
+curtains use `p15:prstTrans` with the corresponding `prst` value and
+`Requires="p15"`. Explicit durations still use `p14:dur`. Other extension
+effects use `p14`. Shred defaults to strip/in and glitter to diamond/left.
+Unknown presets, enabled inversions, extra attributes and mismatched fallbacks
+remain verbatim. Effect parameters are limited to 32 bytes each, with up to
+three attributes for presets (`prst`, `invX`, `invY`) and two otherwise.
 
 For `uses_pattern_mask` frames from preview or `current_transition_frame()`,
 call `TransitionFrameDescriptor::composite_pattern` with two audience-only

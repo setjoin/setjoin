@@ -1,5 +1,5 @@
 use super::{editable, entries_of, fixture::Fixture, standard_deck};
-use crate::ooxml::P14_NS;
+use crate::ooxml::{P14_NS, P15_NS};
 use crate::*;
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -88,9 +88,17 @@ fn preview_matches_playback_from_saved_package_without_notes() {
         let xml =
             String::from_utf8(entries_of(&reopened).remove(PART).expect("slide")).expect("xml");
         assert!(xml.contains(&format!("<{}", entry.ooxml_element)));
-        if entry.namespace_uri == P14_NS {
+        if matches!(entry.namespace_uri, P14_NS | P15_NS) {
+            let prefix = if entry.namespace_uri == P15_NS {
+                "p15"
+            } else {
+                "p14"
+            };
             assert!(xml.contains(&tr.to_alternate_content_xml().expect("alternate")));
-            assert!(xml.contains(&format!("xmlns:p14=\"{P14_NS}\" Requires=\"p14\"")));
+            assert!(xml.contains(&format!(
+                "xmlns:{prefix}=\"{}\" Requires=\"{prefix}\"",
+                entry.namespace_uri
+            )));
             assert!(xml.contains("<mc:Fallback>"));
             assert!(xml.contains("<p:fade"));
         }
@@ -142,6 +150,15 @@ fn defaults_and_unknown_extensions() {
         .into_iter()
         .filter(|v| v.is_default)
     {
+        if item.namespace_uri == P15_NS {
+            assert_eq!(item.ooxml_element, "p15:prstTrans");
+            let xml = format!(
+                "<p:transition xmlns:p15=\"{P15_NS}\"><p15:prstTrans prst=\"{}\"/></p:transition>",
+                item.family
+            );
+            assert_eq!(parse(&xml).effect, item.effect);
+            continue;
+        }
         let xml = format!(
             "<p:transition xmlns:p14=\"{P14_NS}\"><{}/></p:transition>",
             item.ooxml_element
@@ -155,7 +172,9 @@ fn defaults_and_unknown_extensions() {
         "p14:glitter pattern=\"unknown\"",
         "p14:ripple dir=\"down\"",
         "p14:vortex dir=\"ru\"",
-        "p14:crush dir=\"in\"",
+        "p14:crush",
+        "p14:fracture",
+        "p14:curtains",
         "p14:honeycomb p14:dir=\"l\"",
         "p14:future",
         "p14:shred dir=\"out\" pattern=\"strip\" extra=\"1\"",
@@ -171,7 +190,12 @@ fn defaults_and_unknown_extensions() {
         .expect("alt");
     for xml in [
         alt.replace("p:fade", "p:circle"),
-        alt.replace(P14_NS, "urn:other"),
+        alt.replace(P15_NS, "urn:other"),
+        alt.replace("Requires=\"p15\"", "Requires=\"p14\""),
+        alt.replace(P15_NS, "urn:other").replace(
+            "<p15:prstTrans",
+            &format!("<p15:prstTrans xmlns:p15=\"{P15_NS}\""),
+        ),
     ] {
         assert!(parse(&xml).is_unknown());
     }
@@ -295,5 +319,83 @@ fn opaque_pages_keep_exact_endpoint_pixels_and_never_reuse_output() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn preset_namespaces_duration_and_unknown_options() {
+    for (name, effect) in [
+        ("fracture", TextureEffect::Fracture),
+        ("crush", TextureEffect::Crush),
+        ("curtains", TextureEffect::Curtains),
+    ] {
+        let tr = SlideTransition::new(TransitionEffect::Texture(effect));
+        let direct = tr.to_xml().expect("direct preset");
+        assert!(direct.contains(&format!("xmlns:p15=\"{P15_NS}\"")));
+        assert!(direct.contains(&format!("<p15:prstTrans prst=\"{name}\"/>")));
+        assert!(!direct.contains("p14:"));
+        assert_eq!(parse(&direct), tr);
+        assert_eq!(
+            parse(&direct.replace("/>", " invX=\"0\" invY=\"false\"/>")),
+            tr
+        );
+        let timed = tr.with_duration_ms(850);
+        let wrapped = timed.to_alternate_content_xml().expect("timed choice");
+        assert!(wrapped.contains(&format!(
+            "<mc:Choice xmlns:p15=\"{P15_NS}\" Requires=\"p15\">"
+        )));
+        assert!(wrapped.contains(&format!("<p:transition xmlns:p14=\"{P14_NS}\"")));
+        assert!(wrapped.contains("p14:dur=\"850\""));
+        assert_eq!(parse(&wrapped), timed);
+        for attrs in [
+            "prst=\"origami\"",
+            "prst=\"crush\" invX=\"1\"",
+            "prst=\"crush\" invY=\"1\"",
+            "prst=\"crush\" extra=\"0\"",
+        ] {
+            for xml in [&direct, &wrapped] {
+                let raw = xml.replace(&format!("prst=\"{name}\""), attrs);
+                let unknown = parse(&raw);
+                assert!(unknown.is_unknown());
+                assert_eq!(unknown.to_xml().expect("verbatim"), raw);
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_shred_and_glitter_options_use_schema_defaults() {
+    for (child, expected) in [
+        (
+            "shred",
+            TextureEffect::Shred {
+                pattern: ShredPattern::Strip,
+                dir: SplitDirection::In,
+            },
+        ),
+        (
+            "shred pattern=\"rectangle\"",
+            TextureEffect::Shred {
+                pattern: ShredPattern::Rectangle,
+                dir: SplitDirection::In,
+            },
+        ),
+        (
+            "glitter",
+            TextureEffect::Glitter {
+                pattern: GlitterPattern::Diamond,
+                dir: CardinalDirection::Left,
+            },
+        ),
+        (
+            "glitter dir=\"r\"",
+            TextureEffect::Glitter {
+                pattern: GlitterPattern::Diamond,
+                dir: CardinalDirection::Right,
+            },
+        ),
+    ] {
+        let xml = format!("<p:transition xmlns:p14=\"{P14_NS}\"><p14:{child}/></p:transition>");
+        assert_eq!(parse(&xml).effect, TransitionEffect::Texture(expected));
     }
 }

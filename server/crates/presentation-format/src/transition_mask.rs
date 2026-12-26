@@ -7,7 +7,7 @@ use crate::{
 use std::f64::consts::TAU;
 
 /// Straight-alpha, row-major audience RGBA over this slide's own opaque RGB background.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlideSurface<'a> {
     pub pixels: &'a [[u8; 4]],
     pub background: [u8; 3],
@@ -70,7 +70,9 @@ impl TransitionFrameDescriptor {
                 let sx = (cos * dx + sin * dy) / (t * w) + 0.5;
                 let sy = (cos * dy - sin * dx) / (t * h) + 0.5;
                 if dx.hypot(dy) <= radius && (0.0..1.0).contains(&sx) && (0.0..1.0).contains(&sy) {
-                    incoming.opaque((sy * h) as usize * width + (sx * w) as usize)
+                    let row = ((sy * h) as usize).min(height - 1);
+                    let col = ((sx * w) as usize).min(width - 1);
+                    incoming.opaque(row * width + col)
                 } else {
                     outgoing.opaque(i)
                 }
