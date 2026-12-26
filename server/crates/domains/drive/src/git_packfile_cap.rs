@@ -45,8 +45,8 @@ pub struct PackUsage {
 /// `inflate` must validate one complete zlib stream (including its checksum),
 /// write its output in bounded chunks, propagate write failures and return the
 /// exact number of input bytes consumed. Never use a peer-provided byte count.
-/// When applying a delta, enforce its declared result length on every write
-/// and reject invalid instructions or a base length mismatch.
+/// Before applying a delta, use [`checked_delta_result_size`] with the resolved
+/// base. Enforce the returned length on every write and reject invalid instructions.
 pub fn admit_pack(
     pack: &[u8],
     index: &[u8],
@@ -180,6 +180,29 @@ fn size_field(bytes: &mut &[u8], mask: u8) -> Result<u64, AdmissionError> {
     Ok(size)
 }
 
+fn delta_sizes(mut prefix: &[u8]) -> Result<(u64, u64), AdmissionError> {
+    let base = size_field(&mut prefix, 0x7f)?;
+    let result = size_field(&mut prefix, 0x7f)?;
+    if base > MAX_OBJECT_BYTES || result > MAX_OBJECT_BYTES {
+        return Err(AdmissionError::ObjectLimit);
+    }
+    Ok((base, result))
+}
+
+/// Read the two leading varints of an inflated delta. Return its declared result
+/// size only if the declared base size matches the fully resolved base's byte
+/// length. The caller must still validate the instructions.
+pub fn checked_delta_result_size(
+    prefix: &[u8],
+    resolved_base_size: u64,
+) -> Result<u64, AdmissionError> {
+    let (base, result) = delta_sizes(prefix)?;
+    if base != resolved_base_size {
+        return Err(AdmissionError::InvalidDelta);
+    }
+    Ok(result)
+}
+
 // Retain at most two u64 varints. An overrun permanently poisons the sink,
 // even if a decoder swallows a write error and reports success.
 struct Output {
@@ -198,15 +221,11 @@ impl Output {
     }
 
     fn delta_result(&self, growth: u64) -> Result<u64, AdmissionError> {
-        let mut prefix = self
+        let prefix = self
             .prefix
             .get(..self.filled)
             .ok_or(AdmissionError::InvalidDelta)?;
-        let base_size = size_field(&mut prefix, 0x7f)?;
-        let result = size_field(&mut prefix, 0x7f)?;
-        if base_size > MAX_OBJECT_BYTES || result > MAX_OBJECT_BYTES {
-            return Err(AdmissionError::ObjectLimit);
-        }
+        let (base_size, result) = delta_sizes(prefix)?;
         if result
             > base_size
                 .checked_add(growth)
@@ -464,6 +483,17 @@ mod tests {
             });
             assert_eq!(result, Err(InvalidStream));
         }
+    }
+
+    #[test]
+    fn delta_header_must_match_the_resolved_base_length() {
+        let prefix = [0xd0, 0x0f, 0xcf, 0x0f];
+        assert_eq!(checked_delta_result_size(&prefix, 2000), Ok(1999));
+        for size in [1999, 2001] {
+            assert_eq!(checked_delta_result_size(&prefix, size), Err(InvalidDelta));
+        }
+        assert_eq!(checked_delta_result_size(&[0, 0], 0), Ok(0));
+        assert_eq!(checked_delta_result_size(&[1, 0x80], 1), Err(InvalidDelta));
     }
 
     #[test]

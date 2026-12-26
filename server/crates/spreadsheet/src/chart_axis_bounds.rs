@@ -26,8 +26,11 @@ impl AxisScale {
         if !value.is_finite() {
             return Err(Error::Invalid("non-finite chart value".into()));
         }
-        if matches!(self, Self::Logarithmic { .. }) && value <= 0.0 {
-            return Err(Error::Invalid("non-positive log axis value".into()));
+        // Excel and flush-to-zero renderers can turn subnormals into zero.
+        if matches!(self, Self::Logarithmic { .. }) && value < f64::MIN_POSITIVE {
+            return Err(Error::Invalid(
+                "log axis requires a positive normal value".into(),
+            ));
         }
         Ok(if value == 0.0 { 0.0 } else { value })
     }
@@ -207,6 +210,20 @@ mod tests {
         // The ratio of the endpoints overflows, but the log span is finite.
         let wide = axis(LOG, 1e-300, 1e300, 1.0)?;
         assert_eq!(wide.tick_count(), 601);
+        Ok(())
+    }
+
+    #[test]
+    fn log_bounds_and_points_require_positive_normal_values() -> Result<()> {
+        let min = f64::MIN_POSITIVE;
+        let log = axis(LOG, min, 1.0, 1.0)?;
+        assert_eq!(log.validate_series(&[&[min]])?, [vec![min]]);
+        let linear = axis(Linear, 0.0, 1.0, 1.0)?;
+        for tiny in [f64::from_bits(1), min.next_down()] {
+            assert!(axis(LOG, tiny, 1.0, 1.0).is_err());
+            assert!(log.validate_series(&[&[tiny]]).is_err());
+            assert_eq!(linear.validate_series(&[&[tiny]])?, [vec![tiny]]);
+        }
         Ok(())
     }
 
