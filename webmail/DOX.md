@@ -1807,6 +1807,17 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Notes dual-endpoint reconciliation (#1115)
+
+[The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
+cover one item with contiguous Classic and Setjoin revisions. Grants match the
+exact mailbox, item and surface (private original, shared copy or mail reference).
+Revocation halts replay and hides all results. Concurrent edits and tombstones
+remain available for review. Keep the input journal for rejected changes and
+explicit retries. An outage retains the last imported vector. Neither an import
+nor reconnection establishes continuous sync. Live server authorization, durable
+replay, UI and device wiring, and isolated Outlook Classic comparison remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
