@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,64 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. The X series extends this set below. Unknown functions
+evaluate to `#NAME?`.
+
+### Database functions (X26, #1100)
+
+`src/eval/database.rs` implements `DCOUNT`, `DCOUNTA`, `DGET`, `DAVERAGE`, `DMAX`,
+`DMIN`, `DSUM`, `DPRODUCT`, `DSTDEV`, `DSTDEVP`, `DVAR` and `DVARP`. Each call
+requires exactly `(database, field, criteria)`. Both ranges must have a header
+row and at least one further row. Scalars or array constants in place of
+ranges, missing arguments, header-only ranges and invalid fields give
+`#VALUE!`. Database headers must be nonempty text. A field is an integer
+from 1 through the database width or a case-insensitive header name. Duplicate
+labels resolve to the **first** column for both field selection and criteria.
+An index can select a later duplicate. The evaluator reads actual coordinates
+through the calculation overlay, including absent cells, and tracks the
+entire input ranges.
+
+Criteria are compiled once per call, with a limit of 65,536 grid cells
+(`#VALUE!` beyond it). Each row after the labels is an alternative. All
+nonblank tests in that row must pass, including repeated columns for bounds
+on the same field. Blank tests impose no constraint, so a wholly blank row
+accepts every record. A record counts once even if several rows match.
+Unknown labels return `#VALUE!`. An empty label is allowed over unused cells.
+Formulas producing ordinary criteria such as `="<="&A1` under known labels
+work. Excel's computed criteria that rebind relative formula references per
+record under a blank or unrelated label are unsupported. Nonempty tests under
+an empty label return `#VALUE!`.
+
+- Numbers and booleans test equality by type. Numeric text uses the evaluator's
+  finite number and percent parser. Comparisons accept `=`, `<>`, `<`, `<=`,
+  `>` and `>=`. Ordering requires matching types, so an empty cell never passes
+  `>=0` or `<=0`. A different type compares unequal. Bare `=` and `<>` test
+  blank and nonblank respectively, treating zero-length text as blank.
+- Plain text matches a case-insensitive prefix. Use `=Apple` for equality
+  or `<>Apple` to exclude that exact value. Wildcard patterns match the
+  entire text with `*` for zero or more characters, `?` for one and
+  `~*`, `~?`, `~~` for literals. Folding uses Unicode lowercase and ordering
+  uses lexical comparison without locale rules. Wildcard retries and record
+  comparisons consume the normal work budget. Exhaustion aborts recalculation
+  atomically.
+- Errors in headers, the field or criteria propagate. Errors in a record's
+  filter column fail ordinary tests but count as nonblank. Unselected
+  target errors are ignored. `DCOUNT` counts numbers including date serials.
+  `DCOUNTA` counts every present value including booleans, empty text and
+  errors. Both return zero on no matches.
+- `DGET` returns the unique target value, including errors (a blank gives
+  zero as a final result). No matching record gives `#VALUE!`. Multiple
+  matching records give `#NUM!`, regardless of target type.
+- Numeric aggregates skip blanks, text and booleans and propagate matching
+  target errors. With no numbers, `DSUM`, `DMIN`, `DMAX` and **`DPRODUCT`
+  return zero**, including when no rows match. `DAVERAGE`, `DVARP` and
+  `DSTDEVP` require one number. Sample `DVAR` and `DSTDEV` require two.
+  Insufficient numbers give `#DIV/0!` and nonfinite results give `#NUM!`.
+
+`tests/x26_database.rs` covers synthetic clean and poisoned XLSX caches,
+incremental recalculation after editing A1, full recalculation and save/reopen.
+**Native Windows Excel LTSC 2024 parity remains pending**, including empty
+`DPRODUCT`, `DGET` errors, computed criteria, wildcard and error-cell behavior.
 
 ### Defined-name API
 
@@ -620,9 +675,7 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). See the feature sections for additional integration suites. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
