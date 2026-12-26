@@ -21,6 +21,7 @@ pub mod freebusy_cache_guard;
 pub mod freebusy_horizon_guard;
 pub mod freebusy_sharing_policy;
 pub mod http;
+pub mod ical_alarm_cap_guard;
 pub mod ical_uid_dedup;
 mod ical_wire;
 pub mod ics_organizer_guard;
