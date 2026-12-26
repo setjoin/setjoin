@@ -2973,6 +2973,23 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP company transaction boundary (T04)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCompanyTransactionBoundary.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [scenarios](src/lib/erp/erpCompanyTransactionBoundary.test.ts) supply synthetic
+installation and reconfiguration receipts for the sample document table and
+read-only user and mailbox scope probes. Each checkout needs a fresh public HTTP
+PolicyGate receipt matching the authenticated selection and current membership.
+Expiry is exclusive. Only editors can write. The model derives ownership from
+the host fixture, checks the full row key and revision, and discards the scope
+on commit, rollback or denial. Only committed changes survive within a replay.
+
+No live server, UI, database, Odoo or migration runs here. T04 remains on hold.
+Acceptance still requires approved, isolated host verification through T03 and
+the normal authorization path on PostgreSQL 18.6, including forced RLS, privileges,
+rollback and connection reuse. This model grants no memberships or rollout approval.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
