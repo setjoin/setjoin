@@ -17,7 +17,7 @@ use crate::animation::{
 use crate::animation_timeline::MAX_TOTAL_DURATION_MS;
 use crate::ooxml::{child, is_el, parse_xml, A_NS, PM_NS};
 use crate::slide_diff::MAX_ELEMENTS_PER_SLIDE;
-use crate::{ObjectId, SlideTransition, SoundAction};
+use crate::{ObjectId, ReadOnlyCode, SlideTransition, SoundAction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackMode {
@@ -98,7 +98,10 @@ pub fn validate_slide_timing(
     )?;
     if let Some(xml) = timing_xml {
         check_tokens(xml)?;
-        let doc = parse_xml("p:timing", xml).map_err(|_| TimingError::InvalidTree)?;
+        let doc = parse_xml("p:timing", xml).map_err(|reason| match reason.code {
+            ReadOnlyCode::LimitExceeded => TimingError::XmlLimit,
+            _ => TimingError::InvalidTree,
+        })?;
         let root = doc.root_element();
         if !is_el(root, PM_NS, "timing") {
             return Err(TimingError::InvalidTree);
@@ -704,12 +707,11 @@ mod tests {
 
     #[test]
     fn bounds_the_entire_xml_before_visiting_effects() {
-        let deep = format!(
-            "{}{}",
-            "<p:par>".repeat(MAX_TIMING_DEPTH),
-            "</p:par>".repeat(MAX_TIMING_DEPTH)
-        );
-        assert_eq!(export(&deep), Err(TimingError::XmlLimit));
+        for depth in [MAX_TIMING_DEPTH, crate::ooxml::MAX_XML_DEPTH] {
+            let deep = format!("{}{}", "<p:par>".repeat(depth), "</p:par>".repeat(depth));
+            assert_eq!(export(&deep), Err(TimingError::XmlLimit));
+        }
+        assert_eq!(export("<p:par>"), Err(TimingError::InvalidTree));
         assert_eq!(
             export(&"<p:par/>".repeat(MAX_TIMING_NODES)),
             Err(TimingError::XmlLimit)
