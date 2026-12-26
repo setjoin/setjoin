@@ -2752,6 +2752,17 @@ block readiness. The checklist compares supplied digests and performs no scans.
 Cutover stays default-OFF even when every synthetic check passes. Live server,
 UI and E2E verification remain pending.
 
+#### Single runtime and sync verification (#772)
+
+The [pure TypeScript contract](src/lib/governance/singleRuntimeSyncContract.ts)
+and [synthetic tests](src/lib/governance/singleRuntimeSyncContract.test.ts)
+check one socket-activated `setjoind` authority, named package metadata,
+separate OCI candidate and runtime digests, and always-on `SyncCoordinator`
+defaults with plain offline policy. Stage-0 rollout stays OFF by default.
+A fixture match grants no upgrade authority. Historical Community V340
+acceptance does not qualify V001 signed release media. That verification,
+Enterprise certification and LTS, and live server, UI and E2E checks remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
