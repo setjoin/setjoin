@@ -66,12 +66,19 @@
 	}
 
 	// Match the Drive Git wire limits before showing a branch policy decision.
-	function validBranch(ref: string) {
-		return ref.startsWith('refs/heads/') && new TextEncoder().encode(ref).length <= 4096
+	function validBranch(value: string): string | null {
+		// Reject whitespace before cleaning can trim or strip it from the ref.
+		if (/[\p{White_Space}\uFEFF]/u.test(value)) return null;
+		const ref = clean(value);
+		const prefix = 'refs/heads/';
+		if (!ref.startsWith(prefix) || new TextEncoder().encode(ref).length > 4096) return null;
+		const branch = ref.slice(prefix.length);
+		return branch !== 'HEAD' && branch !== '@' && !branch.startsWith('refs/')
 			&& !ref.endsWith('.') && !ref.includes('..') && !ref.includes('@{')
-			&& !/[ ~^:?*[\\]/u.test(ref)
+			&& !/[~^:?*[\\]/u.test(ref)
 			&& ref.split('/').every(part =>
-				part.length > 0 && !part.startsWith('.') && !part.startsWith('-') && !part.endsWith('.lock'));
+				part.length > 0 && !part.startsWith('.') && !part.startsWith('-') && !part.endsWith('.lock'))
+			? ref : null;
 	}
 
 	function project(receipt: DriveGitPushCertReceipt) {
@@ -85,8 +92,8 @@
 			|| !['fresh', 'replayed', 'missing', 'invalid', 'unavailable'].includes(nonce)
 			|| !['allowed', 'rejected', 'unprotected', 'unavailable'].includes(protectedRef)) return null;
 
-		const ref = clean(refName);
-		if (!validBranch(ref)) return null;
+		const ref = validBranch(refName);
+		if (!ref) return null;
 
 		// A cleaned name may identify a different branch. Never infer approval from partial evidence.
 		const consistent = signature === 'verified' && nonce === 'fresh';
@@ -279,13 +286,14 @@
 			border-color: ButtonBorder;
 			box-shadow: none;
 		}
+		strong::before { border: 1px solid CanvasText; }
 		header :global(.sj-btn:disabled) {
 			border-color: GrayText;
 			color: GrayText;
 			opacity: 1;
 		}
 		h2:focus, header :global(.sj-btn:focus-visible) {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

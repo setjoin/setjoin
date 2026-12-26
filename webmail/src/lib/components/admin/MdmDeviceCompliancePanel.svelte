@@ -93,6 +93,7 @@
 	const uid = $props.id();
 	const copy = $derived({ ...messages[$locale], duration: durationFormatter(localeCode()) });
 	const name = $derived(displayName(device?.name));
+	const refresh = $derived(typeof onRefresh === 'function' ? onRefresh : null);
 	const current = $derived(device && name && Number.isSafeInteger(device.id) && device.id > 0
 		&& postures.includes(device.posture) ? device : null);
 	const deadline = $derived.by(() => {
@@ -110,15 +111,22 @@
 	});
 
 	$effect(() => {
-		if (deadline === null || deadline <= now) return;
-		const left = deadline - now;
-		// Wake at the next displayed second change, always 1–1000 ms away.
-		const timeout = setTimeout(() => { now = Date.now(); }, (left - 1) % 1000 + 1);
+		const end = deadline;
+		if (end === null) return;
+		let timeout: ReturnType<typeof setTimeout>;
+		const update = () => {
+			const time = Date.now();
+			now = time;
+			const left = end - time;
+			// Reschedule even when a 1 ms timeout reads the same clock value.
+			if (left > 0) timeout = setTimeout(update, (left - 1) % 1000 + 1);
+		};
+		update();
 		return () => clearTimeout(timeout);
 	});
 
 	$effect.pre(() => {
-		if ((!current || !onRefresh || refreshing) && actions?.contains(document.activeElement)) {
+		if ((!current || !refresh || refreshing) && actions?.contains(document.activeElement)) {
 			heading.focus();
 		}
 	});
@@ -128,7 +136,7 @@
 	}
 </script>
 
-<section class="mdm-panel" aria-labelledby="{uid}-title">
+<section class="mdm-panel" lang={$locale} aria-labelledby="{uid}-title">
 	<header>
 		<div>
 			<h2 id="{uid}-title" tabindex="-1" bind:this={heading}>{copy.title}</h2>
@@ -180,10 +188,10 @@
 				</dd>
 			</div>
 		</dl>
-		{#if onRefresh}
+		{#if refresh}
 			<div class="mdm-actions" bind:this={actions}>
 				<Button variant="secondary" disabled={refreshing} aria-describedby="{uid}-name"
-					onclick={() => { if (current && !refreshing) onRefresh?.(current.id); }}>
+					onclick={() => { if (current && !refreshing) refresh?.(current.id); }}>
 					{refreshing ? copy.refreshing : copy.refresh}
 				</Button>
 			</div>
@@ -238,6 +246,7 @@
 	[data-posture="grace"]::before { background: var(--warning-fg); }
 	.mdm-actions :global(button.sj-btn) {
 		height: auto;
+		padding-block: var(--space-1);
 		min-height: var(--control-height);
 		max-width: 100%;
 		white-space: normal;
@@ -268,7 +277,7 @@
 		dl > div { border-color: CanvasText; }
 		.mdm-actions :global(button.sj-btn:disabled) { color: GrayText; border-color: GrayText; }
 		h2:focus, .mdm-actions :global(button.sj-btn:focus-visible) {
-			outline: var(--space-0-5) solid CanvasText;
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}
