@@ -17,6 +17,7 @@ pub mod live_caption_policy;
 pub mod live_poll_guard;
 pub mod livekit;
 pub mod lobby_guest_policy;
+pub mod lobby_knock_rate_guard;
 pub mod lobby_pin_guard;
 pub mod lobby_rate_guard;
 pub mod participant_role_cap;
