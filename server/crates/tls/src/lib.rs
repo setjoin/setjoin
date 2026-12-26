@@ -3,6 +3,7 @@
 //! Dedicated to atomic PEM hot-reloading ([`ReloadingPem`]), direct HTTPS
 //! termination with optional mTLS [`PeerCertificate`] extraction ([`Frontend`]),
 //! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
+pub mod alpn_protocol_allow_guard;
 mod certificates;
 pub mod cipher_suite_floor_guard;
 mod policy;
