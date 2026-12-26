@@ -137,17 +137,17 @@ fn preflight(xml: &str) -> Result<()> {
     let mut rest = xml;
     let mut depth = 0usize;
     while let Some((_, tag)) = rest.split_once('<') {
-        let end = if tag.starts_with("!--") {
-            Some("-->")
-        } else if tag.starts_with("![CDATA[") {
-            Some("]]>")
-        } else if tag.starts_with('?') {
-            Some("?>")
-        } else {
-            None
-        };
-        if let Some(end) = end {
-            rest = tag.split_once(end).ok_or(Error::InvalidXml)?.1;
+        // Opening delimiters cannot also supply bytes of the terminator.
+        if let Some(comment) = tag.strip_prefix("!--") {
+            rest = comment.split_once("-->").ok_or(Error::InvalidXml)?.1;
+            continue;
+        }
+        if let Some(cdata) = tag.strip_prefix("![CDATA[") {
+            rest = cdata.split_once("]]>").ok_or(Error::InvalidXml)?.1;
+            continue;
+        }
+        if let Some(instruction) = tag.strip_prefix('?') {
+            rest = instruction.split_once("?>").ok_or(Error::InvalidXml)?.1;
             continue;
         }
         if tag.starts_with('!') {
@@ -189,9 +189,18 @@ fn parse<'a>(xml: &'a str, namespace: &str, root: &str) -> Result<Document<'a>> 
     if !doc.root_element().has_tag_name((namespace, root)) {
         return Err(Error::InvalidPart);
     }
+    check_nodes(&doc)?;
+    Ok(doc)
+}
+
+fn check_nodes(doc: &Document<'_>) -> Result<()> {
     for n in doc.descendants() {
         if n.is_pi() {
             return Err(Error::UnsupportedMarkup);
+        }
+        // ancestors() includes the element itself. Exclude the synthetic document root.
+        if n.is_element() && n.ancestors().filter(Node::is_element).count() > MAX_XML_DEPTH {
+            return Err(Error::Limit);
         }
         if n.tag_name().name().len() > 128
             || n.attributes()
@@ -206,7 +215,7 @@ fn parse<'a>(xml: &'a str, namespace: &str, root: &str) -> Result<Document<'a>> 
             return Err(Error::InvalidXml);
         }
     }
-    Ok(doc)
+    Ok(())
 }
 
 fn word_part<'a>(xml: &'a str, root: &str) -> Result<Document<'a>> {
@@ -646,6 +655,42 @@ mod tests {
         }
         assert!(single(&format!("<!DOCTYPE hdr>{}", header(""))).is_err());
         assert!(single(&header("<w:p>")).is_err());
+    }
+
+    #[test]
+    fn terminators_cannot_overlap_opening_delimiters() {
+        for incomplete in ["<!-->", "<!--->", "<?>"] {
+            assert_eq!(preflight(&header(incomplete)), Err(Error::InvalidXml));
+        }
+        assert!(single(&header("<!-->--><!--->-->")).is_ok());
+    }
+
+    #[test]
+    fn fake_tags_in_comments_cannot_reset_depth() {
+        let open = "<w:p>".repeat(60);
+        let close = "</w:p>".repeat(60);
+        // The second comment balances the fake closing tags for a vulnerable scanner.
+        let xml = header(&format!(
+            "{open}<!-->{close}-->{open}{close}<!-->{open}-->{close}"
+        ));
+        assert_eq!(preflight(&xml), Err(Error::Limit));
+        assert_eq!(single(&xml), Err(Error::Limit));
+    }
+
+    #[test]
+    fn parsed_depth_counts_the_root_and_empty_leaf_independently_of_preflight() {
+        for (n, expected) in [
+            (MAX_XML_DEPTH - 2, Ok(())),
+            (MAX_XML_DEPTH - 1, Err(Error::Limit)),
+        ] {
+            let xml = header(&format!(
+                "{}<w:br/>{}",
+                "<w:p>".repeat(n),
+                "</w:p>".repeat(n)
+            ));
+            let doc = Document::parse(&xml).unwrap();
+            assert_eq!(check_nodes(&doc), expected);
+        }
     }
 
     #[test]
