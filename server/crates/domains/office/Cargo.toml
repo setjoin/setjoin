@@ -14,6 +14,7 @@ setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 setjoin-authz = { path = "../../authz" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+setjoin-presentation-format = { path = "../../presentation-format" }
 setjoin-spreadsheet = { path = "../../spreadsheet" }
 zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate2"] }
 

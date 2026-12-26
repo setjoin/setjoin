@@ -112,7 +112,7 @@ pub const CHUNK_REGISTER: SqlContract = SqlContract {
 pub const DOCX_SPACE_LOCK: SqlContract = SqlContract {
     id: "office.docx_space_lock",
     domain: "office",
-    sql: "SELECT pg_advisory_xact_lock(hashtextextended('office-docx:'||l.space_id::text,0))
+    sql: "SELECT pg_advisory_xact_lock(hashtextextended('office-space:'||l.space_id::text,0))
           FROM office_editor_launches l
           WHERE l.actor_user_id=$1 AND l.id=$2::text::uuid AND l.token_hash=$3
             AND office_wopi_callback_allowed(l.id,$3,'modify_content')
@@ -145,6 +145,39 @@ pub const XLSX_NEEDS_UPLOAD: SqlContract = SqlContract {
     id: "office.xlsx_needs_upload",
     domain: "office",
     sql: "SELECT office_wopi_callback_allowed($1::text::uuid,$2,'modify_content') AND NOT EXISTS (SELECT 1 FROM office_editor_launches l JOIN office_save_receipts r ON r.session_id=l.session_id WHERE l.id=$1::text::uuid AND l.actor_user_id=$3 AND r.operation_key=$4)",
+    params: &[Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::BOOL)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+/// XLSX and PPTX pin the space from the launch. Use the same key as
+/// DOCX_SPACE_LOCK, which resolves the space while checking live authority.
+pub const PPTX_SPACE_LOCK: SqlContract = SqlContract {
+    id: "office.pptx_space_lock",
+    domain: "office",
+    sql: "SELECT pg_advisory_xact_lock(hashtextextended('office-space:'||$1::bigint::text,0))",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::VOID)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub(crate) use PPTX_SPACE_LOCK as HANDOFF_SPACE_LOCK;
+
+/// Avoid staging new claims for a replay or a denied callback. The reducer
+/// still decides every save, including the precise refusal on a stale launch.
+pub const PPTX_UPLOAD_REQUIRED: SqlContract = SqlContract {
+    id: "office.pptx_upload_required",
+    domain: "office",
+    sql: "SELECT office_wopi_callback_allowed($1::text::uuid,$2,'modify_content')
+          AND NOT EXISTS (
+            SELECT 1 FROM office_save_receipts r
+            JOIN office_editor_launches l ON l.session_id=r.session_id AND l.space_id=r.space_id
+            WHERE l.id=$1::text::uuid AND l.actor_user_id=$3 AND r.operation_key=$4
+          )",
     params: &[Type::TEXT, Type::TEXT, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::BOOL)],
     scope: SqlScope::UserScoped,
@@ -313,6 +346,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DOCX_SPACE_LOCK,
     DOCX_CHANGE_SEQ,
     XLSX_NEEDS_UPLOAD,
+    PPTX_SPACE_LOCK,
+    PPTX_UPLOAD_REQUIRED,
     WOPI_SAVE_ACCEPT,
     ADMIN_REASON_REQUIRED,
     ADMIN_LIST,

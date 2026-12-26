@@ -6316,6 +6316,7 @@ dependencies = [
  "setjoin-db",
  "setjoin-office-docx",
  "setjoin-pg",
+ "setjoin-presentation-format",
  "setjoin-spreadsheet",
  "setjoin-sql-catalog",
  "sha2 0.10.9",

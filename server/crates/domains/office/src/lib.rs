@@ -1,7 +1,8 @@
-//! Token-authenticated Office reducer boundary. No family dependencies.
+//! Token-authenticated Office reducer boundary and DOCX, XLSX and PPTX version handoffs.
 #![forbid(unsafe_code)]
 
 pub mod docx_handoff;
+pub mod pptx_handoff;
 pub mod sql;
 pub mod xlsx_handoff;
 pub use sql::SQL_CONTRACTS;

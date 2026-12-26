@@ -448,14 +448,8 @@ impl Prepared {
         let env = user_envelope(user.user(), user.generation(), request.operation);
         factory
             .run_user_effect_write(user, &env, deadline(), async move |tx| {
-                // Registration takes FOR SHARE on the space that quota charging
-                // later updates. Order competing handoffs before either takes
-                // that lock. This namespace cannot collide with a g/sN chunk.
-                tx.query_contract(
-                    &sql::CHUNK_ADVISORY_LOCK,
-                    &[&"xlsx-space", &pin.space.to_string()],
-                )
-                .await?;
+                tx.query_contract(&sql::HANDOFF_SPACE_LOCK, &[&pin.space])
+                    .await?;
                 let rows = tx
                     .query_contract(
                         &sql::XLSX_NEEDS_UPLOAD,
