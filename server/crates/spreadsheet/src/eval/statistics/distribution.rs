@@ -249,6 +249,26 @@ fn beta(a: f64, b: f64, odds: f64, ctx: &mut EvalContext<'_>) -> StatResult<Tail
     Err(Value::error(ERR_NUM))
 }
 
+// If the odds or their reciprocal would be subnormal, the smaller beta
+// argument is below 3e-308. The relative correction to the leading term
+// is then below 1e-297 for the allowed F degrees. Return the log kernel
+// and the side of that small tail without forming the product or 1/x.
+fn fisher_limit(n: f64, d: f64, x: f64) -> Option<(f64, bool)> {
+    let ratio = n / d;
+    let (a, b, log_x, right) = if x <= f64::MIN_POSITIVE / ratio {
+        (n / 2.0, d / 2.0, x.ln(), false)
+    } else if x >= f64::MIN_POSITIVE.recip() / ratio {
+        (d / 2.0, n / 2.0, -x.ln(), true)
+    } else {
+        return None;
+    };
+    // Combine log(x*a/b) with the beta normalization analytically.
+    let kernel = a * log_x + (a + b) * (a / b).ln_1p() + gamma_remainder(a + b)
+        - gamma_remainder(a)
+        - gamma_remainder(b);
+    Some((kernel, right))
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Distribution {
     Chi(f64),
@@ -261,7 +281,15 @@ impl Distribution {
     pub fn tails(self, x: f64, ctx: &mut EvalContext<'_>) -> StatResult<Tails> {
         match self {
             Self::Chi(df) => gamma(df / 2.0, x / 2.0, ctx),
-            Self::Fisher(n, d) => beta(n / 2.0, d / 2.0, (n / d) * x, ctx),
+            Self::Fisher(n, d) => {
+                if let Some((kernel, right)) = fisher_limit(n, d, x) {
+                    let shape = if right { d / 2.0 } else { n / 2.0 };
+                    let small = Tails::lower((kernel - shape.ln()).exp());
+                    return Ok(if right { small.swapped() } else { small });
+                }
+                beta(n / 2.0, d / 2.0, (n / d) * x, ctx)
+            }
+            Self::Student(df) if df >= 1e20 => normal(x, ctx),
             // The Cauchy tail can remain representable even when 1/x²
             // underflows in the beta argument.
             Self::Student(1.0) => Ok(Tails::symmetric(x, 2.0 * 1.0_f64.atan2(x.abs()) / PI)),
@@ -279,9 +307,13 @@ impl Distribution {
             Self::Fisher(n, _) if x == 0.0 => at_zero(n, 1.0),
             Self::Chi(df) => (gamma_kernel(df / 2.0, x / 2.0) - x.ln()).exp(),
             Self::Fisher(n, d) => {
+                if let Some((kernel, _)) = fisher_limit(n, d, x) {
+                    return (kernel - x.ln()).exp();
+                }
                 let (u, v) = fractions((n / d) * x);
                 (beta_kernel(n / 2.0, d / 2.0, u, v) - x.ln()).exp()
             }
+            Self::Student(df) if df >= 1e20 => Self::Normal.density(x),
             Self::Student(df) => {
                 let a = df / 2.0;
                 let log_ratio =

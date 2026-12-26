@@ -56,6 +56,10 @@ fn calculate(name: &str, args: &mut Args, ctx: &mut EvalContext<'_>) -> StatResu
         }
         "T.TEST" => {
             let (a, b) = (argument(args)?, argument(args)?);
+            // Sample errors take precedence over selectors and paired lengths.
+            if let Some(literal) = a.error_literal().or_else(|| b.error_literal()) {
+                return Err(Value::error(literal));
+            }
             let tails = number(args)?.trunc();
             let kind = number(args)?.trunc();
             if !matches!(tails, 1.0 | 2.0) || !matches!(kind, 1.0 | 2.0 | 3.0) {
@@ -74,14 +78,18 @@ fn calculate(name: &str, args: &mut Args, ctx: &mut EvalContext<'_>) -> StatResu
             let sample = Sample::from_value(argument(args)?)?;
             let x = number(args)?;
             let sigma = match args.next() {
-                None | Some(Value::Empty) => sample.variance()?.sqrt(),
-                Some(value) => value.coerce_number().map_err(Value::Error)?,
+                None | Some(Value::Empty) => None,
+                Some(value) => Some(value.coerce_number().map_err(Value::Error)?),
+            };
+            if sample.n == 0.0 {
+                return Err(Value::error(ERR_NA));
+            }
+            let sigma = match sigma {
+                Some(sigma) => sigma,
+                None => sample.variance()?.sqrt(),
             };
             if sigma <= 0.0 {
                 return Err(Value::error(ERR_NUM));
-            }
-            if sample.n == 0.0 {
-                return Err(Value::error(ERR_NA));
             }
             let z = ((sample.origin - x) + sample.offset) / (sigma / sample.n.sqrt());
             Ok(Normal.tails(z, ctx)?.right)

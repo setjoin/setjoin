@@ -149,6 +149,11 @@ fn densities_endpoints_and_small_tails() {
         ("CHISQ.DIST.RT(200,2)", 3.720075976020836e-44),
         ("CHISQ.INV.RT(1E-100,2)", 460.51701859880916),
         ("CHISQ.DIST(100000000,100000000,TRUE)", 0.5000188063194537),
+        // Independent integration of the standardized gamma density.
+        ("CHISQ.DIST(99900000,100000000,TRUE)", 7.56028505272753e-13),
+        ("CHISQ.DIST(100100000,100000000,TRUE)", 0.9999999999992184),
+        ("CHISQ.DIST.RT(100100000,100000000)", 7.816251316889679e-13),
+        ("F.DIST(1,4,4,TRUE)", 0.5),
         ("F.DIST(1.5,4,6,FALSE)", 0.25),
         ("F.DIST(0,2,4,FALSE)", 1.0),
         ("F.INV(0,3,7)", 0.0),
@@ -174,6 +179,7 @@ fn sample_shapes_coercions_and_symmetry() {
     for (formula, expected) in [
         ("CHISQ.TEST({3,1;3,1},{2,2;2,2})", 0.15729920705028513),
         ("CHISQ.TEST({1,2,4},{2,2,4})", 0.7788007830714049),
+        ("CHISQ.TEST({1,2,4},{2,\"skip\",4})", 0.7788007830714049),
         ("F.TEST({2,5,7,10,13},{1,2,4,8})", 0.6220740899919361),
         (
             "F.TEST({1000000000001,1000000000002,1000000000004,1000000000008},{2,5,7,10,13})",
@@ -234,8 +240,76 @@ fn complement_reciprocity_and_inversion() {
 }
 
 #[test]
+fn paired_errors_precede_shape_and_selectors() {
+    for formula in [
+        "T.TEST(#REF!,{1,2},2,1)",
+        "T.TEST({1,2},#REF!,2,1)",
+        "T.TEST(#REF!,#N/A,0,4)",
+        "T.TEST({1,2},#REF!,\"bad\",1)",
+    ] {
+        assert_eq!(
+            result(formula),
+            CellValue::Error("#REF!".into()),
+            "{formula}"
+        );
+    }
+    let mut book = workbook(1.0);
+    book.set_cell_value(0, a1("A1"), CellValue::Error("#REF!".into()))
+        .unwrap();
+    book.set_formula(0, a1("E1"), "T.TEST(A1,B1:B3,2,1)")
+        .unwrap();
+    assert_eq!(
+        book.evaluate_cell(0, a1("E1")).unwrap(),
+        CellValue::Error("#REF!".into())
+    );
+}
+
+#[test]
+fn student_normal_limit() {
+    for (formula, expected) in [
+        ("T.DIST.RT(2,1E200)", 0.02275013194817921),
+        ("T.DIST(0.5,1E308,TRUE)", 0.6914624612740131),
+        ("T.DIST(0.5,1E308,FALSE)", 0.3520653267642995),
+        ("T.INV.2T(0.05,1E200)", 1.959963984540054),
+        ("CONFIDENCE.T(0.05,1,1E200)", 1.959963984540054e-100),
+    ] {
+        close(result(formula), expected, formula);
+    }
+}
+
+#[test]
+fn fisher_tails_survive_extreme_odds() {
+    // At d2=1 the leading right tail is sqrt(2/(pi*x)) times
+    // (1 - 1/(4*d1) + O(d1^-2)). Reciprocity gives the left tail.
+    for (formula, expected) in [
+        ("F.INV.RT(1E-150,1000000000,1)", 6.3661977204927145e299),
+        (
+            "F.DIST.RT(F.INV.RT(1E-150,1000000000,1),1000000000,1)",
+            1e-150,
+        ),
+        ("F.DIST(1E-308,1,9000000000,TRUE)", 7.978845607807019e-155),
+        ("F.DIST(1E-308,1,9000000000,FALSE)", 3.9894228039035095e153),
+        ("F.DIST.RT(1E308,9000000000,1)", 7.978845607807019e-155),
+        ("F.DIST(0,1,9000000000,TRUE)", 0.0),
+    ] {
+        close(result(formula), expected, formula);
+    }
+}
+
+#[test]
 fn worksheet_errors_and_arity() {
     for (formula, error) in [
+        ("Z.TEST(A1:A3,2)", "#N/A"),
+        ("Z.TEST(A1:A3,2,)", "#N/A"),
+        ("Z.TEST({\"a\"},1)", "#N/A"),
+        ("Z.TEST({\"a\"},1,1)", "#N/A"),
+        ("Z.TEST({\"a\"},1,#REF!)", "#REF!"),
+        ("Z.TEST({\"a\"},1,\"bad\")", "#VALUE!"),
+        ("CHISQ.DIST(0,1,FALSE)", "#NUM!"),
+        ("F.DIST(0,1,5,FALSE)", "#NUM!"),
+        ("T.INV.2T(1E-310,1)", "#NUM!"),
+        ("T.TEST({1,1},{2,2},2,3)", "#DIV/0!"),
+        ("F.TEST({1E200,-1E200},{1,2})", "#NUM!"),
         ("CHISQ.DIST(-1,3,TRUE)", "#NUM!"),
         ("CHISQ.DIST.RT(2,0.99)", "#NUM!"),
         ("CHISQ.DIST.RT(2,10000000001)", "#NUM!"),
@@ -244,6 +318,7 @@ fn worksheet_errors_and_arity() {
         ("CHISQ.INV.RT(0,2)", "#NUM!"),
         ("CHISQ.TEST({1,2},{1;2})", "#N/A"),
         ("CHISQ.TEST({1},{1})", "#N/A"),
+        ("CHISQ.TEST(A1,1)", "#N/A"),
         ("CHISQ.TEST({1},{0})", "#DIV/0!"),
         ("CHISQ.TEST({1,2},{0,2})", "#DIV/0!"),
         ("CHISQ.TEST({1,2},{1,-1})", "#DIV/0!"),
@@ -252,6 +327,7 @@ fn worksheet_errors_and_arity() {
         ("F.DIST(1,10000000000,2,TRUE)", "#NUM!"),
         ("F.INV(1,3,7)", "#NUM!"),
         ("F.INV.RT(0,3,7)", "#NUM!"),
+        ("F.INV.RT(1.1,3,7)", "#NUM!"),
         ("F.TEST({1},{1,2})", "#DIV/0!"),
         ("F.TEST({1,2},{4,4})", "#DIV/0!"),
         ("CONFIDENCE.T(0.01,1,1)", "#DIV/0!"),

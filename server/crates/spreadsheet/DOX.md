@@ -400,26 +400,31 @@ when false. Right tails are evaluated directly when small.
   a vector. Unequal shapes, empty shapes and singleton tables give `#N/A`.
   Nonpositive numeric expectations give `#DIV/0!`.
 - `F.DIST`, `F.DIST.RT`, `F.INV` and `F.INV.RT` use regularized beta
-  with shapes d1/2 and d2/2 and odds x·d1/d2. Both F and chi-square
+  with shapes d1/2 and d2/2 and odds x·d1/d2. When the odds or their
+  reciprocal would be subnormal, the density and smaller tail use the
+  leading beta term in log space. Both F and chi-square
   require x ≥ 0. Their left inverses accept [0,1) and right inverses
   (0,1]. `F.TEST` uses the ratio of sample variances and twice the smaller
   tail. Either zero variance or fewer than two observations gives `#DIV/0!`.
 - `T.DIST`, `T.DIST.RT`, `T.DIST.2T`, `T.INV` and `T.INV.2T` use
   symmetry and regularized beta with shapes df/2 and 1/2 and odds df/x².
-  At df = 1 the Cauchy atan2 formula avoids underflow. The two-tailed
+  At df = 1 the Cauchy atan2 formula avoids underflow. At df ≥ 10²⁰ the
+  density and tails use the standard normal limit. The two-tailed
   distribution requires x ≥ 0. The signed inverse accepts (0,1) and
   the two-tailed inverse accepts (0,1] and solves the right tail at p/2.
   `T.TEST` multiplies the right probability at |t| by the tail count
   (1 or 2). Type 1 pairs positions, skipping incomplete pairs and giving
   `#N/A` for unequal lengths. Type 2 pools sums of squared deviations.
   Type 3 uses Welch's variance and fractional Welch–Satterthwaite degrees.
+  Top-level sample errors propagate before selector or length checks.
   Tail count and type truncate before validation. Insufficient samples and
   zero standard error give `#DIV/0!`.
 - `CONFIDENCE.NORM` and `CONFIDENCE.T` return the right quantile at
   alpha/2 times sigma/√n for 0 < alpha < 1 and sigma > 0. Student's law
   uses n − 1 degrees and returns `#DIV/0!` at n = 1. `Z.TEST` returns the
   normal right tail at (mean − x)/(sigma/√n). An omitted sigma uses
-  the sample standard deviation, requiring two observations (`#DIV/0!`).
+  the sample standard deviation, giving `#DIV/0!` for one observation.
+  An empty numeric sample gives `#N/A` after explicit sigma coercion.
   Nonpositive sigma gives `#NUM!`. The normal tails use gamma Q at
   shape 1/2 and argument z²/2 with sign reflection.
 
