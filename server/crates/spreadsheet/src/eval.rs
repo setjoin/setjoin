@@ -55,6 +55,7 @@ mod stats_var;
 mod regression;
 mod statistics;
 mod discrete;
+mod finance;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2659,6 +2660,11 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 "NA" => Value::error(ERR_NA),
                 _ => Value::Bool(name == "TRUE"),
             }
+        }
+        "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
+        | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
+        | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {
+            finance::evaluate(name, args, ctx)
         }
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "BINOM.DIST" | "BINOM.DIST.RANGE" | "BINOM.INV" | "POISSON.DIST" | "NEGBINOM.DIST" | "HYPGEOM.DIST" | "PERMUT" | "PERMUTATIONA" | "PROB") => discrete::evaluate(name, args, ctx),
         _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CHISQ.TEST" | "F.TEST" | "T.TEST" | "Z.TEST" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.RT" | "T.DIST.2T" | "T.INV" | "T.INV.2T") => statistics::evaluate(name, args, ctx),

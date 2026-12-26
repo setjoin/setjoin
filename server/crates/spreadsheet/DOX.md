@@ -1625,6 +1625,84 @@ edits, incremental and full calculation, and XLSX save/reopen. **Native
 Windows Excel LTSC 2024 parity remains pending**, including the zero-mean
 case, coercion, numerical rounding and file interchange.
 
+### Cash flows, loans and rates (X20, #1094)
+
+`src/eval/finance.rs` consumes evaluated scalar, array and reference arguments
+through the ordinary dependency graph. Results are finite `f64` scalars or
+worksheet errors. Scalar arguments use C02 number coercion. Bad arity and
+uncoercible scalars give `#VALUE!`. Input errors propagate. Invalid numeric
+domains and nonfinite results give `#NUM!` unless specified below.
+
+- `NPV` discounts the first value by one period, then the second by two,
+  across argument boundaries. A rate of −1 gives `#DIV/0!`. `IRR` and
+  `MIRR` start at period zero. These three skip text, logical and blank
+  entries in references and arrays, retaining numeric zero periods.
+  Sums use Neumaier compensation. For `MIRR`, discount negative flows
+  to time zero at the finance rate and compound positives to the final
+  period at the reinvestment rate. Take the growth rate of the ratio
+  of those magnitudes over length minus one periods. Both rates must
+  exceed −1. Missing either sign gives `#DIV/0!`. `FVSCHEDULE` compounds
+  the principal in order with fused multiply-add. Blanks leave the
+  balance unchanged and nonnumeric schedule entries give `#VALUE!`.
+- `XNPV` and `XIRR` pair numeric amounts and serials in row-major order.
+  Validate truncated days with `Workbook::serial_day`, combine amounts
+  on the same day and use actual days from the **first input date**
+  divided by 365. Later entries can be unordered. Invalid serials give
+  `#VALUE!`. Earlier days, unequal lengths, missing positions in sparse
+  ranges and missing signs give `#NUM!`. `XNPV` requires a positive rate.
+  `XIRR` takes an optional guess and can solve for a negative return.
+- `src/eval/finance/tvm.rs` uses positive receipts and negative payments.
+  For rate r, periods n and timing d, set x = ln_1p(r), q = exp(x) and
+  A(n) = exp_m1(n x) / r with A(n) = n at zero. `FV`, `PV`, `PMT`,
+  `NPER` and `RATE` solve
+  `pv * q^n + pmt * (1 + d*r) * A(n) + fv = 0`.
+  Timing must be exactly 0 (end, default) or 1 (beginning). Omitted
+  balances default to zero. These functions require r > −1. `NPER`
+  uses ln_1p of the relative change near unity and the linear limit
+  at zero. Zero periods in `PMT` or zero rate and payment in `NPER`
+  give `#DIV/0!`.
+- `IPMT` and `PPMT` require a period in 1 through n. An advance payment
+  has zero interest in period one. Other periods use the forward balance
+  for negative rates and discounted remaining payments otherwise.
+  `ISPMT` uses zero-based equal principal, `-pv*r*(n-period)/n`, with
+  `#DIV/0!` for zero periods. `CUMIPMT` and `CUMPRINC` require positive
+  rate, periods and present value plus `1 <= start <= end <= n`.
+  Truncate validated endpoints and sum the geometric principal factors
+  `q^-(n-k+1)` for ordinary payments k in constant time. Below a maximum
+  log discount of 1e-4, sum the cubic expansion of one minus each
+  discount for interest to avoid cancellation.
+- `EFFECT` and `NOMINAL` convert positive rates with ln_1p and exp_m1
+  after truncating annual frequency to an integer of at least one.
+  `PDURATION` divides log(fv/pv) by ln_1p(rate). `RRI` applies exp_m1
+  to log(fv/pv) divided by periods. Both require positive inputs and
+  accept their XLSX `_xlfn.` spellings.
+
+`src/eval/finance/solver.rs` solves `IRR`, `XIRR` and `RATE` in log space
+from a default 10% guess. Reject guesses at or below −1, same-sign
+flows, nonpositive `RATE` periods and unsolved roots with `#NUM!`.
+Shift the valuation to the first or last flow to bound exponentials.
+`RATE` nets endpoint payments and differentiates the geometric sum,
+using its log derivative through the linear term for
+`abs(x) * max(1, payment count) < 1e-5`. Try 16 Newton steps capped at
+one log unit. Then search both sides of the guess for a sign change,
+doubling a 0.01 log radius up to 18 times, and bisect up to 80 times.
+Accept a positive finite gross magnitude with absolute residual at most
+16 times machine epsilon times the sum of absolute scaled terms, and
+either zero residual or a Newton correction of at most 1e-13 log units.
+Try one final correction and keep it only if it improves the residual.
+Each sample charges the evaluator per retained flow or once for `RATE`.
+The existing atomic work limits still apply. Root selection can depend
+on the guess when several solutions exist.
+
+`cargo test -p setjoin-spreadsheet --test x20_finance_cf` exercises
+synthetic reference values, sign and domain errors, tiny rates,
+financial identities and clean and poisoned XLSX caches through an A1
+edit, incremental and full calculation, save and reopen. Numeric checks
+use `1e-10 * max(1, abs(expected))` with tiny results scaled explicitly.
+Cache and formula snapshots must match exactly. Native Windows Excel
+LTSC 2024 parity, including multiple-root selection and error cases,
+remains pending in the authorized isolated environment.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
