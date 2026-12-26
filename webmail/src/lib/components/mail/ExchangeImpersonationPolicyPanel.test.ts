@@ -180,6 +180,33 @@ describe('ExchangeImpersonationPolicyPanel', () => {
 		expect(screen.getAllByRole('button')).toHaveLength(1);
 	});
 
+	it('keeps one scope under review and blocks other rows across a refresh until completion', async () => {
+		const { onRevoke, props, rerender } = mountPanel();
+		const pending = Promise.withResolvers<void>();
+		onRevoke.mockReturnValueOnce(pending.promise);
+		const other = screen.getByRole('button', { name: /assignment-1/ });
+		await fireEvent.click(trigger());
+		await fireEvent.click(other);
+		expect(screen.getByRole('dialog')).toHaveTextContent(filter.id);
+		await fireEvent.click(confirmButton());
+		expect(onRevoke).toHaveBeenCalledExactlyOnceWith(filter.id);
+
+		const replacement = vi.fn();
+		await rerender({ ...props, scopes: [ou], onRevoke: replacement });
+		expect(screen.getByRole('list')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByRole('button')).toBeDisabled();
+		await fireEvent.click(screen.getByRole('button'));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		pending.resolve();
+		await pending.promise;
+		await tick();
+		expect(screen.getByRole('button')).toBeEnabled();
+		expect(screen.queryByRole('status')).toBeNull();
+		await fireEvent.click(screen.getByRole('button'));
+		await fireEvent.click(confirmButton());
+		expect(replacement).toHaveBeenCalledExactlyOnceWith(ou.id);
+	});
+
 	it('retires confirmation on scope replacement, invalid data, handler changes and lost access', async () => {
 		const { props, onRevoke, rerender } = mountPanel();
 		const replacement = vi.fn();

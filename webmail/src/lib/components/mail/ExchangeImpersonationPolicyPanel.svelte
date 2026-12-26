@@ -112,6 +112,7 @@
 
 	const headingId = $props.id();
 	const text = $derived(copy[$locale]);
+	// Keep all rows locked across snapshot and handler changes until the request settles.
 	let busy = $state(false);
 
 	// A new snapshot or change in authority retires both the dialog and late feedback.
@@ -131,7 +132,7 @@
 	const selected = $derived(view?.interaction.selected);
 
 	function openDialog(row: ExchangeImpersonationScope) {
-		if (!view?.revoke || busy || view.interaction.stale || row.status !== 'active'
+		if (!view?.revoke || busy || selected || view.interaction.stale || row.status !== 'active'
 			|| view.interaction.requested.includes(row.id)) return;
 		view.interaction.failed = false;
 		const { id, actor, scopeType, target, excludeAdmins, status } = row;
