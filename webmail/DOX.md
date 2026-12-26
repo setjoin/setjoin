@@ -3495,6 +3495,28 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### ERP warehouse stock reconciliation (T40)
+
+[`erpCardT40.ts`](src/lib/erp/erpCardT40.ts) and its
+[synthetic tests](src/lib/erp/erpCardT40.test.ts) define a Stage-0 pure
+synthetic TypeScript ERP boundary model. It stays default-OFF with
+`enabled: false`, `g0Status: 'no-go'` and `liveVerification: 'pending'`.
+
+Each read covers one company, product and warehouse. The synthetic warehouse
+keeper needs a current grant for each requested location. Grants expire at
+the start of the stated day. Quantities use safe whole counts of the T37
+base unit. The model groups rows by location, lot and owner and omits cost.
+A complete empty read yields zero totals. Invalid or unauthorized evidence
+returns `null`. A second receipt must reproduce the same scope and rows.
+
+Separate same-order and different-order fixtures bind two frozen movement
+receipts to one interleaving and check an independent readback. The T10
+observation of 5 on hand, 8 reserved and −3 available stays in frozen
+evidence. Reconciliation reports the product rule separately. The reservation
+preview blocks overbooking even while policy is undecided and never authorizes execution.
+T10 and T37 integration and acceptance remain pending. T41 picking is outside
+this model. There is no live server, UI, database, Odoo or migration execution.
+
 #### Agent authorization and approval policy (W06, #896)
 
 The [pure Stage-0 contract](src/lib/acceptance/webmail06ApprovalPolicy.ts)
