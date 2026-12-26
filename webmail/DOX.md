@@ -627,6 +627,21 @@ checks provide no authorization to purge real mail or change release settings.
 
 ### Compose (`src/lib/components/ComposeScreen.svelte`)
 
+**Sent copy (#987)** — [SentCopyPicker](src/lib/components/mail/SentCopyPicker.svelte)
+uses [per-compose state](src/lib/mail/sentCopy.svelte.ts). Untouched messages
+keep server-managed Sent. Switching sender mailboxes clears the selection.
+Explicit destinations require online verification after staging. Mailbox/get
+can include delegated rows, so check the account, ownership and add rights
+separately. Shared filing requires full access. Scheduled mail uses the default
+because its creation receipt identifies a draft. Held and queued messages
+have no confirmed Sent copy to move.
+
+After immediate acceptance, only the creation receipt's `id` identifies the
+Sent message. Recheck access and patch its two folder memberships with
+online Email/set, preserving other labels. If filing fails, the window
+keeps a copy-only retry past the undo timeout. Closing it or reloading ends
+that in-memory recovery. No recovery path submits a message.
+
 Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `position: relative` root. Opened by `composeStore` (`src/lib/stores/compose.ts`) on `c` shortcut or compose button. Minimize keeps the editor mounted.
 
 **Multi-compose sessions (QoL #18):** `composeStore` in `compose.ts` is no longer a one-window singleton — it holds `sessions: ComposeSession[]` (each `{id, opts, minimized, subject, recipient, saveError}`). `+layout.svelte` renders ONE `<ComposeScreen session={s}>` per session, **keyed by id**, so every window keeps its OWN live `ComposeStore` + TipTap editor. Minimize CSS-hides the panel (`display:none`) — it is **never unmounted** (that would lose in-flight uploads + unsaved edits). Invariant: **exactly one session maximized** — `open(opts)` minimizes the current + maximizes the new (swap; returns the new id, or `null` at the 3-session cap → `inbox`'s `openComposeInContext` toasts `compose.cap_reached`), `restore(id)` swaps symmetrically. Each ComposeScreen pushes `{subject, recipient, saveError}` to its session via `setMeta` (dedupes to avoid an effect↔store loop). The minimized dock is **`ComposeDock.svelte`** (rendered once in `+layout`): one `<button>` bar per minimized session (subject/recipient truncated, **roving tabindex** + Arrow-key nav, an autosave-error badge when `saveError`, a close X). On the auto-minimize swap, focus moves into the new maximized compose (its own focus effect) and a polite `aria-live` region in `+layout` announces `compose.auto_minimized_announce`. Field ids are per-window (`cmp-{sessionId}-to` etc.) so concurrent windows don't collide. ComposeScreen falls back to `sessions[0]` when rendered without a `session` prop (unit tests). Store spec: `compose.test.ts`; dock spec: `ComposeDock.svelte.test.ts`.

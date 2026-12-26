@@ -1,0 +1,209 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
+import { jmapCall, loadSession } from '$lib/jmap/client';
+import { endMailLogin } from '$lib/offline/personalSession';
+import { ComposeStore } from '$lib/stores/composeStore.svelte';
+import type { JmapSession, Mailbox } from '$lib/types/jmap';
+import { SentCopy, SentCopyUnavailable, writableFolders } from './sentCopy.svelte';
+
+vi.mock('$lib/jmap/client', async original => ({
+	...await original<typeof import('$lib/jmap/client')>(),
+	loadSession: vi.fn(), jmapCall: vi.fn(),
+}));
+vi.mock('$lib/jmap/offline-client', () => ({ emailSet: vi.fn(), emailSubmissionSet: vi.fn() }));
+
+const rights = { mayAddItems: true, mayCreateChild: true, mayRemoveItems: true };
+const sent = { id: '1', name: 'Sent', role: 'sent', myRights: rights };
+const project = { id: '2', name: 'Project', myRights: rights };
+const drafts = { id: '3', name: 'Drafts', role: 'drafts', myRights: rights };
+const current = () => true;
+const options = { onlineOnly: true, current: expect.any(Function) };
+const session = (grants = ['full_access']) => ({
+	primaryAccounts: { 'urn:ietf:params:jmap:mail': 'owner' },
+	accounts: {
+		owner: { isPersonal: true },
+		team: { isReadOnly: false, accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: grants } } },
+	},
+} as unknown as JmapSession);
+
+function directory(list: Mailbox[], accountId = 'owner') {
+	vi.mocked(jmapCall).mockResolvedValue({ methodResponses: [['Mailbox/get', { accountId, list }, '0']] });
+}
+
+async function message(account: string | null = null) {
+	const store = new ComposeStore();
+	store.sharedAccountId = account;
+	store.mailboxes = [sent, drafts, project];
+	store.to = 'recipient@example.test';
+	expect(await store.sentCopy.refresh()).toBe(true);
+	return store;
+}
+
+function submit(store: ComposeStore) {
+	return store.createAndSubmit(null, 'sender@example.test', 'now', 30);
+}
+
+describe('per-message Sent copy', () => {
+	beforeEach(() => {
+		vi.resetAllMocks();
+		vi.mocked(loadSession).mockResolvedValue(session());
+		directory([sent, project]);
+		vi.mocked(emailSet).mockResolvedValue({
+			kind: 'online', response: { accountId: 'owner', created: { 'email-1': { id: 'draft' } } },
+		});
+		vi.mocked(emailSubmissionSet).mockResolvedValue({
+			kind: 'online', response: { accountId: 'owner', created: { 'sub-1': { id: 'copy' } } },
+		});
+	});
+	afterEach(() => endMailLogin());
+
+	it('files one message in a different folder while the second keeps the global Sent default', async () => {
+		const a = await message();
+		const b = await message();
+		a.sentCopy.select(project.id);
+		expect(b.sentCopy.destination).toBe(sent.id);
+		const result = await submit(a);
+		if (!('copy' in result) || !result.copy) throw new Error('Missing Sent receipt');
+		expect(result.copy.sent).toBe(true);
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { copy: null } } });
+		await result.copy.file(current);
+		expect(result.copy.filed).toBe(true);
+		expect(emailSet).toHaveBeenLastCalledWith(null, { copy: { 'mailboxIds/1': null, 'mailboxIds/2': true } }, null, 'owner', options);
+		await expect(submit(a)).rejects.toMatchObject({ reason: 'busy' });
+		await expect(submit(b)).resolves.toEqual({ emailId: 'draft', held: false });
+		expect(emailSubmissionSet).toHaveBeenCalledTimes(2);
+		expect(emailSet).toHaveBeenCalledTimes(3);
+		a.resetOwnedState();
+		expect(a.sentCopy.choice).toBeNull();
+		expect([a.getSentId(), b.getSentId()]).toEqual([sent.id, sent.id]);
+	});
+
+	it('requires ownership and positive write rights even in a mixed personal response', () => {
+		expect(writableFolders([
+			project,
+			{ ...project, id: 'foreign', accountId: 'other' },
+			{ ...project, id: 'delegated', myRights: { ...rights, mayCreateChild: false } },
+			{ ...project, id: 'unknown', myRights: undefined },
+			{ ...project, id: 'readonly', myRights: { ...rights, mayAddItems: false } },
+			{ ...project, id: 'deleted', deletedAt: '2024-06-15' },
+			{ ...project, id: 'revoked', revoked: true },
+			{ ...project, id: 'trash', role: 'trash' },
+		], 'owner')).toEqual([project]);
+	});
+
+	it.each(['send_as', 'send_on_behalf'])('rejects %s alone even with positive folder rights', async grant => {
+		vi.mocked(loadSession).mockResolvedValue(session([grant]));
+		const copy = new SentCopy('team');
+		expect(await copy.refresh()).toBe(false);
+		expect(copy.folders).toEqual([]);
+		expect(jmapCall).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		[project],
+		[sent, project, { ...sent, id: 'other' }],
+		[sent],
+		[sent, { ...project, myRights: { ...rights, mayAddItems: false } }],
+		[sent, { ...project, myRights: { ...rights, mayCreateChild: false } }],
+	])('rejects missing or ambiguous source and lost target after staging, case %#', async (...rows) => {
+		const store = await message();
+		store.sentCopy.select(project.id);
+		directory(rows);
+		await expect(submit(store)).rejects.toBeInstanceOf(SentCopyUnavailable);
+		expect(emailSet).toHaveBeenNthCalledWith(1, expect.anything(), null, null, 'owner', options);
+		expect(store.sentCopy.invalid).toBe(true);
+		expect(store.sentCopy.destination).toBe('');
+		await expect(submit(store)).rejects.toBeInstanceOf(SentCopyUnavailable);
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it('blocks an account mismatch and refuses to queue a custom scheduled destination', async () => {
+		const store = await message();
+		store.sentCopy.select(project.id);
+		store.scheduledAt = '2024-06-15T12:00';
+		await expect(store.createAndSubmit(null, 'sender@example.test', 'custom', 30)).rejects.toBeInstanceOf(SentCopyUnavailable);
+		expect(emailSet).not.toHaveBeenCalled();
+		directory([sent, project], 'wrong');
+		await expect(submit(store)).rejects.toBeInstanceOf(SentCopyUnavailable);
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ kind: 'queued', offline: true, operation: 'submission' },
+		{ kind: 'unknown' },
+		{ kind: 'online', response: { accountId: 'owner', created: { 'sub-1': { id: 'draft', heldForApproval: true } } } },
+		{ kind: 'online', response: { accountId: 'owner', created: { 'sub-1': { id: 'draft' } } } },
+		{ kind: 'online', response: { accountId: 'other', created: { 'sub-1': { id: 'copy' } } } },
+	] as const)('never files a queued, uncertain, held or mismatched receipt, case %#', async receipt => {
+		const store = await message();
+		store.sentCopy.select(project.id);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce(receipt);
+		const result = await submit(store).catch((error: unknown) => error);
+		if (receipt.kind === 'queued') expect(result).toMatchObject({ queued: true });
+		else if (receipt.kind === 'online' && 'heldForApproval' in receipt.response.created['sub-1']) {
+			expect(result).toMatchObject({ held: true });
+		} else expect(result).toMatchObject({ reason: 'unknown' });
+		await store.sentCopy.file(current);
+		expect(store.sentCopy.sent).toBe(false);
+		expect(emailSet).toHaveBeenCalledOnce();
+	});
+
+	it('keeps recovery scoped to the original shared account and login', async () => {
+		directory([sent, project], 'team');
+		const store = await message('team');
+		const copy = store.sentCopy;
+		copy.select(project.id);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'team', created: { 'email-1': { id: 'draft' } } },
+		});
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'team', created: { 'sub-1': { id: 'team-copy' } } },
+		});
+		await submit(store);
+		store.resetOwnedState();
+		vi.mocked(emailSet).mockResolvedValueOnce({ kind: 'unknown' });
+		await copy.file(current);
+		expect(copy.failed).toBe(true);
+		expect(emailSet).toHaveBeenLastCalledWith(null, { 'team-copy': expect.anything() }, null, 'team', options);
+		endMailLogin();
+		await copy.file(current);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(emailSubmissionSet).toHaveBeenCalledOnce();
+	});
+
+	it('drops the old choice on a mailbox change and rechecks full access before submission', async () => {
+		const store = await message();
+		store.sentCopy.select(project.id);
+		store.sharedAccountId = 'team';
+		expect(store.sentCopy.choice).toBeNull();
+		directory([sent, project], 'team');
+		expect(await store.sentCopy.refresh()).toBe(true);
+		store.sentCopy.select(project.id);
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: 'team', created: { 'email-1': { id: 'shared-draft' } } },
+		});
+		vi.mocked(loadSession).mockResolvedValue(session(['send_as']));
+		await expect(submit(store)).rejects.toBeInstanceOf(SentCopyUnavailable);
+		expect(store.sentCopy.invalid).toBe(true);
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+
+	it('repeats a lost patch receipt idempotently and ignores retries after confirmation', async () => {
+		const store = await message();
+		const copy = store.sentCopy;
+		copy.select(project.id);
+		await submit(store);
+		vi.mocked(emailSubmissionSet).mockClear();
+		vi.mocked(emailSet).mockClear()
+			.mockResolvedValueOnce({ kind: 'unknown' })
+			.mockResolvedValueOnce({ kind: 'online', response: { accountId: 'owner', updated: { copy: null } } });
+		await copy.file(current);
+		expect(copy.failed).toBe(true);
+		await Promise.all([copy.file(current), copy.file(current)]);
+		expect(copy.filed).toBe(true);
+		await copy.file(current);
+		expect(emailSet).toHaveBeenCalledTimes(2);
+		expect(vi.mocked(emailSet).mock.calls[1][1]).toEqual(vi.mocked(emailSet).mock.calls[0][1]);
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+	});
+});
