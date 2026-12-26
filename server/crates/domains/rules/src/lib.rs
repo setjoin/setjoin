@@ -19,6 +19,7 @@ macro_rules! encode_or_rollback {
 }
 
 pub mod templates;
+pub mod transport_actions;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, MutateCapability, TxFactory, UserPrincipal};

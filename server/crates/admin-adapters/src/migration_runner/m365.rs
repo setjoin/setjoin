@@ -1,21 +1,26 @@
 //! Frozen Graph/OAuth source session (#446). No Microsoft SDK is required at runtime.
 use super::{
     ews::{bounded, empty},
-    Batch, Change, Checkpoint, ItemKind,
+    microsoft::{mail_state, validate_id, validate_mail, Folder, FolderTree, MAX_FOLDERS},
+    Batch, Change, Checkpoint, ItemKind, SourceItem,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
+use setjoin_contracts::json::parse_json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
 };
 
 pub type M365Config = setjoin_mailboxes::migration::M365;
+const MAIL_FIELDS: &str =
+    "id,changeKey,parentFolderId,isRead,flag,categories,receivedDateTime,sentDateTime";
 pub struct M365Connector {
     cfg: M365Config,
     client: reqwest::Client,
     token: Option<(String, Instant)>,
     links: BTreeMap<String, String>,
+    folders: BTreeMap<String, Folder>,
     categories: Option<Vec<String>>,
     category: usize,
 }
@@ -44,6 +49,7 @@ impl M365Connector {
     pub fn new(cfg: M365Config) -> Result<Self, String> {
         setjoin_tls::install_default_provider();
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| e.to_string())?;
@@ -55,6 +61,7 @@ impl M365Connector {
             client,
             token: None,
             links: BTreeMap::new(),
+            folders: BTreeMap::new(),
             categories: None,
             category: 0,
         }
@@ -121,10 +128,10 @@ impl M365Connector {
             }
             let response = request.send().await.map_err(|e| e.to_string())?;
             let status = response.status();
-            let text = String::from_utf8_lossy(
-                &bounded(response, 1 << 20, "oauth2: token response exceeds limit").await?,
+            let text = String::from_utf8(
+                bounded(response, 1 << 20, "oauth2: token response exceeds limit").await?,
             )
-            .into_owned();
+            .map_err(|_| "invalid OAuth response encoding")?;
             if !status.is_success() {
                 last = format!(
                     "oauth2: cannot fetch token: {} {}\nResponse: {text}",
@@ -133,7 +140,7 @@ impl M365Connector {
                 );
                 continue;
             }
-            let v: Value = serde_json::from_str(&text)
+            let v: Value = parse_json(text.as_bytes())
                 .map_err(|e| format!("oauth2: cannot parse json: {e}"))?;
             let token = s(&v, "access_token");
             if token.is_empty() {
@@ -167,8 +174,7 @@ impl M365Connector {
                         .unwrap_or(e)
                 )
             })?;
-        let page: Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("graph test connection: {e}"))?;
+        let page: Value = parse_json(&bytes).map_err(|e| format!("graph test connection: {e}"))?;
         if page["value"].as_array().is_none_or(Vec::is_empty) {
             return Err("no users found in tenant — verify permissions".into());
         }
@@ -198,7 +204,7 @@ impl M365Connector {
                     super::imap::go_quote(&self.cfg.source_email)
                 )
             })?;
-        let value: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let value: Value = parse_json(&bytes).map_err(|e| e.to_string())?;
         let user = s(&value, "id");
         if user.is_empty() {
             return Err("resolved M365 source mailbox has no immutable user id".into());
@@ -365,55 +371,99 @@ impl M365Connector {
         }
         unreachable!()
     }
-    async fn initialize(&mut self) -> Result<(), String> {
-        if self.links.is_empty() {
-            let user = path(&self.user().await?);
-            let base = format!("{}/v1.0/users/{user}", self.graph_base());
-            for folder in ["deleteditems", "drafts", "inbox", "junkemail", "sentitems"] {
-                self.links.insert(format!("messages:{folder}"),format!("{base}/mailFolders/{folder}/messages/delta?$select=id,changeKey,parentFolderId&$top=100"));
+    async fn discover(&mut self, base: &str, kind: ItemKind) -> Result<Vec<Folder>, String> {
+        let (collection, select) = match kind {
+            ItemKind::Mail => (
+                "mailFolders",
+                "id,displayName,parentFolderId,childFolderCount",
+            ),
+            ItemKind::Contact => ("contactFolders", "id,displayName,parentFolderId"),
+            ItemKind::Calendar => return Err("unsupported Graph folder type".into()),
+        };
+        let mut tree = FolderTree::default();
+        let mut parent: Option<Folder> = None;
+        let mut pages = HashSet::new();
+        loop {
+            let children = parent
+                .as_ref()
+                .map(|f| format!("/{}/childFolders", path(&f.id)))
+                .unwrap_or_default();
+            let mut link = format!("{base}/{collection}{children}?$select={select}&$top=100");
+            loop {
+                if link.len() > 16 * 1024
+                    || pages.len() >= 2 * MAX_FOLDERS
+                    || !pages.insert(link.clone())
+                {
+                    return Err("Graph folder pagination cycle or page limit".into());
+                }
+                let raw = self.get(&link, "application/json", true).await?;
+                let page = graph_page(&raw)?;
+                add_folders(&mut tree, parent.as_ref(), kind, &page)?;
+                let Some(next) = optional_str(&page, "@odata.nextLink")? else {
+                    break;
+                };
+                self.pinned(next)?;
+                link = next.into();
             }
-            self.links.insert(
-                "events".into(),
-                format!("{base}/events?$select=id,changeKey,subject,iCalUId&$top=100"),
-            );
-            let select="id,changeKey,displayName,givenName,surname,companyName,jobTitle,businessPhones,mobilePhone,homePhones,emailAddresses";
-            if self.cfg.cloud == "china" {
-                self.links.insert(
-                    "contacts".into(),
-                    format!("{base}/contacts?$select={select}&$top=100"),
-                );
-            } else {
-                let mut link = format!("{base}/contactFolders?$select=id&$top=100");
-                let mut folders = vec![];
-                while !link.is_empty() {
-                    let raw = self
-                        .get(&link, "application/json", false)
-                        .await
-                        .map_err(|e| format!("list contact folders: {e}"))?;
-                    let page: Value = serde_json::from_slice(&raw)
-                        .map_err(|e| format!("parse contact folders: {e}"))?;
-                    for item in page["value"].as_array().into_iter().flatten() {
-                        let id = s(item, "id");
-                        if id.is_empty() {
-                            return Err("contact folder omitted immutable id".into());
-                        }
-                        folders.push(id.to_owned());
-                    }
-                    link = s(&page, "@odata.nextLink").into();
-                }
-                folders.sort();
-                for folder in folders {
-                    self.links.insert(
-                        format!("contacts:{folder}"),
-                        format!(
-                            "{base}/contactFolders/{}/contacts/delta?$select={select}&$top=100",
-                            path(&folder)
-                        ),
-                    );
-                }
+            parent = tree.next_parent();
+            if parent.is_none() {
+                return Ok(tree.folders);
             }
         }
-        self.categories = Some(self.links.keys().cloned().collect());
+    }
+
+    async fn initialize(&mut self) -> Result<(), String> {
+        let user = self.user().await?;
+        validate_id(&user)?;
+        let base = format!("{}/v1.0/users/{}", self.graph_base(), path(&user));
+        // Rebuild paths on resume. A partially checkpointed job also needs
+        // unvisited folders and folders created since the previous session.
+        let mut links: BTreeMap<String, String> = BTreeMap::new();
+        let mut folders = BTreeMap::new();
+        let select = "id,changeKey,displayName,givenName,surname,companyName,jobTitle,businessPhones,mobilePhone,homePhones,emailAddresses";
+        if self.cfg.cloud == "china" {
+            links.insert(
+                "contacts".into(),
+                format!("{base}/contacts?$select={select}&$top=100"),
+            );
+        } else {
+            for folder in self.discover(&base, ItemKind::Contact).await? {
+                let scope = format!("contacts:{}", folder.id);
+                links.insert(
+                    scope.clone(),
+                    format!(
+                        "{base}/contactFolders/{}/contacts/delta?$select={select}&$top=100",
+                        path(&folder.id)
+                    ),
+                );
+                folders.insert(scope, folder);
+            }
+        }
+        links.insert(
+            "events".into(),
+            format!("{base}/events?$select=id,changeKey,subject,iCalUId,start,end&$top=100"),
+        );
+        for folder in self.discover(&base, ItemKind::Mail).await? {
+            let scope = format!("messages:{}", folder.id);
+            links.insert(
+                scope.clone(),
+                format!(
+                    "{base}/mailFolders/{}/messages/delta?$select={MAIL_FIELDS}&$top=100",
+                    path(&folder.id)
+                ),
+            );
+            folders.insert(scope, folder);
+        }
+        // Old well-known-name cursors selected only IDs. Start those folders
+        // with the expanded projection, keeping current ID-scoped cursors.
+        for (scope, link) in &mut links {
+            if let Some(saved) = self.links.get(scope).filter(|v| !v.is_empty()) {
+                *link = saved.clone();
+            }
+        }
+        self.folders = folders;
+        self.categories = Some(links.keys().cloned().collect());
+        self.links = links;
         Ok(())
     }
     pub async fn next_batch(&mut self) -> Result<Option<Batch>, String> {
@@ -428,91 +478,57 @@ impl M365Connector {
         else {
             return Ok(None);
         };
-        let link = self.links.get(&category).cloned().unwrap_or_default();
-        if link.is_empty() {
-            self.category += 1;
-            return Box::pin(self.next_batch()).await;
-        }
+        let link = self
+            .links
+            .get(&category)
+            .ok_or("missing Graph delta link")?
+            .clone();
         let raw = self
             .get(&link, "application/json", true)
             .await
             .map_err(|e| format!("delta request: {e}"))?;
-        let page: Value =
-            serde_json::from_slice(&raw).map_err(|e| format!("parse delta response: {e}"))?;
-        let values = page["value"].as_array().cloned().unwrap_or_default();
-        if values.len() > 100 {
-            return Err(format!(
-                "M365 page contains {} items; maximum is 100",
-                values.len()
-            ));
+        let page = graph_page(&raw)?;
+        let next = optional_str(&page, "@odata.nextLink")?.unwrap_or_default();
+        let delta = optional_str(&page, "@odata.deltaLink")?.unwrap_or_default();
+        if !next.is_empty() && (!delta.is_empty() || next == link) {
+            return Err("invalid Graph delta continuation".into());
         }
         let mut items = vec![];
-        for v in values {
-            let id = s(&v, "id");
-            if id.is_empty() {
-                return Err(format!("delta {category} object omitted immutable id"));
-            }
-            let kind = if category.starts_with("messages") {
-                ItemKind::Mail
-            } else if category == "events" {
+        for v in page["value"].as_array().ok_or("invalid Graph page")? {
+            let kind = if category == "events" {
                 ItemKind::Calendar
-            } else if category.starts_with("contacts") {
+            } else if category == "contacts" {
                 ItemKind::Contact
             } else {
-                return Err(format!(
-                    "unknown M365 delta category {}",
-                    super::imap::go_quote(&category)
-                ));
+                self.folders
+                    .get(&category)
+                    .ok_or("unknown Graph delta folder")?
+                    .kind
             };
-            let mut item = empty(kind);
-            item.object_id = id.into();
-            item.version = s(&v, "changeKey").into();
-            if v.get("@removed").is_some() {
-                item.change = Change::Delete;
+            let mut item = graph_item(v, kind)?;
+            if let Some(folder) = self.folders.get(&category) {
+                if optional_str(v, "parentFolderId")?.is_some_and(|id| id != folder.id) {
+                    return Err("Graph item folder mismatch".into());
+                }
+                folder.assign(&mut item)?;
             }
-            if kind == ItemKind::Mail {
-                item.folder_id = s(&v, "parentFolderId").into();
-                if item.folder_id.is_empty() {
-                    item.folder_id = category.trim_start_matches("messages:").into();
-                }
-                if item.change != Change::Delete {
-                    let user = path(&self.user().await?);
-                    let url = format!(
-                        "{}/v1.0/users/{user}/messages/{}/$value",
-                        self.graph_base(),
-                        path(id)
-                    );
-                    item.raw = self.get(&url, "text/plain", true).await.map_err(|e| {
-                        format!("download delta message {}: {e}", super::imap::go_quote(id))
-                    })?;
-                    let tag = match category.trim_start_matches("messages:") {
-                        "inbox" => "Inbox",
-                        "sentitems" => "Sent",
-                        "drafts" => "Drafts",
-                        "deleteditems" => "Trash",
-                        "junkemail" => "Spam",
-                        _ => match s(&v, "parentFolderId") {
-                            "sentitems" => "sent",
-                            "drafts" => "drafts",
-                            "deleteditems" => "trash",
-                            "junkemail" => "spam",
-                            _ => "inbox",
-                        },
-                    };
-                    item.tags = vec![tag.into()];
-                    item.folder_path = vec![tag.into()];
-                }
-            } else if item.change != Change::Delete {
-                if kind == ItemKind::Calendar {
-                    item.ics = event_ics(&v);
-                } else {
-                    item.vcf = contact_vcf(&v);
-                }
+            if kind == ItemKind::Mail && item.change != Change::Delete {
+                let user = path(&self.user().await?);
+                let url = format!(
+                    "{}/v1.0/users/{user}/messages/{}/$value",
+                    self.graph_base(),
+                    path(&item.object_id)
+                );
+                item.raw = self.get(&url, "text/plain", true).await.map_err(|e| {
+                    format!(
+                        "download delta message {}: {e}",
+                        super::imap::go_quote(&item.object_id)
+                    )
+                })?;
+                validate_mail(&item.raw)?;
             }
             items.push(item);
         }
-        let next = s(&page, "@odata.nextLink");
-        let delta = s(&page, "@odata.deltaLink");
         for link in [next, delta].into_iter().filter(|l| !l.is_empty()) {
             self.pinned(link)
                 .map_err(|e| format!("delta response: {e}"))?;
@@ -549,6 +565,97 @@ impl M365Connector {
         }))
     }
 }
+fn optional_str<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    v.get(key)
+        .map(|field| {
+            field
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| format!("invalid Graph {key}"))
+        })
+        .transpose()
+}
+
+fn graph_page(raw: &[u8]) -> Result<Value, String> {
+    let page: Value = parse_json(raw).map_err(|e| format!("parse Graph page: {e}"))?;
+    let values = page["value"]
+        .as_array()
+        .ok_or("Graph page omitted value array")?;
+    if page.get("error").is_some() || values.len() > 100 {
+        return Err("invalid or oversized Graph page".into());
+    }
+    Ok(page)
+}
+
+fn add_folders(
+    tree: &mut FolderTree,
+    parent: Option<&Folder>,
+    kind: ItemKind,
+    page: &Value,
+) -> Result<(), String> {
+    for entry in page["value"]
+        .as_array()
+        .ok_or("invalid Graph folder page")?
+    {
+        let id = s(entry, "id");
+        let parent_id = optional_str(entry, "parentFolderId")?;
+        if parent_id == Some(id) || parent.is_some_and(|p| parent_id.is_some_and(|v| v != p.id)) {
+            return Err("Graph folder parent mismatch".into());
+        }
+        // The contactFolder resource has no childFolderCount.
+        let children = kind == ItemKind::Contact
+            || entry["childFolderCount"]
+                .as_u64()
+                .ok_or("invalid Graph childFolderCount")?
+                > 0;
+        tree.add(parent, id, s(entry, "displayName"), Some(kind), children)?;
+    }
+    Ok(())
+}
+
+fn graph_item(v: &Value, kind: ItemKind) -> Result<SourceItem, String> {
+    let mut item = empty(kind);
+    let id = s(v, "id");
+    validate_id(id)?;
+    item.object_id = id.into();
+    item.version = optional_str(v, "changeKey")?.unwrap_or_default().into();
+    if let Some(removed) = v.get("@removed") {
+        if !matches!(s(removed, "reason"), "deleted" | "changed") {
+            return Err("invalid Graph removal".into());
+        }
+        item.change = Change::Delete;
+        return Ok(item);
+    }
+    validate_id(&item.version)?;
+    match kind {
+        ItemKind::Mail => {
+            validate_id(s(v, "parentFolderId"))?;
+            let is_read = v["isRead"].as_bool().ok_or("invalid Graph isRead")?;
+            let flagged = match s(&v["flag"], "flagStatus") {
+                "flagged" => true,
+                "notFlagged" | "complete" => false,
+                _ => return Err("invalid Graph flagStatus".into()),
+            };
+            let categories = v["categories"]
+                .as_array()
+                .ok_or("invalid Graph categories")?;
+            mail_state(
+                &mut item,
+                is_read,
+                flagged,
+                optional_str(v, "receivedDateTime")?,
+                optional_str(v, "sentDateTime")?,
+                categories
+                    .iter()
+                    .map(|c| c.as_str().ok_or_else(|| "invalid Graph category".into())),
+            )?;
+        }
+        ItemKind::Calendar => item.ics = event_ics(v)?,
+        ItemKind::Contact => item.vcf = contact_vcf(v),
+    }
+    Ok(item)
+}
+
 fn escape(s: &str) -> String {
     s.replace('\\', "\\\\")
         .replace(';', "\\;")
@@ -556,20 +663,22 @@ fn escape(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "")
 }
-fn datetime(v: &Value) -> String {
+fn datetime(v: &Value) -> Result<String, String> {
     let input = s(v, "dateTime");
-    let Ok(t) = input.parse::<jiff::civil::DateTime>() else {
-        return String::new();
-    };
+    let t = input
+        .parse::<jiff::civil::DateTime>()
+        .map_err(|_| "invalid Graph event dateTime")?;
     let time = t.strftime("%Y%m%dT%H%M%S");
     let zone = s(v, "timeZone");
-    if zone.is_empty() || zone == "UTC" {
-        format!("{time}Z")
+    if zone == "UTC" {
+        Ok(format!(":{time}Z"))
+    } else if zone.is_empty() || zone.contains(char::is_control) || zone.contains([';', ':', '"']) {
+        Err("invalid Graph event timeZone".into())
     } else {
-        format!("TZID={zone}:{time}")
+        Ok(format!(";TZID={zone}:{time}"))
     }
 }
-fn event_ics(v: &Value) -> String {
+fn event_ics(v: &Value) -> Result<String, String> {
     let mut lines = vec![
         "BEGIN:VCALENDAR".into(),
         "VERSION:2.0".into(),
@@ -582,16 +691,13 @@ fn event_ics(v: &Value) -> String {
         s(v, "iCalUId")
     };
     if !uid.is_empty() {
-        lines.push(format!("UID:{uid}"));
+        lines.push(format!("UID:{}", escape(uid)));
     }
     if v["subject"].is_string() {
         lines.push(format!("SUMMARY:{}", escape(s(v, "subject"))));
     }
     for (key, prop) in [("start", "DTSTART"), ("end", "DTEND")] {
-        let dt = datetime(&v[key]);
-        if !dt.is_empty() {
-            lines.push(format!("{prop}:{dt}"));
-        }
+        lines.push(format!("{prop}{}", datetime(&v[key])?));
     }
     for (key, field, prop) in [
         ("body", "content", "DESCRIPTION"),
@@ -603,7 +709,7 @@ fn event_ics(v: &Value) -> String {
         }
     }
     lines.extend(["END:VEVENT".into(), "END:VCALENDAR".into(), String::new()]);
-    lines.join("\r\n")
+    Ok(lines.join("\r\n"))
 }
 fn contact_vcf(v: &Value) -> String {
     let mut lines = vec!["BEGIN:VCARD".into(), "VERSION:3.0".into()];
@@ -636,4 +742,154 @@ fn contact_vcf(v: &Value) -> String {
     }
     lines.extend(["END:VCARD".into(), String::new()]);
     lines.join("\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(id: &str, name: &str, children: u32) -> Value {
+        json!({"value":[{"id":id,"displayName":name,"childFolderCount":children}]})
+    }
+
+    fn mail() -> Value {
+        json!({
+            "id":"mail-id","parentFolderId":"child","changeKey":"key",
+            "isRead":true,"flag":{"flagStatus":"flagged"},
+            "categories":["Blue","R&D"],
+            "receivedDateTime":"2025-04-01T00:01:02.1234567Z",
+            "sentDateTime":"2025-04-01T01:00:00+01:00"
+        })
+    }
+
+    #[test]
+    fn nested_folders_keep_their_scopes_and_reject_cycles() {
+        let mut tree = FolderTree::default();
+        let kind = ItemKind::Mail;
+        add_folders(&mut tree, None, kind, &folder("a/b", "Work", 1)).unwrap();
+        let parent = tree.next_parent().unwrap();
+        assert_eq!(path(&parent.id), "a%2Fb");
+        let mut entry = folder("child", "Reviews", 1);
+        entry["value"][0]["parentFolderId"] = json!("a/b");
+        add_folders(&mut tree, Some(&parent), kind, &entry).unwrap();
+        let child = tree.next_parent().unwrap();
+        let mut item = graph_item(&mail(), kind).unwrap();
+        child.assign(&mut item).unwrap();
+        assert_eq!(item.folder_id, "child");
+        assert_eq!(item.folder_path, ["Work", "Reviews"]);
+        assert_eq!(item.tags, ["Reviews", "Blue", "R&D"]);
+        assert!(add_folders(&mut tree, Some(&child), kind, &folder("a/b", "Work", 1)).is_err());
+        entry["value"][0]["id"] = json!("other");
+        assert!(add_folders(&mut tree, Some(&child), kind, &entry).is_err());
+    }
+
+    #[test]
+    fn graph_projection_keeps_two_independent_instants_and_flag_state() {
+        let mut v = mail();
+        for key in v.as_object().unwrap().keys() {
+            assert!(MAIL_FIELDS.split(',').any(|field| field == key.as_str()));
+        }
+        let item = graph_item(&v, ItemKind::Mail).unwrap();
+        assert_eq!(item.object_id, "mail-id");
+        assert_eq!(item.version, "key");
+        assert!(item.flags.is_read && item.flags.is_flagged);
+        assert_eq!(
+            item.flags.received_at.unwrap().to_string(),
+            "2025-04-01T00:01:02.1234567Z"
+        );
+        assert_eq!(
+            item.flags.sent_at.unwrap().to_string(),
+            "2025-04-01T00:00:00Z"
+        );
+        v["isRead"] = json!(false);
+        v.as_object_mut().unwrap().remove("receivedDateTime");
+        v["categories"] = json!([]);
+        for status in ["notFlagged", "complete"] {
+            v["flag"]["flagStatus"] = json!(status);
+            let item = graph_item(&v, ItemKind::Mail).unwrap();
+            assert!(!item.flags.is_read && !item.flags.is_flagged);
+            assert!(item.flags.received_at.is_none() && item.flags.sent_at.is_some());
+            assert!(item.tags.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_graph_mail_is_rejected_even_when_the_other_date_is_valid() {
+        for (field, bad) in [
+            ("receivedDateTime", json!("2024-02-30T00:00:00Z")),
+            ("sentDateTime", json!("2024-01-01 12:30:00Z")),
+            ("sentDateTime", json!("2024-01-01T12:30:00+25:00")),
+            ("sentDateTime", json!("2024-01-01T12:30:00.1234567890Z")),
+            ("sentDateTime", Value::Null),
+            ("receivedDateTime", json!(10)),
+            ("flag", json!({"flagStatus":"pending"})),
+            ("isRead", json!("true")),
+            ("categories", json!([2])),
+            ("categories", json!([""])),
+            ("categories", json!("Blue")),
+            ("id", json!("..")),
+            ("parentFolderId", json!("")),
+            ("changeKey", Value::Null),
+            ("@removed", json!(false)),
+        ] {
+            let mut item = mail();
+            item[field] = bad;
+            assert!(graph_item(&item, ItemKind::Mail).is_err(), "{field}");
+        }
+        let mut item = mail();
+        for key in ["receivedDateTime", "sentDateTime"] {
+            item.as_object_mut().unwrap().remove(key);
+        }
+        assert!(graph_item(&item, ItemKind::Mail).is_err());
+    }
+
+    #[test]
+    fn invalid_event_dates_cannot_be_dropped_from_the_projection() {
+        let mut event = json!({"id":"entry", "changeKey":"v1",
+            "start":{"dateTime":"2025-03-01T12:00:00.0000000", "timeZone":"UTC"},
+            "end":{"dateTime":"2025-03-01T13:00:00", "timeZone":"UTC"}});
+        let item = graph_item(&event, ItemKind::Calendar).unwrap();
+        assert!(item.ics.contains("DTSTART:20250301T120000Z"));
+        event["start"]["dateTime"] = json!("2025-02-29T12:00:00");
+        assert!(graph_item(&event, ItemKind::Calendar).is_err());
+    }
+
+    #[test]
+    fn removal_needs_no_mime_or_dates_and_keeps_its_source_folder() {
+        let mut item = graph_item(
+            &json!({"id":"x","@removed":{"reason":"deleted"}}),
+            ItemKind::Mail,
+        )
+        .unwrap();
+        Folder {
+            id: "old".into(),
+            kind: ItemKind::Mail,
+            path: vec!["Old".into()],
+        }
+        .assign(&mut item)
+        .unwrap();
+        assert_eq!(item.change, Change::Delete);
+        assert_eq!(item.folder_id, "old");
+        assert!(item.raw.is_empty() && item.tags.is_empty());
+        assert_eq!(item.flags, Default::default());
+    }
+
+    #[test]
+    fn malformed_pages_and_folder_records_cannot_look_empty() {
+        for page in [
+            r#"{}"#,
+            r#"{"value":{}}"#,
+            r#"{"value":[],"error":{}}"#,
+            r#"{"value":[],"value":[]}"#,
+            r#"{"value":[]} {}"#,
+        ] {
+            assert!(graph_page(page.as_bytes()).is_err());
+        }
+        let mut tree = FolderTree::default();
+        let mut entry = folder("id", "Team", 1);
+        entry["value"][0]["childFolderCount"] = json!(-1);
+        assert!(add_folders(&mut tree, None, ItemKind::Mail, &entry).is_err());
+        assert!(add_folders(&mut tree, None, ItemKind::Mail, &folder("", "Team", 0)).is_err());
+        assert!(add_folders(&mut tree, None, ItemKind::Mail, &folder("id", " ", 0)).is_err());
+    }
 }
