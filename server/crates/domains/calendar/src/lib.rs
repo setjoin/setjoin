@@ -15,6 +15,7 @@ pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
 pub mod delegate_booking_audit;
+pub mod delegate_window_cap;
 pub mod freebusy_cache_guard;
 pub mod freebusy_sharing_policy;
 pub mod http;
