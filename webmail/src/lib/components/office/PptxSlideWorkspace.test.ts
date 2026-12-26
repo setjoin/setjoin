@@ -109,6 +109,24 @@ describe('PPTX slide workspace', () => {
 		expect(screen.getAllByRole('tab')).toHaveLength(2);
 	});
 
+	it('leaves modified keys outside the rail and slideshow shortcuts to the browser', async () => {
+		render(PptxSlideWorkspace, { initialSlides });
+		const first = selected();
+		first.focus();
+		for (const key of ['End', 'Insert', 'Delete']) {
+			expect(await fireEvent.keyDown(first, { key, altKey: true })).toBe(true);
+		}
+		expect(selected()).toBe(first);
+		expect(button('Undo')).toBeDisabled();
+
+		await activate(button('Start slideshow'), 'Enter');
+		const dialog = screen.getByRole('dialog');
+		for (const modifier of ['altKey', 'ctrlKey', 'metaKey']) {
+			expect(await fireEvent.keyDown(dialog, { key: 'ArrowRight', [modifier]: true })).toBe(true);
+		}
+		expect(within(dialog).getByRole('heading')).toHaveTextContent('Roadmap');
+	});
+
 	it('undoes one notes session, tracks the saved version and discards redo on a new edit', async () => {
 		const onSave = vi.fn<SavePptxVersion>();
 		render(PptxSlideWorkspace, { initialSlides, onSave });
@@ -188,8 +206,9 @@ describe('PPTX slide workspace', () => {
 		expect(onSave).not.toHaveBeenCalled();
 	});
 
-	it('presents without notes, traps focus and returns to the trigger on Escape', async () => {
-		const onStartSlideshow = vi.fn();
+	it.each(['Escape', 'End slideshow'])('traps focus, hides notes and restores focus on %s', async exit => {
+		// Simulate inert blurring the trigger before the dialog's focus trap mounts.
+		const onStartSlideshow = vi.fn(() => start.blur());
 		render(PptxSlideWorkspace, { initialSlides, readOnly: true, onStartSlideshow });
 		const start = button('Start slideshow');
 		await activate(start, 'Enter');
@@ -204,7 +223,8 @@ describe('PPTX slide workspace', () => {
 		expect(within(dialog).getByRole('heading')).toHaveTextContent('Next steps');
 		await fireEvent.keyDown(dialog, { key: 'Tab', shiftKey: true });
 		expect(button('End slideshow')).toHaveFocus();
-		await fireEvent.keyDown(button('End slideshow'), { key: 'Escape' });
+		if (exit === 'Escape') await fireEvent.keyDown(button('End slideshow'), { key: 'Escape' });
+		else await activate(button('End slideshow'), 'Enter');
 		expect(dialog).not.toBeInTheDocument();
 		expect(start).toHaveFocus();
 	});
