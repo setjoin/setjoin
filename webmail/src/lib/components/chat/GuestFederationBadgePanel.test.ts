@@ -93,6 +93,47 @@ describe('GuestFederationBadgePanel', () => {
 		}
 	});
 
+	it('translates the roster and an open confirmation in place without losing focus', async () => {
+		const onRevokeGuest = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+		render(GuestFederationBadgePanel, { ...room, onRevokeGuest, pendingInviteDomains: ['new.test'] });
+		const trigger = revokeButton();
+		const status = screen.getByRole('status');
+		try {
+			setLocale('zh');
+			await tick();
+			expect(screen.getByRole('region', { name: '房间访问权限 · Planning' })).toBeVisible();
+			expect(screen.getByRole('alert')).toHaveTextContent('待处理的邀请（1）');
+			const list = within(screen.getByRole('list', { name: '外部域名' }));
+			expect(list.getByText('访客')).toBeVisible();
+			expect(list.getByText('联合')).toBeVisible();
+			expect(list.getByText('策略禁止下载。')).toBeVisible();
+			expect(trigger).toHaveAccessibleName('撤销访问权限（Alex Reed，partner.test）');
+			expect(trigger).toHaveTextContent('撤销访问权限');
+			await fireEvent.click(trigger);
+			const group = screen.getByRole('group', { name: /要撤销 Alex Reed 的访问权限吗/ });
+			const cancel = screen.getByRole('button', { name: '取消' });
+			expect(cancel).toHaveFocus();
+
+			setLocale('de');
+			await tick();
+			expect(screen.getByRole('list', { name: 'Externe Domains' })).toHaveTextContent('Föderiert');
+			expect(screen.getByRole('alert')).toHaveTextContent('Ausstehende Einladungen (1)');
+			expect(group).toHaveAccessibleName(/Zugriff für Alex Reed entziehen/);
+			expect(group).toHaveTextContent('Der Gast verliert sofort den Zugriff auf Planning.');
+			expect(cancel).toHaveAccessibleName('Abbrechen');
+			expect(cancel).toHaveFocus();
+			await fireEvent.click(screen.getByRole('button', { name: 'Entzug bestätigen' }));
+			expect(status).toHaveTextContent('Zugriff für Alex Reed wurde entzogen.');
+
+			setLocale('zh');
+			await tick();
+			expect(status).toHaveTextContent('已撤销 Alex Reed 的访问权限。');
+			expect(onRevokeGuest).toHaveBeenCalledExactlyOnceWith(room.channelId, guest.userId);
+		} finally {
+			setLocale('en');
+		}
+	});
+
 	it('updates policy restrictions without granting full history on a malformed timestamp', async () => {
 		const { rerender } = render(GuestFederationBadgePanel, {
 			...room,
