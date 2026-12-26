@@ -54,7 +54,7 @@ impl ListenerRole {
     pub fn protocols(self) -> &'static [&'static [u8]] {
         match self {
             Self::Https => &[b"h2", b"http/1.1"],
-            Self::Imap => &[b"imap", b"imaps"],
+            Self::Imap => &[b"imap"],
             Self::Smtp => &[b"smtp"],
         }
     }
@@ -143,7 +143,7 @@ mod tests {
     fn server_lists_are_nonempty_exact_and_ordered() {
         for (role, expected) in [
             (Https, vec![H2.to_vec(), HTTP1.to_vec()]),
-            (Imap, vec![IMAP.to_vec(), IMAPS.to_vec()]),
+            (Imap, vec![IMAP.to_vec()]),
             (Smtp, vec![SMTP.to_vec()]),
         ] {
             assert_eq!(role.check_server_protocols(&expected), Ok(()));
@@ -194,7 +194,6 @@ mod tests {
             (Https, H2),
             (Https, HTTP1),
             (Imap, IMAP),
-            (Imap, IMAPS),
             (Smtp, SMTP),
         ] {
             for role in [Https, Imap, Smtp] {
@@ -215,7 +214,7 @@ mod tests {
 
     #[test]
     fn server_preference_and_handshake_result_are_bound_to_the_offer() {
-        for (role, first, second) in [(Https, H2, HTTP1), (Imap, IMAP, IMAPS)] {
+        for (role, first, second) in [(Https, H2, HTTP1)] {
             for mode in [Required, Optional] {
                 for offer in [[first, second], [second, first]] {
                     let selection = role.select(mode, Some(offer.into_iter())).unwrap();
@@ -240,7 +239,7 @@ mod tests {
 
     #[test]
     fn duplicates_and_overlong_iterators_fail_without_collecting() {
-        for (role, first, second) in [(Https, H2, HTTP1), (Imap, IMAP, IMAPS)] {
+        for (role, first, second) in [(Https, H2, HTTP1)] {
             for token in [first, second] {
                 assert_eq!(
                     role.select(Required, Some([token, token])),
@@ -254,6 +253,8 @@ mod tests {
             );
             assert_eq!(offers.len(), 1);
         }
+        assert!(Imap.select(Optional, Some([IMAP, IMAPS])).is_err());
+        assert!(Imap.select(Optional, Some([IMAP, IMAP])).is_err());
         assert!(Smtp.select(Optional, Some([SMTP, SMTP])).is_err());
     }
 

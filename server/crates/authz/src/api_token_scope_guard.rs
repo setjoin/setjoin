@@ -59,6 +59,7 @@ impl Binding {
 
     fn require_direct_user(&self, user: &UserPrincipal) -> Result<(), Denied> {
         if user.user().get() != self.owner_id
+            || user.domain_id() != Some(self.tenant_id)
             || user.generation() == Generation(0)
             || user.is_guest()
             || user.impersonator().is_some()
@@ -100,7 +101,7 @@ impl TokenKind {
 }
 
 /// Live evidence from the token authority for the supplied binding. Active
-/// requires current, enabled membership in that tenant. A domain is not a tenant.
+/// requires current, enabled membership in that tenant.
 #[derive(Clone, Copy)]
 pub enum TokenStatus<'a> {
     ActivePersonal(&'a UserPrincipal),
@@ -187,7 +188,7 @@ impl<'a> ApiTokenScopeGuard<'a> {
     }
 
     /// Success covers only this request. Requested scopes must form a nonempty
-    /// proper subset of the grant, with case-sensitive, exact membership.
+    /// subset of the grant, with case-sensitive, exact membership.
     pub fn authorize(
         &mut self,
         live: &Binding,
@@ -214,7 +215,7 @@ impl<'a> ApiTokenScopeGuard<'a> {
         let requested = request.requested_scopes;
         if request.tenant_id != live.tenant_id
             || request.owner_id != live.owner_id
-            || requested.len() >= self.granted_scopes.len()
+            || requested.len() > self.granted_scopes.len()
             || !valid_scopes(requested)
             || !requested.iter().all(|s| self.granted_scopes.contains(s))
             || self.kind.digest(request.token)? != live.token_sha256
@@ -334,11 +335,17 @@ mod tests {
         ApiTokenScopeGuard::new(binding(), policy()).unwrap()
     }
 
-    fn user(id: i64, guest: bool, delegated: bool, generation: u64) -> UserPrincipal {
+    fn user(
+        id: i64,
+        guest: bool,
+        delegated: bool,
+        generation: u64,
+        domain_id: Option<i64>,
+    ) -> UserPrincipal {
         UserPrincipal::new(
             ActorId::new(id).unwrap(),
             guest,
-            None,
+            domain_id,
             Default::default(),
             Default::default(),
             Generation(generation),
@@ -363,12 +370,14 @@ mod tests {
             },
         )
         .unwrap();
-        let owner = user(23, false, false, 4);
+        let owner = user(23, false, false, 4, Some(7));
         for other in [
-            user(24, false, false, 4),
-            user(23, true, false, 4),
-            user(23, false, true, 4),
-            user(23, false, false, 0),
+            user(24, false, false, 4, Some(7)),
+            user(23, true, false, 4, Some(7)),
+            user(23, false, true, 4, Some(7)),
+            user(23, false, false, 0, Some(7)),
+            user(23, false, false, 4, None),
+            user(23, false, false, 4, Some(8)),
             owner.clone().with_agent_grant_id(Some("agent".into())),
         ] {
             assert_eq!(
@@ -602,11 +611,34 @@ mod tests {
                 Err(Denied)
             );
         }
+        assert_eq!(
+            g.authorize(&binding(), SERVICE, &Request { requested_scopes: GRANT, ..REQUEST }, 105),
+            Ok(())
+        );
+        let mut single = ApiTokenScopeGuard::new(
+            binding(),
+            Policy {
+                granted_scopes: &["mail.read"],
+                ..policy()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            single.authorize(
+                &binding(),
+                SERVICE,
+                &Request {
+                    requested_scopes: &["mail.read"],
+                    ..REQUEST
+                },
+                100
+            ),
+            Ok(())
+        );
         for scopes in [
-            GRANT,
-            &["mail.Read"],
-            &["mail"],
-            &["mail.read", "drive:write"],
+            &["mail.Read"][..],
+            &["mail"][..],
+            &["mail.read", "drive:write"][..],
         ] {
             let request = Request {
                 requested_scopes: scopes,
