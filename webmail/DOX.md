@@ -3190,6 +3190,26 @@ inputs. Both matched and blocked results create zero reservations and jobs.
 No stock allocation, live server, UI, database, Odoo or migration runs here.
 Host verification remains on hold. Synthetic results cannot close T10.AC1.
 
+#### ERP contention and job outcomes (T10.b, T10.AC2)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpContentionJobOutcome.ts)
+and [fixtures](src/lib/erp/erpContentionJobOutcome.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each `dynamic_race` pairs one foreground reservation and one leased job on
+separate connections against a single stock key. Quantities are whole units.
+The model compares the registered scope, clock, grant, writer, queue watermark,
+event order, dynamic values, exact line revisions and sorted line locks.
+
+Same-order contention permits one effect. Distinct orders can compete for
+stock or a sequence. Constraint and late job failures require isolated
+rollback readback with the committed order intact. Unknown commits require
+lookup by operation and effect key before a fresh readback can settle them.
+The model never retries a write, changes stock truth or relaxes S5.
+
+Synthetic matches provide no live T07 writer coverage or T08 queue evidence.
+Row 22 cannot substitute for row 18. Host verification on PostgreSQL 18.6
+remains pending. No live server, UI, database, Odoo or migration runs here.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
