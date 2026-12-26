@@ -286,6 +286,9 @@
 		overflow-wrap: anywhere;
 		padding-block: var(--space-1);
 	}
+	.dlp-priority :global(button.sj-btn[aria-disabled='true']) {
+		cursor: wait;
+	}
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.dlp-priority :global(button.sj-btn) {
@@ -302,10 +305,9 @@
 		.dlp-priority :global(button.sj-btn[aria-disabled='true']),
 		.dlp-priority :global(button.sj-btn[aria-disabled='true']:hover),
 		.dlp-priority :global(button.sj-btn[aria-disabled='true']:active) {
-			cursor: wait;
-			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
-			color: var(--text-secondary);
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
 		}
 		h2:focus, .dlp-priority :global(button.sj-btn:focus-visible) {
 			outline: none;

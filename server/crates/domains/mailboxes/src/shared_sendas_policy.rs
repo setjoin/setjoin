@@ -93,12 +93,15 @@ pub fn evaluate<'a>(
     let grant = live.grant;
     let send = submission.send;
     let tenant = submission.tenant_id;
+    // Bind the grant before reporting any details about its state or instance.
     if now < 0
         || tenant <= 0
         || live.actor.tenant_id != tenant
         || live.personal.tenant_id != tenant
         || live.shared.tenant_id != tenant
         || grant.tenant_id != tenant
+        || grant.actor_id != send.actor_id
+        || grant.mailbox_id != send.mailbox_id
         || !live.actor.active
         || !live.shared_enabled
         || live.actor.actor_id != send.actor_id
@@ -122,8 +125,7 @@ pub fn evaluate<'a>(
         return Err(Delegation(DelegateSendError::InvalidGrantInstance));
     }
 
-    // The resolver compares the grant's own actor and mailbox to the pinned
-    // send. FullAccess leaves both slots empty, even for an identical UUID.
+    // FullAccess leaves both slots empty, even for an identical UUID.
     let delegation = LiveDelegation {
         actor_id: grant.actor_id,
         mailbox_id: grant.mailbox_id,
@@ -332,6 +334,32 @@ mod tests {
                 check(&live, 99),
                 Some(Delegation(DelegateSendError::InvalidGrantInstance))
             );
+        }
+    }
+
+    #[test]
+    fn grant_scope_mismatch_hides_revocation_expiry_and_instance_length() {
+        let oversized = "a".repeat(46);
+        for mode in [SendAs, SendOnBehalf] {
+            let (submission, live) = fixture(mode);
+            let check =
+                |state: &LiveState<'_>, now| evaluate(submission, Some(state), now, &DIGEST).err();
+            let other_actor = ActorId::new(18).expect("other delegate");
+            for (actor_id, mailbox_id) in [
+                (other_actor, live.shared.mailbox_id),
+                (live.actor.actor_id, live.personal.mailbox_id),
+            ] {
+                let mut bad = live;
+                bad.grant.actor_id = actor_id;
+                bad.grant.mailbox_id = mailbox_id;
+                assert_eq!(check(&bad, 99), Some(InvalidScope));
+                assert_eq!(check(&bad, 100), Some(InvalidScope));
+                bad.grant.revoked = true;
+                assert_eq!(check(&bad, 99), Some(InvalidScope));
+                bad.grant.revoked = false;
+                bad.grant.instance = &oversized;
+                assert_eq!(check(&bad, 99), Some(InvalidScope));
+            }
         }
     }
 

@@ -108,6 +108,7 @@ pub mod collab;
 pub mod compat_365;
 pub mod cond_fmt_budget;
 pub mod cond_fmt_rule_cap;
+pub mod conditional_fmt_budget_cap;
 pub mod conditional_format;
 pub mod data_model;
 pub mod data_valid_rule_cap;

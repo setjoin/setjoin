@@ -35,6 +35,7 @@ pub mod thread_unread_cursor;
 pub mod upload_scan_gate;
 pub mod webhook_egress_guard;
 pub mod webhook_replay_guard;
+pub mod webhook_token_rotate_guard;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
