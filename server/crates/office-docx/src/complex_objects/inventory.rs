@@ -262,6 +262,7 @@ pub(super) fn scan(
         close_finished(&mut drawings, range.start);
         close_finished(&mut parents, range.start);
         close_finished(&mut story_fields, range.start);
+        let in_field = story_fields.last().ok_or(Invalid("missing field scope"))?.1 != 0;
         if n.has_tag_name((W, "txbxContent")) {
             story_fields.push((range.end, 0));
         }
@@ -352,7 +353,7 @@ pub(super) fn scan(
             }
         } else if part != DOCUMENT_PART {
             object.reason = Reason::OtherStory;
-        } else if *fields != 0
+        } else if in_field
             || parents.last().is_some_and(|(_, (_, container))| !container)
             || !n.ancestors().any(|p| p.has_tag_name((W, "body")))
             || !n

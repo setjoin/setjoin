@@ -548,6 +548,22 @@ fn hidden_and_nested_field_delimiters_cannot_change_body_fields() {
             xml(&format!("{prefix}{}", MATH.replace(">x<", ">yes<")))
         );
     }
+    let vml_box = "<w:pict><v:shape><v:textbox><w:txbxContent><w:p><w:r><w:t>box</w:t></w:r></w:p></w:txbxContent></v:textbox></v:shape></w:pict>";
+    let mut doc = open(&format!("{begin}{vml_box}{end}"));
+    let locked = doc
+        .objects()
+        .iter()
+        .find(|o| o.kind == ObjectKind::TextBox)
+        .unwrap();
+    assert_eq!(
+        (locked.editability, locked.reason),
+        (PreservedReadOnly, Reason::ProtectedContext)
+    );
+    let locked_id = locked.id;
+    assert_eq!(
+        doc.apply(&[edit(locked_id, 0, "no")]),
+        Err(ObjectError::Locked(locked_id, Reason::ProtectedContext))
+    );
 }
 
 #[test]
