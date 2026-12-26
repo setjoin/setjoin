@@ -2973,6 +2973,21 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP audit review and export (T35.b, T35.AC3)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35b.test.ts) use UTC dates with
+exclusive expiry. A hold blocks cleanup after expiry. Reading a retained or
+held event still requires a current auditor grant for the actor, organization,
+company and requested operation. Detail and export permissions are independent.
+
+The model returns only selected metadata and a separate access record when a
+committed fixture receipt matches the request, timestamp, grant generation,
+snapshot revision and ordered event IDs. A failed check withholds the whole
+selection. T08 integration and durable recording remain pending. This model
+performs no event writes, cleanup, live server, UI, DB, Odoo or migration execution.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
