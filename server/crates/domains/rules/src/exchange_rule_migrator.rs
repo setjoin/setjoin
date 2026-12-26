@@ -4,6 +4,7 @@
 //! Resolve directory identities to SMTP addresses and folders to Setjoin names first.
 //! Text searches target Setjoin's case-insensitive substring and plain-text fields.
 //! Review transport behavior on both delivery and submission before any cutover.
+//! Inbound redirects, blind copies and transport stops require manual remediation.
 //! Never apply a subset of a plan with remediation, especially across a stop rule.
 
 use crate::input;
@@ -83,14 +84,24 @@ pub struct RuleReport {
 
 /// Return one entry per input, including disabled and blocked rules, in Setjoin
 /// execution order. Equal priorities retain inventory order within each tier.
+/// A blocked stop withholds every later draft, even across the transport/inbox boundary.
 #[must_use]
 pub fn translate_rules(rules: &[ExchangeRule]) -> Vec<RuleReport> {
     let mut ordered: Vec<_> = rules.iter().enumerate().collect();
     ordered.sort_by_key(|(_, r)| (r.kind == RuleKind::InboxRule, r.priority));
-    ordered.into_iter().map(|(i, r)| translate(i, r)).collect()
+    let mut plan = Vec::with_capacity(ordered.len());
+    let mut blocked_stop = false;
+    for (i, rule) in ordered {
+        let report = translate(i, rule, blocked_stop);
+        if rule.stop_processing_rules && report.translated.is_none() {
+            blocked_stop = true;
+        }
+        plan.push(report);
+    }
+    plan
 }
 
-fn translate(source_index: usize, rule: &ExchangeRule) -> RuleReport {
+fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> RuleReport {
     let personal = rule.kind == RuleKind::InboxRule;
     let mut remediation = Vec::new();
     let mut report = |source, name: &str, reason| {
@@ -122,6 +133,13 @@ fn translate(source_index: usize, rule: &ExchangeRule) -> RuleReport {
             "specify Enforce for transport rules and omit Mode for inbox rules",
         );
     }
+    if !personal && rule.stop_processing_rules {
+        report(
+            Source::Rule,
+            "StopProcessingRules",
+            "review transport stop scope because Setjoin would also stop mailbox inbox rules",
+        );
+    }
 
     let mut nodes = Vec::new();
     for (i, clause) in rule.predicates.iter().enumerate() {
@@ -147,6 +165,13 @@ fn translate(source_index: usize, rule: &ExchangeRule) -> RuleReport {
     if let Err(reason) = validate_program(&conditions, &actions, personal) {
         report(Source::Rule, "Program", reason);
     }
+    if blocked_stop {
+        report(
+            Source::Rule,
+            "EarlierStopProcessingRules",
+            "resolve the earlier blocked stop rule before migrating this rule",
+        );
+    }
 
     // Never emit a partial program. In particular, dropping a predicate or
     // exception could turn a restricted transport rule into a global one.
@@ -168,7 +193,7 @@ fn translate(source_index: usize, rule: &ExchangeRule) -> RuleReport {
                 priority: draft.priority,
                 enabled: draft.enabled,
                 run_on: draft.run_on,
-                stop_processing: draft.stop_processing,
+                stop_processing: Some(false),
                 conditions: draft.conditions,
                 actions: draft.actions,
                 mailbox_id: None,
@@ -360,22 +385,13 @@ fn append_action(
                 actions.push(action("categorize", Some(("category", category))));
             }
         }
-        (TransportRule, "BlindCopyTo" | "RedirectMessageTo") => {
-            let targets = strings(&clause.value)?;
-            let redirect = clause.name == "RedirectMessageTo";
-            // Redirect replaces the envelope, including any earlier Bcc recipients.
-            if redirect && (targets.len() != 1 || !actions.is_empty()) {
-                return Err("use one redirect target before any blind copies");
-            }
-            for target in &targets {
-                address(target)?;
-            }
-            for target in targets {
-                actions.push(action(
-                    if redirect { "redirect" } else { "bcc" },
-                    Some(("address", target)),
-                ));
-            }
+        (TransportRule, "RedirectMessageTo") => {
+            return Err(
+                "inbound redirect only rewrites stored recipients without diverting delivery",
+            )
+        }
+        (TransportRule, "BlindCopyTo") => {
+            return Err("inbound Bcc exposes recipients via JMAP without delivering a copy")
         }
         (InboxRule, "ForwardTo" | "ForwardAsAttachmentTo" | "RedirectTo") => {
             return Err("personal rules cannot send mail, review with a mail administrator")
@@ -418,11 +434,16 @@ mod tests {
     fn stable_delivery_order_includes_disabled_and_stop_only_rules() {
         let mut disabled = rule(InboxRule, 1);
         disabled.enabled = false;
+        let non_stopping = |priority| ExchangeRule {
+            stop_processing_rules: false,
+            actions: vec![clause("BlindCopyTo", json!("audit@example.test"))],
+            ..rule(TransportRule, priority)
+        };
         let rules = [
             rule(InboxRule, 9),
-            rule(TransportRule, 100),
+            non_stopping(100),
             disabled,
-            rule(TransportRule, 0),
+            non_stopping(0),
             rule(InboxRule, 1),
         ];
         let plan = translate_rules(&rules);
@@ -431,7 +452,10 @@ mod tests {
             plan.iter().map(|r| r.source_index).collect::<Vec<_>>(),
             [3, 1, 2, 4, 0]
         );
-        assert!(plan
+        assert!(plan[..2]
+            .iter()
+            .all(|r| r.remediation.len() == 1 && r.translated.is_none()));
+        assert!(plan[2..]
             .iter()
             .all(|r| r.remediation.is_empty() && r.translated.is_some()));
         let Some(TranslatedRule::Personal(draft)) = &plan[2].translated else {
@@ -496,8 +520,9 @@ mod tests {
     }
 
     #[test]
-    fn transport_uses_admin_scope_and_ordered_recipient_actions() {
+    fn transport_recipient_actions_require_review_without_exposing_addresses() {
         let mut source = rule(TransportRule, 0);
+        source.stop_processing_rules = false;
         source.predicates = vec![
             clause("SenderDomainIs", json!("example.test")),
             clause("AnyOfToCcHeader", json!("team@example.test")),
@@ -507,29 +532,34 @@ mod tests {
             clause("BlindCopyTo", json!(["a@example.test", "b@example.test"])),
         ];
         let plan = translate_rules(&[source]);
-        let Some(TranslatedRule::Transport(draft)) = &plan[0].translated else {
-            panic!("expected a transport rule");
-        };
+        assert!(plan[0].translated.is_none());
         assert_eq!(
-            serde_json::to_value(draft).unwrap(),
-            json!({
-                "name":"Example","enabled":true,"priority":0,"stopProcessing":true,
-                "runOn":"server","isTransportRule":true,
-                "conditions":[
-                    {"field":"sender_domain","op":"equals","value":"example.test"},
-                    {"field":"to_or_cc","op":"equals","value":"team@example.test"}
-                ],
-                "actions":[
-                    {"type":"redirect","params":{"address":"ops@example.test"}},
-                    {"type":"bcc","params":{"address":"a@example.test"}},
-                    {"type":"bcc","params":{"address":"b@example.test"}}
-                ]
-            })
+            plan[0]
+                .remediation
+                .iter()
+                .map(|r| (&r.source, r.name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                (&Source::Action(0), "RedirectMessageTo"),
+                (&Source::Action(1), "BlindCopyTo"),
+            ]
         );
+        assert!(!serde_json::to_string(&plan)
+            .unwrap()
+            .contains("@example.test"));
     }
 
     #[test]
-    fn every_unknown_clause_is_reported_even_after_a_blocker() {
+    fn transport_stop_alone_requires_review() {
+        let plan = translate_rules(&[rule(TransportRule, 0)]);
+        assert!(plan[0].translated.is_none());
+        assert_eq!(plan[0].remediation.len(), 1);
+        assert_eq!(plan[0].remediation[0].source, Source::Rule);
+        assert_eq!(plan[0].remediation[0].name, "StopProcessingRules");
+    }
+
+    #[test]
+    fn blocked_transport_stop_preserves_diagnostics_and_blocks_both_tiers() {
         let mut source = rule(TransportRule, 5);
         source.mode = Some("Audit".into());
         source.predicates = vec![
@@ -542,7 +572,14 @@ mod tests {
             clause("Quarantine", json!(true)),
             clause("Quarantine", json!(true)),
         ];
-        let plan = translate_rules(&[source, rule(TransportRule, 6)]);
+        let mut later = rule(InboxRule, 0);
+        later.stop_processing_rules = false;
+        later.actions = vec![clause("MarkAsRead", json!(true))];
+        let plan = translate_rules(&[later, rule(TransportRule, 6), source, rule(InboxRule, 1)]);
+        assert_eq!(
+            plan.iter().map(|r| r.source_index).collect::<Vec<_>>(),
+            [2, 1, 0, 3]
+        );
         let blocked = &plan[0];
         assert!(blocked.translated.is_none());
         assert!(blocked.stop_processing_rules);
@@ -554,6 +591,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (&Source::Rule, "Mode"),
+                (&Source::Rule, "StopProcessingRules"),
                 (&Source::Predicate(1), "ExceptIfFromMemberOf"),
                 (&Source::Predicate(2), "MessageContainsDataClassifications"),
                 (&Source::Action(0), "RejectMessageReasonText"),
@@ -562,7 +600,38 @@ mod tests {
             ]
         );
         assert!(!serde_json::to_string(blocked).unwrap().contains("private"));
-        assert!(plan[1].translated.is_some());
+        assert_eq!(plan[1].remediation[0].name, "StopProcessingRules");
+        for downstream in &plan[1..] {
+            assert!(downstream.translated.is_none());
+            assert!(downstream
+                .remediation
+                .iter()
+                .any(|r| r.source == Source::Rule && r.name == "EarlierStopProcessingRules"));
+        }
+    }
+
+    #[test]
+    fn blocked_inbox_stop_respects_stable_order_for_equal_priorities() {
+        let mut blocked = rule(InboxRule, 2);
+        blocked.actions = vec![clause("ForwardTo", json!("outside@example.test"))];
+        let plan = translate_rules(&[
+            rule(InboxRule, 3),
+            rule(InboxRule, 2),
+            blocked,
+            rule(InboxRule, 2),
+        ]);
+        assert_eq!(
+            plan.iter().map(|r| r.source_index).collect::<Vec<_>>(),
+            [1, 2, 3, 0]
+        );
+        assert!(plan[0].translated.is_some());
+        assert_eq!(plan[1].remediation[0].name, "ForwardTo");
+        assert!(plan[1].translated.is_none());
+        for downstream in &plan[2..] {
+            assert!(downstream.translated.is_none());
+            assert_eq!(downstream.remediation.len(), 1);
+            assert_eq!(downstream.remediation[0].name, "EarlierStopProcessingRules");
+        }
     }
 
     #[test]
@@ -585,8 +654,9 @@ mod tests {
     }
 
     #[test]
-    fn redirect_cannot_silently_overwrite_recipients() {
+    fn every_transport_recipient_action_is_blocked_regardless_of_operands() {
         for actions in [
+            vec![clause("RedirectMessageTo", json!("a@example.test"))],
             vec![clause(
                 "RedirectMessageTo",
                 json!(["a@example.test", "b@example.test"]),
@@ -601,10 +671,12 @@ mod tests {
             )],
         ] {
             let mut source = rule(TransportRule, 1);
+            source.stop_processing_rules = false;
+            let action_count = actions.len();
             source.actions = actions;
             let plan = translate_rules(&[source]);
             assert!(plan[0].translated.is_none());
-            assert_eq!(plan[0].remediation.len(), 1);
+            assert_eq!(plan[0].remediation.len(), action_count);
         }
     }
 
@@ -625,7 +697,13 @@ mod tests {
                 .iter()
                 .map(|r| r.name.as_str())
                 .collect::<Vec<_>>(),
-            ["Mode", "SenderDomainIs", "DeleteMessage", "FutureAction"]
+            [
+                "Mode",
+                "StopProcessingRules",
+                "SenderDomainIs",
+                "DeleteMessage",
+                "FutureAction"
+            ]
         );
     }
 
