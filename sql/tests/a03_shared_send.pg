@@ -1,0 +1,42 @@
+BEGIN;
+SELECT plan(13);
+\ir _a03_shared.sql
+
+SELECT throws_ok(format('SELECT send(%s,%s,''raw'',''<bypass>'',%L,''[]'',''[]'',''[]'',''x'',NULL,NULL,NULL,NULL,1,false)',
+  :actor,:d,:'shared'),'BZ003',NULL,'personal slot cannot submit a delegated identity');
+SELECT is(jmap_email_submission_set(:d,:actor,'{"x":{"identityId":"d1","emailId":"1"}}')#>>'{notCreated,x,type}',
+  'forbidden','legacy identity rejected before mutation');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))->'notCreated',
+  '{}'::jsonb,'inline send-as accepted');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id IN (:s,:d) AND subject='A03 test'),2::bigint,'both Sent copies');
+SELECT ok((SELECT from_addr=:'shared' AND sender_addr IS NULL AND from_name<>'a03delegate'
+  AND bcc_addrs='[]' AND strpos(raw_ref,:'personal')=0 FROM messages WHERE mailbox_id=:r AND subject='A03 test'),
+  'recipient sees only shared sender and no Bcc');
+SELECT jsonb_set(jsonb_set(:'item','{delegateMode}','"send_on_behalf"'),
+  '{inlineEmail,from,0,email}',to_jsonb(:'personal'::text)) AS behalf \gset
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'behalf'::jsonb))->'notCreated',
+  '{}'::jsonb,'mixed grants honor explicit behalf mode');
+SELECT ok((SELECT from_addr=:'shared' AND sender_addr=:'personal'
+  AND message_to_jmap_email(m)#>>'{sender,0,email}'=:'personal'
+  AND strpos(raw_ref,'Sender: '||:'personal')>0 FROM messages m
+  WHERE mailbox_id=:r AND sender_addr=:'personal'),'behalf sender reaches MIME and JMAP');
+SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id=:s),2,'one quota increment per handoff');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),2::bigint,'blind handoffs exactly once');
+
+-- One hash and message id in separate partitions cannot bridge authority.
+INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
+VALUES(repeat('b',64),'a03-attachment',1,'text/plain');
+INSERT INTO messages(id,mailbox_id,folder_id,message_id,from_addr,thread_id,raw_ref,received_at)
+VALUES (318703,:s,get_tag_id('Inbox',:s),'<shared-part>',:'shared','part','shared','2024-06-15'),
+       (318703,:d,get_tag_id('Inbox',:d),'<own-part>',:'personal','part','own','2024-07-15');
+INSERT INTO message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
+VALUES(318703,'2024-07-15',repeat('b',64),'text/plain',1);
+SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'equal id in other partition denied');
+INSERT INTO message_attachments(message_id,received_at,blob_sha256,content_type,size_bytes)
+VALUES(318703,'2024-06-15',repeat('b',64),'text/plain',1);
+SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:s),'live shared attachment allowed');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor;
+SELECT ok(NOT mail_attachment_readable(repeat('b',64),:actor,:s),'revocation beats personal hash match');
+SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:d),'personal access independent');
+SELECT * FROM finish();
+ROLLBACK;

@@ -35,7 +35,9 @@ the reviewer narrows them. An approval needs a canonical nonnegative string
 Both held-mail wrappers require the worker pool for cross-mailbox delivery.
 Check DLP before submitting external mail for approval. Reject blocked mail
 without creating a request. Check the current policy again at release.
-A new block leaves the request pending.
+A blocking DLP exception leaves the request pending. V017 worker-prepared mail also binds
+the original authority and policy. Lost authority or invalidated encrypted evidence
+commits `apply_failed` with the reviewer decision and no successful release receipt.
 Neither an approval nor a preview can override a block in First Core GA.
 [#852](https://github.com/setjoin/setjoin/issues/852) tracks evaluation after GA.
 

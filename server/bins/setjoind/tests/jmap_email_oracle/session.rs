@@ -41,6 +41,7 @@ impl Step<'_> {
                 json!({MAIL:{},VENDOR:{"delegateGrants":[grant],"sendAsAliases":aliases}});
             if send_as {
                 caps[SUBMISSION] = capabilities[SUBMISSION].clone();
+                caps[VENDOR]["inlineDelegatedSubmission"] = json!(true);
             }
             accounts[other.to_string()] = json!({"name":"delegate@gofree-jmap2-delegate.test","isPersonal":false,
                 "isReadOnly":true,"accountCapabilities":caps});
@@ -62,6 +63,9 @@ impl Step<'_> {
         capabilities[BLOB] = json!({"maxSizeBlobSet":50*1024*1024,"supportedTypeNames":["application/octet-stream"]});
         capabilities[VENDOR] = json!({"appsStrictEntitlements":true,"snoozeUntilOnEmailSet":true,"sendAtOnEmailSubmissionSet":true,
             "emailSubmissionGetAndQuery":true,"effectiveAccess":true,"newsletterBundles":true,"admin":admin});
+        if self.spec.seed == Seed::DelegatedSendAs {
+            capabilities[VENDOR]["inlineDelegatedSubmission"] = json!(true);
+        }
         capabilities["urn:setjoin:params:jmap:reminders"] = json!({});
         let mut doc = json!({"capabilities":capabilities,"accounts":accounts,"primaryAccounts":primary,"username":address,
             "state":self.session,"apiUrl":"https://mail.test/jmap",

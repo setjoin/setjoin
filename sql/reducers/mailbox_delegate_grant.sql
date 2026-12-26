@@ -20,6 +20,14 @@ CREATE OR REPLACE FUNCTION mailbox_delegate_grant(
 DECLARE
   v_grantee_uid BIGINT;
 BEGIN
+  PERFORM 1 FROM public.users WHERE id=p_actor_user_id AND enabled FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ114';
+  END IF;
+  PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id AND user_id=p_actor_user_id AND enabled AND public.mailbox_lifecycle_access_allowed(id) FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ114';
+  END IF;
   -- Permission must be one of the existing mailbox_delegates levels (D1: the
   -- table's CHECK set is THE model; no new enum).
   IF p_permission IS NULL
@@ -44,12 +52,12 @@ BEGIN
   INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by)
   SELECT p_mailbox_id, v_grantee_uid, p_permission, p_actor_user_id
   WHERE EXISTS (SELECT 1 FROM mailboxes
-                 WHERE id = p_mailbox_id AND user_id = p_actor_user_id)
+                 WHERE id = p_mailbox_id AND user_id = p_actor_user_id AND enabled AND public.mailbox_lifecycle_access_allowed(id))
   ON CONFLICT (mailbox_id, user_id, permission) DO NOTHING;
 
   IF NOT FOUND THEN
     IF NOT EXISTS (SELECT 1 FROM mailboxes
-                    WHERE id = p_mailbox_id AND user_id = p_actor_user_id) THEN
+                    WHERE id = p_mailbox_id AND user_id = p_actor_user_id AND enabled AND public.mailbox_lifecycle_access_allowed(id)) THEN
       RAISE EXCEPTION 'Mailbox not found'
         USING ERRCODE = 'BZ114',
               HINT = jsonb_build_object('type','sharing_not_owner',
@@ -68,3 +76,7 @@ BEGIN
     NULL, NULL, 'core');
 END;
 $$ LANGUAGE plpgsql;
+
+-- V017 execution boundary (also enforced after role provisioning).
+REVOKE ALL ON FUNCTION public.mailbox_delegate_grant(bigint,bigint,text,text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.mailbox_delegate_grant(bigint,bigint,text,text) TO setjoin_app, setjoin_worker;

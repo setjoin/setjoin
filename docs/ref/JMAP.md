@@ -57,16 +57,31 @@ method returns `unknownMethod` in its own response slot.
 
 ## Account model
 
-`accountId` is the user's primary mailbox id, resolved from
-`SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE`.
-The `is_primary` column and its partial unique index live in
-`sql/schema/004_mailboxes.sql`; user provisioning (Phase 13.2) must
-set `is_primary = TRUE` on exactly one personal mailbox per user.
+The primary account is the authenticated user's enabled primary mailbox.
+The session lists live delegated mailboxes separately, including unbound shared
+mailboxes. Only full access enables general mutation of a delegated account.
+Send-only access leaves it read-only and advertises submission independently.
 
-Shared and resource mailboxes are separate `accountId`s. The
-Session object must list every mailbox the authenticated user has
-`mailbox_delegates` access to; `isReadOnly` derives from whether the
-permission is `read` only.
+### Online delegated submission
+
+Address EmailSubmission/set to the actual delegated account. Personal Identity/get
+returns the primary identity and personal aliases. A retired delegated identity
+is missing from Identity/get and forbidden on submission.
+
+When the account advertises `inlineDelegatedSubmission` under
+`urn:setjoin:params:jmap:mail`, include that capability and the submission
+capability in `using`. Send exactly one creation with `inlineEmail` and
+`delegateMode`. Supply one From address, recipient arrays, subject, bodyValues
+and optional verified attachments. For a forwarded shared attachment supply
+`sourceMessageId` and `sourceReceivedAt` alongside `blobId` and `size`. Inline creation excludes draft IDs, success
+patches and S/MIME options. Existing draft submissions still support S/MIME.
+
+`send_as` selects the shared primary or alias. `send_on_behalf` selects the
+actor's primary or alias. Recipients see shared From and, for behalf, a Sender
+array containing the actor's canonical address. Each refusal is keyed by creation
+ID in `notCreated`. Authorization failures map to `forbidden`. A successful
+submit-only cancellation returns `restore=memory`. A client must retain its
+editor contents to restore them. An editable draft returns `restore=draft`.
 
 ## State tokens
 
@@ -104,10 +119,10 @@ but revisit once `Identity/*` and account provisioning land.
 | `Email/recover` | `UPDATE is_deleted = FALSE` + move to Inbox | Restores soft-deleted emails; adjusts quota |
 | `Email/purge` | `DELETE FROM messages` + dedup check | Permanently deletes soft-deleted emails; queues orphaned blobs for SeaweedFS cleanup |
 | `Email/queryChanges` | diff between two query snapshots | Implement on top of `Email/query` |
-| `EmailSubmission/set` | `SELECT send(...)` | One SQL call per submission; returns new message id |
+| `EmailSubmission/set` | `jmap_email_submission_set` | Per-item creation, hold, scheduling or refusal |
 | `VacationResponse/get/set` | row in `vacation_responses` table (Phase 6.3) | Not yet in schema |
 | `SearchSnippet/get` | `ts_headline()` over `body_tsv` | Highlights around query terms |
-| `Identity/get/set` | row in `identities` table (to be added) | User-visible From addresses + signatures |
+| `Identity/get/set` | user and authorized aliases | User-visible From addresses + signatures |
 | `Thread/get/changes` | group messages by `messages.thread_id` | `compute_thread_id()` already populates the column |
 
 Every `set` method must return the standard `{accountId, oldState,

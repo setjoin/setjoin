@@ -9,7 +9,7 @@
 -- INPUT: p_to_addrs, p_cc_addrs, p_bcc_addrs (JSONB) — recipient arrays
 -- INPUT: p_subject, p_body_text, p_body_html (TEXT) — message content
 -- INPUT: p_size_bytes (BIGINT) — checked against check_quota()
--- AUTHORIZATION: mailbox ownership + send_as delegation verified at lines 41-67
+-- AUTHORIZATION: mailbox ownership + send_as delegation verified before dispatch
 -- deps: dlp_check_outbound
 CREATE OR REPLACE FUNCTION send(
   p_user_id         BIGINT,
@@ -47,13 +47,10 @@ DECLARE
   v_rcpt          TEXT;
   v_domain        TEXT;
   v_is_local      BOOL;
-  v_sending_quota INT;
+  v_is_owner boolean;
   v_parent_id     BIGINT;
   v_parent_at     TIMESTAMPTZ;
   v_parent_thread TEXT;
-  v_is_owner      BOOL;
-  v_can_send_as   BOOL;
-  v_can_on_behalf BOOL;
   v_dlp_enabled   BOOL;
   v_dlp_attachments JSONB;
   v_has_att_snap  BOOL := FALSE;
@@ -61,14 +58,16 @@ DECLARE
   v_dlp_violation RECORD;
   v_prev_timeout  TEXT := current_setting('statement_timeout', true);
 BEGIN
-  -- Canonical lock order: users -> mailboxes.
   IF p_user_id IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = p_user_id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'User unavailable' USING ERRCODE='BZ002';
+    END IF;
   END IF;
-
-  -- 1. Verify user is authorized to send from this mailbox
+  PERFORM 1 FROM mailboxes mb WHERE mb.id=p_mailbox_id
+     OR (mb.user_id=p_user_id AND mb.is_primary) ORDER BY mb.id FOR UPDATE;
   SELECT mb.* INTO v_mailbox FROM mailboxes mb
-  WHERE mb.id = p_mailbox_id AND mb.enabled = TRUE
+  WHERE mb.id = p_mailbox_id AND mb.enabled = TRUE AND public.mailbox_lifecycle_access_allowed(mb.id)
   FOR UPDATE;
 
   IF v_mailbox.id IS NULL THEN
@@ -76,82 +75,34 @@ BEGIN
       USING ERRCODE = 'BZ002', HINT = jsonb_build_object('type', 'forbidden', 'user_id', p_user_id)::TEXT;
   END IF;
 
+  IF NOT public.rls_caller_is_privileged() AND (p_user_id IS NULL
+     OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint
+     OR p_skip_approval OR p_is_encrypted) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
   v_is_owner := p_user_id IS NOT NULL AND v_mailbox.user_id IS NOT DISTINCT FROM p_user_id;
-  SELECT
-    COALESCE(bool_or(permission IN ('send_as','full_access')), FALSE),
-    COALESCE(bool_or(permission = 'send_on_behalf'), FALSE)
-    INTO v_can_send_as, v_can_on_behalf
-    FROM mailbox_delegates
-   WHERE mailbox_id = p_mailbox_id
-     AND user_id = p_user_id;
-
-  -- NULL p_user_id is reserved for internal system paths. Every real caller
-  -- must own the mailbox or hold an explicit send grant. Shared mailboxes have
-  -- user_id NULL, so v_is_owner is deliberately false for them.
-  IF p_user_id IS NOT NULL
-     AND NOT v_is_owner
-     AND NOT v_can_send_as
-     AND NOT v_can_on_behalf THEN
-    RAISE EXCEPTION 'User cannot send from this mailbox'
-    USING ERRCODE = 'BZ002', HINT = jsonb_build_object('type', 'forbidden', 'user_id', p_user_id, 'mailbox_id', p_mailbox_id)::TEXT;
+  IF v_is_owner AND p_is_encrypted AND NOT p_skip_approval AND public.rls_caller_is_privileged() THEN
+    RETURN public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,p_to_addrs,
+      p_cc_addrs,p_bcc_addrs,p_subject,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+      p_size_bytes,p_has_attachments,p_send_at,true,false,p_source_message_id,p_source_received_at,'owner','{}');
   END IF;
-
-  -- 1.5 Validate p_from_addr against the exact grant semantics:
-  --   owner/system: selected mailbox primary or alias;
-  --   send_as/full_access: selected shared primary or alias;
-  --   send_on_behalf only: the delegate's own primary address or alias.
-  -- The legacy personal-account picker may also name a directly delegated
-  -- mailbox primary, but only while the selected account is caller-owned.
-  IF p_from_addr IS NULL OR btrim(p_from_addr) = '' THEN
-    RAISE EXCEPTION 'From address is required'
-    USING ERRCODE = 'BZ003', HINT = jsonb_build_object('type', 'send_as_unauthorized', 'from_addr', p_from_addr)::TEXT;
-  END IF;
-
-  IF lower(p_from_addr) = lower(v_mailbox.email) THEN
-    IF p_user_id IS NOT NULL AND NOT v_is_owner AND NOT v_can_send_as THEN
-      RAISE EXCEPTION 'Not authorized to send from this address'
-      USING ERRCODE = 'BZ003', HINT = jsonb_build_object('type', 'send_as_unauthorized', 'from_addr', p_from_addr)::TEXT;
+  IF p_user_id IS NOT NULL AND NOT v_is_owner THEN
+    IF NOT public.rls_caller_is_privileged() OR p_skip_approval OR NOT EXISTS (
+        SELECT 1 FROM public.mailbox_delegates WHERE mailbox_id=p_mailbox_id
+        AND user_id=p_user_id AND permission IN ('send_as','send_on_behalf','full_access')) THEN
+      RAISE EXCEPTION 'User cannot send from this mailbox' USING ERRCODE='BZ002';
     END IF;
-  ELSIF NOT (
-    (
-      (p_user_id IS NULL OR v_is_owner OR v_can_send_as)
-      AND EXISTS (
-        SELECT 1 FROM aliases
-         WHERE mailbox_id = p_mailbox_id
-           AND lower(email) = lower(p_from_addr)
-      )
-    )
-    OR (
-      v_is_owner
-      AND EXISTS (
-        SELECT 1 FROM mailboxes m
-        JOIN mailbox_delegates md ON md.mailbox_id = m.id
-        WHERE md.user_id = p_user_id
-          AND md.permission IN ('send_as','full_access')
-          AND lower(m.email) = lower(p_from_addr)
-      )
-    )
-    OR (
-      v_can_on_behalf
-      AND (
-        EXISTS (
-          SELECT 1 FROM users u
-           WHERE u.id = p_user_id
-             AND lower(u.email) = lower(p_from_addr)
-        )
-        OR EXISTS (
-          SELECT 1 FROM aliases a
-          JOIN mailboxes m ON m.id = a.mailbox_id
-           WHERE m.user_id = p_user_id
-             AND m.is_primary = TRUE
-             AND m.enabled = TRUE
-             AND lower(a.email) = lower(p_from_addr)
-        )
-      )
-    )
-  ) THEN
+    RETURN public.send(p_user_id,p_mailbox_id,p_raw_ref,p_message_id,p_from_addr,p_to_addrs,
+      p_cc_addrs,p_bcc_addrs,p_subject,p_in_reply_to,p_references_hdr,p_body_text,p_body_html,
+      p_size_bytes,p_has_attachments,p_send_at,p_is_encrypted,false,p_source_message_id,
+      p_source_received_at,NULL,'{}');
+  END IF;
+  IF p_from_addr IS NULL OR btrim(p_from_addr)='' OR
+     (lower(p_from_addr)<>lower(v_mailbox.email) AND NOT EXISTS (
+       SELECT 1 FROM public.aliases WHERE mailbox_id=p_mailbox_id
+         AND lower(email)=lower(p_from_addr) FOR SHARE)) THEN
     RAISE EXCEPTION 'Not authorized to send from this address'
-    USING ERRCODE = 'BZ003', HINT = jsonb_build_object('type', 'send_as_unauthorized', 'from_addr', p_from_addr)::TEXT;
+      USING ERRCODE='BZ003', HINT='{"type":"send_as_unauthorized"}';
   END IF;
 
   -- 2. Sending quota check (reset daily by pg_cron)
@@ -322,8 +273,8 @@ BEGIN
                 'p_subject',         p_subject,
                 'p_in_reply_to',     p_in_reply_to,
                 'p_references_hdr',  p_references_hdr,
-                'p_body_text',       p_body_text,
-                'p_body_html',       p_body_html,
+                'p_body_text', CASE WHEN NOT p_is_encrypted THEN p_body_text END,
+                'p_body_html', CASE WHEN NOT p_is_encrypted THEN p_body_html END,
                 'p_size_bytes',      p_size_bytes,
                 'p_has_attachments', p_has_attachments,
                 'p_send_at',         p_send_at,
@@ -348,7 +299,7 @@ BEGIN
               v_aref,
               v_ttl
             );
-            RETURN NULL;   -- held: no Sent, no quota, no queue (the Go send-handler treats NULL as pending-approval)
+            RETURN NULL;   -- held: no Sent, no quota, no queue (NULL means pending approval)
           END IF;
           -- v_askip=true (manager→skip fallback): fall through to a normal send.
         END IF;
@@ -694,3 +645,391 @@ BEGIN
   RETURN jsonb_build_object('status', 'sent', 'mdnMessageId', v_mdn_msg_id);
 END;
 $$ LANGUAGE plpgsql;
+
+CREATE OR REPLACE FUNCTION send(
+  p_user_id         BIGINT,
+  p_mailbox_id      BIGINT,
+  p_raw_ref         TEXT,
+  p_message_id      TEXT,
+  p_from_addr       TEXT,
+  p_to_addrs        JSONB,
+  p_cc_addrs        JSONB,
+  p_bcc_addrs        JSONB,
+  p_subject         TEXT,
+  p_in_reply_to     TEXT,
+  p_references_hdr  TEXT,
+  p_body_text       TEXT,
+  p_body_html       TEXT,
+  p_size_bytes      BIGINT,
+  p_has_attachments BOOL,
+  p_send_at         TIMESTAMPTZ,
+  p_is_encrypted    BOOLEAN,
+  p_skip_approval   BOOLEAN,
+  p_source_message_id   BIGINT,
+  p_source_received_at  TIMESTAMPTZ,
+  p_mode text,
+  p_context jsonb
+) RETURNS bigint LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_identity jsonb;
+  v_mailbox public.mailboxes%ROWTYPE;
+  v_source public.messages%ROWTYPE;
+  v_snapshot jsonb;
+  v_dlp_attachments jsonb;
+  v_verdict jsonb;
+  v_policy text;
+  v_evidence jsonb;
+  v_fire boolean := p_context ? 'action_id';
+  v_future boolean := COALESCE(p_send_at>now(),false);
+  v_approved boolean := COALESCE(p_skip_approval,false);
+  v_result jsonb;
+  v_id bigint;
+  v_dest bigint;
+  v_at timestamptz := now();
+  v_rcpt text;
+  v_external text[] := '{}';
+  v_rcpts text[];
+  v_audit bigint;
+  v_audit_at timestamptz;
+  v_ordinal integer := 0;
+  v_origin text := CASE WHEN v_fire THEN 'scheduled_send' WHEN v_approved THEN 'approval_replay'
+    ELSE NULLIF(current_setting('app.webhook_origin',true),'') END;
+  v_dlp_enabled boolean;
+  v_delegated boolean;
+  v_original_raw text := p_raw_ref;
+  v_stage jsonb;
+  v_unprocessed jsonb;
+  v_prev_timeout text := current_setting('statement_timeout',true);
+BEGIN
+  v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,p_from_addr,p_mode,true);
+  v_delegated := v_identity->>'mode'<>'owner';
+  IF ((v_fire OR v_approved) AND v_delegated AND NOT (p_context ? 'authority'))
+     OR (p_context ? 'authority' AND p_context->'authority' IS DISTINCT FROM v_identity) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  SELECT * INTO STRICT v_mailbox FROM public.mailboxes WHERE id=p_mailbox_id;
+  IF p_source_message_id IS NOT NULL THEN
+    SELECT * INTO v_source FROM public.messages WHERE mailbox_id=p_mailbox_id AND id=p_source_message_id
+      AND received_at=p_source_received_at AND NOT is_deleted FOR UPDATE;
+    IF NOT FOUND AND (v_delegated OR v_fire OR p_is_encrypted) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    PERFORM 1 FROM public.message_attachments a WHERE a.message_id=v_source.id
+      AND a.received_at=v_source.received_at FOR SHARE;
+    IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true'))
+       AND (v_source.held OR v_mailbox.litigation_hold) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    SELECT jsonb_agg(jsonb_build_object('filename',a.filename,'size_bytes',a.size_bytes) ORDER BY a.id)
+    INTO v_dlp_attachments FROM public.message_attachments a
+    WHERE a.message_id=v_source.id AND a.received_at=v_source.received_at;
+  ELSE
+    v_dlp_attachments := COALESCE(p_context->'dlp_attachments',
+      NULLIF(current_setting('app.smtp_dlp_attachments',true),'')::jsonb);
+  END IF;
+  PERFORM set_config('app.smtp_dlp_attachments','',true);
+  v_policy := public.mail_policy_fingerprint(p_mailbox_id);
+  v_evidence := jsonb_build_object('version',17,'authority',v_identity,
+    'actor_user_id',p_user_id,'submission_mailbox_id',p_mailbox_id,
+    'is_encrypted',p_is_encrypted,'policy',v_policy,
+    'source_fingerprint',public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at),
+    'wire_fingerprint',encode(sha256(convert_to(p_raw_ref,'UTF8')),'hex'),
+    'submit_only',COALESCE((p_context->>'submit_only')::boolean,false),
+    'approved',v_approved,'staged_charge',0,
+    'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  IF (v_fire OR v_approved) AND p_context ? 'version' AND (
+       p_context->>'version'<>'17'
+       OR (v_delegated OR p_is_encrypted) AND (
+          v_evidence->>'source_fingerprint' IS DISTINCT FROM p_context->>'source_fingerprint'
+          OR v_evidence->>'wire_fingerprint' IS DISTINCT FROM p_context->>'wire_fingerprint')
+       OR (v_approved OR p_is_encrypted) AND p_context->>'policy' IS DISTINCT FROM v_policy) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF v_delegated AND NOT p_is_encrypted THEN
+    p_raw_ref := public.mail_render_wire(p_raw_ref,v_identity);
+  END IF;
+  v_snapshot := jsonb_build_object('authority',v_identity,'source_id',p_source_message_id,
+    'source_at',p_source_received_at,'message_id',p_message_id,'subject',p_subject,
+    'from_addr',v_identity->>'wire_from','from_name',v_identity->>'wire_from_name',
+    'sender_addr',v_identity->>'sender_addr','in_reply_to',p_in_reply_to,'references_hdr',p_references_hdr,
+    'body_text',p_body_text,'body_html',p_body_html,'size_bytes',p_size_bytes,'has_attachments',p_has_attachments,
+    'crypto_type',CASE WHEN p_is_encrypted THEN 'smime-encrypted' END,'raw_ref',p_raw_ref,
+    'thread_id',COALESCE(v_source.thread_id,public.compute_thread_id(p_message_id,p_in_reply_to,p_references_hdr,p_mailbox_id)),
+    'to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs);
+  IF p_context ? 'inline' THEN
+    v_snapshot := v_snapshot||jsonb_build_object('attachments',p_context->'attachments');
+    v_dlp_attachments := p_context->'attachments';
+    IF v_future THEN
+      v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_snapshot,true);
+      v_source.id := (v_stage->>'id')::bigint;
+      v_source.received_at := (v_stage->>'received_at')::timestamptz;
+      v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+        public.mail_source_fingerprint(p_mailbox_id,v_source.id,v_source.received_at));
+      p_source_message_id := v_source.id;
+      p_source_received_at := v_source.received_at;
+    END IF;
+  END IF;
+  v_unprocessed := v_snapshot;
+  v_dlp_enabled := COALESCE((SELECT enabled FROM public.feature_toggles WHERE key='feature.dlp'),true);
+  IF v_fire AND (p_context ? 'version') AND ((p_context->>'is_encrypted')::boolean IS DISTINCT FROM p_is_encrypted OR p_context->>'source_fingerprint' IS DISTINCT FROM v_evidence->>'source_fingerprint') THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF p_is_encrypted AND (v_fire OR v_approved) THEN
+    IF p_context ? 'version' THEN
+      IF NOT (p_context ? 'verdict' AND p_context ? 'effective') THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_snapshot := v_snapshot || (p_context->'effective');
+      v_verdict := p_context->'verdict';
+    ELSIF EXISTS (SELECT 1 FROM public.rules WHERE enabled AND is_transport_rule)
+       OR (v_dlp_enabled AND EXISTS (SELECT 1 FROM public.dlp_policies d WHERE d.enabled
+         AND (d.domain_id IS NULL OR d.domain_id=v_mailbox.domain_id) AND (d.applies_to_all OR EXISTS (
+           SELECT 1 FROM public.dlp_policy_targets t WHERE t.policy_id=d.id AND t.mailbox_id=p_mailbox_id)))) THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+  ELSE
+    v_snapshot := public.mail_outbound_evaluate(p_user_id,p_mailbox_id,v_snapshot,
+      CASE WHEN v_future THEN 'schedule' WHEN v_approved THEN 'approval_replay' ELSE 'dispatch' END);
+    IF v_dlp_enabled THEN
+      SELECT to_jsonb(d) - 'reason' INTO v_verdict FROM public.dlp_check_outbound(
+        p_mailbox_id,v_mailbox.domain_id,p_subject,v_snapshot->>'body_text',p_body_html,v_dlp_attachments,NULL) d;
+    END IF;
+  END IF;
+  p_to_addrs := v_snapshot->'to_addrs';
+  p_cc_addrs := v_snapshot->'cc_addrs';
+  p_bcc_addrs := v_snapshot->'bcc_addrs';
+  -- Only a successful policy evaluation may discard the cleartext source.
+  IF p_is_encrypted AND NOT v_fire AND NOT v_approved AND v_source.id IS NOT NULL THEN
+    UPDATE public.messages SET body_text=NULL, body_html=NULL, crypto_type='smime-encrypted'
+      WHERE mailbox_id=p_mailbox_id AND id=v_source.id AND received_at=v_source.received_at
+        AND raw_ref=p_raw_ref;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
+    v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+      public.mail_source_fingerprint(p_mailbox_id,v_source.id,v_source.received_at));
+  END IF;
+  v_evidence := v_evidence || jsonb_build_object('verdict',v_verdict,'effective',
+    jsonb_build_object('to_addrs',p_to_addrs,'cc_addrs',p_cc_addrs,'bcc_addrs',p_bcc_addrs,
+      'forward',COALESCE(v_snapshot->'forward','[]')));
+  SELECT array_agg(addr ORDER BY ord) INTO v_rcpts FROM (
+    SELECT lower(btrim(r->>'email')) addr,min(n) ord
+    FROM jsonb_array_elements(p_to_addrs||p_cc_addrs||p_bcc_addrs) WITH ORDINALITY t(r,n)
+    GROUP BY lower(btrim(r->>'email'))) x;
+  IF COALESCE(cardinality(v_rcpts),0)=0 OR EXISTS (SELECT 1 FROM unnest(v_rcpts) addr
+      WHERE addr IS NULL OR addr !~ '^[^@[:space:]]+@[^@[:space:]]+$') THEN
+    RAISE EXCEPTION 'Invalid recipients' USING ERRCODE='BZ301';
+  END IF;
+  IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  IF NOT v_approved
+     AND p_user_id IS NOT NULL
+     AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'approval.mail_external'), FALSE)
+  THEN
+    DECLARE
+      v_ext_domain TEXT;
+      v_match      RECORD;
+      v_akind      TEXT;
+      v_aref       BIGINT;
+      v_askip      BOOLEAN;
+      v_ttl        INT;
+    BEGIN
+      -- First external recipient domain across to/cc/bcc (NULL = all local).
+      -- ponytail: one domain drives the policy match (recipient_domain condition); a
+      -- per-domain fan-out is YAGNI until a policy actually keys on a specific domain.
+      SELECT split_part(addr, '@', 2) INTO v_ext_domain
+      FROM (
+        SELECT (jsonb_array_elements(COALESCE(p_to_addrs,  '[]'::JSONB))->>'email') AS addr
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_cc_addrs,  '[]'::JSONB))->>'email')
+        UNION ALL
+        SELECT (jsonb_array_elements(COALESCE(p_bcc_addrs, '[]'::JSONB))->>'email')
+        UNION ALL
+        SELECT value FROM jsonb_array_elements_text(v_snapshot->'forward')
+      ) r
+      WHERE r.addr IS NOT NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM domains d
+          WHERE lower(d.name) = lower(split_part(r.addr, '@', 2)) AND d.is_local
+        )
+      ORDER BY 1
+      LIMIT 1;
+
+      IF v_ext_domain IS NOT NULL THEN
+
+        SELECT * INTO v_match FROM approval_match_policies(
+          'mail.external_send',
+          jsonb_build_object('external', true, 'recipient_domain', v_ext_domain)
+        );
+
+        IF v_match.required THEN
+          SELECT kind, ref, skip INTO v_akind, v_aref, v_askip
+            FROM approval_resolve_approver(p_user_id, v_match.approver_spec);
+
+          IF NOT COALESCE(v_askip, FALSE) THEN
+            v_ttl := COALESCE(
+              (SELECT (value #>> '{}')::int FROM system_config WHERE key = 'approval.request_ttl_minutes'),
+              2880
+            );
+            IF v_fire THEN
+              RAISE EXCEPTION 'Policy now requires approval' USING ERRCODE='BZ003';
+            END IF;
+            IF p_context ? 'inline' AND NOT v_future THEN
+              v_stage := public.mail_inline_stage(p_mailbox_id,p_user_id,v_unprocessed,false);
+              p_source_message_id := (v_stage->>'id')::bigint;
+              p_source_received_at := (v_stage->>'received_at')::timestamptz;
+              v_evidence := v_evidence||jsonb_build_object('source_fingerprint',
+                public.mail_source_fingerprint(p_mailbox_id,p_source_message_id,p_source_received_at));
+            END IF;
+            PERFORM approval_request_create(
+              'mail.external_send',
+              p_user_id,
+              'Send to ' || v_ext_domain,
+              -- Replay payload: every send() arg, verbatim, so the approve path can
+              -- re-invoke send() byte-identically (keys = the parameter names).
+              jsonb_build_object(
+                'authority', v_identity, 'evidence', v_evidence,
+                'p_user_id',         p_user_id,
+                'p_mailbox_id',      p_mailbox_id,
+                'p_raw_ref',         v_original_raw,
+                'p_message_id',      p_message_id,
+                'p_from_addr',       p_from_addr,
+                'p_to_addrs',        p_to_addrs,
+                'p_cc_addrs',        p_cc_addrs,
+                'p_bcc_addrs',       p_bcc_addrs,
+                'p_subject',         p_subject,
+                'p_in_reply_to',     p_in_reply_to,
+                'p_references_hdr',  p_references_hdr,
+                'p_body_text', CASE WHEN NOT p_is_encrypted THEN p_body_text END,
+                'p_body_html', CASE WHEN NOT p_is_encrypted THEN p_body_html END,
+                'p_size_bytes',      p_size_bytes,
+                'p_has_attachments', p_has_attachments,
+                'p_send_at',         p_send_at,
+                'p_is_encrypted',    p_is_encrypted,
+                'p_source_message_id',  p_source_message_id,
+                'p_source_received_at', p_source_received_at,
+                -- Private replay metadata, never a send() argument.
+                'dlp_attachments', v_dlp_attachments,
+                'reply_parent', NULL,
+                -- Protocol wrappers set these transaction-local values before
+                -- calling send(). They are replay context only; send() itself
+                -- never publishes, and generic/system callers leave them NULL.
+                'p_webhook_origin', NULLIF(current_setting('app.webhook_origin',true),''),
+                'p_webhook_envelope_rcpts', CASE
+                  WHEN NULLIF(current_setting('app.webhook_envelope_rcpts',true),'') IS NULL THEN NULL
+                  ELSE current_setting('app.webhook_envelope_rcpts',true)::jsonb
+                END
+              ),
+              v_match.winner_policy_id,
+              v_akind,
+              v_aref,
+              v_ttl
+            );
+            RETURN NULL;
+          END IF;
+          -- v_askip=true (manager→skip fallback): fall through to a normal send.
+        END IF;
+      END IF;
+    END;
+  END IF;
+  IF v_future THEN
+    IF v_source.id IS NULL THEN
+      RAISE EXCEPTION 'Scheduled source required' USING ERRCODE='BZ301';
+    END IF;
+    PERFORM public.message_schedule(p_mailbox_id,v_source.id,p_send_at,NULL,v_evidence);
+    PERFORM public.notify_state_change(p_mailbox_id,NULL,v_source.id,'updated');
+    RETURN v_source.id;
+  END IF;
+
+  UPDATE public.mailboxes SET sending_sent_today=CASE WHEN sending_quota_reset_at<current_date
+    THEN 1 ELSE sending_sent_today+1 END,sending_quota_reset_at=current_date
+  WHERE id=p_mailbox_id AND enabled AND sending_quota_day >
+    CASE WHEN sending_quota_reset_at<current_date THEN 0 ELSE sending_sent_today END;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Daily sending quota reached' USING ERRCODE='BZ004';
+  END IF;
+  IF v_fire AND NOT v_delegated THEN
+    v_id := v_source.id;
+    v_dest := p_mailbox_id;
+    UPDATE public.messages SET submission_handed_off=true,is_draft=false,scheduled_at=NULL,
+      to_addrs=p_to_addrs,cc_addrs=p_cc_addrs,bcc_addrs=p_bcc_addrs,
+      body_text=v_snapshot->>'body_text',raw_ref=v_snapshot->>'raw_ref'
+    WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
+    PERFORM public.tag_message(v_id,p_source_received_at,'Sent',p_mailbox_id,'schedule',true);
+    PERFORM public.tag_retention(v_id,p_source_received_at,p_mailbox_id);
+    PERFORM public.notify_state_change(p_mailbox_id,public.get_tag_id('Sent',p_mailbox_id),v_id,'created');
+  ELSE
+    v_result := public.mail_sent_finalize(p_user_id,p_mailbox_id,v_snapshot,v_at);
+    v_dest := (v_result->>'canonical_mailbox_id')::bigint;
+    v_id := (v_result->>'canonical_message_id')::bigint;
+  END IF;
+  IF v_delegated THEN
+    INSERT INTO public.mailbox_audit_log(mailbox_id,actor_user_id,action,message_id,details,occurred_at)
+    VALUES(p_mailbox_id,p_user_id,'delegated_send',v_id,v_result||jsonb_build_object(
+      'grant_instance',v_identity->'grant_instance','mode',v_identity->>'mode',
+      'wire_message_id',p_message_id,'thread_id',v_snapshot->>'thread_id'),v_at)
+    RETURNING id,occurred_at INTO v_audit,v_audit_at;
+    PERFORM public.mail_work_record_first_response(p_mailbox_id,p_user_id,v_snapshot->>'thread_id',
+      (v_result->>'handoff_id')::uuid,v_audit,v_audit_at,v_dest,v_id,v_at);
+  END IF;
+  IF (v_verdict->>'violated')::boolean THEN
+    INSERT INTO public.dlp_violations(policy_id,message_id,mailbox_id,violation_type,matched_text,action_taken)
+    VALUES((v_verdict->>'policy_id')::bigint,v_id,p_mailbox_id,'content_match','outbound policy',v_verdict->>'action');
+    IF v_verdict->>'action'='quarantine' THEN
+      RAISE EXCEPTION 'Quarantine requires review' USING ERRCODE='BZ005';
+    END IF;
+  END IF;
+  PERFORM public.journal_if_policy_matches(p_message_id,v_identity->>'wire_from',v_rcpts[1],
+    v_snapshot->>'raw_ref',v_mailbox.domain_id,'outbound');
+  FOREACH v_rcpt IN ARRAY v_rcpts LOOP
+    v_ordinal := v_ordinal+1;
+    IF EXISTS(SELECT 1 FROM public.domains WHERE lower(name)=split_part(v_rcpt,'@',2) AND is_local) THEN
+      PERFORM public.mail_deliver_attributed(NULL,NULL,v_snapshot->>'raw_ref',p_message_id,
+        v_identity->>'wire_from',v_identity->>'wire_from_name',v_rcpt,p_to_addrs,p_cc_addrs,'[]',
+        p_subject,p_in_reply_to,p_references_hdr,v_snapshot->>'body_text',p_body_html,
+        p_size_bytes,p_has_attachments,v_at,'pass',NULL,NULL,0::real,NULL,NULL,NULL,false,NULL,
+        false,0,NULL,NULL,NULL,NULL,NULL,p_is_encrypted,COALESCE(p_source_message_id,v_id),
+        COALESCE(p_source_received_at,v_at),CASE WHEN p_source_message_id IS NULL THEN v_dest ELSE p_mailbox_id END,v_identity->>'sender_addr');
+      PERFORM set_config('statement_timeout',COALESCE(NULLIF(v_prev_timeout,''),'0'),true);
+    ELSE
+      v_external := array_append(v_external,v_rcpt);
+    END IF;
+    IF v_origin IN ('jmap_submission','scheduled_send','approval_replay','smtp_submission') THEN
+      IF v_delegated THEN
+        PERFORM public.webhook_mail_committed_publish(p_mailbox_id,v_dest,v_id,v_at,
+          (v_result->>'handoff_id')::uuid,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
+      ELSE
+        PERFORM public.webhook_mail_committed_publish(v_id,'mail.sent',v_origin,v_identity->>'envelope_from',v_rcpt,v_ordinal);
+      END IF;
+    END IF;
+  END LOOP;
+  IF cardinality(v_external)>0 THEN
+    INSERT INTO public.outbound_queue_hot(message_id,from_addr,rcpt_addrs,raw_ref,status,next_attempt_at,
+      mailbox_id,message_pk,dedup_key)
+    VALUES(p_message_id,v_identity->>'envelope_from',v_external,v_snapshot->>'raw_ref',
+      'pending',now(),v_dest,v_id,p_context->>'dedup_key');
+  END IF;
+  INSERT INTO public.outbound_queue(message_id,from_addr,rcpt_addrs,raw_ref,status,forward_unwrap_links)
+    SELECT p_message_id,v_identity->>'envelope_from',ARRAY[value],v_snapshot->>'raw_ref','pending',true
+      FROM jsonb_array_elements_text(v_snapshot->'forward');
+  IF v_delegated AND (v_fire OR (v_approved AND p_context->>'submit_only'='true')) THEN
+    PERFORM public.delete_draft_message(v_source.id,v_source.received_at,p_mailbox_id,true);
+  ELSIF NOT v_delegated AND v_source.reply_parent_id IS NOT NULL THEN
+    PERFORM public.rule_rescue(p_mailbox_id,parent.id,parent.received_at,'reply',p_user_id)
+      FROM public.verified_reply_parent(p_mailbox_id,v_source.reply_parent_id,
+        v_source.reply_parent_received_at,v_source.in_reply_to) parent;
+  END IF;
+  IF v_policy IS DISTINCT FROM public.mail_policy_fingerprint(p_mailbox_id) THEN
+    RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+  END IF;
+  RETURN v_id;
+END;
+$$;
+
+-- V017 execution boundary (also enforced after role provisioning).
+REVOKE ALL ON FUNCTION public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz) TO setjoin_app, setjoin_worker;
+ALTER FUNCTION public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,boolean,boolean,bigint,timestamptz,text,jsonb) TO setjoin_worker;

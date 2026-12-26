@@ -63,7 +63,7 @@ SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
        'ref-shared-alias', '<msg-shared-alias>', 'sales@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_as delegate can send from an alias on the selected shared mailbox'
 );
@@ -87,7 +87,7 @@ SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
        'ref-onbehalf-own', '<msg-onbehalf-own>', 'carol@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_on_behalf can submit through the shared account only as the delegate identity'
 );
@@ -96,7 +96,7 @@ SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
        'ref-onbehalf-own-alias', '<msg-onbehalf-own-alias>', 'carol.alias@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_on_behalf can submit through the shared account with an alias on the delegate primary mailbox'
 );

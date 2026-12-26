@@ -1,0 +1,20 @@
+BEGIN;
+SELECT plan(5);
+\ir _a03_shared.sql
+
+UPDATE feature_toggles SET enabled=true WHERE key='approval.mail_external';
+INSERT INTO approval_policies(consumer_type,name,priority,conditions,requires_approval,approver_spec)
+VALUES('mail.external_send','A03 approval',1,'{"external":true,"recipient_domain":"outside.example"}',
+  true,jsonb_build_object('kind','named','user_id',:reviewer));
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))
+  #>>'{created,x,heldForApproval}','true','external message held');
+SELECT id AS req FROM approval_requests WHERE requester_user_id=:actor AND status='pending' \gset
+SELECT mail_delegation_admin_revoke(:reviewer,:s,:actor,'remove permission');
+SELECT mail_delegation_admin_grant(:reviewer,:s,:'personal','send_as','new grant');
+SELECT is(mail_external_approval_decide(:req,:reviewer,'approve','reviewed'),'apply_failed','decision survives revoked replay');
+SELECT is((SELECT status FROM approval_requests WHERE id=:req),'apply_failed','failure stored');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),0::bigint,'no local release');
+SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),0::bigint,'no external release');
+
+SELECT * FROM finish();
+ROLLBACK;

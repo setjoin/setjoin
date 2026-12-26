@@ -474,13 +474,13 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 **"Intent deferred to a future moment", not a clock.** One infrastructure replaces the scattered per-kind timer reducers (snooze, scheduled-send/undo-send) and the never-firing reminder scan. Spec: `retired-docs:superpowers/specs/2026-06-16-scheduled-actions-design.md`. CONTEXT.md → ScheduledAction. Vocabulary: `scheduled_action`, `action_kind`, `fire_at`, **dispatcher**, **handler** — never "timer".
 
 - **Tables** (`schema/053_scheduled_actions.sql`, V080): `scheduled_actions` (`id uuid`, `action_kind`, `fire_at`, `payload jsonb` (handler-private; the dispatcher never reads it), `status` {pending|processing|done|failed}, `attempts`, `locked_until`/`locked_by` (crash-recovery lease), `last_error`, `dedup_key` (egress idempotency), `mailbox_id` (owner)) + the append-only `scheduled_action_log` (status transitions, `outcome` {claimed|done|failed|expired|retry}). Indexes: `scheduled_actions_due_idx (fire_at) WHERE status='pending'`, partial-UNIQUE `scheduled_actions_dedup_idx (dedup_key) WHERE dedup_key IS NOT NULL`, `scheduled_actions_reclaim_idx (locked_until) WHERE status='processing'`.
-- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Go cron worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
+- **Dispatcher** (`reducers/scheduled_actions_dispatch.sql`) — run by the Rust worker (`dispatch-scheduled-actions`, @every 1m) on its **privileged connection**. **No `SECURITY DEFINER`/`BYPASSRLS`** (spec §3 — the worker connection is the privilege boundary; this repo enforces R4 by `p_mailbox_id`/`mailbox_id` parameter propagation, not native RLS, so there are no per-user policies to bypass). Four functions:
   - `claim_scheduled_actions(p_worker_id, p_batch)` — the optimistic claim (`UPDATE … WHERE status='pending' AND fire_at<=now() … FOR UPDATE SKIP LOCKED RETURNING`). **Exactly-once**: two concurrent workers never claim the same row.
-  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`dedup_key`).
+  - `reclaim_expired_scheduled_actions()` — a crashed `processing` row (expired `locked_until`) → back to `pending` (logged `expired`). Safe only because the `send` handler is idempotent (`send_handed_off_at` and `dedup_key`).
   - `run_scheduled_action(p_action)` — the thin kind→handler router (the ONLY place that knows kinds). **Adding a kind never edits the dispatcher** — it edits this switch + adds a handler. `BZ036` on an unknown kind. A `_test_outcome` payload key is a documented test hook (production payloads never set it).
   - `dispatch_scheduled_actions(p_worker_id, p_batch)` — reclaim → claim batch → run each → §5 status machine (ok→done; permanent_fail or attempts≥MAX_ATTEMPTS(5)→terminal failed; else re-pending with `fire_at = now() + LEAST(1min·2^attempts, 1hr)` exponential capped backoff). Appends `scheduled_action_log`.
 - **Handlers** (one per file, each owns its failure contract; never inspect each other's payloads). Each returns `{status: ok|retry|permanent_fail, note}`:
-  - **`scheduled_action_send`** (`reducers/scheduled_action_send.sql`) — exactly-once SMTP egress. Moves the draft Scheduled→Sent and enqueues `outbound_queue_hot` keyed by `dedup_key` (= the action id). The `outbound_queue_hot.dedup_key` UNIQUE + an explicit "already enqueued?" guard make a post-crash reclaim a no-op.
+  - `scheduled_action_send` rechecks the durable action and dispatches local and external recipients through the [V017 handoff](#delegated-send-v017). The action marker survives hot queue drainage.
   - **`scheduled_action_snooze`** (`reducers/scheduled_action_snooze.sql`) — clears the Snoozed tag and restores Inbox via `transition_message_location`. Pure DB, idempotent.
   - **`scheduled_action_remind`** (`reducers/scheduled_action_remind.sql`) — NEW firing for event VALARM (absolute triggers) + task `reminder_at` (+ A2 `flag_due_at` when present). Upserts the fire-once `reminders` ledger, then routes the `jmap_reminder_state` bump + `{event:'reminder_fired',reminderId,…}` push through `bump_reminder_state` (the reminder seam — passing the bespoke event name + `{reminderId}` via its optional `p_event`/`p_detail`; no longer inlines `UPDATE mailboxes` + `pg_notify`). `-- deps: bump_reminder_state`.
   - **`scheduled_action_dsn`** (`reducers/scheduled_action_dsn.sql`, V091) — the **`dsn`** handler: the bounce Delivery Status Notification relocated out of the synchronous `outbound_queue` AFTER UPDATE trigger (`schema/013_queues.sql` — which now ONLY enqueues this action via `enqueue_scheduled_action('dsn', …)`, no inline `deliver()`). Loads the bounced queue row by `payload->>'queue_id'`, resolves the ORIGINAL SENDER via `resolve_identity(from_addr)` (address-aware — alias/UPN safe; non-local/unknown → `permanent_fail`, formerly a silent swallow), builds the **byte-for-byte-preserved** multipart/report MIME, and `deliver()`s it to the sender's PRIMARY mailbox email (NOT the raw `from_addr`, which `deliver`'s recipient resolution can't match for a UPN). Idempotent on reclaim via a deterministic DSN Message-ID guard + `dedup_key='dsn:'||queue_id`. A `deliver()` raise propagates → dispatcher `retry` (NEVER a bounce-status rollback — the bounce status was committed independently by the Go egress worker). `-- deps: deliver, resolve_identity`.
@@ -490,12 +490,34 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **BZ codes**: BZ036 (bad action_kind), BZ037 (fire_at required), BZ038 (reminder not found/ownership), BZ039 (reminder past-snooze).
 - [V005](#v005-retired-entry-points) drops the historical backfill. Use `message_snooze` and `message_schedule` for explicit writes. A tag alone does not authorize creating work.
 
+### Delegated send (V017)
+
+The [migration](dbschema/V017__a03_shared_send.sql) requires exactly versions 1 through 16.
+It adds Sent policy, Sender, grant UUID and the durable action handoff timestamp.
+There are no new tables. Grants rotate on replacement. Only bound owners can
+write grants through application RLS. An enabled, domain-authorized sharing
+administrator manages unbound mailboxes through the worker and supplies a reason.
+The policy trigger checks the worker, actor and stored domain. The setter restores
+both transaction settings even when the command fails.
+
+The worker verifies the actor, selected mailbox and selector, then locks the
+matching grant generation. It evaluates delegated transport rules and DLP before
+allocating Sent UIDs. Each retained mailbox pays its own storage quota and receives
+its own attachment metadata. The submitting mailbox pays daily quota once.
+Delegate-only delivery uses the personal copy for queue evidence and a shared
+audit record for first response. Publication always uses the submitting mailbox.
+
+A due action reserves its handoff in the same transaction as delivery. Revocation
+and grant replacement terminate stale work. Encrypted release requires matching
+policy, wire and source evidence. Replay authority failures preserve the reviewer
+decision as apply_failed. See the [verification and scope inventory](A03_VERIFICATION.md).
+
 ### Scheduled send / undo send
 
-- **`message_schedule()`** (`reducers/message_lifecycle.sql`) — schedules a message for future delivery or an undo-send window. **Two facts (§6)**: moves the draft to the Scheduled tag AND enqueues a `send` `scheduled_action` (`payload={message_id,received_at,undo}`, `dedup_key` defaulted to the action id) via `enqueue_scheduled_action`. No `tags.timer_type`.
-- **`message_cancel()`** (`reducers/message_lifecycle.sql`) — cancels the pending `send` action (`cancel_scheduled_action`), removes the Scheduled tag, restores Drafts.
+- `message_schedule()` binds the exact source and worker evidence to a Scheduled membership and UUID-keyed send action.
+- `message_cancel()` locks the pending action before source mutation. Editable sources return to Drafts. A submit-only inline cancellation deletes the exact source and returns `restore=memory`.
 - **`undo_send()`** (`reducers/message_lifecycle.sql`) — retracts a single owner-scoped copy during its initial undo window. It claims the unexpired queue row or scheduled action before changing the message, removes Sent, restores Drafts and records the unsent [submission outcome](#policy-replay-and-protection). A worker release closes the window permanently. Legacy queue rows without a local key require an unambiguous wire id in that mailbox.
-- **`jmap_email_submission_set()`** (`reducers/jmap_email_submission.sql`) — JMAP EmailSubmission/set entry point; dispatches to `send()` (immediate) or `message_schedule()` (scheduled via `sendAt`, which enqueues a `send` action). Supports `onSuccessUpdateEmail` (B3 tag-on-send). **Phase D signing seam (additive):** the 4th param `p_signed_raw_ref JSONB DEFAULT NULL` is a `creationId → signed-blob-ref` map; per submission, if a signed ref is supplied (and differs from the draft's current `raw_ref`), the reducer locks the draft `FOR UPDATE`, orphans the old unsigned blob into `orphaned_message_blobs` if no other message references it (raw_ref is NOT ref-counted; dedup keys on both `id` and `received_at` since `messages` is partitioned by `received_at`), then swaps `messages.raw_ref` + the `v_msg` snapshot — so BOTH the immediate `send()` (snapshot) and the scheduled path (`message_schedule()` re-reads the row) carry the signed wire artifact. Body columns (`body_text`/`body_html`/`body_tsv`) stay the cleartext display/search cache. NULL/omitted = byte-for-byte unchanged. The Phase-C worker-sign plumbing (`signSMIME`/BZ075 synchronous guard/`p_sign_smime`) was REMOVED in Phase D3 (V016): the reducer no longer parses `signSMIME` — the Go handler signs at submission, swaps `raw_ref` via this seam, and surfaces a missing/unusable cert as a per-creation `notCreated` (`smime_no_cert`) before the reducer runs.
+- `jmap_email_submission_set()` validates explicit envelope subsets and dispatches or schedules each authorized draft or inline creation. Worker preparation carries the verified identity, source fingerprint, processed raw reference, size and encryption flag. Only editable drafts accept success patches.
 - **`jmap_email_submission_get()` / `_query()`** — the Scheduled view reads pending `send` `scheduled_actions` (`sendAt`=`fire_at`; `undoSendBefore`=`fire_at` when `payload->>'undo'='true'`), NOT `tags.timer_type`.
 
 ### Message snooze

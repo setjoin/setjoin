@@ -237,6 +237,7 @@ impl Submission {
             authorized: None,
             user_principal: None,
             submit_cap: None,
+            mail_grant: None,
             from: Vec::new(),
             to: Vec::new(),
             slot: None,
@@ -753,28 +754,18 @@ impl Submission {
                 .await;
         };
         let user = submit_cap.actor().get();
-        let allowed = match &from {
+        let selected = match from {
+            Some(address) => submission_address(tx_factory, user_principal, user, &address).await,
             None => None,
-            Some(from) => tx_factory
-                .run_user_read_pipelined(
-                    user_principal,
-                    "SELECT EXISTS(\
-                     SELECT 1 FROM mailboxes mb \
-                     LEFT JOIN aliases a ON a.mailbox_id = mb.id AND lower(a.email) = lower($1) \
-                     WHERE mb.user_id = $2 AND mailbox_lifecycle_access_allowed(mb.id) \
-                     AND (lower(mb.email) = lower($1) OR a.id IS NOT NULL))",
-                    &[(from, Type::TEXT), (&user, Type::INT8)],
-                )
-                .await
-                .ok()
-                .and_then(|rows| rows.first().map(|r| r.get::<_, bool>(0))),
         };
-        if allowed != Some(true) {
+        let Some((_, _, mode, grant)) = selected.filter(|(_, _, mode, _)| mode != "send_on_behalf")
+        else {
             c.from.clear();
             return c
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
-        }
+        };
+        c.mail_grant = if mode == "owner" { None } else { grant };
         c.submit_cap = Some(submit_cap);
         c.reply(250, "OK").await
     }
@@ -855,6 +846,11 @@ impl Submission {
         let subject = headers.subject;
         let mut message_id = headers.message_id;
         let mut from_addr = headers.from;
+        let Some(sender) = message::submission_sender(&msg).filter(|_| !from_addr.is_empty())
+        else {
+            c.reply(554, "5.6.0 Invalid message headers").await?;
+            return Ok(false);
+        };
         if message_id.is_empty() {
             use ring::rand::SecureRandom;
             let mut id = [0u8; 8];
@@ -880,26 +876,59 @@ impl Submission {
             return Ok(false);
         };
         let user = submit_cap.actor().get();
-        let mailbox = submit_cap.mailbox().get();
+        let Some((target, auth_email, mut mode, grant)) =
+            submission_address(tx_factory, user_principal, user, &from_addr).await
+        else {
+            c.reply(550, "5.7.1 Sender not authorized").await?;
+            return Ok(false);
+        };
+        let envelope_from = String::from_utf8_lossy(&c.from).into_owned();
+        if mode != "owner" && c.mail_grant.is_none() {
+            mode = "send_on_behalf".to_owned();
+        }
+        if (mode == "send_as"
+            && (!from_addr.eq_ignore_ascii_case(&envelope_from)
+                || c.mail_grant != grant
+                || sender.is_some()))
+            || (mode != "send_as"
+                && (c.mail_grant.is_some()
+                    || sender
+                        .as_ref()
+                        .is_some_and(|s| !s.eq_ignore_ascii_case(&auth_email))))
         {
-            let auth_email = tx_factory
-                .run_user_read_pipelined(
-                    user_principal,
-                    "SELECT email FROM users WHERE id = $1",
-                    &[(&user, Type::INT8)],
-                )
-                .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()));
-            if let Some(auth_email) = auth_email.filter(|e| !e.is_empty()) {
-                if !from_addr.eq_ignore_ascii_case(&auth_email)
-                    && mime::extract_header(&msg, "Sender").is_empty()
-                {
-                    let mut prefixed = format!("Sender: <{auth_email}>\r\n").into_bytes();
-                    prefixed.extend_from_slice(&msg);
-                    msg = prefixed;
-                }
-            }
+            c.reply(550, "5.7.1 Sender not authorized").await?;
+            return Ok(false);
+        }
+        let (Some(authorized), Ok(target)) = (
+            c.authorized.as_ref(),
+            setjoin_contracts::ids::MailboxId::new(target),
+        ) else {
+            c.reply(550, "5.7.1 Sender not authorized").await?;
+            return Ok(false);
+        };
+        let Some(cap) = tx_factory
+            .mint_mailbox_from_authorized(authorized, target, &c.ip)
+            .await
+            .ok()
+            .and_then(|mb| mb.require_submit().ok())
+        else {
+            c.reply(550, "5.7.1 Sender not authorized").await?;
+            return Ok(false);
+        };
+        let mailbox = cap.mailbox().get();
+        let delegated = mode != "owner";
+        let header_from = from_addr.clone();
+        if delegated {
+            msg = message::delegated_wire(
+                &msg,
+                &from_addr,
+                (mode == "send_on_behalf").then_some(auth_email.as_str()),
+            );
+            from_addr = envelope_from;
+        } else if !from_addr.eq_ignore_ascii_case(&auth_email) && sender.is_none() {
+            let mut prefixed = format!("Sender: <{auth_email}>\r\n").into_bytes();
+            prefixed.extend_from_slice(&msg);
+            msg = prefixed;
         }
         let in_reply_to = headers.in_reply_to;
         let references = headers.references;
@@ -914,29 +943,6 @@ impl Submission {
                 .any(|w| w == b"Content-Disposition: attachment");
         let raw_ref = format!("blobs/{}", hex(&Sha256::digest(&msg)));
 
-        if from_addr.is_empty() {
-            let rows = tx_factory
-                .run_user_read_pipelined(
-                    user_principal,
-                    "SELECT email, display_name FROM users WHERE id = $1",
-                    &[(&user, Type::INT8)],
-                )
-                .await
-                .ok();
-            let resolved = rows.as_ref().and_then(|rows| rows.first()).and_then(|r| {
-                let email = r.try_get::<_, String>(0).ok()?;
-                r.try_get::<_, String>(1).ok()?;
-                Some(email)
-            });
-            match resolved {
-                Some(email) => from_addr = email,
-                None => {
-                    c.reply(554, "5.3.0 Failed to resolve sender address")
-                        .await?;
-                    return Ok(false);
-                }
-            }
-        }
         if let Some(blobs) = &self.blobs {
             if blobs.put(&raw_ref, &msg).await.is_err() {
                 c.reply(451, "4.3.0 Temporary storage failure").await?;
@@ -992,8 +998,18 @@ impl Submission {
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
         let none: Option<&str> = None;
-        let rows = tx
-            .query(
+        let rows = if delegated {
+            tx.query(
+                "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
+                 FROM smtp_submit_resolved($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8,$9,$10,$11,$12,$13,$14,$15::text::jsonb,$16,$17,$18,$19)",
+                &[(&user,Type::INT8),(&mailbox,Type::INT8),(&raw_ref,Type::TEXT),(&message_id,Type::TEXT),
+                  (&from_addr,Type::TEXT),(&to_addrs,Type::TEXT),(&cc_addrs,Type::TEXT),(&subject,Type::TEXT),
+                  (&in_reply_to,Type::TEXT),(&references,Type::TEXT),(&body_text,Type::TEXT),(&body_html,Type::TEXT),
+                  (&size,Type::INT8),(&has_attachments,Type::BOOL),(&envelope,Type::TEXT),(&mode,Type::TEXT),
+                  (&header_from,Type::TEXT),(&auth_email,Type::TEXT),(&c.mail_grant,Type::TEXT)]
+            ).await
+        } else {
+            tx.query(
                 "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled \
                  FROM smtp_submission_send($1,$2,$3,$4,$5,$6::text::jsonb,$7::text::jsonb,$8::text::jsonb,$9,$10,$11,$12,$13,$14,$15,$16::text::timestamptz,$17::text::jsonb)",
                 &[
@@ -1016,7 +1032,8 @@ impl Submission {
                     (&envelope, Type::TEXT),
                 ],
             )
-            .await;
+            .await
+        };
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
@@ -1072,6 +1089,31 @@ trait Stream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Stream for T {}
 type BoxStream = Box<dyn Stream>;
 
+async fn submission_address(
+    tx: &TxFactory,
+    principal: &UserPrincipal,
+    user: i64,
+    address: &str,
+) -> Option<(i64, String, String, Option<String>)> {
+    let rows=tx.run_user_read_pipelined(principal,
+        "SELECT mb.id,u.email,CASE WHEN mb.user_id=$2 THEN 'owner' ELSE g.permission END,g.instance \
+         FROM public.mailboxes mb JOIN public.users u ON u.id=$2 AND u.enabled \
+         LEFT JOIN LATERAL (SELECT CASE WHEN d.permission='send_on_behalf' THEN d.permission ELSE 'send_as' END permission, \
+             d.grant_instance::text AS instance FROM public.mailbox_delegates d \
+             WHERE d.mailbox_id=mb.id AND d.user_id=$2 AND d.permission IN ('send_as','full_access','send_on_behalf') \
+             ORDER BY CASE d.permission WHEN 'send_as' THEN 1 WHEN 'full_access' THEN 2 ELSE 3 END LIMIT 1) g ON true \
+         WHERE (mb.user_id=$2 OR g.permission IS NOT NULL) AND mb.enabled AND mailbox_lifecycle_access_allowed(mb.id) \
+         AND (lower(mb.email)=lower($1) OR EXISTS (SELECT 1 FROM aliases a WHERE a.mailbox_id=mb.id AND lower(a.email)=lower($1)))",
+        &[( &address,Type::TEXT),(&user,Type::INT8)]).await.ok()?;
+    let [row] = rows.as_slice() else { return None };
+    Some((
+        row.try_get(0).ok()?,
+        row.try_get(1).ok()?,
+        row.try_get(2).ok()?,
+        row.try_get(3).ok()?,
+    ))
+}
+
 struct State {
     ip: String,
     io: BufReader<BoxStream>,
@@ -1080,6 +1122,7 @@ struct State {
     authorized: Option<Authorized>,
     user_principal: Option<UserPrincipal>,
     submit_cap: Option<SubmitCapability>,
+    mail_grant: Option<String>,
     from: Vec<u8>,
     to: Vec<String>,
     slot: Option<UserSlot>,
@@ -1093,6 +1136,7 @@ impl State {
         self.authorized = None;
         self.user_principal = None;
         self.submit_cap = None;
+        self.mail_grant = None;
         self.slot = None;
         self.registry_release = None;
     }
@@ -1100,6 +1144,7 @@ impl State {
         self.from.clear();
         self.to.clear();
         self.submit_cap = None;
+        self.mail_grant = None;
     }
     async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         let stream = self.io.get_mut();

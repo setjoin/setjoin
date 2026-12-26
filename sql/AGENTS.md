@@ -4,6 +4,8 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 
 ## DOX sections
 
+- [V017 delegated send](DOX.md#delegated-send-v017) covers grant identity, delivery, approval, scheduled handoff, cancellation, RLS and PG17 checks.
+
 - [Purpose](DOX.md#purpose) — schema ownership, baseline collapse (ARCH-007), and transactional authority and recovery (V229/V232, V333–V336).
 - [Ownership](DOX.md#ownership) — PostgreSQL role privileges, RLS enforcement, and table ownership (`config/table-ownership-manifest.json`).
 - [Local Contracts](DOX.md#local-contracts) — [Reducer conventions](DOX.md#reducer-conventions-non-negotiable), [Schema conventions](DOX.md#schema-conventions), [Queue failure contract (F1)](DOX.md#queue-failure-contract-f1--enforced-by-scriptsguardscheck-queue-contractsh), [ARCH-007 baseline rules](DOX.md#schema-truth-rule-post-collapse--arch-007), [Migration numbering](DOX.md#migration-numbering), [Test load recipe](DOX.md#schema-load-recipe-test-environment), [Key files](DOX.md#key-files).

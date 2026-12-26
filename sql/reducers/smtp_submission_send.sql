@@ -51,6 +51,12 @@ BEGIN
     RETURN;
   END IF;
 
+  IF EXISTS (SELECT 1 FROM public.mailboxes WHERE id=p_mailbox_id AND user_id IS DISTINCT FROM p_user_id) THEN
+    -- The extended dispatch has already published against the submitting mailbox.
+    RETURN QUERY SELECT v_message_id,mb.user_id,mb.id,mb.user_id IS NOT NULL
+      FROM public.mailboxes mb WHERE mb.id=p_mailbox_id;
+    RETURN;
+  END IF;
   FOR v_recipient,v_ordinal IN
     SELECT value,ordinality
       FROM jsonb_array_elements_text(p_envelope_rcpts) WITH ORDINALITY
@@ -66,11 +72,7 @@ BEGIN
   RETURN QUERY SELECT v_message_id,v_subject_user_id,v_subject_mailbox_id,v_enrolled;
 END $$;
 
-ALTER FUNCTION smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)
-  OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)
-  FROM PUBLIC;
-REVOKE ALL ON FUNCTION smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)
-  FROM setjoin_app;
-GRANT EXECUTE ON FUNCTION smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb)
-  TO setjoin_worker;
+-- V017 execution boundary (also enforced after role provisioning).
+ALTER FUNCTION public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.smtp_submission_send(bigint,bigint,text,text,text,jsonb,jsonb,jsonb,text,text,text,text,text,bigint,boolean,timestamptz,jsonb) TO setjoin_worker;

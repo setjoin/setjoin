@@ -3,7 +3,7 @@
 
 -- jmap_email_submission_set: create email submissions (send mail).
 -- p_submissions is a JSONB object keyed by creation-id. Supports:
---   onSendUndoWindowSeconds — existing undo-send window (immediate send + window)
+--   onSendUndoWindowSeconds — scheduled undo window
 --   sendAt (urn:setjoin:params:jmap:mail) — B2 future scheduled send; when set
 --           the draft is kept and tagged Scheduled via message_schedule().
 -- Returns the standard JMAP set response shape.
@@ -38,21 +38,32 @@ DECLARE
   v_webhook_rcpt  JSONB;
   v_webhook_ordinal BIGINT;
   v_webhook_from TEXT;
+  v_identity jsonb;
+  v_prepared jsonb;
+  v_extended boolean;
+  v_full boolean;
+  v_lease boolean;
 BEGIN
-  -- Canonical lock order: users -> mailboxes -> messages.
-  IF p_user_id IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = p_user_id FOR KEY SHARE;
-  END IF;
-
-  -- Authoritative baseline for the JMAP oldState (captured before any per-submission
-  -- path advances jmap_email_state). newState is read — not re-bumped — at the end.
-  -- FOR UPDATE (not FOR KEY SHARE) because send() locks mailboxes FOR UPDATE;
-  -- acquiring FOR KEY SHARE here and upgrading inside send() would deadlock (40P01).
+  PERFORM 1 FROM public.users WHERE id=p_user_id AND enabled FOR SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id OR (user_id=p_user_id AND is_primary)
+    ORDER BY id FOR UPDATE;
   SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
 
   FOR v_creation_id, v_sub IN SELECT * FROM jsonb_each(p_submissions)
   LOOP
     BEGIN
+      v_prepared := p_processed_raw_ref->v_creation_id;
+      IF v_sub->>'identityId' LIKE 'd%' THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      IF EXISTS (SELECT 1 FROM jsonb_each(p_submissions) WHERE value ? 'inlineEmail') THEN
+        IF (SELECT count(*) FROM jsonb_each(p_submissions))<>1 THEN
+          RAISE EXCEPTION 'Inline submission must be isolated' USING ERRCODE='BZ301';
+        END IF;
+        v_created := v_created || public.mail_inline_submit(p_mailbox_id,p_user_id,
+          v_creation_id,v_sub,v_prepared);
+        CONTINUE;
+      END IF;
       v_email_id := (v_sub->>'emailId')::BIGINT;
       IF v_email_id IS NULL THEN
         v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
@@ -98,11 +109,19 @@ BEGIN
           CONTINUE;
         END IF;
       END IF;
-
-      -- Shared-draft collaboration is opt-in per submission. Once a client
-      -- supplies any lease field it must supply the complete tuple; the
-      -- authorization reducer locks and terminalizes the session in this same
-      -- send transaction, so a failed send rolls the terminal state back.
+      v_identity := public.mail_submit_identity(p_user_id,p_mailbox_id,v_msg.from_addr,v_sub->>'delegateMode',true);
+      IF v_msg.is_deleted OR (v_sub#>'{envelope,mailFrom}' IS NOT NULL AND
+         lower(btrim(v_sub#>>'{envelope,mailFrom,email}')) IS DISTINCT FROM v_identity->>'envelope_from') THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      v_full := v_identity->>'mode'='owner' OR EXISTS (SELECT 1 FROM public.mailbox_delegates
+        WHERE mailbox_id=p_mailbox_id AND user_id=p_user_id AND permission='full_access');
+      v_lease := EXISTS (SELECT 1 FROM public.mail_draft_collaboration
+        WHERE mailbox_id=p_mailbox_id AND message_id=v_email_id AND received_at=v_msg.received_at AND state='active');
+      IF (NOT v_full AND (NOT v_lease OR v_sub ? 'onSuccessUpdateEmail'))
+         OR (v_lease AND NOT (v_sub ? 'draftSessionId')) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
       IF v_sub ? 'draftSessionId' OR v_sub ? 'draftLeaseEpoch' OR v_sub ? 'draftRevision' THEN
         IF NOT (v_sub ? 'draftSessionId' AND v_sub ? 'draftLeaseEpoch' AND v_sub ? 'draftRevision') THEN
           v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,
@@ -114,17 +133,30 @@ BEGIN
           (v_sub->>'draftLeaseEpoch')::bigint,(v_sub->>'draftRevision')::bigint,
           v_email_id,v_msg.received_at);
       END IF;
-
-      -- Phase 3: if the Go handler PROCESSED this submission (signed and/or
-      -- encrypted), swap the draft's raw_ref to the processed blob in-txn so BOTH
-      -- the immediate send() (via the v_msg snapshot, updated below) and the
-      -- scheduled path (message_schedule re-reads the row) carry the final wire
-      -- artifact.
-      -- INVARIANT: raw_ref is the processed WIRE artifact. For a SIGNED-only blob
-      -- body_text/body_html/body_tsv stay the cleartext display/search cache; the
-      -- ENCRYPTED-at-rest body-null surgery lives in send()/deliver() (3.3),
-      -- driven by p_is_encrypted. NULL/omitted p_processed_raw_ref => unchanged.
-      v_processed_ref := p_processed_raw_ref ->> v_creation_id;
+      SELECT * INTO STRICT v_msg FROM public.messages WHERE id=v_email_id AND mailbox_id=p_mailbox_id
+        AND received_at=v_msg.received_at AND NOT is_deleted FOR UPDATE;
+      PERFORM 1 FROM public.message_attachments WHERE message_id=v_email_id AND received_at=v_msg.received_at FOR SHARE;
+      IF v_identity IS DISTINCT FROM public.mail_submit_identity(p_user_id,p_mailbox_id,
+           v_msg.from_addr,v_sub->>'delegateMode',true) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
+      IF jsonb_typeof(v_prepared)='object' THEN
+        IF v_prepared->'authority' IS DISTINCT FROM v_identity OR v_prepared->>'source' IS DISTINCT FROM
+           public.mail_source_fingerprint(p_mailbox_id,v_email_id,v_msg.received_at) THEN
+          RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+        END IF;
+        v_processed_ref := v_prepared->>'raw_ref';
+        IF v_prepared ? 'size' THEN
+          v_msg.size_bytes := (v_prepared->>'size')::bigint;
+          UPDATE public.messages SET size_bytes=v_msg.size_bytes WHERE mailbox_id=p_mailbox_id
+            AND id=v_email_id AND received_at=v_msg.received_at;
+        END IF;
+      ELSE
+        v_processed_ref := p_processed_raw_ref->>v_creation_id;
+        IF NOT v_full OR (v_identity->>'mode'<>'owner' AND v_processed_ref IS NOT NULL) THEN
+          RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+        END IF;
+      END IF;
       IF v_processed_ref IS NOT NULL AND v_processed_ref IS DISTINCT FROM v_msg.raw_ref THEN
         -- lock the draft row for the swap (closes the concurrent-submission TOCTOU)
         SELECT raw_ref INTO v_old_raw_ref
@@ -143,35 +175,19 @@ BEGIN
         v_msg.raw_ref := v_processed_ref;  -- REQUIRED: the immediate send() below passes the snapshot
       END IF;
 
-      -- SP1: did the Go handler ENCRYPT this submission? Drives encrypted-at-rest:
+      -- SP1: did the Rust handler ENCRYPT this submission? Drives encrypted-at-rest:
       -- send()/deliver() null the stored body columns when TRUE. NULL/omitted => FALSE.
       v_is_enc := COALESCE((p_is_encrypted ->> v_creation_id)::BOOLEAN, FALSE);
 
-      -- Cleartext snapshot for the immediate path's in-txn DLP: send() scans
+      -- Keep cleartext for in-transaction DLP before any encrypted source is scrubbed. The worker scans
       -- p_body_text/p_body_html (step 5a) but stores NULL when p_is_encrypted, so
       -- we MUST keep feeding it the cleartext (the "scan cleartext, store ciphertext"
       -- contract). v_msg already holds the cleartext draft bodies; capture them so
       -- nulling the stored draft row below doesn't also blank what send() scans.
       v_clear_text := v_msg.body_text;
       v_clear_html := v_msg.body_html;
-
-      -- Encrypted-at-rest for the STORED draft row. The SCHEDULED path moves THIS
-      -- row to Sent in place at fire time (scheduled_action_send: tag move, no
-      -- re-store), so nulling its bodies now is what makes the scheduled Sent copy
-      -- encrypted-at-rest; the immediate path also keeps this row when
-      -- onSuccessUpdateEmail is present, so null it for that case too. The
-      -- ciphertext is already in raw_ref (swapped above). Guarded so a signed-only
-      -- submission leaves the cleartext draft cache untouched (Phase D invariant).
-      -- R3: ownership in the same WHERE.
-      -- SP1: also stamp the at-rest discriminator. The SCHEDULED path moves THIS
-      -- row to Sent in place (scheduled_action_send: tag move, no re-store), so
-      -- this UPDATE is the only place the scheduled Sent copy gets marked
-      -- encrypted; without crypto_type the body is nulled but decrypt-on-read
-      -- (cryptoType=='smime-encrypted') never fires → the sender's scheduled Sent
-      -- copy renders blank. Same flag (v_is_enc) that nulls the body.
-      IF v_is_enc THEN
-        UPDATE messages SET body_text = NULL, body_html = NULL, crypto_type = 'smime-encrypted'
-          WHERE id = v_email_id AND mailbox_id = p_mailbox_id AND received_at = v_msg.received_at;
+      IF v_is_enc AND v_processed_ref IS NULL THEN
+        RAISE EXCEPTION 'Missing encrypted wire' USING ERRCODE='BZ301';
       END IF;
 
       -- Recipients: explicit envelope wins (validated pre-mutation above and
@@ -253,83 +269,65 @@ BEGIN
       IF v_sub ? 'sendAt' AND (v_sub->>'sendAt') IS NOT NULL THEN
         v_send_at := (v_sub->>'sendAt')::TIMESTAMPTZ;
       END IF;
-
-      -- S/MIME signing (Phase D) is handled entirely in the EmailSubmission/set Go
-      -- handler BEFORE this reducer runs: it signs at submission, swaps the draft's
-      -- raw_ref via p_processed_raw_ref (above), strips signSMIME, and surfaces a
-      -- missing/unusable cert as a per-creation notCreated. No worker-side sign
-      -- intent is threaded from here anymore (Phase D3 removed it).
-
-      IF v_send_at IS NOT NULL AND v_send_at > now() THEN
-        -- Scheduled send: keep the draft, tag it Scheduled, and enqueue a `send`
-        -- scheduled_action (A6) via message_schedule(); the deferred-action
-        -- dispatcher fires it when sendAt passes. message_schedule() does not bump
-        -- state itself; the Scheduled tag move is a visibility change, so push it
-        -- through the single owner here. The raw_ref already carries the signed
-        -- wire artifact (swapped above), so no extra payload is threaded.
-        PERFORM message_schedule(p_mailbox_id, v_email_id, v_send_at, NULL,
-          jsonb_build_object(
-            'actor_user_id',p_user_id,
-            'webhook_envelope_from',v_webhook_from,
-            'webhook_envelope_rcpts',v_webhook_rcpts));
-        -- ponytail: scheduled-draft tag move is 'updated' (same message, re-tagged Scheduled)
-        PERFORM notify_state_change(p_mailbox_id, NULL, v_email_id, 'updated');
-        v_created := v_created || jsonb_build_object(v_creation_id, jsonb_build_object(
-          'id', v_email_id::TEXT,
-          'emailId', v_email_id::TEXT,
-          'undoStatus', 'pending',
-          'sendAt', v_send_at
-        ));
-        CONTINUE;  -- do not delete the draft; do not send now
+      IF v_identity->>'mode'<>'owner' AND v_send_at IS NULL AND (v_sub->>'onSendUndoWindowSeconds')::int>0 THEN
+        v_send_at := now()+make_interval(secs=>(v_sub->>'onSendUndoWindowSeconds')::int);
       END IF;
-
-      -- Immediate send (optionally with an undo-send window). send() handles
-      -- the Sent copy + outbound queue; p_send_at NULL = send now.
-      -- Pass the CLEARTEXT bodies (v_clear_*) so send()'s in-txn DLP scans real
-      -- content; send() stores NULL bodies itself when p_is_encrypted=TRUE.
       PERFORM set_config('app.webhook_origin','jmap_submission',true);
       PERFORM set_config('app.webhook_envelope_rcpts',v_webhook_rcpts::text,true);
-      v_sent_id := send(
-        p_user_id, p_mailbox_id, v_msg.raw_ref, v_msg.message_id, v_msg.from_addr,
-        v_to_addrs, v_cc_addrs, v_bcc_addrs, v_msg.subject,
-        v_msg.in_reply_to, v_msg.references_hdr, v_clear_text, v_clear_html,
-        v_msg.size_bytes, v_msg.has_attachments,
-        CASE WHEN (v_sub->>'onSendUndoWindowSeconds')::INT > 0
-             THEN now() + make_interval(secs => (v_sub->>'onSendUndoWindowSeconds')::INT)
-             ELSE NULL END,
-        v_is_enc,
-        -- The draft (v_email_id/v_msg.received_at) is the attachment-metadata
-        -- source: send() threads this through to deliver() so a LOCAL recipient's
-        -- copy also gets the draft's message_attachments rows, not just the Sent
-        -- copy (copied separately below).
-        p_source_message_id => v_email_id,
-        p_source_received_at => v_msg.received_at
-      );
+      v_extended := v_identity->>'mode'<>'owner' OR v_is_enc OR COALESCE(v_send_at>now(),false);
+      IF v_extended THEN
+        v_sent_id := public.send(p_user_id,p_mailbox_id,v_msg.raw_ref,v_msg.message_id,v_msg.from_addr,
+          v_to_addrs,v_cc_addrs,v_bcc_addrs,v_msg.subject,v_msg.in_reply_to,v_msg.references_hdr,
+          v_clear_text,v_clear_html,v_msg.size_bytes,v_msg.has_attachments,v_send_at,v_is_enc,false,
+          v_email_id,v_msg.received_at,v_identity->>'mode',jsonb_build_object('authority',v_identity));
+        IF v_send_at>now() AND v_sent_id IS NOT NULL THEN
+          v_created := v_created||jsonb_build_object(v_creation_id,jsonb_build_object(
+            'id',v_email_id::text,'emailId',v_email_id::text,'undoStatus','pending','sendAt',v_send_at));
+          CONTINUE;
+        END IF;
+      ELSE
+        v_sent_id := send(
+          p_user_id, p_mailbox_id, v_msg.raw_ref, v_msg.message_id, v_msg.from_addr,
+          v_to_addrs, v_cc_addrs, v_bcc_addrs, v_msg.subject,
+          v_msg.in_reply_to, v_msg.references_hdr, v_clear_text, v_clear_html,
+          v_msg.size_bytes, v_msg.has_attachments,
+          CASE WHEN (v_sub->>'onSendUndoWindowSeconds')::INT > 0
+               THEN now() + make_interval(secs => (v_sub->>'onSendUndoWindowSeconds')::INT)
+               ELSE NULL END,
+          v_is_enc,
+          -- The draft (v_email_id/v_msg.received_at) is the attachment-metadata
+          -- source: send() threads this through to deliver() so a LOCAL recipient's
+          -- copy also gets the draft's message_attachments rows, not just the Sent
+          -- copy (copied separately below).
+          p_source_message_id => v_email_id,
+          p_source_received_at => v_msg.received_at
+        );
 
-      IF v_sent_id IS NOT NULL THEN
-        FOR v_webhook_rcpt,v_webhook_ordinal IN
-          SELECT value,ordinality FROM jsonb_array_elements(v_webhook_rcpts) WITH ORDINALITY
-        LOOP
-          PERFORM webhook_mail_committed_publish(
-            v_sent_id,'mail.sent','jmap_submission',v_webhook_from,
-            v_webhook_rcpt->>'email',v_webhook_ordinal::integer);
-        END LOOP;
-        PERFORM mail_work_record_first_response(p_mailbox_id,p_user_id,v_msg.thread_id,v_sent_id);
-      END IF;
+        IF v_sent_id IS NOT NULL THEN
+          FOR v_webhook_rcpt,v_webhook_ordinal IN
+            SELECT value,ordinality FROM jsonb_array_elements(v_webhook_rcpts) WITH ORDINALITY
+          LOOP
+            PERFORM webhook_mail_committed_publish(
+              v_sent_id,'mail.sent','jmap_submission',v_webhook_from,
+              v_webhook_rcpt->>'email',v_webhook_ordinal::integer);
+          END LOOP;
+          PERFORM mail_work_record_first_response(p_mailbox_id,p_user_id,v_msg.thread_id,v_sent_id);
+        END IF;
 
-      -- Carry the draft's attachment metadata onto the Sent copy so the sender's
-      -- reading pane shows + downloads the attachments (the wire bytes are already in
-      -- the assembled raw_ref). The V075 trigger bumps the blob ref_count for the Sent
-      -- copy; the draft's rows decrement it back when the draft is deleted below.
-      IF v_sent_id IS NOT NULL AND v_msg.has_attachments THEN
-        INSERT INTO message_attachments
-          (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
-        SELECT v_sent_id, ms.received_at, ma.blob_sha256, ma.content_type, ma.filename,
-               ma.content_id, ma.disposition, ma.size_bytes
-        FROM message_attachments ma, messages ms
-        WHERE ma.message_id = v_email_id AND ma.received_at = v_msg.received_at
-          AND ms.id = v_sent_id AND ms.mailbox_id = p_mailbox_id
-          AND ms.received_at = now();
+        -- Carry the draft's attachment metadata onto the Sent copy so the sender's
+        -- reading pane shows + downloads the attachments (the wire bytes are already in
+        -- the assembled raw_ref). The V075 trigger bumps the blob ref_count for the Sent
+        -- copy; the draft's rows decrement it back when the draft is deleted below.
+        IF v_sent_id IS NOT NULL AND v_msg.has_attachments THEN
+          INSERT INTO message_attachments
+            (message_id, received_at, blob_sha256, content_type, filename, content_id, disposition, size_bytes)
+          SELECT v_sent_id, ms.received_at, ma.blob_sha256, ma.content_type, ma.filename,
+                 ma.content_id, ma.disposition, ma.size_bytes
+          FROM message_attachments ma, messages ms
+          WHERE ma.message_id = v_email_id AND ma.received_at = v_msg.received_at
+            AND ms.id = v_sent_id AND ms.mailbox_id = p_mailbox_id
+            AND ms.received_at = now();
+        END IF;
       END IF;
 
       -- RFC 8621 §7 onSuccessUpdateEmail: when present, keep the draft and apply
@@ -427,7 +425,9 @@ BEGIN
           -- SetError type the client can branch on. Flattening it to
           -- invalidArguments destroyed the classification at this boundary and
           -- the UI showed "Please try again" for a quota that resets tomorrow.
-          'type', CASE WHEN SQLSTATE = 'BZ004' THEN 'overQuota' ELSE 'invalidArguments' END,
+          'type', CASE WHEN SQLSTATE='BZ004' THEN 'overQuota'
+              WHEN SQLSTATE IN ('BZ002','BZ003') THEN 'forbidden'
+              WHEN SQLSTATE='BZ301' THEN 'invalidProperties' ELSE 'invalidArguments' END,
           'description', SQLERRM));
     END;
   END LOOP;
@@ -615,3 +615,8 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+-- V017 execution boundary (also enforced after role provisioning).
+ALTER FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.jmap_email_submission_set(bigint,bigint,jsonb,jsonb,jsonb) TO setjoin_worker;

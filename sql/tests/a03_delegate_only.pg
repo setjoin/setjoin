@@ -1,0 +1,25 @@
+BEGIN;
+SELECT plan(11);
+\ir _a03_shared.sql
+
+SELECT mail_delegation_policy_set(:reviewer,:s,'delegate_only','account policy');
+SELECT is(current_setting('app.current_user_id'),:actor::text,'actor context restored on success');
+SELECT throws_ok(format('SELECT mail_delegation_policy_set(%s,%s,''both'',''denied'')',:actor,:s),
+  'BZ114',NULL,'non-manager denied');
+SELECT is(current_setting('app.current_user_id'),:actor::text,'actor context restored on error');
+SELECT jmap_email_state AS old_state FROM mailboxes WHERE id=:s \gset
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'item'::jsonb))->'notCreated',
+  '{}'::jsonb,'delegate-only submission succeeds');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s),0::bigint,'no shared Sent or staging row');
+SELECT is((SELECT jmap_email_state FROM mailboxes WHERE id=:s),:old_state::bigint,'no provisional shared email event');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d AND submission_handed_off),1::bigint,'one delegate survivor');
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:s AND actor_user_id=:actor
+  AND action='delegated_send' AND details->>'canonical_mailbox_id'=:d::text),1::bigint,'shared handoff audit');
+SELECT is((SELECT count(*) FROM webhook_publications WHERE subject_mailbox_id=:d),0::bigint,'no personal webhook substitution');
+SELECT mail_delegation_policy_set(:reviewer,:s,'shared_only','new policy');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('y',:'item'::jsonb))->'notCreated',
+  '{}'::jsonb,'shared-only succeeds');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:d),1::bigint,'shared-only adds no personal copy');
+
+SELECT * FROM finish();
+ROLLBACK;

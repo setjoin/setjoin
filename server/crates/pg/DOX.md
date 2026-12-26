@@ -574,6 +574,7 @@ detect a reconnect even when they missed the intervening offline state.
   - `V289__wave18e_close_legacy_open_rls_policies.sql` drops all 4 legacy open `TO PUBLIC`
     (`USING (true)` / `WITH CHECK (true)`) policies on `devices`, `user_devices`, and
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.
+  - V017 adds an unbound full-access fixture, verifies mailbox state updates and denies grant, policy and scheduled-send writes. The owner retains grant authority across a swapped mailbox scope.
   - `crates/pg/tests/rls_full_matrix.rs` reads `config/table-ownership-manifest.json`, asserts
     `0` pending RLS tables, `0` legacy cross-domain writes, and `open_pols.is_empty()` across all
     manifest-scoped tables (deriving `mailbox_scoped` and `user_scoped` counts directly from `PROBES`, including app SELECT-only `rule_applications`, SELECT/INSERT-only `blob_dedup_uploads`, and SELECT/INSERT/DELETE-only `notes_page_email_refs`) with exact 1:1 coverage, refuses

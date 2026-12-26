@@ -16,7 +16,6 @@
 use super::reply;
 
 use crate::ports::{JmapScope, Worker};
-use crate::submission::ProcessedSize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use setjoin_pg::Type;
@@ -47,8 +46,6 @@ pub struct ProcessedSubmissions {
     pub processed_refs_json: Option<String>,
     /// Optional JSON object `{creationId: bool}` for `$6`.
     pub is_encrypted_json: Option<String>,
-    /// Atomic draft `size_bytes` updates to apply inside `submission::create`.
-    pub processed_sizes: Vec<ProcessedSize>,
     /// Gateway-side `notCreated` entries to merge into reducer response.
     pub not_created: BTreeMap<String, Value>,
 }
@@ -58,6 +55,8 @@ struct CreationFlags {
     sign_smime: bool,
     encrypt_smime: bool,
     envelope_rcpts: Vec<String>,
+    mode: Option<String>,
+    inline: bool,
 }
 
 /// Validate before removing encryption and signing intents. A misspelling or
@@ -77,6 +76,8 @@ fn submission(raw: &str) -> Option<(CreationFlags, Box<RawValue>)> {
         match name.as_str() {
             "emailId"
             | "identityId"
+            | "delegateMode"
+            | "inlineEmail"
             | "envelope"
             | "sendAt"
             | "undoStatus"
@@ -118,6 +119,12 @@ fn submission(raw: &str) -> Option<(CreationFlags, Box<RawValue>)> {
             sign_smime,
             encrypt_smime,
             envelope_rcpts,
+            mode: fields
+                .get("delegateMode")
+                .map(|v| serde_json::from_str::<String>(v.get()))
+                .transpose()
+                .ok()?,
+            inline: fields.contains_key("inlineEmail"),
         },
         payload,
     ))
@@ -335,12 +342,15 @@ struct DraftRow {
     raw_ref: String,
     received_at: SystemTime,
     has_attachments: bool,
+    authority: Value,
+    source: String,
 }
 
 async fn load_draft(
     worker: &Worker,
     auth: &JmapScope,
     email_id: i64,
+    mode: Option<&str>,
 ) -> Result<Option<DraftRow>, String> {
     let mailbox_id = auth
         .require_mailbox()
@@ -350,15 +360,26 @@ async fn load_draft(
         worker,
         auth,
         crate::sql::SMIME_DRAFT.sql,
-        &[(&email_id, Type::INT8), (&mailbox_id, Type::INT8)],
+        &[
+            (&email_id, Type::INT8),
+            (&mailbox_id, Type::INT8),
+            (&auth.actor().get(), Type::INT8),
+            (&mode, Type::TEXT),
+        ],
     )
     .await
     .map_err(|e| e.message)?;
-    Ok(rows.first().map(|r| DraftRow {
-        from_addr: r.get(0),
-        raw_ref: r.get(1),
-        received_at: r.get(2),
-        has_attachments: r.get(3),
+    let [row] = rows.as_slice() else {
+        return Ok(None);
+    };
+    let authority: String = row.try_get(4).map_err(|_| "missing identity")?;
+    Ok(Some(DraftRow {
+        from_addr: row.try_get(0).map_err(|_| "missing sender")?,
+        raw_ref: row.try_get(1).map_err(|_| "missing raw reference")?,
+        received_at: row.try_get(2).map_err(|_| "missing partition")?,
+        has_attachments: row.try_get(3).map_err(|_| "missing attachment flag")?,
+        authority: serde_json::from_str(&authority).map_err(|_| "invalid identity")?,
+        source: row.try_get(5).map_err(|_| "missing source fingerprint")?,
     }))
 }
 
@@ -694,14 +715,10 @@ async fn sign_one(
     store: Option<&dyn crate::ports::JmapObjectStore>,
     auth: &JmapScope,
     email_id: i64,
+    draft: &DraftRow,
 ) -> Result<Option<(String, i64)>, &'static str> {
     let Some(store) = store else {
         return Err(smime::REASON_SIGN_FAILED);
-    };
-    let draft = match load_draft(worker, auth, email_id).await {
-        Ok(Some(d)) => d,
-        Ok(None) => return Ok(None), // Let reducer emit notFound.
-        Err(_) => return Err(smime::REASON_SIGN_FAILED),
     };
     let candidates = load_sign_candidates(worker, auth)
         .await
@@ -709,7 +726,7 @@ async fn sign_one(
     if candidates.is_empty() {
         return Err(smime::REASON_NO_CERT);
     }
-    let (content, had_attachments) = assemble_draft_wire(worker, store, auth, email_id, &draft)
+    let (content, had_attachments) = assemble_draft_wire(worker, store, auth, email_id, draft)
         .await
         .map_err(|_| smime::REASON_SIGN_FAILED)?;
     if !had_attachments && is_validly_signed_by(&candidates, &draft.from_addr, &content)? {
@@ -739,6 +756,7 @@ async fn encrypt_one(
     algorithm: EncryptAlgorithm,
     auth: &JmapScope,
     email_id: i64,
+    draft: &DraftRow,
     sign_requested: bool,
     envelope_rcpts: &[String],
 ) -> Result<Option<(String, i64)>, (&'static str, Vec<String>)> {
@@ -784,12 +802,7 @@ async fn encrypt_one(
         .map_err(|r| (r, Vec::new()))?;
     let cert_set = build_encrypt_cert_set(rcpt_certs, sender_cert, journal_cert);
 
-    let draft = match load_draft(worker, auth, email_id).await {
-        Ok(Some(d)) => d,
-        Ok(None) => return Ok(None),
-        Err(_) => return Err((smime::REASON_ENCRYPT_NO_CERT, Vec::new())),
-    };
-    let (mut content, _) = assemble_draft_wire(worker, store, auth, email_id, &draft)
+    let (mut content, _) = assemble_draft_wire(worker, store, auth, email_id, draft)
         .await
         .map_err(|_| (smime::REASON_ENCRYPT_NO_CERT, Vec::new()))?;
 
@@ -816,16 +829,87 @@ async fn encrypt_one(
     Ok(Some((key, size)))
 }
 
+async fn prepare_inline(
+    worker: &Worker,
+    store: Option<&dyn crate::ports::JmapObjectStore>,
+    auth: &JmapScope,
+    creation: &str,
+) -> Result<Value, &'static str> {
+    let mailbox = auth.require_mailbox().map_err(|_| "forbidden")?.get();
+    let actor = auth.actor().get();
+    let rows = super::worker_read_contract(
+        worker,
+        &crate::sql::INLINE_PREPARE,
+        &[&mailbox, &actor, &creation],
+    )
+    .await
+    .map_err(|e| match e.sqlstate.as_deref() {
+        Some("BZ002" | "BZ003") => "forbidden",
+        Some("BZ301" | "22023") => "invalidProperties",
+        _ => "serverFail",
+    })?;
+    let [row] = rows.as_slice() else {
+        return Err("serverFail");
+    };
+    let raw: String = row.try_get(0).map_err(|_| "serverFail")?;
+    let mut prepared: Value = serde_json::from_str(&raw).map_err(|_| "serverFail")?;
+    let manifest = prepared["attachments"].as_array().ok_or("serverFail")?;
+    if manifest.is_empty() {
+        return Ok(prepared);
+    }
+    let store = store.ok_or("serverFail")?;
+    let mut parts = Vec::new();
+    let mut remaining = MAX_SIGN_SIZE;
+    for part in manifest {
+        let sha = part["blob_sha256"].as_str().ok_or("serverFail")?;
+        let size = part["size_bytes"].as_u64().ok_or("serverFail")?;
+        if size > remaining as u64 {
+            return Err("tooLarge");
+        }
+        let data = store.read(sha, remaining).await.map_err(|_| "serverFail")?;
+        if data.len() as u64 != size || sha256_hex(&data) != sha {
+            return Err("serverFail");
+        }
+        remaining -= data.len();
+        parts.push(AttachmentPart {
+            filename: part["filename"].as_str().ok_or("serverFail")?.to_owned(),
+            content_type: part["content_type"]
+                .as_str()
+                .ok_or("serverFail")?
+                .to_owned(),
+            disposition: part["disposition"].as_str().ok_or("serverFail")?.to_owned(),
+            content_id: part["content_id"].as_str().ok_or("serverFail")?.to_owned(),
+            data,
+        });
+    }
+    let wire = assemble_mixed_mime(
+        prepared["raw_ref"].as_str().ok_or("serverFail")?.as_bytes(),
+        &parts,
+    )
+    .map_err(|_| "invalidProperties")?;
+    if wire.len() > MAX_SIGN_SIZE {
+        return Err("tooLarge");
+    }
+    let key = sha256_hex(&wire);
+    reactivate_blob(worker, &key)
+        .await
+        .map_err(|_| "serverFail")?;
+    store
+        .put(&key, &wire, "message/rfc822")
+        .await
+        .map_err(|_| "serverFail")?;
+    prepared["raw_ref"] = json!(key);
+    prepared["size"] = json!(wire.len());
+    Ok(prepared)
+}
+
 async fn assemble_plain_attachment(
     worker: &Worker,
     store: Option<&dyn crate::ports::JmapObjectStore>,
     auth: &JmapScope,
     email_id: i64,
+    draft: &DraftRow,
 ) -> Result<Option<(String, i64)>, String> {
-    let draft = match load_draft(worker, auth, email_id).await? {
-        Some(d) => d,
-        None => return Ok(None),
-    };
     if !draft.has_attachments {
         return Ok(None);
     }
@@ -863,48 +947,98 @@ pub async fn process_submissions(
             modified_create_json: create_json.to_owned(),
             processed_refs_json: None,
             is_encrypted_json: None,
-            processed_sizes: Vec::new(),
             not_created: BTreeMap::new(),
         };
     };
 
     let mut modified: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
-    let mut processed_refs: BTreeMap<String, String> = BTreeMap::new();
+    let mut processed_refs: BTreeMap<String, Value> = BTreeMap::new();
     let mut is_encrypted: BTreeMap<String, bool> = BTreeMap::new();
-    let mut processed_sizes: Vec<ProcessedSize> = Vec::new();
     let mut not_created: BTreeMap<String, Value> = BTreeMap::new();
 
+    let isolated = map.len() == 1;
+    if !isolated
+        && map.values().any(|v| {
+            serde_json::from_str::<Value>(v.get())
+                .ok()
+                .is_some_and(|v| v.get("inlineEmail").is_some())
+        })
+    {
+        return ProcessedSubmissions {
+            modified_create_json: "{}".to_owned(),
+            processed_refs_json: None,
+            is_encrypted_json: None,
+            not_created: map
+                .into_keys()
+                .map(|k| (k, json!({"type":"invalidProperties"})))
+                .collect(),
+        };
+    }
     for (cid, raw_val) in map {
         let Some((flags, stripped_box)) = submission(raw_val.get()) else {
             not_created.insert(cid, json!({"type":"invalidProperties"}));
             continue;
         };
-        let email_id_opt = flags.email_id;
+        if flags.inline {
+            if !isolated || flags.sign_smime || flags.encrypt_smime || flags.mode.is_none() {
+                not_created.insert(cid, json!({"type":"invalidProperties"}));
+                continue;
+            }
+            match prepare_inline(worker, store, auth, stripped_box.get()).await {
+                Ok(prepared) => {
+                    processed_refs.insert(cid.clone(), prepared);
+                    modified.insert(cid, stripped_box);
+                }
+                Err(kind) => {
+                    not_created.insert(cid, json!({"type":kind}));
+                }
+            }
+            continue;
+        }
+        let Some(email_id) = flags.email_id else {
+            // An unparsed source cannot be submitted without its requested protection.
+            if flags.sign_smime || flags.encrypt_smime || flags.mode.is_some() {
+                not_created.insert(cid, json!({"type":"invalidProperties"}));
+            } else {
+                modified.insert(cid, stripped_box);
+            }
+            continue;
+        };
+        let draft = match load_draft(worker, auth, email_id, flags.mode.as_deref()).await {
+            Ok(Some(draft)) => draft,
+            Ok(None) => {
+                not_created.insert(
+                    cid,
+                    json!({"type":"notFound","description":"emailId not found"}),
+                );
+                continue;
+            }
+            Err(_) => {
+                not_created.insert(cid, json!({"type":"forbidden"}));
+                continue;
+            }
+        };
+        let mut prepared = json!({"authority":draft.authority,"source":draft.source});
+        processed_refs.insert(cid.clone(), prepared.clone());
 
         if flags.encrypt_smime {
-            let Some(email_id) = email_id_opt else {
-                not_created.insert(cid, smime_not_created(smime::REASON_ENCRYPT_NO_CERT, &[]));
-                continue;
-            };
             match encrypt_one(
                 worker,
                 store,
                 algorithm,
                 auth,
                 email_id,
+                &draft,
                 flags.sign_smime,
                 &flags.envelope_rcpts,
             )
             .await
             {
                 Ok(Some((key, size_bytes))) => {
-                    processed_refs.insert(cid.clone(), key);
+                    prepared["raw_ref"] = json!(key);
+                    prepared["size"] = json!(size_bytes);
+                    processed_refs.insert(cid.clone(), prepared);
                     is_encrypted.insert(cid.clone(), true);
-                    processed_sizes.push(ProcessedSize {
-                        creation_id: cid.clone(),
-                        email_id,
-                        size_bytes,
-                    });
                     modified.insert(cid, stripped_box);
                 }
                 Ok(None) => {
@@ -918,18 +1052,11 @@ pub async fn process_submissions(
         }
 
         if flags.sign_smime {
-            let Some(email_id) = email_id_opt else {
-                not_created.insert(cid, smime_not_created(smime::REASON_SIGN_FAILED, &[]));
-                continue;
-            };
-            match sign_one(worker, store, auth, email_id).await {
+            match sign_one(worker, store, auth, email_id, &draft).await {
                 Ok(Some((key, size_bytes))) => {
-                    processed_refs.insert(cid.clone(), key);
-                    processed_sizes.push(ProcessedSize {
-                        creation_id: cid.clone(),
-                        email_id,
-                        size_bytes,
-                    });
+                    prepared["raw_ref"] = json!(key);
+                    prepared["size"] = json!(size_bytes);
+                    processed_refs.insert(cid.clone(), prepared);
                     modified.insert(cid, stripped_box);
                 }
                 Ok(None) => {
@@ -942,34 +1069,26 @@ pub async fn process_submissions(
             continue;
         }
 
-        if let Some(email_id) = email_id_opt {
-            match assemble_plain_attachment(worker, store, auth, email_id).await {
-                Ok(Some((key, size_bytes))) => {
-                    processed_refs.insert(cid.clone(), key);
-                    processed_sizes.push(ProcessedSize {
-                        creation_id: cid.clone(),
-                        email_id,
-                        size_bytes,
-                    });
-                    modified.insert(cid, stripped_box);
-                }
-                Ok(None) => {
-                    modified.insert(cid, stripped_box);
-                }
-                Err(_) => {
-                    not_created.insert(
-                        cid,
-                        json!({
-                            "type": "serverFail",
-                            "description": "failed to assemble attachments",
-                        }),
-                    );
-                }
+        match assemble_plain_attachment(worker, store, auth, email_id, &draft).await {
+            Ok(Some((key, size_bytes))) => {
+                prepared["raw_ref"] = json!(key);
+                prepared["size"] = json!(size_bytes);
+                processed_refs.insert(cid.clone(), prepared);
+                modified.insert(cid, stripped_box);
             }
-            continue;
+            Ok(None) => {
+                modified.insert(cid, stripped_box);
+            }
+            Err(_) => {
+                not_created.insert(
+                    cid,
+                    json!({
+                        "type": "serverFail",
+                        "description": "failed to assemble attachments",
+                    }),
+                );
+            }
         }
-
-        modified.insert(cid, stripped_box);
     }
 
     let modified_create_json = reply::marshal_sorted(&modified).unwrap_or_else(|| "{}".to_owned());
@@ -982,7 +1101,6 @@ pub async fn process_submissions(
         modified_create_json,
         processed_refs_json,
         is_encrypted_json,
-        processed_sizes,
         not_created,
     }
 }

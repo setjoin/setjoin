@@ -6,7 +6,7 @@
 --   denied   → deliver a non-delivery notification (NDR) to the sender's own mailbox
 --              (mailer-daemon system message), mirroring scheduled_action_dsn.
 -- SECURITY INVOKER (no privilege elevation beyond the caller). Returns the final
--- lifecycle status ('applied' | 'denied'). Errors propagate from approval_decide
+-- lifecycle status ('applied' | 'apply_failed' | 'denied'). Errors propagate from approval_decide
 -- (BZ106 SoD / BZ107 not-the-approver / BZ108 not-found-or-not-pending).
 CREATE OR REPLACE FUNCTION mail_external_approval_decide(
   p_request_id bigint,
@@ -18,6 +18,8 @@ SET search_path = pg_catalog, public, pg_temp
 AS $$
 DECLARE
   v_status text;
+  v_approved_revision bigint;
+  v_submitter bigint;
   v_p      jsonb;
   v_sent_id bigint;
   v_rcpts jsonb;
@@ -28,7 +30,7 @@ DECLARE
 BEGIN
   v_status := approval_decide(p_request_id, p_actor, p_decision, p_comment);
 
-  SELECT payload INTO v_p FROM public.approval_requests
+  SELECT payload,revision,requester_user_id INTO v_p,v_approved_revision,v_submitter FROM public.approval_requests
    WHERE id = p_request_id AND consumer_type = 'mail.external_send'
      AND status = v_status AND decided_by_user_id = p_actor;
   IF NOT FOUND THEN
@@ -36,6 +38,10 @@ BEGIN
   END IF;
 
   IF v_status = 'approved' THEN
+    BEGIN
+    IF v_submitter IS DISTINCT FROM (v_p->>'p_user_id')::bigint THEN
+      RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+    END IF;
 
     -- Replay the original submission. p_skip_approval => true bypasses the hold so this
     -- runs the Sent copy + quota bump + outbound queue exactly as a fresh send would.
@@ -51,6 +57,36 @@ BEGIN
     -- A failed send aborts this transaction and its local settings together.
     v_previous_request := current_setting('app.mail_approval_request_id',true);
     PERFORM set_config('app.mail_approval_request_id',p_request_id::text,true);
+    IF v_p ? 'evidence' THEN
+    v_sent_id := send(
+      (v_p->>'p_user_id')::bigint,
+      (v_p->>'p_mailbox_id')::bigint,
+      v_p->>'p_raw_ref',
+      v_p->>'p_message_id',
+      v_p->>'p_from_addr',
+      v_p->'p_to_addrs',
+      v_p->'p_cc_addrs',
+      v_p->'p_bcc_addrs',
+      v_p->>'p_subject',
+      v_p->>'p_in_reply_to',
+      v_p->>'p_references_hdr',
+      v_p->>'p_body_text',
+      v_p->>'p_body_html',
+      (v_p->>'p_size_bytes')::bigint,
+      (v_p->>'p_has_attachments')::boolean,
+      (v_p->>'p_send_at')::timestamptz,
+      (v_p->>'p_is_encrypted')::boolean,
+      true,                                  -- p_skip_approval: do not re-hold
+      (v_p->>'p_source_message_id')::bigint,
+      (v_p->>'p_source_received_at')::timestamptz,
+      v_p#>>'{authority,mode}',v_p->'evidence'
+    );
+    ELSE
+      -- A pre-upgrade request has no delegated grant generation.
+      IF NOT EXISTS (SELECT 1 FROM public.mailboxes WHERE id=(v_p->>'p_mailbox_id')::bigint
+          AND user_id=v_submitter AND enabled FOR UPDATE) THEN
+        RAISE EXCEPTION 'Sending authority unavailable' USING ERRCODE='BZ003', HINT='{"type":"forbidden"}';
+      END IF;
     v_sent_id := send(
       (v_p->>'p_user_id')::bigint,
       (v_p->>'p_mailbox_id')::bigint,
@@ -73,12 +109,13 @@ BEGIN
       (v_p->>'p_source_message_id')::bigint,
       (v_p->>'p_source_received_at')::timestamptz
     );
+    END IF;
     PERFORM set_config('app.mail_approval_request_id',COALESCE(v_previous_request,''),true);
 
     IF v_sent_id IS NULL THEN
       RAISE EXCEPTION 'approved send did not complete' USING ERRCODE = 'BZ108';
     END IF;
-    IF v_origin IN ('smtp_submission','jmap_submission') THEN
+    IF NOT (v_p ? 'evidence') AND v_origin IN ('smtp_submission','jmap_submission') THEN
       FOR v_recipient,v_ordinal IN
         SELECT value,ordinality FROM jsonb_array_elements(v_rcpts) WITH ORDINALITY
       LOOP
@@ -90,9 +127,25 @@ BEGIN
       END LOOP;
     END IF;
 
+    EXCEPTION WHEN SQLSTATE 'BZ002' OR SQLSTATE 'BZ003' THEN
+      UPDATE public.approval_requests ar SET status='apply_failed'
+       WHERE ar.id=p_request_id AND ar.consumer_type='mail.external_send'
+         AND ar.status='approved' AND ar.decided_by_user_id=p_actor
+         AND ar.requester_user_id=v_submitter AND ar.revision=v_approved_revision;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Approval state changed' USING ERRCODE='BZ108';
+      END IF;
+      PERFORM public.audit_write(p_actor,'approval_apply_failed','approval_request',p_request_id,NULL,
+        jsonb_build_object('consumer_type','mail.external_send','reason','send_authority_unavailable'),
+        NULL,p_comment,'core');
+      PERFORM public.app_notify('approval_decided',
+        json_build_object('request_id',p_request_id,'status','apply_failed')::text);
+      RETURN 'apply_failed';
+    END;
     UPDATE public.approval_requests ar SET status = 'applied'
      WHERE ar.id = p_request_id AND ar.consumer_type = 'mail.external_send'
-       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor;
+       AND ar.status = 'approved' AND ar.decided_by_user_id = p_actor
+       AND ar.requester_user_id=v_submitter AND ar.revision=v_approved_revision;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'approval was not applied' USING ERRCODE = 'BZ108';
     END IF;
@@ -115,3 +168,8 @@ BEGIN
   RETURN v_status;
 END;
 $$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+
+-- V017 execution boundary (also enforced after role provisioning).
+ALTER FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.mail_external_approval_decide(bigint,bigint,text,text) TO setjoin_worker;

@@ -1,0 +1,26 @@
+BEGIN;
+SELECT plan(9);
+\ir _a03_shared.sql
+
+SELECT (:'item'::jsonb||'{"onSendUndoWindowSeconds":60}') AS later \gset
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'later'::jsonb))#>>'{created,x,id}' AS staged \gset
+SELECT is(message_cancel(:s,:staged)->>'restore','memory','submit-only cancellation restores transient editor');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:s),0::bigint,'cancellation leaves no Drafts row');
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',:'later'::jsonb));
+UPDATE scheduled_actions SET fire_at='2024-06-15' WHERE mailbox_id=:s AND action_kind='send' RETURNING id AS job \gset
+DELETE FROM mailbox_delegates WHERE mailbox_id=:s AND user_id=:actor AND permission='send_as';
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by) VALUES (:s,:actor,'send_as',:reviewer);
+SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a WHERE id=:'job'),
+  'permanent_fail','regrant cannot rescue a stale action');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id IN (:r,:d)),0::bigint,'no revoked delivery');
+SELECT ok((SELECT send_handed_off_at IS NULL FROM scheduled_actions WHERE id=:'job'),'denial rolls back marker');
+SELECT jmap_email_submission_set(:s,:actor,jsonb_build_object('x',
+  (:'later'::jsonb #- '{inlineEmail,bcc}')));
+UPDATE scheduled_actions SET fire_at='2024-06-15' WHERE mailbox_id=:s AND id<>:'job' RETURNING id AS live \gset
+SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a WHERE id=:'live'),'ok','local dispatch');
+SELECT is((SELECT scheduled_action_send(a)->>'status' FROM scheduled_actions a WHERE id=:'live'),'ok','idempotent replay');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:r),1::bigint,'local delivery once with no hot queue evidence');
+SELECT ok((SELECT send_handed_off_at IS NOT NULL FROM scheduled_actions WHERE id=:'live'),'durable handoff');
+
+SELECT * FROM finish();
+ROLLBACK;

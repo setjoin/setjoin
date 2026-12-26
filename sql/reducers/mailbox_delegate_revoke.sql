@@ -14,6 +14,14 @@ CREATE OR REPLACE FUNCTION mailbox_delegate_revoke(
 DECLARE
   v_removed JSONB;
 BEGIN
+  PERFORM 1 FROM public.users WHERE id=p_actor_user_id AND enabled FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ114';
+  END IF;
+  PERFORM 1 FROM public.mailboxes WHERE id=p_mailbox_id AND user_id=p_actor_user_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Mailbox unavailable' USING ERRCODE='BZ114';
+  END IF;
   WITH removed AS (
     DELETE FROM mailbox_delegates md
     WHERE md.mailbox_id = p_mailbox_id
@@ -48,3 +56,7 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+-- V017 execution boundary (also enforced after role provisioning).
+REVOKE ALL ON FUNCTION public.mailbox_delegate_revoke(bigint,bigint,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.mailbox_delegate_revoke(bigint,bigint,bigint) TO setjoin_app, setjoin_worker;
