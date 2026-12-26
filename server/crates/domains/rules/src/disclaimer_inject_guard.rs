@@ -755,7 +755,13 @@ mod tests {
     #[test]
     fn crlf_disclaimer_is_not_double_counted() {
         let crlf_ok = "a\r\n".repeat(5461);
-        let mut msg = clear("Body", "");
+        let mut msg = Message {
+            scope: SCOPE,
+            body: Body::Clear {
+                plain: Some("Body".into()),
+                html: None,
+            },
+        };
         let ok_rule = Rule {
             text: &crlf_ok,
             ..RULE
@@ -766,6 +772,18 @@ mod tests {
             fallback: Fallback::Ignore,
             ..RULE
         };
+        let mut protected_ok = protected(Protection::DkimPreserve);
+        assert_eq!(
+            apply(
+                &TENANT,
+                &mut protected_ok,
+                Rule {
+                    text: &crlf_ok,
+                    ..ignore
+                }
+            ),
+            Ok(Outcome::Ignored(Protection::DkimPreserve))
+        );
         for expanded_too_big in [
             "a\n".repeat(MAX_DISCLAIMER_BYTES / 2),
             "a\r".repeat(MAX_DISCLAIMER_BYTES / 2),
