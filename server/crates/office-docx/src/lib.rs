@@ -145,6 +145,7 @@ pub mod branch_merge;
 pub mod captions;
 pub mod comment_anchor_guard;
 pub mod comment_threads;
+pub mod comments_part_guard;
 pub mod complex_objects;
 pub mod content_control_guard;
 pub mod drawing_rel_guard;
