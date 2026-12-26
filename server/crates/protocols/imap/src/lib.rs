@@ -18,6 +18,7 @@ mod messages;
 pub mod multiappend_batch_plan;
 pub mod notify_event_guard;
 mod oauth;
+pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
 mod registry {
