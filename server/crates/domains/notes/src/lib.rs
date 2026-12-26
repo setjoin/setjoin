@@ -26,6 +26,7 @@ pub mod ink_undo_oplog;
 pub mod notebook_export_cap;
 pub mod notebook_share_cap;
 pub mod notebook_share_link_guard;
+pub mod notebook_trash_purge_guard;
 pub mod notes_workspace_facade;
 pub mod ocr_meta_guard;
 pub mod ocr_text_budget_guard;

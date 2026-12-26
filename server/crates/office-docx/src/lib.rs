@@ -179,6 +179,7 @@ mod save;
 pub mod style_cascade;
 pub mod style_cascade_guard;
 pub mod style_inheritance_cap;
+pub mod styles_part_guard;
 pub mod table_cell_merge;
 pub mod table_nesting_guard;
 pub mod templates;

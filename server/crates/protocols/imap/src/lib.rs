@@ -41,6 +41,7 @@ mod registry {
     pub use setjoin_threat::registry::*;
 }
 pub mod search_ast_planner;
+pub mod select_mailbox_acl_guard;
 mod session;
 pub mod shared_namespace;
 pub mod sort_collation_plan;

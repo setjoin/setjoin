@@ -36,6 +36,7 @@ pub mod smime;
 pub mod spam;
 pub mod spam_model;
 pub mod spam_verdict_floor;
+pub mod spf_eval_depth_guard;
 pub mod spf_macro_guard;
 pub mod sql;
 pub mod threat;

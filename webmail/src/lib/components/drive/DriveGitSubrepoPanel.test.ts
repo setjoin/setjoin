@@ -123,20 +123,24 @@ describe('DriveGitSubrepoPanel', () => {
 		const { container } = render(DriveGitSubrepoPanel, { report: blocked, onRefresh });
 		const button = screen.getByRole('button', { name: 'Refresh report' });
 		const status = screen.getByRole('status');
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		button.focus();
 		await fireEvent.click(button);
 		expect(button).toHaveFocus();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
 		expect(status).toHaveTextContent('Refreshing report');
 		expect(status).toHaveTextContent('Submodules blocked by policy.');
 		await fireEvent.click(button);
 		expect(onRefresh.mock.calls).toEqual([[]]);
 		request.reject(new Error('private-detail'));
 		await waitFor(() => expect(status).toHaveTextContent('Please try again.'));
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(container.innerHTML).not.toContain('private-detail');
 		await fireEvent.click(button);
 		expect(onRefresh).toHaveBeenCalledTimes(2);
 		await waitFor(() => expect(button).toHaveAttribute('aria-disabled', 'false'));
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(status).not.toHaveTextContent(/try again|Refreshing/);
 		expect(button).toHaveFocus();
 	});
@@ -155,6 +159,7 @@ describe('DriveGitSubrepoPanel', () => {
 		await first.promise;
 		await tick();
 		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
 		expect(status).toHaveTextContent('Refreshing report');
 		await rerender({ report: null });
 		expect(screen.getByRole('heading')).toHaveFocus();
@@ -172,10 +177,13 @@ describe('DriveGitSubrepoPanel', () => {
 		const second = render(DriveGitSubrepoPanel, { report: blocked, onRefresh: vi.fn() });
 		const panel = within(second.container);
 		const button = panel.getByRole('button');
+		const connected: boolean[] = [];
+		button.addEventListener('blur', () => connected.push(button.isConnected));
 		button.focus();
 		await first.rerender({ report: null });
 		expect(button).toHaveFocus();
 		await second.rerender({ onRefresh: undefined });
+		expect(connected).toEqual([true]);
 		expect(panel.getByRole('heading', { level: 2 })).toHaveFocus();
 	});
 
@@ -237,8 +245,10 @@ describe('DriveGitSubrepoPanel styles', () => {
 		expect(style(hover, forced).borderColor).toMatch(/^Highlight$/i);
 		for (const state of ['', ':hover', ':active']) {
 			const disabled = ".subrepo-pin :global(button.sj-btn[aria-disabled='true']" + state + ')';
-			expect(style(disabled, regular).background).toBe('var(--surface-disabled)');
-			expect(style(disabled, regular).borderColor).toBe('var(--border-disabled)');
+			expect(style(disabled, regular)).toMatchObject({
+				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)',
+			});
+			expect(style(disabled, forced).background).toMatch(/^ButtonFace$/i);
 			expect(style(disabled, forced).color).toMatch(/^GrayText$/i);
 			expect(style(disabled, forced).borderColor).toMatch(/^GrayText$/i);
 		}

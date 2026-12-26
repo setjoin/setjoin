@@ -25,6 +25,7 @@ pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
 pub mod thumbnail_acl_guard;
 pub mod thumbnail_scrub_budget;
+pub mod transcript_cue_order_guard;
 pub mod transcript_export_guard;
 pub mod transcript_redact_plan;
 pub mod transcript_retention_plan;
