@@ -25,6 +25,7 @@ mod registry {
 pub mod search_ast_planner;
 mod session;
 pub mod shared_namespace;
+pub mod sort_collation_plan;
 pub mod sort_thread;
 mod tls;
 mod tracker {
