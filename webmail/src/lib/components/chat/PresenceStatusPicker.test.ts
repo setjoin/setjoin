@@ -121,9 +121,47 @@ describe('PresenceStatusPicker', () => {
 		rejectSave();
 		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/Could not save/));
 		expect(radio('Offline')).toBeChecked();
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: '1h' } });
+		expect(screen.getByRole('status')).not.toHaveTextContent(/Could not save/);
 		await fireEvent.click(save());
 		expect(onSave).toHaveBeenCalledTimes(2);
+		expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'offline', clearAfter: '1h' }));
 		expect(screen.queryByRole('form')).toBeNull();
+	});
+
+	it('clears the save error when keyboard navigation changes the status', async () => {
+		render(PresenceStatusPicker, { onSave: vi.fn().mockRejectedValue(new Error()) });
+		await openPicker();
+		await fireEvent.click(save());
+		await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/Could not save/));
+		await fireEvent.keyDown(radio('Available'), { key: 'ArrowDown' });
+		expect(radio('Busy')).toBeChecked();
+		expect(screen.getByRole('status')).not.toHaveTextContent(/Could not save/);
+	});
+
+	it.each(['unmount', 'detach'])('ignores a pending save after %s', async (action) => {
+		let finish!: () => void;
+		const pending = new Promise<void>((resolve) => { finish = resolve; });
+		const initial: PresenceSettings = {
+			status: 'available', message: '', clearAfter: 'never', calendarSync: false,
+		};
+		const write = vi.fn();
+		const view = render(PresenceStatusPicker, {
+			get value() { return initial; },
+			set value(settings: PresenceSettings) { write(settings); },
+			onSave: () => pending,
+		});
+		const trigger = await openPicker();
+		await fireEvent.click(radio('Away'));
+		await fireEvent.click(save());
+		expect(screen.getByRole('form')).toHaveAttribute('aria-busy', 'true');
+		const focus = vi.spyOn(trigger, 'focus');
+		if (action === 'unmount') view.unmount();
+		else view.container.remove();
+		finish();
+		await tick();
+		expect(write).not.toHaveBeenCalled();
+		expect(focus).not.toHaveBeenCalled();
 	});
 
 	it('does not take focus back from another control when a pending save completes', async () => {

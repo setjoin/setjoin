@@ -12,6 +12,7 @@
 </script>
 
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { on } from 'svelte/events';
 	import { Button, Checkbox, Input, LOCAL_PRESENCE_META, PresenceBadge, Select } from '$lib/components/ui';
 	import { locale, t } from '$lib/i18n';
@@ -58,7 +59,8 @@
 	}[$locale]);
 
 	const uid = $props.id();
-	let trigger: HTMLButtonElement;
+	let destroyed = false;
+	let trigger: HTMLButtonElement | undefined;
 	let panel: HTMLFormElement | undefined = $state();
 	let expanded = $state(false);
 	let draft = $state<PresenceSettings>({ ...defaults });
@@ -67,10 +69,16 @@
 	const length = $derived(Array.from(draft.message).length);
 	const tooLong = $derived(length > limit);
 
-	function close(restoreFocus = true) {
+	onDestroy(() => { destroyed = true; });
+
+	function clearFailure() {
 		if (phase === 'failed') phase = 'idle';
+	}
+
+	function close(restoreFocus = true) {
+		clearFailure();
 		expanded = false;
-		if (restoreFocus) trigger.focus();
+		if (restoreFocus && !destroyed && trigger?.isConnected) trigger.focus();
 	}
 
 	function toggle() {
@@ -108,6 +116,7 @@
 			default: return;
 		}
 		event.preventDefault();
+		if (draft.status !== statuses[next]) clearFailure();
 		draft.status = statuses[next];
 		panel?.querySelectorAll<HTMLInputElement>('input[type="radio"]')[next]?.focus();
 	}
@@ -118,6 +127,7 @@
 		phase = 'saving';
 		try {
 			await onSave?.(settings);
+			if (destroyed || !trigger?.isConnected) return;
 			value = settings;
 			phase = 'saved';
 			if (expanded) {
@@ -125,7 +135,7 @@
 				close(focused === document.body || panel?.contains(focused) === true);
 			}
 		} catch {
-			phase = 'failed';
+			if (!destroyed && trigger?.isConnected) phase = 'failed';
 		}
 	}
 </script>
@@ -158,7 +168,8 @@
 		bind:this={panel}
 		aria-label={labels.title}
 		aria-busy={saving}
-		oninput={() => { if (phase === 'failed') phase = 'idle'; }}
+		oninput={clearFailure}
+		onchange={clearFailure}
 		onsubmit={(event) => { event.preventDefault(); void save(); }}
 	>
 		<div role="radiogroup" aria-labelledby="{uid}-title">
