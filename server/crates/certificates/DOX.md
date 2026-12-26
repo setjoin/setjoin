@@ -36,7 +36,9 @@ extensions. Validity belongs to the certificate. The 16-byte serial comes from
 the OS CSPRNG or the caller. Clearing its high bit must leave a nonzero value.
 
 Supply a CN (1–64 characters) or SANs (up to 256 ASCII DNS names and IP
-literals combined). DNS wildcards may occupy only the entire leftmost label.
+literals combined). A DNS wildcard must occupy the entire leftmost label and
+be followed by at least two labels. For example, `*.example.com` is valid
+and `*.com` is rejected.
 Without a CN the issuer and subject use the serialNumber attribute and the
 SAN is critical. Leaf keys have digitalSignature and server/client authentication.
 RFC 5480 excludes keyEncipherment for EC keys. Explicit CA mode uses keyCertSign

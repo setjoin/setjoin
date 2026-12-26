@@ -260,6 +260,14 @@ fn rejects_empty_identity_invalid_cn_and_excess_names() {
 }
 
 #[test]
+fn dns_wildcards_require_at_least_two_suffix_labels() {
+    assert!(!valid_dns("*.com"));
+    assert!(!valid_dns("*.test"));
+    assert!(valid_dns("*.example.com"));
+    assert!(valid_dns("localhost"));
+}
+
+#[test]
 fn rejects_malformed_sans_even_with_valid_identity() {
     for name in [
         "",

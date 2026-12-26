@@ -161,7 +161,11 @@ fn valid_dns(name: &str) -> bool {
     if name.len() > 253 {
         return false;
     }
-    let host = name.strip_prefix("*.").unwrap_or(name);
+    let host = match name.strip_prefix("*.") {
+        Some(host) if !host.contains('.') => return false,
+        Some(host) => host,
+        None => name,
+    };
     host.bytes().any(|b| b.is_ascii_alphabetic())
         && host.split('.').all(|label| {
             (1..=63).contains(&label.len())
