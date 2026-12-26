@@ -943,6 +943,18 @@ all email or phone matches before choosing fields. No merge writes occur.
 UI, live server and device integration, photo loading policy and the isolated
 Outlook Classic comparison remain pending. Existing import and forwarding are unchanged.
 
+#### Organization address maps (#1019)
+
+`src/lib/contacts/orgAddressMap.ts` is a pure helper with synthetic cases in
+`orgAddressMap.test.ts`. It performs no lookup or navigation. On click, show
+only the approved HTTPS host and whether the service receives the postal
+address (`{address}`) or coordinates (`{lat}` and `{lon}`) in query values.
+Keep the address local for copying. Only explicit confirmation with current
+connectivity, availability and unchanged approved template yields a link.
+Cancel, missing or disabled configuration and invalid inputs yield no link.
+Live server policy and postal fields, localized UI, browser and device
+handoff, and isolated provider and Outlook Classic comparisons remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
