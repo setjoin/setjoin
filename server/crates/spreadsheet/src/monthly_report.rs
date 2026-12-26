@@ -5,6 +5,7 @@ use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::charts::PlotValue;
+use crate::monthly_report_recovery::Pending;
 use crate::print_pdf::{
     export_workbook_pdf, hash_layout, parse_iso_date, sha256_hex, CanonicalHasher, PrintPdfError,
     PrintSettings, SourceBinding,
@@ -53,6 +54,16 @@ pub struct MonthlyReportDraft {
     pub send_allowed: bool,
 }
 
+/// Verified export, before attaching it to a personal message.
+pub(crate) struct ReportPdf {
+    pub(crate) sha256: String,
+    bytes: Vec<u8>,
+    totals: BTreeMap<CellAddr, f64>,
+    pages: usize,
+    refreshed_pivots: Vec<String>,
+    refreshed_charts: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum MonthlyReportError {
     InvalidRecipients,
@@ -71,6 +82,14 @@ pub enum MonthlyReportError {
     DraftDeleted,
     DraftAlreadySent,
     UnknownDraft,
+    UnknownRun,
+    NewRunRequired,
+    InvalidRunBinding,
+    StaleCredential,
+    ExpiredToken,
+    PermissionRevoked,
+    BatchApprovalForbidden,
+    PdfMismatch,
 }
 
 impl fmt::Display for MonthlyReportError {
@@ -121,7 +140,7 @@ fn valid_recipient(address: &str) -> bool {
 }
 
 impl MonthlyReportRequest {
-    fn validate(&self, xlsx: &[u8]) -> Result<(ExcelDate, String)> {
+    pub(crate) fn validate(&self, xlsx: &[u8]) -> Result<(ExcelDate, String)> {
         let mut seen = BTreeSet::new();
         if !(1..=MAX_RECIPIENTS).contains(&self.recipients.len())
             || self
@@ -191,7 +210,7 @@ impl MonthlyReportRequest {
         Ok((date, hash.finish()))
     }
 
-    fn build(&self, xlsx: &[u8], date: ExcelDate, key: String) -> Result<MonthlyReportDraft> {
+    pub(crate) fn admit(xlsx: &[u8], date: ExcelDate) -> Result<Workbook> {
         let limits = Limits {
             max_package_bytes: MAX_XLSX_BYTES,
             max_entries: 128,
@@ -202,6 +221,10 @@ impl MonthlyReportRequest {
         };
         let mut book = Workbook::from_bytes_with_limits(xlsx, &limits)?;
         refresh(&mut book, date)?;
+        Ok(book)
+    }
+
+    pub(crate) fn export(&self, book: &Workbook) -> Result<ReportPdf> {
         let mut print = self.print.clone();
         print.max_pages = print.max_pages.min(MAX_PAGES);
         print.max_printed_cells = print.max_printed_cells.min(MAX_CELLS);
@@ -211,7 +234,7 @@ impl MonthlyReportRequest {
             .as_deref()
             .and_then(|name| book.sheet_index(name))
             .ok_or(Error::InvalidSettings)?;
-        let staged = print_copy(&book, sheet, &print)?;
+        let staged = print_copy(book, sheet, &print)?;
         let mut totals = BTreeMap::new();
         for (&addr, &expected) in &self.expected_totals {
             let Some(CellValue::Number(actual)) = staged.cell(sheet, addr).map(|c| &c.value) else {
@@ -244,15 +267,7 @@ impl MonthlyReportRequest {
         if !d.overflows.is_empty() {
             return Err(Error::ClippedOutput);
         }
-        Ok(MonthlyReportDraft {
-            idempotency_key: key,
-            source: self.source.clone(),
-            as_of: self.as_of.clone(),
-            message: DraftMessage {
-                recipients: self.recipients.clone(),
-                subject: format!("Monthly report {}", &self.as_of[..7]),
-                body: format!("Attached is the monthly report as of {}.", self.as_of),
-            },
+        Ok(ReportPdf {
             totals,
             pages: d.page_count,
             refreshed_pivots: book
@@ -265,10 +280,29 @@ impl MonthlyReportRequest {
                 .iter()
                 .map(|c| c.definition().name.clone())
                 .collect(),
-            pdf_sha256: sha256_hex(&pdf.bytes),
+            sha256: sha256_hex(&pdf.bytes),
+            bytes: pdf.bytes,
+        })
+    }
+
+    pub(crate) fn attach(&self, key: String, pdf: ReportPdf) -> MonthlyReportDraft {
+        MonthlyReportDraft {
+            idempotency_key: key,
+            source: self.source.clone(),
+            as_of: self.as_of.clone(),
+            message: DraftMessage {
+                recipients: self.recipients.clone(),
+                subject: format!("Monthly report {}", &self.as_of[..7]),
+                body: format!("Attached is the monthly report as of {}.", self.as_of),
+            },
+            totals: pdf.totals,
+            pages: pdf.pages,
+            refreshed_pivots: pdf.refreshed_pivots,
+            refreshed_charts: pdf.refreshed_charts,
+            pdf_sha256: pdf.sha256,
             pdf_bytes: pdf.bytes,
             send_allowed: false,
-        })
+        }
     }
 }
 
@@ -376,7 +410,8 @@ fn print_copy(book: &Workbook, sheet: usize, print: &PrintSettings) -> Result<Wo
     Ok(copy)
 }
 
-enum Stored {
+pub(crate) enum Stored {
+    Pending(Pending),
     Personal {
         draft: Box<MonthlyReportDraft>,
         modified: bool,
@@ -385,10 +420,22 @@ enum Stored {
     Sent,
 }
 
+impl Stored {
+    pub(crate) fn confirmed(&self) -> Result<&MonthlyReportDraft> {
+        match self {
+            Self::Personal { modified: true, .. } => Err(Error::DraftModified),
+            Self::Personal { draft, .. } => Ok(draft),
+            Self::Deleted => Err(Error::DraftDeleted),
+            Self::Sent => Err(Error::DraftAlreadySent),
+            Self::Pending(_) => Err(Error::UnknownDraft),
+        }
+    }
+}
+
 /// Keep one store per personal mailbox, including its terminal tombstones.
 #[derive(Default)]
 pub struct MonthlyReportStore {
-    records: BTreeMap<String, Stored>,
+    pub(crate) records: BTreeMap<String, Stored>,
 }
 
 impl MonthlyReportStore {
@@ -402,19 +449,15 @@ impl MonthlyReportStore {
         let record = match self.records.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let draft = request.build(xlsx, date, entry.key().clone())?;
+                let book = MonthlyReportRequest::admit(xlsx, date)?;
+                let draft = request.attach(entry.key().clone(), request.export(&book)?);
                 entry.insert(Stored::Personal {
                     draft: Box::new(draft),
                     modified: false,
                 })
             }
         };
-        match record {
-            Stored::Personal { modified: true, .. } => Err(Error::DraftModified),
-            Stored::Personal { draft, .. } => Ok(draft),
-            Stored::Deleted => Err(Error::DraftDeleted),
-            Stored::Sent => Err(Error::DraftAlreadySent),
-        }
+        record.confirmed()
     }
 
     pub fn draft_count(&self) -> usize {
@@ -457,8 +500,8 @@ impl MonthlyReportStore {
         match self.records.get_mut(key) {
             Some(Stored::Sent) => Err(Error::DraftAlreadySent),
             Some(Stored::Deleted) => Err(Error::DraftDeleted),
-            Some(record) => Ok(record),
-            None => Err(Error::UnknownDraft),
+            Some(record @ Stored::Personal { .. }) => Ok(record),
+            Some(Stored::Pending(_)) | None => Err(Error::UnknownDraft),
         }
     }
 }

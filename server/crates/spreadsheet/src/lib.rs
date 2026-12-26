@@ -115,6 +115,7 @@ mod grid;
 mod limits;
 mod model;
 pub mod monthly_report;
+pub mod monthly_report_recovery;
 mod names;
 pub mod pivot;
 pub mod power_query;
