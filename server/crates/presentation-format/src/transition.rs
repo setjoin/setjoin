@@ -18,7 +18,7 @@ use crate::ooxml::{
     element_children, element_label, has_non_whitespace_text, is_el, parse_xml, splice,
     xml_escape_attr, xml_valid_text, MC_NS, P14_NS, P15_NS, PM_NS, R_NS,
 };
-use crate::spatial::{SpatialTransition, TransitionCapability};
+use crate::spatial::{PaperPreset, SpatialTransition, TransitionCapability};
 
 /// Upper bound on explicit transition duration (`p14:dur`, milliseconds).
 pub const MAX_TRANSITION_DURATION_MS: u32 = 600_000;
@@ -366,9 +366,15 @@ pub enum TransitionEffect {
     RandomBar {
         orient: TransitionOrientation,
     },
+    Wedge,
+    Newsflash,
+    Texture(crate::TextureEffect),
     Circle,
     Diamond,
     Plus,
+    WheelReverse {
+        spokes: u8,
+    },
     Wheel {
         spokes: u8,
     },
@@ -398,9 +404,13 @@ impl TransitionEffect {
             Self::Comb { .. } => "comb",
             Self::Strips { .. } => "strips",
             Self::RandomBar { .. } => "randomBar",
+            Self::Wedge => "wedge",
+            Self::Newsflash => "newsflash",
+            Self::Texture(texture) => texture.label(),
             Self::Circle => "circle",
             Self::Diamond => "diamond",
             Self::Plus => "plus",
+            Self::WheelReverse { .. } => "wheelReverse",
             Self::Wheel { .. } => "wheel",
             Self::Spatial(effect) => effect.label(),
             Self::Unknown { .. } => "unknown",
@@ -422,16 +432,20 @@ impl TransitionEffect {
         }
     }
 
-    fn extension(&self) -> Option<(&'static str, &'static str)> {
-        match self {
-            Self::Spatial(SpatialTransition::Preset { .. }) => Some(("p15", P15_NS)),
-            Self::Reveal { .. } | Self::Spatial(_) => Some(("p14", P14_NS)),
-            _ => None,
-        }
-    }
-
     fn fallback_through_black(&self) -> bool {
         matches!(self, Self::Reveal { thru_blk: true, .. })
+    }
+
+    pub(crate) const fn extension_ns(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Texture(texture) if texture.is_preset() => Some(("p15", P15_NS)),
+            Self::Spatial(SpatialTransition::Preset { .. }) => Some(("p15", P15_NS)),
+            Self::Reveal { .. }
+            | Self::Texture(_)
+            | Self::WheelReverse { .. }
+            | Self::Spatial(_) => Some(("p14", P14_NS)),
+            _ => None,
+        }
     }
 }
 
@@ -817,7 +831,9 @@ impl SlideTransition {
                 return Err(TransitionError::InvalidAdvanceAfterMs(delay));
             }
         }
-        if let TransitionEffect::Wheel { spokes } = self.effect {
+        if let TransitionEffect::Wheel { spokes } | TransitionEffect::WheelReverse { spokes } =
+            self.effect
+        {
             if !(1..=8).contains(&spokes) {
                 return Err(TransitionError::InvalidWheelSpokes(spokes));
             }
@@ -847,10 +863,10 @@ impl SlideTransition {
     /// output as [`Self::to_xml`].
     pub fn to_alternate_content_xml(&self) -> Result<String, TransitionError> {
         self.validate()?;
-        let Some((prefix, uri)) = self.effect.extension() else {
+        let Some((prefix, uri)) = self.effect.extension_ns() else {
             return self.to_xml_with_namespaces(false, false, false);
         };
-        let choice_xml = self.to_xml_with_namespaces(prefix == "p14", prefix == "p15", false)?;
+        let choice_xml = self.to_xml_with_namespaces(uri == P14_NS, uri == P15_NS, false)?;
         let fallback = SlideTransition {
             effect: TransitionEffect::Fade {
                 thru_blk: self.effect.fallback_through_black(),
@@ -884,16 +900,16 @@ impl SlideTransition {
             return Ok(raw_xml.clone());
         }
 
-        let extension = self.effect.extension();
-        let needs_p14 = self.duration_ms.is_some() || matches!(extension, Some(("p14", _)));
+        let extension = self.effect.extension_ns().map(|(_, uri)| uri);
+        let needs_p14 = self.duration_ms.is_some() || extension == Some(P14_NS);
         let needs_r = matches!(self.sound, SoundAction::StartSound { .. });
 
         let mut attrs = String::new();
-        if matches!(extension, Some(("p15", _))) && !slide_declares_p15 {
-            attrs.push_str(&format!(" xmlns:p15=\"{P15_NS}\""));
-        }
         if needs_p14 && !slide_declares_p14 {
             attrs.push_str(&format!(" xmlns:p14=\"{P14_NS}\""));
+        }
+        if extension == Some(P15_NS) && !slide_declares_p15 {
+            attrs.push_str(&format!(" xmlns:p15=\"{P15_NS}\""));
         }
         if let Some(speed) = self.speed {
             attrs.push_str(&format!(" spd=\"{}\"", speed.as_str()));
@@ -969,9 +985,15 @@ impl SlideTransition {
             TransitionEffect::RandomBar { orient } => {
                 children.push_str(&format!("<p:randomBar dir=\"{}\"/>", orient.as_str()));
             }
+            TransitionEffect::Wedge => children.push_str("<p:wedge/>"),
+            TransitionEffect::Newsflash => children.push_str("<p:newsflash/>"),
+            TransitionEffect::Texture(texture) => texture.append_xml(&mut children),
             TransitionEffect::Circle => children.push_str("<p:circle/>"),
             TransitionEffect::Diamond => children.push_str("<p:diamond/>"),
             TransitionEffect::Plus => children.push_str("<p:plus/>"),
+            TransitionEffect::WheelReverse { spokes } => {
+                children.push_str(&format!("<p14:wheelReverse spokes=\"{spokes}\"/>"));
+            }
             TransitionEffect::Wheel { spokes } => {
                 children.push_str(&format!("<p:wheel spokes=\"{spokes}\"/>"));
             }
@@ -1069,6 +1091,10 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
     if !element_children(node).is_empty() || has_non_whitespace_text(node) {
         return None;
     }
+    // Effect parameters are short tokens. Preserve oversized input as unknown.
+    if node.attributes().len() > 3 || node.attributes().any(|a| a.value().len() > 32) {
+        return None;
+    }
     let ns = node.tag_name().namespace()?;
     let local = node.tag_name().name();
     match (ns, local) {
@@ -1161,35 +1187,21 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             Some(TransitionEffect::Reveal { dir, thru_blk })
         }
         (PM_NS, "dissolve") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Dissolve),
-        (PM_NS, "blinds") => {
+        (PM_NS, "blinds" | "checker" | "comb" | "randomBar") => {
             if !is_only_known_attrs(node, &[("dir", None)]) {
                 return None;
             }
+            // Accept the author-facing spelling while emitting canonical horz.
             let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
+                None | Some("horiz") => TransitionOrientation::Horizontal,
                 Some(raw) => TransitionOrientation::parse(raw)?,
             };
-            Some(TransitionEffect::Blinds { orient })
-        }
-        (PM_NS, "checker") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::Checker { orient })
-        }
-        (PM_NS, "comb") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::Comb { orient })
+            Some(match local {
+                "blinds" => TransitionEffect::Blinds { orient },
+                "checker" => TransitionEffect::Checker { orient },
+                "comb" => TransitionEffect::Comb { orient },
+                _ => TransitionEffect::RandomBar { orient },
+            })
         }
         (PM_NS, "strips") => {
             if !is_only_known_attrs(node, &[("dir", None)]) {
@@ -1202,20 +1214,14 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
             };
             Some(TransitionEffect::Strips { dir })
         }
-        (PM_NS, "randomBar") => {
-            if !is_only_known_attrs(node, &[("dir", None)]) {
-                return None;
-            }
-            let orient = match node.attribute("dir") {
-                None => TransitionOrientation::Horizontal,
-                Some(raw) => TransitionOrientation::parse(raw)?,
-            };
-            Some(TransitionEffect::RandomBar { orient })
+        (PM_NS, "wedge") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Wedge),
+        (PM_NS, "newsflash") => {
+            is_only_known_attrs(node, &[]).then_some(TransitionEffect::Newsflash)
         }
         (PM_NS, "circle") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Circle),
         (PM_NS, "diamond") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Diamond),
         (PM_NS, "plus") => is_only_known_attrs(node, &[]).then_some(TransitionEffect::Plus),
-        (PM_NS, "wheel") => {
+        (PM_NS, "wheel") | (P14_NS, "wheelReverse") => {
             if !is_only_known_attrs(node, &[("spokes", None)]) {
                 return None;
             }
@@ -1229,11 +1235,41 @@ fn parse_effect(node: Node<'_, '_>) -> Option<TransitionEffect> {
                     parsed
                 }
             };
-            Some(TransitionEffect::Wheel { spokes })
+            Some(if ns == P14_NS {
+                TransitionEffect::WheelReverse { spokes }
+            } else {
+                TransitionEffect::Wheel { spokes }
+            })
         }
-        (P14_NS | P15_NS, _) => SpatialTransition::parse(node).map(TransitionEffect::Spatial),
+        (P14_NS, _) => crate::TextureEffect::parse_p14(node)
+            .map(TransitionEffect::Texture)
+            .or_else(|| SpatialTransition::parse(node).map(TransitionEffect::Spatial)),
+        (P15_NS, "prstTrans") => parse_preset(node),
         _ => None,
     }
+}
+
+fn parse_preset(node: Node<'_, '_>) -> Option<TransitionEffect> {
+    let spatial = SpatialTransition::parse(node)?;
+    // Three names are shared. D07 emits no axes and accepts legacy false
+    // spellings. D08 always writes both numeric axes, even at the default.
+    if let SpatialTransition::Preset {
+        preset,
+        inv_x: false,
+        inv_y: false,
+    } = spatial
+    {
+        if (node.attribute("invX"), node.attribute("invY")) != (Some("0"), Some("0")) {
+            let texture = match preset {
+                PaperPreset::Fracture => crate::TextureEffect::Fracture,
+                PaperPreset::Crush => crate::TextureEffect::Crush,
+                PaperPreset::Curtains => crate::TextureEffect::Curtains,
+                _ => return Some(TransitionEffect::Spatial(spatial)),
+            };
+            return Some(TransitionEffect::Texture(texture));
+        }
+    }
+    Some(TransitionEffect::Spatial(spatial))
 }
 
 fn parse_sound_action(node: Node<'_, '_>) -> Option<SoundAction> {
@@ -1516,7 +1552,7 @@ fn try_parse_canonical_alternate_content(
     let fallback_trans = element_children(fallback).first().copied()?;
 
     let parsed_choice = parse_transition_element(choice_trans, xml, part).ok()?;
-    let (prefix, uri) = parsed_choice.effect.extension()?;
+    let (prefix, uri) = parsed_choice.effect.extension_ns()?;
     if choice.attribute("Requires") != Some(prefix)
         || choice.lookup_namespace_uri(Some(prefix)) != Some(uri)
     {
@@ -1545,9 +1581,12 @@ fn try_parse_canonical_alternate_content(
 /// Only admitted when every `mc:Choice` / `mc:Fallback` branch contains solely
 /// a single `<p:transition>` element (no smuggled `p:timing`, `p:pic`, etc.).
 ///
-/// Recognize the canonical extension choice and matching compatibility fade
-/// emitted by [`SlideTransition::to_alternate_content_xml`].
-/// All other `<mc:AlternateContent>`
+/// When the block is a canonical `p14` or `p15` choice wrapper around
+/// a supported extension paired with a matching `<p:fade/>` fallback (matching
+/// `thruBlk`, speed, advance settings and sound, as emitted by
+/// [`SlideTransition::to_alternate_content_xml`]), parses it into the
+/// structured [`TransitionEffect`] so direction and effect
+/// parameters remain editable and playable. All other `<mc:AlternateContent>`
 /// blocks (including mismatched fallbacks or unknown effects) are preserved
 /// **verbatim** as [`TransitionEffect::Unknown`].
 pub(crate) fn parse_alternate_content_transition(
@@ -1701,10 +1740,9 @@ pub(crate) fn splice_slide_transition(
     }
 
     let existing = find_transition_node(root);
-    let serialize = || {
-        if matches!(transition.effect, TransitionEffect::Spatial(_))
-            || (transition.effect.extension().is_some()
-                && existing.is_some_and(|node| is_el(node, MC_NS, "AlternateContent")))
+    let slide_markup = |wrapped| {
+        if transition.effect.extension_ns().is_some()
+            && (wrapped || !matches!(transition.effect, TransitionEffect::Reveal { .. }))
         {
             transition.to_alternate_content_xml()
         } else {
@@ -1754,7 +1792,7 @@ pub(crate) fn splice_slide_transition(
                 }
             }
         }
-        let markup = serialize()?;
+        let markup = slide_markup(is_el(node, MC_NS, "AlternateContent"))?;
         if existing_raw == markup {
             return Ok(xml.to_owned());
         }
@@ -1763,7 +1801,7 @@ pub(crate) fn splice_slide_transition(
         });
     }
 
-    let markup = serialize()?;
+    let markup = slide_markup(false)?;
     let root_slice = xml
         .get(root.range())
         .ok_or_else(|| TransitionError::InvalidUnknownXml("p:sld range vanished".to_owned()))?;

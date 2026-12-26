@@ -91,17 +91,36 @@ the actual responses separately. Preserve the original failed results.
 
 ## CI posture & graduation criteria
 
-Webmail browser CI uses a two-tier posture:
+The [administrator decision](https://github.com/setjoin/setjoin/issues/707#issuecomment-8082802261)
+approves the `browser-complete` check alongside `aggregate`. The
+[runner guide](../../.github/CI-RUNNERS.md#browser-complete) explains how to
+verify the required contexts on GitHub.
 
-1. **PR static gate (`.github/workflows/webmail.yml`):** runs on `pull_request` and `push` to `main` on `ubuntu-24.04`. Enforces `svelte-check`, ESLint, Stylelint, Vitest coverage thresholds + changed-code coverage, static SPA server unit tests, `test:e2e:csp` (meta CSP on static build), `test:e2e:pr` (mocked/static PR browser gate), and `test:e2e:selftest`, without provisioning PostgreSQL, SeaweedFS, Rust services, or LiveKit.
-2. **Full-stack nightly & manual gate (`.github/workflows/browser-complete.yml`):** runs `scripts/dev/e2e-browser-complete.sh` on `schedule` (`0 4 * * *`) and `workflow_dispatch` on GitHub-hosted `ubuntu-24.04` runners (`timeout-minutes: 90`, `persist-credentials: false`, no `pull_request` or `merge_group` triggers). Provisions disposable PostgreSQL 17 (bootstrapped via `scripts/ci/e2e-test-db-guard.sh --bootstrap`), pinned SeaweedFS (`weed`), prebuilt `setjoind`/`setjoin-mailctl` binaries (`E2E_SKIP_RUST_BUILD=1`), and pinned `livekit/livekit-server:v1.13.5`, emits per-phase runtime and retry-flake telemetry to `$GITHUB_STEP_SUMMARY` via `webmail/e2e/scripts/summarize-browser-complete.mjs`, and retains reports, traces, and failure screenshots for 14 days.
+- On every PR, [PR pre-check](../../.github/workflows/pr-precheck.yml) runs
+  `npm run test:e2e:tools` in `webmail/` under the name `browser-complete`.
+  These synthetic cases test the evidence tools and earn no browser credit.
+  [Webmail](../../.github/workflows/webmail.yml) separately checks matching
+  changes with svelte-check, ESLint, Stylelint, Vitest coverage, the static
+  SPA server, CSP, mocked browser journeys and fixture self-tests.
+- On `merge_group` with `checks_requested`, [Browser Complete E2E](../../.github/workflows/browser-complete.yml)
+  reports `browser-complete` for the queue SHA. It runs all six phases, including
+  on documentation changes. Scheduled runs at 04:00 UTC and manual dispatches
+  run the same matrix under their original full-stack name. Run IDs separate
+  those invocations from one another and from queue work.
+- Each full run uses GitHub-hosted Ubuntu 24.04 with a 90-minute job timeout,
+  a disposable PostgreSQL 17 database checked by `e2e-test-db-guard.sh`,
+  pinned SeaweedFS, prebuilt Rust services and LiveKit. The matrix checks
+  the source inventory. The hosted summary uses `--gate` to fail on incomplete
+  or inconsistent evidence, including missing timing or a missing verdict.
+  The summary and 14-day artifact upload also run after failures. Local
+  `--require-verdict` remains a diagnostic report.
 
-Promoting `browser-complete.yml` into the merge queue (`#707`) requires all four explicit graduation criteria:
+The administrator reviewed the following graduation criteria in [#707](https://github.com/setjoin/setjoin/issues/707).
 
 1. Seven consecutive qualifying nights on `main` or [three consecutive full dispatches on one revision](#same-revision-candidate-review), all on their first attempt.
-2. Zero retry-flakes across all 6 phases (enforced by `check-complete-browser-evidence.mjs`);
-3. Total wall-clock runtime within the GitHub-hosted runner budget (`<= 35` minutes);
-4. Explicit human repository-administrator approval and GitHub ruleset update (`#707`).
+2. Zero retry-flakes across all six phases, checked by `check-complete-browser-evidence.mjs`.
+3. At most 35 minutes per completed qualifying workflow.
+4. Explicit human administrator approval followed by a verified ruleset update.
 
 The step summary runs before artifact upload. Its total covers the browser
 matrix. A recorded matrix time over 35 minutes already exceeds the workflow

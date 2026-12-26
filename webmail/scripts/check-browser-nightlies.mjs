@@ -3,18 +3,11 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { PHASES, flattenPlaywrightReport } from '../e2e/scripts/playwright-report.mjs';
+import { inspectBrowserMatrix, instant } from '../e2e/scripts/browser-matrix.mjs';
 import { TARGET_RUNTIME_MS } from '../e2e/scripts/summarize-browser-complete.mjs';
 
 const NIGHTS = 7;
 const DAY = 86_400_000;
-
-function instant(value) {
-	const ms = Date.parse(value);
-	if (!Number.isFinite(ms)) return NaN;
-	const utc = new Date(ms).toISOString();
-	return value === utc || value === utc.replace('.000Z', 'Z') ? ms : NaN;
-}
 
 function readReport(directory, files, name) {
 	const file = path.join(directory, name + '.json');
@@ -32,32 +25,6 @@ function repeated(values) {
 		seen.add(value);
 	}
 	return duplicates;
-}
-
-function phaseCounts(report, expected, phase, start, elapsed) {
-	const tests = flattenPlaywrightReport(report, { requireInitialAttempt: true });
-	const stats = report.stats;
-	// Keep fractional durations relative to the workflow start to avoid rounding
-	// them when adding them to a large Unix timestamp.
-	const began = instant(stats?.startTime) - start;
-	if (!Array.isArray(report.errors) || report.errors.length || !expected ||
-		!(began >= 0 && Number.isFinite(stats.duration) && stats.duration > 0 && began + stats.duration < elapsed + 1000) ||
-		stats.flaky !== 0 || stats.unexpected !== 0) return null;
-	const seen = new Set();
-	let passed = 0;
-	for (const test of tests) {
-		if (![test.project, test.file, test.title].every((field) => typeof field === 'string' && field.trim()) ||
-			![test.line, test.column].every((field) => Number.isSafeInteger(field) && field > 0)) return null;
-		const key = JSON.stringify([test.project, test.file, test.line, test.column, test.title]);
-		if (seen.has(key) || test.retryFlake || test.status === 'failed') return null;
-		seen.add(key);
-		if (test.status === 'passed') passed++;
-	}
-	const skipped = tests.length - passed;
-	if (passed === 0 || (phase !== 'main' && skipped !== 0) ||
-		tests.length !== expected.expected || passed !== expected.passed || skipped !== expected.skipped ||
-		stats.expected !== passed || stats.skipped !== skipped) return null;
-	return { passed, skipped, began, duration: stats.duration };
 }
 
 function inspect(root, date, runs, duplicates) {
@@ -86,35 +53,9 @@ function inspect(root, date, runs, duplicates) {
 		const directory = path.join(root, String(run.id));
 		if (!fs.lstatSync(directory).isDirectory()) throw new Error('invalid run directory');
 		const read = (name) => readReport(directory, run.files, name);
-		const verdict = read('verdict');
-		if (verdict.status !== 'pass' || verdict.manifest !== 'webmail/e2e/browser-complete-coverage.json') {
-			return { ...night, reason: 'invalid-artifact' };
-		}
-		const matrixSeconds = read('timing').wallClockSeconds;
-		if (!Number.isSafeInteger(matrixSeconds) || matrixSeconds <= 0 || matrixSeconds > night.workflowSeconds) {
-			return { ...night, reason: 'invalid-timing' };
-		}
-		const phases = {};
-		let first = Infinity;
-		let last = -Infinity;
-		let activeMs = 0;
-		for (const phase of PHASES) {
-			const counts = phaseCounts(read(phase), verdict.phases[phase], phase, start, elapsed);
-			if (!counts) return { ...night, reason: 'invalid-phase:' + phase };
-			// The six invocations run serially. Start times have millisecond
-			// precision, so only a fractional millisecond can appear to overlap.
-			if (counts.began + 1 <= last) return { ...night, reason: 'invalid-timing' };
-			first = Math.min(first, counts.began);
-			last = Math.max(last, counts.began + counts.duration);
-			activeMs += counts.duration;
-			phases[phase] = { passed: counts.passed, skipped: counts.skipped };
-		}
-		// The runner subtracts whole-second timestamps. Both the observed span
-		// and the sum of all six durations must fit that single rounding margin.
-		if (Math.max(last - first, activeMs) >= (matrixSeconds + 1) * 1000) {
-			return { ...night, reason: 'invalid-timing' };
-		}
-		return { ...night, artifactId: run.artifact_id, zipSha256: run.zip_sha256, matrixSeconds, phases };
+		const matrix = inspectBrowserMatrix(read, { start, elapsed });
+		if (matrix.reason) return { ...night, reason: matrix.reason };
+		return { ...night, artifactId: run.artifact_id, zipSha256: run.zip_sha256, ...matrix };
 	} catch {
 		return { ...night, reason: 'invalid-artifact' };
 	}

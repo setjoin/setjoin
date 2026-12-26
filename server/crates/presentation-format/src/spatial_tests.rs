@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::ooxml::{parse_xml, MC_NS, P14_NS, P159_NS, P15_NS, PM_NS};
 use crate::tests::{editable, entries_of, fixture::Fixture, stable, standard_deck};
 use crate::transition::{parse_alternate_content_transition, parse_transition_element};
+use crate::SpatialSlideSurface as SlideSurface;
 use crate::*;
 
 const FULL: TransitionCapabilities = TransitionCapabilities {

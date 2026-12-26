@@ -61,6 +61,26 @@ proptest! {
     #[test]
     fn open_never_panics_on_arbitrary_bytes(raw in proptest::collection::vec(any::<u8>(), 0..1024)) {
         let _ = Document::open(&raw);
+        let _ = crate::flow::FlowDocument::open(&raw);
+    }
+
+    #[test]
+    fn mixed_row_layout_and_reopen_agree(
+        height in 0..60_000i32,
+        span in 0..5usize,
+        text in "[a-zA-Z0-9\\n\\t]{1,50}",
+        count in 1..10usize,
+    ) {
+        let row = format!(r#"<w:tr><w:trPr><w:cantSplit/><w:trHeight w:val="{height}"/></w:trPr><w:tc><w:tcPr><w:gridSpan w:val="{span}"/></w:tcPr><w:p/></w:tc></w:tr>"#);
+        let xml = format!(r#"<w:document xmlns:w="{WML}"><w:body><w:tbl><w:tblGrid><w:gridCol w:w="1"/><w:gridCol w:w="1"/></w:tblGrid>{}</w:tbl></w:body></w:document>"#,row.repeat(count));
+        let parsed = crate::flow::FlowDocument::from_xml(&xml);
+        prop_assert_eq!(parsed.is_ok(),span==2);
+        if let Ok(mut doc)=parsed {
+            doc.set_cell_text(0,0,0,&text).expect("valid cell text");
+            let copy=crate::flow::FlowDocument::from_xml(doc.xml()).expect("reopen");
+            let layout=|d:&crate::flow::FlowDocument| d.layout(&Section::a4(), &FontMetricsTable::synthetic(), &LayoutConfig::default()).expect("bounded layout");
+            prop_assert_eq!(layout(&doc),layout(&copy));
+        }
     }
 
     #[test]
