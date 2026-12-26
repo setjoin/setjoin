@@ -848,7 +848,7 @@ pub const CREATE_BRANCH: SqlContract = SqlContract {
 pub const LIST_VERSIONS: SqlContract = SqlContract {
     id: "drive.list_versions",
     domain: "drive",
-    sql: r#"SELECT coalesce(jsonb_agg(item ORDER BY id DESC),'[]'::jsonb)::text FROM(SELECT v.id,jsonb_build_object('id',v.id,'parentVersionId',v.parent_version_id,'conflictOf',v.conflict_of,'sha256',v.content_sha256,'size',v.size_bytes,'contentType',v.content_type,'author',v.author_user_id,'deviceLabel',v.device_label,'note',v.note,'previewStatus',v.preview_status,'createdAt',to_char(v.created_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS"Z"'),'branchId',NULL,'labels','[]'::jsonb) item FROM drive_file_versions v WHERE v.file_node_id=$2 AND drive_runtime_has_node_capability($1,v.file_node_id,'read_metadata')) t"#,
+    sql: "SELECT drive_file_versions_list($1, $2)::text",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,

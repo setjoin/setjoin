@@ -89,7 +89,7 @@ impl VersionRequest<'_> {
                 | "update_alarm",
                 "foreign",
             ) => json_error(),
-            ("list_versions" | "search" | "audit_actions", "foreign") => return None,
+            ("search" | "audit_actions", "foreign") => return None,
             ("list_branches", "foreign") => problem(404, path, "file not found", "", ""),
             ("verify_audit" | "list_alarms", "foreign") => {
                 let mut r = problem(
@@ -106,7 +106,7 @@ impl VersionRequest<'_> {
                 r.1["type"] = json!("https://setjoin.com/errors/forbidden");
                 r
             }
-            ("content", "foreign") => problem(404, "", "version not found", "", ""),
+            ("content" | "list_versions", "foreign") => missing(),
             ("office_choices" | "office_revoke", "foreign") => office_missing(),
             ("consume_export", "foreign" | "invalid") => grant_error(),
             (
