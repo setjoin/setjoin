@@ -52,7 +52,7 @@ describe('XLSX formula security report', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent('Findings · 6');
 		expect(screen.getByText('Indices start at 0.')).toBeVisible();
 		const items = findings();
-		expect(items.map(item => item.querySelector('.badge')?.textContent?.trim())).toEqual([
+		expect(items.map(item => item.getElementsByClassName('badge')[0]?.textContent?.trim())).toEqual([
 			'Web service', 'RTD', 'DDE', 'External reference', 'Network path', 'CSV formula injection'
 		]);
 		expect(items[0]).toHaveTextContent('WEBSERVICE(…)');
@@ -186,6 +186,11 @@ describe('XLSX formula security report', () => {
 		const color = mediaStyle('(forced-colors: active)', '.hint')?.color;
 		expect(color).not.toMatch(/^graytext$/i);
 		expect(color).toMatch(/^canvastext$/i);
+	});
+
+	it('applies the forced-color disclosure border only to the details container', () => {
+		expect(mediaStyle('(forced-colors: active)', 'details')?.borderColor).toMatch(/^buttonborder$/i);
+		expect(mediaStyle('(forced-colors: active)', 'summary')?.borderColor).toBeFalsy();
 	});
 
 	it('keeps touch geometry and system focus outlines independent of theme shadows', () => {

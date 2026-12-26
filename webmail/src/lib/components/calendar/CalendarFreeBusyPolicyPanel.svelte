@@ -96,7 +96,7 @@
 		de: {
 			title: 'Freigabe von Frei/Gebucht-Zeiten',
 			unavailable: 'Die Freigaberichtlinie für Ihren Kalender ist nicht verfügbar.',
-			limit: 'Sie können für die zugelassenen Domänen höchstens eingeschränkte Details freigeben. Subdomänen benötigen einen eigenen Eintrag.',
+			limit: 'Sie können für die zugelassenen Domains höchstens eingeschränkte Details freigeben. Subdomains benötigen jeweils einen eigenen Eintrag.',
 			current: 'Aktuell',
 			BusyOnly: 'Nur Belegtzeiten',
 			busy: 'Andere sehen nur, wann Sie beschäftigt sind.',
@@ -106,10 +106,10 @@
 			full: 'Stellvertretungen mit Vollzugriff sehen auch Teilnehmende und Notizen.',
 			Private: 'Private Termine',
 			private: 'Externe sehen nur Belegtzeiten. Stellvertretungen benötigen Vollzugriff und eine Leseberechtigung für private Termine.',
-			allowed: 'Zugelassene Domänen',
-			blocked: 'Gesperrte Domänen',
-			noneAllowed: 'Keine Domänen zugelassen. Die externe Freigabe ist deaktiviert.',
-			noneBlocked: 'Keine Domänen ausdrücklich gesperrt.',
+			allowed: 'Zugelassene Domains',
+			blocked: 'Gesperrte Domains',
+			noneAllowed: 'Keine Domains zugelassen. Die externe Freigabe ist deaktiviert.',
+			noneBlocked: 'Keine Domains ausdrücklich gesperrt.',
 			edit: 'Freigaberichtlinie bearbeiten',
 			retry: 'Erneut versuchen',
 			failed: 'Die Anfrage ist fehlgeschlagen. Bitte versuchen Sie es erneut.'
@@ -223,6 +223,7 @@
 	}
 	dl, dd, p, h3, ul { margin: 0; }
 	p, dd { color: var(--text-secondary); }
+	[role="alert"] { color: var(--danger-fg); }
 	h3, dt {
 		font-size: var(--text-sm);
 		font-weight: var(--weight-semibold);
@@ -276,6 +277,11 @@
 	}
 
 	@media (forced-colors: none) {
+		.body :global(button[aria-disabled='true'][aria-busy='true']) {
+			color: var(--text-secondary);
+			background: var(--surface-disabled);
+			border-color: var(--border-disabled);
+		}
 		section:focus-visible, .body :global(button:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
@@ -285,7 +291,7 @@
 	@media (forced-colors: active) {
 		dl, li, .body :global(button) { border-color: ButtonBorder; box-shadow: none; }
 		.current { border-color: Highlight; }
-		dt span, p, dd, li { color: CanvasText; }
+		dt span, p, dd, li, [role="alert"] { color: CanvasText; }
 		.body :global(button[aria-disabled='true']) { color: GrayText; border-color: GrayText; }
 		section:focus-visible, .body :global(button:focus-visible) {
 			outline: 2px solid Highlight;
