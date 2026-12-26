@@ -113,11 +113,16 @@ describe('MTA-STS cache snapshots', () => {
 		button.focus();
 		setLocale('zh');
 		await tick();
+		expect(screen.getByRole('region', { name: 'MTA-STS 策略缓存' })).toHaveAttribute('lang', 'zh');
+		const scroll = screen.getByRole('region', { name: '已缓存的域名' });
+		expect(scroll).toContainElement(screen.getByRole('table'));
+		expect(screen.getByRole('status')).toHaveTextContent('已缓存的域名数 · 1');
 		expect(button).toHaveAccessibleName('刷新状态');
 		expect(screen.getByRole('alert')).toHaveTextContent('请您');
 		expect(screen.getByRole('columnheader', { name: '剩余时间（TTL）' })).toBeVisible();
 		setLocale('de');
 		await tick();
+		expect(scroll).toHaveAccessibleName('Gespeicherte Domänen');
 		expect(button).toHaveAccessibleName('Status aktualisieren');
 		expect(button).toHaveFocus();
 		expect(screen.getByRole('alert')).toHaveTextContent('Prüfen Sie');
@@ -127,6 +132,19 @@ describe('MTA-STS cache snapshots', () => {
 });
 
 describe('Cache refresh', () => {
+	it('outlines the blocked count dot and highlights keyboard focus in forced colors', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		const forced = Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+			rule instanceof CSSMediaRule && rule.conditionText === '(forced-colors: active)');
+		const rules = Array.from(forced?.cssRules ?? []).filter(rule => rule instanceof CSSStyleRule);
+		const style = (selector: string) => rules.find(rule => rule.selectorText.split(', ').includes(selector))?.style;
+		expect(style('.sts-blocked::before')?.border).toBe('1px solid canvastext');
+		for (const selector of ['p:focus', '.sts-scroll:focus-visible', '.sts-cache header :global(button.sj-btn:focus-visible)']) {
+			expect(style(selector)).toMatchObject({ outline: '2px solid Highlight', boxShadow: 'none' });
+		}
+	});
+
 	it('overrides shared Button sizing and focus styles for the refresh action', () => {
 		const sheet = new CSSStyleSheet();
 		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);

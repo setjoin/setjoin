@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import type { Locale } from '$lib/i18n';
+
 	/** Aggregate observations only. The scanner supplies inclusive limits and no document content. */
 	export interface DocxTableSafetyReport {
 		/** Top-level tables have depth one. Both maxima are zero for a document without tables. */
@@ -36,21 +38,22 @@
 			refusedVMerge, refusedGridSpan, tooDeep, tooWide, blocked };
 	}
 
+	const en = {
+		title: 'Word table safety',
+		unavailable: 'Table safety report unavailable. Keep the document read-only.',
+		clear: 'The check found no table issues.', empty: 'No tables found.',
+		blocked: 'Table check failed. Keep the document read-only.',
+		depth: 'Maximum nesting depth', span: 'Maximum column span', limit: 'Limit',
+		grid: 'Grid cells', merged: 'Merged cells',
+		tooDeep: 'Table nesting exceeds the depth limit.',
+		tooWide: 'A cell spans more columns than allowed.',
+		vertical: 'Invalid vertical merges refused (vMerge)',
+		horizontal: 'Invalid column spans refused (gridSpan)',
+		recheck: 'Check tables again', pending: 'Checking tables…',
+		failed: 'Could not check the tables again. Please try again.'
+	};
 	const copy = {
-		en: {
-			title: 'Word table safety',
-			unavailable: 'Table safety report unavailable. Keep the document read-only.',
-			clear: 'The check found no table issues.', empty: 'No tables found.',
-			blocked: 'Table check failed. Keep the document read-only.',
-			depth: 'Maximum nesting depth', span: 'Maximum column span', limit: 'Limit',
-			grid: 'Grid cells', merged: 'Merged cells',
-			tooDeep: 'Table nesting exceeds the depth limit.',
-			tooWide: 'A cell spans more columns than allowed.',
-			vertical: 'Invalid vertical merges refused (vMerge)',
-			horizontal: 'Invalid column spans refused (gridSpan)',
-			recheck: 'Check tables again', pending: 'Checking tables…',
-			failed: 'Could not check the tables again. Please try again.'
-		},
+		en,
 		zh: {
 			title: 'Word 表格安全检查',
 			unavailable: '表格安全报告暂不可用。请您以只读方式查看文档。',
@@ -79,7 +82,7 @@
 			recheck: 'Tabellen erneut prüfen', pending: 'Tabellen werden geprüft…',
 			failed: 'Die erneute Tabellenprüfung ist fehlgeschlagen. Versuchen Sie es erneut.'
 		}
-	};
+	} satisfies Record<Locale, typeof en>;
 </script>
 
 <script lang="ts">
@@ -102,7 +105,7 @@
 		return numbers.format(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 	}
 
-	// A late result can only update the request belonging to its original report.
+	// Each report and callback pair owns its request, including late results.
 	function requestState() {
 		const state = $state<{ phase: 'idle' | 'pending' | 'failed' }>({ phase: 'idle' });
 		return state;
@@ -190,6 +193,7 @@
 	h2, p, ul, dl, dd { margin: 0; }
 	h2 { font-size: var(--text-lg); }
 	p:not(:empty), dl { margin-block-start: var(--space-3); }
+	[role="alert"] { color: var(--danger-fg); }
 	[role="alert"] p, dd { font-weight: var(--weight-semibold); }
 	[role="alert"] p::before {
 		content: "";
@@ -217,6 +221,7 @@
 		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;
+		padding-block: var(--space-1);
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
@@ -230,6 +235,10 @@
 	}
 
 	@media (forced-colors: none) {
+		.docx-table-safety :global(button.sj-btn[aria-disabled="true"]:hover) {
+			background: var(--surface-card);
+			border-color: var(--border-default);
+		}
 		h2:focus-visible, .docx-table-safety :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
@@ -242,8 +251,10 @@
 			box-shadow: none;
 		}
 		dl > div { border-color: CanvasText; }
+		[role="alert"] { color: CanvasText; }
 		[role="alert"] p::before { border: 1px solid CanvasText; }
-		.docx-table-safety :global(button.sj-btn[aria-disabled="true"]) {
+		.docx-table-safety :global(button.sj-btn[aria-disabled="true"]),
+		.docx-table-safety :global(button.sj-btn[aria-disabled="true"]:hover) {
 			color: GrayText;
 			border-color: GrayText;
 			background: ButtonFace;

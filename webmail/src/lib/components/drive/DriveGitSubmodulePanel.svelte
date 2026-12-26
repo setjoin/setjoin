@@ -209,7 +209,7 @@
 	}
 
 	@media (forced-colors: none) {
-		h2:focus, header :global(.sj-btn:focus-visible) {
+		h2:focus-visible, header :global(.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -223,12 +223,13 @@
 		section, p, .submodule-blocked {
 			color: CanvasText;
 		}
+		.submodule-blocked::before { border: 1px solid CanvasText; }
 		header :global(.sj-btn:disabled) {
 			color: GrayText;
 			border-color: GrayText;
 		}
-		h2:focus, header :global(.sj-btn:focus-visible) {
-			outline: var(--space-0-5) solid CanvasText;
+		h2:focus-visible, header :global(.sj-btn:focus-visible) {
+			outline: var(--space-0-5) solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

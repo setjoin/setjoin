@@ -317,6 +317,7 @@
 		max-width: 100%;
 		min-height: var(--control-height);
 		height: auto;
+		padding-block: var(--space-1);
 		white-space: normal;
 	}
 
@@ -335,8 +336,9 @@
 	}
 
 	@media (forced-colors: active) {
-		section, dt, li span, strong, [role='status'] { color: CanvasText; }
-		[role='status']::before { forced-color-adjust: none; background: CanvasText; }
+		section, dt, li span { color: CanvasText; }
+		strong, [role='status'] { color: CanvasText; border: 1px solid ButtonBorder; }
+		[role='status']::before { forced-color-adjust: none; background: CanvasText; border: 1px solid CanvasText; }
 		li, .room-conflict :global(button) { border-color: ButtonBorder; box-shadow: none; }
 		.room-conflict :global(button:disabled) { color: GrayText; border-color: GrayText; }
 		section:focus-visible, .room-conflict :global(button:focus-visible) {

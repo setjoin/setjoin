@@ -16,6 +16,7 @@
 		en: {
 			title: 'MTA-STS policy cache', domain: 'Domain', mode: 'Policy mode', ttl: 'Time left (TTL)',
 			blocked: 'Blocked downgrades', expired: 'Expired', days: 'd', count: 'Cached domains',
+			region: 'Cached domains',
 			warning: 'TLS downgrade attempts were blocked. Review the affected domains below.',
 			unavailable: 'Policy cache unavailable.', empty: 'No cached policies.',
 			refresh: 'Refresh status', pending: 'Refreshing cache status…',
@@ -24,6 +25,7 @@
 		zh: {
 			title: 'MTA-STS 策略缓存', domain: '域名', mode: '策略模式', ttl: '剩余时间（TTL）',
 			blocked: '已阻止的降级次数', expired: '已过期', days: '天', count: '已缓存的域名数',
+			region: '已缓存的域名',
 			warning: '已阻止 TLS 降级尝试。请您查看下方受影响的域名。',
 			unavailable: '策略缓存不可用。', empty: '暂无缓存的策略。',
 			refresh: '刷新状态', pending: '正在刷新缓存状态…', failed: '无法刷新状态。请您重试。'
@@ -31,6 +33,7 @@
 		de: {
 			title: 'MTA-STS-Richtliniencache', domain: 'Domäne', mode: 'Richtlinienmodus', ttl: 'Restlaufzeit (TTL)',
 			blocked: 'Blockierte Downgrades', expired: 'Abgelaufen', days: 'Tg.', count: 'Gespeicherte Domänen',
+			region: 'Gespeicherte Domänen',
 			warning: 'TLS-Downgrade-Versuche wurden blockiert. Prüfen Sie die betroffenen Domänen unten.',
 			unavailable: 'Der Richtliniencache ist nicht verfügbar.', empty: 'Keine Richtlinien im Cache.',
 			refresh: 'Status aktualisieren', pending: 'Der Cache-Status wird aktualisiert…',
@@ -127,7 +130,7 @@
 	}
 </script>
 
-<section class="sts-cache" aria-labelledby="{uid}-title">
+<section class="sts-cache" lang={$locale} aria-labelledby="{uid}-title">
 	<header bind:this={header}>
 		<h2 id="{uid}-title">{text.title}</h2>
 		{#if canRefresh}
@@ -147,7 +150,7 @@
 			<p role="alert">{text.warning}</p>
 		{/if}
 		<!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard scrolling for wide tables) -->
-		<div class="sts-scroll" bind:this={scroller} role="region" aria-label={text.count} tabindex="0">
+		<div class="sts-scroll" bind:this={scroller} role="region" aria-label={text.region} tabindex="0">
 			<table aria-labelledby="{uid}-title">
 				<thead>
 					<tr>
@@ -257,10 +260,11 @@
 			box-shadow: none;
 		}
 		p, thead, .sts-blocked { color: CanvasText; }
+		.sts-blocked::before { border: 1px solid CanvasText; }
 		th, td { border-color: ButtonBorder; }
 		.sts-cache header :global(button.sj-btn:disabled) { color: GrayText; border-color: GrayText; }
 		p:focus, .sts-scroll:focus-visible, .sts-cache header :global(button.sj-btn:focus-visible) {
-			outline: 2px solid CanvasText;
+			outline: 2px solid Highlight;
 			outline-offset: var(--space-0-5);
 			box-shadow: none;
 		}

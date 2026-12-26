@@ -130,16 +130,20 @@ describe('Transport rule DLP reports', () => {
 
 	it('switches formal copy, counts and accessible names in place', async () => {
 		render(Panel, { props: { report, onReviewQuarantine: vi.fn() } });
+		const panel = screen.getByRole('region');
+		expect(panel).toHaveAttribute('lang', 'en');
 		const button = screen.getByRole('button', { name: 'Review quarantine Payroll' });
 		button.focus();
 		setLocale('de');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'de');
 		expect(screen.getByText(/Sie sehen/)).toBeVisible();
 		expect(screen.getByText('1.234')).toBeVisible();
 		expect(screen.getByText('Hoch')).toBeVisible();
 		expect(screen.getByRole('button', { name: 'Quarantäne prüfen Payroll' })).toHaveFocus();
 		setLocale('zh');
 		await tick();
+		expect(panel).toHaveAttribute('lang', 'zh');
 		expect(screen.getByText(/您可以查看/)).toBeVisible();
 		expect(screen.getByText('1,234')).toBeVisible();
 		expect(screen.getByText('隔离')).toBeVisible();
@@ -280,7 +284,11 @@ describe('Quarantine review', () => {
 			background: 'var(--surface-card)', border: '1px solid var(--border-default)',
 			borderRadius: 'var(--radius-md)', padding: 'var(--space-5)'
 		});
-		expect(style(button)).toMatchObject({ height: 'auto', whiteSpace: 'normal' });
+		for (const selector of ['.details header > :global(span)', button]) {
+			expect(style(selector)).toMatchObject({
+				height: 'auto', whiteSpace: 'normal', paddingBlock: 'var(--space-1)', fontSize: 'var(--text-sm)'
+			});
+		}
 		expect(style(button, '(pointer: coarse), (max-width: 767px)')).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
 		});
@@ -297,8 +305,15 @@ describe('Quarantine review', () => {
 			expect(style(selector, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
 			expect(style(selector, forced)?.boxShadow).toBe('none');
 		}
-		const disabled = style('.review :global(button[aria-disabled="true"])', forced);
-		expect(disabled?.color).toMatch(/^GrayText$/i);
-		expect(disabled?.borderColor).toMatch(/^GrayText$/i);
+		const hover = '.review :global(button[aria-disabled="true"]:hover)';
+		expect(style(hover, '(forced-colors: none)')).toMatchObject({
+			background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+		});
+		for (const selector of ['.review :global(button[aria-disabled="true"])', hover]) {
+			const disabled = style(selector, forced);
+			expect(disabled?.background).toMatch(/^ButtonFace$/i);
+			expect(disabled?.color).toMatch(/^GrayText$/i);
+			expect(disabled?.borderColor).toMatch(/^GrayText$/i);
+		}
 	});
 });
