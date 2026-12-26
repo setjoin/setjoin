@@ -162,12 +162,7 @@ fn check_recipients(
     addresses
         .try_reserve(recipients.len())
         .map_err(|_| Denial::AllocationFailed)?;
-    for recipient in recipients {
-        if restricted && recipient.is_guest {
-            return Err(Denial::RecipientsRejected);
-        }
-        addresses.push(recipient.mailbox);
-    }
+    addresses.extend(recipients.iter().map(|recipient| recipient.mailbox));
     let batch = attendee_limit_guard::Invite {
         tenant_id: scope.tenant_id,
         verified_organizer: scope.organizer,
@@ -181,12 +176,29 @@ fn check_recipients(
     // The shared guard only removes duplicates and preserves order/spelling.
     // Require a one-to-one result before returning the original slice.
     if admitted.recipients() != addresses.as_slice()
-        || (restricted && admitted.external_count() != 0)
         || admitted
             .recipients()
             .iter()
             .any(|address| existing.contains(&address.to_ascii_lowercase()))
     {
+        return Err(Denial::RecipientsRejected);
+    }
+    // The shared guard already counts guests on external domains.
+    let mut external = admitted.external_count();
+    for guest in recipients.iter().filter(|recipient| recipient.is_guest) {
+        let (_, domain) = guest
+            .mailbox
+            .split_once('@')
+            .ok_or(Denial::RecipientsRejected)?;
+        if policy
+            .internal_domains
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(domain))
+        {
+            external = external.checked_add(1).ok_or(Denial::RecipientsRejected)?;
+        }
+    }
+    if external > policy.max_external || (external != 0 && (restricted || !external_acknowledged)) {
         return Err(Denial::RecipientsRejected);
     }
     Ok(())
@@ -218,8 +230,12 @@ pub fn evaluate<'a>(
     let sender = actor.participant;
 
     // Validate the whole policy, organizer notification address and sender
-    // even for a proposal. The sender was already invited, so this lookup
-    // acknowledges no new external delivery.
+    // even for a proposal. Allow one existing external sender without
+    // masking an invalid max_external greater than max_total.
+    let sender_policy = Policy {
+        max_external: policy.max_external.max(1),
+        ..*policy
+    };
     let sender_list = [sender.mailbox];
     let invite = attendee_limit_guard::Invite {
         tenant_id: scope.tenant_id,
@@ -227,7 +243,7 @@ pub fn evaluate<'a>(
         attendees: &sender_list,
         external_acknowledged: true,
     };
-    let verified = attendee_limit_guard::admit(&invite, policy).map_err(|error| {
+    let verified = attendee_limit_guard::admit(&invite, &sender_policy).map_err(|error| {
         use attendee_limit_guard::Denial as Reason;
         match error {
             Reason::InvalidPolicy | Reason::InvalidOrganizer => Denial::InvalidPolicy,
@@ -474,6 +490,82 @@ mod tests {
         for action in [forward(&[LOCAL]), Action::ProposeNewTime] {
             assert_eq!(check(&cancelled, action).unwrap_err(), Cancelled);
         }
+    }
+
+    #[test]
+    fn zero_external_limit_applies_to_new_recipients_only() {
+        let policy = Policy {
+            max_external: 0,
+            ..POLICY
+        };
+        let visitor = Some(Actor {
+            participant: participant("VISITOR@outside.test"),
+            ..ACTOR
+        });
+        let internal_forward = || Action::Forward {
+            recipients: &[LOCAL],
+            external_acknowledged: false,
+        };
+        assert!(evaluate(&MEETING, &policy, visitor, SCOPE, Action::ProposeNewTime).is_ok());
+        assert!(evaluate(&MEETING, &policy, visitor, SCOPE, internal_forward()).is_ok());
+        assert_eq!(
+            evaluate(&MEETING, &policy, visitor, SCOPE, forward(&[EXTERNAL])).unwrap_err(),
+            RecipientsRejected
+        );
+        for visibility in [Visibility::Internal, Visibility::Private] {
+            let restricted = Meeting {
+                visibility,
+                ..MEETING
+            };
+            assert_eq!(
+                evaluate(&restricted, &policy, visitor, SCOPE, internal_forward()).unwrap_err(),
+                ForwardingForbidden
+            );
+        }
+        let cancelled = Meeting {
+            cancelled: true,
+            ..MEETING
+        };
+        for action in [internal_forward(), Action::ProposeNewTime] {
+            assert_eq!(
+                evaluate(&cancelled, &policy, visitor, SCOPE, action).unwrap_err(),
+                Cancelled
+            );
+        }
+    }
+
+    #[test]
+    fn public_meetings_count_each_guest_once_and_require_acknowledgement() {
+        const GUEST: Participant<'static> = Participant {
+            is_guest: true,
+            mailbox: "guest@TEAM.test",
+        };
+        let unconfirmed = Action::Forward {
+            recipients: &[GUEST],
+            external_acknowledged: false,
+        };
+        assert_eq!(
+            check(&MEETING, unconfirmed).unwrap_err(),
+            RecipientsRejected
+        );
+        let policy = Policy {
+            max_external: 0,
+            ..POLICY
+        };
+        assert_eq!(
+            evaluate(&MEETING, &policy, Some(ACTOR), SCOPE, forward(&[GUEST])).unwrap_err(),
+            RecipientsRejected
+        );
+        assert_eq!(
+            check(&MEETING, forward(&[GUEST, EXTERNAL])).unwrap_err(),
+            RecipientsRejected
+        );
+        assert!(check(&MEETING, forward(&[GUEST, LOCAL])).is_ok());
+        let external_guest = Participant {
+            is_guest: true,
+            ..EXTERNAL
+        };
+        assert!(check(&MEETING, forward(&[external_guest])).is_ok());
     }
 
     #[test]

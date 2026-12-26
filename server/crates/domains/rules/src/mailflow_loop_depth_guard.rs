@@ -263,7 +263,12 @@ fn check_headers(headers: &[(&str, &str)], prior_hops: usize) -> Result<(), Deni
             return Err(Denial::LoopMarker);
         }
         let value = value.trim_matches([' ', '\t']);
-        if name.eq_ignore_ascii_case("Return-Path") && value == "<>" {
+        if name.eq_ignore_ascii_case("Return-Path")
+            && value
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .is_some_and(|inner| inner.trim_matches([' ', '\t']).is_empty())
+        {
             return Err(Denial::BounceBack);
         }
         if name.eq_ignore_ascii_case("Auto-Submitted") {
@@ -552,12 +557,16 @@ mod tests {
         );
         for field in [
             ("rEtUrN-pAtH", " \t<>\t"),
+            ("Return-Path", "< >"),
+            ("Return-Path", "<\t>"),
+            ("Return-Path", "< \t >"),
             ("Auto-Submitted", "auto-replied"),
             ("AUTO-SUBMITTED", "auto-generated; reason=failed"),
         ] {
             assert_eq!(check_headers(&[field], 0), Err(BounceBack));
         }
         check_headers(&manual, 0)?;
+        check_headers(&[("Return-Path", " \t<sender@example.test>\t")], 0)?;
         assert_eq!(
             check_headers(&[("Auto-Submitted", "no"); 2], 0),
             Err(BounceBack)
