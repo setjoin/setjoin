@@ -238,11 +238,13 @@ describe('Panel styles', () => {
 		expect(style(button, normal)?.borderColor).toBe('var(--text-caption)');
 		expect(style(hover, normal)?.borderColor).toBe('var(--text-primary)');
 		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
+		expect(style('.spam-floor :global(button.sj-btn[aria-disabled="true"])')?.cursor).toBe('wait');
 		for (const state of ['', ':hover', ':active']) {
 			const selector = `.spam-floor :global(button.sj-btn[aria-disabled="true"]${state})`;
 			expect(style(selector, normal)).toMatchObject({
 				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
 			});
+			expect(style(selector, forced)?.background).toMatch(/^ButtonFace$/i);
 			expect(style(selector, forced)?.color).toMatch(/^GrayText$/i);
 			expect(style(selector, forced)?.borderColor).toMatch(/^GrayText$/i);
 			expect(style(selector, forced)?.opacity).toBe('1');

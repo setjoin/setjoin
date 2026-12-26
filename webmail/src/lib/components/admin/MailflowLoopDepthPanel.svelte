@@ -199,6 +199,7 @@
 		padding-block: var(--space-1);
 		white-space: normal;
 	}
+	.mailflow-loop :global(button.sj-btn[aria-disabled='true']) { cursor: wait; }
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.mailflow-loop :global(button.sj-btn) {
@@ -215,7 +216,6 @@
 		.mailflow-loop :global(button.sj-btn[aria-disabled='true']),
 		.mailflow-loop :global(button.sj-btn[aria-disabled='true']:hover),
 		.mailflow-loop :global(button.sj-btn[aria-disabled='true']:active) {
-			cursor: wait;
 			opacity: 0.5;
 			background: var(--surface-card);
 			border-color: var(--border-default);
