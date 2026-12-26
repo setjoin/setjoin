@@ -142,6 +142,7 @@
 pub mod bookmark_ref_integrity;
 pub mod branch_merge;
 pub mod captions;
+pub mod comment_anchor_guard;
 pub mod comment_threads;
 pub mod complex_objects;
 pub mod content_control_guard;

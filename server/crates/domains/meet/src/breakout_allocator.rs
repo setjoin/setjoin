@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 /// Match the lobby roster bound and the RTC seat limit per room.
 pub const MAX_PARTICIPANTS: usize = 1024;
 pub const MAX_ROOM_CAPACITY: usize = 256;
+// Same delegation limit as host_transfer_guard and the lobby guards.
+const MAX_COHOSTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Actor {
@@ -92,17 +94,24 @@ fn validate_roster(
     actor: Actor,
     roster: &[Participant],
 ) -> Result<BTreeMap<Identity, &Participant>, Denial> {
+    // Check the caller against live membership before reporting any room
+    // or roster defects. Bound the lookup even on an oversized snapshot.
     if meeting_id <= 0
         || !actor.active_in(meeting_id)
         || !matches!(actor.identity, Identity::User(1..))
+        || !roster
+            .iter()
+            .take(MAX_PARTICIPANTS)
+            .any(|p| p.actor == actor && matches!(p.role, Role::Host | Role::CoHost))
     {
         return Err(Denial::Forbidden);
     }
-    if !(1..=MAX_PARTICIPANTS).contains(&roster.len()) {
+    if roster.len() > MAX_PARTICIPANTS {
         return Err(Denial::InvalidRoster);
     }
     let mut participants = BTreeMap::new();
     let mut has_host = false;
+    let mut cohosts_left = MAX_COHOSTS;
     for participant in roster {
         let identity = participant.actor.identity;
         if !participant.actor.active_in(meeting_id)
@@ -112,24 +121,24 @@ fn validate_roster(
         }
         match (identity, participant.role) {
             (Identity::User(1..), Role::Host) if !has_host => has_host = true,
-            (Identity::User(1..), Role::CoHost | Role::Member | Role::GuestAccount)
+            (Identity::User(1..), Role::CoHost) => {
+                cohosts_left = cohosts_left.checked_sub(1).ok_or(Denial::InvalidRoster)?;
+            }
+            (Identity::User(1..), Role::Member | Role::GuestAccount)
             | (Identity::Guest(1..), Role::PublicGuest) => {}
             _ => return Err(Denial::InvalidRoster),
         }
     }
-    if !participants
-        .get(&actor.identity)
-        .is_some_and(|p| matches!(p.role, Role::Host | Role::CoHost))
-    {
-        return Err(Denial::Forbidden);
+    if !has_host {
+        return Err(Denial::InvalidRoster);
     }
     Ok(participants)
 }
 
 /// Return exactly one destination per identity, including those staying in
-/// main. Supply all open children and the complete active roster. Reserve
-/// moderator pins first, then seat each member in the least occupied child
-/// with space. No partial plan escapes on failure.
+/// main. Supply all open children and the complete active roster with one
+/// host and at most 32 co-hosts. Reserve moderator pins first, then seat each
+/// member in the least occupied child with space. No partial plan escapes on failure.
 pub fn allocate(
     meeting_id: i64,
     main: RoomId,
@@ -138,10 +147,10 @@ pub fn allocate(
     roster: &[Participant],
     guests: GuestPolicy,
 ) -> Result<BTreeMap<Identity, RoomId>, Denial> {
+    let participants = validate_roster(meeting_id, actor, roster)?;
     if main == 0 || !(1..=MAX_BREAKOUTS).contains(&rooms.len()) {
         return Err(Denial::InvalidRooms);
     }
-    let participants = validate_roster(meeting_id, actor, roster)?;
     let mut children = BTreeMap::new();
     for &room in rooms {
         if room.meeting_id != meeting_id
@@ -420,6 +429,56 @@ mod tests {
     }
 
     #[test]
+    fn unauthorized_callers_cannot_probe_invalid_rooms_or_rosters() {
+        for actor in [
+            MEMBER.actor,
+            COHOST.actor,
+            Actor {
+                revoked: true,
+                ..HOST.actor
+            },
+        ] {
+            assert_eq!(
+                allocate(
+                    MEETING,
+                    0,
+                    actor,
+                    &[],
+                    &[HOST, MEMBER, MEMBER],
+                    GuestPolicy::KeepInMain
+                ),
+                Err(Denial::Forbidden)
+            );
+        }
+    }
+
+    #[test]
+    fn cohosts_require_one_host_and_are_bounded() -> Result<(), Denial> {
+        let rooms = [room(2, 1)];
+        assert_eq!(
+            allocate(
+                MEETING,
+                MAIN,
+                COHOST.actor,
+                &rooms,
+                &[COHOST, MEMBER],
+                GuestPolicy::KeepInMain
+            ),
+            Err(Denial::InvalidRoster)
+        );
+        let mut roster = vec![HOST];
+        roster.extend(
+            (20..)
+                .take(MAX_COHOSTS)
+                .map(|id| participant(User(id), Role::CoHost)),
+        );
+        assert_eq!(plan(&rooms, &roster)?.len(), MAX_COHOSTS + 1);
+        roster.push(COHOST);
+        assert_eq!(plan(&rooms, &roster), Err(Denial::InvalidRoster));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_stale_or_inconsistent_participants_and_duplicate_seats() {
         let rooms = [room(2, 4)];
         for original in [HOST, MEMBER, PUBLIC, ACCOUNT] {
@@ -438,7 +497,24 @@ mod tests {
                 },
             ] {
                 let bad = Participant { actor, ..original };
-                assert_eq!(plan(&rooms, &[bad, COHOST]), Err(Denial::InvalidRoster));
+                let mut roster = vec![COHOST, bad];
+                if original != HOST {
+                    roster.push(HOST);
+                }
+                assert_eq!(
+                    allocate(
+                        MEETING,
+                        MAIN,
+                        COHOST.actor,
+                        &rooms,
+                        &roster,
+                        GuestPolicy::KeepInMain
+                    ),
+                    Err(Denial::InvalidRoster)
+                );
+                if original == HOST {
+                    assert_eq!(plan(&rooms, &roster), Err(Denial::Forbidden));
+                }
             }
         }
         for bad in [
@@ -464,7 +540,7 @@ mod tests {
     fn rejects_empty_foreign_or_malformed_room_sets() {
         let good = room(2, 1);
         assert_eq!(plan(&[], &[HOST]), Err(Denial::InvalidRooms));
-        assert_eq!(plan(&[good], &[]), Err(Denial::InvalidRoster));
+        assert_eq!(plan(&[good], &[]), Err(Denial::Forbidden));
         assert_eq!(
             allocate(
                 MEETING,
