@@ -166,6 +166,26 @@ fn count_words(text: &str) -> Result<(u64, u64), CoachError> {
     Ok((words, fillers))
 }
 
+fn count_sanitized_words(mut text: &str, slide: SlideId) -> Result<(u64, u64), CoachError> {
+    let limit = CoachError::TextLimit(slide);
+    let sanitize = |part: &str| sanitize_notes(part).map_err(|_| limit);
+    if text.len() <= MAX_NOTES_BYTES {
+        return count_words(sanitize(text)?.as_str());
+    }
+
+    // Public lines can exceed the notes limit. Rejoin before counting so a
+    // word spanning two sanitizer calls still counts once.
+    let mut cleaned = String::with_capacity(text.len());
+    while !text.is_empty() {
+        let (part, rest) = text
+            .split_at_checked(text.floor_char_boundary(MAX_NOTES_BYTES))
+            .ok_or(limit)?;
+        cleaned.push_str(sanitize(part)?.as_str());
+        text = rest;
+    }
+    count_words(&cleaned)
+}
+
 fn analyze_slide(
     slide: &SlideshowSlide,
     options: CoachOptions,
@@ -176,13 +196,11 @@ fn analyze_slide(
         Some(_) => return Err(CoachError::InvalidAdvance(slide.id)),
         None => options.max_slide_ms,
     };
-    let notes =
-        sanitize_notes(slide.notes.as_str()).map_err(|_| CoachError::TextLimit(slide.id))?;
-    let (words, filler_words) = count_words(notes.as_str())?;
+    let (words, filler_words) = count_sanitized_words(slide.notes.as_str(), slide.id)?;
     let pacing = pacing(words, u64::from(budget), options.target_wpm)?;
     let mut visible_words = 0;
     for line in &slide.lines {
-        add(&mut visible_words, count_words(line)?.0)?;
+        add(&mut visible_words, count_sanitized_words(line, slide.id)?.0)?;
     }
 
     let mut warnings = Vec::new();
@@ -365,6 +383,21 @@ mod tests {
         assert_eq!(blank.pacing.estimated_ms, 0);
         assert_eq!(blank.pacing.required_wpm, 0);
         assert_eq!(blank.warnings, [Warning::MissingNotes]);
+    }
+
+    #[test]
+    fn visible_lines_and_notes_strip_the_same_controls_before_counting() {
+        let text = "re\u{202e}port\tup\0date";
+        let mut input = slide(256, text);
+        input.lines.push(text.into());
+        input
+            .lines
+            .push(format!("{}é\u{2067}nd", "a".repeat(MAX_NOTES_BYTES - 1)));
+        let summary =
+            analyze_deck(&SlideshowDeck::new(vec![input]), CoachOptions::default()).unwrap();
+        assert_eq!(summary.pacing.note_words, 2);
+        assert_eq!(summary.visible_words, 3);
+        assert_eq!(summary.slides[0].visible_words, 3);
     }
 
     #[test]

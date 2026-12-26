@@ -68,6 +68,7 @@ pub const ST_ENABLED: u32 = 1;
 pub const ST_ONLY_WHEN_OOF: u32 = 4;
 pub const ST_KEEP_OOF_HIST: u32 = 8;
 pub const ST_EXIT_LEVEL: u32 = 0x10;
+const OOF_REPLY_FLAGS: u32 = ST_ONLY_WHEN_OOF | ST_KEEP_OOF_HIST;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -323,7 +324,7 @@ impl<'a> Validator<'a> {
             }
             match (kind, flavor) {
                 (0x0a | 0x0b, 0) => {} // OP_DELETE, OP_MARK_AS_READ
-                (0x04, 0) if count == 1 && state & ST_ONLY_WHEN_OOF != 0 => {
+                (0x04, 0) if count == 1 && state & OOF_REPLY_FLAGS == OOF_REPLY_FLAGS => {
                     // OP_OOF_REPLY must reference this mailbox's approved template.
                     let template = OofTemplate {
                         folder_id: u64::from_le_bytes(block.array()?),
@@ -927,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn oof_reply_requires_oof_state_and_the_authorized_template() {
+    fn oof_reply_requires_oof_state_history_and_the_authorized_template() {
         let mut p = policy(Forwarding::Disabled);
         p.oof_template = Some(OofTemplate {
             folder_id: 1,
@@ -942,6 +943,12 @@ mod tests {
         let actions = action(4, 0, &template);
         assert_eq!(v.validate_rule(owner(), &rule(&actions, &flags)), Ok(()));
         assert_eq!(check(&v, &actions), Err(Error::InvalidAction));
+        for state in [ST_ONLY_WHEN_OOF, ST_ENABLED | ST_ONLY_WHEN_OOF] {
+            assert_eq!(
+                v.validate_rule(owner(), &rule(&actions, &state.to_le_bytes())),
+                Err(Error::InvalidAction)
+            );
+        }
         template[8] = 5;
         assert_eq!(
             v.validate_rule(owner(), &rule(&action(4, 0, &template), &flags)),

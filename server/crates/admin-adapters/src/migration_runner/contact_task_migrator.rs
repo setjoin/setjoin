@@ -76,6 +76,7 @@ pub enum PlanError {
     MissingParent,
     ParentCycle,
     AttachmentLimit,
+    InvalidAttachmentDigest,
     Overflow,
 }
 
@@ -144,7 +145,10 @@ fn forbidden(c: char) -> bool {
 }
 
 fn clean(raw: &str) -> Result<String, PlanError> {
-    let stripped: String = raw.chars().filter(|&c| !forbidden(c)).collect();
+    let stripped: String = raw
+        .chars()
+        .filter(|&c| c.is_whitespace() || !forbidden(c))
+        .collect();
     let value = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if value.is_empty() {
         return Err(PlanError::InvalidText);
@@ -201,6 +205,9 @@ fn validate(item: Item<'_>, remaining: &mut usize) -> Result<(), PlanError> {
     let mut total = 0usize;
     for file in item.attachments {
         charge(remaining, file.name, MAX_TEXT_BYTES)?;
+        if file.sha256 == [0; 32] {
+            return Err(PlanError::InvalidAttachmentDigest);
+        }
         let bytes = usize::try_from(file.bytes).map_err(|_| PlanError::AttachmentLimit)?;
         if bytes > MAX_ATTACHMENT_BYTES {
             return Err(PlanError::AttachmentLimit);
@@ -529,6 +536,17 @@ mod tests {
     }
 
     #[test]
+    fn clean_preserves_word_boundaries_but_strips_other_controls() -> Result<(), PlanError> {
+        let text = " \tA\tB\nC\rD\u{0085}E\u{2028}F\u{2029}G\r\n H\0I\u{202e}J\u{2067} ";
+        assert_eq!(clean(text)?, "A B C D E F G HIJ");
+        assert_eq!(
+            clean("\t\r\n\u{0085}\u{2028}\u{2029}"),
+            Err(PlanError::InvalidText)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn canonical_keys_clean_text_and_preserve_literal_categories() -> Result<(), PlanError> {
         let mut first = contact("A", " Al\u{0}ex   Lee ", Some(" A@EXAMPLE.invalid "));
         first.category_ids = &["cat2", "cat1", "cat1"];
@@ -700,6 +718,30 @@ mod tests {
             Some("private.txt")
         );
         Ok(())
+    }
+
+    #[test]
+    fn rejects_zero_attachment_digest_before_dedup_or_review() {
+        let files = [
+            file(5),
+            Attachment {
+                sha256: [0; 32],
+                ..file(7)
+            },
+        ];
+        let first = task("a", "same", None);
+        for has_custom_properties in [false, true] {
+            let other = Item {
+                source_id: "b",
+                attachments: &files,
+                has_custom_properties,
+                ..first
+            };
+            assert_eq!(
+                plan(&[first, other]),
+                Err(PlanError::InvalidAttachmentDigest)
+            );
+        }
     }
 
     #[test]
