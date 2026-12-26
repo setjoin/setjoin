@@ -88,6 +88,13 @@ pub enum Error {
     LimitExceeded,
 }
 
+fn validate_scope(key: FolderKey, expected: FolderKey) -> Result<(), Error> {
+    if key != expected || key.user_id <= 0 || key.mailbox_id <= 0 || key.tag_id <= 0 {
+        return Err(Error::InvalidScope);
+    }
+    Ok(())
+}
+
 impl StorePlan<'_> {
     /// Check the reducer's result before commit. Supply exactly the updated
     /// rows in plan order. Several rows can share a transaction's MODSEQ.
@@ -97,10 +104,8 @@ impl StorePlan<'_> {
         after: Checkpoint,
         written: &[UidRow],
     ) -> Result<(), Error> {
-        if key != self.key {
-            return Err(Error::InvalidScope);
-        }
-        if after.uid_validity != self.checkpoint.uid_validity {
+        validate_scope(self.key, key)?;
+        if after.uid_validity == 0 || after.uid_validity != self.checkpoint.uid_validity {
             return Err(Error::InvalidUidValidity);
         }
         if written.len() != self.updates.len() || written.len() > MAX_TARGETS {
@@ -109,6 +114,8 @@ impl StorePlan<'_> {
         let highest = after.highest_modseq;
         if self.minimum_highest_modseq == 0
             || !(self.minimum_highest_modseq..=MAX_MODSEQ).contains(&highest)
+            || (!written.is_empty()
+                && self.minimum_highest_modseq <= self.checkpoint.highest_modseq)
             || (written.is_empty() && highest != self.checkpoint.highest_modseq)
         {
             return Err(Error::InvalidModSeq);
@@ -138,10 +145,7 @@ impl StorePlan<'_> {
 
 impl<'a> Snapshot<'a> {
     fn validate(&self, selected: Selection, since: u64) -> Result<(), Error> {
-        let key = self.key;
-        if selected.key != key || key.user_id <= 0 || key.mailbox_id <= 0 || key.tag_id <= 0 {
-            return Err(Error::InvalidScope);
-        }
+        validate_scope(self.key, selected.key)?;
         if !self.rights.allows(Permission::Read) {
             return Err(Error::AccessDenied);
         }
@@ -571,11 +575,13 @@ mod tests {
             message.row.value.modseq = after.highest_modseq;
             message.row
         });
-        plan.minimum_highest_modseq = 0;
-        assert_eq!(
-            plan.validate_versions(KEY, after, &written),
-            Err(Error::InvalidModSeq)
-        );
+        for minimum in [0, 9, plan.checkpoint.highest_modseq] {
+            plan.minimum_highest_modseq = minimum;
+            assert_eq!(
+                plan.validate_versions(KEY, after, &written),
+                Err(Error::InvalidModSeq)
+            );
+        }
         plan.minimum_highest_modseq = after.highest_modseq;
         for uid in [0, 9, 10] {
             plan.updates[0].before.uid = uid;
@@ -585,6 +591,39 @@ mod tests {
                 Err(Error::InvalidOrder)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn matching_invalid_scope_or_uid_validity_fails_even_without_writes() -> Result<(), Error> {
+        let rights = evaluate(DelegateRole::Owner.grant(), "");
+        let mut plan = snapshot(&rights, &[]).unchanged_since(
+            SELECTED,
+            5,
+            Addressing::Uid,
+            Operation::Add,
+            &[r"\Seen"],
+        )?;
+        for key in [
+            FolderKey { user_id: 0, ..KEY },
+            FolderKey {
+                mailbox_id: -1,
+                ..KEY
+            },
+            FolderKey { tag_id: 0, ..KEY },
+        ] {
+            plan.key = key;
+            assert_eq!(
+                plan.validate_versions(key, plan.checkpoint, &[]),
+                Err(Error::InvalidScope)
+            );
+        }
+        plan.key = KEY;
+        plan.checkpoint.uid_validity = 0;
+        assert_eq!(
+            plan.validate_versions(KEY, plan.checkpoint, &[]),
+            Err(Error::InvalidUidValidity)
+        );
         Ok(())
     }
 
