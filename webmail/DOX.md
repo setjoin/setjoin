@@ -2091,6 +2091,17 @@ across categories. No total is available for a percentage. See
 
 Sharing and connected-agent scope controls show both localized capability descriptions and raw identifiers (unknown permissions/levels stay raw without inventing localized types); revoke controls name the object they affect, and default calendar-share revocation confirms the audience/level/impact before submission. Connected-agent audit reads fail and retry independently of grants, keep the last good rows with their last-success timestamp on refresh failure, and show the empty state only after a successful empty read. The Agent Access console's per-tab applied filters, tab and offsets are persisted under an account-scoped `sessionStorage` key normalized from the authenticated email/username, and nothing is read or written unscoped before an identity is available. One-time token copy reports success only after the clipboard write resolves and keeps a manual-copy fallback on failure.
 
+#### Personal preferences, delegation and automatic replies (#904)
+
+The [W14 Stage-0 contract](src/lib/acceptance/webmail14PersonalPrefs.ts) and
+[synthetic tests](src/lib/acceptance/webmail14PersonalPrefs.test.ts) are pure
+TypeScript and default OFF. They compare device and account preferences, model
+mailbox-scoped reads, searches, saves and local discard/undo, and check supplied
+keyboard, focus and contrast observations. Each visit owns its request snapshots.
+Only a confirmed empty notification record admits first-use defaults. Live server
+round trips, capability and help destinations, desktop and 320 px UI checks,
+screen reader behavior and browser E2E verification remain pending.
+
 #### Account security settings
 
 `SecurityBootstrap.svelte` mounts `authedBootstrap` for the current identity and authentication generation. A fresh discovery document is required before protected reads or retries. Replacing the owner cancels the old readers and retires pending results and dialogs. Score, devices, login history, active sessions, account metadata, passkey metadata and certificate reads settle independently. `overview.ts` checks the response shapes. A failed or malformed read offers a retry confined to its section. The history reader preserves its failed-attempt filter and offset pagination.
