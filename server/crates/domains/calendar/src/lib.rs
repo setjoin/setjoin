@@ -20,6 +20,7 @@ pub mod imip;
 pub mod org_freebusy;
 pub mod recurrence_dst;
 pub mod reminder_planner;
+pub mod resource_auto_accept;
 pub mod resource_booking_itip;
 pub mod room_policy;
 pub mod scheduling_engine;

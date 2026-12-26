@@ -4,6 +4,7 @@
 
 pub mod http;
 pub mod livekit;
+pub mod lobby_guest_policy;
 pub mod rtc;
 pub mod rtc_session_policy;
 pub mod sql;

@@ -24,6 +24,7 @@ mod proptest_test;
 pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
+pub mod section_export_plan;
 pub mod sharing;
 pub mod sql;
 #[cfg(test)]

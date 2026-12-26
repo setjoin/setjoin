@@ -8,6 +8,7 @@ pub mod exchange_transport_policy;
 mod framing;
 pub mod inbound;
 pub mod mail_auth;
+pub mod mailflow_diagnostic;
 pub mod mailflow_probe;
 mod message;
 mod oauth;
