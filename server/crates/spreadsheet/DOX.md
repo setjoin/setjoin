@@ -813,13 +813,17 @@ spill references and nested arrays through C02 and C04. Calls are
 case-insensitive and accept the XLSX `_xlfn.` prefix. Formula text survives
 save/reopen. Only the final array needs space on the worksheet. C04 places
 multi-cell results, reports `#SPILL!` for obstructions and removes stale
-followers on resize. A one-cell result becomes a scalar. Empty arrays give
-`#CALC!`. Blank cells become zero on output. Errors in the input grid stay
-in their corresponding cells unless filtered out.
+followers on resize. A one-cell result becomes a scalar reference before
+the enclosing formula evaluates. Scalar functions, error handlers, data
+validation and conditional formatting see the cell value. Aggregates keep
+reference semantics and a selected blank remains an explicit argument.
+Empty arrays give `#CALC!`. Blank cells become zero on output. Errors in
+the input grid stay in their corresponding cells unless filtered out.
 
 Counts, dimensions, indices and ignore flags use scalar numeric coercion
-and must be integral. Invalid arity or parameters give `#VALUE!`. Errors
-in scalar controls propagate. A missing optional argument uses its default.
+and must be integral. Invalid arity and failed numeric coercion give
+`#VALUE!`. Errors in scalar controls propagate. A missing optional argument
+uses its default.
 
 - `CHOOSECOLS` and `CHOOSEROWS` accept one or more selectors, including
   row or column vectors. Positive indices start at 1 and -1 selects the
@@ -845,8 +849,9 @@ in scalar controls propagate. A missing optional argument uses its default.
 - `TRANSPOSE` maps each input (row, column) to (column, row).
   `WRAPCOLS` fills down each column and `WRAPROWS` fills across each row.
   Both require a vector and a positive integer wrap count. A two-dimensional
-  input or a count below 1 gives `#VALUE!`. The last group is padded to the
-  count with the supplied scalar or `#N/A`.
+  input or a non-numeric or fractional count gives `#VALUE!`. An integer
+  count below 1 gives `#NUM!`. The last group is padded to the count with
+  the supplied scalar or `#N/A`.
 
 Dense buffers are limited to 65,536 cells. Saturating size arithmetic,
 work and element checks precede allocation. Repeated text is charged

@@ -1,7 +1,10 @@
 //! X08 (#1137) exercises the public workbook, C04 spill engine and XLSX reader.
 mod support;
 
-use setjoin_spreadsheet::{CellAddr, CellValue, Error, SpillBlockerKind, Workbook};
+use setjoin_spreadsheet::{
+    CellAddr, CellValue, CfRuleKind, CfStyle, ConditionalFormatRule, DataValidationRule, Error,
+    SpillBlockerKind, ValidationErrorStyle, ValidationOperator, ValidationType, Workbook,
+};
 use support::{a1, replace_part_text};
 
 fn n(value: i32) -> CellValue {
@@ -335,6 +338,117 @@ fn sparse_blanks_are_distinct_from_empty_text_zero_and_errors() {
 }
 
 #[test]
+fn wrap_rejects_nonpositive_integer_counts_with_num() {
+    for formula in [
+        "WRAPCOLS(1,-1)",
+        "WRAPCOLS(1,0)",
+        "WRAPROWS(1,-1)",
+        "WRAPROWS(1,0)",
+    ] {
+        evaluate(formula, 1, &[error("#NUM!")]);
+    }
+}
+
+#[test]
+fn one_cell_errors_reach_error_handlers() {
+    evaluate("IFERROR(TAKE({#N/A,1},1,1),42)", 1, &[n(42)]);
+    evaluate("IFNA(TAKE(EXPAND(1,2),-1),0)", 1, &[n(0)]);
+    evaluate("IFNA(TRANSPOSE(#DIV/0!),0)", 1, &[error("#DIV/0!")]);
+    evaluate(
+        "ISERROR(TAKE({#N/A,1},1,1))",
+        1,
+        &[CellValue::Boolean(true)],
+    );
+
+    let mut wb = Workbook::new();
+    let formula = "IFERROR(CHOOSEROWS(A1:A2,1),42)";
+    wb.set_cell_value(0, a1("A1"), error("#REF!")).unwrap();
+    wb.set_formula(0, a1("D1"), formula).unwrap();
+    wb.recalculate().unwrap();
+    check(&wb, formula, 1, &[n(42)]);
+    wb.set_cell_value(0, a1("A1"), n(7)).unwrap();
+    wb.recalculate_incremental().unwrap();
+    check(&wb, formula, 1, &[n(7)]);
+}
+
+#[test]
+fn one_cell_controls_and_padding_distinguish_blanks_from_omissions() {
+    evaluate(
+        "TAKE({1,2;3,4;5,6},TAKE({2,3},1,1))",
+        2,
+        &[n(1), n(2), n(3), n(4)],
+    );
+    let x = CellValue::Text("x".to_owned());
+    evaluate(
+        r#"EXPAND({1,2},2,2,TAKE({"x","y"},1,1))"#,
+        2,
+        &[n(1), n(2), x.clone(), x],
+    );
+    evaluate("EXPAND(7,2,,TAKE(A1:A2,1))", 1, &[n(7), n(0)]);
+    evaluate("TAKE({1,2;3,4},TAKE(A1:A2,1),1)", 1, &[error("#VALUE!")]);
+    evaluate("ISBLANK(TAKE(A1:A2,1))", 1, &[CellValue::Boolean(true)]);
+}
+
+#[test]
+fn one_cell_results_coerce_as_scalars_and_aggregate_as_references() {
+    evaluate(r#"LEN(TAKE({"abc","def"},1,1))"#, 1, &[n(3)]);
+    evaluate("IF(TAKE({TRUE,FALSE},1,1),1,2)", 1, &[n(1)]);
+    evaluate("ABS(TOCOL({-4,#N/A},2))", 1, &[n(4)]);
+    evaluate("COUNT(HSTACK(TRUE))", 1, &[n(0)]);
+    evaluate(r#"SUM(CHOOSECOLS({"5",2},1))"#, 1, &[n(0)]);
+}
+
+#[test]
+fn one_cell_boolean_results_drive_validation_and_conditional_formatting() {
+    let mut wb = Workbook::new();
+    let addr = a1("A1");
+    let formula = "TAKE(A1:A2>0,1)";
+    wb.add_data_validation(
+        0,
+        DataValidationRule {
+            sqref: vec![(addr, addr)],
+            kind: ValidationType::CustomFormula,
+            operator: ValidationOperator::Equal,
+            error_style: ValidationErrorStyle::Stop,
+            allow_blank: false,
+            formula1: Some(formula.to_owned()),
+            formula2: None,
+            error_title: None,
+            error_message: None,
+            show_error_message: true,
+        },
+    )
+    .unwrap();
+    wb.add_conditional_format(
+        0,
+        ConditionalFormatRule::new(
+            vec![(addr, addr)],
+            1,
+            false,
+            CfRuleKind::Expression {
+                formula: formula.to_owned(),
+            },
+            CfStyle {
+                bold: Some(true),
+                ..CfStyle::default()
+            },
+        ),
+    )
+    .unwrap();
+    for (value, expected) in [(1, true), (-1, false)] {
+        assert_eq!(
+            wb.validate_cell_input(0, addr, &n(value))
+                .unwrap()
+                .is_allowed(),
+            expected
+        );
+        wb.set_cell_value(0, addr, n(value)).unwrap();
+        let cf = wb.evaluate_conditional_formatting(0, addr).unwrap();
+        assert_eq!(cf.matched_rules.len(), usize::from(expected));
+    }
+}
+
+#[test]
 fn invalid_parameters_and_empty_results() {
     for formula in [
         "CHOOSECOLS({1,2},0)",
@@ -352,8 +466,8 @@ fn invalid_parameters_and_empty_results() {
         "EXPAND(1,-1)",
         "WRAPCOLS({1,2;3,4},2)",
         "WRAPROWS({1,2;3,4},2)",
-        "WRAPCOLS(1,-1)",
-        "WRAPROWS(1,0)",
+        r#"WRAPCOLS(1,"bad")"#,
+        r#"WRAPROWS(1,"bad")"#,
         "WRAPROWS(1,1.5)",
         "TOROW(1,-1)",
         "TOCOL(1,4)",

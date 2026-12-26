@@ -1,7 +1,7 @@
 //! X08 worksheet functions. Only the final result is placed on the grid by C04.
 use super::{
     lookup_cell_value, value_work_units, CellAddr, CellValue, EvalContext, Value, ERR_CALC, ERR_NA,
-    ERR_NAME, ERR_VALUE, MAX_SPILL_CELLS,
+    ERR_NAME, ERR_NUM, ERR_VALUE, MAX_SPILL_CELLS,
 };
 
 type Args = std::vec::IntoIter<Value>;
@@ -128,6 +128,11 @@ fn reserve(rows: usize, cols: usize, ctx: &mut EvalContext<'_>) -> ShapeResult<V
 }
 
 fn array(rows: usize, cols: usize, values: Vec<Value>) -> Value {
+    if rows == 1 && cols == 1 {
+        // Scalar consumers can dereference the cell. Aggregates retain reference
+        // semantics and an explicit blank stays distinct from an omitted argument.
+        return Value::Reference(Box::new(values.into_iter().next().unwrap_or(Value::Empty)));
+    }
     Value::Array {
         rows,
         cols,
@@ -368,10 +373,11 @@ fn wrap(
     if input.rows > 1 && input.cols > 1 {
         return Err(invalid());
     }
-    let count = integer(args.next().ok_or_else(invalid)?)? as usize;
-    if count == 0 {
-        return Err(invalid());
+    let n = integer(args.next().ok_or_else(invalid)?)?;
+    if n < 1.0 {
+        return Err(Value::error(ERR_NUM));
     }
+    let count = n as usize;
     let len = input.rows.max(input.cols);
     let groups = len.div_ceil(count);
     let (rows, cols) = if columns {
