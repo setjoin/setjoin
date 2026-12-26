@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X15)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -336,11 +336,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 ### Value typing, coercion and errors
 
-A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
+A scalar formula result is a `CellValue` of type finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. C04 handles top-level range and array spills and explicit intersection.
+A multi-cell range passed to a scalar argument gives `#VALUE!`.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+The C02 built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,61 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See also the [X15 statistics](#statistics-x15-1089)
+and C05 `SUBTOTAL` profiles. Unknown functions evaluate to `#NAME?`.
+
+### Statistics (X15, #1089)
+
+`src/eval/stats_var.rs` evaluates 23 functions using C02 arguments and C04
+arrays. Names are case-insensitive and accept an imported `_xlfn.` prefix.
+Numeric aggregates ignore referenced and array text, logicals and blanks.
+Direct numeric text and logical arguments use C02 numeric coercion.
+`VARA`, `VARPA`, `STDEVA` and `STDEVPA` include text as zero and logicals as
+1 or 0, including in references and arrays. Blanks stay excluded. Errors
+propagate in argument order. Non-finite numeric results give `#NUM!`.
+
+- `VAR.S`, `VARA`, `STDEV.S` and `STDEVA` divide the sum of squared deviations
+  by `n-1`. `VAR.P`, `VARPA`, `STDEV.P` and `STDEVPA` divide by `n`. Standard
+  deviations take the square root. Empty samples and fewer than two values
+  for sample estimates give `#DIV/0!`. Constant data otherwise gives zero.
+- The engine shifts by the midpoint of the extrema and scales by the maximum
+  distance from it. It sums the normalized mean and then centered powers with
+  compensation. With `m_j` the mean centered power of degree `j`, `SKEW.P`
+  returns `m3 / m2^(3/2)`. `SKEW` multiplies this by `sqrt(n*(n-1))/(n-2)`.
+  `KURT` returns adjusted excess kurtosis
+  `(n-1)*((n+1)*m4/m2^2 - 3*(n-1))/((n-2)*(n-3))`.
+  Minimum counts are 1, 3 and 4 respectively. Insufficient counts or zero
+  variance give `#DIV/0!`. `STANDARDIZE(x,mean,sigma)` returns `(x-mean)/sigma`,
+  with `#DIV/0!` for zero sigma and `#NUM!` for negative sigma.
+- `PERCENTILE.INC` linearly interpolates at one-based position `1+(n-1)*k`
+  for `0 <= k <= 1`. `PERCENTILE.EXC` uses `(n+1)*k` for `0 < k < 1`.
+  `QUARTILE.INC` and `QUARTILE.EXC` use the corresponding rule with
+  `k = trunc(quart)/4`. Empty data, invalid fractions and positions outside
+  `[1,n]` give `#NUM!`.
+- `PERCENTRANK.INC` uses zero-based position divided by `n-1` (zero for a
+  singleton match). `PERCENTRANK.EXC` divides one-based position by `n+1`.
+  Both take the first exact tie and interpolate in gaps. Outside values give
+  `#N/A`. Empty data or significance below 1 gives `#NUM!`. Results truncate
+  to the requested decimal places (default 3, fractional counts truncated,
+  above 15 retains the binary64 result). Positions and scaled ranks within
+  one relative binary64 epsilon of an integer snap to that integer.
+- `RANK.EQ` gives the first rank in a tie and `RANK.AVG` the mean tied rank.
+  Omitted or zero order sorts descending, any other number ascending.
+  Missing values give `#N/A`. `LARGE` and `SMALL` count from the largest and
+  smallest respectively. Truncated `k` outside `1..=n` gives `#NUM!`.
+- `FREQUENCY(data,bins)` returns one column with one row per numeric bin
+  plus a final row for values above all bins. Each observation goes to the
+  smallest inclusive upper bound that contains it. Results follow input bin
+  order and the first duplicate gets the count. Empty data gives zeros,
+  empty bins give the numeric count. C04 owns the 65,536-cell spill limit,
+  obstructions, recovery, ghost cells and `#` consumers.
+
+`tests/x15_stats_var.rs` checks numeric results within
+`1e-12 * max(1, abs(expected))`, exact errors, spill coordinates and saved
+cache equality. It exercises large-offset and rescaled samples, clean and
+deliberately poisoned XLSX formula caches including the input formula, an A1
+edit with incremental and full recalculation, and save/reopen for all 23.
+Native Windows Excel LTSC 2024 parity remains **pending**.
 
 ### Defined-name API
 
@@ -620,9 +672,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Additional integration suites cover C04 spills, C05 tables and names,
+C06 pivots, C08 printing and X15 statistics. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -967,12 +1018,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 covers the documented array, spill and implicit intersection cases.
+  X15 adds the statistics profile above. Volatile functions, locale/date
+  formatting parity, Excel's General-format text rendering for numbers and
+  complex-currency/accounting rounding remain outside this profile.
+  Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

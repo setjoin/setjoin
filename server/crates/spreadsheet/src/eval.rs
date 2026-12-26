@@ -30,6 +30,8 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+mod stats_var;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -2432,6 +2434,9 @@ fn malformed_arity_error(
 }
 
 fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> Value {
+    if let Some(function) = stats_var::Function::lookup(name) {
+        return function.evaluate(args, ctx);
+    }
     match name {
         "SUM" => {
             let mut total = 0.0;
