@@ -148,9 +148,11 @@ pub fn apply(
         return Err(Denial::InvalidPolicy);
     }
     let text = comparison_view(rule.text)?;
+    let crlf = text.bytes().filter(|&b| b == b'\r').count();
+    let lf = text.bytes().filter(|&b| b == b'\n').count();
     if text
         .len()
-        .checked_add(text.bytes().filter(|&b| b == b'\n').count())
+        .checked_add(lf.saturating_sub(crlf))
         .is_none_or(|n| n > MAX_DISCLAIMER_BYTES)
     {
         return Err(Denial::Limit);
@@ -748,5 +750,35 @@ mod tests {
             apply(&TENANT, &mut message, ignore),
             Err(Denial::UnknownProtection)
         );
+    }
+
+    #[test]
+    fn crlf_disclaimer_is_not_double_counted() {
+        let crlf_ok = "a\r\n".repeat(5461);
+        let mut msg = clear("Body", "");
+        let ok_rule = Rule {
+            text: &crlf_ok,
+            ..RULE
+        };
+        assert_eq!(apply(&TENANT, &mut msg, ok_rule), Ok(Outcome::Inserted));
+
+        let ignore = Rule {
+            fallback: Fallback::Ignore,
+            ..RULE
+        };
+        for expanded_too_big in [
+            "a\n".repeat(MAX_DISCLAIMER_BYTES / 2),
+            "a\r".repeat(MAX_DISCLAIMER_BYTES / 2),
+        ] {
+            let mut protected_msg = protected(Protection::DkimPreserve);
+            let bad = Rule {
+                text: &expanded_too_big,
+                ..ignore
+            };
+            assert_eq!(
+                apply(&TENANT, &mut protected_msg, bad),
+                Err(Denial::Limit)
+            );
+        }
     }
 }
