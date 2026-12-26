@@ -168,6 +168,7 @@ mod save;
 pub mod style_cascade;
 pub mod style_cascade_guard;
 pub mod table_cell_merge;
+pub mod table_nesting_guard;
 pub mod templates;
 pub mod three_way_merge;
 pub mod toc;

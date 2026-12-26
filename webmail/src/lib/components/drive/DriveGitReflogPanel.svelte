@@ -134,6 +134,7 @@
 	let { entries = null }: { entries?: readonly DriveGitReflogEntry[] | null } = $props();
 	const uid = $props.id();
 	const text = $derived(copy[$locale]);
+	const number = $derived(new Intl.NumberFormat($locale));
 	const rows = $derived(ledger(entries));
 	let onlyBlocked = $state(false);
 	const visible = $derived(onlyBlocked ? rows?.filter(row => row.blocked) : rows);
@@ -152,7 +153,7 @@
 		{#if !rows}{text.unavailable}
 		{:else if !rows.length}{text.empty}
 		{:else if !visible?.length}{text.noMatches}
-		{:else}{text.shown} · {visible.length}
+		{:else}{text.shown} · {number.format(visible.length)}
 		{/if}
 	</p>
 	{#if visible?.length}
@@ -282,6 +283,7 @@
 			color: CanvasText;
 		}
 		header :global(.sj-btn[aria-pressed="true"]) {
+			forced-color-adjust: none;
 			background: Highlight;
 			color: HighlightText;
 		}

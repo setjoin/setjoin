@@ -69,6 +69,8 @@ fn content_type(file: &Attachment<'_>) -> &'static str {
     let extension = file.filename.rsplit_once('.').map(|(_, ext)| ext);
     if file.content_type.eq_ignore_ascii_case("image/png")
         && extension.is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+        // Signature, complete IHDR (including data and CRC), and IEND.
+        && file.bytes.len() >= 45
         && file.bytes.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         && file.bytes.ends_with(b"\0\0\0\0IEND\xaeB\x60\x82")
     {
@@ -76,6 +78,7 @@ fn content_type(file: &Attachment<'_>) -> &'static str {
     } else if file.content_type.eq_ignore_ascii_case("image/jpeg")
         && extension
             .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+        && file.bytes.len() >= 5
         && file.bytes.starts_with(b"\xff\xd8\xff")
         && file.bytes.ends_with(b"\xff\xd9")
     {
@@ -132,6 +135,10 @@ pub fn plan_attachments(
     for file in files {
         if file.bytes.is_empty()
             || file.sha256.len() != 64
+            || !file
+                .sha256
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
             || !valid_name(file.filename)
             || file.content_type.len() > 255
             || file.content_type.trim().is_empty()
@@ -278,6 +285,24 @@ mod tests {
         ] {
             assert_eq!(
                 plan_attachments(OWNER, USED, LIMITS, &[FILE, bad]).err(),
+                Some(InvalidRequest)
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_digest_syntax_is_rejected_before_charging_bytes() {
+        let full = Limits {
+            page_bytes: USED.page_bytes,
+            ..LIMITS
+        };
+        for sha256 in ["A".repeat(64), "g".repeat(64)] {
+            let file = Attachment {
+                sha256: &sha256,
+                ..FILE
+            };
+            assert_eq!(
+                plan_attachments(OWNER, USED, full, &[file]).err(),
                 Some(InvalidRequest)
             );
         }
@@ -466,8 +491,14 @@ mod tests {
 
     #[test]
     fn active_unknown_and_disguised_files_are_download_only() {
-        let jpeg = b"\xff\xd8\xff\xe0\xff\xd9";
-        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\0IEND\xaeB\x60\x82";
+        let jpeg = b"\xff\xd8\xff\xff\xd9";
+        let png_frame = |padding: usize| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+            bytes.extend(std::iter::repeat_n(0, padding));
+            bytes.extend_from_slice(b"\0\0\0\0IEND\xaeB\x60\x82");
+            bytes
+        };
+        let png = &png_frame(17);
         let classify = |filename: &str, content_type: &str, bytes: &[u8]| {
             let sha256 = format!("{:x}", Sha256::digest(bytes));
             let file = Attachment {
@@ -492,6 +523,8 @@ mod tests {
             ("a.js", "application/javascript", b"alert(1)"),
             ("a.exe", "application/x-msdownload", b"MZ"),
             ("a.png", "image/png", b"<svg/>"),
+            ("a.png", "image/png", &png_frame(16)),
+            ("a.jpg", "image/jpeg", b"\xff\xd8\xff\xd9"),
             ("a.jpg", "image/jpeg", b"MZ"),
             ("a.jpg", "image/jpeg", b"\x7fELF"),
             ("a.jpg", "text/html", jpeg),

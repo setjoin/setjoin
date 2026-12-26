@@ -109,6 +109,7 @@
 
 	$effect.pre(() => {
 		if (focusedId !== null && !rows?.some(hit => hit.id === focusedId && canReview(hit))) {
+			focusedId = null;
 			heading.focus();
 		}
 	});
@@ -129,13 +130,15 @@
 	}
 </script>
 
-<section class="card panel" aria-labelledby="{uid}-title">
+<section class="panel" aria-labelledby="{uid}-title">
 	<h2 bind:this={heading} id="{uid}-title" tabindex="-1">{copy.title}</h2>
+	<p role="status" aria-atomic="true">
+		{#if rows?.length === 0}{copy.empty}
+		{:else if rows?.some(hit => canReview(hit) && pending.has(hit.id))}{copy.opening}{/if}
+	</p>
 	{#if !rows}
 		<p role="alert">{copy.unavailable}</p>
-	{:else if !rows.length}
-		<p role="status">{copy.empty}</p>
-	{:else}
+	{:else if rows.length}
 		<p>{copy.redacted}</p>
 		<ul>
 			{#each rows as hit, index (hit.id)}
@@ -155,13 +158,12 @@
 					{#if canReview(hit)}
 						<div class="review">
 							<Button variant="secondary" aria-labelledby="{label}-review {label}"
-								aria-disabled={busy} onfocus={() => focusedId = hit.id} onblur={() => focusedId = null}
+								aria-disabled={busy} aria-busy={busy}
+								onfocus={() => focusedId = hit.id} onblur={() => focusedId = null}
 								onclick={() => void review(hit)}>
 								<span id="{label}-review">{copy.review}</span>
 							</Button>
-							{#if busy}
-								<p role="status">{copy.opening}</p>
-							{:else if snapshot.failed.has(hit.id)}
+							{#if snapshot.failed.has(hit.id)}
 								<p role="alert">{copy.failed}</p>
 							{/if}
 						</div>
@@ -175,6 +177,10 @@
 <style>
 	.panel {
 		min-width: 0;
+		padding: var(--space-5);
+		border: 1px solid var(--border-default);
+		border-radius: var(--radius-md);
+		background: var(--surface-card);
 		color: var(--text-primary);
 		font-size: var(--text-sm);
 		overflow-wrap: anywhere;
@@ -183,6 +189,7 @@
 	h2 { font-size: var(--text-xl); }
 	h3 { font-size: var(--text-md); }
 	dt, p { color: var(--text-secondary); }
+	p[role="status"]:empty { position: absolute; }
 	p[role="alert"] { color: var(--danger-fg); }
 	ul { list-style: none; padding: 0; }
 	li, header, dl, dl div {
@@ -203,7 +210,7 @@
 	}
 	dl { column-gap: var(--space-5); }
 	dd { font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
-	header :global(.badge), .review :global(button) {
+	header > :global(span), .review :global(button) {
 		height: auto;
 		white-space: normal;
 		max-width: 100%;
@@ -232,14 +239,14 @@
 	}
 
 	@media (forced-colors: active) {
-		.panel, header :global(.badge), .review :global(button) {
+		.panel, .review :global(button) {
 			border: 1px solid ButtonBorder;
 			box-shadow: none;
 		}
 		li { border-color: ButtonBorder; }
 		.review :global(button[aria-disabled="true"]) { color: GrayText; border-color: GrayText; }
 		h2:focus-visible, .review :global(button:focus-visible) {
-			outline: 2px solid CanvasText;
+			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;
 		}

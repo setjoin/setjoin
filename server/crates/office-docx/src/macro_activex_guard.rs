@@ -258,7 +258,10 @@ fn content_types(root: Node<'_, '_>, names: &BTreeSet<String>) -> Result<()> {
             let part = required(child, "PartName")?
                 .strip_prefix('/')
                 .ok_or(Error::InvalidManifest)?;
-            let key = part_name(part)?;
+            let key = part_name(part).map_err(|err| match err {
+                Error::InvalidPackage => Error::InvalidManifest,
+                other => other,
+            })?;
             let rels = key.ends_with(".rels");
             if (key == DOCUMENT_PART && mime != NORMAL_DOCUMENT_TYPE) || !overrides.insert(key) {
                 return Err(Error::InvalidManifest);
@@ -491,6 +494,24 @@ mod tests {
             ("word/nested.DoCm", Error::MacroEnabled),
         ] {
             assert_eq!(scan(&[(part, "")]), Err(expected));
+        }
+    }
+
+    #[test]
+    fn malformed_override_paths_are_manifest_errors_without_masking_active_parts() {
+        for (path, expected) in [
+            ("/word/../item.xml", Error::InvalidManifest),
+            ("/word//item.xml", Error::InvalidManifest),
+            ("/word/%69tem.xml", Error::InvalidManifest),
+            ("/word/activeX/item.xml", Error::ActiveX),
+        ] {
+            let manifest = types(&format!(
+                r#"<Override PartName="{path}" ContentType="application/xml"/>"#
+            ));
+            assert_eq!(
+                inspect(&package(&manifest, &root_rels(), &[])),
+                Err(expected)
+            );
         }
     }
 

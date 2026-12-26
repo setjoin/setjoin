@@ -93,7 +93,7 @@ pub fn validate(
     let mut total = 0usize;
     for &entry in entries {
         validate_name(user_id, entry)?;
-        if !names.insert(entry.name) {
+        if !names.insert(entry.name.to_ascii_lowercase()) {
             return Err(Error::DuplicateName);
         }
         if operation == Operation::Get && entry.value.is_some() {
@@ -249,6 +249,33 @@ mod tests {
             ..PRIVATE
         };
         assert_eq!(validate(USER, &writer(), Get, &[entry]), Err(InvalidName));
+    }
+
+    #[test]
+    fn duplicate_names_ignore_ascii_case_within_each_namespace() {
+        let mixed = Entry {
+            name: "/shared/Comment",
+            ..SHARED
+        };
+        let private = Entry {
+            name: "/private/comment",
+            ..PRIVATE
+        };
+        let vendor = Entry {
+            name: "/private/vendor/EXAMPLE.org/Mail-Color_1",
+            ..PRIVATE
+        };
+        for op in [Get, Set] {
+            assert_eq!(
+                validate(USER, &writer(), op, &[SHARED, mixed]),
+                Err(DuplicateName)
+            );
+            assert_eq!(
+                validate(USER, &writer(), op, &[PRIVATE, vendor]),
+                Err(DuplicateName)
+            );
+            assert_eq!(validate(USER, &writer(), op, &[private, mixed]), Ok(()));
+        }
     }
 
     #[test]

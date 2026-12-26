@@ -16,6 +16,7 @@ pub mod lobby_rate_guard;
 pub mod record_quorum_gate;
 pub mod rtc;
 pub mod rtc_session_policy;
+pub mod screen_share_guard;
 pub mod screen_share_office_policy;
 pub mod sql;
 pub mod waiting_room_guard;

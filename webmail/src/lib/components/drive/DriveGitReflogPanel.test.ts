@@ -126,6 +126,19 @@ describe('DriveGitReflogPanel', () => {
 		expect(screen.getByRole('listitem')).not.toHaveTextContent(/OID|digest|Protected|Approved/);
 	});
 
+	it('formats the visible event count in the active locale', async () => {
+		const entries = Array.from({ length: 1000 }, (_, i) => ({
+			...update, sequence: i + 1, decision: 'refused' as const, protectedBranch: null,
+			refDigest: null, oldOid: null, newOid: null,
+		}));
+		render(DriveGitReflogPanel, { entries });
+		const status = screen.getByRole('status');
+		expect(status).toHaveTextContent('Events shown · 1,000');
+		setLocale('de');
+		await tick();
+		expect(status).toHaveTextContent('Angezeigte Ereignisse · 1.000');
+	});
+
 	it('keeps the filter focused across live language changes and translates the decision and role', async () => {
 		render(DriveGitReflogPanel, { entries: [update, blocked] });
 		const filter = screen.getByRole('button');
@@ -195,7 +208,8 @@ describe('DriveGitReflogPanel', () => {
 		expect(media('(forced-colors: none)')).toMatch(/:focus-visible[^}]*var\(--focus-ring\)/);
 		const forced = media('(forced-colors: active)');
 		expect(forced).toMatch(/ButtonBorder/i);
-		expect(forced).toMatch(/GrayText/i);
+		expect(forced).toMatch(/aria-pressed="true"[^}]*forced-color-adjust: none;[^}]*background: Highlight;[^}]*color: HighlightText/i);
+		expect(forced).toMatch(/aria-disabled="true"[^}]*background: Canvas;[^}]*color: GrayText;[^}]*border-color: GrayText/i);
 		expect(forced).toMatch(/:focus-visible[^}]*outline: 2px solid CanvasText;[^}]*box-shadow: none/i);
 	});
 });
