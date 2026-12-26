@@ -40,6 +40,8 @@ pub enum Source {
     Validation { sheet: usize, rule: usize },
     ConditionalFormat { sheet: usize, rule: usize },
     TableColumn { table: usize, column: usize },
+    PivotCalculatedField { pivot: usize, field: usize },
+    PivotCalculatedItem { pivot: usize, item: usize },
 }
 
 /// First occurrence per risk, using zero-based indices and no source strings.
@@ -116,11 +118,14 @@ fn network_path(text: &str) -> bool {
     }
     // Match schemes at token boundaries, so e.g. "profile:" is ordinary text.
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != ':')
-        .filter_map(|token| token.split_once(':'))
-        .any(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("smb")
-                || scheme.eq_ignore_ascii_case("cifs")
-                || scheme.eq_ignore_ascii_case("file")
+        .any(|token| {
+            let mut parts = token.split(':');
+            parts.next_back(); // Only the last segment lacks a trailing colon.
+            parts.any(|scheme| {
+                scheme.eq_ignore_ascii_case("smb")
+                    || scheme.eq_ignore_ascii_case("cifs")
+                    || scheme.eq_ignore_ascii_case("file")
+            })
         })
 }
 
@@ -136,9 +141,9 @@ fn check_function(name: &str, args: Option<&[Expr]>) -> Result<(), Risk> {
         "DDE" => Err(Risk::Dde),
         "CALL" | "EXEC" | "RUN" | "REGISTER" | "EVALUATE" => Err(Risk::NativeCall),
         "REGISTER.ID" => Err(Risk::RegisterId),
-        "IMAGE" | "STOCKHISTORY" | "INDIRECT" | "TRANSLATE" | "DETECTLANGUAGE" => {
-            Err(Risk::ExternalReference)
-        }
+        "IMAGE" | "STOCKHISTORY" | "INDIRECT" | "TRANSLATE" | "DETECTLANGUAGE" | "CUBEMEMBER"
+        | "CUBEMEMBERPROPERTY" | "CUBEKPIMEMBER" | "CUBERANKEDMEMBER" | "CUBESET"
+        | "CUBESETCOUNT" | "CUBEVALUE" => Err(Risk::ExternalReference),
         "HYPERLINK" => match args {
             Some([Expr::Text(url)] | [Expr::Text(url), _]) if literal_https(url) => Ok(()),
             _ => Err(Risk::UnsafeHyperlink),
@@ -365,6 +370,16 @@ impl Scanner {
                 }
             }
         }
+        for (pivot, table) in book.pivot_tables().iter().enumerate() {
+            self.charge(0)?;
+            let definition = table.definition();
+            for (field, formula) in definition.calculated_fields.values().enumerate() {
+                self.formula(Source::PivotCalculatedField { pivot, field }, formula)?;
+            }
+            for (item, calc) in definition.calculated_items.iter().enumerate() {
+                self.formula(Source::PivotCalculatedItem { pivot, item }, &calc.formula)?;
+            }
+        }
         if book
             .meta
             .defined_names
@@ -501,6 +516,25 @@ mod tests {
     }
 
     #[test]
+    fn cube_functions_are_external_references() {
+        for name in [
+            "CUBEMEMBER",
+            "CUBEMEMBERPROPERTY",
+            "CUBEKPIMEMBER",
+            "CUBERANKEDMEMBER",
+            "CUBESET",
+            "CUBESETCOUNT",
+            "CUBEVALUE",
+        ] {
+            assert_eq!(
+                scan_formula(&format!("{name}(A1,B1)")),
+                Err(Risk::ExternalReference),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn hyperlinks_require_a_complete_literal_https_target() {
         for target in [
             "http://example.org",
@@ -558,6 +592,29 @@ mod tests {
             scan_formula(r"='\\host\share\[Book.xlsx]Data'!A1"),
             Err(Risk::NetworkPath)
         );
+    }
+
+    #[test]
+    fn colon_prefixed_network_schemes_are_blocked_and_quoted() {
+        for path in [
+            "url:smb://evil/share",
+            "note:cifs://evil/share",
+            "see:file://evil/share",
+            "https://example.org/p:smb://evil/share",
+            "a:b:FiLe:share",
+        ] {
+            assert_eq!(
+                scan_formula(&format!(r#"="{path}""#)),
+                Err(Risk::NetworkPath)
+            );
+            assert_eq!(scan_csv_field(path), Err(Risk::NetworkPath));
+            assert_eq!(quote_csv_field(path), Ok(format!("\"'{path}\"")));
+        }
+        for field in ["profile:", "note:file"] {
+            assert_eq!(scan_formula(&format!(r#"="{field}""#)), Ok(()));
+            assert_eq!(scan_csv_field(field), Ok(()));
+            assert_eq!(quote_csv_field(field), Ok(format!("\"{field}\"")));
+        }
     }
 
     #[test]
@@ -706,6 +763,73 @@ mod tests {
             report.findings().get(&Risk::Rtd),
             Some(&Source::Validation { sheet: 0, rule: 0 })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scans_imported_pivot_field_and_item_formulas() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::pivot::{CalculatedItem, PivotDefinition, PivotSource};
+        use crate::TotalsRowFunction::Sum;
+        use std::io::{Cursor, Read, Write};
+        use zip::write::SimpleFileOptions;
+
+        let mut book = Workbook::with_sheet_name("Data")?;
+        let start = CellAddr::new(1, 1)?;
+        let end = CellAddr::new(2, 2)?;
+        book.set_cell_value(0, start, CellValue::Text("Dept".into()))?;
+        book.set_cell_value(0, CellAddr::new(1, 2)?, CellValue::Text("Amount".into()))?;
+        book.set_cell_value(0, CellAddr::new(2, 1)?, CellValue::Text("West".into()))?;
+        book.set_cell_value(0, end, CellValue::Number(10.0))?;
+        let source = PivotSource::Range {
+            sheet: "Data".into(),
+            start,
+            end,
+        };
+        let mut def = PivotDefinition::new("Sales", source, "Data", CellAddr::new(1, 4)?);
+        def.rows.push("Dept".into());
+        def.values.push(("Amount".into(), Sum));
+        def.calculated_fields
+            .insert("Tax".into(), "Amount*2".into());
+        def.calculated_items.push(CalculatedItem {
+            field: "Dept".into(),
+            name: "Double".into(),
+            formula: "West*2".into(),
+        });
+        book.add_pivot(def)?;
+        book.refresh_pivot("Sales")?;
+        let bytes = book.to_bytes()?;
+        assert!(scan_xlsx(&bytes).is_clean());
+
+        // Imported formulas are uncompiled until refresh. Change only the cache XML.
+        const CACHE: &str = "xl/pivotCache/pivotCacheDefinition1.xml";
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for index in 0..archive.len() {
+            let mut part = archive.by_index(index)?;
+            if part.name()? == CACHE {
+                let mut xml = String::new();
+                part.read_to_string(&mut xml)?;
+                let xml = xml
+                    .replace("Amount*2", "WEBSERVICE (A1)")
+                    .replace("West*2", "INDIRECT(A1)");
+                output.start_file(CACHE, SimpleFileOptions::DEFAULT)?;
+                output.write_all(xml.as_bytes())?;
+            } else {
+                output.raw_copy_file(part)?;
+            }
+        }
+        let bytes = output.finish()?.into_inner();
+        let imported = Workbook::from_bytes(&bytes)?;
+        for report in [scan_workbook(&imported), scan_xlsx(&bytes)] {
+            assert_eq!(
+                report.findings().get(&Risk::WebService),
+                Some(&Source::PivotCalculatedField { pivot: 0, field: 0 })
+            );
+            assert_eq!(
+                report.findings().get(&Risk::ExternalReference),
+                Some(&Source::PivotCalculatedItem { pivot: 0, item: 0 })
+            );
+        }
         Ok(())
     }
 

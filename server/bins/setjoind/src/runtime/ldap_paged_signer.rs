@@ -20,7 +20,9 @@ impl RingHmacCookieSigner {
         expect(dead_code, reason = "LDAP paging is not enabled yet")
     )]
     pub(super) fn new(key_bytes: &[u8]) -> Option<Self> {
-        if !(MIN_KEY_BYTES..=MAX_KEY_BYTES).contains(&key_bytes.len()) {
+        if !(MIN_KEY_BYTES..=MAX_KEY_BYTES).contains(&key_bytes.len())
+            || key_bytes.iter().all(|&b| b == 0)
+        {
             return None;
         }
         Some(Self {
@@ -50,9 +52,15 @@ mod tests {
     };
 
     #[test]
+    fn rejects_all_zero_keys_at_valid_lengths() {
+        assert!(RingHmacCookieSigner::new(&[0; MIN_KEY_BYTES]).is_none());
+        assert!(RingHmacCookieSigner::new(&[0; MAX_KEY_BYTES]).is_none());
+    }
+
+    #[test]
     fn key_and_message_limits_fail_closed() {
-        for len in 0..32 {
-            assert!(RingHmacCookieSigner::new(&[0; 32][..len]).is_none());
+        for len in 0..MIN_KEY_BYTES {
+            assert!(RingHmacCookieSigner::new(&vec![1; len]).is_none());
         }
         assert!(RingHmacCookieSigner::new(&[1; MAX_KEY_BYTES + 1]).is_none());
         let signer = RingHmacCookieSigner::new(&[1; MAX_KEY_BYTES]).unwrap();

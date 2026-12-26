@@ -94,7 +94,14 @@ impl TransitionCache {
     pub fn transitions(&self) -> &[Transition] {
         let first = self.changes.partition_point(|t| t.at < self.window.start);
         let end = self.changes.partition_point(|t| t.at < self.window.end);
-        &self.changes[first..end]
+        self.changes.get(first..end).unwrap_or_default()
+    }
+
+    fn offset_before(&self, index: usize) -> Offset {
+        index
+            .checked_sub(1)
+            .and_then(|i| self.changes.get(i))
+            .map_or(self.initial, |t| t.to)
     }
 
     pub fn offset_at(&self, at: Timestamp) -> Result<Offset> {
@@ -102,7 +109,7 @@ impl TransitionCache {
             return Err(OutOfRange);
         }
         let index = self.changes.partition_point(|t| t.at <= at);
-        Ok(self.changes[..index].last().map_or(self.initial, |t| t.to))
+        Ok(self.offset_before(index))
     }
 
     /// Apply the event expander's gap/fold policy before checking the window.
@@ -111,7 +118,7 @@ impl TransitionCache {
         let index = self
             .changes
             .partition_point(|t| t.from.max(t.to).to_datetime(t.at) <= local);
-        let mut offset = self.changes[..index].last().map_or(self.initial, |t| t.to);
+        let mut offset = self.offset_before(index);
         let mut skip = false;
         if let Some(t) = self.changes.get(index) {
             if local >= t.from.min(t.to).to_datetime(t.at) {
