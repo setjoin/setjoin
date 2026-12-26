@@ -1093,6 +1093,40 @@ inactive is a recommendation. Original compatibility remains unverified.
 The pure model opens no files, loads no add-ins and executes or migrates
 nothing. Live inventory, approval and UI wiring and host validation remain pending.
 
+### Windows COM/VSTO boundary (#1051)
+
+[`comVstoBoundary.ts`](src/lib/extensions/comVstoBoundary.ts) compares synthetic
+metadata with an independent review and an isolated Windows Office profile.
+Only an exact approved sample with trusted signature evidence, scoped permissions,
+matching Office build, process bitness, dependencies, user registration and a
+restore point can be a trial candidate. Browser and Electron always refuse
+native loading and execution. Ribbon commands and task panes are possible web
+replacements. They provide no evidence of original compatibility.
+
+The [pure tests](src/lib/extensions/comVstoBoundary.test.ts) cover refusal and
+exit decisions. Exit records describe required cleanup without performing it.
+Rollout remains off. Live inventory, signature and approval checks, UI wiring,
+isolated Office comparison and verified restoration remain pending. Production
+Office stays untouched.
+
+### Scripts, cloud connectors and Python in Excel (#1052)
+
+[`assessScriptsConnectors`](src/lib/extensions/scriptsConnectorsAssessment.ts)
+is a pure assessment of synthetic metadata. Only a workbook-only Office Script
+rewrite without secrets or egress is a local candidate. Cloud paths require
+a matching script service, connector provider or Python compute service,
+isolated processing of selected inputs and separate transfer approval. Other
+paths are unsupported. For authorized samples the model compares redacted
+trigger, input, output, return type, retry, offline, replay and revocation
+labels for the same operation. Missing evidence,
+uncertain reproducibility or an unavailable required service keeps review
+pending. Differences, denials and revocations block it.
+
+[Synthetic tests](src/lib/extensions/scriptsConnectorsAssessment.test.ts) cover
+these rules and English, Chinese and German summaries. Keep the original tool.
+Nothing runs, uploads a workbook or requests system access. Live UI, approval
+and service wiring and authorized comparisons with originals remain pending.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
@@ -1113,6 +1147,22 @@ invalidate the session and require fresh approval, even for a version-only
 change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
+
+### Outlook mailbox actions (#1156)
+
+[`officeJsOutlook.ts`](src/lib/extensions/officeJsOutlook.ts) is a pure model
+for one approved Outlook add-in and item revision. The trusted shell supplies
+the exact build, verified mailbox service, APIs, mailbox kind and effective
+grants. Read, compose, attachment access, delegated or shared use and
+`OnMessageSend` require separate grants. Missing evidence blocks the action.
+Call `changeContext` on sender, item, mailbox or login changes (`null` on
+sign-out) and `revoke` on permission loss. Bind work to the abort signal and
+check `finish` against the current context before using a result. Send review
+cancels pending edits and accepts one explicit verdict. No mail is sent.
+
+[Tests](src/lib/extensions/officeJsOutlook.test.ts) use synthetic inputs only.
+Rollout stays off. Live host and gateway wiring, event delivery and comparison
+with an approved original add-in in isolated Outlook Classic remain pending.
 
 ### Office.js document operations (#1155)
 
