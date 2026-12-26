@@ -20,6 +20,7 @@ pub mod idle_notify;
 pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;
+pub mod move_batch_guard;
 pub mod multiappend_batch_plan;
 pub mod notify_event_guard;
 mod oauth;
