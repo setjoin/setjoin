@@ -47,6 +47,8 @@
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
 //! Internal pivots use the workbook date system and require explicit refresh.
 //! See [`pivot`] for the public model.
+//! [`power_query`] previews and refreshes approved in-memory snapshots
+//! independently of XLSX loading and formula calculation.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -95,6 +97,7 @@ mod limits;
 mod model;
 mod names;
 pub mod pivot;
+pub mod power_query;
 pub mod print_pdf;
 mod recalc;
 mod spill;

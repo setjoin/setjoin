@@ -34,6 +34,17 @@ fn tight_limits() -> Limits {
 proptest! {
     #![proptest_config(cfg())]
 
+    #[test]
+    fn snapshot_plan_and_cache_reject_malformed_input_safely(
+        text in "\\PC{0,160}",
+        bytes in proptest::collection::vec(any::<u8>(), 0..2048)
+    ) {
+        use crate::power_query::{Policy, Query};
+        let plan = format!("Target\tData\tA1:A5\nSource\tCsv\thttps://a.test\tteam\tPrivate\t3\nColumn\td\tDate\nTable.SelectRows\td\t=\t{text}");
+        let _ = Query::parse(&plan);
+        prop_assert!(Query::reopen(&bytes, &Policy::default()).is_err());
+    }
+
     /// Arbitrary package bytes must fail as a `Result`, never panic.
     #[test]
     fn arbitrary_package_bytes_never_panic(raw in proptest::collection::vec(any::<u8>(), 0..2048)) {
