@@ -30,6 +30,9 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+#[path = "functions_x12.rs"]
+mod functions_x12;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -2653,23 +2656,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 Value::error(ERR_NUM)
             }
         }
-        "CONCAT" | "CONCATENATE" => {
-            let mut output = String::new();
-            let mut units = 0usize;
-            for arg in args {
-                let text = match flatten_text(arg) {
-                    Ok(text) => text,
-                    Err(value) => return value,
-                };
-                if !ctx.charge_text(&text) {
-                    return Value::error(ERR_VALUE);
-                }
-                if !append_within_text_limit(&mut output, &mut units, &text) {
-                    return Value::error(ERR_VALUE);
-                }
-            }
-            Value::Text(output)
-        }
         "LEN" => {
             if args.len() != 1 {
                 return Value::error(ERR_VALUE);
@@ -2790,23 +2776,13 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             let selected: String = text.chars().skip(start).take(count).collect();
             Value::Text(selected)
         }
-        "VALUE" => {
-            if args.len() != 1 {
-                return Value::error(ERR_VALUE);
-            }
-            match args.into_iter().next().map(Value::coerce_number) {
-                Some(Ok(number)) => Value::Number(number),
-                Some(Err(literal)) => Value::Error(literal),
-                None => Value::error(ERR_VALUE),
-            }
-        }
         "TRUE" | "FALSE" => {
             if !args.is_empty() {
                 return Value::error(ERR_VALUE);
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => functions_x12::evaluate(name, args, ctx),
     }
 }
 

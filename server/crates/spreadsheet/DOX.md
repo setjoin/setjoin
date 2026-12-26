@@ -337,9 +337,9 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
+level. Scalar-only arguments reject multi-cell ranges with `#VALUE!`.
+C04 handles arrays, spills and explicit implicit intersection.
+Errors propagate left to right for binary operators and in argument
 order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
 the selected/failed arguments as needed, while malformed-arity calls to those
 six functions still evaluate their provided arguments so cycle or missing-cell
@@ -368,7 +368,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins include `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -378,9 +378,65 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### X12 text functions
+
+`src/functions_x12.rs` is a private child of the evaluator (#1086).
+The same dispatch accepts case-insensitive names with an optional `_xlfn.`
+prefix. The following deterministic profile never reads host locale settings.
+Examples and expected results come from synthetic workbook tests.
+
+| Function | Result and supported behavior |
+| --- | --- |
+| ARRAYTOTEXT | One text value. Mode 0 joins row-major entries with comma-space. Mode 1 uses braces, commas between columns and semicolons between rows. |
+| BAHTTEXT | Thai baht and satang words, including zero and negative amounts. Absolute value must stay below one trillion baht before and after rounding. |
+| DOLLAR | Text with a dollar sign, grouped thousands and parentheses for negative numbers. |
+| FIXED | Text with optional grouping suppression. Both FIXED and DOLLAR default to two decimals and truncate the places argument to an integer in −308…308. |
+| NUMBERVALUE | Finite number. Defaults to decimal point and grouping comma. Uses the first scalar of each explicit separator, ignores whitespace and grouping before the decimal, and applies each trailing percent sign. Equal or empty separators fail. |
+| T | Text unchanged, other non-error values become empty text. Maps over arrays. |
+| VALUE | Finite number from decimal or exponent text with optional US grouping, dollar sign, parentheses or one trailing percent. ISO calendar dates and 24-hour times with optional seconds yield 1900-system serials or day fractions. |
+| VALUETOTEXT | Text per element. Both conversion functions render error values as text and in mode 1 surround strings with quotes and double embedded quotes. Other modes outside 0 and 1 fail. |
+| CONCAT | Text from up to 253 arguments, including sparse ranges and arrays in row-major order. |
+| CONCATENATE | Legacy text join for up to 255 scalar arguments. |
+| TEXTAFTER | Text after the requested non-overlapping delimiter, or the typed fallback (default `#N/A`). |
+| TEXTBEFORE | Text before the same match. Negative instances search from the end. Mode 1 compares uppercase Unicode scalars. Match-end adds the search boundary as a final match. An empty delimiter matches immediately. |
+| TEXTJOIN | Text from up to 252 inputs, cycling a delimiter list. Ignoring empty entries skips blanks and empty text. Keeping them preserves absent cells. |
+| TEXTSPLIT | Rectangular spill with optional row delimiters. Row matches precede column matches, with list order breaking ties. Empty delimiters fail. Empty fields are retained by default. Ignoring all fields yields `#CALC!`. Short rows use the supplied scalar pad or `#N/A`. |
+| REPLACE | Text with a one-based Unicode scalar span replaced. Positions beyond the end append. |
+| REPLACEB | Deterministic DBCS approximation. ASCII and half-width katakana U+FF61…U+FF9F occupy one byte, other scalars two. Each retained half of a cut character becomes one ASCII space. |
+| REPT | Text repeated a nonnegative number of times, dropping fractional repetitions. |
+| SUBSTITUTE | Case-sensitive literal replacement of all non-overlapping matches or one positive occurrence. Empty search text leaves the source intact. |
+| TEXT | Text rendered using the bounded format profile below. |
+
+Numbers use the evaluator's shortest decimal display. Fixed-point rounding
+uses decimal digits with ties away from zero, including baht to satang.
+`TEXT` accepts up to 255 UTF-16 units and four semicolon-separated sections
+(positive, negative, zero and text), quoted literals, backslash escapes,
+`General`, `@`, one contiguous numeric mask with `0`, `#`, grouping comma,
+decimal point and percent scaling. Date/time tokens cover `y` through
+`yyyy`, `m` through `mmmm`, `d` through `dddd`, `h`/`hh`, `s`/`ss` and
+`AM/PM`. Names are English. Minutes follow hours or precede seconds.
+Serial 60 retains Excel's fictitious leap day. Scientific, fraction,
+conditional, color, elapsed-time and locale-specific masks are outside
+this profile. Invalid formats and arguments return `#VALUE!`.
+
+Input errors propagate except when rendered as data, supplied as a pad or
+in an unused fallback. Text growth is checked against 32,767 UTF-16 units
+per cell, with overflow yielding `#VALUE!`. Repetition checks the product
+before allocation. Joins check each append. Split borrows slices from the
+bounded source and checks the rectangle against 65,536 cells and repeated
+padding against 1 MiB before allocating output. Delimiter comparisons and
+expanded array text consume the C02 work budget. Budget exhaustion aborts
+recalculation without committing partial caches.
+
+`tests/x12_text_format.rs` checks exact values, types, errors and spill
+coordinates. Numeric examples use zero absolute and relative tolerance.
+For each function the suite calculates a clean workbook, replaces each
+formula cache with 999999, reopens, evaluates, runs incremental calculation,
+edits the source, compares incremental and full results, then saves, reopens
+and recalculates. **Native Windows Excel LTSC 2024 applicability, locale
+parity and independent reopen remain pending** for all 19 functions.
 
 ### Defined-name API
 
@@ -897,12 +953,10 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 and X12 describe the supported array and text behavior. Volatile
+  functions, full locale/date formatting parity, Excel's General-format
+  rendering for numbers and complex accounting formats remain outside
+  this profile. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
