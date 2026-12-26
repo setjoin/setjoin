@@ -2,8 +2,8 @@
 //! server seconds and supply fresh, independently resolved device evidence.
 //! The caller owns provisioning, folder authorization, disconnect backoff
 //! and cancelling waits on access changes. Replay committed terminal states
-//! before serving traffic after restart or guard replacement. A clock fault
-//! leaves state untouched. Replay any concurrent stop with a valid timestamp.
+//! before serving traffic after restart or guard replacement. Terminal stops
+//! cancel waits and latch even on clock faults. Rebuild after fence overflow.
 #![forbid(unsafe_code)]
 
 pub use crate::eas_ping_backoff_guard::Device;
@@ -109,18 +109,12 @@ impl Guard {
 
     /// Process a committed access change without opening a poll.
     pub fn refresh(&mut self, target: Binding, device: Device, now: i64) -> Result<(), Denial> {
-        self.check(target, device, now, 0)?;
+        self.check(target, device, now)?;
         self.last_seen = now;
         Ok(())
     }
 
-    fn check(
-        &mut self,
-        target: Binding,
-        device: Device,
-        now: i64,
-        seconds: u32,
-    ) -> Result<i64, Denial> {
+    fn check(&mut self, target: Binding, device: Device, now: i64) -> Result<(), Denial> {
         if target.tenant_id != self.policy.tenant_id || device.binding != target {
             return Err(Denial::BindingMismatch);
         }
@@ -136,18 +130,12 @@ impl Guard {
             None
         };
         // A live stop takes precedence even when the clock is unusable.
-        let Some(deadline) = now
-            .checked_add(i64::from(seconds))
-            .filter(|_| now >= 0 && now >= self.last_seen)
-        else {
-            return Err(terminal.unwrap_or(Denial::InvalidClock));
-        };
-        if terminal.is_some() || device.state != Some(State::Allowed) {
-            self.last_seen = now;
-            self.active.retain(|p| p.binding != target);
-            if terminal.is_none() {
-                return Err(Denial::DeviceNotAllowed);
+        let valid_time = now >= 0 && now >= self.last_seen;
+        if terminal.is_some() {
+            if valid_time {
+                self.last_seen = now;
             }
+            self.active.retain(|p| p.binding != target);
         }
         if let Some((_, reason)) = self.fences.iter_mut().find(|(b, _)| *b == target) {
             if terminal == Some(Denial::WipeFenced) {
@@ -158,14 +146,25 @@ impl Guard {
         if let Some(reason) = terminal {
             if self.fences.len() >= MAX_FENCES || self.fences.try_reserve(1).is_err() {
                 // A forgotten fence could allow stale evidence to reopen a
-                // poll. Refuse new waits until this tenant is rebuilt.
+                // poll. Refuse delivery and admission until rebuilt.
                 self.sealed = true;
             } else {
                 self.fences.push((target, reason));
             }
             return Err(reason);
         }
-        Ok(deadline)
+        if self.sealed {
+            return Err(Denial::Capacity);
+        }
+        if !valid_time {
+            return Err(Denial::InvalidClock);
+        }
+        if device.state != Some(State::Allowed) {
+            self.last_seen = now;
+            self.active.retain(|p| p.binding != target);
+            return Err(Denial::DeviceNotAllowed);
+        }
+        Ok(())
     }
 
     /// Only success reserves a wait. Status 5 and 6 hints describe a retry,
@@ -177,11 +176,11 @@ impl Guard {
         ping: Ping<'_>,
         now: i64,
     ) -> Result<Poll, Denial> {
-        let deadline = self.check(target, device, now, ping.heartbeat_seconds)?;
-        if self.sealed {
-            return Err(Denial::Capacity);
-        }
+        self.check(target, device, now)?;
         self.policy.validate(ping)?;
+        let deadline = now
+            .checked_add(i64::from(ping.heartbeat_seconds))
+            .ok_or(Denial::InvalidClock)?;
 
         self.last_seen = now;
         self.active.retain(|p| p.deadline > now);
@@ -215,7 +214,7 @@ impl Guard {
     /// At the deadline only a timeout is valid. Another admission may already
     /// have reclaimed the expired wait, in which case discard the callback.
     pub fn finish(&mut self, poll: Poll, device: Device, now: i64) -> Result<Completion, Denial> {
-        self.check(poll.binding, device, now, 0)?;
+        self.check(poll.binding, device, now)?;
         let Some(index) = self.active.iter().position(|p| p.id == poll.id) else {
             return Err(Denial::StalePoll);
         };
@@ -252,7 +251,8 @@ impl Policy {
         for id in ping.folder_ids {
             if id.len() > MAX_ID_BYTES
                 || *id == "0"
-                || id.trim().is_empty()
+                || id.is_empty()
+                || id.trim() != *id
                 || id.chars().any(forbidden)
             {
                 return Err(Denial::InvalidFolder);
@@ -267,9 +267,9 @@ fn forbidden(c: char) -> bool {
         || matches!(
             c,
             '\u{00ad}' | '\u{034f}' | '\u{0600}'..='\u{0605}' | '\u{061c}' | '\u{06dd}'
-                | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{180e}'
+                | '\u{070f}' | '\u{0890}'..='\u{0891}' | '\u{08e2}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
                 | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-                | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+                | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
                 | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}'
                 | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e007f}'
         )
@@ -371,10 +371,12 @@ mod tests {
                 heartbeat_seconds,
                 ..PING
             };
-            assert_eq!(
-                guard.admit(d.binding, d, ping, 0).err(),
-                Some(Denial::InvalidHeartbeat { suggested_seconds })
-            );
+            for now in [0, i64::MAX] {
+                assert_eq!(
+                    guard.admit(d.binding, d, ping, now).err(),
+                    Some(Denial::InvalidHeartbeat { suggested_seconds })
+                );
+            }
         }
         assert!(guard.active.is_empty());
         for heartbeat_seconds in [120, 600] {
@@ -400,7 +402,16 @@ mod tests {
             attempt(&["x", "x", "x"]),
             Some(Denial::TooManyFolders { max_folders: 2 })
         );
-        for bad in ["", " ", "0", &"x".repeat(257)] {
+        for bad in [
+            "",
+            " ",
+            "0",
+            " 0 ",
+            " inbox ",
+            "inbox ",
+            " inbox",
+            &"x".repeat(257),
+        ] {
             assert_eq!(attempt(&["sent", bad]), Some(Denial::InvalidFolder));
         }
         for c in [
@@ -411,6 +422,8 @@ mod tests {
             '\u{ad}',
             '\u{34f}',
             '\u{61c}',
+            '\u{115f}',
+            '\u{1160}',
             '\u{180e}',
             '\u{200b}',
             '\u{200f}',
@@ -418,7 +431,9 @@ mod tests {
             '\u{2029}',
             '\u{202e}',
             '\u{2066}',
+            '\u{3164}',
             '\u{feff}',
+            '\u{ffa0}',
             '\u{e0001}',
             '\u{e007f}',
         ] {
@@ -508,21 +523,32 @@ mod tests {
         let (mut guard, d) = fixture();
         assert_eq!(start(&mut guard, d, -1).err(), Some(Denial::InvalidClock));
         let poll = start(&mut guard, d, 10).unwrap();
-        let wiped = Device {
-            remote_wipe: RemoteWipe::Pending,
-            ..d
-        };
         for now in [-1, 9, i64::MAX - 119] {
             assert_eq!(start(&mut guard, d, now).err(), Some(Denial::InvalidClock));
-            assert_eq!(
-                start(&mut guard, wiped, now).err(),
-                Some(Denial::WipeFenced)
-            );
         }
         assert_eq!(guard.finish(poll, d, 9), Err(Denial::InvalidClock));
         assert_eq!(guard.finish(poll, d, 10), Ok(Completion::BeforeDeadline));
         let last = start(&mut guard, d, i64::MAX - 120).unwrap();
         assert_eq!(last.deadline(), i64::MAX);
+
+        for now in [-1, 9, i64::MAX - 119] {
+            let (mut guard, d) = fixture();
+            let poll = start(&mut guard, d, 10).unwrap();
+            let wiped = Device {
+                remote_wipe: RemoteWipe::Pending,
+                ..d
+            };
+            assert_eq!(
+                start(&mut guard, wiped, now).err(),
+                Some(Denial::WipeFenced)
+            );
+            assert!(guard.active.is_empty());
+            assert_eq!(guard.last_seen, now.max(10));
+            assert_eq!(guard.finish(poll, d, -1), Err(Denial::WipeFenced));
+            for retry in [now, 10, i64::MAX] {
+                assert_eq!(start(&mut guard, d, retry).err(), Some(Denial::WipeFenced));
+            }
+        }
     }
 
     #[test]
@@ -620,7 +646,7 @@ mod tests {
             remote_wipe: RemoteWipe::Pending,
             ..d
         };
-        assert_eq!(start(&mut guard, wiped, 1).err(), Some(Denial::WipeFenced));
+        assert_eq!(start(&mut guard, wiped, -1).err(), Some(Denial::WipeFenced));
         assert_eq!(start(&mut guard, d, 1).err(), Some(Denial::WipeFenced));
         assert!(start(&mut guard, device(1, 7, 42, 2), 1).is_ok());
     }
@@ -629,6 +655,8 @@ mod tests {
     fn exhausted_fences_never_reopen_dropped_terminal_bindings() {
         let (mut guard, d) = fixture();
         let other = device(1, 7, 43, 1);
+        let allowed = device(1, 7, 44, 1);
+        let poll = start(&mut guard, allowed, 0).unwrap();
         for generation in 1..=u64::try_from(MAX_FENCES).unwrap() {
             let entry = device(1, 7, 43, generation);
             guard.fences.push((entry.binding, Denial::Revoked));
@@ -639,6 +667,11 @@ mod tests {
         };
         assert_eq!(guard.refresh(d.binding, wiped, 0), Err(Denial::WipeFenced));
         assert_eq!(start(&mut guard, d, 1).err(), Some(Denial::Capacity));
+        assert_eq!(
+            guard.refresh(allowed.binding, allowed, 1),
+            Err(Denial::Capacity)
+        );
+        assert_eq!(guard.finish(poll, allowed, 1), Err(Denial::Capacity));
         assert_eq!(start(&mut guard, other, 1).err(), Some(Denial::Revoked));
     }
 }

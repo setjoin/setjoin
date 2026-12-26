@@ -192,6 +192,7 @@ impl AlarmState {
 #[derive(Default)]
 struct EventState {
     uid: bool,
+    organizer: bool,
     alarms: usize,
     count: Option<usize>,
 }
@@ -277,15 +278,17 @@ impl Scan {
             {
                 self.event.uid = true
             }
-            (Event, "ATTENDEE" | "ORGANIZER") => {
-                if name == "ATTENDEE" {
-                    charge(
-                        &mut self.counts.attendees,
-                        1,
-                        MAX_ATTENDEES,
-                        TooManyAttendees,
-                    )?;
-                }
+            (Event, "ORGANIZER") if !self.event.organizer => {
+                check_address(value)?;
+                self.event.organizer = true;
+            }
+            (Event, "ATTENDEE") => {
+                charge(
+                    &mut self.counts.attendees,
+                    1,
+                    MAX_ATTENDEES,
+                    TooManyAttendees,
+                )?;
                 check_address(value)?;
             }
             (Event, "RRULE") => {
@@ -604,6 +607,21 @@ mod tests {
                 occurrences: 6,
             })
         );
+    }
+
+    #[test]
+    fn organizer_is_singleton_per_event() {
+        let first = "ORGANIZER:mailto:first@example.test";
+        let second = "organizer;CN=Second:mailto:second@example.test";
+        for duplicate in [first, second] {
+            assert_eq!(
+                one(&format!("{first}\r\n{duplicate}")),
+                Err(InvalidCalendar)
+            );
+        }
+        let a = event(&format!("{first}\r\n"));
+        let b = event(&format!("{second}\r\n")).replace("UID:one", "UID:two");
+        assert_eq!(scan(&(a + &b)).map(|counts| counts.events), Ok(2));
     }
 
     #[test]

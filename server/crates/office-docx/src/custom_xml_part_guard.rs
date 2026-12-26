@@ -341,12 +341,13 @@ fn check_nodes(doc: &Document<'_>, report: &mut Report) -> Result<()> {
     Ok(())
 }
 
-// Keep the unmatched suffix of a scheme across whitespace and text nodes.
-// Each scheme has a distinct first letter. Start only at a token boundary
-// so ordinary labels such as "metadata:" are not treated as data URIs.
+// A character can continue one scheme and start another across whitespace
+// or text nodes. Start only at token boundaries to allow labels like "metadata:".
+const SCHEMES: [&str; 4] = ["javascript:", "vbscript:", "script:", "data:"];
+
 #[derive(Default)]
 struct ValueScanner {
-    pending: &'static str,
+    pending: [&'static str; SCHEMES.len()],
 }
 
 impl ValueScanner {
@@ -361,15 +362,14 @@ impl ValueScanner {
                 continue;
             }
             let c = c.to_ascii_lowercase();
-            self.pending = match self.pending.strip_prefix(c) {
-                Some("") => return Err(Error::UnsafeContent),
-                Some(tail) => tail,
-                None if boundary => ["javascript:", "vbscript:", "script:", "data:"]
-                    .into_iter()
-                    .find_map(|scheme| scheme.strip_prefix(c))
-                    .unwrap_or_default(),
-                None => "",
-            };
+            for (pending, scheme) in self.pending.iter_mut().zip(SCHEMES) {
+                *pending = match pending.strip_prefix(c) {
+                    Some("") => return Err(Error::UnsafeContent),
+                    Some(tail) => tail,
+                    None if boundary => scheme.strip_prefix(c).unwrap_or_default(),
+                    None => "",
+                };
+            }
             boundary = !c.is_ascii_alphanumeric();
         }
         Ok(())
@@ -594,6 +594,10 @@ mod tests {
             "<e a='JaVa&#x53;cript&#58;private'/>",
             "<e a=' d a t a :text/plain,x'/>",
             "java<!-- split -->script:private",
+            r#"<e a="ja vbscript:private"/>"#,
+            "ja vbscript:private",
+            "ja<!-- -->vbscript:private",
+            "<lang>ja</lang><url>vbscript:private</url>",
             "vb<![CDATA[ScRiPt:]]>private",
             "ja\tva\r\nscript:private",
             "da<e/>ta:private",

@@ -12,13 +12,15 @@ use crate::multiappend_batch_plan::{MAX_BATCH_BYTES, MAX_LITERAL_BYTES, MAX_MESS
 use std::sync::Mutex;
 
 pub const LITERAL_MINUS_BYTES: u64 = 4096;
+pub const MAX_PRE_AUTH_LITERALS: usize = 4;
 pub const WINDOW_SECONDS: i64 = 60;
 // Allow four full MULTIAPPEND batches per tenant at the hard ceilings.
 pub const MAX_TENANT_BYTES: u64 = 4 * MAX_BATCH_BYTES;
 pub const MAX_TENANT_LITERALS: usize = 4 * MAX_MESSAGES;
 
 /// The pre-auth ceiling applies to the entire command as well as each
-/// literal. Tenant limits apply independently to active and recent work.
+/// literal. Tenant limits apply independently to active and recent work
+/// in each authentication state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Policy {
     pub max_pre_auth_bytes: u64,
@@ -121,11 +123,22 @@ struct Usage {
     recent: [Bucket; WINDOW_SECONDS as usize],
 }
 
+impl Default for Usage {
+    fn default() -> Self {
+        Self {
+            active: Totals::default(),
+            last_now: 0,
+            recent: [Bucket::default(); WINDOW_SECONDS as usize],
+        }
+    }
+}
+
 /// Constant storage per tenant, independent of peer count and marker sizes.
 pub struct TenantBudget {
     tenant_id: i64,
     policy: Policy,
-    usage: Mutex<Usage>,
+    pre_auth: Mutex<Usage>,
+    authenticated: Mutex<Usage>,
 }
 
 impl TenantBudget {
@@ -147,12 +160,16 @@ impl TenantBudget {
         Ok(Self {
             tenant_id,
             policy,
-            usage: Mutex::new(Usage {
-                active: Totals::default(),
-                last_now: 0,
-                recent: [Bucket::default(); WINDOW_SECONDS as usize],
-            }),
+            pre_auth: Mutex::default(),
+            authenticated: Mutex::default(),
         })
+    }
+
+    fn usage(&self, auth: AuthState) -> &Mutex<Usage> {
+        match auth {
+            AuthState::PreAuth => &self.pre_auth,
+            AuthState::Authenticated => &self.authenticated,
+        }
     }
 
     /// Pin trusted routing, authentication and capability facts for the whole
@@ -176,13 +193,16 @@ impl TenantBudget {
         })
     }
 
-    fn reserve(&self, literal: Totals, now: i64) -> Result<(), Error> {
+    fn reserve(&self, auth: AuthState, literal: Totals, now: i64) -> Result<(), Error> {
         let expires_at = now.checked_add(WINDOW_SECONDS).ok_or(Error::Overflow)?;
         let index = now
             .checked_rem(WINDOW_SECONDS)
             .and_then(|n| usize::try_from(n).ok())
             .ok_or(Error::Overflow)?;
-        let mut usage = self.usage.lock().map_err(|_| Error::BudgetUnavailable)?;
+        let mut usage = self
+            .usage(auth)
+            .lock()
+            .map_err(|_| Error::BudgetUnavailable)?;
         if now < usage.last_now {
             return Err(Error::ClockRegressed);
         }
@@ -269,7 +289,9 @@ impl Guard<'_> {
         let policy = self.tenant.policy;
         let literal = Totals { literals: 1, bytes };
         let next = self.totals.checked_add(literal)?;
-        if self.auth == AuthState::PreAuth && next.bytes > policy.max_pre_auth_bytes {
+        if self.auth == AuthState::PreAuth
+            && (next.bytes > policy.max_pre_auth_bytes || next.literals > MAX_PRE_AUTH_LITERALS)
+        {
             return Err(Error::PreAuthLimit);
         }
         if bytes > policy.max_literal_bytes {
@@ -282,7 +304,7 @@ impl Guard<'_> {
             return Err(Error::CommandLimit);
         }
         let remaining = usize::try_from(bytes).map_err(|_| Error::Overflow)?;
-        self.tenant.reserve(literal, now)?;
+        self.tenant.reserve(self.auth, literal, now)?;
         self.totals = next;
         self.remaining = remaining;
         Ok(Admission {
@@ -327,7 +349,7 @@ impl Drop for Guard<'_> {
         if self.totals.literals == 0 {
             return;
         }
-        if let Ok(mut usage) = self.tenant.usage.lock() {
+        if let Ok(mut usage) = self.tenant.usage(self.auth).lock() {
             let active = usage.active;
             if let (Some(literals), Some(bytes)) = (
                 active.literals.checked_sub(self.totals.literals),
@@ -477,6 +499,42 @@ mod tests {
         command.consume(3)?;
         assert_eq!(command.begin_literal("{1}", 0), Err(Error::PreAuthLimit));
         assert_eq!(command.begin_literal("{0+}", 0), Err(Error::Aborted));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_pre_auth_literals_cannot_starve_authenticated_commands() -> Result<(), Error> {
+        let policy = Policy {
+            max_command_literals: 5,
+            max_tenant_literals: 5,
+            ..SMALL
+        };
+        let tenant = TenantBudget::new(1, policy)?;
+        let pre_auth = || tenant.start(1, PreAuth, LiteralPlus);
+        let mut flood = pre_auth()?;
+        for _ in 0..MAX_PRE_AUTH_LITERALS {
+            flood.begin_literal("{0+}", 0)?;
+        }
+        assert_eq!(flood.begin_literal("{0+}", 0), Err(Error::PreAuthLimit));
+        pre_auth()?.begin_literal("{0}", 0)?;
+        assert_eq!(
+            pre_auth()?.begin_literal("{0+}", 0),
+            Err(Error::TenantLimit)
+        );
+
+        let mut authenticated = tenant.start(1, Authenticated, LiteralPlus)?;
+        for _ in 0..policy.max_command_literals {
+            authenticated.begin_literal("{0+}", 0)?;
+        }
+        drop(flood);
+        assert_eq!(
+            pre_auth()?.begin_literal("{0+}", 59),
+            Err(Error::TenantLimit)
+        );
+        pre_auth()?.begin_literal("{0+}", 60)?;
+        let mut next = tenant.start(1, Authenticated, LiteralPlus)?;
+        assert_eq!(next.begin_literal("{0+}", 60), Err(Error::TenantLimit));
+        assert_eq!(authenticated.finish()?.literals, 5);
         Ok(())
     }
 

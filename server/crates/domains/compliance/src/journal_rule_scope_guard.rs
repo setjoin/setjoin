@@ -125,14 +125,43 @@ fn validate_for<'a>(
             return Err(Error::InvalidRule);
         }
     }
+    let mut resolved = Vec::new();
+    let mut archive_ids = HashSet::new();
+    let mut archive_addresses = HashSet::new();
+    resolved
+        .try_reserve(rules.len())
+        .map_err(|_| Error::AllocationFailed)?;
+    archive_ids
+        .try_reserve(rules.len())
+        .map_err(|_| Error::AllocationFailed)?;
+    archive_addresses
+        .try_reserve(rules.len())
+        .map_err(|_| Error::AllocationFailed)?;
     for rule in rules {
         let facts = resolve(tenant, rule.policy).ok_or(Error::IncompleteResolution)?;
-        check_scope(tenant, rule.policy, facts)?;
+        check_resolution(tenant, rule.policy, facts)?;
+        archive_ids.insert(facts.archive.mailbox_id);
+        archive_addresses.insert(facts.archive.address.to_ascii_lowercase());
+        resolved.push((rule.policy, facts));
+    }
+    // Unrestricted rules cover every local archive, even one omitted
+    // from the membership projection or introduced by a later rule.
+    let any_unrestricted = resolved
+        .iter()
+        .any(|(policy, _)| policy.recipient_group_id.is_none());
+    let any_internal_archive = resolved
+        .iter()
+        .any(|(_, facts)| facts.route == Route::Internal);
+    if any_unrestricted && any_internal_archive {
+        return Err(Error::JournalLoop);
+    }
+    for (_, facts) in resolved {
+        check_scope(facts, &archive_ids, &archive_addresses)?;
     }
     Ok(())
 }
 
-fn check_scope(tenant: i64, policy: JournalRule, facts: Resolution<'_>) -> Result<(), Error> {
+fn check_resolution(tenant: i64, policy: JournalRule, facts: Resolution<'_>) -> Result<(), Error> {
     let archive = facts.archive;
     if archive.tenant_id != tenant {
         return Err(Error::Forbidden);
@@ -151,11 +180,14 @@ fn check_scope(tenant: i64, policy: JournalRule, facts: Resolution<'_>) -> Resul
     if !valid_mailbox(archive.address) {
         return Err(Error::InvalidArchive);
     }
-    // An unrestricted rule necessarily covers a local archive even if a
-    // directory projection accidentally left it out.
-    if policy.recipient_group_id.is_none() && facts.route == Route::Internal {
-        return Err(Error::JournalLoop);
-    }
+    Ok(())
+}
+
+fn check_scope(
+    facts: Resolution<'_>,
+    archive_ids: &HashSet<i64>,
+    archive_addresses: &HashSet<String>,
+) -> Result<(), Error> {
     let mut ids = HashSet::new();
     let mut addresses = HashSet::new();
     ids.try_reserve(facts.mailboxes.len())
@@ -164,16 +196,17 @@ fn check_scope(tenant: i64, policy: JournalRule, facts: Resolution<'_>) -> Resul
         .try_reserve(facts.mailboxes.len())
         .map_err(|_| Error::AllocationFailed)?;
     for member in facts.mailboxes {
-        if member.mailbox_id == archive.mailbox_id
-            || member.address.eq_ignore_ascii_case(archive.address)
-        {
+        if archive_ids.contains(&member.mailbox_id) {
             return Err(Error::JournalLoop);
         }
-        if member.mailbox_id <= 0
-            || !valid_mailbox(member.address)
-            || !ids.insert(member.mailbox_id)
-            || !addresses.insert(member.address.to_ascii_lowercase())
-        {
+        if !valid_mailbox(member.address) {
+            return Err(Error::InvalidScope);
+        }
+        let address = member.address.to_ascii_lowercase();
+        if archive_addresses.contains(&address) {
+            return Err(Error::JournalLoop);
+        }
+        if member.mailbox_id <= 0 || !ids.insert(member.mailbox_id) || !addresses.insert(address) {
             return Err(Error::InvalidScope);
         }
     }
@@ -515,6 +548,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_scope_excludes_all_archive_routes_in_either_rule_order() {
+        let archive = Mailbox {
+            mailbox_id: 10,
+            address: "second@example.test",
+            ..ARCHIVE
+        };
+        let external = Resolution {
+            archive,
+            route: Route::External {
+                require_tls: true,
+                require_smime_encryption: false,
+            },
+            recipient_group_id: Some(4),
+            ..FACTS
+        };
+        let check_pair = |first: Resolution<'_>, second: Resolution<'_>, expected| {
+            let other = Rule {
+                rule_id: 2,
+                policy: JournalRule {
+                    journal_mailbox_id: archive.mailbox_id,
+                    recipient_group_id: second.recipient_group_id,
+                    ..RULE.policy
+                },
+                ..RULE
+            };
+            for rules in [[RULE, other], [other, RULE]] {
+                assert_eq!(
+                    validate_for(Some(7), writer, None, &rules, |_, policy| {
+                        Some(if policy.journal_mailbox_id == ARCHIVE.mailbox_id {
+                            first
+                        } else {
+                            second
+                        })
+                    }),
+                    expected
+                );
+            }
+        };
+        check_pair(FACTS, external, Ok(()));
+        for member in [
+            Mailbox {
+                address: "alias@example.test",
+                ..archive
+            },
+            Mailbox {
+                address: "SECOND@EXAMPLE.TEST",
+                ..MEMBER
+            },
+        ] {
+            let members = [member];
+            let chain = Resolution {
+                mailboxes: &members,
+                ..FACTS
+            };
+            check_pair(chain, external, Err(Error::JournalLoop));
+            check_pair(
+                chain,
+                Resolution {
+                    mailboxes: &[ARCHIVE],
+                    ..external
+                },
+                Err(Error::JournalLoop),
+            );
+        }
+        check_pair(
+            FACTS,
+            Resolution {
+                recipient_group_id: None,
+                ..external
+            },
+            Err(Error::JournalLoop),
+        );
     }
 
     #[test]

@@ -65,15 +65,16 @@ pub fn validate_rua(rua: &str) -> Result<DnsSummary, Denial> {
     parse_dns_record(&record).map_err(|_| Denial::InvalidRua)
 }
 
-// Read only fields needed beyond the parser's strict schema. Serde skips
-// policies without constructing a second copy of the report tree.
+// Borrow the validated spans so we only decode one policy at a time.
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
-struct Reporter {
+struct Reporter<'a> {
     organization_name: String,
     report_id: String,
     contact_info: String,
     date_range: DateRange,
+    #[serde(borrow)]
+    policies: Vec<&'a serde_json::value::RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -102,12 +103,23 @@ impl DateRange {
     }
 }
 
+// The strict parser has already bounded the shape and depth of every policy.
+fn forbidden_value(value: &serde_json::Value, forbidden: &Regex) -> bool {
+    match value {
+        serde_json::Value::String(text) => forbidden.is_match(text),
+        serde_json::Value::Array(items) => items.iter().any(|v| forbidden_value(v, forbidden)),
+        serde_json::Value::Object(fields) => fields.values().any(|v| forbidden_value(v, forbidden)),
+        _ => false,
+    }
+}
+
 /// Validate the uncompressed JSON before returning any counts.
 pub fn validate_report(json: &[u8]) -> Result<ReportSummary, Denial> {
     // This checks the byte cap before decoding, duplicate keys, strict RFC 3339
     // spelling, bounded policies, report-wide details and checked session sums.
     let summary = parse_report(json).map_err(Denial::Report)?;
-    let reporter: Reporter = serde_json::from_slice(json).map_err(|_| Denial::InvalidMetadata)?;
+    let reporter: Reporter<'_> =
+        serde_json::from_slice(json).map_err(|_| Denial::InvalidMetadata)?;
 
     static FORBIDDEN: LazyLock<Result<Regex, regex::Error>> =
         LazyLock::new(|| Regex::new(r"[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]"));
@@ -123,6 +135,12 @@ pub fn validate_report(json: &[u8]) -> Result<ReportSummary, Denial> {
         return Err(Denial::InvalidMetadata);
     }
 
+    for raw in reporter.policies {
+        let policy = serde_json::from_str(raw.get()).map_err(|_| Denial::InvalidMetadata)?;
+        if forbidden_value(&policy, forbidden) {
+            return Err(Denial::InvalidMetadata);
+        }
+    }
     reporter.date_range.validate()?;
     Ok(summary)
 }
@@ -300,6 +318,36 @@ mod tests {
                 let mut value = report();
                 value[field] = json!(format!("a{c}b@example.org"));
                 assert!(check(&value).is_err(), "{field} {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_hidden_characters_in_decoded_policy_and_failure_text() {
+        for (c, escape) in [
+            ('\u{200b}', r"\u200b"),
+            ('\u{e0001}', r"\udb40\udc01"),
+            ('\u{feff}', r"\ufeff"),
+        ] {
+            let reject = |value: &Value| {
+                assert_eq!(check(value), Err(Denial::InvalidMetadata));
+                let escaped = value.to_string().replace(c, escape);
+                assert_eq!(
+                    validate_report(escaped.as_bytes()),
+                    Err(Denial::InvalidMetadata)
+                );
+            };
+            let mut value = report();
+            value["policies"] = json!([policy(), policy()]);
+            let text = format!("private{c}text");
+            value["policies"][1]["policy"]["policy-type"] = json!("sts");
+            value["policies"][1]["policy"]["policy-string"] = json!(["mode: testing", text]);
+            reject(&value);
+
+            for field in ["receiving-mx-helo", "failure-reason-code"] {
+                let mut value = report();
+                value["policies"][0]["failure-details"][0][field] = json!(text);
+                reject(&value);
             }
         }
     }

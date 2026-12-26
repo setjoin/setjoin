@@ -90,14 +90,12 @@ pub fn evaluate(
     additions: &[&str],
     live: Option<&Snapshot<'_>>,
 ) -> Result<Plan, Denial> {
-    let live = check_scope(user.domain_id(), mailbox, live)?;
     require_direct_user(user.is_guest(), user.impersonator(), user.agent_grant_id())?;
     if user.generation().0 == 0 {
         return Err(Denial::Forbidden);
     }
     let access = match admin {
-        None if live.owner == Some(user.user()) => Access::Owner,
-        None => return Err(Denial::Forbidden),
+        None => Access::Owner,
         Some(admin) => {
             if admin.actor() != user.user() || admin.generation() != user.generation() {
                 return Err(Denial::Forbidden);
@@ -115,7 +113,25 @@ pub fn evaluate(
             }
         }
     };
-    live.check(access, additions)
+    check_access(user.domain_id(), user.user(), access, mailbox, live)?.check(access, additions)
+}
+
+fn check_access<'a, 'data>(
+    tenant: Option<i64>,
+    actor: ActorId,
+    access: Access,
+    target: Mailbox,
+    live: Option<&'a Snapshot<'data>>,
+) -> Result<&'a Snapshot<'data>, Denial> {
+    // A direct user without an admin grant cannot distinguish a missing
+    // mailbox from one owned by somebody else.
+    if access == Access::Owner {
+        return check_scope(tenant, target, live)
+            .ok()
+            .filter(|snapshot| snapshot.owner == Some(actor))
+            .ok_or(Denial::Forbidden);
+    }
+    check_scope(tenant, target, live)
 }
 
 fn check_scope<'a, 'data>(
@@ -393,6 +409,31 @@ mod tests {
                 Err(Forbidden)
             );
         }
+    }
+
+    #[test]
+    fn nonowners_cannot_probe_snapshot_presence() {
+        let actor = ActorId::new(3).unwrap();
+        let own = Snapshot {
+            owner: Some(actor),
+            ..LIVE
+        };
+        let other = Snapshot {
+            owner: Some(ActorId::new(4).unwrap()),
+            ..LIVE
+        };
+        for live in [None, Some(&LIVE), Some(&other)] {
+            assert_eq!(
+                check_access(Some(7), actor, Owner, TARGET, live).err(),
+                Some(Forbidden)
+            );
+        }
+        assert_eq!(
+            check_access(Some(7), actor, Owner, OTHER, Some(&own)).err(),
+            Some(Forbidden)
+        );
+        assert!(check_access(Some(7), actor, Owner, TARGET, Some(&own)).is_ok());
+        assert!(check_access(Some(7), actor, DomainAdmin, TARGET, Some(&other)).is_ok());
     }
 
     #[test]
