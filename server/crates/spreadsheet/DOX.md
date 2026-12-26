@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X24)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -369,7 +369,7 @@ errors are not masked by the arity error.
   accepted error literal, is not parsed, is never cached and never appears in
   saved OOXML.
 
-Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
+Core built-ins include `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
 `COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
 `LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
@@ -379,9 +379,96 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See [X24](#x24-engineering-functions-1098) for engineering
+formulas and `PI()`. Unknown functions evaluate to `#NAME?`.
+
+### X24 engineering functions (#1098)
+
+`src/eval/engineering.rs` and its `bessel.rs` and `complex.rs` children use
+Rust `f64` arithmetic with no new dependencies. Formula names are case
+insensitive and the 34 functions accept the OOXML `_xlfn.` prefix. The core
+evaluator also accepts zero-argument `PI()` for radian expressions.
+Normal scalar coercion applies to numeric arguments. Errors propagate,
+wrong arity returns `#VALUE!` and non-finite results return `#NUM!`.
+
+- `ERF`, `ERF.PRECISE`, `ERFC` and `ERFC.PRECISE` share a kernel.
+  Only `ERF(a,b)` accepts a second argument and subtracts `ERF(a)` from
+  `ERF(b)` in that order. For `a = abs(x) < 1.25`, sum the positive
+  lower incomplete gamma series starting at 1 with multiplier
+  `a²/(k+1/2)`, then multiply by `2a exp(-a²)/sqrt(pi)`. Stop below
+  one machine epsilon relative to the sum or after 64 terms. From 1.25
+  to 28 compute the complement directly by modified Lentz iteration for
+  the upper incomplete gamma fraction. Its denominators start at
+  `a²+1/2` and increase by 2, with numerators `k(1/2-k)`. Stop within
+  two epsilons of unit update or after 256 steps. A fused multiply-add
+  retains the square's rounding residual in the exponential. The positive
+  tail rounds to zero at and above 28. Use odd symmetry for erf and
+  `erfc(-a) = 2-erfc(a)`.
+- `BESSELI`, `BESSELJ`, `BESSELK` and `BESSELY` reject negative orders
+  before truncation. The implementation bounds truncated orders at 100,000
+  and charges `128+4n` work units for nonzero arguments. Larger orders and
+  nonpositive K/Y arguments return `#NUM!`. I and J use integer parity
+  for negative arguments and return 1 at zero only for order zero.
+  For `x = abs(argument) > 2n+750`, I overflows and K underflows.
+  I and small-argument J (`x < 2`) use the series starting at
+  `(x/2)^n/n!` with successive factor `±x²/(4k(n+k))`, positive for I.
+  Rescale the prefactor in powers of 2^512 and stop at relative machine
+  epsilon or `floor(x)+64` updates. Below 2, Y and K use logarithmic
+  order-zero series with harmonic-number corrections and their negative
+  derivatives for order one.
+- For `x >= 2` the order-zero and order-one seeds come from the Laplace
+  integral for `exp(z) sqrt(2z/pi) K_v(z)`. Integrate
+  `exp(-t) t^(v-1/2) (1+t/(2z))^(v-1/2) / Gamma(v+1/2)` after substituting
+  `t=u²`, with trapezoidal spacing 1/8 from 0 through 6.5 and half weight
+  at zero. Use `z=x` for K and `z=-ix` for the Hankel function J+iY,
+  rotating the phase after evaluating sin and cos of x. Recur forward
+  for K, Y and J with `n <= x`. K defers `exp(-x)` and transfers factors
+  of `exp(-350)` during scaling. For J above the turning point, use
+  Miller backward recurrence starting at `n+32+ceil(16 cbrt(x))`,
+  rescaling by 2^512 and normalizing against the larger absolute seed.
+- `COMPLEX` defaults to lower-case `i` and also accepts `j`. Complex
+  operands accept numbers, blanks as zero, and finite decimal or exponent
+  text with no whitespace. A sign after e/E belongs to the exponent.
+  Bare `i`, `+j` and `-i` denote signed units. Invalid text gives `#NUM!`.
+  An invalid constructor suffix or conflicting explicit units give
+  `#VALUE!`. Pure reals have no unit preference. Results use shortest
+  round-tripping decimal text, suppress zero parts and unit coefficients,
+  and render zero as `0`. `IMSUM` and `IMPRODUCT` fold 1–255 arguments
+  including ranges and arrays, skipping empty range elements. `IMSUB`,
+  `IMCONJUGATE` and `IMDIV` use rectangular arithmetic, with division
+  normalized by the larger absolute divisor component.
+- `IMREAL`, `IMAGINARY`, `IMABS` (hypot) and `IMARGUMENT` (atan2 in
+  `(-pi,pi]`) return numbers. `IMLN`, `IMLOG2` and `IMLOG10` use
+  the principal argument and log modulus divided by the natural log of
+  the base. For largest absolute component in [0.5,1.25], use
+  `log1p(re²+im²-1)/2` with fused subtraction on the larger square.
+  Otherwise factor out the larger component. `IMEXP` uses polar form.
+  `IMSQRT` scales before computing the larger root component and recovers
+  the other by division. `IMPOWER` uses that root for 0.5, repeated
+  squaring for integer magnitude through u32::MAX and principal polar
+  powers otherwise. Division by zero, argument or log of zero and zero
+  raised to a nonpositive exponent return `#NUM!`.
+- `IMSIN`, `IMCOS`, `IMSINH` and `IMCOSH` use the rectangular sine
+  and cosine identities, rotating by i for hyperbolic functions.
+  `IMTAN`, `IMCOT`, `IMSEC`, `IMCSC`, `IMSECH` and `IMCSCH` use
+  quotients or reciprocals. Above imaginary magnitude 350 after rotation,
+  factor out the growing exponential and omit the negligible decaying
+  term. Exact zero denominators give `#NUM!`. On the pole axis at
+  absolute angles of at least one radian, treat absolute sine or cosine
+  within eight machine epsilons of zero as singular.
+
+`tests/x24_eng_complex.rs` checks error-function references through
+`ERFC(26)` at 1e-14 relative tolerance and the complement identity within
+two machine epsilons. Bessel reference tolerances are 2e-13 relative,
+5e-13 for large I/K and 5e-13 absolute for the normalized order-100,000
+Wronskian. Complex transcendental components at 1+2j use 2e-14 absolute
+and the five complex identity residuals use 5e-14 absolute. Near-pole
+checks allow up to 1e-12 relative. Strings, errors, formula text and
+stored caches compare exactly. The synthetic XLSX covers all 34 functions,
+clean and deliberately poisoned caches, direct evaluation, an A1 edit,
+incremental and full recalculation and save/reopen. **Native Windows
+Excel LTSC 2024 parity remains pending**, including text formatting,
+domain errors and numerical agreement on these fixtures.
 
 ### Defined-name API
 
@@ -620,9 +707,8 @@ helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). See [X24](#x24-engineering-functions-1098) for engineering
+function verification. Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -967,12 +1053,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C04 adds spill and explicit implicit intersection. X24 adds the engineering
+  functions above. A multi-cell range passed to a scalar X24 argument
+  evaluates to `#VALUE!`. Volatile functions, locale/date formatting parity,
+  Excel's General-format text rendering for numbers and complex-currency
+  or accounting rounding are not implemented. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
