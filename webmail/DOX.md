@@ -2973,6 +2973,25 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP opportunity handoff (T39)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT39.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT39.test.ts) supply a dated,
+single-company snapshot with one grant per subject. The sale installation,
+USD, en_US, no demo data and invoicing on ordered quantities are fixture
+assumptions. No live server, UI, database, Odoo or migration runs.
+
+A sales supervisor explicitly confirms the approved partner and product keys,
+revisions, source team, receiving team and handler. Customer names have no
+authority. A matching T38 creation or same-key lookup receipt links one
+quotation and transfers ownership together. Rejection leaves the opportunity
+qualified with its source team. Replay uses the returned state in the latest
+snapshot. Only the current supervisor can retry, and the original link is
+preserved. Search, activity and old addresses recheck current access and
+return no details to the former team. T38 sales confirmation is outside T39.
+Live integration and acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
