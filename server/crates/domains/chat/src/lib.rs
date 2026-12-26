@@ -10,6 +10,7 @@ pub mod edit_history_guard;
 pub mod guest_expiry_sweep;
 pub mod guest_invite_fence;
 pub mod members;
+pub mod mention_fanout_guard;
 pub mod message_edit_ledger;
 pub mod message_rate_guard;
 pub mod offline_sync;

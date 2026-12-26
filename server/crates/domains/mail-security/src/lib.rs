@@ -13,6 +13,7 @@ pub mod bimi_vmc_policy;
 pub mod certificate;
 pub mod dane_tlsa_guard;
 pub mod dkim_key_rotation_plan;
+pub mod dkim_selector_guard;
 pub mod dlp;
 pub mod dmarc;
 pub mod dmarc_report_quota;

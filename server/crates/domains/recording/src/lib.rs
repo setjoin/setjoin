@@ -12,6 +12,7 @@ pub mod dvr_seek_window;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;
+pub mod playback_token_guard;
 pub mod retention_gc_planner;
 pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
