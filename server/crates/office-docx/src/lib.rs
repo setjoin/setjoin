@@ -104,6 +104,12 @@
 //! Locked results are preserved and reported. This API leaves the B01
 //! [`Document`] read-only rules in force.
 //!
+//! # Templates and long documents (B14 / #1073)
+//!
+//! [`templates::TemplateDocument`] provides independent style resolution,
+//! template preview, atomic changes and undo over bounded DOCX/DOTX packages.
+//! Its list, section and control model is separate from B01 and pagination.
+//!
 //! # Mail merge (B09 / #1026, B10 / #1131)
 //!
 //! [`mail_merge`] adds a pure-library CSV/XLSX data-table reader, one shared
@@ -141,6 +147,7 @@ mod package;
 pub mod pagination;
 pub mod review;
 mod save;
+pub mod templates;
 pub mod toc;
 mod wordml;
 
