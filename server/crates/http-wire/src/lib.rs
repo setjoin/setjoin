@@ -8,6 +8,7 @@ pub mod eas_folder_sync;
 pub mod eas_policy;
 pub mod eas_sync;
 pub mod ews_availability;
+pub mod ews_create_item;
 pub mod ews_soap;
 pub mod ews_subscription;
 pub mod ews_sync_hierarchy;
