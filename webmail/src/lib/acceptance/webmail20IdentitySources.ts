@@ -15,7 +15,8 @@ export function identityList(
 	section: Section, filter: string, loaded: number, complete: boolean, canWrite: boolean
 ) {
 	const applied = filter.trim();
-	const status = loaded > 0 ? 'rows' : loaded !== 0 || !complete ? 'incomplete'
+	const status = Number.isSafeInteger(loaded) && loaded > 0 ? 'rows'
+		: loaded !== 0 || !complete ? 'incomplete'
 		: applied ? 'no-match' : 'empty';
 	return Object.freeze({
 		section, applied, status, canClear: !!applied,
@@ -206,12 +207,12 @@ type Plan = Readonly<Pick<IdentitySourcePlan, 'sourceKey' | 'create' | 'currentG
 	Readonly<{ request: Editor }>;
 
 export function sourcePlanReview(editor: Editor, plan: Plan | null, reason: string, canWrite: boolean) {
+	const generation = nonblank(plan?.currentGeneration) ? plan.currentGeneration : null;
 	const current = plan !== null && editor.issue === null && plan.request === editor &&
-		editor.sourceKey === plan.sourceKey &&
-		(plan.create || nonblank(plan.currentGeneration));
+		editor.sourceKey === plan.sourceKey && (plan.create || generation !== null);
 	return Object.freeze({
 		current, canSave: canWrite && current && nonblank(reason),
-		generation: current ? plan?.currentGeneration ?? null : null
+		generation: current ? generation : null
 	});
 }
 
@@ -265,6 +266,15 @@ type Handoff = 'blocked' | 'pending' | Readonly<{
 	consumed: boolean; replayed: boolean; expiresAt: string;
 }>;
 
+function isFutureUtc(value: string, now: number) {
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(value)) {
+		return false;
+	}
+	const expiry = new Date(value);
+	// Round-trip through seconds to reject normalized dates and 24:00:00.
+	return expiry.getTime() > now && expiry.toISOString().slice(0, 19) === value.slice(0, 19);
+}
+
 /** A return from the browser alone cannot authorize a transition request. */
 export function transitionReview(
 	input: TransitionInput, preview: Preview | null, handoff: Handoff, canWrite: boolean, now: number
@@ -272,13 +282,13 @@ export function transitionReview(
 	if (!canWrite) return 'read-only';
 	if (!input || !preview || preview.request !== input || preview.state !== 'previewed' ||
 		preview.targetLinkId !== input.targetLinkId || !Number.isFinite(now) ||
-		!(Date.parse(preview.previewExpiresAt) > now) ||
+		!isFutureUtc(preview.previewExpiresAt, now) ||
 		![preview.transitionId, preview.transitionGeneration, preview.previewDigest, preview.impact]
 			.every(nonblank)) return 'preview-required';
 	if (handoff === 'blocked') return 'open-verification-manually';
 	if (handoff === 'pending' || handoff.preview !== preview || handoff.completed !== true ||
 		handoff.invalidated !== false || handoff.consumed !== false || handoff.replayed !== false ||
-		!(Date.parse(handoff.expiresAt) > now)) return 'verification-required';
+		!isFutureUtc(handoff.expiresAt, now)) return 'verification-required';
 	const { live } = handoff;
 	if (live.personId !== input.userId || live.transitionId !== preview.transitionId ||
 		live.transitionGeneration !== preview.transitionGeneration ||
