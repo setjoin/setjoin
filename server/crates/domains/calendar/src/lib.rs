@@ -23,6 +23,7 @@ pub mod imip;
 pub mod meeting_series_exceptions;
 pub mod org_freebusy;
 pub mod recurrence_dst;
+pub mod recurrence_expansion_cap;
 pub mod reminder_planner;
 pub mod resource_auto_accept;
 pub mod resource_booking_itip;
