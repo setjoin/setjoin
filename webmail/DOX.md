@@ -3220,6 +3220,28 @@ digest, builds, role, language, region, configuration and redacted reference and
 observed values per operation. Keep missing evidence pending and block unexplained
 differences. Cite the approved decision for each intentional difference.
 
+#### ERP posting and reversal (T43)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT43.ts)
+and [synthetic cases](src/lib/erp/erpCardT43.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each book models one original voucher and at most one linked reversal.
+Use the returned frozen snapshot for the next action. Each action requires
+current company, journal and partner access. Grants expire at the start of
+the named day. Reversal requires separate permission.
+
+Decimal strings must balance in safe integer minor units at the reference
+journal's precision (0–6). Period bounds and lock dates are inclusive.
+Only a soft lock admits a recorded exception. The model never shifts dates.
+A matching committed receipt and audit ID advance the revision together.
+Failure leaves the previous snapshot intact. Reversal swaps the original
+lines' debit and credit and preserves the original number, date and source.
+
+T07 account and writer checks, T08 receipts and audit, and T36 partner access
+use fixtures only. Live integration and acceptance remain pending. No server,
+UI, database, Odoo or migration runs occur. Invoicing (T44), historical
+continuity (T105) and jurisdictional reporting are outside this model.
+
 #### Collaboration acceptance evidence (#1122)
 
 `src/lib/collab/evidenceLedger.ts` models SP-0 with pure TypeScript and synthetic
