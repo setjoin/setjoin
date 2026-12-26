@@ -30,7 +30,7 @@ pub struct Policy<'a> {
     pub sp: Option<Disposition>,
     pub aspf: Alignment,
     pub adkim: Alignment,
-    /// Clamped to 0..=100 at evaluation.
+    /// Sampling percentage in 0..=100. Evaluation rejects out-of-range values.
     pub pct: i64,
 }
 
@@ -67,6 +67,7 @@ pub enum Denial {
     InvalidFromCount,
     InvalidFromDomain,
     InvalidPolicyDomain,
+    InvalidPct,
     InapplicablePolicy,
     InvalidSpfDomain,
     InvalidDkimDomain,
@@ -118,18 +119,12 @@ fn domain(raw: &str) -> Option<String> {
 fn organization<'a>(
     name: &'a str,
     public_suffix: &impl Fn(&str) -> Option<&str>,
-) -> Result<&'a str, Denial> {
-    let suffix = public_suffix(name).ok_or(Denial::UnknownOrganization)?;
-    let prefix = name
-        .strip_suffix(suffix)
-        .and_then(|s| s.strip_suffix('.'))
-        .ok_or(Denial::UnknownOrganization)?;
+) -> Option<&'a str> {
+    let suffix = public_suffix(name)?;
+    let prefix = name.strip_suffix(suffix)?.strip_suffix('.')?;
     match prefix.rsplit_once('.') {
-        Some((parent, _)) => name
-            .strip_prefix(parent)
-            .and_then(|s| s.strip_prefix('.'))
-            .ok_or(Denial::UnknownOrganization),
-        None => Ok(name),
+        Some((parent, _)) => name.strip_prefix(parent)?.strip_prefix('.'),
+        None => Some(name),
     }
 }
 
@@ -150,9 +145,12 @@ pub fn evaluate(
     if request.sample >= 100 {
         return Err(Denial::InvalidSample);
     }
+    if !(0..=100).contains(&policy.pct) {
+        return Err(Denial::InvalidPct);
+    }
     let from = domain(author).ok_or(Denial::InvalidFromDomain)?;
     let owner = domain(policy.domain).ok_or(Denial::InvalidPolicyDomain)?;
-    let org = organization(&from, &public_suffix)?;
+    let org = organization(&from, &public_suffix).ok_or(Denial::UnknownOrganization)?;
     let effective = if owner == from {
         policy.p
     } else if owner == org {
@@ -161,16 +159,14 @@ pub fn evaluate(
         return Err(Denial::InapplicablePolicy);
     };
 
-    let aligned = |candidate: &str, mode: Alignment| -> Result<bool, Denial> {
-        match mode {
-            Alignment::Strict => Ok(candidate == from),
-            Alignment::Relaxed => Ok(organization(candidate, &public_suffix)? == org),
-        }
+    let aligned = |candidate: &str, mode: Alignment| match mode {
+        Alignment::Strict => candidate == from,
+        Alignment::Relaxed => organization(candidate, &public_suffix) == Some(org),
     };
     let spf_aligned = match request.spf_pass {
         Some(raw) => {
             let name = domain(raw).ok_or(Denial::InvalidSpfDomain)?;
-            aligned(&name, policy.aspf)?
+            aligned(&name, policy.aspf)
         }
         None => false,
     };
@@ -178,11 +174,11 @@ pub fn evaluate(
     for raw in request.dkim_passes {
         // Validate the entire input even after an aligned pass.
         let name = domain(raw).ok_or(Denial::InvalidDkimDomain)?;
-        dkim_aligned |= aligned(&name, policy.adkim)?;
+        dkim_aligned |= aligned(&name, policy.adkim);
     }
 
     // RFC 7489 §6.6.4. Sampling changes only the action on failure.
-    let sampled = i64::from(request.sample) < policy.pct.clamp(0, 100);
+    let sampled = i64::from(request.sample) < policy.pct;
     let disposition = match (spf_aligned || dkim_aligned, sampled, effective) {
         (true, _, _) => Disposition::None,
         (false, true, action) => action,
@@ -298,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn no_guess_on_missing_bare_or_misaligned_suffix() {
+    fn from_requires_a_resolvable_organization() {
         for name in ["unknown.invalid", "co.uk", "github.io", "notco.uk"] {
             let input = Request {
                 from_headers: &[&[name]],
@@ -310,15 +306,42 @@ mod tests {
                 Err(Denial::UnknownOrganization)
             );
         }
+    }
+
+    #[test]
+    fn relaxed_alignment_ignores_nonregistrable_candidates() {
+        for dkim_passes in [
+            ["example.co.uk", "github.io"],
+            ["github.io", "example.co.uk"],
+        ] {
+            let input = Request {
+                spf_pass: Some("github.io"),
+                dkim_passes: &dkim_passes,
+                ..request()
+            };
+            let result = evaluate(policy(), input, suffix).unwrap();
+            assert!(!result.spf_aligned && result.dkim_aligned);
+            assert_eq!(result.disposition, Disposition::None);
+        }
         let input = Request {
             spf_pass: Some("example.co.uk"),
             dkim_passes: &["unknown.invalid"],
             ..request()
         };
-        assert_eq!(
-            evaluate(policy(), input, suffix),
-            Err(Denial::UnknownOrganization)
-        );
+        let result = evaluate(policy(), input, suffix).unwrap();
+        assert!(result.spf_aligned && !result.dkim_aligned);
+    }
+
+    #[test]
+    fn bare_suffix_dkim_does_not_prevent_rejection() {
+        let input = Request {
+            spf_pass: Some("unrelated.org"),
+            dkim_passes: &["github.io"],
+            ..request()
+        };
+        let result = evaluate(policy(), input, suffix).unwrap();
+        assert!(!result.passed());
+        assert_eq!(result.disposition, Reject);
     }
 
     #[test]
@@ -470,8 +493,23 @@ mod tests {
     }
 
     #[test]
+    fn invalid_pct_is_denied_even_on_pass() {
+        for pct in [i64::MIN, -1, 101, i64::MAX] {
+            let record = Policy { pct, ..policy() };
+            for spf_pass in [None, Some("example.co.uk")] {
+                let input = Request {
+                    spf_pass,
+                    ..request()
+                };
+                assert_eq!(evaluate(record, input, suffix), Err(Denial::InvalidPct));
+            }
+        }
+    }
+
+    #[test]
     fn sampling_changes_only_failure_disposition() {
-        for (pct, count) in [(i64::MIN, 0), (0, 0), (25, 25), (100, 100), (i64::MAX, 100)] {
+        for count in 0..=100 {
+            let pct = i64::from(count);
             for sample in 0..100 {
                 let input = Request {
                     sample,
