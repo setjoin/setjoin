@@ -3654,6 +3654,27 @@ Teams comparisons remain pending. Obtain separate migration authorization
 from mail tooling and retain redacted steps, reference and observed results,
 differences, approved decisions and both reviewers' conclusions.
 
+#### ERP T22 service quote confirmation (US022)
+
+[`erpCardT22.ts`](src/lib/erp/erpCardT22.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model with [synthetic tests](src/lib/erp/erpCardT22.test.ts).
+It stays default-OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). Execution remains on hold.
+
+Each side supplies a synthetic `home(sale)` installation list, one company,
+USD, en_US, no demo data and two services invoiced on ordered quantity.
+Draft and sent quotes become sales orders ready to invoice. A new command
+on the confirmed draft and a read-only attempt must each leave the quote
+unchanged. Both sides must match the business key, revision, receipt,
+invoice status, complete line set and USD 99.98 untaxed plus 10.00 tax
+for a total of 109.98. A mismatch allows one correction within this slice.
+A second failure pauses comparison.
+
+No live server, UI, database, Odoo or migration runs occur. T38 and inventory
+integration remain out of scope. Acceptance still requires T21, independent
+G0 GO from the original owner, release of US022, approval of the G1 definition
+and a live comparison using both actual installation lists and fixtures.
+
 ---
 
 ## 5. Work Guidance
