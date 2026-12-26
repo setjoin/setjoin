@@ -1073,6 +1073,22 @@ change. A rejected replacement leaves the instance closed. The gateway still
 enforces data access. [Unit tests](src/lib/extensions/officeJsHost.test.ts)
 use synthetic profiles and make no claim of live Office.js availability.
 
+### Original COM add-in boundary (#1125)
+
+[`inspectComAddinBoundary`](src/lib/extensions/comAddinBoundary.ts) compares
+redacted synthetic traces for one command, from discovery and load through
+object calls, ordered events, release and unload. It checks the original
+package, signer, Office bitness, isolation and per-member grants against
+supplied evidence. Browser and Electron hosts are blocked. A crash or denial
+stops comparison at that step and preserves the observed session state.
+Office.js mappings describe separate web capabilities only.
+
+The [pure tests](src/lib/extensions/comAddinBoundary.test.ts) exercise fixture
+policy and trace differences. No code loads a plugin or verifies a signature.
+Native compatibility remains unverified. Live server policy, UI and device
+wiring and comparison with the approved original in isolated Windows Office
+remain pending.
+
 ### Self-hosted extension approval (#1050)
 
 [`extensionApproval.ts`](src/lib/extensions/extensionApproval.ts) is a pure,
