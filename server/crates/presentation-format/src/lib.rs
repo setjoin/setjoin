@@ -27,8 +27,9 @@
 //! * slides made of `p:sp` text shapes (ordinary text boxes or shapes bound to
 //!   a text placeholder via `p:ph`) and an optional solid/gradient/theme
 //!   background; no non-text placeholder roles, pictures, groups, tables,
-//!   charts, media, SmartArt, comments, notes, OLE objects, animations,
-//!   transitions or unknown extensions;
+//!   charts, media, SmartArt, comments, notes, OLE objects or object animations;
+//! * one optional slide transition, including the [`spatial_transition_variant_catalog`].
+//!   Opaque transition markup is preserved and refused by slideshow preflight;
 //! * slide layouts, one or more slide masters, themes, presentation properties,
 //!   view properties, table styles, core properties and app properties that are
 //!   preserved byte-for-byte (a layout's content placeholders can seed a new
@@ -91,6 +92,8 @@ pub mod objects;
 mod ooxml;
 mod slide;
 mod slideshow;
+mod spatial;
+mod spatial_render;
 mod transition;
 mod transition_mask;
 mod transition_patterns;
@@ -98,6 +101,8 @@ mod transition_render;
 
 #[cfg(test)]
 mod proptest_test;
+#[cfg(test)]
+mod spatial_tests;
 #[cfg(test)]
 mod tests;
 
@@ -125,6 +130,14 @@ pub use slideshow::{
     SlideshowPhase, SlideshowSlide, SlideshowTransition, SpeakerNotes, TransitionAudioCue,
     TransitionCancelReason, TransitionEvent, TransitionLayerKind, TransitionPlaybackMode,
     TransitionPlaybackState, TransitionPlaybackStatus, TransitionTimeline,
+};
+pub use spatial::{
+    spatial_transition_variant_catalog, PaperPreset, PrismKind, SpatialTransition,
+    TransitionCapabilities, TransitionCapability,
+};
+pub use spatial_render::{
+    ProjectedVertex, SlideSurface as SpatialSlideSurface, SpatialFrame, SpatialLayer,
+    SpatialRenderError,
 };
 pub use transition::{
     basic_transition_variant_catalog, CardinalDirection, EightDirection, OrdinalDirection,
