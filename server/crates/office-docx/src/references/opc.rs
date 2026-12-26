@@ -41,7 +41,7 @@ pub(super) fn put(parts: &mut Parts, name: &str, xml: String) {
 
 pub(super) fn open(input: &[u8]) -> Result<Parts> {
     let limits = Limits::default();
-    let inspection = inspect(input, &limits).map_err(Error::Open)?;
+    let inspection = inspect(input, &limits, crate::package::InspectionMode::Body).map_err(Error::Open)?;
     // B01 caps its reason list. A truncated list could hide a protected document.
     if inspection.reasons.len() >= crate::error::MAX_REASONS {
         return Err(Error::Limit);
