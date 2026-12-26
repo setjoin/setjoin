@@ -3,6 +3,7 @@ pub mod abr_ladder_validator;
 pub mod accepted_drain_adapter;
 #[cfg(test)]
 mod accepted_drain_adapter_tests;
+pub mod audio_track_guard;
 pub mod breakout_room_plan;
 pub mod caption_sync_guard;
 pub mod chapter_marker_index;
