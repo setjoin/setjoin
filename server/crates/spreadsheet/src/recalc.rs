@@ -18,6 +18,7 @@ use std::rc::Rc;
 use crate::address::CellAddr;
 use crate::calc_mode::{self, CalcMode, IterationDiagnostic, IterationSettings, VolatileContext};
 use crate::error::{Error, Result};
+use crate::eval::random_seq::{Generator, RandomStream};
 use crate::eval::{
     evaluate_for_spill_with_budget, functions_x01, EvalBudget, EvalOutput, Expr, ParsedNames, RefShape, Reference,
     ResultOverlay, EVAL_WORK_BUDGET, MAX_EVAL_VALUE_ELEMENTS, MAX_FORMULA_DEPTH,
@@ -76,6 +77,8 @@ pub(crate) struct CalcState {
     pub(crate) last_report: Option<RecalcReport>,
     pub(crate) iteration: Option<IterationSettings>,
     pub(crate) volatile: VolatileContext,
+    /// Explicit replay state only. XLSX never supplies or persists a seed.
+    pub(crate) random_seed: Option<u64>,
     /// False until the engine has calculated every formula at least once. A
     /// workbook opened from XLSX starts false, so stale `<v>` caches can never
     /// satisfy an incremental calculation on their own.
@@ -781,6 +784,7 @@ impl ExpansionContext<'_> {
                 self.collect_expression(right, context_sheet, depth + 1, output)
             }
             Expr::Call { name, args } => {
+                output.volatile |= Generator::parse(name).is_some_and(Generator::is_volatile);
                 output.volatile |= calc_mode::volatile_function(name);
                 // Only the arguments of this aggregate can introduce implicit
                 // table-filter dependencies, never sibling expressions.
@@ -976,8 +980,8 @@ impl ExpansionContext<'_> {
         output.max_depth = output
             .max_depth
             .max(actual_max_depth.min(MAX_FORMULA_DEPTH + 1));
-        output.volatile |= expansion.volatile;
         output.name_cycle |= expansion.name_cycle;
+        output.volatile |= expansion.volatile;
         output.uses_caller_cell |= expansion.uses_caller_cell;
         output.merge_cycle(expansion.min_cycle_stack);
         let merge_cost = expansion
@@ -1101,8 +1105,8 @@ impl DependencyGraph {
                         node.expression = Some(expression);
                     }
                 }
-                node.volatile = collected.volatile;
                 node.name_cycle = collected.name_cycle;
+                node.volatile = collected.volatile;
                 node.invalid = collected.depth_exceeded;
                 let Collected {
                     regions,
@@ -1796,6 +1800,11 @@ fn calculate(
         });
     }
     let full = matches!(mode, RecalcMode::Full);
+    // Replaying a cell during spill discovery must not change its draws.
+    let run_seed = workbook
+        .calc
+        .random_seed
+        .unwrap_or_else(RandomStream::fresh_seed);
     let total_formulas = graph.nodes.len();
     let merges_by_sheet: Vec<Vec<(CellAddr, CellAddr)>> =
         workbook.sheets.iter().map(parse_merge_ranges).collect();
@@ -2009,7 +2018,7 @@ fn calculate(
                 limits.node_value_elements.min(remaining_elements),
             );
             let mut node_budget = EvalBudget::with_value_limit(node_work_limit, node_element_limit);
-            node_budget.sample = sample.map(|s| s.for_cell((sheet_index, anchor)));
+            node_budget.sample = sample;
             let output = evaluate_for_spill_with_budget(
                 expression,
                 CellLocation {
@@ -2021,6 +2030,7 @@ fn calculate(
                 overlay,
                 &next_spill.ranges,
                 &next_spill.blocked,
+                run_seed,
                 &mut node_budget,
             );
             let node_work = node_work_limit.saturating_sub(node_budget.remaining());
@@ -2572,6 +2582,12 @@ fn calculate(
     if run.strict() && !final_cycle_cells.is_empty() {
         return Err(RecalcError::Cycle(final_cycle_cells));
     }
+    if graph.nodes.iter().any(|node| node.volatile) {
+        workbook.invalidate_recalculated_pivots(&final_assignments, &final_spill);
+        if let Some(seed) = &mut workbook.calc.random_seed {
+            *seed = seed.wrapping_add(1);
+        }
+    }
     let recalculated = final_assignments.len();
     for ((sheet_index, address), result) in final_assignments {
         let Some(sheet) = workbook.sheets.get_mut(sheet_index) else {
@@ -2588,9 +2604,6 @@ fn calculate(
         }
     }
 
-    if sample.is_some() {
-        workbook.calc.volatile.advance();
-    }
     workbook.calc.spill = final_spill;
     workbook.calc.has_calculated = true;
     workbook.calc.dirty_cells.clear();
@@ -2692,6 +2705,33 @@ mod tests {
             }],
         };
         assert!(cyclic.has_cycles());
+    }
+
+    #[test]
+    fn generated_arrays_charge_work_and_elements_even_in_error_handlers() -> Result<()> {
+        for function in ["SEQUENCE", "RANDARRAY"] {
+            let mut book = Workbook::new();
+            book.set_formula(0, addr("A1"), &format!("IFERROR({function}(10,10),0)"))?;
+            for limits in [
+                RecalcEvalLimits {
+                    node_work: 90,
+                    ..RecalcEvalLimits::DEFAULT
+                },
+                RecalcEvalLimits {
+                    total_value_elements: 90,
+                    ..RecalcEvalLimits::DEFAULT
+                },
+            ] {
+                assert!(matches!(
+                    recalculate_with_limits(&mut book, RecalcMode::Full, limits),
+                    Err(Error::LimitExceeded(_))
+                ));
+                assert!(!book.calc.has_calculated);
+                assert!(book.effective_value(0, addr("A1")).is_none());
+                assert!(book.spill_ranges(0).is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]

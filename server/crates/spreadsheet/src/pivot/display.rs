@@ -7,11 +7,28 @@ fn intersects(a: CellAddr, b: CellAddr, c: CellAddr, d: CellAddr) -> bool {
     a.row() <= d.row() && b.row() >= c.row() && a.column() <= d.column() && b.column() >= c.column()
 }
 
+pub(super) fn overlaps_spill(
+    spill: &crate::spill::SpillState,
+    sheet: usize,
+    anchor: CellAddr,
+    end: CellAddr,
+) -> bool {
+    spill
+        .ranges
+        .values()
+        .any(|range| range.sheet_index == sheet && intersects(range.anchor, range.end, anchor, end))
+}
+
 fn destination(book: &Workbook, index: usize, end: CellAddr) -> Result<usize> {
     let def = book.pivot_tables()[index].definition();
     let sheet = book
         .sheet_index(&def.sheet)
         .ok_or_else(|| invalid("missing report sheet"))?;
+    // Check the full display rectangle on both refresh and save. Spill
+    // followers are absent from the authored worksheet rows.
+    if overlaps_spill(&book.calc.spill, sheet, def.anchor, end) {
+        return Err(invalid("location overlaps array"));
+    }
     let overlaps = |a, b| intersects(def.anchor, end, a, b);
     if book
         .tables()
@@ -176,11 +193,6 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
             ));
         }
     }
-    for spill in book.spill_ranges(sheet) {
-        if intersects(spill.anchor, spill.end, d.anchor, s.end) {
-            return Err(invalid("location overlaps array"));
-        }
-    }
     let mut bytes = 0;
     let mut title = |r, c, value: CellValue| -> Result<()> {
         if let CellValue::Text(text) = &value {
@@ -233,4 +245,42 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_rechecks_the_entire_display_even_if_the_pivot_looks_current() -> Result<()> {
+        let mut book = Workbook::with_sheet_name("Data")?;
+        let start = CellAddr::from_a1("A1")?;
+        let end = CellAddr::from_a1("A2")?;
+        book.set_cell_value(0, start, CellValue::Text("Amount".into()))?;
+        book.set_cell_value(0, end, CellValue::Number(42.0))?;
+        let source = PivotSource::Range {
+            sheet: "Data".into(),
+            start,
+            end,
+        };
+        let anchor = CellAddr::from_a1("C2")?;
+        let mut def = PivotDefinition::new("Summary", source, "Data", anchor);
+        def.values.push(("Amount".into(), TotalsRowFunction::Sum));
+        book.add_pivot(def)?;
+        book.refresh_pivot("Summary")?;
+
+        // Simulate a missed invalidation. Only the empty top-left corner
+        // overlaps, so checking individual projected cells would miss it.
+        book.set_formula(0, CellAddr::from_a1("C1")?, "SEQUENCE(2)")?;
+        book.recalculate()?;
+        book.meta.pivots[0].stale = false;
+        let snapshot = book.meta.pivots[0].current().expect("current snapshot");
+        assert!(!snapshot.display.contains_key(&anchor));
+        assert!(book.is_spilled_cell(0, anchor));
+        assert!(matches!(
+            book.to_bytes(),
+            Err(Error::Invalid(reason)) if reason.contains("location overlaps array")
+        ));
+        Ok(())
+    }
 }

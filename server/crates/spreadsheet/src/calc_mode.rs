@@ -84,7 +84,6 @@ pub struct IterationDiagnostic {
 pub struct VolatileContext {
     fixed: Option<ExcelDate>,
     seed: u64,
-    generation: u64,
 }
 
 impl VolatileContext {
@@ -92,7 +91,6 @@ impl VolatileContext {
         Self {
             fixed: Some(now),
             seed,
-            generation: 0,
         }
     }
 
@@ -106,61 +104,17 @@ impl VolatileContext {
             },
             |date| date.in_system(date1904).serial(),
         );
-        Sample {
-            now,
-            state: mix(self.seed ^ mix(self.generation)),
-        }
+        Sample { now }
     }
-
-    pub(crate) fn advance(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-    }
-}
-
-// SplitMix64 finalizer. Addressed streams keep the draws in a cell stable
-// across dependency ordering, spill retries and fixed-point sweeps.
-fn mix(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Sample {
-    pub now: f64,
-    state: u64,
-}
-
-impl Sample {
-    pub fn for_cell(self, (sheet, address): (usize, CellAddr)) -> Self {
-        let key =
-            ((sheet as u64) << 40) | (u64::from(address.row()) << 16) | u64::from(address.column());
-        Self {
-            state: mix(self.state ^ key),
-            ..self
-        }
-    }
-
-    pub fn rand(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        (mix(self.state) >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    pub fn between(&mut self, bottom: f64, top: f64) -> Option<f64> {
-        const MAX: f64 = ((1u64 << 53) - 1) as f64;
-        let low = bottom.ceil();
-        let high = top.floor();
-        if low > high || low < -MAX || high > MAX || high - low > MAX {
-            return None;
-        }
-        Some((low + (self.rand() * (high - low + 1.0)).floor()).min(high))
-    }
-}
+pub(crate) struct Sample { pub now: f64 }
 
 pub(crate) fn volatile_function(name: &str) -> bool {
     matches!(
         name.to_ascii_uppercase().as_str(),
-        "NOW" | "TODAY" | "RAND" | "RANDBETWEEN"
+        "NOW" | "TODAY"
     )
 }
 
@@ -201,8 +155,10 @@ impl Workbook {
 
     pub fn set_volatile_context(&mut self, context: VolatileContext) -> Result<()> {
         let previous = std::mem::replace(&mut self.calc.volatile, context);
+        let seed = std::mem::replace(&mut self.calc.random_seed, context.fixed.map(|_| context.seed));
         if let Err(error) = self.invalidate_calculation() {
             self.calc.volatile = previous;
+            self.calc.random_seed = seed;
             return Err(error);
         }
         Ok(())

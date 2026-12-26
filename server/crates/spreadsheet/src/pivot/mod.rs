@@ -377,6 +377,58 @@ impl Workbook {
         }
     }
 
+    // Volatile recalculation can change inputs or spill into a report without
+    // an edit. Use the pending spill state before it replaces the old one.
+    pub(crate) fn invalidate_recalculated_pivots(
+        &mut self,
+        assignments: &[((usize, CellAddr), CellValue)],
+        spill: &crate::spill::SpillState,
+    ) {
+        for index in 0..self.meta.pivots.len() {
+            let pivot = &self.meta.pivots[index];
+            if pivot.stale {
+                continue;
+            }
+            let display_blocked = self
+                .sheet_index(&pivot.definition.sheet)
+                .zip(pivot.current())
+                .is_none_or(|(sheet, snapshot)| {
+                    display::overlaps_spill(spill, sheet, pivot.definition.anchor, snapshot.end)
+                });
+            if display_blocked {
+                self.meta.pivots[index].stale = true;
+                continue;
+            }
+            let source = match &pivot.definition.source {
+                PivotSource::Range { sheet, start, end } => {
+                    self.sheet_index(sheet).map(|s| (s, *start, *end))
+                }
+                PivotSource::Table(name) => self
+                    .table_by_name(name)
+                    .map(|t| (t.sheet_index, t.start, t.end)),
+                PivotSource::Deleted => None,
+            };
+            let Some((sheet, start, end)) = source else {
+                self.meta.pivots[index].stale = true;
+                continue;
+            };
+            let inside = |&(s, addr): &(usize, CellAddr)| {
+                s == sheet
+                    && (start.row()..=end.row()).contains(&addr.row())
+                    && (start.column()..=end.column()).contains(&addr.column())
+            };
+            let old = &self.calc.spill.ghost_values;
+            let new = &spill.ghost_values;
+            let changed = assignments.iter().any(|(key, value)| {
+                inside(key) && self.effective_value(key.0, key.1) != Some(value)
+            }) || old
+                .iter()
+                .any(|(key, value)| inside(key) && new.get(key) != Some(value))
+                || new.keys().any(|key| inside(key) && !old.contains_key(key));
+            self.meta.pivots[index].stale = changed;
+        }
+    }
+
     pub fn refresh_pivot(&mut self, name: &str) -> Result<()> {
         let index = self
             .meta

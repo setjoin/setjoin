@@ -646,6 +646,70 @@ save/reopen and error transitions. Types, errors and spill dimensions are
 exact. Each numeric comparison allows absolute and relative tolerances of
 1e-12. Native Windows Excel LTSC 2024 verification remains pending for all 15.
 
+## Random and sequence functions (X05, #1135)
+
+`src/eval/random_seq.rs` accepts case-insensitive calls, including
+`_xlfn.RANDARRAY` and `_xlfn.SEQUENCE` in XLSX. Written formulas keep the
+authored spelling. Omitted optional slots use defaults, including between
+commas. Explicit blank references use C02 coercion. Missing required slots
+and wrong arity return `#VALUE!`. Scalar errors propagate in argument order.
+
+- `RAND()` draws a uniform multiple of 2⁻⁵³ in `[0, 1)`.
+- `RANDBETWEEN(bottom, top)` draws uniformly from the integers from
+  `ceil(bottom)` through `floor(top)`, inclusive, including negative bounds.
+  Reversed bounds or an interval containing no integer return `#NUM!`.
+- `RANDARRAY([rows], [columns], [min], [max], [whole_number])` defaults to
+  `1, 1, 0, 1, FALSE`. Decimal samples use `[min, max)`, clamping rounded
+  upper endpoints to the previous representable number. Equal bounds return
+  that constant. Reversed bounds return `#NUM!`. The flag accepts booleans
+  and numbers (zero is false). Whole mode requires integral endpoints and
+  samples inclusively. Both integer functions reject integer endpoints
+  outside ±2⁵³ with `#NUM!` and use rejection sampling to avoid modulo bias.
+- `SEQUENCE(rows, [columns], [start], [step])` defaults to one column,
+  start 1 and step 1. Each row-major element uses binary64 fused
+  `step * index + start` from index zero. Steps can be zero, fractional or
+  negative. A non-finite numeric argument or generated result returns
+  `#NUM!` for the formula without publishing a partial spill. C02 still
+  rejects non-finite literal syntax at parse time with `#VALUE!`.
+
+Both arrays require positive integral dimensions (`#VALUE!`, or `#NUM!`
+above the unsigned 32-bit shape limit). A 1×1 result is scalar. C04 handles
+larger spills, obstructions, `#SPILL!` recovery, ghosts and `A1#`. An
+oversized target crossing a sheet edge reports a boundary obstruction.
+Otherwise more than 65,536 generated cells fails with `Error::LimitExceeded`.
+Generation charges work and materialized elements before allocation, plus
+work per rejected integer draw. Budget failures bypass `IFERROR` and commit
+neither caches, spill state nor seed advancement.
+
+The default run seed comes from a fresh standard-library `RandomState`
+hash. `Workbook::set_random_seed(u64)` starts reproducible replay. Each
+successful recalculation with a volatile formula increments an explicit
+seed modulo 2⁶⁴. The seed belongs to in-memory calculation state and is
+absent from XLSX. Each formula starts a SplitMix64 stream derived from the
+run seed, sheet index and cell address. This keeps draws stable across C04
+spill discovery retries. These draws are unsuitable for security purposes.
+Use `effective_value` after recalculation to inspect the committed draw.
+`evaluate_cell` can recalculate on a clone without advancing the original.
+
+The three random functions are volatile even inside a nested or scoped
+defined name or a syntactically present conditional branch. Each incremental
+run selects them and their dependents without an edit. C02 memoizes a name
+within a formula. `SEQUENCE` itself is nonvolatile. Changed pivot inputs,
+including spill followers, invalidate the affected C06 reports. A volatile
+recalculation also marks a report stale if its sheet is missing or a live
+spill intersects any part of its display rectangle. Saving independently
+checks that rectangle for spills before writing the report. Once the spill
+clears, refresh the report before saving.
+
+Run `cargo test -p setjoin-spreadsheet --test x05_random_seq` from `server/`.
+Tests check exact integer results, shapes, errors, seeded replay and
+interval membership, with absolute tolerance 1e-12 for fractional sequence
+and aggregate comparisons. Unseeded recalculations have no equality or
+inequality requirement. Clean and forged XLSX fixtures exercise save,
+reopen and recalculation. Native Windows Excel LTSC 2024 parity remains
+pending, including fractional bounds, error codes, spill metadata and
+volatile recalculation. No cross-engine random stream identity is claimed.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

@@ -1878,6 +1878,13 @@ impl Workbook {
         self.calc.array_anchors.contains_key(&(sheet_index, addr))
     }
 
+    /// Restart the random stream for subsequent recalculations. The seed
+    /// advances on successful volatile runs and is never written to XLSX.
+    /// By default each run uses fresh runtime randomness.
+    pub fn set_random_seed(&mut self, seed: u64) {
+        self.calc.random_seed = Some(seed);
+    }
+
     /// Explicitly recalculate every formula cell in the workbook.
     ///
     /// The dependency graph is rebuilt from current parsed ASTs and any
@@ -1892,7 +1899,7 @@ impl Workbook {
         self.recalculate_charts(RecalcMode::Full, None)
     }
 
-    /// Recalculate only formulas made dirty by edits since the last run.
+    /// Recalculate volatile formulas, edited formulas and their dependents.
     ///
     /// A workbook that has not been calculated yet (for example one opened
     /// from XLSX) falls back to a full calculation, ensuring stale `<v>`
