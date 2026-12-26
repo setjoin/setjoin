@@ -12,6 +12,7 @@ pub mod bimi_cache_guard;
 pub mod bimi_vmc_policy;
 pub mod certificate;
 pub mod dkim_key_rotation_plan;
+pub mod dkim_selector_guard;
 pub mod dlp;
 pub mod dmarc;
 pub mod dmarc_rua_parser;
