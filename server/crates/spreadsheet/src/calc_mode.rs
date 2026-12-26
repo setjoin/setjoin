@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 
-
 use crate::{CellAddr, CellLocation, CellValue, Error, ExcelDate, RecalcReport, Result, Workbook};
 
 pub const MAX_ITERATIONS: u32 = 10_000;
@@ -93,7 +92,6 @@ impl VolatileContext {
             seed,
         }
     }
-
 }
 
 impl Workbook {

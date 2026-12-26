@@ -850,7 +850,7 @@ fn aggregate_result(
         return Ok(evaluate_function(func, vec![Value::Range(kept)], ctx));
     }
     let mut numbers = Vec::new();
-    super::collect_plain_numbers(Value::Range(kept), &mut numbers)?;
+    super::collect_plain_numbers(Value::Range(kept), &mut numbers, false)?;
     if matches!(code, 7 | 8 | 10 | 11) {
         let sample = matches!(code, 7 | 10);
         if numbers.len() <= usize::from(sample) {

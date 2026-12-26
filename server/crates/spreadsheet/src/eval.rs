@@ -48,19 +48,19 @@ use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
 pub(crate) mod random_seq;
 use random_seq::{Generator, RandomStream};
+mod bonds;
+mod discrete;
+mod finance;
 #[path = "functions_x06.rs"]
 pub(crate) mod functions_x06;
-mod lambda;
 #[path = "functions_x12.rs"]
 mod functions_x12;
 #[path = "functions_x13.rs"]
 pub(crate) mod functions_x13;
-mod stats_var;
+mod lambda;
 mod regression;
 mod statistics;
-mod discrete;
-mod finance;
-mod bonds;
+mod stats_var;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -86,8 +86,8 @@ pub(crate) const MAX_NAME_CACHE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const ERR_DIV0: &str = "#DIV/0!";
 pub(crate) const ERR_VALUE: &str = "#VALUE!";
 const ERR_REF: &str = "#REF!";
-pub(crate) pub(crate) const ERR_NAME: &str = "#NAME?";
-const ERR_NA: &str = "#N/A";
+pub(crate) const ERR_NAME: &str = "#NAME?";
+pub(crate) const ERR_NA: &str = "#N/A";
 pub(crate) const ERR_NUM: &str = "#NUM!";
 const ERR_SPILL: &str = "#SPILL!";
 const ERR_CALC: &str = "#CALC!";
@@ -2668,20 +2668,234 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CONVERT" | "DELTA" | "GESTEP" | "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" | "BIN2OCT" | "BIN2DEC" | "BIN2HEX" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" | "DEC2BIN" | "DEC2OCT" | "DEC2HEX" | "HEX2BIN" | "HEX2OCT" | "HEX2DEC") => engineering::evaluate(name, args).unwrap_or_else(Value::Error),
-        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "PRICE" | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE" | "RECEIVED" | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => bonds::evaluate(name, args, ctx),
+        "PI" if args.is_empty() => Value::Number(std::f64::consts::PI),
+        "PI" => Value::error(ERR_VALUE),
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "ERF"
+                | "ERF.PRECISE"
+                | "ERFC"
+                | "ERFC.PRECISE"
+                | "BESSELI"
+                | "BESSELJ"
+                | "BESSELK"
+                | "BESSELY"
+                | "COMPLEX"
+                | "IMSUM"
+                | "IMPRODUCT"
+                | "IMSUB"
+                | "IMDIV"
+                | "IMPOWER"
+                | "IMABS"
+                | "IMAGINARY"
+                | "IMARGUMENT"
+                | "IMCONJUGATE"
+                | "IMREAL"
+                | "IMEXP"
+                | "IMLN"
+                | "IMLOG10"
+                | "IMLOG2"
+                | "IMSQRT"
+                | "IMCOS"
+                | "IMCOSH"
+                | "IMCOT"
+                | "IMCSC"
+                | "IMCSCH"
+                | "IMSEC"
+                | "IMSECH"
+                | "IMSIN"
+                | "IMSINH"
+                | "IMTAN"
+        ) =>
+        {
+            engineering::evaluate_complex(name, args, ctx).unwrap_or_else(Value::Error)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "CONVERT"
+                | "DELTA"
+                | "GESTEP"
+                | "BITAND"
+                | "BITOR"
+                | "BITXOR"
+                | "BITLSHIFT"
+                | "BITRSHIFT"
+                | "BIN2OCT"
+                | "BIN2DEC"
+                | "BIN2HEX"
+                | "OCT2BIN"
+                | "OCT2DEC"
+                | "OCT2HEX"
+                | "DEC2BIN"
+                | "DEC2OCT"
+                | "DEC2HEX"
+                | "HEX2BIN"
+                | "HEX2OCT"
+                | "HEX2DEC"
+        ) =>
+        {
+            engineering::evaluate(name, args).unwrap_or_else(Value::Error)
+        }
+        "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "PRICE"
+        | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE"
+        | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE" | "RECEIVED"
+        | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ" | "TBILLPRICE"
+        | "TBILLYIELD" => bonds::evaluate(name, args, ctx),
         "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
         | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
         | "PDURATION" | "PV" | "RATE" | "RRI" | "_XLFN.PDURATION" | "_XLFN.RRI" => {
             finance::evaluate(name, args, ctx)
         }
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "BINOM.DIST" | "BINOM.DIST.RANGE" | "BINOM.INV" | "POISSON.DIST" | "NEGBINOM.DIST" | "HYPGEOM.DIST" | "PERMUT" | "PERMUTATIONA" | "PROB") => discrete::evaluate(name, args, ctx),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CHISQ.TEST" | "F.TEST" | "T.TEST" | "Z.TEST" | "CONFIDENCE.NORM" | "CONFIDENCE.T" | "CHISQ.DIST" | "CHISQ.DIST.RT" | "CHISQ.INV" | "CHISQ.INV.RT" | "F.DIST" | "F.DIST.RT" | "F.INV" | "F.INV.RT" | "T.DIST" | "T.DIST.RT" | "T.DIST.2T" | "T.INV" | "T.INV.2T") => statistics::evaluate(name, args, ctx),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "BETA.DIST" | "BETA.INV" | "GAMMA" | "GAMMALN" | "GAMMALN.PRECISE" | "GAMMA.DIST" | "GAMMA.INV" | "WEIBULL.DIST" | "NORM.DIST" | "LOGNORM.DIST" | "NORM.S.DIST" | "NORM.INV" | "LOGNORM.INV" | "NORM.S.INV" | "PHI" | "GAUSS" | "EXPON.DIST" | "FISHER" | "FISHERINV") => continuous::evaluate(name, args, ctx),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CORREL" | "COVARIANCE.P" | "COVARIANCE.S" | "PEARSON" | "RSQ" | "INTERCEPT" | "SLOPE" | "STEYX" | "FORECAST" | "FORECAST.LINEAR" | "LINEST" | "LOGEST" | "TREND" | "GROWTH" | "FORECAST.ETS" | "FORECAST.ETS.STAT" | "FORECAST.ETS.CONFINT" | "FORECAST.ETS.SEASONALITY") => regression::evaluate(name, args, ctx).unwrap_or_else(|error| error),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name),"TODAY"|"NOW"|"DAY"|"MONTH"|"YEAR"|"DATEVALUE"|"HOUR"|"MINUTE"|"SECOND"|"TIMEVALUE"|"ISOWEEKNUM"|"WEEKDAY"|"WEEKNUM"|"DAYS"|"EDATE"|"EOMONTH"|"DAYS360"|"YEARFRAC"|"NETWORKDAYS"|"WORKDAY"|"NETWORKDAYS.INTL"|"WORKDAY.INTL"|"DATE"|"TIME"|"DATEDIF") => functions_x13::evaluate(name, args, ctx),
-        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "T" | "BAHTTEXT" | "VALUE" | "ARRAYTOTEXT" | "VALUETOTEXT" | "DOLLAR" | "FIXED" | "NUMBERVALUE" | "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "TEXTAFTER" | "TEXTBEFORE" | "TEXTSPLIT" | "REPLACE" | "REPLACEB" | "SUBSTITUTE" | "REPT" | "TEXT") => functions_x12::evaluate(name, args, ctx),
-        "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE" | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error),
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "BINOM.DIST"
+                | "BINOM.DIST.RANGE"
+                | "BINOM.INV"
+                | "POISSON.DIST"
+                | "NEGBINOM.DIST"
+                | "HYPGEOM.DIST"
+                | "PERMUT"
+                | "PERMUTATIONA"
+                | "PROB"
+        ) =>
+        {
+            discrete::evaluate(name, args, ctx)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "CHISQ.TEST"
+                | "F.TEST"
+                | "T.TEST"
+                | "Z.TEST"
+                | "CONFIDENCE.NORM"
+                | "CONFIDENCE.T"
+                | "CHISQ.DIST"
+                | "CHISQ.DIST.RT"
+                | "CHISQ.INV"
+                | "CHISQ.INV.RT"
+                | "F.DIST"
+                | "F.DIST.RT"
+                | "F.INV"
+                | "F.INV.RT"
+                | "T.DIST"
+                | "T.DIST.RT"
+                | "T.DIST.2T"
+                | "T.INV"
+                | "T.INV.2T"
+        ) =>
+        {
+            statistics::evaluate(name, args, ctx)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "BETA.DIST"
+                | "BETA.INV"
+                | "GAMMA"
+                | "GAMMALN"
+                | "GAMMALN.PRECISE"
+                | "GAMMA.DIST"
+                | "GAMMA.INV"
+                | "WEIBULL.DIST"
+                | "NORM.DIST"
+                | "LOGNORM.DIST"
+                | "NORM.S.DIST"
+                | "NORM.INV"
+                | "LOGNORM.INV"
+                | "NORM.S.INV"
+                | "PHI"
+                | "GAUSS"
+                | "EXPON.DIST"
+                | "FISHER"
+                | "FISHERINV"
+        ) =>
+        {
+            continuous::evaluate(name, args, ctx)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "CORREL"
+                | "COVARIANCE.P"
+                | "COVARIANCE.S"
+                | "PEARSON"
+                | "RSQ"
+                | "INTERCEPT"
+                | "SLOPE"
+                | "STEYX"
+                | "FORECAST"
+                | "FORECAST.LINEAR"
+                | "LINEST"
+                | "LOGEST"
+                | "TREND"
+                | "GROWTH"
+                | "FORECAST.ETS"
+                | "FORECAST.ETS.STAT"
+                | "FORECAST.ETS.CONFINT"
+                | "FORECAST.ETS.SEASONALITY"
+        ) =>
+        {
+            regression::evaluate(name, args, ctx).unwrap_or_else(|error| error)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "TODAY"
+                | "NOW"
+                | "DAY"
+                | "MONTH"
+                | "YEAR"
+                | "DATEVALUE"
+                | "HOUR"
+                | "MINUTE"
+                | "SECOND"
+                | "TIMEVALUE"
+                | "ISOWEEKNUM"
+                | "WEEKDAY"
+                | "WEEKNUM"
+                | "DAYS"
+                | "EDATE"
+                | "EOMONTH"
+                | "DAYS360"
+                | "YEARFRAC"
+                | "NETWORKDAYS"
+                | "WORKDAY"
+                | "NETWORKDAYS.INTL"
+                | "WORKDAY.INTL"
+                | "DATE"
+                | "TIME"
+                | "DATEDIF"
+        ) =>
+        {
+            functions_x13::evaluate(name, args, ctx)
+        }
+        _ if matches!(
+            name.strip_prefix("_XLFN.").unwrap_or(name),
+            "T" | "BAHTTEXT"
+                | "VALUE"
+                | "ARRAYTOTEXT"
+                | "VALUETOTEXT"
+                | "DOLLAR"
+                | "FIXED"
+                | "NUMBERVALUE"
+                | "CONCAT"
+                | "CONCATENATE"
+                | "TEXTJOIN"
+                | "TEXTAFTER"
+                | "TEXTBEFORE"
+                | "TEXTSPLIT"
+                | "REPLACE"
+                | "REPLACEB"
+                | "SUBSTITUTE"
+                | "REPT"
+                | "TEXT"
+        ) =>
+        {
+            functions_x12::evaluate(name, args, ctx)
+        }
+        "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE"
+        | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT"
+        | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS"
+        | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => {
+            crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error)
+        }
         _ if array_shape::arity(name).is_some() => {
             array_result(array_shape::evaluate(name, args, ctx))
         }

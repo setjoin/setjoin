@@ -46,7 +46,7 @@ fn both_signs(values: &[f64]) -> bool {
 // but dropping a missing dated entry would silently realign the two series.
 fn schedule(value: Value, dated: bool) -> FinanceResult<Vec<f64>> {
     let items = match value {
-        Value::RangeRef { origin, items } => {
+        Value::RangeRef { origin, items, .. } => {
             let rows = u64::from(origin.row_end - origin.row_start + 1);
             let cols = u64::from(origin.column_end - origin.column_start + 1);
             if dated && rows * cols != items.len() as u64 {
@@ -79,7 +79,7 @@ fn flows(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> FinanceResu
             }
             let mut values = Vec::new();
             for arg in args {
-                collect_plain_numbers(arg, &mut values)?;
+                collect_plain_numbers(arg, &mut values, false)?;
             }
             let mut sum = Sum::default();
             for (i, amount) in values.into_iter().enumerate() {
@@ -102,7 +102,7 @@ fn flows(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> FinanceResu
         }
         "IRR" | "MIRR" => {
             let mut values = Vec::new();
-            collect_plain_numbers(first, &mut values)?;
+            collect_plain_numbers(first, &mut values, false)?;
             if name == "IRR" {
                 let guess = guess(args)?;
                 let flows = values

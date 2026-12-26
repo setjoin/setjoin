@@ -194,7 +194,7 @@ fn rectangle(value: Value) -> (usize, usize, Vec<Value>) {
         Value::Array {
             rows, cols, values, ..
         } => (rows, cols, values),
-        Value::RangeRef { origin, items } => (
+        Value::RangeRef { origin, items, .. } => (
             (origin.row_end - origin.row_start + 1) as usize,
             (origin.column_end - origin.column_start + 1) as usize,
             items,

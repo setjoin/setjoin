@@ -183,7 +183,7 @@ fn scalar(value: Value) -> EvalResult<f64> {
 
 fn numbers(value: Value) -> EvalResult<Vec<f64>> {
     let mut data = Vec::new();
-    collect_plain_numbers(value, &mut data)?;
+    collect_plain_numbers(value, &mut data, false)?;
     Ok(data)
 }
 
@@ -197,8 +197,8 @@ fn collect_a(value: Value, data: &mut Vec<f64>) -> EvalResult<()> {
             }
             Ok(())
         }
-        Value::Reference(inner) => collect_a_item(*inner, data),
-        scalar => collect_plain_numbers(scalar, data),
+        Value::Reference(inner, ..) => collect_a_item(*inner, data),
+        scalar => collect_plain_numbers(scalar, data, false),
     }
 }
 
@@ -227,7 +227,7 @@ fn moments(moment: Moment, args: Vec<Value>, ctx: &mut EvalContext<'_>) -> EvalR
         if include_text {
             collect_a(arg, &mut data)?;
         } else {
-            collect_plain_numbers(arg, &mut data)?;
+            collect_plain_numbers(arg, &mut data, false)?;
         }
     }
     let minimum = match moment {

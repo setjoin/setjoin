@@ -219,7 +219,7 @@ fn shape(value: &Value) -> (usize, usize) {
 // evaluator overlay so a gap cannot shift all the following pairs.
 fn observation(value: &Value, i: usize, ctx: &EvalContext<'_>) -> StatResult<Option<f64>> {
     let item = match value {
-        Value::RangeRef { origin, items } => {
+        Value::RangeRef { origin, items, .. } => {
             let (rows, cols) = shape(value);
             if items.len() == rows.saturating_mul(cols) {
                 &items[i]
@@ -233,7 +233,7 @@ fn observation(value: &Value, i: usize, ctx: &EvalContext<'_>) -> StatResult<Opt
             }
         }
         Value::Array { values, .. } | Value::Range(values) => &values[i],
-        Value::Reference(inner) => inner,
+        Value::Reference(inner, ..) => inner,
         scalar => scalar,
     };
     match item {

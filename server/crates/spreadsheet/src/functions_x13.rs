@@ -342,7 +342,7 @@ struct WorkCalendar {
 impl WorkCalendar {
     fn new(mask: u8, holidays: Value, ctx: &mut EvalContext<'_>) -> Calculation<Self> {
         let values = match holidays.dereference() {
-            Value::RangeRef { origin, items } => {
+            Value::RangeRef { origin, items, .. } => {
                 let rows = u64::from(origin.row_end - origin.row_start + 1);
                 let cols = u64::from(origin.column_end - origin.column_start + 1);
                 if rows * cols > MAX_HOLIDAYS as u64 {
