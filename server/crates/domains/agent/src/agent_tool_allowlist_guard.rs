@@ -156,7 +156,7 @@ impl<'a> AgentToolAllowlistGuard<'a> {
 
     pub fn register(&mut self, policy: Policy<'a>) -> Result<(), Denial> {
         if policy.binding.tenant_id != self.tenant_id {
-            return Err(Denial::Forbidden);
+            return Err(Denial::InvalidPolicy);
         }
         if self.killed {
             return Err(Denial::Terminated);
