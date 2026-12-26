@@ -5506,6 +5506,7 @@ export interface components {
             contentType?: string | null;
             /** Format: int64 */
             author: number;
+            authorName?: string | null;
             deviceLabel?: string | null;
             note?: string | null;
             previewStatus: string;
@@ -5575,6 +5576,7 @@ export interface components {
             editorUrl: string;
         };
         "Drive.PutVersionResult": {
+            replayed?: boolean;
             /** Format: int64 */
             versionId: number;
             conflict: boolean;
