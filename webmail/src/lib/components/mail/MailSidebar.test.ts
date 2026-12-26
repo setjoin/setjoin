@@ -55,6 +55,37 @@ describe('MailSidebar', () => {
 		onNewTag: vi.fn(),
 	};
 
+	it('switches identical addresses by mailbox ID using keyboard focus and exposes the current mailbox', async () => {
+		const onSelectShared = vi.fn();
+		const onBackToMyMail = vi.fn();
+		const address = 'same@example.test';
+		const props = {
+			...defaultProps, primaryId: '31', primaryEmail: address, onSelectShared, onBackToMyMail,
+			sharedMailboxes: [{ id: '42', name: address, isReadOnly: false, grants: ['send_as'], sendAsAliases: [] }]
+		};
+		const view = render(MailSidebar, props);
+		const group = view.getByRole('group', { name: 'Switch mailbox' });
+		const [primary, shared] = group.querySelectorAll('button');
+		expect(primary).toHaveAccessibleName('Primary mailbox · ID 31 · ' + address);
+		expect(primary).toHaveAttribute('aria-current', 'true');
+		expect(shared).toHaveAccessibleName('Shared mailbox · ID 42 · ' + address);
+		expect(primary.dataset.identity).not.toEqual(shared.dataset.identity);
+		primary.focus();
+		await fireEvent.keyDown(primary, { key: 'ArrowDown' });
+		expect(shared).toHaveFocus();
+		shared.click();
+		expect(onSelectShared).toHaveBeenCalledWith('42');
+		await view.rerender({ ...props, activeSharedId: '42', sharedName: address, sharedContext: true });
+		expect(shared).toHaveAttribute('aria-current', 'true');
+		expect(primary).not.toHaveAttribute('aria-current');
+		expect(view.container.querySelector('.sj-mail-sidebar__shared-header')).toHaveTextContent('Shared mailbox · 42');
+		await fireEvent.keyDown(shared, { key: 'Home' });
+		expect(primary).toHaveFocus();
+		primary.click();
+		expect(onBackToMyMail).toHaveBeenCalledOnce();
+		expect(view.getByText(/Outlook Classic/)).toBeVisible();
+	});
+
 	it('renders exactly 8 view items with the correct labels', () => {
 		const { container } = render(MailSidebar, defaultProps);
 		for (const label of VIEW_LABELS) {

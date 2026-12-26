@@ -1176,7 +1176,7 @@ describe('ComposeScreen', () => {
 			const subject = editor.getByLabelText('Subject');
 			await waitFor(() => expect(subject).toHaveValue('For approval'));
 			await waitFor(() => expect(view.container.querySelector('.tiptap-editor')).toHaveTextContent(stagedBody));
-			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), undefined, shared ? '9200' : null);
+			expect(emailGet).toHaveBeenCalledWith(['eid-1'], expect.anything(), expect.any(AbortSignal), shared ? '9200' : null);
 			const from = editor.getByLabelText('From') as HTMLSelectElement;
 			expect(from.selectedOptions[0]).toHaveTextContent(sender);
 
@@ -1839,6 +1839,29 @@ describe('ComposeScreen', () => {
 			await waitFor(() => {
 				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'alice.sales@test.local' }]);
 			});
+		});
+
+		it('announces the mailbox of a shared alias even when the same address belongs to another mailbox', async () => {
+			const email = 'sales@test.local';
+			getDelegatedAccountsMock.mockResolvedValue(['41', '42'].map(id => ({
+				id, name: 'team' + id + '@test.local', isReadOnly: true, grants: ['send_as'], sendAsAliases: [email]
+			})));
+			openCompose({});
+			const view = render(ComposeScreen);
+			const from = view.getByLabelText('From') as HTMLSelectElement;
+			await waitFor(() => expect(within(from).getAllByRole('option', { name: email })).toHaveLength(2));
+			const keys = new Set<string>();
+			for (const id of ['41', '42']) {
+				const token = 's:' + id + ':alias:' + encodeURIComponent(email);
+				await fireEvent.change(from, { target: { value: token } });
+				expect(from).toHaveValue(token);
+				const live = document.getElementById(from.getAttribute('aria-describedby')!);
+				expect(live).toHaveAttribute('aria-live', 'polite');
+				expect(live).toHaveTextContent('Send as alias · ID ' + id + ' · ' + email);
+				keys.add(live!.querySelector<HTMLElement>('[data-identity]')!.dataset.identity!);
+				expect(composeStore.collectLiveSnapshots()[0]).toMatchObject({ accountId: id, from: email });
+			}
+			expect(keys.size).toBe(2);
 		});
 
 		it('offers a shared-mailbox alias to send-as delegates and pins submission to that account', async () => {

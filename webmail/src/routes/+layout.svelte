@@ -2,7 +2,7 @@
 
 <script lang="ts">
   import '../app.css';
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
   import {
     buildLoginHrefWithReturnTo,
@@ -59,7 +59,7 @@
   import { metadataOnlyHost } from '$lib/offline/metadataBridge';
   import { installMetadataSync } from '$lib/offline/metadataSync';
   import {
-    captureMailOwner, captureMetadataMember, controlLogin, hasMailMember,
+    captureMailOwner, captureMetadataMember, controlLogin, hasMailMember, mailLoginGeneration, mailTeardownPending,
     metadataAdmission, setPersonalIssueView
   } from '$lib/offline/personalSession';
   import { setPushSessionReady } from '$lib/jmap/websocket';
@@ -103,6 +103,25 @@
   let showCommandPalette = $state(false);
   let showShortcutsDialog = $state(false);
   let loggingOut = $state(false);
+  // Keep the live region mounted when the authenticated shell disappears.
+  let hadSession = $state(false);
+  $effect(() => { if ($authenticated) hadSession = true; });
+  const retiringMail = $derived.by(() => {
+    void $mailLoginGeneration;
+    return mailTeardownPending();
+  });
+
+  // Minimized windows still own live editors. Route changes (including Back)
+  // must go through their normal save/discard flow before changing mailbox.
+  beforeNavigate(({ from, to, cancel }) => {
+    if (to?.url.pathname !== '/inbox' || !$composeStore.sessions.length) return;
+    const previous = from?.url.searchParams.get('mbx') ?? null;
+    if (previous === to.url.searchParams.get('mbx')) return;
+    cancel();
+    showToast(t('mail_scope.drafts'));
+    composeStore.restore($composeStore.sessions[0].id);
+  });
+
   let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
   let theme = $state<'light' | 'dark'>('light');
@@ -819,6 +838,9 @@
 </svelte:head>
 
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
+<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+  {hadSession && !$authenticated ? t('mail_scope.signed_out') : ''}
+</div>
 {#if $authInitializing && !publicRoute}
   <main class="sj-shell-loading" aria-busy="true" aria-label={tabTitle}>
     <h1 class="sr-only">{tabTitle}</h1>
@@ -887,7 +909,7 @@
         onCommandPalette={() => (showCommandPalette = true)}
       />
 
-      {#if recoverableDraftsSnapshot && !guestSession && !$impersonating}
+      {#if recoverableDraftsSnapshot && !retiringMail && !guestSession && !$impersonating}
         <div class="sj-draft-recovery-banner" role="status" aria-live="polite" data-testid="draft-recovery-banner">
           <span class="sj-draft-recovery-banner__text">
             {t('compose.recovery_banner', { count: String(recoverableDraftsSnapshot.drafts.length) })}
@@ -945,10 +967,12 @@
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
             <svelte:boundary>
-              {#if guestMeetBlocked}
+              {#if guestMeetBlocked || (retiringMail && page.url.pathname === '/inbox')}
                 <p role="status">{t('common.loading')}</p>
               {:else}
-                {@render children?.()}
+                {#key page.url.pathname === '/inbox' ? $mailLoginGeneration : null}
+                  {@render children?.()}
+                {/key}
               {/if}
               {#snippet failed(error, reset)}
                 {#if routeOwnsDocumentTitle}

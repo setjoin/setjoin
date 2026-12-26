@@ -38,6 +38,7 @@
 	import { formatNumber, t, locale } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import SearchIntentRail from '$lib/components/mail/SearchIntentRail.svelte';
+	import { mailIdentity } from '$lib/mail/identity';
 	import { buildSearchIntentPreview } from '$lib/search/searchIntent';
 	import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 	import BiometricUnlock from '$lib/components/BiometricUnlock.svelte';
@@ -67,6 +68,7 @@
 	// behind a typed dispatch()→Snapshot seam. The page keeps only the toast/undo
 	// copy + the compose hand-offs + the DOM glue.
 	const store = new InboxStore();
+	const mountedLogin = captureMailLogin();
 	// Discovery and the initial mailbox read precede the first query. Do
 	// not present a genuine empty result before that query has completed.
 	let initialLoad = $state(true);
@@ -80,11 +82,12 @@
 	// backs the sidebar's SHARED MAILBOXES section, the context-guard header/
 	// info-strip, and (in ComposeScreen) the From Select.
 	let sharedAccounts = $state<DelegatedAccount[]>([]);
-	let mbxParam = $derived($page?.url?.searchParams?.get('mbx') ?? null);
+	let mbxParam = $derived($page?.url?.searchParams?.get('mbx') || null);
 	let currentShared = $derived(mbxParam ? sharedAccounts.find((a) => a.id === mbxParam) ?? null : null);
 	/** True whenever the URL carries ?mbx=, even before sharedAccounts resolves
 	 *  (the read path must not wait — accountOverride is set immediately). */
 	let inSharedContext = $derived(!!mbxParam);
+	const sharedScope = $derived(mailIdentity('shared', mbxParam ?? '', currentShared?.name ?? ''));
 	let sharedGrants = $derived(currentShared?.grants ?? []);
 	/** DANGER STATE: no send capability at all — compose/reply/forward disable. */
 	let sharedReadOnly = $derived(
@@ -218,10 +221,10 @@
 		}
 		try {
 			const projection = await mailWorkGet(accountId, ids);
-			if (epoch !== mailWorkLoadEpoch || accountId !== mbxParam) return;
+			if (!mountedLogin() || epoch !== mailWorkLoadEpoch || accountId !== mbxParam) return;
 			mailWorkByThread = Object.fromEntries(projection.list.map((item) => [item.threadId, item]));
 		} catch {
-			if (epoch === mailWorkLoadEpoch && accountId === mbxParam) mailWorkByThread = {};
+			if (mountedLogin() && epoch === mailWorkLoadEpoch && accountId === mbxParam) mailWorkByThread = {};
 		}
 	}
 
@@ -241,11 +244,12 @@
 	}
 
 	/** Load the delegated-account list (sidebar + context guard + From Select). */
-	async function loadSharedAccounts() {
+	async function loadSharedAccounts(discovery: Awaited<ReturnType<typeof loadSession>>) {
 		try {
-			sharedAccounts = await getDelegatedAccounts();
+			const accounts = await getDelegatedAccounts(discovery);
+			if (mountedLogin()) sharedAccounts = accounts;
 		} catch {
-			sharedAccounts = [];
+			if (mountedLogin()) sharedAccounts = [];
 		}
 	}
 
@@ -275,7 +279,10 @@
 	 *  views (Tags/Saved searches/Snoozed/Scheduled/Archive/All Mail) don't exist
 	 *  in shared context. */
 	async function switchContext(mbx: string | null, initial = false) {
+		if (!mountedLogin()) return;
 		workspaceEpoch++;
+		mailWorkLoadEpoch++;
+		mailWorkByThread = {};
 		const route = routeCurrent();
 		const current = () => route() && store.accountOverride === mbx && mbxParam === mbx;
 		paneEpoch++;
@@ -304,6 +311,7 @@
 			store.mutedTagId = store.mailboxes.find((m) => m.name === 'Muted')?.id || null;
 			if (initial) consumeFolderParam();
 			if (!mbx) {
+				void loadBundles();
 				const savedSearchCurrent = () => current() && !store.accessRevoked && !store.accountOverride && mbxParam === null;
 				if (savedSearchCurrent()) void store.loadSavedSearches(savedSearchCurrent);
 			}
@@ -408,7 +416,7 @@
 	async function loadQuarantineCount() {
 		try {
 			const data = await typedFetch<{ count?: number }>('/api/quarantine/count', { loginRedirect: null });
-			store.quarantineCount = data.count || 0;
+			if (mountedLogin()) store.quarantineCount = data.count || 0;
 		} catch { /* quarantine endpoint may not be available */ }
 	}
 
@@ -418,6 +426,7 @@
 			const data = await typedFetch<{
 				preferences?: Array<{ device_fingerprint?: string; read_receipt_policy?: string }>;
 			}>('/api/user/notification-preferences', { loginRedirect: null });
+			if (!mountedLogin()) return;
 			const global = (data.preferences ?? []).find(
 				(p) => !p.device_fingerprint,
 			);
@@ -544,7 +553,7 @@
 		// message on open — otherwise the reading pane falls back to the 256-char preview
 		// and HTML mail never renders. Merge so the pane doesn't flash empty.
 		try {
-			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, undefined, store.accountOverride);
+			const [full] = await emailGet([email.id], FULL_EMAIL_PROPS, store.workspaceSignal, store.accountOverride);
 			if (full && current()) store.selectedEmail = full;
 		} catch { /* keep the list item on fetch failure */ }
 		// Conversation-view depth: stack the whole thread as collapsible cards.
@@ -883,10 +892,11 @@
 
 	async function loadQuickSteps() {
 		try {
-			store.quickSteps = await listQuickSteps();
+			const steps = await listQuickSteps();
+			if (mountedLogin()) store.quickSteps = steps;
 		} catch {
 			// Quick Steps are optional chrome; a load failure must not block the inbox.
-			store.quickSteps = [];
+			if (mountedLogin()) store.quickSteps = [];
 		}
 	}
 
@@ -1213,6 +1223,13 @@
 		let initial = true;
 		return mailLoginGeneration.subscribe(() => {
 			if (initial) { initial = false; return; }
+			workspaceEpoch++;
+			paneEpoch++;
+			mailWorkLoadEpoch++;
+			mailWorkByThread = {};
+			sharedAccounts = [];
+			accountIdVal = '';
+			mbxInitialized = false;
 			pendingSavedDeletes.clear();
 			store.resetSavedSearches();
 			selectedSearch = null;
@@ -1250,12 +1267,12 @@
 			return;
 		}
 		try {
-			getAccountId().then((id) => { if (login()) accountIdVal = id ?? ''; }).catch(() => {});
 			vipSenders.load().catch(() => {});
 
-			await loadSession();
+			const discovery = await loadSession();
 			if (!login() || workspaceEpoch !== 0) return;
-			loadSharedAccounts();
+			accountIdVal = discovery.primaryAccounts?.['urn:ietf:params:jmap:mail'] ?? '';
+			void loadSharedAccounts(discovery);
 			mbxInitialized = true;
 			const initial = switchContext(mbxParam, true);
 			const firstWorkspace = workspaceEpoch;
@@ -1265,7 +1282,6 @@
 			store.onAfterPushReload = restoreDeepLink;
 			loadQuarantineCount();
 			loadReadReceiptPolicy();
-			loadBundles();
 			loadQuickSteps();
 
 			await initial;
@@ -1407,6 +1423,8 @@
 		onSelectSaved={selectSaved}
 		onDeleteSaved={deleteSaved}
 		isDeletingSaved={isDeletingSaved}
+		primaryId={accountIdVal}
+		primaryEmail={$user?.email ?? ''}
 		sharedMailboxes={sharedAccounts}
 		onSelectShared={selectShared}
 		sharedContext={inSharedContext}
@@ -1423,6 +1441,9 @@
 	{#if !store.selectedEmail}
 		{@render inboxError()}
 	{/if}
+	<div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+		{inSharedContext ? sharedScope.label : mailIdentity('primary', accountIdVal, $user?.email ?? '').label}
+	</div>
 	<!-- Mail navigation, search and list options -->
 	<div class="sj-inbox__topbar">
 		{#if compactInbox && !offline.needsUnlock && !store.accessRevoked}
@@ -1625,7 +1646,7 @@
 				<div class="sj-inbox__shared-strip" role="status">
 					<Icon name="Users" size={14} strokeWidth={1.75} />
 					<span class="sj-inbox__shared-strip-text">
-						{t('inbox.shared.strip', { name: currentShared?.name ?? mbxParam ?? '', level: sharedPermissionLabel })}
+						{t('inbox.shared.strip', { name: sharedScope.label, level: sharedPermissionLabel })}
 					</span>
 					<IconButton label={t('inbox.shared.refresh')} size="sm" onclick={() => loadEmails()}>
 						<Icon name="RefreshCw" size={14} strokeWidth={1.75} />
@@ -1677,7 +1698,7 @@
 		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
 			{#if store.selectedEmail}
 				{@render inboxError()}
-				{#key store.selectedEmail.id}
+				{#key JSON.stringify([mbxParam ?? accountIdVal, store.selectedEmail.id])}
 					<svelte:boundary>
 						<ReadingPane
 							email={store.selectedEmail}

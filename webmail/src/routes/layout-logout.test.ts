@@ -2,7 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { tick } from 'svelte';
-import { goto } from '$app/navigation';
+import { beforeNavigate, goto } from '$app/navigation';
+import { composeStore } from '$lib/stores/compose';
 import { page } from '$app/state';
 import { setLocale } from '$lib/i18n';
 import { clearToasts, toasts } from '$lib/components/ui/toasts.svelte';
@@ -49,6 +50,43 @@ describe('Layout doLogout error feedback (#693)', () => {
 	afterEach(() => {
 		clearToasts();
 		setLocale('en');
+	});
+
+	it('protects minimized drafts on a mailbox switch and allows navigation once they are closed', async () => {
+		render(Layout);
+		await tick();
+		const guard = vi.mocked(beforeNavigate).mock.calls.at(-1)![0];
+		const cancel = vi.fn();
+		const target = { route: { id: '/inbox' as const }, params: {}, scroll: null };
+		const navigation: Parameters<typeof guard>[0] = {
+			type: 'goto', willUnload: false, complete: Promise.resolve(),
+			from: { ...target, url: new URL('https://example.test/inbox') },
+			to: { ...target, url: new URL('https://example.test/inbox?mbx=42') },
+			cancel
+		};
+		const id = composeStore.open({ subject: 'Keep this draft' })!;
+		composeStore.minimize(id);
+		try {
+			guard(navigation);
+			expect(cancel).toHaveBeenCalledOnce();
+			expect(get(composeStore).sessions[0]).toMatchObject({ id, minimized: false });
+			expect(composeStore.collectLiveSnapshots()[0].subject).toBe('Keep this draft');
+		} finally {
+			composeStore.close(id);
+		}
+		guard(navigation);
+		expect(cancel).toHaveBeenCalledOnce();
+	});
+
+	it('announces sign-out in a live region that survives removal of the shell', async () => {
+		const view = render(Layout);
+		await tick();
+		authenticated.set(false);
+		user.set(null);
+		const status = await view.findByText('Signed out. Mail cleared from this view.');
+		expect(status).toHaveAttribute('role', 'status');
+		expect(status).toHaveAttribute('aria-live', 'polite');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
 	});
 
 	it('surfaces a visible localized danger toast when sign-out fails', async () => {

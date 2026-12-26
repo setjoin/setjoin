@@ -44,7 +44,7 @@ import { get } from 'svelte/store';
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import { typedFetch } from '$lib/http';
 import { sanitizeOutboundHTML } from '$lib/sanitize';
-import { captureMailLogin } from '$lib/offline/personalSession';
+import { captureMailLogin, mailLoginSignal } from '$lib/offline/personalSession';
 import { checkAccount, createdItem, MailWriteIssue, requireCurrent, type Current, type DraftOutcome } from './mailWrite';
 import { isJmapMethodError, galSearch, contactQuery, contactGet, sha256Hex, putBlob, loadSession, emailGet } from '$lib/jmap/client';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
@@ -160,6 +160,37 @@ export class SubmissionMarkerError extends Error {
 }
 
 export class ComposeStore {
+	#login = mailLoginSignal();
+	#mailbox = new AbortController();
+	get mailboxSignal() { return this.#mailbox.signal; }
+
+	constructor() {
+		this.#login.addEventListener('abort', this.#retire, { once: true });
+	}
+
+	#retire = () => {
+		this.teardown();
+		this.resetOwnedState();
+		this.mailboxes = [];
+		this.fromEmail = '';
+		this.signature = '';
+		this.signatures = [];
+		this.localDomains = [];
+	};
+
+	// A deliberate From change in a new message keeps the user's text.
+	// Its folder IDs and suggestion provenance belong to the old mailbox.
+	switchSenderMailbox(account: string | null) {
+		if (this.#closed || this.sharedAccountId === account) return;
+		this.#mailbox.abort();
+		this.#mailbox = new AbortController();
+		this.sharedAccountId = account;
+		this.mailboxes = [];
+		this.sendTags = [];
+		this.invalidateHydration();
+		this.#clearSuggestions();
+	}
+
 	#hydrationGeneration = 0;
 	// ── Draft-content $state (the addressing/subject/body group formerly in
 	//    ComposeScreen.svelte) ──
@@ -561,7 +592,7 @@ export class ComposeStore {
 			const recordAddr = (addr: EmailAddress) => {
 				const norm = addr.email.toLowerCase().trim();
 				const tracked = this.#recipientSources.get(norm);
-				recordSend(addr.email, addr.name, tracked);
+				recordSend(addr.email, addr.name, tracked, account);
 			};
 			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
 			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);
@@ -668,6 +699,8 @@ export class ComposeStore {
 		this.galQuery = val;
 		this.galActive = -1;
 		this.#pruneFieldMeta(target, val);
+		const signal = this.mailboxSignal;
+		if (signal.aborted) return;
 		const seq = ++this.#galSeq;
 		if (this.#galTimer) clearTimeout(this.#galTimer);
 		// Any query change clears prior remote results and invalidates the previous
@@ -691,11 +724,11 @@ export class ComposeStore {
 		this.#galTimer = setTimeout(() => {
 			void (async () => {
 				const [galRes, personalRes] = await Promise.allSettled([
-					galSearch(q, 10),
+					galSearch(q, 10, signal),
 					(async () => {
-						const queryRes = await contactQuery({ text: q }, null, 0, 10);
+						const queryRes = await contactQuery({ text: q }, null, 0, 10, signal);
 						if (this.#closed || seq !== this.#galSeq || !queryRes.ids || queryRes.ids.length === 0) return [] as ContactCard[];
-						return contactGet(queryRes.ids);
+						return contactGet(queryRes.ids, undefined, signal);
 					})()
 				]);
 				if (this.#closed || seq !== this.#galSeq) return;
@@ -761,7 +794,7 @@ export class ComposeStore {
 			this.galValidated ? this.galResults.filter((card) => card.source !== 'local') : []
 		);
 		const activePersonalEmails = collectCardPrimaryEmailSet(this.personalResults);
-		const raw = suggestRecipients(q, 5);
+		const raw = suggestRecipients(q, 5, this.sharedAccountId);
 		this.cacheSuggestions = raw.filter((s) => {
 			const norm = s.email.toLowerCase().trim();
 			if (requiresDirectoryValidation(s, localDomains)) {
@@ -868,7 +901,7 @@ export class ComposeStore {
 	// Forget a cached recipient (the per-row X) and refresh the dropdown in place.
 	forgetSuggestion(email: string, e: Event) {
 		e.stopPropagation();
-		removeRecipient(email);
+		removeRecipient(email, this.sharedAccountId);
 		this.refreshLocalSuggestions(this.galQuery.trim());
 		this.galShow = this.suggestionCount() > 0;
 		this.galActive = -1;
@@ -930,6 +963,7 @@ export class ComposeStore {
 	}
 
 	async fetchMailTips() {
+		const signal = this.mailboxSignal;
 		const allRecipients = [this.to, this.cc, this.bcc].filter(Boolean).join(',');
 		if (!allRecipients && !this.fromEmail) return;
 		const params = new URLSearchParams();
@@ -938,11 +972,12 @@ export class ComposeStore {
 		try {
 			const data = await typedFetch<{ warnings?: any[] }>(
 				`/auth/me/mailtips?${params.toString()}`,
-				{ loginRedirect: null },
+				{ loginRedirect: null, signal },
 			);
+			if (signal.aborted) return;
 			this.mailtipsWarnings = data.warnings ?? [];
 		} catch {
-			this.mailtipsWarnings = [];
+			if (!signal.aborted) this.mailtipsWarnings = [];
 		}
 	}
 
@@ -975,6 +1010,7 @@ export class ComposeStore {
 				action?: string;
 				reasonKind?: string;
 			}>('/auth/me/dlp-check', {
+				signal: this.mailboxSignal,
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({
@@ -1218,6 +1254,15 @@ export class ComposeStore {
 		this.sharedDraftConflict = false;
 		this.sharedAccountId = null;
 		this.draftSaveError = false;
+		this.#clearSuggestions();
+		this.batchDone = 0;
+		this.batchTotal = 0;
+	}
+
+	#clearSuggestions() {
+		this.mailtipsWarnings = [];
+		this.#dlpSeq++;
+		this.dlpTip = { violated: false };
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;
@@ -1238,8 +1283,6 @@ export class ComposeStore {
 		this.#observedOrgDomains.clear();
 		this.#recipientSources.clear();
 		this.#recipientMeta.clear();
-		this.batchDone = 0;
-		this.batchTotal = 0;
 	}
 
 	/** Starts one guarded async draft hydration. The fingerprint covers edits
@@ -1398,9 +1441,16 @@ export class ComposeStore {
 	// calls this so they never fire after unmount.
 	teardown() {
 		this.#closed = true;
+		this.#login.removeEventListener('abort', this.#retire);
+		this.#mailbox.abort();
+		this.#dlpSeq++;
+		this.invalidateHydration();
 		if (this.#draftSavedTimer) clearTimeout(this.#draftSavedTimer);
 		this.draftSaveError = false;
-		for (const a of this.attachments) this.#revokeInlinePreview(a);
+		for (const a of [...this.attachments]) {
+			if (a.uploadId) this.cancelUpload(a.uploadId);
+			else this.#revokeInlinePreview(a);
+		}
 		if (this.#galTimer) {
 			clearTimeout(this.#galTimer);
 			this.#galTimer = null;
