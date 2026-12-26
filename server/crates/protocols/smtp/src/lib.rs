@@ -14,6 +14,7 @@ pub mod dsn_delivery_status;
 pub mod dsn_generator;
 pub mod dsn_policy_gate;
 pub mod dsn_rate_guard;
+pub mod dsn_receipt_policy_guard;
 pub mod ehlo_verb_allowlist_guard;
 mod envelope;
 pub mod exchange_transport_policy;
