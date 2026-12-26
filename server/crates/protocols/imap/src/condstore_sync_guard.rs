@@ -107,12 +107,18 @@ impl StorePlan<'_> {
             return Err(Error::UnexpectedUpdates);
         }
         let highest = after.highest_modseq;
-        if !(self.minimum_highest_modseq..=MAX_MODSEQ).contains(&highest)
+        if self.minimum_highest_modseq == 0
+            || !(self.minimum_highest_modseq..=MAX_MODSEQ).contains(&highest)
             || (written.is_empty() && highest != self.checkpoint.highest_modseq)
         {
             return Err(Error::InvalidModSeq);
         }
+        let mut previous_uid = 0;
         for (update, row) in self.updates.iter().zip(written) {
+            if update.before.uid <= previous_uid {
+                return Err(Error::InvalidOrder);
+            }
+            previous_uid = update.before.uid;
             if row.key != key {
                 return Err(Error::InvalidScope);
             }
@@ -544,6 +550,42 @@ mod tests {
             ]),
             Err(Error::InvalidUidValidity)
         );
+    }
+
+    #[test]
+    fn matching_written_rows_cannot_legitimize_an_invalid_public_plan() -> Result<(), Error> {
+        let rights = evaluate(DelegateRole::Owner.grant(), "");
+        let rows = [message(1, 7, 5, &[]), message(2, 9, 3, &[])];
+        let mut plan = snapshot(&rights, &rows).unchanged_since(
+            SELECTED,
+            5,
+            Addressing::Uid,
+            Operation::Add,
+            &[r"\Seen"],
+        )?;
+        let after = Checkpoint {
+            highest_modseq: plan.minimum_highest_modseq,
+            ..plan.checkpoint
+        };
+        let mut written = rows.map(|mut message| {
+            message.row.value.modseq = after.highest_modseq;
+            message.row
+        });
+        plan.minimum_highest_modseq = 0;
+        assert_eq!(
+            plan.validate_versions(KEY, after, &written),
+            Err(Error::InvalidModSeq)
+        );
+        plan.minimum_highest_modseq = after.highest_modseq;
+        for uid in [0, 9, 10] {
+            plan.updates[0].before.uid = uid;
+            written[0].value.uid = uid;
+            assert_eq!(
+                plan.validate_versions(KEY, after, &written),
+                Err(Error::InvalidOrder)
+            );
+        }
+        Ok(())
     }
 
     #[test]

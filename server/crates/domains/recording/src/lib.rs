@@ -13,6 +13,7 @@ pub mod chapter_marker_index;
 pub mod consent_withdrawal_plan;
 pub mod dvr_seek_window;
 pub mod export_bundle_guard;
+pub mod hls_segment_acl_guard;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;

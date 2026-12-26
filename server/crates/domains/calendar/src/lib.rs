@@ -10,6 +10,7 @@
 pub mod attendee_limit_guard;
 pub mod booking_mail;
 pub mod booking_slots;
+pub mod busy_slot_privacy_guard;
 pub mod carddav;
 pub mod contact_dedup;
 pub mod contacts;

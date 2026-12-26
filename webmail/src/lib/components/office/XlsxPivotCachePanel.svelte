@@ -1,6 +1,8 @@
 <svelte:options runes={true} />
 
 <script module lang="ts">
+	import type { Locale } from '$lib/i18n';
+
 	/** Complete workbook preflight. Use peaks, never totals across caches or raw cell data. */
 	export interface XlsxPivotCacheReport {
 		/** Includes calculated and grouped fields. */
@@ -18,6 +20,9 @@
 
 	function readReport(input: XlsxPivotCacheReport | null) {
 		if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+		if (!Object.hasOwn(input, 'maxFieldsPerCache') || !Object.hasOwn(input, 'maxItemsPerField')
+			|| !Object.hasOwn(input, 'maxSourceCellsPerCache') || !Object.hasOwn(input, 'refusedExternalCount')
+			|| !Object.hasOwn(input, 'refusedOlapCount') || !Object.hasOwn(input, 'refusedOdbcCount')) return null;
 		const {
 			maxFieldsPerCache: fields, maxItemsPerField: items, maxSourceCellsPerCache: cells,
 			refusedExternalCount: external, refusedOlapCount: olap, refusedOdbcCount: odbc
@@ -31,20 +36,21 @@
 		return { fields, items, cells, external, olap, odbc, exceeded, refused, hasIssues: exceeded || refused };
 	}
 
+	const en = {
+		title: 'Pivot cache limits',
+		unavailable: 'Pivot cache limits and data sources could not be checked.',
+		empty: 'No pivot caches found.',
+		clear: 'Pivot caches are within limits. No sources were blocked.',
+		blocked: 'Pivot cache issues found.',
+		fields: 'Fields per cache', items: 'Distinct items per field', cells: 'Source cells per cache',
+		usage: 'Highest count / limit', exceeded: 'Limit exceeded',
+		reduce: 'Please reduce the source range or the number of distinct items.',
+		external: 'Blocked external sources', olap: 'Blocked OLAP sources', odbc: 'Blocked ODBC sources',
+		local: 'Please use a range or table in this workbook.',
+		review: 'Review issues', pending: 'Opening review…', failed: 'Could not open the review. Please try again.'
+	};
 	const copy = {
-		en: {
-			title: 'Pivot cache limits',
-			unavailable: 'Pivot cache limits and data sources could not be checked.',
-			empty: 'No pivot caches found.',
-			clear: 'Pivot caches are within limits. No sources were blocked.',
-			blocked: 'Pivot cache issues found.',
-			fields: 'Fields per cache', items: 'Distinct items per field', cells: 'Source cells per cache',
-			usage: 'Highest count / limit', exceeded: 'Limit exceeded',
-			reduce: 'Please reduce the source range or the number of distinct items.',
-			external: 'Blocked external sources', olap: 'Blocked OLAP sources', odbc: 'Blocked ODBC sources',
-			local: 'Please use a range or table in this workbook.',
-			review: 'Review issues', pending: 'Opening review…', failed: 'Could not open the review. Please try again.'
-		},
+		en,
 		zh: {
 			title: '数据透视表缓存限制',
 			unavailable: '暂时无法检查数据透视表缓存限制和数据源。',
@@ -72,7 +78,7 @@
 			review: 'Probleme prüfen', pending: 'Prüfung wird geöffnet…',
 			failed: 'Die Prüfung konnte nicht geöffnet werden. Versuchen Sie es erneut.'
 		}
-	};
+	} satisfies Record<Locale, typeof en>;
 </script>
 
 <script lang="ts">
@@ -167,6 +173,7 @@
 <style>
 	.pivot-cache {
 		display: grid;
+		min-width: 0;
 		grid-template-columns: minmax(0, 1fr);
 		gap: var(--space-3);
 		padding: var(--space-4);
@@ -195,6 +202,7 @@
 	.pivot-alert p:first-child::before {
 		content: '';
 		display: inline-block;
+		vertical-align: middle;
 		width: var(--space-2);
 		height: var(--space-2);
 		margin-inline-end: var(--space-2);
@@ -210,14 +218,6 @@
 		white-space: normal;
 		overflow-wrap: anywhere;
 	}
-	.pivot-cache :global(button.sj-btn[aria-disabled='true']),
-	.pivot-cache :global(button.sj-btn[aria-disabled='true']:hover),
-	.pivot-cache :global(button.sj-btn[aria-disabled='true']:active) {
-		cursor: not-allowed;
-		color: var(--text-disabled);
-		border-color: var(--border-disabled);
-		background: var(--surface-disabled);
-	}
 
 	@media (pointer: coarse), (max-width: 767px) {
 		.pivot-cache :global(button.sj-btn) {
@@ -227,7 +227,15 @@
 	}
 
 	@media (forced-colors: none) {
-		h2:focus-visible, .pivot-cache :global(button.sj-btn:focus-visible) {
+		.pivot-cache :global(button.sj-btn[aria-disabled='true']),
+		.pivot-cache :global(button.sj-btn[aria-disabled='true']:hover),
+		.pivot-cache :global(button.sj-btn[aria-disabled='true']:active) {
+			cursor: not-allowed;
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
+		}
+		h2:focus, .pivot-cache :global(button.sj-btn:focus-visible) {
 			outline: none;
 			box-shadow: var(--focus-ring);
 		}
@@ -248,7 +256,7 @@
 			color: GrayText;
 			opacity: 1;
 		}
-		h2:focus-visible, .pivot-cache :global(button.sj-btn:focus-visible) {
+		h2:focus, .pivot-cache :global(button.sj-btn:focus-visible) {
 			outline: 2px solid Highlight;
 			outline-offset: 2px;
 			box-shadow: none;

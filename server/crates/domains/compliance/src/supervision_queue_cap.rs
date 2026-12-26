@@ -69,11 +69,7 @@ pub fn enqueue(
     {
         return Err(Error::ScopeMismatch);
     }
-    let queued = queue
-        .pending(policy.tenant_id)
-        .map_err(Error::Workflow)?
-        .filter(|(key, _, _)| key.policy_id == policy.policy_id)
-        .count();
+    let pending = queue.pending(policy.tenant_id).map_err(Error::Workflow)?;
     if key.mailbox_id <= 0 || candidate.owner_user_id <= 0 {
         return Err(Error::Workflow(workflow::Error::InvalidIdentity));
     }
@@ -89,6 +85,17 @@ pub fn enqueue(
         || candidate.recipient_user_ids.contains(&reviewer.user_id)
     {
         return Err(Error::IneligibleReviewer);
+    }
+
+    // Match the workflow's retry result even when the cap or sample rate changed.
+    let mut queued = 0usize;
+    for (pending_key, _, _) in pending {
+        if pending_key == key {
+            return Err(Error::Workflow(workflow::Error::DuplicateReview));
+        }
+        if pending_key.policy_id == policy.policy_id {
+            queued = queued.checked_add(1).ok_or(Error::PolicyFull)?;
+        }
     }
 
     let sample_percent =
@@ -373,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn pending_retry_precedes_capacity_and_resampling() {
+        let mut queue = ReviewQueue::new(POLICY.tenant_id).unwrap();
+        assert_eq!(enqueue(&mut queue, POLICY, ITEM, ACTOR), Ok(QUEUED));
+        for sample_percent in [0, 100] {
+            let policy = Policy {
+                sample_percent,
+                ..POLICY
+            };
+            assert_eq!(
+                enqueue(&mut queue, policy, ITEM, ACTOR),
+                Err(Error::Workflow(workflow::Error::DuplicateReview))
+            );
+        }
+        assert_eq!(queue.pending(POLICY.tenant_id).unwrap().count(), 1);
+    }
+
+    #[test]
     fn cap_spans_mailboxes_but_keeps_policies_and_tenants_independent() {
         let mut queue = ReviewQueue::new(POLICY.tenant_id).unwrap();
         assert_eq!(enqueue(&mut queue, POLICY, ITEM, ACTOR), Ok(QUEUED));
@@ -485,6 +509,6 @@ mod tests {
         let receipt = enqueue(&mut queue, policy, ITEM, ACTOR).unwrap();
         assert_eq!(format!("{receipt:?}"), "Queued { sample_percent: 100 }");
         let refusal = enqueue(&mut queue, policy, ITEM, ACTOR).unwrap_err();
-        assert_eq!(format!("{refusal:?}"), "PolicyFull");
+        assert_eq!(format!("{refusal:?}"), "Workflow(DuplicateReview)");
     }
 }

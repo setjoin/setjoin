@@ -45,6 +45,7 @@ pub mod section_password_lock;
 pub mod shared_copy_acl_guard;
 pub mod sharing;
 pub mod sql;
+pub mod tag_taxonomy_cap_guard;
 pub mod template_safe_guard;
 #[cfg(test)]
 mod tests;

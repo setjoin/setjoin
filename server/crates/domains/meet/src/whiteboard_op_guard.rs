@@ -154,8 +154,10 @@ fn sanitize(raw: &str) -> Result<String, Denial> {
         .map_err(|_| Denial::Capacity)?;
     for ch in raw.chars() {
         if !ch.is_control()
-            && !matches!(ch, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+            && !matches!(ch, '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}'
+                | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}'
+                | '\u{e0000}'..='\u{e007f}')
         {
             clean.push(ch);
         }
@@ -519,6 +521,17 @@ mod tests {
         );
         assert!(matches!(accepted.drawing, Drawing::Text { at, text } if at == A && text == "中é"));
         assert_eq!(sanitize(&exact).unwrap(), exact);
+    }
+
+    #[test]
+    fn invisible_text_cannot_stand_alone_or_survive_between_visible_characters() {
+        for ch in ['\u{00ad}', '\u{034f}', '\u{180e}', '\u{fffe}', '\u{ffff}']
+            .into_iter()
+            .chain('\u{e0000}'..='\u{e007f}')
+        {
+            assert_eq!(sanitize(&ch.to_string()), Err(Denial::InvalidText));
+            assert_eq!(sanitize(&format!("a{ch}b")).as_deref(), Ok("ab"));
+        }
     }
 
     #[test]
