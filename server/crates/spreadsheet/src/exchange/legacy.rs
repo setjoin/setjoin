@@ -123,8 +123,20 @@ fn biff(mut bytes: &[u8], report: &mut Inspection) -> Result<(), Risk> {
             0x00d3 => {
                 report.risks.insert(Risk::Vba);
             }
-            0x0085 if record.get(5) == Some(&1) => {
-                report.risks.insert(Risk::Xlm);
+            0x0085 => {
+                // BoundSheet8 visibility and sheet type are independent.
+                if matches!(record.get(4), Some(1 | 2)) {
+                    report.risks.insert(Risk::UnsupportedProtection);
+                }
+                match record.get(5) {
+                    Some(1) => {
+                        report.risks.insert(Risk::Xlm);
+                    }
+                    Some(6) => {
+                        report.risks.insert(Risk::Vba);
+                    }
+                    _ => {}
+                }
             }
             0x0012 | 0x0086 => {
                 report.risks.insert(Risk::UnsupportedProtection);

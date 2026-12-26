@@ -983,25 +983,34 @@ including ZIP metadata. Keep the original under its existing access controls.
   The editable XLSX reader and its refusal rules remain separate.
 - `src/exchange/package.rs` and `xml.rs` identify canonical workbook parts
   and content-type overrides for XLSX, XLSM and XLSB, and the ODS media type
-  and spreadsheet root. Path, relationship, element and formula indicators
-  flag VBA, XLM, ActiveX, DDE, external links, embedded objects and signatures.
+  and spreadsheet root. Other `mimetype` payloads are opaque. Override part
+  names require a leading slash and compare without ASCII case distinctions.
+  Macro-enabled MIME types in defaults and overrides always block verification.
+  Path, relationship, element and formula indicators flag VBA, XLM, ActiveX,
+  DDE, external links and data connections, embedded objects and signatures.
   Detection is conservative. A clean inventory cannot certify a file safe to
   execute. Opaque streams and encrypted content are never interpreted as cells.
   `legacy.rs` recognizes standalone BIFF headers and OLE directory entries
-  such as Book, Workbook, EncryptedPackage and EncryptionInfo. OLE stream
-  bodies, XLSB records and ODS protection semantics remain unverified.
+  such as Book, Workbook, EncryptedPackage, EncryptionInfo and digital
+  signature streams. Standalone BIFF sheet records flag hidden sheets,
+  macro sheets and VB modules. OLE stream bodies, XLSB records and ODS
+  protection semantics remain unverified.
 - OOXML boundaries include file sharing and read-only recommendation,
   workbook and sheet flags, hidden and very hidden sheets, hidden rows,
   column intervals, default hidden rows, scoped hidden names and edit-range
   names and references. Full protection element digests detect credential and
-  ACL changes without printing the values. Reports may contain private names
+  ACL changes without printing the values. Hidden workbook views and
+  `DocSecurity` flag unsupported protection. Reports may contain private names
   and coordinates. Keep them with the source.
 - Inputs over 16 MiB return `Error::LimitExceeded` before hashing. The caller
   retains those bytes. Smaller malformed or unsupported inputs receive a
   preservation-only receipt. Limits include 512 ZIP entries, 256-byte paths,
   8 MiB per member, 32 MiB expanded, UTF-8 XML without DTDs, 250,000 nodes,
-  depth 64, namespace and attribute work limits, 64 KiB per protection element,
-  16,384 boundaries, 128 OLE directory sectors and 65,536 raw BIFF records.
+  depth 64, 64 KiB per protection element, 16,384 boundaries, 128 OLE
+  directory sectors and 65,536 raw BIFF records.
+  Before DOM allocation each XML part is limited to 500,000 occurrences
+  each of `<` and `=`, 128 `xmlns` occurrences and 256 equals signs per tag
+  header. Text content counts only toward the part-wide equals limit.
 
 Run `cargo test --locked --package setjoin-spreadsheet --test c14_exchange`
 from `server/` for synthetic classification, protection changes, source

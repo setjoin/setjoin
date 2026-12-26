@@ -315,12 +315,54 @@ fn distinguishes_binary_macro_open_and_conflicting_packages() {
 }
 
 #[test]
+fn only_the_exact_ods_media_type_is_recognized() {
+    let bytes = add_part(&clean(), "mimetype", b"\0opaque\xff");
+    must_preserve(&bytes, &[Risk::OpaquePart]);
+    let source = inspect(&bytes).unwrap();
+    assert_eq!(source.inspection().format, Format::Xlsx);
+    assert!(source
+        .verify_copy(Format::Xlsx, &bytes)
+        .unwrap()
+        .verified_copy()
+        .is_none());
+}
+
+#[test]
+fn macro_mime_evidence_survives_conflicting_and_unsupported_declarations() {
+    let bytes = clean();
+    for (path, risk) in [
+        ("/xl/Workbook.xml", Risk::ConflictingFormats),
+        ("xl/Workbook.xml", Risk::Malformed),
+        ("xl/workbook.bin", Risk::Malformed),
+    ] {
+        let extra = format!(r#"<Override PartName="{path}" ContentType="{XLSM}"/></Types>"#);
+        let dual = replace_part_text(&bytes, TYPES, |s| s.replace("</Types>", &extra));
+        must_preserve(&dual, &[risk, Risk::MacroEnabled]);
+    }
+    let default = replace_part_text(&bytes, TYPES, |s| {
+        s.replace(
+            "</Types>",
+            &format!(r#"<Default Extension="xml" ContentType="{XLSM}"/></Types>"#),
+        )
+    });
+    must_preserve(&default, &[Risk::MacroEnabled]);
+    for mime in [
+        "application/vnd.ms-excel.template.macroEnabled.main+xml",
+        "application/vnd.ms-excel.addin.macroEnabled.main+xml",
+    ] {
+        let unsupported = replace_part_text(&bytes, TYPES, |s| s.replace(MIME, mime));
+        must_preserve(&unsupported, &[Risk::MacroEnabled, Risk::Malformed]);
+    }
+}
+
+#[test]
 fn active_content_diagnostics_are_cumulative_and_inert() {
     for (path, risk) in [
         ("xl/VbaProject.BIN", Risk::Vba),
         ("xl/macrosheets/sheet4.xml", Risk::Xlm),
         ("xl/activeX/activeX1.bin", Risk::ActiveX),
         ("xl/externalLinks/externalLink1.xml", Risk::ExternalLink),
+        ("xl/connections.xml", Risk::ExternalLink),
         ("_xmlsignatures/sig1.xml", Risk::DigitalSignature),
         ("xl/vbaProjectSignature.bin", Risk::DigitalSignature),
         ("xl/embeddings/item.bin", Risk::EmbeddedObject),
@@ -352,6 +394,9 @@ fn active_content_diagnostics_are_cumulative_and_inert() {
         ("topic&#124;name!ref", Risk::Dde),
         ("[Book.xls]Sheet!A1", Risk::ExternalLink),
         ("EXEC(0)", Risk::Xlm),
+        ("_xlfn.WebService(0)", Risk::ExternalLink),
+        ("RTD(0)", Risk::ExternalLink),
+        ("register.id(0)", Risk::Xlm),
     ] {
         must_preserve(
             &add_part(
@@ -360,6 +405,12 @@ fn active_content_diagnostics_are_cumulative_and_inert() {
                 format!("<f>{formula}</f>").as_bytes(),
             ),
             &[risk],
+        );
+    }
+    for tag in ["connection", "queryTable", "webPr"] {
+        must_preserve(
+            &add_part(&clean(), "data.xml", format!("<{tag}/>").as_bytes()),
+            &[Risk::ExternalLink],
         );
     }
     let plain = add_part(
@@ -396,6 +447,10 @@ fn ole(names: &[&str], size: usize) -> Vec<u8> {
 
 #[test]
 fn compound_directory_and_biff_classification_are_bounded() {
+    must_preserve(
+        &ole(&["Workbook", "\x05DigitalSignatureEx"], 512),
+        &[Risk::LegacyBinary, Risk::DigitalSignature],
+    );
     for size in [512, 4096] {
         let xls = ole(&["Workbook", "_VBA_PROJECT_CUR"], size);
         assert_eq!(inspect(&xls).unwrap().inspection().format, Format::Xls);
@@ -428,6 +483,17 @@ fn compound_directory_and_biff_classification_are_bounded() {
 
     let bof = [9, 8, 4, 0, 0, 6, 5, 0];
     let eof = [10, 0, 0, 0];
+    for (visibility, kind, risk) in [
+        (1, 6, Risk::Vba),
+        (2, 1, Risk::Xlm),
+        (1, 0, Risk::LegacyBinary),
+    ] {
+        let sheet = [0x85, 0, 6, 0, 0, 0, 0, 0, visibility, kind];
+        must_preserve(
+            &[&bof[..], &sheet, &eof].concat(),
+            &[risk, Risk::UnsupportedProtection],
+        );
+    }
     let biff = [
         &bof[..],
         &[
@@ -518,6 +584,41 @@ fn encrypted_packages_and_irm_never_request_passwords_or_release_copies() {
 }
 
 #[test]
+fn xml_preallocation_limits_precede_dom_parsing() {
+    const SIZE: usize = 8 * 1024 * 1024;
+    for pattern in [b"<".as_slice(), b"<="] {
+        let data = pattern.repeat(SIZE / pattern.len());
+        let zip = zip_bytes(&BTreeMap::from([("data.xml".into(), data)]), false);
+        assert!(zip.len() < 16 * 1024);
+        let source = inspect(&zip).unwrap();
+        let risks = &source.inspection().risks;
+        assert!(risks.contains(&Risk::LimitExceeded));
+        assert!(!risks.contains(&Risk::Malformed));
+        assert!(!source.plan(Format::Xlsx).permits_verification());
+    }
+    let text = |count| {
+        add_part(
+            &clean(),
+            "data.xml",
+            format!("<a>{}</a>", "=".repeat(count)).as_bytes(),
+        )
+    };
+    assert!(inspect(&text(257)).unwrap().inspection().risks.is_empty());
+    must_preserve(&text(500_001), &[Risk::LimitExceeded]);
+
+    // Document node, root and children use the entire shared node budget.
+    let full = format!("<a>{}</a>", "<b/>".repeat(249_998));
+    let zip = zip_bytes(
+        &BTreeMap::from([
+            ("a.xml".into(), full.into_bytes()),
+            ("b.xml".into(), b"<b/>".to_vec()),
+        ]),
+        false,
+    );
+    must_preserve(&zip, &[Risk::LimitExceeded]);
+}
+
+#[test]
 fn malformed_ambiguous_and_excessive_inputs_fail_closed() {
     for xml in ["<!DOCTYPE a [<!ENTITY foo 'x'>]><a>&foo;</a>", "<broken>"] {
         must_preserve(
@@ -527,6 +628,9 @@ fn malformed_ambiguous_and_excessive_inputs_fail_closed() {
     }
     for xml in [
         "<sheet state='maybe'/>",
+        "<workbookView visibility='hidden'/>",
+        "<workbookView visibility='veryHidden'/>",
+        "<DocSecurity>4</DocSecurity>",
         "<row hidden='sometimes' r='8'/>",
         "<col min='9' max='1' hidden='1'/>",
         "<row r='1048577' hidden='true'/>",
@@ -556,7 +660,7 @@ fn malformed_ambiguous_and_excessive_inputs_fail_closed() {
         format!("{}{}", "<a>".repeat(65), "</a>".repeat(65)),
         format!("<a>{}</a>", "<b/>".repeat(250_001)),
         format!("<a>{}</a>", "xmlns".repeat(129)),
-        format!("<a>{}</a>", "=".repeat(257)),
+        format!("<a first='>' extra='{}'/>", "=".repeat(257)),
         format!(
             r#"<a xmlns="{MAIN}">{}</a>"#,
             (1..=16_385)

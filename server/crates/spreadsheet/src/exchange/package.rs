@@ -68,11 +68,14 @@ pub(super) fn markers(value: &str, report: &mut Inspection) {
     let s = lower.as_str();
     for (needle, risk) in [
         ("vbaproject", Risk::Vba),
+        ("macroenabled", Risk::MacroEnabled),
         ("macrosheet", Risk::Xlm),
         ("activex", Risk::ActiveX),
         ("externallink", Risk::ExternalLink),
+        ("xl/connections.xml", Risk::ExternalLink),
         ("_xmlsignatures/", Risk::DigitalSignature),
         ("digital-signature", Risk::DigitalSignature),
+        ("digitalsignature", Risk::DigitalSignature),
         ("vbaprojectsignature", Risk::DigitalSignature),
         ("documentsignatures.xml", Risk::DigitalSignature),
         ("macrosignatures.xml", Risk::DigitalSignature),
@@ -157,7 +160,7 @@ pub(super) fn scan(bytes: &[u8], report: &mut Inspection) -> Result<(), Risk> {
         remaining -= data.len();
         report.parts.insert(path.clone(), digest(&data));
         match path.as_str() {
-            "mimetype" => inventory.ods = data == ODS_MIME,
+            "mimetype" if data == ODS_MIME => inventory.ods = true,
             BINARY_PART => {
                 report.risks.insert(Risk::BinaryWorkbook);
                 if data.is_empty() {

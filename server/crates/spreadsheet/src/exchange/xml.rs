@@ -19,24 +19,58 @@ const MAX_NODES: u32 = 250_000;
 const MAX_DEPTH: usize = 64;
 const MAX_BOUNDARIES: usize = 16_384;
 
+// roxmltree 0.21 reserves space for every '<' and '=' before applying its
+// node limit. Bound both counts, including delimiters outside actual tags.
+fn check_xml_budget(data: &[u8]) -> Result<(), Risk> {
+    const MAX_DELIMITERS: usize = 2 * MAX_NODES as usize;
+    let (mut lt_count, mut eq_count) = (0, 0);
+    let mut header_equals = 0;
+    let mut in_header = false;
+    let mut quote = None;
+    for &byte in data {
+        match byte {
+            b'<' => {
+                lt_count += 1;
+                in_header = true;
+                header_equals = 0;
+                quote = None;
+            }
+            b'=' => {
+                eq_count += 1;
+                header_equals += usize::from(in_header);
+            }
+            b'\'' | b'"' if in_header && quote.is_none() => quote = Some(byte),
+            _ if quote == Some(byte) => quote = None,
+            b'>' if quote.is_none() => in_header = false,
+            _ => {}
+        }
+        if lt_count > MAX_DELIMITERS || eq_count > MAX_DELIMITERS || header_equals > 256 {
+            return Err(Risk::LimitExceeded);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn scan(
     path: &str,
     data: &[u8],
     inventory: &mut Inventory,
     report: &mut Inspection,
 ) -> Result<(), Risk> {
+    let remaining = MAX_NODES.saturating_sub(inventory.nodes);
+    if remaining == 0 {
+        return Err(Risk::LimitExceeded);
+    }
+    check_xml_budget(data)?;
     let text = std::str::from_utf8(data).map_err(|_| Risk::Malformed)?;
-    // Limit namespace fan-out and per-tag attribute work before building the DOM.
-    if text.matches("xmlns").count() > 128
-        || text.split('<').any(|tag| tag.matches('=').count() > 256)
-    {
+    if text.matches("xmlns").nth(128).is_some() {
         return Err(Risk::LimitExceeded);
     }
     let doc = Document::parse_with_options(
         text,
         ParsingOptions {
             allow_dtd: false,
-            nodes_limit: MAX_NODES - inventory.nodes,
+            nodes_limit: remaining,
             entity_resolver: None,
         },
     )
@@ -44,7 +78,9 @@ pub(super) fn scan(
         roxmltree::Error::NodesLimitReached => Risk::LimitExceeded,
         _ => Risk::Malformed,
     })?;
-    inventory.nodes += doc.descendants().count() as u32;
+    inventory.nodes = inventory
+        .nodes
+        .saturating_add(doc.descendants().count() as u32);
     let root = doc.root_element();
     if path == ROOT_RELS_PART && root.has_tag_name((REL_NS, "Relationships")) {
         for rel in root
@@ -79,14 +115,17 @@ pub(super) fn scan(
         if node.ancestors().nth(MAX_DEPTH + 1).is_some() {
             return Err(Risk::LimitExceeded);
         }
+        // Retain MIME evidence even for unsupported or conflicting overrides.
+        active_content(node, report);
         if path == CONTENT_TYPES_PART
             && root.has_tag_name((CONTENT_TYPES_NS, "Types"))
             && node.has_tag_name((CONTENT_TYPES_NS, "Override"))
             && node.parent() == Some(root)
         {
-            declare(node, inventory, report)?;
+            if let Err(risk) = declare(node, inventory, report) {
+                report.risks.insert(risk);
+            }
         }
-        active_content(node, report);
         match boundary(node) {
             Ok(Some(protection)) => {
                 if report.boundaries.len() >= MAX_BOUNDARIES {
@@ -118,22 +157,23 @@ fn declare(
     inventory: &mut Inventory,
     report: &mut Inspection,
 ) -> Result<(), Risk> {
-    let part = node.attribute("PartName").ok_or(Risk::Malformed)?;
+    let part = node
+        .attribute("PartName")
+        .ok_or(Risk::Malformed)?
+        .to_ascii_lowercase();
+    let part = part.strip_prefix('/').ok_or(Risk::Malformed)?;
     let mime = node
         .attribute("ContentType")
         .ok_or(Risk::Malformed)?
         .to_ascii_lowercase();
     let format = match (part, mime.as_str()) {
-        ("/xl/workbook.xml", CONTENT_TYPE_WORKBOOK) => Format::Xlsx,
-        ("/xl/workbook.xml", "application/vnd.ms-excel.sheet.macroenabled.main+xml") => {
-            report.risks.insert(Risk::MacroEnabled);
-            Format::Xlsm
-        }
-        ("/xl/workbook.bin", "application/vnd.ms-excel.sheet.binary.macroenabled.main") => {
+        ("xl/workbook.xml", CONTENT_TYPE_WORKBOOK) => Format::Xlsx,
+        ("xl/workbook.xml", "application/vnd.ms-excel.sheet.macroenabled.main+xml") => Format::Xlsm,
+        ("xl/workbook.bin", "application/vnd.ms-excel.sheet.binary.macroenabled.main") => {
             report.risks.insert(Risk::BinaryWorkbook);
             Format::Xlsb
         }
-        ("/xl/workbook.xml" | "/xl/workbook.bin", _) => return Err(Risk::Malformed),
+        ("xl/workbook.xml" | "xl/workbook.bin", _) => return Err(Risk::Malformed),
         _ => return Ok(()),
     };
     if inventory.declared.replace(format).is_some() {
@@ -170,7 +210,12 @@ fn active_content(node: Node<'_, '_>, report: &mut Inspection) {
     }
     let risk = match name {
         "ddeLink" | "ddeItem" | "dde-link" => Risk::Dde,
-        "externalReference" | "externalBook" | "externalLink" => Risk::ExternalLink,
+        "externalReference" | "externalBook" | "externalLink" | "connection" | "queryTable"
+        | "webPr" => Risk::ExternalLink,
+        "workbookView" if matches!(node.attribute("visibility"), Some("hidden" | "veryHidden")) => {
+            Risk::UnsupportedProtection
+        }
+        "DocSecurity" => Risk::UnsupportedProtection,
         "oleObject" | "oleLink" => Risk::EmbeddedObject,
         "ocx" | "activeX" => Risk::ActiveX,
         "macrosheet" | "macroSheet" | "intlMacrosheet" => Risk::Xlm,
@@ -205,10 +250,13 @@ fn formula(value: &str, report: &mut Inspection) {
     if upper.contains('|') && upper.contains('!') || upper.contains("DDE(") {
         report.risks.insert(Risk::Dde);
     }
-    if upper.contains('[') && upper.contains(']') && upper.contains('!') {
+    if upper.contains("WEBSERVICE(")
+        || upper.contains("RTD(")
+        || (upper.contains('[') && upper.contains(']') && upper.contains('!'))
+    {
         report.risks.insert(Risk::ExternalLink);
     }
-    if ["EXEC(", "CALL(", "REGISTER(", "RUN("]
+    if ["EXEC(", "CALL(", "REGISTER(", "REGISTER.ID(", "RUN("]
         .iter()
         .any(|token| upper.contains(token))
     {
