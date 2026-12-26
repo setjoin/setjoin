@@ -14,5 +14,6 @@ pub mod office_deck_broadcast;
 pub mod retention_gc_planner;
 pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
+pub mod transcript_redact_plan;
 pub mod transcript_retention_plan;
 pub mod watermark_burn_policy;
