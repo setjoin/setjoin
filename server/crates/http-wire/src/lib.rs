@@ -5,6 +5,7 @@
 pub mod artifact;
 pub mod autodiscover;
 pub mod eas_sync;
+pub mod ews_availability;
 pub mod ews_soap;
 #[cfg(feature = "wire")]
 pub mod input;
