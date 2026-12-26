@@ -72,6 +72,7 @@ pub mod mapi_rop_table_adapter;
 pub mod meet;
 pub mod metrics;
 pub mod notes;
+pub mod notes_lock_verifier;
 pub mod oab_handler;
 pub mod office;
 pub mod office_provider;
