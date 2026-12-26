@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod certificate;
 pub mod hybrid_trust;
+pub mod key_usage_constraint_guard;
 pub mod self_signed;
 pub mod trust;
 use base64::Engine as _;
