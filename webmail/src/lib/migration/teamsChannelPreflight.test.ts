@@ -6,6 +6,7 @@ import {
 	type TeamsMessage,
 } from './teamsChannelPreflight';
 
+const invalidIds = [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1] as const;
 const member = { userId: 7, joinedSeq: 10, leftSeq: null } as const;
 const file: TeamsAttachment = {
 	fileId: 40,
@@ -120,6 +121,56 @@ describe('Teams channel preflight (#1046)', () => {
 		}
 	});
 
+	it('validates the team even when there are no channels', () => {
+		const empty = teamsChannelPreflight({ teamId: 3, channels: [] });
+		expect(empty).toMatchObject({ blocked: false, standard: [], private: [], shared: [], unknown: [] });
+		expectFrozen(empty);
+		for (const teamId of invalidIds) {
+			expect(teamsChannelPreflight({ teamId, channels: [] }).blocked).toBe(true);
+			expect(teamsChannelPreflight({ teamId, channels: [channel([])] })).toMatchObject({
+				blocked: true,
+				standard: [{
+					disposition: 'retain-at-source', historyStatus: 'partial', messageCount: null,
+					findings: ['ambiguous-channel', 'history-incomplete'],
+				}],
+			});
+		}
+	});
+
+	it('blocks invalid channel IDs while preserving valid channel reports', () => {
+		for (const channelId of invalidIds) {
+			const report = teamsChannelPreflight({
+				teamId: 3, channels: [channel([], { channelId }), channel([])],
+			});
+			expect(report.blocked).toBe(true);
+			expect(report.standard).toMatchObject([
+				{
+					channelId, disposition: 'retain-at-source', historyStatus: 'partial', messageCount: null,
+					findings: ['ambiguous-channel', 'history-incomplete'],
+				},
+				{ channelId: 1, disposition: 'inventory-only', findings: [] },
+			]);
+		}
+	});
+
+	it('keeps an unrecognized runtime kind visible and blocked outside the known groups', () => {
+		const input = channel([], { channelId: 2 });
+		Reflect.set(input, 'kind', 'future-kind');
+		const report = teamsChannelPreflight({ teamId: 3, channels: [channel([]), input] });
+		expect(report).toMatchObject({
+			blocked: true,
+			standard: [{ channelId: 1, disposition: 'inventory-only' }],
+			private: [],
+			shared: [],
+			unknown: [{
+				channelId: 2, kind: 'unknown', disposition: 'retain-at-source',
+				historyStatus: 'partial', messageCount: null,
+				findings: ['unknown-channel-kind', 'history-incomplete'],
+			}],
+		});
+		expectFrozen(report);
+	});
+
 	it('rejects ambiguous channel identities even across different channel kinds', () => {
 		const result = teamsChannelPreflight({
 			teamId: 3,
@@ -148,6 +199,24 @@ describe('Teams channel preflight (#1046)', () => {
 					attachments: [{ fileId: 40, sourceReaderIds: [7] }] },
 			],
 		});
+	});
+
+	it('requires valid posting positions on both ends of threads and quotes', () => {
+		for (const postedSeq of [Number.NaN, 10.5]) {
+			const result = standard(channel([
+				message(1),
+				message(2, { postedSeq, parentId: 1, quotedId: 1 }),
+				message(3, { postedSeq }),
+				message(4, { postedSeq: 12, parentId: 3, quotedId: 3 }),
+			]));
+			expect(result.messages.map((row) => row.findings)).toEqual([
+				[],
+				['invalid-message', 'author-unconfirmed', 'unresolved-thread', 'unresolved-quote'],
+				['invalid-message', 'author-unconfirmed'],
+				['unresolved-thread', 'unresolved-quote'],
+			]);
+			expect(result.disposition).toBe('retain-at-source');
+		}
 	});
 
 	it('checks the posting position against each membership including exit and rejoin boundaries', () => {
@@ -198,6 +267,18 @@ describe('Teams channel preflight (#1046)', () => {
 		expect(result.findings).toEqual([
 			'external-reference', 'reader-expansion', 'missing-attachment', 'readers-unconfirmed',
 		]);
+	});
+
+	it('blocks unknown attachment states even when the file ID and readers are valid', () => {
+		const attachment = { ...file };
+		Reflect.set(attachment, 'state', 'processing');
+		const result = standard(channel([message(1, { attachments: [attachment] })]));
+		expect(result).toMatchObject({
+			disposition: 'retain-at-source',
+			findings: ['unknown-attachment-state'],
+			messages: [{ attachments: [{ state: 'unknown', findings: ['unknown-attachment-state'] }] }],
+		});
+		expectFrozen(result);
 	});
 
 	it('distinguishes exact, over-limit and unconfirmed channel budgets', () => {
