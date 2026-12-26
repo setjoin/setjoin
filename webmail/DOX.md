@@ -2282,6 +2282,16 @@ For strengths, read `requirement` from `auth-strengths-list` and send
 it when editing. A custom DELETE returns 204 and retains the row. Check the
 refreshed list and tell the operator when the strength remains.
 
+**W19 conditional access acceptance (#909, Stage-0)**
+
+The [pure TypeScript contract](src/lib/acceptance/webmail19ConditionalAccess.ts)
+and [synthetic cases](src/lib/acceptance/webmail19ConditionalAccess.test.ts)
+are default OFF. They preserve per-user receipts through a mid-batch denial,
+require fresh evidence for retries and lockout review, reconcile restores
+from rereads, and discard superseded simulation results. They make no
+requests and change no feature flags or permissions. Live server, UI and
+E2E verification remain pending, including localized pagination and narrow layouts.
+
 **RoleMembersPanel** (`src/lib/components/admin/RoleMembersPanel.svelte`):
 
 - `GET /admin/roles/{id}` returns each member’s `grantedBy` as an administrator ID or `null`. Display the actual ID for a manual grant and label a null grant as SSO in all three locales.
