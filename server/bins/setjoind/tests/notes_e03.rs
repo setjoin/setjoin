@@ -283,6 +283,7 @@ async fn notes_e03_http_and_domain_end_to_end() {
     let tx_factory = TxFactory::without_listener(exec.clone(), Some(admin_pool));
     let keys = Arc::new(TestKeys::new());
     let route = NotesRoute {
+        transfers: None,
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: TEST_ISSUER.to_owned(),

@@ -38,7 +38,10 @@ gateway target for both scheduled refresh and immediate refresh.
   mailbox → calendar in canonical order before deleting the owned subscription
   calendar (#205, #481).
 - Free/busy requires the caller's primary mailbox and calendar authority.
-  `calendar_free_busy_multi` resolves requested calendar owners by mailbox.
+  `calendar_free_busy_multi` resolves calendar IDs in user then room order.
+  The handler preserves one result per input. Known rows have an interval
+  array. Unknown rows contain only `state` and null `intervals`. See
+  [shared scheduling](../../../../sql/DOX.md#shared-scheduling-v019).
   An unavailable or disabled `feature.caldav` returns a 404 Problem. Entitlement
   denial returns 403 and calls `audit_app_blocked`. Both this endpoint and
   booking use the shared RFC 3339 parser. A malformed timestamp, including a
@@ -57,7 +60,12 @@ gateway target for both scheduled refresh and immediate refresh.
   mailbox granting `send_as` or `full_access`. Calendar checks the exact
   seven headers and 10 MiB limit, discards invalid recipients, and refuses
   an empty recipient set. Only the content-addressed upload can retry.
-  The queue receives one request after successful storage.
+  JMAP enqueues once per revision after storage and rechecks shared writes.
+  The writer sends as themselves with the owner as ORGANIZER and the writer
+  in SENT-BY. Timed invitations render both instants in the named Jiff zone
+  for human text and TZID fields. Unrecognized and empty zones display
+  UTC instants. RECURRENCE-ID remains UTC. A writer who is an attendee
+  remains in the envelope and To header.
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the
@@ -137,7 +145,9 @@ and due fields when present. REPORT accepts calendar-query and
 calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
 Free/busy returns VFREEBUSY for the owned target under the caller's primary
 mailbox. The complete interval list must decode before rendering. Foreign
-targets return an empty multistatus for free/busy.
+targets return an empty multistatus for free/busy. An explicit unknown
+availability result also withholds the CalDAV response element. Only
+known coverage can produce VFREEBUSY. Empty PUT time zones persist as UTC.
 
 GET, PROPFIND and REPORT require complete results. A failed calendar,
 event, attendee, detached occurrence, timezone or free/busy read returns

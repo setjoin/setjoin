@@ -325,7 +325,9 @@ The [calendar fixture](tests/calendar_schedule_upgrade.py) also compares V007
 and V008 predecessors against the [canonical window and availability functions](../../../sql/DOX.md#scheduling-windows).
 The historical path restores the V007 slot body only for that prefix and
 removes the newer reader from these two empty disposable predecessors.
-The replay path keeps already installed current definitions. Both paths
+For prefixes before V019 the replay path installs the exact V008 and V009
+definitions admitted by the historical digest checks. After V019 the same
+checks compare installed bodies with current reducer sources. Both paths
 check the function identities, bodies and execution privileges before
 ledger insertion, after rollback, after apply and on the next no-op.
 

@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C14, C16, X01–X29, X31, I01–I02)
+# Spreadsheet engine (C01–C09, C11–C16, X01–X29, X31, I01–I02)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -698,7 +698,7 @@ coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
 `tests/formula_recalc.rs`, `tests/c03_calc_modes.rs`, `tests/safety.rs`,
-C04–C09, C11–C14, C16, X01–X29, X31 and I01–I02 suites under `tests/`) and deterministic `proptest`
+C04–C09, C11–C16, X01–X29, X31 and I01–I02 suites under `tests/`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
@@ -3400,6 +3400,31 @@ from `server/` for synthetic classification, protection changes, source
 receipts, repackaging, corruption and limit cases. Native Excel LTSC 2024
 open, protection behavior, conversion and reopen parity remain pending in
 an authorized isolated environment with active content disabled.
+
+## Microsoft 365 compatibility catalog (C15, #1031)
+
+`compat_365::load` selects an exact Windows target. `LTSC_2024` (2408)
+owns independent array, lambda, lookup and text controls. `MICROSOFT_365`
+(Current Channel 2508, build 19127.20264) lists candidate additions,
+changed behavior and separate preview probes. `lookup` matches only listed
+names and aliases. Unknown targets and names return `None`. Use `by_class`
+to keep previews out of release counts. Each row records license, version
+and service conditions. No catalog operation opens or modifies a workbook,
+changes evaluation, requests a service or authorizes an edit.
+
+`tests/c15_compat_365.rs` uses a fresh synthetic sheet per build and name
+(A1 = 2, A2 = 4, formula in D1). `formula_sha256` identifies the formula
+bytes only. Tests cover [X31](#microsoft-365-increment-x31-1140), offline
+refusals, regex lookup mode 3, Unicode Compatibility Version 2 probes and
+a TRIMRANGE edit across incremental and full calculation and save/reopen.
+
+**Native evidence is pending.** The proposed targets and classifications,
+including FORMATNUMBER's preview status, need confirmation against the
+[alphabetical](https://support.microsoft.com/en-us/excel/excel-functions-alphabetical)
+and [category](https://support.microsoft.com/en-us/excel/excel-functions-by-category)
+indexes and approved isolated builds. Record exact builds, workbook digests,
+locale, role, settings, read-only opening and per-case results separately.
+Service and license availability remain unverified.
 
 ## Offline co-authoring (C16, #1173)
 

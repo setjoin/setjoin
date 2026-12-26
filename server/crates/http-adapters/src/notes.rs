@@ -3,6 +3,7 @@
 //! fail-closed `notes` entitlement (app-level 403 + best-effort `app_blocked`
 //! audit before any resource lookup). Resource-level misses/foreign ids use
 //! one uniform 404 `notes_not_found` body.
+mod transfers;
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -10,9 +11,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use setjoin_authz::token::KeySource;
 use setjoin_http_wire::input::{read_bounded_json, JsonBodyError, Object};
+use setjoin_notes::{
+    canonical::decimal,
+    sharing::{self, Collection, Grant, Mutation, Share},
+};
 use setjoin_pg::{AppPool, CommandOutcome, Rejection, StatementFailure};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+pub use transfers::Transfers;
 
 const BODY_LIMIT: usize = 512 * 1024;
 const NO_STORE: &str = "no-store";
@@ -78,6 +84,7 @@ struct MovePageBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct CopyPageBody {
+    share: Option<Object<ShareBody>>,
     target_section_id: String,
     #[serde(default)]
     target_parent_page_id: Option<String>,
@@ -122,7 +129,34 @@ struct AttachMailRefBody {
     received_at: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CreateNotebookBody {
+    title: String,
+    #[serde(default)]
+    is_shared: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MemberBody {
+    user_id: String,
+    role: String,
+    can_download_attachments: bool,
+    expected_acl_version: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ShareBody {
+    confirmed: bool,
+    source_revision: i64,
+    expected_acl_version: String,
+    attachment_ids: Vec<String>,
+}
+
 pub struct NotesRoute<K: KeySource + 'static> {
+    pub transfers: Option<Transfers>,
     pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -131,6 +165,14 @@ pub struct NotesRoute<K: KeySource + 'static> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
+    ListMembers,
+    SetMember,
+    RevokeMember,
+    ListAttachments,
+    AddAttachments,
+    RemoveAttachment,
+    Download,
+    CreateAttached,
     ListNotebooks,
     CreateNotebook,
     RenameNotebook,
@@ -198,6 +240,24 @@ fn classify(raw_path: &str, method: MethodKind) -> Option<Action> {
         return None;
     }
     match (method, rest.as_slice()) {
+        (MethodKind::Get, ["notes", "notebooks", _, "members"]) => Some(Action::ListMembers),
+        (MethodKind::Post, ["notes", "notebooks", _, "members"]) => Some(Action::SetMember),
+        (MethodKind::Delete, ["notes", "notebooks", _, "members", _]) => Some(Action::RevokeMember),
+        (MethodKind::Get, ["notes", p, "attachments"]) if is_page_segment(p) => {
+            Some(Action::ListAttachments)
+        }
+        (MethodKind::Post, ["notes", p, "attachments"]) if is_page_segment(p) => {
+            Some(Action::AddAttachments)
+        }
+        (MethodKind::Delete, ["notes", p, "attachments", _]) if is_page_segment(p) => {
+            Some(Action::RemoveAttachment)
+        }
+        (MethodKind::Get, ["notes", p, "attachments", _, "content", _]) if is_page_segment(p) => {
+            Some(Action::Download)
+        }
+        (MethodKind::Post, ["notes", "sections", _, "pages-with-attachments"]) => {
+            Some(Action::CreateAttached)
+        }
         (MethodKind::Get, ["notes", "notebooks"]) => Some(Action::ListNotebooks),
         (MethodKind::Post, ["notes", "notebooks"]) => Some(Action::CreateNotebook),
         (MethodKind::Patch, ["notes", "notebooks", _]) => Some(Action::RenameNotebook),
@@ -279,7 +339,24 @@ fn uuid_bytes(canonical: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn if_match(r: &Request<Body>, prefix: &str) -> Option<i64> {
+    let tags = r.headers().get_all("if-match");
+    let mut values = tags.iter();
+    let tag = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let digits = tag
+        .strip_prefix('"')?
+        .strip_suffix('"')?
+        .strip_prefix(prefix)?;
+    decimal(digits)
+}
+
 fn idempotency_key(r: &Request<Body>) -> Option<[u8; 16]> {
+    if r.headers().get_all("idempotency-key").iter().count() != 1 {
+        return None;
+    }
     let raw = setjoin_http_wire::input::header_text(r, "idempotency-key");
     let canonical = setjoin_contracts::ids::parse_nonzero_uuid(raw.trim())?;
     uuid_bytes(&canonical)
@@ -400,6 +477,24 @@ fn failure_response(
         .and_then(|value| value.get("slug").and_then(Value::as_str).map(str::to_owned));
     let code = failure.sqlstate.as_deref().unwrap_or("");
     match code {
+        "BZ344" => notes_problem(
+            412,
+            "precondition failed",
+            "notes_precondition_failed",
+            path,
+            c,
+            id,
+            None,
+        ),
+        "BZ345" => notes_problem(
+            503,
+            "attachment unavailable",
+            "notes_blob_unavailable",
+            path,
+            c,
+            id,
+            None,
+        ),
         "BZ334" => notes_problem(404, "not found", "notes_not_found", path, c, id, None),
         "BZ335" | "BZ040" => notes_problem(
             400,
@@ -638,7 +733,26 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
         })
     }
 
-    fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let download = method_kind(r.method()).and_then(|m| classify(r.uri().path(), m))
+            == Some(Action::Download);
+        let response = self.dispatch(r, c);
+        Box::pin(async move {
+            let mut response = response.await;
+            if download {
+                response.headers_mut().insert(
+                    "cache-control",
+                    hyper::header::HeaderValue::from_static("private, no-store"),
+                );
+            }
+            response
+        })
+    }
+}
+
+impl<K: KeySource + 'static> NotesRoute<K> {
+    fn dispatch(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let transfers = self.transfers.clone();
         let (exec, keys, issuer, factory) = (
             self.exec.clone(),
             self.keys.clone(),
@@ -742,7 +856,117 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                 Some(trimmed_header)
             };
             let ip_param = Some(client_ip.as_str());
+            let invalid = || read_failure(JsonBodyError::Invalid, &path_text, &c, id.clone());
+            let mutation = |operation| Mutation {
+                operation,
+                request_id: request_param,
+                ip: ip_param,
+            };
             match action {
+                Action::ListMembers | Action::ListAttachments => {
+                    let (kind, target) = if action == Action::ListMembers {
+                        (Collection::Members, collection_id_from_path(r.uri().path()))
+                    } else {
+                        (Collection::Attachments, page_id_from_path(r.uri().path()))
+                    };
+                    let Some(target) = target else {
+                        return invalid();
+                    };
+                    match sharing::list(&factory, &user, kind, &target).await {
+                        Ok(value) => json_response(200, &value, &c, id),
+                        Err(e) => failure_response(&e, &path_text, &c, id),
+                    }
+                }
+                Action::SetMember => {
+                    let (Some(idem), Some(notebook)) =
+                        (idempotency_key(&r), collection_id_from_path(r.uri().path()))
+                    else {
+                        return invalid();
+                    };
+                    let body: MemberBody = match read_body(&mut r).await {
+                        Ok(body) => body,
+                        Err(e) => return read_failure(e, &path_text, &c, id),
+                    };
+                    let (Some(user_id), Some(acl)) =
+                        (decimal(&body.user_id), decimal(&body.expected_acl_version))
+                    else {
+                        return invalid();
+                    };
+                    let grant = Grant {
+                        user_id,
+                        role: &body.role,
+                        download: body.can_download_attachments,
+                        acl,
+                    };
+                    let outcome = mutation(idem)
+                        .member_set(&factory, &user, &notebook, grant)
+                        .await;
+                    committed_json(outcome, 200, &path_text, &c, id)
+                }
+                Action::RevokeMember | Action::RemoveAttachment => {
+                    let Some(idem) = idempotency_key(&r) else {
+                        return invalid();
+                    };
+                    let segments = decoded_segments(r.uri().path());
+                    let outcome = if action == Action::RevokeMember {
+                        let (Some(acl), Some(member)) =
+                            (if_match(&r, "acl-"), decimal(&segments[6]))
+                        else {
+                            return invalid();
+                        };
+                        mutation(idem)
+                            .member_revoke(&factory, &user, &segments[4], member, acl)
+                            .await
+                    } else {
+                        let Some(revision) = if_match(&r, "page-") else {
+                            return invalid();
+                        };
+                        mutation(idem)
+                            .attachment_remove(
+                                &factory,
+                                &user,
+                                &segments[3],
+                                &segments[5],
+                                revision,
+                            )
+                            .await
+                    };
+                    committed_no_content(outcome, &path_text, &c, id)
+                }
+                Action::Download | Action::CreateAttached | Action::AddAttachments => {
+                    let Some(transfers) = transfers else {
+                        return notes_problem(
+                            503,
+                            "attachment unavailable",
+                            "notes_blob_unavailable",
+                            &path_text,
+                            &c,
+                            id,
+                            None,
+                        );
+                    };
+                    let context = transfers::TransferContext {
+                        factory: &factory,
+                        user: &user,
+                        request: &c,
+                        path: &path_text,
+                        id: &id,
+                    };
+                    if action == Action::Download {
+                        return transfers.download(&context, &r, &auth).await;
+                    }
+                    let Some(idem) = idempotency_key(&r) else {
+                        return invalid();
+                    };
+                    transfers
+                        .upload(
+                            &context,
+                            r,
+                            action == Action::CreateAttached,
+                            mutation(idem),
+                        )
+                        .await
+                }
                 Action::ListNotebooks => match setjoin_notes::notebooks_list(&factory, &user).await
                 {
                     Ok(value) => json_response(200, &value, &c, id),
@@ -760,10 +984,16 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                             None,
                         );
                     };
-                    let body: TitleBody = match read_body(&mut r).await {
+                    let body: CreateNotebookBody = match read_body(&mut r).await {
                         Ok(body) => body,
                         Err(error) => return read_failure(error, &path_text, &c, id),
                     };
+                    if body.is_shared {
+                        let outcome = mutation(idem)
+                            .shared_notebook(&factory, &user, &body.title)
+                            .await;
+                        return committed_json(outcome, 201, &path_text, &c, id);
+                    }
                     let outcome = setjoin_notes::notebook_create(
                         &factory,
                         &user,
@@ -1620,6 +1850,25 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
                         Ok(body) => body,
                         Err(error) => return read_failure(error, &path_text, &c, id),
                     };
+                    if let Some(Object(share)) = body.share {
+                        if body.target_parent_page_id.is_some() || body.title.is_some() {
+                            return invalid();
+                        }
+                        let Some(acl) = decimal(&share.expected_acl_version) else {
+                            return invalid();
+                        };
+                        let share = Share {
+                            section: &body.target_section_id,
+                            source_revision: share.source_revision,
+                            acl,
+                            confirmed: share.confirmed,
+                            attachments: &share.attachment_ids,
+                        };
+                        let outcome = mutation(idem)
+                            .share_copy(&factory, &user, &page, share)
+                            .await;
+                        return committed_json(outcome, 201, &path_text, &c, id);
+                    }
                     let outcome = setjoin_notes::page_copy(
                         &factory,
                         &user,
@@ -1678,6 +1927,74 @@ impl<K: KeySource + 'static> Intercept for NotesRoute<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_targets_and_strong_preconditions_are_unambiguous() {
+        for (method, path, action) in [
+            (MethodKind::Get, "notebooks/1/members", Action::ListMembers),
+            (MethodKind::Post, "notebooks/1/members", Action::SetMember),
+            (
+                MethodKind::Delete,
+                "notebooks/1/members/7",
+                Action::RevokeMember,
+            ),
+            (MethodKind::Get, "2/attachments", Action::ListAttachments),
+            (MethodKind::Post, "2/attachments", Action::AddAttachments),
+            (
+                MethodKind::Delete,
+                "2/attachments/3",
+                Action::RemoveAttachment,
+            ),
+            (
+                MethodKind::Get,
+                "2/attachments/3/content/owner",
+                Action::Download,
+            ),
+            (
+                MethodKind::Post,
+                "sections/1/pages-with-attachments",
+                Action::CreateAttached,
+            ),
+        ] {
+            assert_eq!(
+                classify(&format!("/api/notes/{path}"), method),
+                Some(action)
+            );
+        }
+        assert_eq!(
+            classify("/api/notes/quick/attachments", MethodKind::Get),
+            None
+        );
+        assert_eq!(
+            classify(
+                "/api/notes/2/attachments/3%2Fcontent/owner",
+                MethodKind::Get
+            ),
+            None
+        );
+        let mut req = empty_req("/api/notes/notebooks/1/members/7", Method::DELETE);
+        assert_eq!(if_match(&req, "acl-"), None);
+        for invalid in [
+            "*",
+            "acl-1",
+            r#"W/"acl-1""#,
+            r#""acl-01""#,
+            r#""acl--1""#,
+            r#""acl-9223372036854775808""#,
+            r#""page-1""#,
+            r#""acl-1","acl-2""#,
+        ] {
+            req.headers_mut()
+                .insert("if-match", invalid.parse().expect("header"));
+            assert_eq!(if_match(&req, "acl-"), None);
+        }
+        req.headers_mut()
+            .insert("if-match", r#""acl-12""#.parse().expect("header"));
+        assert_eq!(if_match(&req, "acl-"), Some(12));
+        req.headers_mut()
+            .append("if-match", r#""acl-12""#.parse().expect("header"));
+        assert_eq!(if_match(&req, "acl-"), None);
+    }
 
     #[test]
     fn classify_maps_the_e03_route_set() {
@@ -2020,6 +2337,8 @@ mod tests {
             ("BZ341", 409, "notes_section_not_empty"),
             ("BZ342", 409, "notes_quick_container_protected"),
             ("BZ343", 409, "notes_subtree_limit"),
+            ("BZ344", 412, "notes_precondition_failed"),
+            ("BZ345", 503, "notes_blob_unavailable"),
         ];
         for (code, status, slug) in cases {
             let failure = StatementFailure {

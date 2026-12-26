@@ -4,13 +4,17 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 
 ## DOX sections
 
+- [V017 delegated send](DOX.md#delegated-send-v017) covers grant identity, delivery, approval, scheduled handoff, cancellation, RLS and PG17 checks.
+
 - [Purpose](DOX.md#purpose) — schema ownership, baseline collapse (ARCH-007), and transactional authority and recovery (V229/V232, V333–V336).
 - [Ownership](DOX.md#ownership) — PostgreSQL role privileges, RLS enforcement, and table ownership (`config/table-ownership-manifest.json`).
 - [Local Contracts](DOX.md#local-contracts) — [Reducer conventions](DOX.md#reducer-conventions-non-negotiable), [Schema conventions](DOX.md#schema-conventions), [Queue failure contract (F1)](DOX.md#queue-failure-contract-f1--enforced-by-scriptsguardscheck-queue-contractsh), [ARCH-007 baseline rules](DOX.md#schema-truth-rule-post-collapse--arch-007), [Migration numbering](DOX.md#migration-numbering), [Test load recipe](DOX.md#schema-load-recipe-test-environment), [Key files](DOX.md#key-files).
 - [Features / Capabilities](DOX.md#features--capabilities) — domain schemas, reducers, RLS, blob GC, notify, and partitioning contracts in [DOX.md](DOX.md).
 - [App entitlements](DOX.md#app-entitlements-b8) — scoped mailbox capabilities, user authority and V003 upgrade checks.
+- [Notes sharing (E04 / V018)](DOX.md#notes-sharing-v018) covers membership, scoped revocation, attachment roots, grant-bound replay and [pgTAP](tests/notes_sharing.pg).
 - [Notes (E03 / V012)](DOX.md#notes-e03--v012-999) — notebooks, sections, pages, conflict copies, search, FORCE RLS, receipts, audit and quick-notes protection.
 - [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
+- [Shared scheduling (V019)](DOX.md#shared-scheduling-v019) covers ACLs, DST, occurrence delivery, cancellation and rooms.
 - [Mail tasks and reminders](DOX.md#mail-tasks-and-reminders-v020) covers upgrade roles, dispatch grants, link visibility, follow-up cancellation and wakeup delivery.
 - [Scheduling windows (V008)](DOX.md#scheduling-windows) cover legacy slot ranking and midnight. [Verified calendar availability (V009)](DOX.md#verified-calendar-availability) covers personal scope, bounded recurrence and unknown participants.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.

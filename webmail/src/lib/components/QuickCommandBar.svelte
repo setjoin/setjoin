@@ -87,7 +87,7 @@
 
 	function toolbar(prefs: QuickCommands): CommandBarItem[] {
 		const icons: Record<QuickCommand, Snippet> = {
-			compose, mail, calendar, contacts, tasks, approvals, drive, chat, meet
+			compose, mail, calendar, contacts, tasks, notes, approvals, drive, chat, meet
 		};
 		return [
 			...prefs.pinned.map(id => ({
@@ -127,6 +127,7 @@
 {#snippet calendar()}<Icon name="Calendar" size={18} strokeWidth={1.75} />{/snippet}
 {#snippet contacts()}<Icon name="Users" size={18} strokeWidth={1.75} />{/snippet}
 {#snippet tasks()}<Icon name="SquareCheck" size={18} strokeWidth={1.75} />{/snippet}
+{#snippet notes()}<Icon name="FileText" size={18} strokeWidth={1.75} />{/snippet}
 {#snippet approvals()}<Icon name="ClipboardCheck" size={18} strokeWidth={1.75} />{/snippet}
 {#snippet drive()}<Icon name="HardDrive" size={18} strokeWidth={1.75} />{/snippet}
 {#snippet chat()}<Icon name="MessageCircle" size={18} strokeWidth={1.75} />{/snippet}

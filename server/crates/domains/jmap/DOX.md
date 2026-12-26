@@ -52,6 +52,26 @@ grant limits the mailbox data types. Pending Agent Access requests wake
 only the primary mailbox owner. Saturating the priority control queue
 forces a restart. Ordinary wakeups coalesce separately.
 
+### Notes controls and downloads (E04, V018)
+
+[Notes delivery](src/sync_hub/notes.rs) shares this hub and its lazy listener
+with Notes HTTP downloads. Only revocation frames accept `notes`. Attach,
+detach and ordinary wakeup scopes remain mailbox, space and channel.
+Non-guest registrations take a worker snapshot before processing traffic.
+The connection ID fences asynchronous results. The user's membership
+versions take precedence over journal order for known grants, including
+role changes that retain access. A new membership uses a different scope.
+Reconcile current authority and the targeted journal on resync. A crossed
+pruning floor, missing interval or unavailable snapshot forces restart.
+
+Downloads register by user and observed membership version independently
+of WS/SSE. Hold the registration through the final body poll and recheck
+authority after registering. Cancel older matching transfers on committed
+controls and cancel outstanding transfers on listener loss or shutdown.
+The registry admits up to 2,048 concurrent transfers. Exercise the hub
+unit tests and the [live sync suite](../../../bins/setjoind/tests/sync_wakeup_hub.rs)
+for replay, guest exclusion and independent HTTP cancellation.
+
 The table ownership manifest records read-only use of chat channel
 membership for guest presence, sender and recipient S/MIME certificates,
 and the revocation registries. Private key reads always filter by the
@@ -75,6 +95,17 @@ allow Reminder wakeups. The [reducers](../../../../sql/DOX.md#mail-tasks-and-rem
 filter before pagination and map disallowed single IDs to BZ038 (notFound).
 Task/get and TaskList/tasks include both live message fields only for the
 mailbox owner. Verify with the mounted 373 and 377 suites.
+
+## Shared calendar occurrences
+
+`CalendarEvent/setOccurrence` uses the personal account and verified actor
+in the first two SQL positions. The [wrapper](../../../../sql/reducers/calendar_recurrence.sql)
+passes the actor to the locked occurrence edit. Explicit writers can change
+one public instance. They cannot book a room on the owner's behalf.
+`CalendarEvent/freeBusy` preserves mailbox order and returns null intervals
+for unknown targets. Both `freeBusy` and `queryFreeSlots` take mailbox IDs in
+`userIds`. With unknown coverage `queryFreeSlots` yields no suggestions. This
+does not restrict whom the organizer may invite.
 
 ## Personal calendar availability
 
@@ -158,7 +189,7 @@ A single update or destroy uses `run_mailbox_write_contract_pipelined`.
 `email_set_batch` executes create, ordinary update and destroy in order in
 `run_mailbox_locked_tx` with one `email_set` audit row. The worker checks
 `owned_blob_set` against `blob_uploaded_by` for both first and deduplicated
-uploads or the actor's own message attachments. Each snooze calls
+uploads or readable message attachments on an owned mailbox or the verified source account. Each snooze calls
 `message_snooze`. Map deterministic reducer errors through `failure::classify`.
 
 `Email/recover` and `Email/purge` each use one reducer statement with the
@@ -225,9 +256,10 @@ exercise both keys against the real session endpoint.
 Upload stages the measured bytes, calls `blob_upload_account` with the
 authenticated actor and quota policy, and promotes the canonical object
 after commit. Upload writes no mailbox audit.
-For download the worker checks attachment ownership or delegated scope
-before reading immutable metadata. An invalid account selector retains
-the owner's blob path. Apply download ETag conditions before the
+Token minting, download and token redemption require the exact selected mailbox,
+the full message partition key, enabled actor and mailbox, lifecycle and live
+read authority before metadata, validators, ranges or S3. Invalid selectors
+return unavailable. Delegated responses use `private, no-store`. Apply download ETag conditions before the
 [shared byte-range parser](../../http-wire/DOX.md#responses). Preserve
 range framing and untrusted-content headers. The [download tests](../../../bins/setjoind/tests/jmap_other.rs)
 check full, partial, disjoint, conditional and foreign reads.
@@ -249,7 +281,7 @@ vector, identity and device binding, freshness and expiry on repeated requests.
 
 `Identity/get` and `Identity/changes` validate a personal account and use
 `users.updated_at` at microsecond resolution for state. The list includes
-primary, alias and eligible delegated identities. Respect `ids` and
+personal primary and alias identities. Retired `d` selectors are missing. Delegated senders are discovered on their own enabled accounts. Respect `ids` and
 `properties`, retaining `id`. `Identity/set` uses
 `jmap_identity_set_batch`. Reducers
 enforce alias ownership, user state and per-item errors. SQL faults become
@@ -258,7 +290,8 @@ enforce alias ownership, user state and per-item errors. SQL faults become
 `EmailSubmission/get` reports missing and malformed IDs in `notFound`.
 Query applies `before`, `after`, `undoStatus`, `emailIds`, `identityIds`
 and `threadIds` filters and counts matches before paging. Cancel calls
-`message_cancel` for the authenticated mailbox. Set merges
+`message_cancel` for the authenticated mailbox. A submit-only inline undo
+returns `restore=memory` after retiring the stage. Editable sources use `restore=draft`. Set merges
 `onSuccessUpdateEmail` patches by creation ID and calls
 `jmap_email_submission_set` with the authenticated actor. Submission uses
 the worker for local recipient fan-out. Lock the submission under the
@@ -268,6 +301,24 @@ Only a batch with at least one creation writes a `jmap/submission.set`
 receipt, once per transaction. All-rejected batches and cancellations
 write none. Reducers own state, journal and notifications. The executor
 accumulates top-level `createdIds`.
+
+Targeted mailbox revocations also reach the named user’s non-guest connections
+without a data subscription. The hub keeps attached generation checks and
+never adds a subscription to deliver this control frame.
+
+For [V017](../../../../sql/DOX.md#delegated-send-v017), use a delegated account
+with submission capability. A single inline creation requires the vendor mail
+capability in the batch, an explicit delegate mode and inline content. It cannot
+carry a draft id, patch or signing and encryption request. Existing drafts retain
+S/MIME preparation. The adapter normalizes delegated originator and blind headers
+on inline and object-backed wire before assembly or crypto. Encryption requires
+exactly one live sender row at the original receipt timestamp. Cancellation of
+a prepared plain or signed delegated draft reopens the original source. When
+only the delegate retains a copy, the shared result uses the draft identifier
+or an inline submission identifier, with a null inline emailId.
+The reducer verifies prepared authority, source fingerprint,
+lease and attachment metadata under locks. Send-as projects the shared identity.
+Behalf projects shared From plus the actor as Sender.
 
 The [outbound MIME adapter](src/http/smime_outbound.rs) assembles attachments,
 signs and encrypts with actor-scoped keys before submitting

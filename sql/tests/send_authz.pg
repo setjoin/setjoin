@@ -62,8 +62,8 @@ INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by)
 SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
-       'ref-shared-alias', '<msg-shared-alias>', 'sales@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       E'From: old@local.test\nSender: old@local.test\nBcc: old@local.test\n\nbody', '<msg-shared-alias>', 'sales@local.test',
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_as delegate can send from an alias on the selected shared mailbox'
 );
@@ -86,8 +86,8 @@ SELECT throws_ok(
 SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
-       'ref-onbehalf-own', '<msg-onbehalf-own>', 'carol@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       E'From: old@local.test\nSender: old@local.test\nBcc: old@local.test\n\nbody', '<msg-onbehalf-own>', 'carol@local.test',
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_on_behalf can submit through the shared account only as the delegate identity'
 );
@@ -95,8 +95,8 @@ SELECT lives_ok(
 SELECT lives_ok(
   $$ SELECT send(
        7103, 9104,
-       'ref-onbehalf-own-alias', '<msg-onbehalf-own-alias>', 'carol.alias@local.test',
-       '[]'::JSONB, '[]'::JSONB, '[]'::JSONB,
+       E'From: old@local.test\nSender: old@local.test\nBcc: old@local.test\n\nbody', '<msg-onbehalf-own-alias>', 'carol.alias@local.test',
+       '[{"email":"recipient@outside.test"}]'::JSONB, '[]'::JSONB, '[]'::JSONB,
        'Subject', NULL, NULL, 'body', NULL, 100, FALSE, NULL) $$,
   'send_on_behalf can submit through the shared account with an alias on the delegate primary mailbox'
 );

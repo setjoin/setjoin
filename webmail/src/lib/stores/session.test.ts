@@ -21,6 +21,17 @@ beforeEach(() => {
 });
 
 describe('effectiveCaps', () => {
+	it('requires both a member session and explicit Notes access', async () => {
+		for (const isGuest of [true, false]) {
+			vi.mocked(httpRequest).mockResolvedValueOnce(Response.json({
+				username: 'person@example.test', state: 'ready', isGuest,
+				effectiveCapabilities: { apps: { notes: true }, features: {} }
+			}));
+			await loadSessionStore();
+			expect(get(effectiveCaps).enabledApps).toEqual(isGuest ? [] : ['notes']);
+		}
+	});
+
 	it('keeps ordinary authenticated discovery in an online-only desktop without a mail database', async () => {
 		vi.stubGlobal('setjoinNative', { version: 2, capabilities: ['notify'] });
 		updateMailIdentity({

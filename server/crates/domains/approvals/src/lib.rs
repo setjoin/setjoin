@@ -167,6 +167,17 @@ pub fn result_text(rows: &[Row]) -> Result<String, StatementFailure> {
     column(row, 0)
 }
 
+pub fn validated_mail_status(
+    consumer: &str,
+    status: String,
+    decision: &str,
+) -> Result<String, StatementFailure> {
+    if (consumer, decision, status.as_str()) == ("mail.external_send", "approve", "apply_failed") {
+        return Ok(status);
+    }
+    validated_status(status, decision)
+}
+
 pub fn validated_status(status: String, decision: &str) -> Result<String, StatementFailure> {
     if matches!(
         (decision, status.as_str()),
@@ -580,5 +591,22 @@ mod tests {
         assert!(manage.can_view());
         assert!(manage.can_manage());
         assert_eq!(manage.domain_scope(), None);
+    }
+}
+
+#[cfg(test)]
+mod delegated_mail_outcomes {
+    #[test]
+    fn only_external_approval_can_commit_apply_failed() {
+        for (consumer, decision, accepted) in [
+            ("mail.external_send", "approve", true),
+            ("mail.external_send", "deny", false),
+            ("mail.group_moderation", "approve", false),
+        ] {
+            assert_eq!(
+                super::validated_mail_status(consumer, "apply_failed".into(), decision).is_ok(),
+                accepted
+            );
+        }
     }
 }

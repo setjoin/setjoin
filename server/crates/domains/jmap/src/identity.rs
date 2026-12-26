@@ -68,27 +68,6 @@ pub async fn aliases(
         .collect()
 }
 
-pub async fn delegated(
-    tx_factory: &TxFactory,
-    user: &UserPrincipal,
-) -> Result<Vec<Entry>, StatementFailure> {
-    let uid = user.user().get();
-    let rows = tx_factory
-        .run_user_read_contract(user, &sql::IDENTITY_DELEGATED, &[&uid])
-        .await?;
-    rows.iter()
-        .map(|r| {
-            Ok(Entry {
-                id: r.try_get(0).map_err(|_| invalid())?,
-                name: r.try_get(1).map_err(|_| invalid())?,
-                email: r.try_get(2).map_err(|_| invalid())?,
-                signature: None,
-                reply: None,
-            })
-        })
-        .collect()
-}
-
 pub async fn state(tx_factory: &TxFactory, user: &UserPrincipal) -> Option<String> {
     let uid = user.user().get();
     let rows = tx_factory

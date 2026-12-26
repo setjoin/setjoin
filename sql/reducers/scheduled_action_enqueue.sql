@@ -1,12 +1,10 @@
 -- scheduled_action_enqueue.sql: the single writer callers use to schedule or
--- cancel a deferred action. Every statement is owner-scoped by p_mailbox_id
--- with native FORCE RLS for the request pool.
+-- cancel a deferred action. Mailbox scope and native RLS protect app writes.
 --
--- enqueue_scheduled_action returns the new action id. For the `send` kind (and
--- Chat A3 QoL's `chat_send`) the caller passes no dedup_key and the function
--- defaults it to id::TEXT (one UPDATE in the same txn), so a post-crash reclaim
--- of the same action conflicts on the partial-UNIQUE dedup index and cannot
--- double-transmit. Explicit keys return NULL on conflict.
+-- Allocate the UUID before INSERT so send and chat_send can default their
+-- deduplication key to the action id without a follow-up write. The owner
+-- scheduling entry point is permitted to insert a send action only.
+-- A duplicate key returns NULL so reminder retries never publish an unused UUID.
 CREATE OR REPLACE FUNCTION enqueue_scheduled_action(
     p_kind       TEXT,
     p_fire_at    TIMESTAMPTZ,
@@ -15,7 +13,7 @@ CREATE OR REPLACE FUNCTION enqueue_scheduled_action(
     p_dedup_key  TEXT DEFAULT NULL
 ) RETURNS UUID AS $$
 DECLARE
-    v_id UUID;
+    v_id UUID := gen_random_uuid();
 BEGIN
     IF p_kind IS NULL OR p_kind NOT IN ('send','snooze','remind','dsn','chat_send') THEN
         RAISE EXCEPTION 'Unknown action_kind %', p_kind
@@ -34,17 +32,11 @@ BEGIN
         p_payload := p_payload - 'title' - 'body';
     END IF;
 
-    INSERT INTO scheduled_actions (action_kind, fire_at, payload, mailbox_id, dedup_key)
-    VALUES (p_kind, p_fire_at, COALESCE(p_payload, '{}'::JSONB), p_mailbox_id, p_dedup_key)
-    ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING
-    RETURNING id INTO v_id;
-
-    -- Default the send-style kinds' dedup_key to the action id (egress
-    -- idempotency / reclaim correlation). chat_send joins send here — see
-    -- the header note above.
-    IF p_kind IN ('send', 'chat_send') AND p_dedup_key IS NULL THEN
-        UPDATE scheduled_actions SET dedup_key = v_id::TEXT WHERE id = v_id AND mailbox_id IS NOT DISTINCT FROM p_mailbox_id;
-    END IF;
+    INSERT INTO public.scheduled_actions (id, action_kind, fire_at, payload, mailbox_id, dedup_key)
+    VALUES (v_id, p_kind, p_fire_at, COALESCE(p_payload, '{}'::JSONB), p_mailbox_id,
+            COALESCE(p_dedup_key, CASE WHEN p_kind IN ('send', 'chat_send') THEN v_id::TEXT END))
+    ON CONFLICT (dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING;
+    IF NOT FOUND THEN RETURN NULL; END IF;
 
     RETURN v_id;
 END;

@@ -244,6 +244,12 @@ BEGIN
         CONTINUE;
       END IF;
 
+      IF NOT public.calendar_valid_timezone(v_obj->>'timeZone') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
       v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
 
       IF v_has_replace_map
@@ -280,7 +286,7 @@ BEGIN
         COALESCE((v_obj->>'start')::TIMESTAMPTZ, now()),
         COALESCE((v_obj->>'end')::TIMESTAMPTZ, now() + interval '1 hour'),
         COALESCE((v_obj->>'isAllDay')::BOOL, FALSE),
-        COALESCE(v_obj->>'timeZone', 'UTC'),
+        COALESCE(NULLIF(v_obj->>'timeZone', ''), 'UTC'),
         COALESCE(v_obj->>'status', 'confirmed'),
         -- freeBusyStatus: 'free' → TRANSPARENT; anything else (incl. absent) → OPAQUE/busy.
         CASE WHEN v_obj->>'freeBusyStatus' = 'free' THEN 'TRANSPARENT' ELSE 'OPAQUE' END,
@@ -812,6 +818,12 @@ BEGIN
         END IF;
       END IF;
 
+      IF v_patch ? 'timeZone' AND NOT public.calendar_valid_timezone(v_patch->>'timeZone') THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
       SELECT ce.calendar_id INTO v_event_cal_id
       FROM calendar_events ce
       JOIN calendars c ON c.id = ce.calendar_id
@@ -828,7 +840,8 @@ BEGIN
             start_at = COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at),
             end_at = COALESCE((v_patch->>'end')::TIMESTAMPTZ, ce.end_at),
             all_day = COALESCE((v_patch->>'isAllDay')::BOOL, ce.all_day),
-            timezone = COALESCE(v_patch->>'timeZone', ce.timezone),
+            timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
+                            ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
             status = COALESCE(v_patch->>'status', ce.status),
             -- freeBusyStatus patch-present guard: only touch transp when the key is
             -- present (an unrelated update keeps the existing value). 'tentative' is
@@ -890,3 +903,6 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_calendar_event_set_update(bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_calendar_event_set_update(bigint,jsonb) TO setjoin_app, setjoin_worker;

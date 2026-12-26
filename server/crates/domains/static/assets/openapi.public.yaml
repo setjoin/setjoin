@@ -2697,12 +2697,112 @@ paths:
                 - generated
     /api/calendar/free-busy:
         post:
+            description: Supply 1 to 100 calendar IDs across user_ids and room_ids and a window of at most 366 days. Results follow input order with users first. Unknown availability gives no evidence of free time.
+            requestBody:
+                content:
+                    application/json:
+                        schema:
+                            properties:
+                                end:
+                                    format: date-time
+                                    type: string
+                                room_ids:
+                                    items:
+                                        format: int64
+                                        type: integer
+                                    maxItems: 100
+                                    type: array
+                                start:
+                                    format: date-time
+                                    type: string
+                                user_ids:
+                                    items:
+                                        format: int64
+                                        type: integer
+                                    maxItems: 100
+                                    type: array
+                            required:
+                                - start
+                                - end
+                            type: object
+                required: true
             responses:
-                "201":
-                    description: Created
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                properties:
+                                    results:
+                                        items:
+                                            oneOf:
+                                                -
+                                                    properties:
+                                                        email:
+                                                            type: string
+                                                        entity_id:
+                                                            type: string
+                                                        intervals:
+                                                            items:
+                                                                properties:
+                                                                    end:
+                                                                        format: date-time
+                                                                        type: string
+                                                                    start:
+                                                                        format: date-time
+                                                                        type: string
+                                                                    status:
+                                                                        enum:
+                                                                            - busy
+                                                                            - tentative
+                                                                        type: string
+                                                                required:
+                                                                    - start
+                                                                    - end
+                                                                    - status
+                                                                type: object
+                                                            type: array
+                                                        state:
+                                                            const: known
+                                                            type: string
+                                                        type:
+                                                            enum:
+                                                                - user
+                                                                - room
+                                                                - equipment
+                                                            type: string
+                                                    required:
+                                                        - state
+                                                        - entity_id
+                                                        - email
+                                                        - type
+                                                        - intervals
+                                                    type: object
+                                                -
+                                                    additionalProperties: false
+                                                    properties:
+                                                        intervals:
+                                                            type: "null"
+                                                        state:
+                                                            const: unknown
+                                                            type: string
+                                                    required:
+                                                        - state
+                                                        - intervals
+                                                    type: object
+                                        type: array
+                                required:
+                                    - results
+                                type: object
+                    description: Ordered availability results
+                "400":
+                    description: Invalid batch or time range
                 "401":
                     description: Not authenticated
-            summary: Create calendar free busy
+                "403":
+                    description: Calendar access denied
+                "404":
+                    description: Calendar unavailable
+            summary: Query calendar availability
             tags:
                 - generated
     /api/calendar/subscriptions:

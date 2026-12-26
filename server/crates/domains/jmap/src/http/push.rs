@@ -164,7 +164,25 @@ impl WebSocketRoute {
         self
     }
 
-    pub(super) fn resolve_sync_hub(&self) -> Option<Arc<super::sync_hub::SyncWakeupHub>> {
+    /// Resolve on the runtime thread, sharing both the explicit listener and
+    /// lazy direct-DSN slot with WS/SSE. Never create a second Notes hub.
+    pub fn notes_sync_resolver(&self) -> super::sync_hub::NotesSyncResolver {
+        let explicit = self.sync_hub.clone();
+        let disabled = self.disable_sync_hub;
+        let slot = self.lazy_sync_hub.clone();
+        let dsn = self.direct_dsn.clone();
+        let commands = self.commands.clone();
+        Arc::new(move || {
+            if disabled {
+                return None;
+            }
+            explicit
+                .clone()
+                .or_else(|| resolve_lazy_sync_hub(&slot, &dsn, &commands))
+        })
+    }
+
+    pub fn resolve_sync_hub(&self) -> Option<Arc<super::sync_hub::SyncWakeupHub>> {
         if self.disable_sync_hub {
             return None;
         }
@@ -605,6 +623,17 @@ impl WebSocketRoute {
                         Some((g, c, w, e)) => (Some(g), Some(c), Some(w), Some(e)),
                         None => (None, None, None, None),
                     };
+                if let Some(guard) = &hub_guard {
+                    if !guard.initialize_notes().await {
+                        let _ = socket
+                            .close(Some(CloseFrame {
+                                code: CloseCode::Restart,
+                                reason: "revocation snapshot unavailable".into(),
+                            }))
+                            .await;
+                        return;
+                    }
+                }
                 let (attach_reply_tx, mut attach_reply_rx) =
                     tokio::sync::mpsc::channel::<String>(16);
                 let attach_sem = Arc::new(tokio::sync::Semaphore::new(4));

@@ -53,7 +53,7 @@ pub const COMPLETE_PROMOTE_RECOVER: SqlContract = SqlContract {
 pub const ATTACHMENT_METADATA: SqlContract = SqlContract {
     id: "blobs.attachment_metadata",
     domain: "blobs",
-    sql: "SELECT b.size_bytes,COALESCE(b.content_type,'application/octet-stream') FROM blobs b WHERE b.sha256=$1 AND b.size_bytes BETWEEN 0 AND 8589934592 AND EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE ma.blob_sha256=b.sha256 AND (mb.user_id=$2 OR mb.id=$3))",
+    sql: "SELECT b.size_bytes,COALESCE(b.content_type,'application/octet-stream') FROM blobs b WHERE b.sha256=$1 AND b.size_bytes BETWEEN 0 AND 8589934592 AND public.mail_attachment_readable(b.sha256,$2,$3)",
     params: &[Type::TEXT, Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("size_bytes", Type::INT8),

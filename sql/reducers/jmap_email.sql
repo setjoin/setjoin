@@ -1464,6 +1464,7 @@ DECLARE
   v_vote_response TEXT;
   v_reply_to_arr JSONB;
   v_parent       RECORD;
+  v_actor bigint := NULLIF(current_setting('app.current_user_id',true),'')::bigint;
 BEGIN
   SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   v_new_state := v_old_state;
@@ -1472,6 +1473,12 @@ BEGIN
   LOOP
     BEGIN
       -- Parse envelope
+      v_from_addr := NULL;
+      v_from_name := NULL;
+      v_reply_to := NULL;
+      v_text_body := NULL;
+      v_html_body := NULL;
+      v_to_addrs := '[]';
       v_from := COALESCE(v_obj->'from', '[]'::JSONB);
       v_to := COALESCE(v_obj->'to', '[]'::JSONB);
       v_subject := v_obj->>'subject';
@@ -1501,6 +1508,9 @@ BEGIN
       END IF;
 
       -- Build from
+      IF jsonb_array_length(v_from)>1 THEN
+        RAISE EXCEPTION 'Only one originator is allowed' USING ERRCODE='BZ301';
+      END IF;
       IF jsonb_array_length(v_from) > 0 THEN
         v_from_addr := v_from->0->>'email';
         v_from_name := v_from->0->>'name';
@@ -1597,7 +1607,7 @@ BEGIN
 
       -- Read receipt header
       IF v_read_rr THEN
-        v_raw_msg := v_raw_msg || 'Disposition-Notification-To: ' || v_from_addr || E'\r\n';
+        v_raw_msg := v_raw_msg || 'Disposition-Notification-To: ' || email_header_value(v_from_addr) || E'\r\n';
       END IF;
 
       -- Voting buttons header
@@ -1651,6 +1661,33 @@ BEGIN
       -- refused here with a clear SetError instead of the opaque FK failure
       -- at the message_attachments INSERT.
       v_attachments  := COALESCE(v_obj->'attachments', '[]'::JSONB);
+      -- Mailbox lock serializes this final check against grant mutations.
+      IF NOT public.rls_caller_is_privileged() AND NOT EXISTS (
+        SELECT 1 FROM public.mailboxes mb JOIN public.users actor ON actor.id=v_actor AND actor.enabled
+        WHERE mb.id=p_mailbox_id AND mb.enabled AND public.mailbox_lifecycle_access_allowed(mb.id)
+          AND (mb.user_id=v_actor OR EXISTS (
+            SELECT 1 FROM public.mailbox_delegates d WHERE d.mailbox_id=mb.id
+              AND d.user_id=v_actor AND d.permission='full_access'))
+      ) THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,jsonb_build_object('type','forbidden'));
+        CONTINUE;
+      END IF;
+      IF NOT public.rls_caller_is_privileged()
+         AND EXISTS (SELECT 1 FROM public.mailboxes WHERE id=p_mailbox_id AND user_id IS DISTINCT FROM v_actor)
+         AND EXISTS (
+           SELECT 1 FROM jsonb_array_elements(v_attachments) part
+           WHERE NOT public.blob_uploaded_by(v_actor,part->>'blobId')
+             AND NOT EXISTS (
+               SELECT 1 FROM public.messages src JOIN public.message_attachments a
+                 ON (a.message_id,a.received_at)=(src.id,src.received_at)
+               WHERE src.mailbox_id=p_mailbox_id AND NOT src.is_deleted
+                 AND a.blob_sha256=part->>'blobId' AND src.id=(part->>'sourceMessageId')::bigint
+                 AND src.received_at=(part->>'sourceReceivedAt')::timestamptz
+             )
+         ) THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_creation_id,jsonb_build_object('type','forbidden'));
+        CONTINUE;
+      END IF;
       v_attach_bytes := COALESCE(
         (SELECT SUM(b.size_bytes) FROM jsonb_array_elements(v_attachments) a
            JOIN blobs b ON b.sha256 = a->>'blobId'), 0);
@@ -1720,9 +1757,7 @@ BEGIN
         FALSE, v_now
       ) RETURNING id INTO v_msg_id;
 
-      -- Persist attachment metadata (one row per blobId). The AFTER INSERT trigger
-      -- (V075) bumps blobs.ref_count; the Go submission assembler reads these rows to
-      -- stream the bytes from S3 into the wire MIME. blobId IS the sha256 (no translate).
+      -- Rust assembles wire MIME from these composite-keyed live blob references.
       FOR v_att IN SELECT * FROM jsonb_array_elements(v_attachments)
       LOOP
         INSERT INTO message_attachments
@@ -1793,3 +1828,7 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+-- V017 execution boundary (also enforced after role provisioning).
+REVOKE ALL ON FUNCTION public.jmap_email_set_create(bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_email_set_create(bigint,jsonb) TO setjoin_app, setjoin_worker;

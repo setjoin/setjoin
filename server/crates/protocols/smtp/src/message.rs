@@ -65,6 +65,59 @@ pub(crate) fn body(message: &[u8]) -> (String, String) {
 /// SP/HTAB continuation lines) while preserving exact line endings and leaving
 /// the body (everything from the first blank line onward) untouched byte-for-byte.
 pub fn strip_bcc_headers(raw: &[u8]) -> Vec<u8> {
+    strip_submission_fields(raw, false)
+}
+
+pub(crate) fn submission_sender(raw: &[u8]) -> Option<Option<String>> {
+    let mut from = false;
+    let mut sender = false;
+    for line in raw.split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() {
+            break;
+        }
+        if line.contains(&b'\r') {
+            return None;
+        }
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            continue;
+        }
+        let field = &line[..line.iter().position(|b| *b == b':')?];
+        if field.eq_ignore_ascii_case(b"from") {
+            if from {
+                return None;
+            }
+            from = true;
+        } else if field.eq_ignore_ascii_case(b"sender") {
+            if sender {
+                return None;
+            }
+            sender = true;
+        } else if field != field.trim_ascii_end() {
+            return None;
+        }
+    }
+    if !from {
+        return None;
+    }
+    if !sender {
+        return Some(None);
+    }
+    let value = mime::checked_header(raw, "Sender").ok()?;
+    let addr = mime::parse_address(&value).ok()?;
+    Some(Some(text(addr.address)?))
+}
+
+pub(crate) fn delegated_wire(raw: &[u8], from: &str, sender: Option<&str>) -> Vec<u8> {
+    let mut out = format!("From: <{from}>\r\n").into_bytes();
+    if let Some(sender) = sender {
+        out.extend_from_slice(format!("Sender: <{sender}>\r\n").as_bytes());
+    }
+    out.extend_from_slice(&strip_submission_fields(raw, true));
+    out
+}
+
+fn strip_submission_fields(raw: &[u8], delegated: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
     let mut pos = 0;
     let mut skipping = false;
@@ -95,7 +148,19 @@ pub fn strip_bcc_headers(raw: &[u8]) -> Vec<u8> {
             skipping = match content.iter().position(|&b| b == b':') {
                 Some(colon) => {
                     let name = content[..colon].trim_ascii_end();
-                    name.eq_ignore_ascii_case(b"bcc") || name.eq_ignore_ascii_case(b"resent-bcc")
+                    name.eq_ignore_ascii_case(b"bcc")
+                        || name.eq_ignore_ascii_case(b"resent-bcc")
+                        || delegated
+                            && [
+                                "From",
+                                "Sender",
+                                "Resent-From",
+                                "Resent-Sender",
+                                "Return-Path",
+                                "Disposition-Notification-To",
+                            ]
+                            .iter()
+                            .any(|f| name.eq_ignore_ascii_case(f.as_bytes()))
                 }
                 None => false,
             };
@@ -345,6 +410,28 @@ mod tests {
         assert_eq!(
             attachments(cte_encoded.as_bytes()),
             vec![serde_json::json!({"filename": "raw.bin", "size_bytes": 4})]
+        );
+    }
+}
+
+#[cfg(test)]
+mod delegated_submission {
+    use super::{delegated_wire, submission_sender};
+    #[test]
+    fn replace_originator_and_preserve_binary_body() {
+        let raw=b"From: Personal Name <shared@example.test>\r\nSender: <actor@example.test>\r\nBcc: one@example.test,\r\n two@example.test\r\n\r\n\xffbody";
+        assert_eq!(
+            submission_sender(raw),
+            Some(Some("actor@example.test".into()))
+        );
+        assert_eq!(
+            delegated_wire(raw, "shared@example.test", None),
+            b"From: <shared@example.test>\r\n\r\n\xffbody"
+        );
+        assert_eq!(submission_sender(b"From: a@x\r\nFrom: b@x\r\n\r\n"), None);
+        assert_eq!(
+            submission_sender(b"From: a@x\r\nSender: b@x\r\nSender: b@x\r\n\r\n"),
+            None
         );
     }
 }

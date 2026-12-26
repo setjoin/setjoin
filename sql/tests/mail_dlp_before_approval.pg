@@ -317,7 +317,7 @@ SELECT id AS enc_req FROM approval_requests WHERE requester_user_id = 95601 AND 
 INSERT INTO public.dlp_policies(domain_id, name, enabled, priority, action, keywords, applies_to_all)
 VALUES (95600, 'dlp843-block-enc', TRUE, 1, 'block', ARRAY['ENCSECRET843'], TRUE);
 SELECT throws_ok(format('SELECT mail_external_approval_decide(%s, 95602, ''approve'', ''try enc'')', :enc_req),
-  'BZ005', NULL, 'encrypted held send rechecks preserved cleartext against updated block policy');
+  'BZ005', NULL, 'encrypted held send requires new review after policy change');
 
 -- Remove footer rule, then retry footer_req: succeeds once, repeated decision rejects with BZ108.
 DELETE FROM public.rules WHERE id = :footer_rule;

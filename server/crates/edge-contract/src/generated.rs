@@ -147,6 +147,12 @@ pub enum AccessReviewWriteDecision {
     Revoke,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddNoteAttachmentsRequest {
+    pub metadata: BTreeMap<String, serde_json::Value>,
+    pub files: Vec<serde_json::Value>,
+}
+
 /// Metadata-only org-wide agent audit entry within admin reach.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdminAgentAuditEntry {
@@ -2288,6 +2294,8 @@ pub struct ChannelResync {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CopyPageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<NoteShareConfirmation>,
     #[serde(rename = "targetSectionId")]
     pub target_section_id: String,
     #[serde(
@@ -2339,8 +2347,16 @@ pub struct CreateAgentGrantResponse {
     pub token: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CreateAttachedPageRequest {
+    pub metadata: BTreeMap<String, serde_json::Value>,
+    pub files: Vec<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateNotebookRequest {
+    #[serde(rename = "isShared", default, skip_serializing_if = "Option::is_none")]
+    pub is_shared: Option<bool>,
     pub title: String,
 }
 
@@ -4531,6 +4547,68 @@ pub struct MovePageRequest {
     pub expected_target_tree_version: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAccess {
+    pub role: NoteRole,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    pub permissions: NotePermissions,
+    #[serde(
+        rename = "memberScopeId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub member_scope_id: Option<String>,
+    #[serde(rename = "aclVersion")]
+    pub acl_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAttachment {
+    pub id: String,
+    pub filename: String,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    #[serde(
+        rename = "uploadedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub uploaded_by: Option<NoteAuthor>,
+    #[serde(rename = "canRemove")]
+    pub can_remove: bool,
+    pub generation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAttachmentList {
+    pub attachments: Vec<NoteAttachment>,
+    pub revision: i64,
+    pub etag: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAttribution {
+    #[serde(
+        rename = "createdBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub created_by: Option<NoteAuthor>,
+    #[serde(
+        rename = "updatedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub updated_by: Option<NoteAuthor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteAuthor {
+    #[serde(rename = "displayName")]
+    pub display_name: String,
+    #[serde(rename = "isMe")]
+    pub is_me: bool,
+}
+
 /// Authorized live-resolved zero-copy mail reference or tombstone. Both states carry the note-side reference id so tombstones remain detachable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteMailRef {
@@ -4565,9 +4643,49 @@ pub struct NoteMailRef {
     pub snippet: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteMember {
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    #[serde(
+        rename = "displayName",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub display_name: Option<String>,
+    pub role: String,
+    #[serde(rename = "canDownloadAttachments")]
+    pub can_download_attachments: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteMemberList {
+    pub members: Vec<NoteMember>,
+    #[serde(rename = "aclVersion")]
+    pub acl_version: String,
+    pub etag: String,
+}
+
 /// Reducer outcome payload for Notes mutations and conflict copies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteMutation {
+    #[serde(
+        rename = "aclVersion",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub acl_version: Option<String>,
+    #[serde(
+        rename = "memberScopeId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub member_scope_id: Option<String>,
+    #[serde(
+        rename = "attachmentIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub attachment_ids: Option<Vec<String>>,
     pub outcome: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -4664,9 +4782,20 @@ pub struct NoteMutation {
     pub updated_at: Option<String>,
 }
 
-/// One Notes notebook owned by the authenticated user.
+/// One standard notebook accessible to the authenticated user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteNotebook {
+    pub role: NoteRole,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    pub permissions: NotePermissions,
+    #[serde(
+        rename = "memberScopeId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub member_scope_id: Option<String>,
+    #[serde(rename = "aclVersion")]
+    pub acl_version: String,
     pub id: String,
     pub title: String,
     pub kind: String,
@@ -4683,6 +4812,27 @@ pub struct NoteNotebookList {
 /// Full page projection including canonical v1 content.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NotePage {
+    pub role: NoteRole,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    pub permissions: NotePermissions,
+    #[serde(
+        rename = "memberScopeId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub member_scope_id: Option<String>,
+    #[serde(rename = "aclVersion")]
+    pub acl_version: String,
+    #[serde(
+        rename = "createdBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub created_by: Option<NoteAuthor>,
+    #[serde(
+        rename = "updatedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub updated_by: Option<NoteAuthor>,
     pub id: String,
     #[serde(rename = "notebookId")]
     pub notebook_id: String,
@@ -4732,6 +4882,17 @@ pub struct NotePage {
 /// Search hit summary. Contains no mail source data.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotePageSummary {
+    pub role: NoteRole,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    pub permissions: NotePermissions,
+    #[serde(
+        rename = "memberScopeId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub member_scope_id: Option<String>,
+    #[serde(rename = "aclVersion")]
+    pub acl_version: String,
     #[serde(rename = "pageId")]
     pub page_id: String,
     #[serde(rename = "notebookId")]
@@ -4761,6 +4922,18 @@ pub struct NotePageSummary {
     pub conflict_of_page_id: Option<String>,
     #[serde(rename = "containerKind")]
     pub container_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotePermissions {
+    #[serde(rename = "canEdit")]
+    pub can_edit: bool,
+    #[serde(rename = "canManage")]
+    pub can_manage: bool,
+    #[serde(rename = "canDownloadAttachments")]
+    pub can_download_attachments: bool,
+    #[serde(rename = "canAddAttachments")]
+    pub can_add_attachments: bool,
 }
 
 /// Quick-note card projection with live-resolved mail references.
@@ -4802,6 +4975,16 @@ pub struct NoteQuickList {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteRole {
+    #[serde(rename = "owner")]
+    Owner,
+    #[serde(rename = "editor")]
+    Editor,
+    #[serde(rename = "viewer")]
+    Viewer,
+}
+
 /// Authorized same-source search result page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteSearchResult {
@@ -4814,11 +4997,48 @@ pub struct NoteSearchResult {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteShareConfirmation {
+    pub confirmed: bool,
+    #[serde(rename = "sourceRevision")]
+    pub source_revision: i64,
+    #[serde(rename = "expectedAclVersion")]
+    pub expected_acl_version: String,
+    #[serde(rename = "attachmentIds")]
+    pub attachment_ids: Vec<String>,
+}
+
 /// Notebook/section/page tree projection. Sections carry pages in server order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoteTree {
     pub notebook: BTreeMap<String, serde_json::Value>,
-    pub sections: Vec<BTreeMap<String, serde_json::Value>>,
+    pub sections: Vec<NoteTreeSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteTreePage {
+    #[serde(
+        rename = "createdBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub created_by: Option<NoteAuthor>,
+    #[serde(
+        rename = "updatedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub updated_by: Option<NoteAuthor>,
+    pub id: String,
+    pub title: String,
+    pub revision: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteTreeSection {
+    pub id: String,
+    pub title: String,
+    #[serde(rename = "treeVersion")]
+    pub tree_version: i64,
+    pub pages: Vec<NoteTreePage>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5694,6 +5914,17 @@ pub struct SetMyDefaultRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetNoteMemberRequest {
+    #[serde(rename = "userId")]
+    pub user_id: String,
+    pub role: String,
+    #[serde(rename = "canDownloadAttachments")]
+    pub can_download_attachments: bool,
+    #[serde(rename = "expectedAclVersion")]
+    pub expected_acl_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SharingAudience {
     #[serde(rename = "everyone")]
     Everyone,
@@ -6327,6 +6558,9 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/notes/notebooks"),
     ("DELETE", "/api/notes/notebooks/{id}"),
     ("PATCH", "/api/notes/notebooks/{id}"),
+    ("GET", "/api/notes/notebooks/{id}/members"),
+    ("POST", "/api/notes/notebooks/{id}/members"),
+    ("DELETE", "/api/notes/notebooks/{id}/members/{userId}"),
     ("POST", "/api/notes/notebooks/{id}/sections"),
     ("GET", "/api/notes/notebooks/{id}/tree"),
     ("GET", "/api/notes/quick"),
@@ -6336,9 +6570,14 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/notes/sections/{id}"),
     ("PATCH", "/api/notes/sections/{id}"),
     ("POST", "/api/notes/sections/{id}/pages"),
+    ("POST", "/api/notes/sections/{id}/pages-with-attachments"),
     ("GET", "/api/notes/{pageId}"),
     ("DELETE", "/api/notes/{pageId}"),
     ("PATCH", "/api/notes/{pageId}"),
+    ("GET", "/api/notes/{pageId}/attachments"),
+    ("POST", "/api/notes/{pageId}/attachments"),
+    ("DELETE", "/api/notes/{pageId}/attachments/{attachmentId}"),
+    ("GET", "/api/notes/{pageId}/attachments/{attachmentId}/content/{generation}"),
     ("POST", "/api/notes/{pageId}/copy"),
     ("POST", "/api/notes/{pageId}/mail-refs"),
     ("DELETE", "/api/notes/{pageId}/mail-refs/{refId}"),

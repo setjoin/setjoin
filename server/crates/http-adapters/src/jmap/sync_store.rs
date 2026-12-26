@@ -99,8 +99,22 @@ impl SyncStore for GatewaySyncStore {
                             COALESCE((SELECT MAX(cursor) FROM public.drive_access_invalidations), 0)::bigint",
                     &[],
                 ).await,
+                SyncRead::NotesSnapshot(actor) => worker()?.run_read_only_pipelined(None, None,
+                    "SELECT public.notes_sync_snapshot($1)::text",
+                    &[(&actor.get(), Type::INT8)],
+                ).await,
+                SyncRead::NotesJournal { actor, after, through, floor, missing } => worker()?.run_read_only_pipelined(None, None,
+                    "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason, notes_acl_version \
+                       FROM public.scope_revocations \
+                      WHERE user_id = $1 AND scope_kind = 'notes' \
+                        AND id > $2 AND id <= $3 \
+                        AND (id > $4 OR scope_id = ANY($5::bigint[])) \
+                      ORDER BY id ASC LIMIT 256",
+                    &[(&actor.get(), Type::INT8), (&after, Type::INT8), (&through, Type::INT8),
+                      (&floor, Type::INT8), (&missing, Type::INT8_ARRAY)],
+                ).await,
                 SyncRead::Revocation(rev_id) => worker()?.run_read_only_pipelined(None, None,
-                    "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason \
+                    "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason, notes_acl_version \
                    FROM public.scope_revocations \
                   WHERE id = $1",
                     &[(&rev_id, Type::INT8)],
@@ -112,7 +126,7 @@ impl SyncStore for GatewaySyncStore {
                     &[(&cursor, Type::INT8)],
                 ).await,
                 SyncRead::RevocationsAfter(cursor) => worker()?.run_read_only_pipelined(None, None,
-                    "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason \
+                    "SELECT id, user_id, scope_kind, scope_id, subtree_anchor_id, reason, notes_acl_version \
                        FROM public.scope_revocations \
                       WHERE id > $1 \
                       ORDER BY id ASC \
