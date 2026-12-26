@@ -11,6 +11,7 @@ mod conn;
 pub mod connection_budget;
 pub mod exchange_extensions;
 pub mod exchange_idle_bridge;
+pub mod expunge_batch_guard;
 pub mod expunge_vanished_plan;
 mod folders;
 mod hooks;
