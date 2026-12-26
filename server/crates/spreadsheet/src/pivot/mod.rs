@@ -369,9 +369,8 @@ impl Workbook {
         }
     }
 
-    // Volatile recalculation can change sources without any edit. Refreshing
-    // one report also recalculates the workbook, so leave unrelated reports
-    // current when their inputs did not change.
+    // Volatile recalculation can change inputs or spill into a report without
+    // an edit. Use the pending spill state before it replaces the old one.
     pub(crate) fn invalidate_recalculated_pivots(
         &mut self,
         assignments: &[((usize, CellAddr), CellValue)],
@@ -380,6 +379,16 @@ impl Workbook {
         for index in 0..self.meta.pivots.len() {
             let pivot = &self.meta.pivots[index];
             if pivot.stale {
+                continue;
+            }
+            let display_blocked = self
+                .sheet_index(&pivot.definition.sheet)
+                .zip(pivot.current())
+                .is_none_or(|(sheet, snapshot)| {
+                    display::overlaps_spill(spill, sheet, pivot.definition.anchor, snapshot.end)
+                });
+            if display_blocked {
+                self.meta.pivots[index].stale = true;
                 continue;
             }
             let source = match &pivot.definition.source {

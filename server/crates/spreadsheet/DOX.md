@@ -857,7 +857,11 @@ The three random functions are volatile even inside a nested or scoped
 defined name or a syntactically present conditional branch. Each incremental
 run selects them and their dependents without an edit. C02 memoizes a name
 within a formula. `SEQUENCE` itself is nonvolatile. Changed pivot inputs,
-including spill followers, invalidate the affected C06 reports.
+including spill followers, invalidate the affected C06 reports. A volatile
+recalculation also marks a report stale if its sheet is missing or a live
+spill intersects any part of its display rectangle. Saving independently
+checks that rectangle for spills before writing the report. Once the spill
+clears, refresh the report before saving.
 
 Run `cargo test -p setjoin-spreadsheet --test x05_random_seq` from `server/`.
 Tests check exact integer results, shapes, errors, seeded replay and

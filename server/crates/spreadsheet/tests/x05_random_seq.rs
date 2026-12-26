@@ -1,7 +1,10 @@
 //! X05 clean workbooks, spill waves and untrusted XLSX results.
 mod support;
 
-use setjoin_spreadsheet::{CellValue, Error, Result, SpillBlockerKind, Workbook};
+use setjoin_spreadsheet::{
+    pivot::{PivotDefinition, PivotSource},
+    CellValue, Error, Result, SpillBlockerKind, TotalsRowFunction, Workbook,
+};
 use support::{a1, replace_part_text, xlsx_entries};
 
 fn number(book: &Workbook, addr: &str) -> f64 {
@@ -322,11 +325,6 @@ fn boundary_diagnostics_and_atomic_resource_limits() -> Result<()> {
 
 #[test]
 fn volatile_spill_changes_invalidate_only_affected_pivot_sources() -> Result<()> {
-    use setjoin_spreadsheet::{
-        pivot::{PivotDefinition, PivotSource},
-        TotalsRowFunction,
-    };
-
     let mut book = formulas(&[("A2", "RANDARRAY(1,2)"), ("C2", "SEQUENCE(1)")])?;
     book.set_random_seed(5);
     book.add_sheet("Report")?;
@@ -350,6 +348,56 @@ fn volatile_spill_changes_invalidate_only_affected_pivot_sources() -> Result<()>
     assert!(book.pivot("Live").expect("volatile source").stale());
     assert!(!book.pivot("Fixed").expect("fixed source").stale());
     assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+    Ok(())
+}
+
+#[test]
+fn volatile_spill_growing_into_pivot_display_blocks_save_until_refresh() -> Result<()> {
+    let mut book = Workbook::with_sheet_name("Data")?;
+    book.set_cell_value(0, a1("A1"), CellValue::Text("Amount".into()))?;
+    book.set_cell_value(0, a1("A2"), CellValue::Number(42.0))?;
+    let report = book.add_sheet("Report")?;
+    book.set_formula(report, a1("A1"), "RANDARRAY(RANDBETWEEN(1,5),1)")?;
+    book.set_random_seed(0); // Report!A1 spills to A2, then A5, then A2.
+    let source = PivotSource::Range {
+        sheet: "Data".into(),
+        start: a1("A1"),
+        end: a1("A2"),
+    };
+    let mut definition = PivotDefinition::new("Summary", source, "Report", a1("A4"));
+    definition
+        .values
+        .push(("Amount".into(), TotalsRowFunction::Sum));
+    book.add_pivot(definition)?;
+    book.refresh_pivot("Summary")?;
+    let pivot = book.pivot("Summary").expect("summary");
+    assert!(!pivot.stale());
+    assert_eq!(pivot.current().expect("current display").end, a1("B5"));
+    assert_eq!(
+        book.spill_range(report, a1("A1")).expect("short spill").end,
+        a1("A2")
+    );
+    book.to_bytes()?;
+
+    book.recalculate_incremental()?;
+    assert_eq!(
+        book.spill_range(report, a1("A1")).expect("grown spill").end,
+        a1("A5")
+    );
+    assert!(book.pivot("Summary").expect("summary").stale());
+    assert!(matches!(book.to_bytes(), Err(Error::Conflict(_))));
+
+    book.refresh_pivot("Summary")?;
+    let saved = Workbook::from_bytes(&book.to_bytes()?)?;
+    let display = saved
+        .pivot("Summary")
+        .expect("saved summary")
+        .imported_display();
+    assert_eq!(
+        display.get(&a1("A5")),
+        Some(&CellValue::Text("Grand Total".into()))
+    );
+    assert_eq!(display.get(&a1("B5")), Some(&CellValue::Number(42.0)));
     Ok(())
 }
 
