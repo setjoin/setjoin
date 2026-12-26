@@ -92,13 +92,36 @@ function validId(value: string): boolean {
 	return typeof value === 'string' && /^[A-Za-z0-9._!-]+$/.test(value);
 }
 
-function validName(value: string): boolean {
-	return value.trim() !== '' && value !== '.' && value !== '..' &&
+function validName(value: unknown): boolean {
+	return typeof value === 'string' && value.trim() !== '' && value !== '.' && value !== '..' &&
 		!/[\\/\p{Cc}\p{Cf}]/u.test(value);
 }
 
 function validBytes(value: number): boolean {
 	return Number.isSafeInteger(value) && value >= 0;
+}
+
+// Preserve the readonly element type when checking the runtime container.
+const isArray: (value: unknown) => value is readonly unknown[] = Array.isArray;
+
+function validEntries<T extends object>(entries: readonly T[], valid: (entry: T) => boolean): boolean {
+	if (!isArray(entries)) return false;
+	// Visit sparse slots too. Missing evidence must not pass as an empty list.
+	for (const entry of entries) {
+		if (entry === null || typeof entry !== 'object' || !valid(entry)) return false;
+	}
+	return true;
+}
+
+function validPermission(p: EffectivePermission): boolean {
+	return validId(p.principalId) && (p.source === 'direct' || p.source === 'inherited') &&
+		typeof p.external === 'boolean' && ['read', 'edit', 'owner'].includes(p.role) &&
+		typeof p.canDownload === 'boolean';
+}
+
+function validLink(link: SharingLink): boolean {
+	return validId(link.linkId) && ['internal', 'external', 'anonymous', 'unknown'].includes(link.audience) &&
+		(link.role === 'read' || link.role === 'edit') && typeof link.canDownload === 'boolean';
 }
 
 // Project only the synthetic fields. Fixed field order also makes replay comparison
@@ -107,12 +130,18 @@ function snapshot(item: OneDriveItem): OneDriveItem | null {
 	const { libraryId, objectId, parentId, name, previousName, kind, deleted, desktop,
 		protection, retention, versions, permissions, links } = item;
 	if (!validName(name) || (previousName !== null && !validName(previousName)) ||
+		!['file', 'folder', 'unsupported'].includes(kind) || typeof deleted !== 'boolean' ||
+		!['downloaded', 'not-downloaded', 'download-prohibited', 'not-applicable'].includes(desktop) ||
+		!['clear', 'protected', 'unknown'].includes(protection) ||
+		!['clear', 'conflict', 'unknown'].includes(retention)) return null;
+
+	if (!validEntries(versions, v => validId(v.versionId) && validBytes(v.bytes) &&
+			(v.digest === null || validId(v.digest))) ||
 		(kind === 'folder' && versions.length !== 0) ||
-		new Set(versions.map(v => v.versionId)).size !== versions.length ||
-		versions.some(v => !validId(v.versionId) || !validBytes(v.bytes) ||
-			(v.digest !== null && !validId(v.digest))) ||
-		permissions?.some(p => !validId(p.principalId)) ||
-		links?.some(link => !validId(link.linkId))) return null;
+		new Set(versions.map(v => v.versionId)).size !== versions.length) return null;
+	if (permissions !== null && !validEntries(permissions, validPermission)) return null;
+	if (links !== null && (!validEntries(links, validLink) ||
+		new Set(links.map(link => link.linkId)).size !== links.length)) return null;
 
 	return Object.freeze({
 		libraryId, objectId, parentId, name, previousName, kind, deleted, desktop,
@@ -155,14 +184,16 @@ function blockersFor(item: OneDriveItem, maxVersions: number): readonly Blocker[
 		issues.push('missing-content');
 	}
 	if (item.versions.length > maxVersions) issues.push('version-limit');
-	if (item.protection === 'unknown') issues.push('unknown-protection');
-	if (item.protection === 'protected') issues.push('protected');
-	if (item.retention === 'conflict') issues.push('retention-conflict');
-	if (item.retention === 'unknown') issues.push('unknown-retention');
+	if (item.protection !== 'clear') {
+		issues.push(item.protection === 'protected' ? 'protected' : 'unknown-protection');
+	}
+	if (item.retention !== 'clear') {
+		issues.push(item.retention === 'conflict' ? 'retention-conflict' : 'unknown-retention');
+	}
 	if (item.permissions === null || item.links === null ||
 		item.links.some(link => link.audience === 'unknown')) issues.push('unknown-access');
 	if (item.permissions?.some(p => p.external)) issues.push('external-principal');
-	if (item.links?.some(link => link.audience === 'external' || link.audience === 'anonymous')) {
+	if (item.links?.some(link => link.audience !== 'internal' && link.audience !== 'unknown')) {
 		issues.push('external-link');
 	}
 	return Object.freeze(issues);
