@@ -1,6 +1,7 @@
-//! Token-authenticated Office reducer boundary. No family dependencies.
+//! Token-authenticated Office reducer boundary and PPTX version handoff.
 #![forbid(unsafe_code)]
 
+pub mod pptx_handoff;
 pub mod sql;
 pub use sql::SQL_CONTRACTS;
 

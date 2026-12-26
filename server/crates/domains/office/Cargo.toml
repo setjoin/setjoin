@@ -13,6 +13,12 @@ setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 setjoin-authz = { path = "../../authz" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+setjoin-presentation-format = { path = "../../presentation-format" }
+zip = { version = "=9.2.2", default-features = false, features = ["deflate-flate2"] }
+
+[dev-dependencies]
+setjoin-conformance = { path = "../../../tests/conformance" }
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }
 
 [lints]
 workspace = true

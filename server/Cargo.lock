@@ -6311,11 +6311,15 @@ version = "0.0.0"
 dependencies = [
  "serde_json",
  "setjoin-authz",
+ "setjoin-conformance",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-pg",
+ "setjoin-presentation-format",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
+ "tokio",
+ "zip",
 ]
 
 [[package]]
