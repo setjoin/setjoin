@@ -1,6 +1,7 @@
 //! Personal and admin rule operations (F09).
 #![forbid(unsafe_code)]
 pub mod authority;
+pub mod disclaimer_idempotence;
 pub mod dlp_pattern_gate;
 pub mod exchange_rule_migrator;
 pub mod exchange_transport_rules;
