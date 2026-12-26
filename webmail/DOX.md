@@ -2060,6 +2060,21 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### OneDrive library preflight (H02, #1045)
+
+The [pure Stage 0 model](src/lib/migration/onedrivePreflightRisk.ts) and
+[synthetic tests](src/lib/migration/onedrivePreflightRisk.test.ts) stay **default OFF**.
+One approved library snapshot must match its exact object list across retries.
+Gaps, conflicting pages and scope violations yield no totals. Current and historical
+bytes include cloud files missing locally or barred from download. Deleted items
+remain visible and excluded from target capacity. The model preserves supplied
+effective grants and flags unknown protection, external links and retention
+conflicts separately. It grants no access and writes nothing.
+
+Live server inventory and permission resolution, review UI, device sync and an
+isolated OneDrive comparison remain pending separate approval. Mail migration
+approval does not cover this work.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
