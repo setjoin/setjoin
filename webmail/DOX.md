@@ -2973,6 +2973,24 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP payment form comparison (T14, US014)
+
+[`erpCardT14.ts`](src/lib/erp/erpCardT14.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model. It stays default OFF with `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. The
+[synthetic tests](src/lib/erp/erpCardT14.test.ts) model one draft journal
+selection on the original `account.payment` form. The original sample key
+must belong to the fixed 24-sample set. A current T12 receipt must bind the
+sample owner, company, clerk role, entry, view, controls, values and revision.
+Paused or redirected decisions retain their destination and remain blocked.
+
+Independent original and replacement screen records must show the same
+selection and warning, an acknowledged save with exact draft readback,
+and unchanged state after cancellation and viewer denial. Missing capabilities
+or conflicting receipts block the comparison. Payment and formal reconciliation
+(T45) are excluded. No live server, UI, database, Odoo or migration runs occur.
+Execution remains on hold pending explicit owner approval and joint verification.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
