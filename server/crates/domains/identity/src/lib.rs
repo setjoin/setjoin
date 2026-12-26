@@ -37,6 +37,7 @@ pub mod drive_token;
 pub mod session;
 
 pub mod password;
+pub mod password_reset_token_guard;
 
 pub mod push;
 pub mod totp;

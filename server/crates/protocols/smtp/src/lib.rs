@@ -21,6 +21,7 @@ pub mod dsn_relay_cap_guard;
 pub mod ehlo_verb_allowlist_guard;
 mod envelope;
 pub mod envelope_sender_size_guard;
+pub mod envelope_sender_spf_guard;
 pub mod etrn_queue_acl_guard;
 pub mod exchange_transport_policy;
 mod framing;

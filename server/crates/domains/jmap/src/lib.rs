@@ -15,6 +15,7 @@ pub mod http_blob;
 pub mod identity;
 pub mod mailbox;
 pub mod mailbox_set;
+pub mod mailbox_set_acl_guard;
 pub mod messages;
 pub mod ports;
 pub mod push_state;

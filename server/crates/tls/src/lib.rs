@@ -5,6 +5,7 @@
 //! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
 mod certificates;
 pub mod cipher_suite_floor_guard;
+pub mod hsts_pin_header_guard;
 pub mod mtls_client_san_guard;
 mod policy;
 mod reloading_pem;
