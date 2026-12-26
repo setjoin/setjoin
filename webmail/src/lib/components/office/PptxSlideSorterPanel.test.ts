@@ -3,6 +3,7 @@ import { tick, type ComponentProps } from 'svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$lib/i18n';
 import PptxSlideSorterPanel, { type SorterSlide } from './PptxSlideSorterPanel.svelte';
+import panelSource from './PptxSlideSorterPanel.svelte?raw';
 
 type Props = ComponentProps<typeof PptxSlideSorterPanel>;
 const intro = { id: 'intro', title: 'Welcome', section: 'Opening' };
@@ -56,6 +57,31 @@ describe('PptxSlideSorterPanel', () => {
 		const list = screen.getByRole('list', { name: 'No section' });
 		expect(within(list).getByText('Untitled slide')).toBeVisible();
 		expect(within(list).getByText('<b>Text</b>')).toBeVisible();
+	});
+
+	it('isolates authored text and strips bidi controls before naming slide actions', () => {
+		const { container } = setup({ slides: [
+			{ ...intro, section: '\u2067افتتاح\u2069', title: '\u202Eשלום\u202C' },
+			{ ...end, section: '\u200F', title: '\u061C' }
+		] });
+		expect(container.querySelector('h3 bdi[dir="auto"]')).toHaveTextContent('افتتاح');
+		expect(container.querySelector('strong bdi[dir="auto"]')).toHaveTextContent('שלום');
+		expect(screen.getByRole('list', { name: 'No section' })).toBeVisible();
+		expect(groups()).toEqual(['Slide 1, שלום', 'Slide 2, Untitled slide']);
+		expect(button('Hide, Slide 1, שלום')).toBeEnabled();
+		expect(container.innerHTML).not.toMatch(/\p{Bidi_Control}/u);
+	});
+
+	it('lets both read-only and hidden badges wrap at zoom', () => {
+		setup({ slides: [draft], readOnly: true });
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(panelSource.split('<style>')[1].split('</style>')[0]);
+		const badge = Array.from(sheet.cssRules).find((rule): rule is CSSStyleRule =>
+			rule instanceof CSSStyleRule && rule.selectorText === 'section :global(.badge)');
+		for (const label of ['Read-only', 'Hidden']) expect(screen.getByText(label)).toHaveClass('badge');
+		expect(badge?.style.height).toBe('auto');
+		expect(badge?.style.whiteSpace).toBe('normal');
+		expect(badge?.style.overflowWrap).toBe('anywhere');
 	});
 
 	it('emits one intent per activation without changing order, visibility or slide count', async () => {
