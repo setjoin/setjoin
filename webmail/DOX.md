@@ -3182,6 +3182,25 @@ the event history, grants and receipts. T27 sharing and T52 employment remain
 unchanged. Live T04/T05 checks are pending. No server, UI, database, Odoo or
 migration execution occurs.
 
+#### ERP product units and company pricing (T37)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT37.ts)
+defaults OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [T37 scenarios](src/lib/erp/erpCardT37.test.ts) supply T04 field grants and
+T05 entry generations as fixtures. Each change returns a new catalog. Callers
+carry that catalog forward and supply fresh observations on every operation.
+
+Company product codes distinguish equal names. The fixtures use count units
+for goods and time units for services. Prices use inclusive calendar dates
+per currency. Conversion rounds once to the nearest minor unit, with ties
+rounded up. Only a product administrator with cost access can revise the
+master or read cost. New selections require the current revision and generation.
+Authorized history reads use the saved company, product, partner and receipt
+to recover the original conversion and price without exposing cost.
+
+T37 creates no T38 quotes or T40 inventory records. There is no live server,
+UI, database, Odoo or migration execution. T04 and T05 integration remains pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
