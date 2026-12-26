@@ -84,6 +84,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod a11y_deck_audit;
 pub mod animation;
 pub mod animation_timeline;
 mod archive;
