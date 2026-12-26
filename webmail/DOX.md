@@ -1263,6 +1263,22 @@ Capability-gated the same way as mail/calendar/contacts/tasks/drive (the `appFor
 
 ---
 
+### Team and channel membership (G05, #1166)
+
+[`teamChannelMembership.ts`](src/lib/collab/teamChannelMembership.ts) is a
+pure, default-OFF Stage 0 model. Its [synthetic scenarios](src/lib/collab/teamChannelMembership.test.ts)
+replay one team from creation. Standard channels follow the team roster.
+Public discovery exposes metadata only. Private channels have separate owners
+and admit only active team members with explicit grants. Owners must hand off
+each affected role before removal or reassignment. Reassignment keeps team
+membership and clears private grants. Rejoining starts a new history window.
+
+Attachments stay off. The model has no live wiring or authorization role.
+Server enforcement, UI integration, second-device revocation checks and an
+approved isolated Teams comparison remain unverified.
+
+---
+
 ### Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)
 
 Capability-gated the same way as mail/calendar/contacts/tasks/drive/chat (the `appForPath` route guard in `+layout.svelte`, `'meet'` in `AppId`/`APP_ORDER`/`APP_PATHS`/`RAIL_APPS`), behind `feature.meet` (DEFAULT OFF); recording controls additionally gate on `feature.meet_recording` (DEFAULT OFF, B2).
