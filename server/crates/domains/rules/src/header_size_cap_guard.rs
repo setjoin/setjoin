@@ -70,8 +70,8 @@ fn check_name(name: &str) -> Result<(), Error> {
         return Err(Error::InvalidName);
     }
 
-    // Protect trace, authentication, routing and message identity fields
-    // even if a rule has been granted a broad namespace.
+    // Keep the protections of HeaderPolicy and header_stamp_guard even
+    // when a rule has been granted a broad namespace.
     const FORBIDDEN: &[&str] = &[
         "Received",
         "Received-SPF",
@@ -94,6 +94,23 @@ fn check_name(name: &str) -> Result<(), Error> {
         "Date",
         "Message-ID",
         "MIME-Version",
+        "X-MS-Journal-Report",
+        "Auto-Submitted",
+        "X-Auto-Response-Suppress",
+        "X-Loop",
+        "Precedence",
+        "BIMI-Location",
+        "BIMI-Indicator",
+        "TLS-Required",
+        "X-Forefront-Antispam-Report",
+        "X-Microsoft-Antispam",
+        "X-AntiPhish",
+        "Errors-To",
+        "Return-Receipt-To",
+        "Disposition-Notification-To",
+        "Subject",
+        "In-Reply-To",
+        "References",
     ];
     const RESERVED_PREFIXES: &[&str] = &[
         "ARC-",
@@ -163,8 +180,26 @@ mod tests {
             "Delivered-To",
             "Resent-From",
             "X-Envelope-To",
+            "x-MS-eXchange-Trace",
             "X-Setjoin-Trace",
             "Bcc",
+            "x-ms-journal-report",
+            "AUTO-Submitted",
+            "x-auto-response-suppress",
+            "X-LOOP",
+            "precedence",
+            "bimi-location",
+            "bimi-indicator",
+            "tls-required",
+            "x-forefront-antispam-report",
+            "x-microsoft-antispam",
+            "x-antiphish",
+            "errors-to",
+            "return-receipt-to",
+            "disposition-notification-to",
+            "subject",
+            "in-reply-to",
+            "references",
         ] {
             for edit in writes(name, "ok").into_iter().chain([Remove { name }]) {
                 let mut budget = HeaderBudget::default();
@@ -172,7 +207,7 @@ mod tests {
                 assert_eq!(budget.added_bytes(), 0);
             }
         }
-        for name in ["Arcade", "X-From", "Received-By"] {
+        for name in ["Arcade", "X-From", "Received-By", "X-Loopback"] {
             assert_eq!(HeaderBudget::default().admit(&writes(name, "ok")), Ok(()));
         }
     }

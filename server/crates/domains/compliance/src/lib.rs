@@ -38,6 +38,7 @@ pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
 pub mod redaction_log_verifier;
 pub mod retention;
+pub mod retention_hold_override_guard;
 pub mod retention_label_cascade;
 pub mod retention_lock_plan;
 pub mod retention_mrm;

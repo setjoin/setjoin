@@ -8,6 +8,7 @@
 //! `Encoder`.
 #![forbid(unsafe_code)]
 pub mod archive_mailbox_policy;
+pub mod archive_move_quota_guard;
 pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;
 pub mod cutover_preflight;
