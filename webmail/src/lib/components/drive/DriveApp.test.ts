@@ -241,7 +241,7 @@ describe('DriveApp', () => {
 			await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
 			await fireEvent.click(screen.getByText('Roadmap.docx'));
 
-			const versionDialog = await screen.findByRole('dialog', { name: 'Version history' });
+			const versionDialog = await screen.findByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' });
 			expect(versionDialog).toBeTruthy();
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
 
@@ -251,10 +251,10 @@ describe('DriveApp', () => {
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
 			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
-			expect(screen.getByRole('dialog', { name: 'Version history' })).toBeTruthy();
+			expect(screen.getByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeTruthy();
 
 			await fireEvent.keyDown(document, { key: 'Escape' });
-			expect(screen.queryByRole('dialog', { name: 'Version history' })).toBeNull();
+			expect(screen.queryByRole('dialog', { name: 'Version history · Word document (DOCX) · Roadmap.docx' })).toBeNull();
 		} finally {
 			vi.unstubAllGlobals();
 		}

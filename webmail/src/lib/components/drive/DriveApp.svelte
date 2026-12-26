@@ -43,7 +43,7 @@
 	import { createDriveOnlineSyncAdapter } from '$lib/sync/webmail/adapters/driveOnline';
 	import { createDriveVaultSyncAdapter } from '$lib/sync/webmail/adapters/driveNative';
 	import { uploadOrchestrator, uploadErrorMessage } from '$lib/drive/uploadOrchestrator.svelte';
-	import { VersionSaveFlow } from '$lib/drive/versionSave.svelte';
+	import { VersionSaveFlow, type VersionStatus } from '$lib/drive/versionSave.svelte';
 
 	const POLL_MS = 30_000; // §4.2 floor: SSE nudge is P2's sync engine
 
@@ -296,15 +296,18 @@
 	// lock — see versionSave.svelte.ts for the state machine. DriveApp keeps
 	// the dialog markup and this glue: which space/file is selected, the tree
 	// reload, and the shared version/banner state.
+	let versionStatus = $state<VersionStatus>();
+	let fileTrigger: HTMLElement | null = null;
 	const versionSave = new VersionSaveFlow({
 		getSpaceId: () => selectedSpaceId,
 		getSelectedFile: () => selectedFile,
 		isGxpSpace: () => selectedSpace?.classification === 'gxp',
 		startNewUpload: (file, note) => void startUpload(file, note),
 		onVersionsUpdated: (v) => (versions = v),
-		reloadListing: () => loadListing(),
+		reloadListing: () => loadListing({ background: true }),
 		onWormPending: surfaceWormPending,
-		onError: (message) => (bannerError = message),
+		onStatus: (status) => (versionStatus = status),
+		onError: (message) => (versionStatus = { message, urgent: true }),
 	});
 
 	async function loadSpaces() {
@@ -409,6 +412,7 @@
 	}
 
 	async function loadListing(opts?: {
+		background?: boolean;
 		signal?: AbortSignal;
 		fence?: { isCommitAllowed(): boolean };
 	}) {
@@ -422,7 +426,7 @@
 			(spaceRevocationEpoch.get(targetSpaceId) ?? 0) !== revEpoch ||
 			Boolean(opts?.signal?.aborted) ||
 			(opts?.fence !== undefined && !opts.fence.isCommitAllowed());
-		listingLoading = true;
+		if (!opts?.background) listingLoading = true;
 		try {
 			const nextListing = await api.tree(targetSpaceId, { parent: currentFolderId, deleted: deletedView });
 			if (isStale()) return;
@@ -622,6 +626,7 @@
 		const targetNodeId = node.id;
 		const targetSpaceId = selectedSpaceId;
 		accessNode = null;
+		if (selectedFile?.id !== node.id) versionStatus = undefined;
 		selectedFile = node;
 		versions = [];
 		versionsError = '';
@@ -694,7 +699,7 @@
 			}
 			versionsError = t('drive.version.loadFailed', { name: targetFile.name });
 		}
-		if (selectedSpaceId === targetSpaceId) await loadListing();
+		if (selectedSpaceId === targetSpaceId) await loadListing({ background: true });
 	}
 
 	$effect(() => { void loadSpaces(); });
@@ -1345,7 +1350,10 @@
 								loading={listingLoading}
 								{deletedView}
 								onOpenFolder={openFolder}
-								onSelectFile={selectFile}
+								onSelectFile={(node, trigger) => {
+									fileTrigger = trigger;
+									void selectFile(node);
+								}}
 								onRename={handleRename}
 								onTrash={handleTrash}
 								onRestore={handleRestore}
@@ -1357,6 +1365,7 @@
 							{#if selectedFile}
 								<VersionDrawer
 									node={selectedFile}
+									{versionStatus}
 									spaceId={selectedSpace.id}
 									{versions}
 									{versionsError}
@@ -1364,6 +1373,8 @@
 									classification={selectedSpace.classification}
 									canWrite={selectedCanModify}
 									onClose={() => {
+										fileTrigger?.focus();
+										fileTrigger = null;
 										fileVersionGen += 1;
 										selectedFile = null;
 										versions = [];
@@ -1828,10 +1839,10 @@
 	@media (max-width: 767px) {
 		.drive-app__body {
 			flex-direction: column;
-			overflow: hidden;
+			overflow-y: auto;
 		}
 		.drive-app__main {
-			min-height: 0;
+			flex: 1 0 auto;
 		}
 		.drive-app__toolbar {
 			align-items: stretch;
@@ -1853,6 +1864,8 @@
 			flex-basis: 140px;
 		}
 		.drive-app__panes {
+			/* Keep the tree and file rows reachable below the wrapped toolbar. */
+			min-height: calc(6 * var(--touch-target-min));
 			flex-direction: column;
 			overflow: hidden;
 		}
