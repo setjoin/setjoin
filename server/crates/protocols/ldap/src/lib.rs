@@ -22,6 +22,7 @@ pub mod paged_session_cap;
 pub mod password_policy_eval;
 pub mod proxy_address_resolver;
 pub mod schema_attr_validator;
+pub mod sort_key_allowlist;
 mod tls;
 pub mod vlv_cursor_cap;
 pub mod vlv_sort_plan;
