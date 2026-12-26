@@ -16,6 +16,7 @@ pub mod smime;
 pub mod smime_policy;
 pub mod submission;
 mod tls;
+pub mod tnef_summary;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use envelope::Envelope;
 use std::{io, sync::Arc, time::Duration};
