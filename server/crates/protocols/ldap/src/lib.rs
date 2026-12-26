@@ -7,6 +7,7 @@ pub mod address_list_eval;
 pub mod anr_gal_ranker;
 pub mod anr_query_cap;
 pub mod anr_resolver;
+pub mod attr_filter_depth_guard;
 pub mod attr_redaction_acl;
 mod cancel;
 pub mod control_allowlist;

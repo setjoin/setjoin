@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod archive_stub_resolver;
 pub mod audit;
+pub mod audit_export_hmac_guard;
 pub mod audit_hash_chain;
 pub mod audit_seal_guard;
 pub mod auto_expand_archive;
