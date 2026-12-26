@@ -49,8 +49,9 @@ function plainText(input: unknown): string | null {
 	// Preserve HTML whitespace until tokenization so <script\nsrc=...> stays a script.
 	const text = input.replace(/(?![\t\n\f\r])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "");
 	// Match only at the current delimiter. A quoted '>' cannot end an attribute.
-	const tag = /<(\/?)([a-z][a-z0-9:-]*)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
-	const rawEnd = /<\/(script|style)\s*>/gi;
+	// Only ASCII whitespace delimits HTML tag names.
+	const tag = /<(\/?)([a-z][a-z0-9:-]*)(?=[ \t\n\f\r/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/iy;
+	const rawEnd = /<\/(script|style)[ \t\n\f\r]*>/gi;
 	const suppressed: string[] = [];
 	let output = "";
 	let cursor = 0;
