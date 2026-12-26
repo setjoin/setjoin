@@ -108,6 +108,10 @@ impl Peer {
             "PIPELINING",
             "8BITMIME",
             "ENHANCEDSTATUSCODES",
+            "SMTPUTF8",
+            "DSN",
+            "CHUNKING",
+            "BINARYMIME",
         ];
         names.extend(extension);
         names.push("SIZE 157286400");
@@ -122,7 +126,8 @@ impl Peer {
         peer.reply(220, "Ready to start TLS").await;
         let mut peer = peer.tls().await;
         peer.send(b"EHLO c\r\n").await;
-        peer.ehlo(Some("AUTH LOGIN PLAIN")).await;
+        peer.ehlo(Some("AUTH LOGIN PLAIN XOAUTH2 OAUTHBEARER"))
+            .await;
         peer
     }
 }

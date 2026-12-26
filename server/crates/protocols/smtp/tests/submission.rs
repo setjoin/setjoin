@@ -98,16 +98,12 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
     }
     line(&mut socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     socket.write_all(b"STARTTLS\r\n").await.unwrap();
     line(&mut socket).await;
     let mut socket = upgrade(socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     use base64::Engine;
     let auth = |user: &str, pw: &str| {
         let b = base64::engine::general_purpose::STANDARD.encode(format!("\0{user}\0{pw}"));
@@ -181,16 +177,12 @@ async fn reauth_releases_previous_conn_tracker_slot() {
         let mut s: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
         line(&mut s).await;
         s.write_all(b"EHLO c\r\n").await.unwrap();
-        for _ in 0..6 {
-            line(&mut s).await;
-        }
+        while line(&mut s).await.starts_with("250-") {}
         s.write_all(b"STARTTLS\r\n").await.unwrap();
         line(&mut s).await;
         let mut s = upgrade(s).await;
         s.write_all(b"EHLO c\r\n").await.unwrap();
-        for _ in 0..6 {
-            line(&mut s).await;
-        }
+        while line(&mut s).await.starts_with("250-") {}
         s
     };
     use base64::Engine;
@@ -304,16 +296,12 @@ async fn auth_plain_parsing_and_mail_from_reset() {
     let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
     line(&mut socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     socket.write_all(b"STARTTLS\r\n").await.unwrap();
     line(&mut socket).await;
     let mut socket = upgrade(socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
 
     // Invalid base64 / format / mismatched authzid still reply 501.
     for cmd in [
@@ -444,16 +432,12 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
     line(&mut socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     socket.write_all(b"STARTTLS\r\n").await.unwrap();
     line(&mut socket).await;
     let mut socket = upgrade(socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     let auth_plain = |u: &str, p: &str| {
         format!(
             "AUTH PLAIN {}\r\n",
@@ -618,16 +602,12 @@ async fn protocol_disabled_denies_submission_and_flags_default_allows() {
     let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
     line(&mut socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     socket.write_all(b"STARTTLS\r\n").await.unwrap();
     line(&mut socket).await;
     let mut socket = upgrade(socket).await;
     socket.write_all(b"EHLO c\r\n").await.unwrap();
-    for _ in 0..6 {
-        line(&mut socket).await;
-    }
+    while line(&mut socket).await.starts_with("250-") {}
     let auth_plain = format!(
         "AUTH PLAIN {}\r\n",
         base64::engine::general_purpose::STANDARD
@@ -740,6 +720,99 @@ async fn malformed_sasl_frames_are_syntax_errors_before_password_verification() 
     drop(peer);
     stop.send(true).unwrap();
     task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn verified_bearer_submission_delivers_only_on_last_and_failed_reauth_clears_access() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use setjoin_smtp::submission::{OAuthIdentity, OAuthVerifier};
+
+    struct Verifier;
+    impl OAuthVerifier for Verifier {
+        fn verify<'a>(
+            &'a self,
+            token: &'a str,
+        ) -> futures_util::future::BoxFuture<'a, Option<OAuthIdentity>> {
+            Box::pin(async move {
+                (token == "accepted").then(|| OAuthIdentity {
+                    user_id: 9501011,
+                    email: "alice@smtp5.test".into(),
+                })
+            })
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let db =
+        setjoin_conformance::harness::Db::for_case("smtp5-bearer").expect("requires test database");
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-seed.sql"))
+        .await
+        .unwrap();
+    let blobs = Arc::new(auth_blobs::Blobs::default());
+    let server = setjoin_smtp::Submission::new(
+        setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4).unwrap(),
+    )
+    .with_tx_factory(tx_factory(&db))
+    .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+    .unwrap()
+    .with_threat_gate(gate(&db, "allow").await)
+    .with_oauth_verifier(Arc::new(Verifier))
+    .with_blob_store(blobs.clone());
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+    let mut peer = Peer::submission(addr).await;
+    let initial = STANDARD.encode(b"user=alice@smtp5.test\x01auth=Bearer accepted\x01\x01");
+    peer.send(format!("AUTH XOAUTH2 {initial}\r\n").as_bytes())
+        .await;
+    peer.reply(235, "Authentication successful").await;
+    peer.send(b"MAIL FROM:<alice@smtp5.test> SMTPUTF8 BODY=BINARYMIME RET=HDRS ENVID=job+2B1\r\n")
+        .await;
+    peer.reply(250, "OK").await;
+    peer.send(b"RCPT TO:<bob@smtp5.test> NOTIFY=FAILURE ORCPT=rfc822;bob@smtp5.test\r\n")
+        .await;
+    peer.reply(250, "OK").await;
+    let mut raw = "From: alice@smtp5.test\r\nTo: bob@smtp5.test\r\nSubject: 确认\r\nMessage-ID: <chunk@smtp5.test>\r\nDate: Mon, 02 Jan 2026 10:00:00 +0000\r\nContent-Type: application/octet-stream\r\n\r\n".as_bytes().to_vec();
+    peer.send(format!("BDAT {}\r\n", raw.len()).as_bytes())
+        .await;
+    peer.send(&raw).await;
+    peer.reply(250, "OK").await;
+    assert!(blobs.0.lock().unwrap().is_empty());
+    peer.send(b"DATA\r\n").await;
+    peer.reply(503, "Bad sequence of commands").await;
+    let tail = b"\0\xff\r\n.\r\n";
+    peer.send(format!("BDAT {} LAST\r\n", tail.len()).as_bytes())
+        .await;
+    peer.send(tail).await;
+    peer.reply(250, "OK").await;
+    raw.extend_from_slice(tail);
+    assert_eq!(
+        blobs.0.lock().unwrap().values().collect::<Vec<_>>(),
+        vec![&STANDARD.encode(raw)]
+    );
+    peer.send(b"AUTH OAUTHBEARER\r\n").await;
+    peer.reply(334, "").await;
+    let denied = STANDARD.encode(b"n,,\x01auth=Bearer refused\x01\x01");
+    peer.send(format!("{denied}\r\n").as_bytes()).await;
+    peer.reply(535, "Authentication failed").await;
+    peer.send(b"MAIL FROM:<alice@smtp5.test>\r\n").await;
+    peer.reply(530, "Authentication required").await;
+    drop(peer);
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
