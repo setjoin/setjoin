@@ -97,7 +97,7 @@ the Notes operations.
 - `cargo clippy --offline --manifest-path server/Cargo.toml -p setjoin-notes
   --all-targets --no-deps -- -D warnings`.
 - PostgreSQL/pgTAP (requires a loaded disposable database): `sql/tests/notes_core.pg` (191
-  assertions), `sql/tests/rls_notes.pg` (61 assertions, live RLS denial/allow
+  assertions), `sql/tests/rls_notes.pg` (64 assertions, live RLS denial/allow
   via `scripts/guards/rls_coverage.py`), and
   `sql/tests/feature_toggle_registry.pg` (V335 digest).
 - Concurrency proofs (require `REQUIRE_DB=1` and DB credentials):
@@ -144,6 +144,10 @@ under the existing default-off entitlement gate. The accepted package is decoded
 JSON with `targetMode` (`quick_notes` or `section`), both target IDs for a section,
 and 1–500 items. Each item uses `sourceAccountKey`, `sourceItemId`, canonical v1
 `content`, optional title, categories, color and strict RFC 3339 source timestamps.
+Only canonical text and supported marks can enter pages. HTML input and
+attachments are unsupported. Display strings containing tag-like markup are
+quarantined with the original record for correction. Render all returned
+strings as text, including owner-only raw fields. Source IDs never name files.
 Native Outlook Classic parity remains unverified.
 
 - POST `/imports` stages up to 2 MiB, depth 16, with at most five open batches

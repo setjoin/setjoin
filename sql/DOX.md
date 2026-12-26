@@ -447,11 +447,17 @@ V001 enables and forces the `messages` and `message_tags` parent policies. [Poli
 - **RLS/helpers:** helper functions live in `sql/reducers/notes_helpers.sql` (codec/categories/title/colour/link/search/position helpers, `notes_account_active`, `notes_notebook_role`, `notes_audit_actions`) and `notes_audit_write.sql` (worker-owned SECURITY DEFINER audit append with actor GUC check and no content); policies use `notes_account_active`/`notes_notebook_role` plus owner predicates (`notes_notebooks_select` admits the owner directly for `INSERT ... RETURNING`; receipts require active Notes). Reducer files `notes_notebooks.sql`, `notes_sections.sql`, `notes_pages.sql`, `notes_page_position.sql`, `notes_tree.sql`, `notes_search.sql`, `notes_receipts.sql`, `notes_quick_notes.sql`, `notes_purge_user.sql`, and `notes_prune_operation_receipts.sql` were embedded in V012. Deliver later reducer changes in a forward migration and preserve the original V012.
 - **Authority/transactions:** notebook/section/page writes lock `(owner, operation_id)` advisory, target section, and page/parent/subtree rows in deterministic order (scoped to locked sections); page delete locks every affected section (including conflict/copied reference holders) before locking descendants and referencing pages in ascending UUID order. Move tree-version expectations (including the same-section `expectedTreeVersion` shorthand) resolve inside the reducer after receipt replay; state bumps, audit append, and `pg_notify('notes_changed', ...)` commit in the same transaction. Stale save creates a conflict copy and bumps `tree_version` once, while `baseRevision` ahead of the current revision raises BZ335; replay of the same key/digest rebuilds the full first-response JSON shape and changed digest raises BZ339. Reads (`notes_tree`, `notes_page_get`, `notes_notebooks_list`) bind `p_user_id` to the actor GUC; page delete and user purge clear conflict metadata (and purge clears self-parent references) before FK `SET NULL`; empty standard notebooks project `"sections": []`; error band BZ334–BZ343 is documented in [reducer error codes](../docs/reducer-error-codes.md#BZ334).
 - **Lifecycle:** `rust_admin_user_delete` and `scim_delete_user` call `notes_purge_user(bigint)` before deleting users (worker-only, clears notes tables + receipts); `notes_prune_operation_receipts(integer)` is the bounded retention sweep (worker-only). `scripts/provision-roles.sql` restates Notes table/sequence carve-outs, worker-only function revocation and `setjoin_worker` ownership of the three Notes SECURITY DEFINER helpers after blanket grants.
-- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (61 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (29 routes, family 23, feature `feature.notes`).
+- **Tests:** `tests/notes_core.pg` (191 assertions, canonical codec/CRUD/search/quick-notes/conflict copy/idempotency/limits) and `tests/rls_notes.pg` (64 assertions, live denied/allowed writer and uniform 404 no-oracle); `tests/feature_toggle_registry.pg` uses the V335 digest. `server/tests/conformance/tests/reducer_concurrency.rs` adds C-01/C-02/C-03/C-04/C-07 database race proofs (no `40P01` deadlocks). `server/crates/domains/notes` owns the Rust codec/contracts/helpers; `server/crates/http-adapters/src/notes.rs` serves `/api/notes/*` (29 routes, family 23, feature `feature.notes`).
 
 ### Outlook imports
 
 [V021](dbschema/V021__notes_outlook_import.sql) embeds the E02 (#1036) reducers.
+The preflight takes mailctl's (21322, 21840) operator lock and the V021
+secondary lock (21322, 21850). Only an isolated migration owner or a direct
+bootstrap login with unrestricted visibility of its empty users and mailboxes
+can proceed. The worker must have BYPASSRLS without superuser privileges.
+The app must lack superuser, BYPASSRLS and role creation.
+
 Keep the three owner-scoped tables under mandatory FORCE RLS. Only the active
 owner can see the batch, items or page source. The app has SELECT, INSERT and
 UPDATE. The worker has SELECT and DELETE. Account erasure removes items, batches
@@ -466,6 +472,11 @@ and source item ID identify a single page. The SHA-256 digest covers normalized
 title, canonical v1 content, normalized categories and color. Timestamp drift
 alone is a duplicate. A changed digest requires explicit resolution in either
 time direction. Copies inherit neither provenance nor mail references.
+
+Only canonical v1 content can become a page. Unsupported fields, HTML bodies,
+tag-like markup, attachment references and file paths quarantine the record.
+Source identifiers are opaque and never used as paths. An invalid correction
+leaves the quarantined record unchanged.
 
 Raw JSONB text is limited to 256 KiB per item and 2 MiB per batch, including
 corrections. Terminal states erase raw payloads. Batch counters, revisions,

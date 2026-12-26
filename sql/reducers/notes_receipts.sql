@@ -15,6 +15,8 @@ CREATE OR REPLACE FUNCTION public.notes_receipt_replay(
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_row RECORD;
@@ -23,6 +25,12 @@ DECLARE
   v_copied_from uuid;
   v_conflict_base bigint;
 BEGIN
+  IF p_owner_user_id IS NULL OR p_owner_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
+  IF public.notes_account_active(p_owner_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
   IF p_operation_id IS NULL THEN
     RAISE EXCEPTION 'notes operation id is required'
       USING ERRCODE = 'BZ335',

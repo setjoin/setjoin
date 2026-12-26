@@ -4,7 +4,7 @@
 -- Tenant C (disabled user) and Tenant D (active, no explicit Notes entitlement).
 -- All fixture mutations run inside BEGIN..ROLLBACK.
 BEGIN;
-SELECT plan(61);
+SELECT plan(64);
 
 -- ── Static posture / helper metadata (superuser connection) ────────────────
 SELECT is(
@@ -158,6 +158,14 @@ SELECT throws_ok('SELECT notes_prune_import_batches(1)','42501',NULL,
 
 -- ── Cross-tenant denial as Tenant B (setjoin_app GUC=B) ─────────────────────
 SELECT set_config('app.current_user_id', :ub::text, true);
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,
+    jsonb_build_object('targetMode','section','targetNotebookId',%L::text,'targetSectionId',%L::text,
+                       'items',jsonb_build_array('{}'::jsonb)),repeat('a',64),gen_random_uuid(),repeat('a',64)) $$,
+    :ub,:'anb',:'asec'),'BZ334',NULL,'foreign section cannot be an import target');
+SELECT throws_ok(format($$ SELECT notes_import_batch_get(%s,%L) $$,:ub,:'import_batch'),
+    'BZ334',NULL,'foreign batch is invisible by id');
+SELECT throws_ok(format($$ SELECT notes_receipt_replay(%s,gen_random_uuid(),'import_batch_run',repeat('a',64)) $$,:ua),
+    '42501',NULL,'foreign actor cannot query import receipt metadata');
 SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :ua), 0::bigint,
   'notes RLS denial: foreign user sees zero notes_import_batches');
 SELECT is((SELECT count(*) FROM notes_import_items WHERE owner_user_id = :ua), 0::bigint,

@@ -7,9 +7,17 @@ DECLARE
   v_page uuid;
   v_kind text;
 BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
   SELECT n.kind INTO v_kind FROM public.notes_notebooks n
+    JOIN public.notes_sections s ON s.notebook_id = n.id AND s.id = p_section
    WHERE n.id = p_notebook AND n.owner_user_id = p_user_id
-     AND public.notes_notebook_role(p_user_id,n.id) = 'owner';
+     AND public.notes_notebook_role(p_user_id,n.id) = 'owner'
+     AND (p_copy_of IS NULL OR EXISTS (
+       SELECT 1 FROM public.notes_pages p WHERE p.id = p_copy_of AND p.owner_user_id = p_user_id
+         AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
+     ));
   IF NOT FOUND THEN
     RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;

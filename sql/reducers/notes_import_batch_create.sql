@@ -29,7 +29,10 @@ BEGIN
   EXCEPTION WHEN invalid_text_representation THEN
     RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END;
-  IF (v_mode = 'section') <> (v_notebook IS NOT NULL) OR (v_mode = 'section') <> (v_section IS NOT NULL) THEN
+  IF (v_mode = 'quick_notes' AND p_package ?| ARRAY['targetNotebookId','targetSectionId'])
+     OR (v_mode = 'section' AND (v_notebook IS NULL OR v_section IS NULL
+         OR v_notebook = '00000000-0000-0000-0000-000000000000'::uuid
+         OR v_section = '00000000-0000-0000-0000-000000000000'::uuid)) THEN
     RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   SELECT sum(octet_length(value::text)), max(octet_length(value::text)) INTO v_total, v_max

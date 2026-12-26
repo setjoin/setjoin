@@ -1,6 +1,6 @@
 -- E02 (#1036). Synthetic Outlook records, rolled back with all fixtures.
 BEGIN;
-SELECT plan(43);
+SELECT plan(52);
 SELECT mk_account('notesE02') AS mb \gset
 SELECT user_id AS u FROM mailboxes WHERE id = :mb \gset
 UPDATE feature_toggles SET enabled = true WHERE key = 'feature.notes';
@@ -17,9 +17,33 @@ SELECT jsonb_build_object('targetMode','quick_notes','items',jsonb_build_array(
   :'rec'::jsonb, :'rec'::jsonb || '{"sourceModifiedAt":"2025-01-01T00:00:00Z","categories":["Work"]}',
   '{}'::jsonb, :'rec'::jsonb || '{"mailRefs":[]}', :'rec'::jsonb || '{"sourceModifiedAt":"2024-02-30T00:00:00Z"}'
 )) AS pkg \gset
+-- Reject unsupported input and preserve ordinary text comparisons. Zero file
+-- or HTML transports are admitted, even when a valid identity is present.
+SELECT ok((SELECT bool_and(notes_import_normalize(:'rec'::jsonb || extra)->>'reason'
+                          IS NOT DISTINCT FROM 'invalid_record')
+  FROM (VALUES ('{"ownerUserId":42}'::jsonb), ('{"html":"<b>note</b>"}'),
+    ('{"attachments":[{"filename":"note.txt"}]}'), ('{"attachmentIds":[]}'), ('{"path":"note.txt"}'),
+    ('{"content":{"type":"doc","content":[{"type":"attachment"}]}}'),
+    ('{"content":{"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"<b>note</b>"}]}]}}')
+  ) AS rejected(extra)), 'record identity, HTML, file paths and attachments are quarantined');
+SELECT is(notes_import_normalize(:'rec'::jsonb || '{"title":"1 < 2 and 3 > 2"}')->>'title',
+  '1 < 2 and 3 > 2','plain text operators are preserved');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,gen_random_uuid(),%L) $$,
+  :u,:'pkg'::jsonb || '{"ownerUserId":42}',:'sha',:'sha'),'BZ335',NULL,'request ownership cannot be supplied');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,%L,'00000000-0000-0000-0000-000000000000',%L) $$,
+  :u,:'pkg',:'sha',:'sha'),'BZ335',NULL,'nil batch idempotency key refused');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"text":"\u0085"}') $$,'BZ335',NULL,'C1 controls denied');
+SELECT throws_ok($$ SELECT notes_import_check_json('{"\u0085":1}') $$,'BZ335',NULL,'C1 control keys denied');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,jsonb_build_object('targetMode','quick_notes',
+  'items',jsonb_build_array(repeat('x',262145))),%L,gen_random_uuid(),%L) $$,
+  :u,:'sha',:'sha'),'BZ336',NULL,'individual staged record is capped');
 SELECT notes_import_batch_create(:u,:'pkg',:'sha',:'create_op',:'sha') AS created \gset
 SELECT :'created'::jsonb->>'batchId' AS batch \gset
 SELECT is(:'created'::jsonb->>'status','staged','package staged');
+SELECT throws_ok(format($$ SELECT notes_import_batch_create(%s,%L,repeat('b',64),%L,repeat('b',64)) $$,
+  :u,:'pkg',:'create_op'),'BZ339',NULL,'changed create digest conflicts with the original operation');
+SELECT is((SELECT count(*) FROM notes_import_batches WHERE owner_user_id = :u),1::bigint,
+          'refused inputs and conflicting replay create no additional batch');
 SELECT throws_ok(format($$ SELECT notes_import_batch_run(%s,%L,1,51,gen_random_uuid(),%L) $$,:u,:'batch',:'sha'),
                  'BZ335',NULL,'chunk cap enforced');
 SELECT notes_import_batch_run(:u,:'batch',1,50,:'run_op',:'sha') AS ran \gset

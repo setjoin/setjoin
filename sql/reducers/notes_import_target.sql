@@ -5,9 +5,15 @@ LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, public AS $$
 DECLARE
   v_kind text;
 BEGIN
-  IF p_mode = 'quick_notes' THEN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
+  IF p_mode = 'quick_notes' AND p_notebook IS NULL AND p_section IS NULL THEN
     RETURN QUERY SELECT * FROM public.notes_quick_notes_ensure(p_user_id);
     RETURN;
+  END IF;
+  IF p_mode IS DISTINCT FROM 'section' OR p_notebook IS NULL OR p_section IS NULL THEN
+    RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   SELECT n.kind INTO v_kind FROM public.notes_sections s
     JOIN public.notes_notebooks n ON n.id = s.notebook_id

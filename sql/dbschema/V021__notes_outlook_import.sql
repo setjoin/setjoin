@@ -10,7 +10,7 @@ BEGIN
        NOT BETWEEN 1 AND 5000 THEN
         PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
     END IF;
-    IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21845)
+    IF NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21840)
        OR NOT pg_catalog.pg_try_advisory_xact_lock(21322, 21850) THEN
         RAISE EXCEPTION 'V021 operator lock unavailable';
     END IF;
@@ -23,11 +23,35 @@ BEGIN
            WHERE oid = 'public.schema_migrations'::regclass AND relkind = 'r' AND relowner = v_owner) THEN
         RAISE EXCEPTION 'V021 requires the owned standard V020 prefix';
     END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_app')
-       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker')
+    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_app'
+                     AND NOT (rolsuper OR rolbypassrls OR rolcreaterole))
+       OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'setjoin_worker'
+                        AND rolbypassrls AND NOT rolsuper)
+       OR NOT pg_catalog.pg_has_role(current_user, 'setjoin_worker', 'USAGE')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_worker', 'MEMBER')
        OR pg_catalog.pg_has_role('setjoin_app', 'setjoin_owner', 'MEMBER') THEN
         RAISE EXCEPTION 'V021 isolated runtime roles required';
+    END IF;
+    IF current_user <> 'setjoin_owner' THEN
+        IF (SELECT count(*) FROM pg_catalog.pg_class
+            WHERE oid IN ('public.users'::regclass, 'public.mailboxes'::regclass)
+              AND relkind IN ('r', 'p') AND relowner = v_owner) <> 2 THEN
+            RAISE EXCEPTION 'V021 fresh owned catalog required';
+        END IF;
+        IF pg_catalog.row_security_active('public.users'::regclass)
+           OR pg_catalog.row_security_active('public.mailboxes'::regclass) THEN
+            RAISE EXCEPTION 'V021 unrestricted bootstrap visibility required';
+        END IF;
+        LOCK TABLE public.users, public.mailboxes IN SHARE MODE;
+        IF EXISTS (SELECT 1 FROM public.users) OR EXISTS (SELECT 1 FROM public.mailboxes) THEN
+            RAISE EXCEPTION 'V021 empty bootstrap required';
+        END IF;
+    ELSE
+        IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles
+                        WHERE oid = v_owner AND rolcanlogin
+                          AND NOT (rolsuper OR rolbypassrls OR rolcreatedb)) THEN
+            RAISE EXCEPTION 'V021 isolated migration owner required';
+        END IF;
     END IF;
 END;
 $preflight$;
@@ -330,6 +354,8 @@ CREATE OR REPLACE FUNCTION public.notes_receipt_replay(
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, public
 AS $$
 DECLARE
   v_row RECORD;
@@ -338,6 +364,12 @@ DECLARE
   v_copied_from uuid;
   v_conflict_base bigint;
 BEGIN
+  IF p_owner_user_id IS NULL OR p_owner_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
+  IF public.notes_account_active(p_owner_user_id) IS DISTINCT FROM 'active' THEN
+    RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
   IF p_operation_id IS NULL THEN
     RAISE EXCEPTION 'notes operation id is required'
       USING ERRCODE = 'BZ335',
@@ -663,7 +695,7 @@ BEGIN
   END IF;
   IF jsonb_typeof(p_value) = 'object' THEN
     FOR v_key, v_child IN SELECT * FROM jsonb_each(p_value) LOOP
-      IF v_key ~ '[[:cntrl:]]' THEN
+      IF v_key ~ E'[[:cntrl:]\u007F-\u009F]' THEN
         RAISE EXCEPTION 'invalid key' USING ERRCODE = 'BZ335',
           HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
       END IF;
@@ -673,7 +705,7 @@ BEGIN
     FOR v_child IN SELECT value FROM jsonb_array_elements(p_value) LOOP
       PERFORM public.notes_import_check_json(v_child, p_depth + 1);
     END LOOP;
-  ELSIF jsonb_typeof(p_value) = 'string' AND (p_value #>> '{}') ~ '[[:cntrl:]]' THEN
+  ELSIF jsonb_typeof(p_value) = 'string' AND (p_value #>> '{}') ~ E'[[:cntrl:]\u007F-\u009F]' THEN
     RAISE EXCEPTION 'invalid text' USING ERRCODE = 'BZ335',
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
   END IF;
@@ -697,6 +729,7 @@ BEGIN
   IF p_raw ?| ARRAY['mailRefs','emailRefs','mailRef','mailboxId','messageId','receivedAt','sourceMailboxId','sourceMessageId'] THEN
     RETURN '{"reason":"mail_ref_forbidden"}';
   END IF;
+  -- Closed record shape: no owner overrides, HTML bodies, attachments or file paths.
   IF p_raw - ARRAY['sourceAccountKey','sourceItemId','sourceCreatedAt','sourceModifiedAt',
                    'title','content','categories','color'] <> '{}' THEN
     RETURN '{"reason":"invalid_record"}';
@@ -727,6 +760,14 @@ BEGIN
   PERFORM public.notes_content_search_text(p_raw->'content');
   v_payload := jsonb_build_object('title', public.notes_title_normalize(coalesce(p_raw->>'title','')),
     'content', p_raw->'content', 'categories', v_categories, 'color', public.notes_color_validate(p_raw->>'color'));
+  -- Canonical text is always rendered as text. Quarantine tag-like markup in
+  -- individual display strings without interpreting HTML or rewriting content.
+  IF EXISTS (
+    SELECT FROM jsonb_path_query(v_payload, 'strict $.** ? (@.type() == "string")') AS field(value)
+     WHERE (value #>> '{}') ~ '<[!?/A-Za-z][^<>]*>'
+  ) THEN
+    RETURN '{"reason":"invalid_record"}';
+  END IF;
   RETURN v_payload || jsonb_build_object('sourceAccountKey', v_account, 'sourceItemId', v_item,
     'sourceCreatedAt', p_raw->>'sourceCreatedAt', 'sourceModifiedAt', p_raw->>'sourceModifiedAt',
     'digest', encode(sha256(convert_to(v_payload::text, 'UTF8')), 'hex'));
@@ -758,6 +799,10 @@ BEGIN
   END IF;
   IF public.notes_account_active(p_user_id) IS DISTINCT FROM 'active' THEN
     RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
+  END IF;
+  IF p_operation_id IS NULL OR p_operation_id = '00000000-0000-0000-0000-000000000000'::uuid THEN
+    RAISE EXCEPTION 'invalid import operation' USING ERRCODE = 'BZ335',
+      HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   PERFORM pg_advisory_xact_lock(hashtextextended('notes:' || p_user_id || ':' || p_operation_id, 0));
   v_result := public.notes_receipt_replay(p_user_id, p_operation_id, p_kind, p_digest);
@@ -879,9 +924,15 @@ LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, public AS $$
 DECLARE
   v_kind text;
 BEGIN
-  IF p_mode = 'quick_notes' THEN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
+  IF p_mode = 'quick_notes' AND p_notebook IS NULL AND p_section IS NULL THEN
     RETURN QUERY SELECT * FROM public.notes_quick_notes_ensure(p_user_id);
     RETURN;
+  END IF;
+  IF p_mode IS DISTINCT FROM 'section' OR p_notebook IS NULL OR p_section IS NULL THEN
+    RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   SELECT n.kind INTO v_kind FROM public.notes_sections s
     JOIN public.notes_notebooks n ON n.id = s.notebook_id
@@ -907,9 +958,17 @@ DECLARE
   v_page uuid;
   v_kind text;
 BEGIN
+  IF p_user_id IS NULL OR p_user_id IS DISTINCT FROM NULLIF(current_setting('app.current_user_id',true),'')::bigint THEN
+    RAISE EXCEPTION 'notes actor mismatch' USING ERRCODE = '42501';
+  END IF;
   SELECT n.kind INTO v_kind FROM public.notes_notebooks n
+    JOIN public.notes_sections s ON s.notebook_id = n.id AND s.id = p_section
    WHERE n.id = p_notebook AND n.owner_user_id = p_user_id
-     AND public.notes_notebook_role(p_user_id,n.id) = 'owner';
+     AND public.notes_notebook_role(p_user_id,n.id) = 'owner'
+     AND (p_copy_of IS NULL OR EXISTS (
+       SELECT 1 FROM public.notes_pages p WHERE p.id = p_copy_of AND p.owner_user_id = p_user_id
+         AND public.notes_notebook_role(p_user_id,p.notebook_id) = 'owner'
+     ));
   IF NOT FOUND THEN
     RAISE EXCEPTION 'notes not found' USING ERRCODE = 'BZ334', HINT = '{"type":"notFound","slug":"notes_not_found"}';
   END IF;
@@ -965,7 +1024,10 @@ BEGIN
   EXCEPTION WHEN invalid_text_representation THEN
     RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END;
-  IF (v_mode = 'section') <> (v_notebook IS NOT NULL) OR (v_mode = 'section') <> (v_section IS NOT NULL) THEN
+  IF (v_mode = 'quick_notes' AND p_package ?| ARRAY['targetNotebookId','targetSectionId'])
+     OR (v_mode = 'section' AND (v_notebook IS NULL OR v_section IS NULL
+         OR v_notebook = '00000000-0000-0000-0000-000000000000'::uuid
+         OR v_section = '00000000-0000-0000-0000-000000000000'::uuid)) THEN
     RAISE EXCEPTION 'invalid target' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_request"}';
   END IF;
   SELECT sum(octet_length(value::text)), max(octet_length(value::text)) INTO v_total, v_max
@@ -1156,6 +1218,9 @@ BEGIN
   END IF;
   PERFORM pg_advisory_xact_lock(public.notes_import_source_lock(p_user_id,v_item.raw_payload));
   v_payload := public.notes_import_normalize(v_item.raw_payload);
+  IF v_payload ? 'reason' THEN
+    RAISE EXCEPTION 'invalid import record' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
   IF p_resolution = 'save_as_copy' THEN
     SELECT * INTO STRICT v_batch FROM public.notes_import_batches WHERE owner_user_id = p_user_id AND id = p_batch_id;
     SELECT * INTO v_notebook,v_section FROM public.notes_import_target(

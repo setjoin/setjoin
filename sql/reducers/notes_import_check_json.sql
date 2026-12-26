@@ -11,7 +11,7 @@ BEGIN
   END IF;
   IF jsonb_typeof(p_value) = 'object' THEN
     FOR v_key, v_child IN SELECT * FROM jsonb_each(p_value) LOOP
-      IF v_key ~ '[[:cntrl:]]' THEN
+      IF v_key ~ E'[[:cntrl:]\u007F-\u009F]' THEN
         RAISE EXCEPTION 'invalid key' USING ERRCODE = 'BZ335',
           HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
       END IF;
@@ -21,7 +21,7 @@ BEGIN
     FOR v_child IN SELECT value FROM jsonb_array_elements(p_value) LOOP
       PERFORM public.notes_import_check_json(v_child, p_depth + 1);
     END LOOP;
-  ELSIF jsonb_typeof(p_value) = 'string' AND (p_value #>> '{}') ~ '[[:cntrl:]]' THEN
+  ELSIF jsonb_typeof(p_value) = 'string' AND (p_value #>> '{}') ~ E'[[:cntrl:]\u007F-\u009F]' THEN
     RAISE EXCEPTION 'invalid text' USING ERRCODE = 'BZ335',
       HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
   END IF;

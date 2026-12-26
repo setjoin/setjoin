@@ -307,7 +307,12 @@ fn uuid_bytes(canonical: &str) -> Option<[u8; 16]> {
 }
 
 fn idempotency_key(r: &Request<Body>) -> Option<[u8; 16]> {
-    let raw = setjoin_http_wire::input::header_text(r, "idempotency-key");
+    let headers = r.headers().get_all("idempotency-key");
+    let mut keys = headers.iter();
+    let raw = keys.next()?.to_str().ok()?;
+    if keys.next().is_some() {
+        return None;
+    }
     let canonical = setjoin_contracts::ids::parse_nonzero_uuid(raw.trim())?;
     uuid_bytes(&canonical)
 }
@@ -2314,6 +2319,11 @@ mod tests {
             idempotency_key(&valid).map(setjoin_notes::uuid_text),
             Some("91000100-0000-4000-8000-000000000001".to_owned())
         );
+        valid.headers_mut().append(
+            "idempotency-key",
+            "91000100-0000-4000-8000-000000000002".parse().unwrap(),
+        );
+        assert_eq!(idempotency_key(&valid), None);
     }
 
     #[test]

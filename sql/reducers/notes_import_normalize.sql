@@ -14,6 +14,7 @@ BEGIN
   IF p_raw ?| ARRAY['mailRefs','emailRefs','mailRef','mailboxId','messageId','receivedAt','sourceMailboxId','sourceMessageId'] THEN
     RETURN '{"reason":"mail_ref_forbidden"}';
   END IF;
+  -- Closed record shape: no owner overrides, HTML bodies, attachments or file paths.
   IF p_raw - ARRAY['sourceAccountKey','sourceItemId','sourceCreatedAt','sourceModifiedAt',
                    'title','content','categories','color'] <> '{}' THEN
     RETURN '{"reason":"invalid_record"}';
@@ -44,6 +45,14 @@ BEGIN
   PERFORM public.notes_content_search_text(p_raw->'content');
   v_payload := jsonb_build_object('title', public.notes_title_normalize(coalesce(p_raw->>'title','')),
     'content', p_raw->'content', 'categories', v_categories, 'color', public.notes_color_validate(p_raw->>'color'));
+  -- Canonical text is always rendered as text. Quarantine tag-like markup in
+  -- individual display strings without interpreting HTML or rewriting content.
+  IF EXISTS (
+    SELECT FROM jsonb_path_query(v_payload, 'strict $.** ? (@.type() == "string")') AS field(value)
+     WHERE (value #>> '{}') ~ '<[!?/A-Za-z][^<>]*>'
+  ) THEN
+    RETURN '{"reason":"invalid_record"}';
+  END IF;
   RETURN v_payload || jsonb_build_object('sourceAccountKey', v_account, 'sourceItemId', v_item,
     'sourceCreatedAt', p_raw->>'sourceCreatedAt', 'sourceModifiedAt', p_raw->>'sourceModifiedAt',
     'digest', encode(sha256(convert_to(v_payload::text, 'UTF8')), 'hex'));

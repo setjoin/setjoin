@@ -22,6 +22,9 @@ BEGIN
   END IF;
   PERFORM pg_advisory_xact_lock(public.notes_import_source_lock(p_user_id,v_item.raw_payload));
   v_payload := public.notes_import_normalize(v_item.raw_payload);
+  IF v_payload ? 'reason' THEN
+    RAISE EXCEPTION 'invalid import record' USING ERRCODE = 'BZ335', HINT = '{"type":"invalidArguments","slug":"notes_invalid_document"}';
+  END IF;
   IF p_resolution = 'save_as_copy' THEN
     SELECT * INTO STRICT v_batch FROM public.notes_import_batches WHERE owner_user_id = p_user_id AND id = p_batch_id;
     SELECT * INTO v_notebook,v_section FROM public.notes_import_target(
