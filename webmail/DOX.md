@@ -904,8 +904,15 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact CRUD**: create/edit/detail modal with displayName, firstName, lastName, company, jobTitle, department, multi-value email array, multi-value phone array, notes, avatar.
 - **Contact photo render**: the list/grid card, the detail modal, and the duplicate-merge cards render the stored contact photo via the `Avatar` `src` prop (blob at `/api/blobs/{blobId}`). The editor saves the verified upload hash and previews the selected file through a local object URL. Replacing the file, closing the editor or unmounting it releases that URL. Local `avatarSrc(c)` helper narrows `ContactCard.avatar` (`string` bare-blobId | `{blobId}`) to the URL; empty/dead/non-image blob → Avatar's initials fallback. (The `SenderCard` avatar is deliberately NOT wired — it needs a sender→contact resolve that carries the photo; see the ponytail note in `SenderCard.svelte`.)
 - **Saving contacts** requires an acknowledgement for the exact creation key or contact ID. Per-item failures keep edits and photo previews in the dialog. Updates omit unchanged photos, including older stored hashes. Only a new selection needs upload verification.
-- **vCard import**: import button → `fetch('/carddav/.../import')`.
-- **Contact import — CSV + vCard (A4)**: "Import CSV" topbar button opens `CsvImportModal.svelte`, which handles **both** `.csv` and `.vcf` (file `accept=".csv,.vcf,text/csv,text/vcard"`; it branches on the chosen file's extension via a `format` state). **CSV** is the 3-step wizard: step 1 POSTs the file to `/contacts/import/csv/preview` (multipart) for `{headers, mapping, sample}`; step 2 lets the user correct the auto-mapping per target field (firstName/lastName/fullName/email/company/jobTitle/phone/notes, index `-1` = not imported) + a dedupe `strategy` (`skip`/`overwrite`); step 3 POSTs file+`addressBookId`+`strategy`+`mapping` JSON to `/contacts/import/csv`. **vCard** is self-describing → it SKIPS the preview/column-map step (no `mapping`), reusing the same `map` step for just the strategy picker (+ a `contacts.vcf.hint` line), then POSTs file+`addressBookId`+`strategy` to `/contacts/import/vcf`. Both show `{imported, skipped, errors}` and emit `onDone` so ContactsApp refreshes. Backend (Go `internal/contacts` handler → `internal/migration` `ImportCSV`/`ImportVCF`) owns parsing + address-book ownership checks; on `imported>0` the handler bumps the contact state token (`notify_contact_state`) so other sessions / `Contact/changes` see the new rows. Keys: `contacts.import.{title,choose_file}`, `contacts.vcf.hint`.
+- **Contact import — CSV + vCard (A4)** opens `CsvImportModal.svelte` from Import CSV.
+  CSV posts the file to `/api/contacts/import/csv/preview` for headers, mapping and a
+  sample. Users can adjust the field mapping (index `-1` skips a column) and choose
+  skip or overwrite before posting the file, address book, strategy and mapping to
+  `/api/contacts/import/csv`. A `.vcf` file skips preview and mapping. The dialog
+  posts the file, address book and strategy to `/api/contacts/import/vcf`.
+  Both display imported, skipped and error counts and emit `onDone` to refresh contacts.
+  The [Rust handler](../server/crates/domains/calendar/src/http/contacts.rs) checks
+  address book ownership, parses cards and notifies other sessions after successful imports.
 - **Personal contact groups (A4)**: a "Groups" sidebar section (non-directory view) lists user-created groups with member counts; "New group" + per-group edit/delete open `ContactGroupModal.svelte` (name + member picker over the `contacts` store list + a free-email input; computes an add/remove member delta on save). Selecting a group filters the main pane to its expanded recipients via `expandGroup`. Backed by the `contactGroups` store and the `ContactGroup/*` JMAP methods. Distinct from admin/SCIM org distribution lists — these are strictly per-mailbox.
 - **Find and merge duplicates** shows a cluster of contacts sharing an address.
   Review one keeper and one removed entry at a time. A changed cluster or
@@ -924,6 +931,17 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **OrgChart** (`OrgChart.svelte`): organizational chart component.
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
+
+#### vCard preview and exchange (#1018)
+
+[Pure TypeScript](src/lib/contacts/vcardExchange.ts) and [synthetic cases](src/lib/contacts/vcardExchange.test.ts)
+cover one UTF-8 vCard 3.0 or 4.0 at a time. Limits are 64 KiB per card, 4 KiB per
+unfolded line, 128 properties and 16 entries per list. Select public names, company,
+department, title, phones, emails and HTTPS references for export. Notes stay out.
+Preview returns plain text and photo alt text without loading resources. Review
+all email or phone matches before choosing fields. No merge writes occur.
+UI, live server and device integration, photo loading policy and the isolated
+Outlook Classic comparison remain pending. Existing import and forwarding are unchanged.
 
 ---
 
