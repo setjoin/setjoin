@@ -3483,6 +3483,25 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### ERP T42 purchase confirmation and partial receipts
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT42.ts)
+and [fixtures](src/lib/erp/erpCardT42.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+`evaluateErpCardT42` replays one complete synthetic order. Confirmation checks
+the buyer grant, T26 saved and reopened line order, revisions, units, conversion,
+currency and price against the quotation and the T36 approved supplier relationship.
+Quantities are whole order units and prices are integer minor units. Grant and
+supplier validity include the start date and exclude the expiry date.
+
+Each arrival or return requires a receiver grant and matching T40 stock receipt.
+Versions advance per line. Returns consume unreserved units from the original
+receipt and lot. Outstanding quantity equals ordered minus received plus returned.
+Rejection exposes no movements or partial balances. Duplicate detection applies
+within the supplied history only. No live server, UI, database, Odoo or migration
+execution occurs. T26 forms and T44 supplier bills remain outside scope. Live
+T26, T36 and T40 integration and purchase-to-stock verification remain pending.
+
 #### First Core GA waves and Exchange qualification (#796)
 
 The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
