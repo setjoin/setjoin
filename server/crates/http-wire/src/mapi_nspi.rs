@@ -636,8 +636,7 @@ impl<'s> SessionHandle<'s> {
         Ok(())
     }
 
-    fn begin(&self, current: SessionContext<'_>, kind: RequestType) -> Result<(), Error> {
-        self.check(current)?;
+    fn check_sequence(&self, kind: RequestType) -> Result<(), Error> {
         match (&self.phase, kind, self.pending) {
             (Phase::New, RequestType::Bind, None) => Ok(()),
             (
@@ -672,7 +671,8 @@ impl<'s> SessionHandle<'s> {
         kind: RequestType,
         bytes: &'a [u8],
     ) -> Result<Frame<'a, Request>, Error> {
-        self.begin(current, kind)?;
+        self.check(current)?;
+        self.check_sequence(kind)?;
         let mut reader = Reader::new(bytes)?;
         let body = reader.request(kind)?;
         let frame = reader.finish(body)?;
@@ -685,8 +685,9 @@ impl<'s> SessionHandle<'s> {
         current: SessionContext<'_>,
         frame: &Frame<'_, Request>,
     ) -> Result<Vec<u8>, Error> {
+        self.check(current)?;
         let pending = frame.body.pending(Side::Client)?;
-        self.begin(current, pending.kind)?;
+        self.check_sequence(pending.kind)?;
         let mut writer = Writer::default();
         writer.request(&frame.body)?;
         let bytes = writer.finish(&frame.auxiliary)?;
@@ -924,6 +925,27 @@ mod tests {
         assert_eq!(
             handle.parse_request(context(), QueryRows, QUERY),
             Err(Error::InvalidSession)
+        );
+    }
+
+    #[test]
+    fn encoding_checks_session_before_row_limits() {
+        let mut handle = bound();
+        let other = SessionContext::new(8, "Sales", [1; 16]).unwrap();
+        let oversized = frame(Request::QueryRows {
+            flags: 0,
+            state: None,
+            explicit_table: None,
+            row_count: u32::MAX,
+            columns: None,
+        });
+        assert_eq!(
+            handle.encode_request(other, &oversized),
+            Err(Error::InvalidSession)
+        );
+        assert_eq!(
+            handle.encode_request(context(), &oversized),
+            Err(Error::LimitExceeded)
         );
     }
 
