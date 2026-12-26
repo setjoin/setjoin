@@ -122,6 +122,8 @@ pub fn validate_request(
     }
     if source.read_only
         || target.read_only
+        || !source.rights.allows(Permission::Read)
+        || !source.rights.allows(Permission::SetDeleted)
         || !source.rights.allows(Permission::Expunge)
         || !target.rights.allows(Permission::Insert)
     {
@@ -255,15 +257,22 @@ mod tests {
     }
 
     #[test]
-    fn sparse_matches_need_only_expunge_and_insert_and_fit_exactly() -> Result<(), Error> {
-        let expunge = evaluate(Grant::Active(&[Permission::Expunge]), "");
+    fn sparse_matches_fit_exactly_with_minimum_move_rights() -> Result<(), Error> {
+        let source_rights = evaluate(
+            Grant::Active(&[
+                Permission::Read,
+                Permission::SetDeleted,
+                Permission::Expunge,
+            ]),
+            "",
+        );
         let insert = evaluate(Grant::Active(&[Permission::Insert]), "");
-        let plan = plan_uid_move(source(&expunge), target(&insert), REQUEST, MATCHES)?;
+        let plan = plan_uid_move(source(&source_rights), target(&insert), REQUEST, MATCHES)?;
         assert_eq!(plan.messages(), MATCHES);
         assert_eq!(plan.projected_bytes(), 100);
         plan.validate_effects(FROM, TO, &[2, 8], &[2, 8])?;
         assert_eq!(
-            plan_uid_move(source(&insert), target(&expunge), REQUEST, MATCHES),
+            plan_uid_move(source(&insert), target(&source_rights), REQUEST, MATCHES),
             Err(Error::AccessDenied)
         );
         Ok(())
@@ -273,11 +282,15 @@ mod tests {
     fn check_both_effective_grants_and_read_only_even_without_matches() {
         let rights = owner();
         let revoked = evaluate(Grant::Revoked, "");
+        let no_read = evaluate(DelegateRole::Owner.grant(), "-r");
+        let no_set_deleted = evaluate(DelegateRole::Owner.grant(), "-t");
         let no_expunge = evaluate(DelegateRole::Owner.grant(), "-e");
         let no_insert = evaluate(DelegateRole::Owner.grant(), "-i");
         let from = source(&rights);
         let to = target(&rights);
         for (src, dst) in [
+            (source(&no_read), to),
+            (source(&no_set_deleted), to),
             (source(&no_expunge), to),
             (from, target(&no_insert)),
             (source(&revoked), to),

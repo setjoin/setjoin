@@ -64,7 +64,7 @@ fn check_headers(headers: &[(&str, &str)]) -> Result<(), Rejection> {
             .and_then(|n| n.checked_sub(3)) // colon and CRLF, even for empty fields
             .ok_or(Rejection::InvalidHeaders)?;
         if value.chars().any(|c| {
-            c.is_control()
+            (c.is_control() && c != '\t')
                 || matches!(
                     c,
                     '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
@@ -427,7 +427,8 @@ mod tests {
             assert_eq!(submit(Some(&[field])), Err(Suppressed));
         }
         for value in [
-            "\0", "\t", "\r", "\n", "\u{061c}", "\u{2028}", "\u{2029}", "\u{202e}", "\u{2066}",
+            "\0", "\r", "\n", "\u{0b}", "\u{85}", "\u{061c}", "\u{2028}", "\u{2029}", "\u{202e}",
+            "\u{2066}", "\u{feff}",
         ] {
             assert_eq!(submit(Some(&[("Subject", value)])), Err(InvalidHeaders));
         }
@@ -438,6 +439,26 @@ mod tests {
             Err(InvalidHeaders)
         );
         assert_eq!(submit(Some(&[("Auto-Submitted", " NO ; x=y")])), Ok(()));
+        assert_eq!(guard.events.len(), 1);
+    }
+
+    #[test]
+    fn unfolded_tabs_are_allowed_and_still_checked_for_loops_and_suppression() {
+        let mut guard = BounceDsnRateGuard::new(limits()).unwrap();
+        for field in [
+            ("X-Loop", "\tuser+TAG@EXAMPLE.TEST\t"),
+            ("X-Auto-Response-Suppress", "OOF,\tNDR"),
+        ] {
+            assert_eq!(
+                guard.try_acquire(attempt(1, A), peer(1), Some(&[field]), 0),
+                Err(Suppressed)
+            );
+        }
+        let fields = [("Subject", "one\ttwo"), ("Auto-Submitted", "\tno\t")];
+        assert_eq!(
+            guard.try_acquire(attempt(1, A), peer(1), Some(&fields), 0),
+            Ok(())
+        );
         assert_eq!(guard.events.len(), 1);
     }
 

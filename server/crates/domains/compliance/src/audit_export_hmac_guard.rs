@@ -73,7 +73,7 @@ fn authorize(
         || impersonator.is_some()
         || agent_grant.is_some()
         || user != admin
-        || !has_global(&["compliance.read"])
+        || !has_global(&["audit.export"])
     {
         return Err(Error::Forbidden);
     }
@@ -130,7 +130,7 @@ impl ExportGuard {
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n <= MAX_ENTRIES)
             .ok_or(Error::InvalidCount)?;
-        if key.iter().fold(0, |acc, byte| acc | byte) == 0 {
+        if digest::CtOutput::<Sha256>::new((*key).into()) == digest::CtOutput::new([0; 32].into()) {
             return Err(Error::InvalidKey);
         }
         Ok(Self {
@@ -324,7 +324,7 @@ mod tests {
         let user = (actor, Generation(3));
         let other = (ActorId::new(12).unwrap(), Generation(3));
         let stale = (actor, Generation(2));
-        let granted = |wanted: &[&str]| wanted == ["compliance.read"];
+        let granted = |wanted: &[&str]| wanted == ["audit.export"];
         assert_eq!(authorize(user, user, false, None, None, granted), Ok(()));
         for (admin, guest, impersonator, agent) in [
             (user, true, None, None),
@@ -338,7 +338,7 @@ mod tests {
                 Err(Error::Forbidden)
             );
         }
-        for perm in ["audit.read", "compliance.write", "audit.export", ""] {
+        for perm in ["audit.read", "compliance.read", "compliance.write", ""] {
             assert_eq!(
                 authorize(user, user, false, None, None, |required| required
                     .contains(&perm)),
@@ -418,6 +418,17 @@ mod tests {
     }
 
     #[test]
+    fn only_an_entirely_zero_key_is_rejected() {
+        let mut key = [0; 32];
+        assert_eq!(
+            ExportGuard::for_tenant(Some(7), RANGE, 30, &key).err(),
+            Some(Error::InvalidKey)
+        );
+        key[31] = 1;
+        assert!(ExportGuard::for_tenant(Some(7), RANGE, 30, &key).is_ok());
+    }
+
+    #[test]
     fn scope_and_range_must_match_even_if_relabelled_together() {
         for tenant in [None, Some(0), Some(8)] {
             assert_eq!(
@@ -432,10 +443,6 @@ mod tests {
         assert_eq!(
             ExportGuard::for_tenant(Some(0), invalid, 30, &KEY).err(),
             Some(Error::Forbidden)
-        );
-        assert_eq!(
-            ExportGuard::for_tenant(Some(7), RANGE, 30, &[0; 32]).err(),
-            Some(Error::InvalidKey)
         );
         reject(
             &[
