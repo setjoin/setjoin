@@ -160,6 +160,20 @@ describe('H09 synthetic team batch freeze and cutover', () => {
 		expectBlocked({ scan: withEdit({ duplicateNotifications: 1 }) }, 'duplicate-notifications');
 	});
 
+	it('rejects control characters and unknown operations even when the scan agrees', () => {
+		for (const patch of [
+			{ messageId: 'msg\u0000a' }, { messageId: 'msg\na' },
+			{ messageId: 'msg\u007fa' }, { messageId: 'msg\u0085a' },
+			{ operation: 'rename' as CheckedChange['operation'] }
+		]) {
+			const result = expectBlocked({
+				changes: changes.map(change => change.seq === edited.seq ? { ...change, ...patch } : change),
+				scan: withEdit(patch)
+			}, 'change-mismatch');
+			expect(result.seq).toBe(edited.seq);
+		}
+	});
+
 	it('checks each reference on its own change and rejects duplicates and unexpected receipts', () => {
 		const linked = changes.map(change => ({
 			...change, fileReferenceIds: change.seq === 12 ? ['ref-a', 'ref-b'] : []
