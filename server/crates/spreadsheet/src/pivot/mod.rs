@@ -252,6 +252,9 @@ impl PivotTable {
     pub fn definition(&self) -> &PivotDefinition {
         &self.definition
     }
+    pub(crate) fn imported_end(&self) -> Option<CellAddr> {
+        self.imported_end
+    }
     /// Untrusted cached worksheet values, for explicitly marked stale previews only.
     pub fn imported_display(&self) -> &BTreeMap<CellAddr, CellValue> {
         &self.imported_display
@@ -340,6 +343,9 @@ impl Workbook {
     }
 
     pub fn remove_pivot(&mut self, name: &str) -> bool {
+        if self.charts().iter().any(|c| c.links_pivot(name)) {
+            return false;
+        }
         let len = self.meta.pivots.len();
         self.meta
             .pivots
@@ -360,10 +366,12 @@ impl Workbook {
         }
         p.definition = definition;
         p.stale = true;
+        self.invalidate_charts();
         Ok(())
     }
 
     pub(crate) fn invalidate_pivots(&mut self) {
+        self.invalidate_charts();
         for p in &mut self.meta.pivots {
             p.stale = true;
         }
@@ -376,31 +384,45 @@ impl Workbook {
             .iter()
             .position(|p| sheet_names_equal(&p.definition.name, name))
             .ok_or_else(|| invalid("unknown pivot"))?;
-        self.meta.pivots[index].stale = true;
-        let attempt = self.build_pivot(index);
-        let pivot = &mut self.meta.pivots[index];
-        match attempt {
-            Ok(snapshot) => {
-                pivot.version = snapshot.version;
-                pivot.fingerprint = Some(snapshot.fingerprint);
-                pivot.headers = snapshot.fields.clone();
-                pivot.snapshot = Some(Arc::new(snapshot));
-                pivot.last_error = None;
-                pivot.imported_display.clear();
-                pivot.stale = false;
-                Ok(())
-            }
-            Err(err) => {
-                pivot.last_error = Some(err.to_string());
-                Err(err)
-            }
+        if !self.charts().is_empty() {
+            return self
+                .recalculate_charts(crate::recalc::RecalcMode::Full, Some(index))
+                .map(|_| ());
         }
+        let result = self.recalculate().and_then(|_| {
+            let version = self.meta.pivots[index]
+                .version
+                .checked_add(1)
+                .ok_or_else(|| invalid("version overflow"))?;
+            self.publish_pivot(index, version)
+        });
+        if let Err(err) = &result {
+            self.fail_pivot(index, err);
+        }
+        result
     }
 
-    fn build_pivot(&mut self, index: usize) -> Result<PivotSnapshot> {
-        // Rebuild the entire dependency graph first, including spill ghosts and
-        // formulas outside the source. Never fall back to imported <v> values.
-        self.recalculate()?;
+    pub(crate) fn fail_pivot(&mut self, index: usize, err: &Error) {
+        let pivot = &mut self.meta.pivots[index];
+        pivot.stale = true;
+        pivot.last_error = Some(err.to_string());
+    }
+
+    /// Both callers have already calculated cells, including spill ghosts.
+    pub(crate) fn publish_pivot(&mut self, index: usize, version: u64) -> Result<()> {
+        let snapshot = self.build_pivot(index, version)?;
+        let pivot = &mut self.meta.pivots[index];
+        pivot.version = snapshot.version;
+        pivot.fingerprint = Some(snapshot.fingerprint);
+        pivot.headers = snapshot.fields.clone();
+        pivot.snapshot = Some(Arc::new(snapshot));
+        pivot.last_error = None;
+        pivot.imported_display.clear();
+        pivot.stale = false;
+        Ok(())
+    }
+
+    fn build_pivot(&self, index: usize, version: u64) -> Result<PivotSnapshot> {
         let pivot = &self.meta.pivots[index];
         let def = &pivot.definition;
         if self.sheet_by_name(&def.sheet).is_none() {
@@ -512,10 +534,7 @@ impl Workbook {
         }
         let mut result = PivotSnapshot {
             definition: def.clone(),
-            version: pivot
-                .version
-                .checked_add(1)
-                .ok_or_else(|| invalid("version overflow"))?,
+            version,
             fingerprint: fingerprint.0,
             fields,
             records,
@@ -584,7 +603,7 @@ impl Workbook {
     }
 }
 
-fn shift(a: u32, b: u32, edit: GridEdit) -> Result<Option<(u32, u32)>> {
+pub(crate) fn shift(a: u32, b: u32, edit: GridEdit) -> Result<Option<(u32, u32)>> {
     match edit {
         GridEdit::DeleteRows { .. } | GridEdit::DeleteColumns { .. } => {
             Ok(shift_range_for_delete(a, b, edit.at(), edit.count()))

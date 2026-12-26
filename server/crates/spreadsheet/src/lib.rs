@@ -41,11 +41,11 @@
 //!   R1C1-shaped references refuse grid edits; other unsupported constructs
 //!   refuse the package at open.
 //!
-//! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
+//! VBA/macros, external links, drawings outside the [chart profile](charts), pictures/OLE/controls,
 //! comments, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
 //! formula references, shared/dataTable formulas and ISO `t="d"` cells are refused.
-//! Internal pivots use the workbook date system and require explicit refresh.
+//! Internal pivots use the workbook date system. Linked pivots refresh with charts.
 //! See [`pivot`] for the public model.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
@@ -84,6 +84,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+pub mod charts;
 mod conditional_format;
 mod date;
 mod error;
