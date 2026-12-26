@@ -2666,6 +2666,16 @@ UTC day. Even a reviewed match leaves the product unverified and the pilot close
 Live server authorization, signature and artifact verification, persistence,
 UI integration and device checks remain pending.
 
+#### Pre-GA zero-legacy cutover (#756)
+
+The [pure TypeScript checklist](src/lib/governance/zeroLegacyCutoverChecklist.ts)
+and [synthetic tests](src/lib/governance/zeroLegacyCutoverChecklist.test.ts)
+cover four local Stage-0 waves. Each check requires one matching candidate
+SHA-256. Wave 4 also requires the raw V001 SHA-256. Missing or pending checks
+block readiness. The checklist compares supplied digests and performs no scans.
+Cutover stays default-OFF even when every synthetic check passes. Live server,
+UI and E2E verification remain pending.
+
 #### Personal sync issues and retries (#756)
 
 Use [the current personal session](src/lib/offline/personalSession.ts) and
