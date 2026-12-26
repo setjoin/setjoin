@@ -17,12 +17,12 @@ DECLARE
   v_state     BIGINT;
   v_found     TEXT[] := ARRAY[]::TEXT[];
 BEGIN
-  v_state := entity_state(p_mailbox_id, 'Task');
+  v_state := public.entity_state(p_mailbox_id, 'Task');
 
   FOR v_row IN
     WITH requested AS (
       SELECT t.*
-      FROM tasks t
+      FROM public.tasks t
       WHERE t.mailbox_id = p_mailbox_id
         AND (p_ids IS NULL OR t.id = ANY(p_ids))
         -- Personal/shared split (shared task lists Phase 1): the unfiltered
@@ -34,13 +34,16 @@ BEGIN
         -- unchanged; list tasks keep mailbox_id = the creating member).
         AND (p_ids IS NOT NULL OR t.list_id IS NULL)
     )
-    SELECT t.*, u.email AS assignee_email, u.display_name AS assignee_name
+    SELECT t.*, m.id AS live_message_id, m.received_at AS live_received_at, u.email AS assignee_email, u.display_name AS assignee_name
     FROM requested t
+    LEFT JOIN public.messages m ON m.mailbox_id = p_mailbox_id AND m.id = t.linked_message_id
+      AND m.received_at = t.linked_message_received_at AND NOT m.is_deleted
+      AND public.check_user_app_entitlement((SELECT user_id FROM public.mailboxes WHERE id = p_mailbox_id), 'mail')
     -- A direct users join under application RLS only labels the caller.
     -- Resolve visible people once, and skip the directory on unassigned lists.
     LEFT JOIN (
       SELECT v.id, v.email, v.display_name
-      FROM directory_visible_users(p_mailbox_id) v
+      FROM public.directory_visible_users(p_mailbox_id) v
       WHERE EXISTS (SELECT 1 FROM requested WHERE assignee_user_id IS NOT NULL)
     ) u ON u.id = t.assignee_user_id
     -- Manual sort_order (QoL #20) leads: the client renders tasks in the order
@@ -63,7 +66,8 @@ BEGIN
       'assigneeEmail', v_row.assignee_email,
       'assigneeName', v_row.assignee_name,
       'parentId', v_row.parent_id::TEXT,
-      'linkedMessageId', v_row.linked_message_id::TEXT,
+      'linkedMessageId', v_row.live_message_id::TEXT,
+      'linkedMessageReceivedAt', v_row.live_received_at,
       'linkedEventId', v_row.linked_event_id::TEXT,
       'categories', v_row.categories,
       'recurrenceRule', v_row.rrule,
@@ -75,13 +79,13 @@ BEGIN
     v_found := v_found || v_row.id::TEXT;
   END LOOP;
 
-  RETURN build_jmap_get_response(
+  RETURN public.build_jmap_get_response(
     p_mailbox_id, v_state, v_result, v_found,
     CASE WHEN p_ids IS NOT NULL
       THEN ARRAY(SELECT x::TEXT FROM unnest(p_ids) AS x) END
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION jmap_task_query(
   p_mailbox_id  BIGINT,
@@ -94,51 +98,25 @@ DECLARE
   v_state       BIGINT;
   v_ids         TEXT[];  -- JMAP Id[] is strings; BIGINT[] here fed numeric ids to Task/get ([]string) and 400'd every load
   v_total       INT;
-  -- Personal/shared split (shared task lists Phase 1): Task/query is always
-  -- the personal-view listing (no explicit-id deep-link concept here, unlike
-  -- Task/get) — a list task never appears in it, full stop.
-  v_where       TEXT := 'mailbox_id = $1 AND list_id IS NULL';
-  v_order       TEXT := 'sort_order ASC, priority DESC, due_at NULLS LAST, created_at DESC';
-  v_pat         TEXT;
 BEGIN
-  v_state := entity_state(p_mailbox_id, 'Task');
+  v_state := public.entity_state(p_mailbox_id, 'Task');
 
-  IF p_filter IS NOT NULL THEN
-    IF p_filter ? 'status' THEN
-      v_where := v_where || format(' AND status = %L', p_filter->>'status');
-    END IF;
-    IF p_filter ? 'assignee' THEN
-      v_where := v_where || format(' AND assignee_user_id = %s', (p_filter->>'assignee')::BIGINT);
-    END IF;
-    IF p_filter ? 'beforeDue' THEN
-      v_where := v_where || format(' AND due_at < %L', p_filter->>'beforeDue');
-    END IF;
-    IF p_filter ? 'afterDue' THEN
-      v_where := v_where || format(' AND due_at > %L', p_filter->>'afterDue');
-    END IF;
-    IF p_filter ? 'text' THEN
-      v_pat := '%' || (p_filter->>'text') || '%';
-      v_where := v_where || format(' AND (title ILIKE %L OR description ILIKE %L)',
-        v_pat, v_pat);
-    END IF;
-    IF p_filter ? 'hasParent' THEN
-      IF (p_filter->>'hasParent')::BOOL THEN
-        v_where := v_where || ' AND parent_id IS NOT NULL';
-      ELSE
-        v_where := v_where || ' AND parent_id IS NULL';
-      END IF;
-    END IF;
-  END IF;
-
-  EXECUTE format('SELECT COUNT(*) FROM tasks WHERE %s', v_where)
-    INTO v_total USING p_mailbox_id;
-
-  EXECUTE format(
-    'SELECT array_agg(id::TEXT) FROM (
-      SELECT id FROM tasks WHERE %s ORDER BY %s LIMIT %s OFFSET %s
-    ) sub',
-    v_where, v_order, p_limit, p_position
-  ) INTO v_ids USING p_mailbox_id;
+  p_filter := COALESCE(NULLIF(p_filter, 'null'::JSONB), '{}'::JSONB);
+  WITH matching AS (
+    SELECT id, sort_order, priority, due_at, created_at FROM public.tasks
+    WHERE mailbox_id = p_mailbox_id AND list_id IS NULL
+      AND (NOT (p_filter ? 'status') OR status = p_filter->>'status')
+      AND (NOT (p_filter ? 'assignee') OR assignee_user_id = (p_filter->>'assignee')::BIGINT)
+      AND (NOT (p_filter ? 'beforeDue') OR due_at < (p_filter->>'beforeDue')::TIMESTAMPTZ)
+      AND (NOT (p_filter ? 'afterDue') OR due_at > (p_filter->>'afterDue')::TIMESTAMPTZ)
+      AND (NOT (p_filter ? 'text') OR title ILIKE '%' || (p_filter->>'text') || '%'
+           OR description ILIKE '%' || (p_filter->>'text') || '%')
+      AND (NOT (p_filter ? 'hasParent') OR (parent_id IS NOT NULL) = (p_filter->>'hasParent')::BOOL)
+  )
+  SELECT count(*), ARRAY(SELECT id::TEXT FROM matching
+      ORDER BY sort_order, priority DESC, due_at NULLS LAST, created_at DESC, id
+      LIMIT p_limit OFFSET p_position)
+  INTO v_total, v_ids FROM matching;
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -149,7 +127,7 @@ BEGIN
     'ids', COALESCE(to_jsonb(v_ids), '[]'::JSONB)
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- Real Task/changes deltas (A4). The trg_journal_task trigger (V095) records
 -- created/updated/destroyed rows in jmap_changes_journal at each bump of the
@@ -186,10 +164,10 @@ DECLARE
   v_body           TEXT;
 BEGIN
   SELECT email, display_name INTO v_owner_email, v_owner_name
-  FROM mailboxes WHERE id = p_owner_mailbox_id;
+  FROM public.mailboxes WHERE id = p_owner_mailbox_id;
 
   SELECT email INTO v_assignee_email
-  FROM mailboxes WHERE user_id = p_assignee_id AND is_primary;
+  FROM public.mailboxes WHERE user_id = p_assignee_id AND is_primary;
 
   IF v_assignee_email IS NULL THEN
     RETURN; -- no primary mailbox to deliver into (defensive; nothing to notify)
@@ -198,7 +176,7 @@ BEGIN
   v_body := COALESCE(v_owner_name, v_owner_email, 'Someone') ||
     ' assigned you a task: ' || COALESCE(p_title, 'Untitled Task');
 
-  PERFORM deliver(
+  PERFORM public.deliver(
     'task-assign/' || p_task_id::TEXT || '/' || extract(epoch FROM clock_timestamp())::BIGINT,
     '<task-assign-' || p_task_id::TEXT || '-' || extract(epoch FROM clock_timestamp())::BIGINT || '@mailserver.local>',
     COALESCE(v_owner_email, 'tasks@mailserver.local'),
@@ -213,7 +191,7 @@ BEGIN
     'pass', NULL, NULL, 0.0, NULL
   );
 END;
-$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER;
+$$ LANGUAGE plpgsql VOLATILE SECURITY INVOKER SET search_path = pg_catalog, public;
 
 -- task_checklist_normalize (QoL #21): validate + normalize a client-supplied
 -- checklist array — each item needs a non-empty `text` and (optional) boolean
@@ -257,13 +235,62 @@ BEGIN
   END LOOP;
   RETURN v_out;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
+-- A key is derived only after locking the exact accessible message partition row.
+-- A hard delete nulls the FK pair. Its original creation key stays private.
+CREATE OR REPLACE FUNCTION task_message_key(
+  p_mailbox_id BIGINT, p_message_id BIGINT, p_received_at TIMESTAMPTZ
+) RETURNS TEXT AS $$
+BEGIN
+  PERFORM 1 FROM public.messages m JOIN public.mailboxes mb ON mb.id = m.mailbox_id
+  WHERE m.mailbox_id = p_mailbox_id AND m.id = p_message_id
+    AND m.received_at = p_received_at AND NOT m.is_deleted
+    AND public.check_user_app_entitlement(mb.user_id, 'mail') FOR SHARE OF m;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  RETURN encode(sha256(convert_to(concat_ws(':', p_mailbox_id, p_message_id,
+    to_char(p_received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')), 'UTF8')), 'hex');
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
+
+-- Run after recurring successors are inserted. Only an owner edit may change mail.
+CREATE OR REPLACE FUNCTION finish_task_followup(
+  p_mailbox_id BIGINT, p_task_id BIGINT, p_actor_id BIGINT
+) RETURNS VOID AS $$
+DECLARE
+  v_message_id BIGINT;
+  v_received_at TIMESTAMPTZ;
+BEGIN
+  SELECT t.linked_message_id, t.linked_message_received_at INTO v_message_id, v_received_at
+  FROM public.tasks t JOIN public.mailboxes mb ON mb.id = t.mailbox_id AND mb.user_id = p_actor_id
+  WHERE t.id = p_task_id AND t.mailbox_id = p_mailbox_id
+    AND t.status IN ('completed','cancelled');
+  IF v_message_id IS NULL OR NOT public.check_user_app_entitlement(p_actor_id, 'mail') THEN RETURN; END IF;
+
+  PERFORM 1 FROM public.messages WHERE id = v_message_id AND received_at = v_received_at
+    AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
+  IF NOT FOUND THEN RETURN; END IF;
+  UPDATE public.messages SET is_flagged = FALSE, flag_due_at = NULL, flag_reminder_at = NULL
+  WHERE id = v_message_id AND received_at = v_received_at AND mailbox_id = p_mailbox_id
+    AND NOT is_deleted AND (is_flagged OR flag_due_at IS NOT NULL OR flag_reminder_at IS NOT NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id AND linked_message_id = v_message_id
+        AND linked_message_received_at = v_received_at AND status NOT IN ('completed','cancelled')
+    );
+  IF FOUND THEN
+    PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_message_id);
+    PERFORM public.notify_state_change(p_mailbox_id, NULL, v_message_id, 'updated');
+  END IF;
+END;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_create(
   p_mailbox_id BIGINT,
   p_creates    JSONB
 ) RETURNS JSONB AS $$
 DECLARE
+  v_key           TEXT;
+  v_constraint    TEXT;
   v_client_key    TEXT;
   v_obj           JSONB;
   v_id            BIGINT;
@@ -277,9 +304,9 @@ DECLARE
   v_user_ids      BIGINT[];
   v_mailbox_ids   BIGINT[];
 BEGIN
-  v_old_state := entity_state(p_mailbox_id, 'Task');
+  v_old_state := public.entity_state(p_mailbox_id, 'Task');
 
-  SELECT user_id INTO v_owner_user_id FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT user_id INTO v_owner_user_id FROM public.mailboxes WHERE id = p_mailbox_id;
 
   -- Canonical lock order: users (sorted) -> mailboxes (sorted, incl. assignees' primary mailboxes) -> tasks.
   SELECT array_agg(DISTINCT u_id ORDER BY u_id) INTO v_user_ids
@@ -288,13 +315,13 @@ BEGIN
     UNION
     SELECT ri.user_id AS u_id
       FROM jsonb_each(p_creates) e(k, obj)
-      CROSS JOIN LATERAL resolve_identity(NULLIF(btrim(e.obj->>'assigneeEmail'), '')) ri
+      CROSS JOIN LATERAL public.resolve_identity(NULLIF(btrim(e.obj->>'assigneeEmail'), '')) ri
      WHERE NULLIF(btrim(e.obj->>'assigneeEmail'), '') IS NOT NULL
        AND ri.user_id IS NOT NULL
   ) u;
 
   IF v_user_ids IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
   END IF;
 
   SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
@@ -302,13 +329,13 @@ BEGIN
     SELECT p_mailbox_id AS mb_id
     UNION
     SELECT mb.id AS mb_id
-      FROM mailboxes mb
+      FROM public.mailboxes mb
      WHERE v_user_ids IS NOT NULL
        AND mb.user_id = ANY(v_user_ids)
        AND mb.is_primary
   ) m;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
 
   FOR v_client_key, v_obj IN SELECT * FROM jsonb_each(p_creates)
   LOOP
@@ -323,7 +350,7 @@ BEGIN
       v_email := NULLIF(btrim(v_obj->>'assigneeEmail'), '');
       v_assignee_id := NULL;
       IF v_email IS NOT NULL THEN
-        SELECT user_id INTO v_assignee_id FROM resolve_identity(v_email);
+        SELECT user_id INTO v_assignee_id FROM public.resolve_identity(v_email);
         IF v_assignee_id IS NULL THEN
           RAISE EXCEPTION 'assigneeEmail % does not resolve to an internal user', v_email
             USING ERRCODE = 'BZ040',
@@ -331,16 +358,25 @@ BEGIN
         END IF;
       END IF;
 
-      INSERT INTO tasks (
+      v_key := NULL;
+      IF v_obj->>'linkedMessageId' IS NOT NULL OR v_obj->>'linkedMessageReceivedAt' IS NOT NULL THEN
+        v_key := public.task_message_key(p_mailbox_id, (v_obj->>'linkedMessageId')::BIGINT,
+                                  (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ);
+        IF v_key IS NULL THEN
+          v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','notFound'));
+          CONTINUE;
+        END IF;
+      END IF;
+      INSERT INTO public.tasks (
         mailbox_id, parent_id, title, description, status, priority,
         start_at, due_at, reminder_at, assignee_user_id,
-        linked_message_id, linked_message_received_at, linked_event_id,
+        source_dedup_key, linked_message_id, linked_message_received_at, linked_event_id,
         categories, rrule, sort_order, checklist, jmap_state
       ) VALUES (
         p_mailbox_id,
         -- Reference ids come from client JSON; null any that don't belong to this
         -- mailbox so a task can't carry a dangling cross-tenant parent/link.
-        (SELECT id FROM tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
+        (SELECT id FROM public.tasks WHERE id = (v_obj->>'parentId')::BIGINT AND mailbox_id = p_mailbox_id),
         COALESCE(v_obj->>'title', 'Untitled Task'),
         v_obj->>'description',
         COALESCE(v_obj->>'status', 'needs-action'),
@@ -349,34 +385,34 @@ BEGIN
         (v_obj->>'dueAt')::TIMESTAMPTZ,
         (v_obj->>'reminderAt')::TIMESTAMPTZ,
         v_assignee_id,
-        (SELECT id FROM messages WHERE id = (v_obj->>'linkedMessageId')::BIGINT AND mailbox_id = p_mailbox_id),
+        v_key, (v_obj->>'linkedMessageId')::BIGINT,
         (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ,
-        (SELECT ce.id FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id
+        (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
           WHERE ce.id = (v_obj->>'linkedEventId')::BIGINT AND c.mailbox_id = p_mailbox_id),
         COALESCE(array(SELECT jsonb_array_elements_text(v_obj->'categories')), '{}'),
         v_obj->>'recurrenceRule',
         -- QoL #20: a brand-new task lands at the END of the manual order. A client
         -- sortOrder is honoured if sent, else MAX+1 for this mailbox.
         COALESCE((v_obj->>'sortOrder')::DOUBLE PRECISION,
-                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)),
+                 (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)),
         -- QoL #21: validate + assign item ids (defaults to '[]' when absent).
-        task_checklist_normalize(v_obj->'checklist'),
+        public.task_checklist_normalize(v_obj->'checklist'),
         -- The Task/changes token is MAX(tasks.jmap_state). A literal 1 would not
         -- advance the cursor when the mailbox already has tasks past state 1, so a
         -- state-polling client would miss the create. Stamp MAX+1 (monotonic).
-        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)
+        (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)
       )
       RETURNING id INTO v_id;
 
       -- Push on 'task:{mailbox_id}' through the task seam (the per-row jmap_state
       -- bump above already advanced the Task/changes token; the seam is push-only).
-      PERFORM notify_task_state(p_mailbox_id, 'task_created', v_id);
+      PERFORM public.notify_task_state(p_mailbox_id, 'task_created', v_id);
 
       -- Assigned to someone other than the owner → notify them (closes the silent
       -- no-op). Nested BEGIN/EXCEPTION: a notify failure must not undo the create.
       IF v_assignee_id IS NOT NULL AND v_assignee_id IS DISTINCT FROM v_owner_user_id THEN
         BEGIN
-          PERFORM notify_task_assignee(p_mailbox_id, v_id, v_assignee_id, v_obj->>'title');
+          PERFORM public.notify_task_assignee(p_mailbox_id, v_id, v_assignee_id, v_obj->>'title');
         EXCEPTION WHEN OTHERS THEN
           NULL; -- ponytail: best-effort notification, not load-bearing for the create
         END;
@@ -385,14 +421,18 @@ BEGIN
       v_created := v_created || jsonb_build_object(
         v_client_key, jsonb_build_object('id', v_id::TEXT)
       );
-    EXCEPTION WHEN OTHERS THEN
+    EXCEPTION WHEN unique_violation THEN
+      GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+      IF v_constraint <> 'tasks_mailbox_source_dedup_uidx' THEN RAISE; END IF;
+      v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','alreadyExists'));
+    WHEN OTHERS THEN
       v_notCreated := v_notCreated || jsonb_build_object(
         v_client_key, jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed')
       );
     END;
   END LOOP;
 
-  v_new_state := entity_state(p_mailbox_id, 'Task');
+  v_new_state := public.entity_state(p_mailbox_id, 'Task');
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -402,7 +442,7 @@ BEGIN
     'notCreated', v_notCreated
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_update(
   p_mailbox_id BIGINT,
@@ -420,7 +460,8 @@ DECLARE
   v_prev_status  TEXT;
   v_prev_assignee BIGINT;
   v_prev_due     TIMESTAMPTZ;
-  v_row          tasks%ROWTYPE;
+  v_prev_reminder TIMESTAMPTZ;
+  v_row          public.tasks%ROWTYPE;
   v_anchor       TIMESTAMPTZ;
   v_next         TIMESTAMPTZ;
   v_delta        INTERVAL;
@@ -433,7 +474,7 @@ DECLARE
   v_mailbox_ids   BIGINT[];
   v_list_ids      BIGINT[];
 BEGIN
-  SELECT user_id INTO v_owner_user_id FROM mailboxes WHERE id = p_mailbox_id;
+  SELECT user_id INTO v_owner_user_id FROM public.mailboxes WHERE id = p_mailbox_id;
 
   SELECT array_agg(DISTINCT k::BIGINT ORDER BY k::BIGINT) INTO v_update_ids
   FROM jsonb_object_keys(COALESCE(p_updates, '{}'::JSONB)) AS k
@@ -446,13 +487,13 @@ BEGIN
     UNION
     SELECT ri.user_id AS u_id
       FROM jsonb_each(COALESCE(p_updates, '{}'::JSONB)) e(k, patch)
-      CROSS JOIN LATERAL resolve_identity(NULLIF(btrim(e.patch->>'assigneeEmail'), '')) ri
+      CROSS JOIN LATERAL public.resolve_identity(NULLIF(btrim(e.patch->>'assigneeEmail'), '')) ri
      WHERE (e.patch ? 'assigneeEmail')
        AND NULLIF(btrim(e.patch->>'assigneeEmail'), '') IS NOT NULL
        AND ri.user_id IS NOT NULL
     UNION
     SELECT t.assignee_user_id AS u_id
-      FROM tasks t
+      FROM public.tasks t
      WHERE v_update_ids IS NOT NULL
        AND t.id = ANY(v_update_ids)
        AND t.mailbox_id = p_mailbox_id
@@ -460,7 +501,7 @@ BEGIN
   ) u;
 
   IF v_user_ids IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id = ANY(v_user_ids) ORDER BY id FOR KEY SHARE;
   END IF;
 
   SELECT array_agg(DISTINCT mb_id ORDER BY mb_id) INTO v_mailbox_ids
@@ -468,23 +509,23 @@ BEGIN
     SELECT p_mailbox_id AS mb_id
     UNION
     SELECT mb.id AS mb_id
-      FROM mailboxes mb
+      FROM public.mailboxes mb
      WHERE v_user_ids IS NOT NULL
        AND mb.user_id = ANY(v_user_ids)
        AND mb.is_primary
   ) m;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
 
   IF v_update_ids IS NOT NULL THEN
     SELECT array_agg(DISTINCT list_id ORDER BY list_id) INTO v_list_ids
-      FROM tasks
+      FROM public.tasks
      WHERE id = ANY(v_update_ids)
        AND mailbox_id = p_mailbox_id
        AND list_id IS NOT NULL;
     IF v_list_ids IS NOT NULL THEN
       -- Tolerate 0 rows under FORCE RLS (non-owner member editing a shared-list task via personal surface).
-      PERFORM 1 FROM task_lists WHERE id = ANY(v_list_ids) ORDER BY id FOR NO KEY UPDATE;
+      PERFORM 1 FROM public.task_lists WHERE id = ANY(v_list_ids) ORDER BY id FOR NO KEY UPDATE;
     END IF;
   END IF;
 
@@ -500,7 +541,7 @@ BEGIN
       IF v_assignee_set THEN
         v_email := NULLIF(btrim(v_patch->>'assigneeEmail'), '');
         IF v_email IS NOT NULL THEN
-          SELECT user_id INTO v_assignee_id FROM resolve_identity(v_email);
+          SELECT user_id INTO v_assignee_id FROM public.resolve_identity(v_email);
           IF v_assignee_id IS NULL THEN
             RAISE EXCEPTION 'assigneeEmail % does not resolve to an internal user', v_email
               USING ERRCODE = 'BZ040',
@@ -512,17 +553,25 @@ BEGIN
       -- Prior status (recurring-completion transition) + prior assignee (so we can
       -- tell an ACTUAL reassignment from a re-save of the same assignee) — SET refs
       -- see OLD values but the decisions below run after the UPDATE, so capture here.
-      SELECT status, assignee_user_id, due_at INTO v_prev_status, v_prev_assignee, v_prev_due
-      FROM tasks WHERE id = v_id AND mailbox_id = p_mailbox_id;
+      SELECT status, assignee_user_id, due_at, reminder_at
+      INTO v_prev_status, v_prev_assignee, v_prev_due, v_prev_reminder
+      FROM public.tasks WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
 
-      UPDATE tasks SET
+      IF (v_patch->>'linkedMessageId' IS NOT NULL OR
+          (NOT v_patch ? 'linkedMessageId' AND v_patch->>'linkedMessageReceivedAt' IS NOT NULL))
+         AND public.task_message_key(p_mailbox_id, (v_patch->>'linkedMessageId')::BIGINT,
+                              (v_patch->>'linkedMessageReceivedAt')::TIMESTAMPTZ) IS NULL THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT, jsonb_build_object('type','notFound'));
+        CONTINUE;
+      END IF;
+      UPDATE public.tasks SET
         title = COALESCE(v_patch->>'title', title),
         description = COALESCE(v_patch->>'description', description),
         status = COALESCE(v_patch->>'status', status),
         priority = COALESCE((v_patch->>'priority')::INT, priority),
-        start_at = COALESCE((v_patch->>'startAt')::TIMESTAMPTZ, start_at),
-        due_at = COALESCE((v_patch->>'dueAt')::TIMESTAMPTZ, due_at),
-        reminder_at = COALESCE((v_patch->>'reminderAt')::TIMESTAMPTZ, reminder_at),
+        start_at = CASE WHEN v_patch ? 'startAt' THEN (v_patch->>'startAt')::TIMESTAMPTZ ELSE start_at END,
+        due_at = CASE WHEN v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ ELSE due_at END,
+        reminder_at = CASE WHEN v_patch ? 'reminderAt' THEN (v_patch->>'reminderAt')::TIMESTAMPTZ ELSE reminder_at END,
         completed_at = CASE
           WHEN v_patch->>'status' = 'completed' AND status != 'completed' AND NOT v_patch ? 'completedAt' THEN now()
           WHEN v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
@@ -532,14 +581,14 @@ BEGIN
           ELSE completed_at
         END,
         assignee_user_id = CASE WHEN v_assignee_set THEN v_assignee_id ELSE assignee_user_id END,
-        -- Only accept a linked id that belongs to this mailbox; a foreign/absent id
-        -- resolves to NULL → COALESCE keeps the existing value (no dangling ref written).
-        linked_message_id = COALESCE(
-          (SELECT id FROM messages WHERE id = (v_patch->>'linkedMessageId')::BIGINT AND mailbox_id = p_mailbox_id),
-          linked_message_id),
-        linked_message_received_at = COALESCE((v_patch->>'linkedMessageReceivedAt')::TIMESTAMPTZ, linked_message_received_at),
+        linked_message_id = CASE WHEN v_patch ? 'linkedMessageId'
+          THEN (v_patch->>'linkedMessageId')::BIGINT ELSE linked_message_id END,
+        linked_message_received_at = CASE WHEN v_patch ? 'linkedMessageId'
+          THEN CASE WHEN v_patch->>'linkedMessageId' IS NOT NULL
+                    THEN (v_patch->>'linkedMessageReceivedAt')::TIMESTAMPTZ END
+          ELSE linked_message_received_at END,
         linked_event_id = COALESCE(
-          (SELECT ce.id FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id
+          (SELECT ce.id FROM public.calendar_events ce JOIN public.calendars c ON c.id = ce.calendar_id
             WHERE ce.id = (v_patch->>'linkedEventId')::BIGINT AND c.mailbox_id = p_mailbox_id),
           linked_event_id),
         -- Subtask parent (guard on `? 'parentId'` so a plain edit leaves it alone):
@@ -548,7 +597,7 @@ BEGIN
         -- cross-tenant or self-cyclic parent). An explicit null/'' clears the parent.
         parent_id = CASE
           WHEN v_patch ? 'parentId' THEN
-            (SELECT id FROM tasks WHERE id = NULLIF(v_patch->>'parentId', '')::BIGINT
+            (SELECT id FROM public.tasks WHERE id = NULLIF(v_patch->>'parentId', '')::BIGINT
                AND mailbox_id = p_mailbox_id AND id <> v_id)
           ELSE parent_id
         END,
@@ -560,15 +609,14 @@ BEGIN
         -- on an unrelated edit must not wipe the checklist — task_checklist_normalize
         -- returns '[]' for a NULL input, so a plain COALESCE would clobber it).
         checklist = CASE WHEN v_patch ? 'checklist'
-          THEN task_checklist_normalize(v_patch->'checklist') ELSE checklist END,
+          THEN public.task_checklist_normalize(v_patch->'checklist') ELSE checklist END,
         updated_at = now(),
         jmap_state = jmap_state + 1
       WHERE id = v_id AND mailbox_id = p_mailbox_id
       RETURNING * INTO v_row;
 
       IF FOUND THEN
-        v_updated := v_updated || to_jsonb(v_id);
-        PERFORM notify_task_state(p_mailbox_id, 'task_updated', v_id);
+        PERFORM public.notify_task_state(p_mailbox_id, 'task_updated', v_id);
 
         -- C1 fix: a shared-list task (v_row.list_id NOT NULL) still carries the
         -- CREATOR's mailbox_id, so it is reachable through this personal Task/set
@@ -576,7 +624,7 @@ BEGIN
         -- destroying it here silently skipped task_lists.state_seq — other
         -- members' task_list_tasks poll never saw the change (state token frozen).
         IF v_row.list_id IS NOT NULL THEN
-          PERFORM notify_task_list_state(v_row.list_id, 'task_updated', v_id);
+          PERFORM public.notify_task_list_state(v_row.list_id, 'task_updated', v_id);
         END IF;
 
         -- Change history (QoL #17): record a task_activity row whenever status,
@@ -584,17 +632,17 @@ BEGIN
         -- unified feed, written alongside the notify_task_assignee call below (not
         -- a new mechanism). author = the mailbox owner; meta carries old→new.
         IF v_row.status IS DISTINCT FROM v_prev_status THEN
-          INSERT INTO task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
           VALUES (v_id, p_mailbox_id, v_owner_user_id, 'status_change',
                   jsonb_build_object('old', v_prev_status, 'new', v_row.status));
         END IF;
         IF v_row.assignee_user_id IS DISTINCT FROM v_prev_assignee THEN
-          INSERT INTO task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
           VALUES (v_id, p_mailbox_id, v_owner_user_id, 'assignee_change',
                   jsonb_build_object('old', v_prev_assignee, 'new', v_row.assignee_user_id));
         END IF;
         IF v_row.due_at IS DISTINCT FROM v_prev_due THEN
-          INSERT INTO task_activity (task_id, mailbox_id, author_user_id, kind, meta)
+          INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)
           VALUES (v_id, p_mailbox_id, v_owner_user_id, 'due_change',
                   jsonb_build_object('old', v_prev_due, 'new', v_row.due_at));
         END IF;
@@ -606,7 +654,7 @@ BEGIN
            AND v_assignee_id IS DISTINCT FROM v_owner_user_id
            AND v_assignee_id IS DISTINCT FROM v_prev_assignee THEN
           BEGIN
-            PERFORM notify_task_assignee(p_mailbox_id, v_id, v_assignee_id, v_row.title);
+            PERFORM public.notify_task_assignee(p_mailbox_id, v_id, v_assignee_id, v_row.title);
           EXCEPTION WHEN OTHERS THEN
             NULL; -- ponytail: best-effort notification, not load-bearing for the update
           END;
@@ -632,7 +680,7 @@ BEGIN
             -- point, so the forward sequence/phase is preserved) and take the first
             -- occurrence strictly after it. UNTIL (absolute) still bounds the walk.
             SELECT MIN(occ_start) INTO v_next
-            FROM expand_recurrence(v_anchor, v_anchor, v_row.rrule,
+            FROM public.expand_recurrence(v_anchor, v_anchor, v_row.rrule,
                                    v_anchor + INTERVAL '1 microsecond',
                                    'infinity'::TIMESTAMPTZ)
             WHERE occ_start > v_anchor;
@@ -644,7 +692,7 @@ BEGIN
                 THEN regexp_replace(v_row.rrule, 'COUNT=\d+', 'COUNT=' || (v_rr_count - 1))
                 ELSE v_row.rrule END;
 
-              INSERT INTO tasks (
+              INSERT INTO public.tasks (
                 mailbox_id, parent_id, title, description, status, priority,
                 start_at, due_at, reminder_at, assignee_user_id,
                 linked_message_id, linked_message_received_at, linked_event_id,
@@ -659,15 +707,24 @@ BEGIN
                 v_row.linked_message_id, v_row.linked_message_received_at, v_row.linked_event_id,
                 v_row.categories, v_new_rrule,
                 -- QoL #20: the spawned successor appends at the end of the manual order.
-                (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id),
-                (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM tasks WHERE mailbox_id = p_mailbox_id)
+                (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id),
+                (SELECT COALESCE(MAX(jmap_state), 0) + 1 FROM public.tasks WHERE mailbox_id = p_mailbox_id)
               )
               RETURNING id INTO v_new_id;
 
-              PERFORM notify_task_state(p_mailbox_id, 'task_created', v_new_id);
+              PERFORM public.notify_task_state(p_mailbox_id, 'task_created', v_new_id);
             END IF;
           END IF;
         END IF;
+        IF v_row.reminder_at IS DISTINCT FROM v_prev_reminder
+           OR v_prev_status IN ('completed','cancelled')
+           OR v_row.status IN ('completed','cancelled') THEN
+          PERFORM public.cancel_source_reminders(v_row.mailbox_id, 'task', v_id);
+        END IF;
+        IF v_prev_status NOT IN ('completed','cancelled') AND v_row.status IN ('completed','cancelled') THEN
+          PERFORM public.finish_task_followup(v_row.mailbox_id, v_id, v_owner_user_id);
+        END IF;
+        v_updated := v_updated || to_jsonb(v_id);
       ELSE
         v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
           jsonb_build_object('type', 'notFound', 'description', 'task not found'));
@@ -678,7 +735,7 @@ BEGIN
     END;
   END LOOP;
 
-  v_new_state := entity_state(p_mailbox_id, 'Task');
+  v_new_state := public.entity_state(p_mailbox_id, 'Task');
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -688,7 +745,7 @@ BEGIN
     'notUpdated', v_notUpdated
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 CREATE OR REPLACE FUNCTION jmap_task_set_destroy(
   p_mailbox_id BIGINT,
@@ -702,31 +759,32 @@ DECLARE
   v_notDestroyed JSONB := '{}'::JSONB;
   v_new_state    BIGINT;
 BEGIN
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
 
   SELECT array_agg(DISTINCT list_id ORDER BY list_id) INTO v_list_ids
-    FROM tasks
+    FROM public.tasks
    WHERE id = ANY(COALESCE(p_ids, ARRAY[]::BIGINT[]))
      AND mailbox_id = p_mailbox_id
      AND list_id IS NOT NULL;
   IF v_list_ids IS NOT NULL THEN
     -- Tolerate 0 rows under FORCE RLS (non-owner member destroying a shared-list task via personal surface).
-    PERFORM 1 FROM task_lists WHERE id = ANY(v_list_ids) ORDER BY id FOR NO KEY UPDATE;
+    PERFORM 1 FROM public.task_lists WHERE id = ANY(v_list_ids) ORDER BY id FOR NO KEY UPDATE;
   END IF;
 
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
   LOOP
     BEGIN
-      DELETE FROM tasks
+      DELETE FROM public.tasks
       WHERE id = v_id AND mailbox_id = p_mailbox_id
       RETURNING list_id INTO v_list_id;
 
       IF FOUND THEN
+        PERFORM public.cancel_source_reminders(p_mailbox_id, 'task', v_id);
         v_destroyed := v_destroyed || to_jsonb(v_id);
-        PERFORM notify_task_state(p_mailbox_id, 'task_destroyed', v_id);
+        PERFORM public.notify_task_state(p_mailbox_id, 'task_destroyed', v_id);
         -- C1 fix: same shared-list reachability gap as jmap_task_set_update.
         IF v_list_id IS NOT NULL THEN
-          PERFORM notify_task_list_state(v_list_id, 'task_destroyed', v_id);
+          PERFORM public.notify_task_list_state(v_list_id, 'task_destroyed', v_id);
         END IF;
       ELSE
         v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
@@ -738,7 +796,7 @@ BEGIN
     END;
   END LOOP;
 
-  v_new_state := entity_state(p_mailbox_id, 'Task');
+  v_new_state := public.entity_state(p_mailbox_id, 'Task');
 
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
@@ -748,4 +806,4 @@ BEGIN
     'notDestroyed', v_notDestroyed
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;

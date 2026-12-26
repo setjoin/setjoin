@@ -1163,6 +1163,13 @@ two readers remain pending.
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
+Personal mail can supply a task title, the message ID and received instant,
+and optional follow-up times. Shared inboxes withhold this action. Editors
+display local minutes and preserve unedited instants. Email changes refresh
+task links. Revocation retires outstanding personal and shared reads before
+redacting links. Task wakeups refresh calendar deadlines. Inbox task creation
+reports duplicates separately and discards feedback after a workspace switch.
+
 Task reads and updates remain tied to the login that sent them. A late
 response cannot redirect a replacement session. Restore a copy only for
 the captured task owner and original list membership. Confirm the one
@@ -1259,7 +1266,7 @@ recurrence behavior, and rejection of old sessions.
 
 ### Reminders (`src/lib/components/RemindersWindow.svelte`, A6)
 
-- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. It announces the first non-empty load once and later only new `${id}:${firedAt ?? fireAt}` reminder keys (a snoozed reminder that re-fires announces again); same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
+- The Scheduled-Actions reminder surface — a fixed bottom-right panel that lists active reminders fired by the `remind` handler (calendar VALARM / task `reminder_at` / flagged email), each with a Dismiss `IconButton` + three inline snooze `Button`s (`5m`/`1h`/tomorrow); Dismiss All in the header; the panel renders **only when the list is non-empty**. Lucide `CalendarClock`/`SquareCheck`/`Flag`/`BellRing` by source type, i18n (`reminders.*`, keys already present in all three locales), token-only styling, `<section aria-label>`. **SECURITY: reminder title/body render as TEXT (never `{@html}`)** — they carry attacker-influenceable event/task text. Backed by `RemindersStore` (`$lib/stores/reminders.svelte.ts`, `$state` runes class: `load`/`dismiss`/`dismissAll`/`snooze`, all optimistic + re-sync on failure; `presetToISO(preset)` resolves a snooze preset to an absolute instant). Mounted **once per mail login** outside teardown in the authenticated shell (`src/routes/+layout.svelte`). Live refresh: on mount `store.load()`, plus `SyncWakeup` invalidation via `$lib/jmap/websocket` (`subscribeControl` / `WebmailWakeupTransport` wakeups) that re-fetches on reminder/inbox wakeup events. Backed by client.ts `reminderGet`/`reminderDismiss`/`reminderSnooze` (`Reminder/{get,dismiss,snooze}`). A polite `role="status"` region persists within one login. Login changes clear the list and retire the announcement region. Reminder wakeups refresh the panel. A scope change clears cached rows, fences old reads and reloads remaining sources. Only login teardown or unmount disposes the store. The panel keeps up to 500 seen `${id}:${snoozedUntil ?? firedAt ?? fireAt}` keys in tab-scoped `sessionStorage` under `setjoin.reminders.seen.${userId}`. Reloading the tab as the same user preserves them. Logout, an account switch, scope revocation or privacy lock clears them. Login generations stay in memory. A snoozed reminder that fires again gets a new key. Same-key refreshes do not rewrite it, emptying the list (e.g. Dismiss) clears the region, and every Dismiss/snooze control is named `<action> — <title>`. Verify with `RemindersWindow.test.ts`; exact utterance counts still need a real screen reader.
 
 ---
 
@@ -2973,6 +2980,337 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP custom field lifecycle (T09)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT09.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [preregistered samples](src/lib/erp/erpCardT09.test.ts) cover one company-visible
+field. The fixture supplies a complete snapshot, normal authorization, an unexpired
+writer grant and rows locked in ascending key order. Creation and upgrade cover
+every row. A failed backfill leaves the old definition and values readable.
+References prevent withdrawal. Withdrawal retains values and blocks further writes.
+
+T01 scope and F1–F9 freeze, T06 authorization, T07 guards and the same-build
+rescan are synthetic receipt inputs. Reference and Rust observations require
+distinct receipts. Execution remains on hold. There is no live server, UI,
+database, Odoo or migration execution. Rows 16 and 21, their link to row 20
+and the T11 handoff still require independently authorized host evidence.
+This model grants no rollout approval and covers neither T79 nor T80.
+
+#### ERP purchase form comparison (T13)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT13.ts)
+stays OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic tests](src/lib/erp/erpCardT13.test.ts) supply a T12 decision,
+the original 24 sample keys, a separate archive receipt for 79 server
+observations and a sample-owner grant for one original purchase entry.
+Pause and rescope retain their destination and block comparison. Both traces
+must match the authorized buyer, company, language, effective view, order and
+revision. The grant expires at the start of its expiry date.
+
+The fixture compares control types, relations, defaults and writability,
+then checks each revision and receipt from ordinary, section and temporary
+lines through date propagation, save, reopen, a quantity edit and undo.
+Temporary keys survive save. The comparator must independently detect a
+wrong relation, a missing warning and a lost reopened line. Archived results
+cannot replace interaction evidence. A synthetic match leaves T13 on hold
+pending authorized live verification. This model runs no server, UI,
+database, Odoo or migration work and provides no purchase editor.
+
+#### ERP payment form comparison (T14, US014)
+
+[`erpCardT14.ts`](src/lib/erp/erpCardT14.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model. It stays default OFF with `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. The
+[synthetic tests](src/lib/erp/erpCardT14.test.ts) model one draft journal
+selection on the original `account.payment` form. The original sample key
+must belong to the fixed 24-sample set. A current T12 receipt must bind the
+sample owner, company, clerk role, entry, view, controls, values and revision.
+Paused or redirected decisions retain their destination and remain blocked.
+
+Independent original and replacement screen records must show the same
+selection and warning, an acknowledged save with exact draft readback,
+and unchanged state after cancellation and viewer denial. Missing capabilities
+or conflicting receipts block the comparison. Payment and formal reconciliation
+(T45) are excluded. No live server, UI, database, Odoo or migration runs occur.
+Execution remains on hold pending explicit owner approval and joint verification.
+
+#### Special delivery tracking (ERP T15, US015)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT15.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Its [synthetic cases](src/lib/erp/erpCardT15.test.ts) pin one `stock_delivery`
+special view of `stock.picking` within the original 24 samples. A current T12
+sample-owner receipt must cover that sample, shipping actor, company and revision.
+Pauses and redirects retain their destination. Ordinary picking, missing or
+custom-only controls and carrier calls stop the assessment.
+
+Save, cancel and error each require a distinct receipt and a matching GRID
+reread. Only save changes the tracking value and advances the revision.
+Execution stays on hold. No live server, UI, database, Odoo, migration or
+carrier operation runs. Synthetic alignment grants no acceptance or rollout.
+
+#### ERP rule evidence and rollback (T17)
+
+The [T17 model](src/lib/erp/erpCardT17.ts) and [fixtures](src/lib/erp/erpCardT17.test.ts)
+form a Stage-0 pure synthetic TypeScript ERP boundary model. It defaults OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The synthetic T16 owner grant fixes the company, administrator, reviewer,
+source receipts, rule revisions, strata, populations and sample stopping counts.
+Expiry excludes the named day. Unsampled configurations remain explicit gaps.
+
+For each enabled rule, the comparison checks create and update threshold hits,
+a condition miss, access denial, the last allowed recursion depth and first
+overflow, dependency invalidation and failure on the final ordered action.
+Only hits may retain effects. Disabled rules record inactive triggers, a miss
+and a denial and stay unknown. Each evidence batch needs a separate original-team
+decision of covered, needs a primitive, needs a dedicated action, suspected code
+or unknown. Invalid or incomplete evidence blocks the whole report.
+
+Receipts and decisions are synthetic inputs. T17 remains on hold pending
+authorized verification. No live server, UI, database, Odoo or migration runs.
+The model loads no plugins, executes no rule source and supplies no T81 runtime.
+
+#### ERP T19 data-only localization (matrix row 23)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT19.ts)
+and [tests](src/lib/erp/erpCardT19.test.ts) stay default OFF (`enabled: false`,
+`g0Status: 'no-go'`, `liveVerification: 'pending'`). A modeled locale-owner
+approval fixes one region, company, configuration revision, provider, template,
+currency, precision, sample and two distinct endpoint versions. The finance
+grant must be current on the supplied date, excluding its expiry date.
+
+Each synthetic installation needs an independent receipt. Frozen snapshots
+compare each business key against the approved sample on both sides. Only a
+null translation falls back to source text. Nonnegative bases in millionths
+and rates of 0–10,000 basis points round half-up once to currency minor units
+at 0–6 decimal places. Missing records and shared errors produce differences.
+No live server, UI, database, Odoo or migration runs occur. Real two-sided
+installation evidence and approval remain pending. This covers neither
+code-based localization (T20) nor regional product readiness (T85).
+
+#### ERP T24.a source inventory
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24a.ts)
+and [fixtures](src/lib/erp/erpCardT24a.test.ts) keep `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. A synthetic curator grant
+binds T23, G1-GO and G2-scope receipts to one company and frozen revision.
+The model compares 638 in-scope sources and 36 individually justified
+exclusions against an independent fixture roster. Approved signal rules
+classify mechanical findings. Supplements need a distinct receipt at an
+expected anchor. Source key, contributing addon and anchor identify each
+behavior, including private hooks and indirect contributions without menus.
+Differences withhold all rows. A match describes fixture agreement only.
+
+Execution remains on hold pending the original team's formal G1 and scope
+approval. No live server, UI, database, Odoo or migration execution occurs.
+The model neither assigns assertions nor selects representative samples.
+
+#### ERP test and assertion evidence (T24.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT24b.test.ts) supply the inventory, T23
+G1-GO receipt and full G2 scope approval for one company, source commit,
+evidence scope and revision. The curator grant must be active on the simulated
+execution date. Expiry is exclusive.
+
+T24.AC1.b retains evidence from excluded sources under the original source
+key with the owner, contributing addons, stable anchor and exclusion basis.
+T24.AC3 accounts for each test and assertion separately. A null assertion
+key denotes the test itself. Missing decisions, declared gaps and mappings
+without an inventory match remain unresolved and traceable in both directions.
+Only supplied fixtures are compared. The model cannot expand source scope,
+verify capabilities, decide G2 or authorize extraction. Live server, UI,
+database, Odoo and migration execution remain on hold.
+
+#### ERP export and download records (T34)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT34.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic scenarios](src/lib/erp/erpCardT34.test.ts) replay one T08 job effect.
+Creation confirms the row count, ordered fields and filter revision. Generation
+reconciles pages with the complete ordered result. Generation and download each
+require current company, subject, grant, field and source evidence.
+
+Exact retries share one task. A matching committed download audit permits one
+simulated delivery. A failed check or cancellation ends the replay. Dates are
+exclusive cutoffs, and retention records when removal is due. The model returns
+no usable file reference. All evidence comes from fixtures. T08 integration and
+live verification remain pending. No server, UI, database, Odoo or migration
+runs, and T28 file storage and T84 templates remain outside this model.
+
+#### ERP mandatory audit metadata (T35.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35a.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35a.test.ts) cover authorization
+changes, cross-app writes, reversals, exports and outbound sends. Even the
+minimal policy keeps category, actor, organization, company, app, action,
+object key, version, result, UTC time and correlation key. Each fixture supplies
+one attempt, its current scoped grant and matching evidence. New actions require
+a matching audit write receipt. Submitted effects remain pending reconciliation
+when audit or channel evidence is missing or ambiguous. They never authorize a retry.
+
+Business content and audit reader permissions are out of scope. There is no live
+server, UI, database, Odoo or migration execution. T08 integration and verification
+at each actual write site remain pending. Synthetic cases cannot close T35.
+
+#### ERP audit review and export (T35.b, T35.AC3)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT35b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT35b.test.ts) use UTC dates with
+exclusive expiry. A hold blocks cleanup after expiry. Reading a retained or
+held event still requires a current auditor grant for the actor, organization,
+company and requested operation. Detail and export permissions are independent.
+
+The model returns only selected metadata and a separate access record when a
+committed fixture receipt matches the request, timestamp, grant generation,
+snapshot revision and ordered event IDs. A failed check withholds the whole
+selection. T08 integration and durable recording remain pending. This model
+performs no event writes, cleanup, live server, UI, DB, Odoo or migration execution.
+
+#### Explicit business partner and personal contact links (T36)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT36.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each [scenario](src/lib/erp/erpCardT36.test.ts) follows one explicit pair of
+company-scoped IDs. Matching names and emails never merge imports. A current
+receipt binds each action to its actor, device, membership, selection and link
+revision. Both grants must allow the displayed fields. Payment details and
+personal notes never cross the link.
+
+Linking captures a synthetic revision-one voucher with the selected fields.
+Amendments leave that snapshot intact. Unlinking, departure, revocation, rename
+or deletion closes this association permanently. A separate current voucher
+grant limits what another account can verify after closure. Fixtures supply
+the event history, grants and receipts. T27 sharing and T52 employment remain
+unchanged. Live T04/T05 checks are pending. No server, UI, database, Odoo or
+migration execution occurs.
+
+#### ERP product units and company pricing (T37)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT37.ts)
+defaults OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [T37 scenarios](src/lib/erp/erpCardT37.test.ts) supply T04 field grants and
+T05 entry generations as fixtures. Each change returns a new catalog. Callers
+carry that catalog forward and supply fresh observations on every operation.
+
+Company product codes distinguish equal names. The fixtures use count units
+for goods and time units for services. Prices use inclusive calendar dates
+per currency. Conversion rounds once to the nearest minor unit, with ties
+rounded up. Only a product administrator with cost access can revise the
+master or read cost. New selections require the current revision and generation.
+Authorized history reads use the saved company, product, partner and receipt
+to recover the original conversion and price without exposing cost.
+
+T37 creates no T38 quotes or T40 inventory records. There is no live server,
+UI, database, Odoo or migration execution. T04 and T05 integration remains pending.
+
+#### Formal service quotations (T38)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT38.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [scenarios](src/lib/erp/erpCardT38.test.ts) assume four same-scope cases
+with separate T22 and T23 receipts, product scope, original G1 approval, both
+owner acknowledgements and explicit T38 permission. The fixture compares approved
+and installed extensions for a single-company, non-demo `home(sale)` configuration
+in USD and `en_US`. Scale work still requires G2 approval.
+
+Each step takes the latest synthetic quote and current salesperson grant. Quotes
+use permitted customer relationships and services invoiced on ordered quantity.
+Whole-unit conversions and basis-point discounts round once per line to USD
+cents. Changed terms require review. A pending confirmation locks the quote
+until one receipt matches its scope, company, seller, quote, draft revision and
+request. A negative result returns a new draft revision. Cancellation requires
+a complete current downstream snapshot with no active documents.
+
+Fixtures supply all evidence and state. There is no live server, UI, database,
+Odoo or migration execution, inventory requirement or physical picking. Original
+approvals, T22/T36/T37 integration and live acceptance remain unverified.
+
+#### ERP opportunity handoff (T39)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT39.ts)
+is default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic scenarios](src/lib/erp/erpCardT39.test.ts) supply a dated,
+single-company snapshot with one grant per subject. The sale installation,
+USD, en_US, no demo data and invoicing on ordered quantities are fixture
+assumptions. No live server, UI, database, Odoo or migration runs.
+
+A sales supervisor explicitly confirms the approved partner and product keys,
+revisions, source team, receiving team and handler. Customer names have no
+authority. A matching T38 creation or same-key lookup receipt links one
+quotation and transfers ownership together. Rejection leaves the opportunity
+qualified with its source team. Replay uses the returned state in the latest
+snapshot. Only the current supervisor can retry, and the original link is
+preserved. Search, activity and old addresses recheck current access and
+return no details to the former team. T38 sales confirmation is outside T39.
+Live integration and acceptance remain pending.
+
+#### Physical order fulfillment (ERP T41)
+
+[`erpCardT41`](src/lib/erp/erpCardT41.ts) is a Stage-0 pure synthetic TypeScript
+ERP boundary model. It stays default OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). There is no live server, UI, database, Odoo
+or migration execution. T38 and T40 integration and acceptance remain pending.
+
+[Synthetic cases](src/lib/erp/erpCardT41.test.ts) replay one atomic batch
+from a confirmed T38 order and a versioned T40 allocation. The fixture
+supplies the full line count, company grant, enabled stock bridge, partial
+or full reservation policy and one reservation per physical line. Lines
+share opening availability only when company, product, warehouse, location,
+lot, owner and unit match. Quantities use whole units.
+
+Picking keeps units reserved. Shipment consumes the pick and hold together.
+Cancellation removes unreserved demand first, then releases remaining holds
+as needed. A return restores stock against a specific shipment and leaves
+gross shipments, cancellations and pending demand unchanged. Each action
+needs a matching receipt for both quantity changes at the batch revisions.
+Even a final-line refusal discards the entire order, stock and queued-intent
+projection. No intent is dispatched.
+
+#### Sales receivables by ordered quantity (T44.a)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44a.ts)
+stays OFF by default (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+It performs no live server, UI, database, Odoo or migration execution and issues
+no external invoices. Integration with T38, T42 and T43 remains pending.
+
+`modelErpCardT44a` replays a complete history for one confirmed sales line
+and checks one proposed draft against its BOOK receipt. Company, sales side,
+order, line and currency must agree throughout. The model checks the current
+grant, lock date, revisions, price version, unique posting identities, journal
+lines and open balances. A blocked result returns no new receivable.
+
+The [synthetic cases](src/lib/erp/erpCardT44a.test.ts) use whole quantities
+and integer minor units in CNY, USD or EUR. Ordered quantity caps cumulative
+invoices. Delivered quantity is informational (T112.c owns delivery billing).
+Credits reference the original invoice and voucher. They reduce its remaining
+quantity and tax, rounded half up on the remaining net amount. A reversal
+requires the entire untouched invoice. Neither operation restores billing
+capacity in this model. Purchase receipts and balances stay separate.
+
+#### Purchase payables from actual receipts (ERP T44.b)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT44b.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+[Synthetic cases](src/lib/erp/erpCardT44b.test.ts) replay a complete company,
+journal and currency history from revision zero. Each supplier document covers
+one purchase line. T42 supplies the approved or cancelled line and net receipts
+after returns. The model uses whole units, minor currency units and half-up tax
+rounding. It checks the draft against the remaining received quantity and the
+T43 voucher against both the journal lines and the open payable.
+
+Posting requires an active company and journal grant on the decision date and
+an unlocked business day. Duplicate supplier references, stale revisions and
+missing or conflicting evidence block replay. Credits and cancellation reversals
+preserve the original voucher. A return that still leaves excess billed units
+requires further credit. Sales receivables and inventory calculations stay
+outside this model. No live server, UI, database, Odoo, migration or external
+invoicing runs. T38, T42 and T43 integration and joint acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
@@ -3192,6 +3530,25 @@ redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
 
+#### ERP T42 purchase confirmation and partial receipts
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT42.ts)
+and [fixtures](src/lib/erp/erpCardT42.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+`evaluateErpCardT42` replays one complete synthetic order. Confirmation checks
+the buyer grant, T26 saved and reopened line order, revisions, units, conversion,
+currency and price against the quotation and the T36 approved supplier relationship.
+Quantities are whole order units and prices are integer minor units. Grant and
+supplier validity include the start date and exclude the expiry date.
+
+Each arrival or return requires a receiver grant and matching T40 stock receipt.
+Versions advance per line. Returns consume unreserved units from the original
+receipt and lot. Outstanding quantity equals ordered minus received plus returned.
+Rejection exposes no movements or partial balances. Duplicate detection applies
+within the supplied history only. No live server, UI, database, Odoo or migration
+execution occurs. T26 forms and T44 supplier bills remain outside scope. Live
+T26, T36 and T40 integration and purchase-to-stock verification remain pending.
+
 #### First Core GA waves and Exchange qualification (#796)
 
 The [pure Stage-0 matrix](src/lib/governance/gaWaveQualificationMatrix.ts) and
@@ -3219,6 +3576,28 @@ copies of the same synthetic sample and identical steps. Record sample ID and
 digest, builds, role, language, region, configuration and redacted reference and
 observed values per operation. Keep missing evidence pending and block unexplained
 differences. Cite the approved decision for each intentional difference.
+
+#### ERP posting and reversal (T43)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT43.ts)
+and [synthetic cases](src/lib/erp/erpCardT43.test.ts) stay default OFF
+(`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each book models one original voucher and at most one linked reversal.
+Use the returned frozen snapshot for the next action. Each action requires
+current company, journal and partner access. Grants expire at the start of
+the named day. Reversal requires separate permission.
+
+Decimal strings must balance in safe integer minor units at the reference
+journal's precision (0–6). Period bounds and lock dates are inclusive.
+Only a soft lock admits a recorded exception. The model never shifts dates.
+A matching committed receipt and audit ID advance the revision together.
+Failure leaves the previous snapshot intact. Reversal swaps the original
+lines' debit and credit and preserves the original number, date and source.
+
+T07 account and writer checks, T08 receipts and audit, and T36 partner access
+use fixtures only. Live integration and acceptance remain pending. No server,
+UI, database, Odoo or migration runs occur. Invoicing (T44), historical
+continuity (T105) and jurisdictional reporting are outside this model.
 
 #### Collaboration acceptance evidence (#1122)
 
@@ -3495,6 +3874,28 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### ERP warehouse stock reconciliation (T40)
+
+[`erpCardT40.ts`](src/lib/erp/erpCardT40.ts) and its
+[synthetic tests](src/lib/erp/erpCardT40.test.ts) define a Stage-0 pure
+synthetic TypeScript ERP boundary model. It stays default-OFF with
+`enabled: false`, `g0Status: 'no-go'` and `liveVerification: 'pending'`.
+
+Each read covers one company, product and warehouse. The synthetic warehouse
+keeper needs a current grant for each requested location. Grants expire at
+the start of the stated day. Quantities use safe whole counts of the T37
+base unit. The model groups rows by location, lot and owner and omits cost.
+A complete empty read yields zero totals. Invalid or unauthorized evidence
+returns `null`. A second receipt must reproduce the same scope and rows.
+
+Separate same-order and different-order fixtures bind two frozen movement
+receipts to one interleaving and check an independent readback. The T10
+observation of 5 on hand, 8 reserved and −3 available stays in frozen
+evidence. Reconciliation reports the product rule separately. The reservation
+preview blocks overbooking even while policy is undecided and never authorizes execution.
+T10 and T37 integration and acceptance remain pending. T41 picking is outside
+this model. There is no live server, UI, database, Odoo or migration execution.
+
 #### Agent authorization and approval policy (W06, #896)
 
 The [pure Stage-0 contract](src/lib/acceptance/webmail06ApprovalPolicy.ts)
@@ -3544,6 +3945,27 @@ Live server enforcement, review UI, device replay and isolated OneDrive and
 Teams comparisons remain pending. Obtain separate migration authorization
 from mail tooling and retain redacted steps, reference and observed results,
 differences, approved decisions and both reviewers' conclusions.
+
+#### ERP T22 service quote confirmation (US022)
+
+[`erpCardT22.ts`](src/lib/erp/erpCardT22.ts) is a Stage-0 pure synthetic
+TypeScript ERP boundary model with [synthetic tests](src/lib/erp/erpCardT22.test.ts).
+It stays default-OFF (`enabled: false`, `g0Status: 'no-go'`,
+`liveVerification: 'pending'`). Execution remains on hold.
+
+Each side supplies a synthetic `home(sale)` installation list, one company,
+USD, en_US, no demo data and two services invoiced on ordered quantity.
+Draft and sent quotes become sales orders ready to invoice. A new command
+on the confirmed draft and a read-only attempt must each leave the quote
+unchanged. Both sides must match the business key, revision, receipt,
+invoice status, complete line set and USD 99.98 untaxed plus 10.00 tax
+for a total of 109.98. A mismatch allows one correction within this slice.
+A second failure pauses comparison.
+
+No live server, UI, database, Odoo or migration runs occur. T38 and inventory
+integration remain out of scope. Acceptance still requires T21, independent
+G0 GO from the original owner, release of US022, approval of the G1 definition
+and a live comparison using both actual installation lists and fixtures.
 
 ---
 

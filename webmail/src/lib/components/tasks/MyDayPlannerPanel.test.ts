@@ -1,0 +1,232 @@
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { describe, expect, it, vi } from 'vitest';
+import { createMyDayPlanner, updateMyDayPlanner, type MyDayPlanner } from '$lib/tasks/myDayPlanner';
+import type { Task } from '$lib/types/jmap';
+import MyDayPlannerPanel from './MyDayPlannerPanel.svelte';
+
+const accountId = 'personal';
+const zone = 'Asia/Shanghai';
+const atMs = Date.parse('2026-04-09T16:00:00Z');
+const tasks: readonly (Task & { accountId: string })[] = [
+	{ accountId, id: 'a', title: 'Review brief', status: 'in-progress', priority: 9,
+		dueAt: '2026-04-09T15:59:59Z', listId: 'restricted-list', linkedMessageId: 'private-message',
+		linkedMessageReceivedAt: '2025-02-11T06:42:01Z', description: 'Confidential mail body' },
+	{ accountId, id: 'b', title: 'Call Lee', status: 'needs-action', priority: 5, dueAt: '2026-04-09T16:00:00Z' },
+	{ accountId, id: 'c', title: 'Book room', status: 'needs-action', priority: 9 },
+	{ accountId, id: 'd', title: 'File receipts', status: 'needs-action', priority: 1, dueAt: '2026-04-11' },
+	{ accountId, id: 'e', title: 'Archived', status: 'completed', priority: 9 },
+	{ accountId, id: 'f', title: 'Withdrawn', status: 'cancelled', priority: 9 },
+	{ accountId: 'other', id: 'a', title: 'Foreign title', status: 'needs-action', priority: 9 },
+];
+
+function plan(time: number, ...ids: string[]) {
+	let snapshot = createMyDayPlanner(accountId, zone, time, tasks);
+	for (const taskId of ids) {
+		snapshot = updateMyDayPlanner(snapshot, { accountId, atMs: time, type: 'add', taskId });
+	}
+	return snapshot;
+}
+
+const button = (name: string) => screen.getByRole('button', { name });
+const tab = (name: string) => screen.getByRole('tab', { name });
+const checkbox = (name: string) => screen.getByRole('checkbox', { name });
+const status = () => screen.getByRole('status');
+
+// jsdom does not synthesize the native click for keyboard activation.
+async function activate(control: HTMLElement, key: 'Enter' | ' ') {
+	control.focus();
+	expect(control).toHaveFocus();
+	if (!await fireEvent.keyDown(control, { key })) return;
+	if (key === ' ' && !await fireEvent.keyUp(control, { key })) return;
+	await fireEvent.click(control);
+}
+
+describe('My Day planner', () => {
+	it('uses the account day, preserves plan order and suggests each eligible task once', () => {
+		render(MyDayPlannerPanel, { planner: plan(atMs, 'd', 'c'), tasks, atMs });
+		const panel = screen.getByRole('region', { name: 'My Day' });
+		expect(panel).toHaveTextContent('2026-04-10');
+		expect(panel).toHaveTextContent('0 of 2 complete');
+		const planned = within(screen.getByRole('list', { name: 'Planned tasks' }));
+		expect(planned.getAllByRole('listitem').map(row => row.textContent)).toEqual([
+			expect.stringContaining('File receipts'), expect.stringContaining('Book room'),
+		]);
+		const suggested = within(screen.getByRole('tabpanel', { name: 'Suggested' }));
+		expect(suggested.getAllByRole('listitem')).toHaveLength(2);
+		expect(suggested.getByText('Overdue · Important')).toBeVisible();
+		expect(suggested.getByText('Due today')).toBeVisible();
+		expect(panel).not.toHaveTextContent(/Archived|Withdrawn|Foreign title/);
+		expect(status()).toHaveAttribute('aria-live', 'polite');
+		expect(status()).toHaveAttribute('aria-atomic', 'true');
+	});
+
+	it('navigates filters with roving focus and resets with Escape', async () => {
+		render(MyDayPlannerPanel, { planner: plan(atMs), tasks, atMs });
+		const filters = screen.getByRole('tablist', { name: 'Suggestions' });
+		expect(within(filters).getAllByRole('tab', { selected: true })).toEqual([tab('Suggested')]);
+		tab('Suggested').focus();
+		await fireEvent.keyDown(tab('Suggested'), { key: 'ArrowRight' });
+		expect(tab('Overdue')).toHaveFocus();
+		expect(tab('Suggested')).toHaveAttribute('tabindex', '-1');
+		expect(tab('Overdue')).toHaveAttribute('aria-controls', screen.getByRole('tabpanel').id);
+		expect(status()).toHaveTextContent('Overdue, 1 task.');
+		expect(button('Add to My Day — Review brief')).toBeEnabled();
+		await fireEvent.keyDown(tab('Overdue'), { key: 'ArrowRight' });
+		expect(tab('Due today')).toHaveAttribute('aria-selected', 'true');
+		expect(screen.queryByText('Review brief')).toBeNull();
+		expect(button('Add to My Day — Call Lee')).toBeVisible();
+		await fireEvent.click(tab('Important'));
+		expect(status()).toHaveTextContent('Important, 2 tasks.');
+		await fireEvent.keyDown(tab('Important'), { key: 'Escape' });
+		expect(tab('Suggested')).toHaveFocus();
+		await fireEvent.keyDown(tab('Suggested'), { key: 'ArrowLeft' });
+		expect(tab('All open')).toHaveFocus();
+		expect(screen.getByText('File receipts')).toBeVisible();
+		await fireEvent.keyDown(tab('All open'), { key: 'Home' });
+		expect(tab('Suggested')).toHaveFocus();
+		await fireEvent.keyDown(tab('Suggested'), { key: 'End' });
+		expect(tab('All open')).toHaveFocus();
+	});
+
+	it('adds, completes, reopens and removes without mutating inputs or exposing mail references', async () => {
+		const planner = plan(atMs);
+		const onChange = vi.fn<(next: MyDayPlanner) => void>();
+		const { container } = render(MyDayPlannerPanel, { planner, tasks, atMs, onChange });
+		const privateFields = /restricted-list|private-message|2025-02-11|Confidential mail body|Foreign title/;
+		expect(container.innerHTML).not.toMatch(privateFields);
+		expect(screen.getByText('Choose a task below to plan your day.')).toBeVisible();
+		await activate(button('Add to My Day — Review brief'), 'Enter');
+		expect(status()).toHaveTextContent('Added Review brief to My Day.');
+		expect(tab('Suggested')).toHaveFocus();
+		expect(onChange.mock.calls[0][0].taskIds).toEqual(['a']);
+		expect(screen.queryByRole('button', { name: 'Add to My Day — Review brief' })).toBeNull();
+		await activate(checkbox('Complete — Review brief'), ' ');
+		expect(checkbox('Reopen — Review brief')).toBeChecked();
+		expect(checkbox('Reopen — Review brief')).toHaveFocus();
+		expect(status()).toHaveTextContent('Completed Review brief.');
+		expect(screen.getByText('1 of 1 complete')).toBeVisible();
+		expect(onChange.mock.calls[1][0].sourceTasks[0]).toEqual({ id: 'a', status: 'completed' });
+		expect(container.innerHTML).not.toMatch(privateFields);
+		await fireEvent.click(checkbox('Reopen — Review brief'));
+		expect(checkbox('Complete — Review brief')).not.toBeChecked();
+		expect(onChange.mock.calls[2][0].sourceTasks[0]).toEqual({ id: 'a', status: 'needs-action' });
+		await activate(button('Remove from My Day — Review brief'), ' ');
+		expect(status()).toHaveTextContent('Removed Review brief from My Day.');
+		expect(button('Add to My Day — Review brief')).toBeEnabled();
+		expect(onChange).toHaveBeenCalledTimes(4);
+		expect(onChange.mock.calls[3][0].taskIds).toEqual([]);
+		expect(JSON.stringify(onChange.mock.calls)).not.toMatch(privateFields);
+		expect(planner.taskIds).toEqual([]);
+		expect(planner.sourceTasks[0].status).toBe('in-progress');
+	});
+
+	it.each(['Carry over', 'Start fresh'])('offers %s at account midnight for unfinished tasks only', async choice => {
+		const yesterday = atMs - 1;
+		const planner = updateMyDayPlanner(plan(yesterday, 'c', 'b', 'a'), {
+			accountId, atMs: yesterday, type: 'complete', taskId: 'b',
+		});
+		const onChange = vi.fn<(next: MyDayPlanner) => void>();
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs: yesterday, onChange });
+		expect(checkbox('Reopen — Call Lee')).toBeChecked();
+		await rerender({ atMs });
+		expect(screen.getByRole('group', { name: /unfinished tasks from yesterday/ })).toBeVisible();
+		expect(screen.queryByText('Call Lee')).toBeNull();
+		expect(checkbox('Complete — Book room')).toBeDisabled();
+		expect(onChange).not.toHaveBeenCalled();
+		await fireEvent.click(button(choice));
+		expect(screen.queryByRole('group')).toBeNull();
+		expect(screen.getByRole('heading', { name: 'Planned' })).toHaveFocus();
+		expect(onChange).toHaveBeenCalledOnce();
+		const next = onChange.mock.calls[0][0];
+		expect(next.day).toBe('2026-04-10');
+		expect(next.taskIds).toEqual(choice === 'Carry over' ? ['c', 'a'] : []);
+		expect(next.sourceTasks).toBe(planner.sourceTasks);
+		expect(screen.queryByText('Call Lee')).toBeNull();
+	});
+
+	it('distinguishes no filter matches from an empty account', async () => {
+		const { rerender } = render(MyDayPlannerPanel, { planner: plan(atMs, 'a'), tasks, atMs });
+		await fireEvent.click(tab('Overdue'));
+		expect(screen.getByText('No matches. Try another filter.')).toBeVisible();
+		await rerender({ planner: createMyDayPlanner(accountId, zone, atMs, []), tasks: [] });
+		expect(screen.getByText('No more open tasks.')).toBeVisible();
+		expect(screen.queryByRole('checkbox')).toBeNull();
+	});
+
+	it('keeps floating dates on the account calendar and ignores unusable due times', async () => {
+		const dated = [
+			{ ...tasks[0], dueAt: '2026-04-10' },
+			{ ...tasks[1], dueAt: '2026-04-10T23:30' },
+			{ ...tasks[3], dueAt: '0000-01-01T12:00:00Z' },
+		];
+		render(MyDayPlannerPanel, { planner: plan(atMs), tasks: dated, atMs });
+		await fireEvent.click(tab('Due today'));
+		expect(button('Add to My Day — Review brief')).toBeVisible();
+		expect(button('Add to My Day — Call Lee')).toBeVisible();
+		await fireEvent.click(tab('Overdue'));
+		expect(screen.queryByRole('button')).toBeNull();
+		await fireEvent.click(tab('All open'));
+		expect(button('Add to My Day — File receipts')).toBeVisible();
+	});
+
+	it('keeps an older plan intact while rollover is read-only', async () => {
+		const planner = plan(Date.parse('2026-04-06T12:00:00Z'), 'a');
+		const onChange = vi.fn();
+		render(MyDayPlannerPanel, { planner, tasks, atMs, readOnly: true, onChange });
+		expect(screen.getByRole('group', { name: /from 2026-04-06/ })).toBeVisible();
+		expect(button('Carry over')).toBeDisabled();
+		expect(button('Start fresh')).toBeDisabled();
+		await fireEvent.click(button('Start fresh'));
+		expect(onChange).not.toHaveBeenCalled();
+		expect(checkbox('Complete — Review brief')).toBeDisabled();
+	});
+
+	it('blocks writes in read-only mode and clears content and announcements on revocation', async () => {
+		const onChange = vi.fn();
+		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs, 'b'), tasks, atMs, onChange });
+		await fireEvent.click(button('Add to My Day — Review brief'));
+		expect(status()).toHaveTextContent('Review brief');
+		await rerender({ readOnly: true });
+		expect(screen.getByText('My Day is read-only.')).toBeVisible();
+		expect(checkbox('Complete — Call Lee')).toBeDisabled();
+		expect(button('Add to My Day — Book room')).toBeDisabled();
+		const remove = button('Remove from My Day — Review brief');
+		expect(remove).toBeDisabled();
+		await fireEvent.click(remove);
+		await fireEvent.click(tab('Important'));
+		expect(tab('Important')).toHaveAttribute('aria-selected', 'true');
+		await rerender({ revoked: true, readOnly: false });
+		expect(screen.getByRole('alert')).toHaveTextContent('revoked');
+		expect(status().textContent).toBe('');
+		expect(container.innerHTML).not.toMatch(/Review brief|Call Lee|Book room/);
+		expect(screen.queryByRole('button')).toBeNull();
+		expect(onChange).toHaveBeenCalledOnce();
+	});
+
+	it('discards local state and live text on replacement with overlapping account IDs', async () => {
+		const { rerender, container } = render(MyDayPlannerPanel, { planner: plan(atMs), tasks, atMs });
+		await fireEvent.click(button('Add to My Day — Review brief'));
+		await rerender({ planner: createMyDayPlanner('other', zone, atMs, tasks) });
+		expect(container.innerHTML).not.toContain('Review brief');
+		expect(button('Add to My Day — Foreign title')).toBeEnabled();
+		expect(screen.queryByRole('checkbox')).toBeNull();
+	});
+
+	it('fails closed on invalid or backward clocks, invalid zones and ambiguous task metadata', async () => {
+		const planner = plan(atMs, 'a');
+		const { rerender } = render(MyDayPlannerPanel, { planner, tasks, atMs: NaN });
+		for (const props of [
+			{ planner, tasks, atMs: NaN },
+			{ planner, tasks, atMs: atMs - 1 },
+			{ planner: { ...planner, timeZone: 'Invalid/Zone' }, tasks, atMs },
+			{ planner, tasks: [...tasks, tasks[0]], atMs },
+		]) {
+			await rerender(props);
+			expect(screen.getByRole('alert')).toHaveTextContent('My Day is unavailable');
+			expect(screen.queryByRole('button')).toBeNull();
+			expect(screen.queryByText('Review brief')).toBeNull();
+		}
+		await rerender({ planner, tasks, atMs });
+		expect(checkbox('Complete — Review brief')).toBeEnabled();
+	});
+});

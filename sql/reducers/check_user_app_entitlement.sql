@@ -12,7 +12,7 @@ DECLARE
     v_toggle_enabled BOOLEAN;
     v_is_guest       BOOLEAN;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM users WHERE id = p_user_id) THEN
+    IF NOT EXISTS (SELECT 1 FROM public.users WHERE id = p_user_id) THEN
         RETURN FALSE;
     END IF;
 
@@ -32,36 +32,36 @@ BEGIN
     -- required (no default-allow), the feature toggle row must exist and be
     -- enabled, the user must be enabled, and Guest accounts never receive Notes.
     IF v_toggle_key = 'feature.notes' THEN
-        RETURN EXISTS (SELECT 1 FROM users u WHERE u.id = p_user_id AND u.enabled)
-            AND NOT COALESCE(is_guest_account(p_user_id), TRUE)
-            AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'feature.notes'), FALSE)
-            AND COALESCE((SELECT enabled FROM user_app_entitlements
+        RETURN EXISTS (SELECT 1 FROM public.users u WHERE u.id = p_user_id AND u.enabled)
+            AND NOT COALESCE(public.is_guest_account(p_user_id), TRUE)
+            AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key = 'feature.notes'), FALSE)
+            AND COALESCE((SELECT enabled FROM public.user_app_entitlements
                            WHERE user_id = p_user_id AND app = 'notes'), FALSE);
     END IF;
 
     v_toggle_enabled := v_toggle_key IS NULL OR COALESCE(
-        (SELECT enabled FROM feature_toggles WHERE key = v_toggle_key),
+        (SELECT enabled FROM public.feature_toggles WHERE key = v_toggle_key),
         TRUE
     );
 
-    v_is_guest := COALESCE(is_guest_account(p_user_id), TRUE);
+    v_is_guest := COALESCE(public.is_guest_account(p_user_id), TRUE);
 
     -- The Guest Accounts program toggle is an independent runtime belt. A
     -- pre-existing guest identity and its derived entitlement rows must become
     -- inert immediately when the program is disabled; member access is
     -- intentionally unaffected by that toggle.
     IF v_is_guest AND NOT COALESCE(
-        (SELECT enabled FROM feature_toggles WHERE key = 'feature.guest_accounts'),
+        (SELECT enabled FROM public.feature_toggles WHERE key = 'feature.guest_accounts'),
         FALSE
     ) THEN
         RETURN FALSE;
     END IF;
 
     RETURN v_toggle_enabled AND COALESCE(
-        (SELECT enabled FROM user_app_entitlements
+        (SELECT enabled FROM public.user_app_entitlements
           WHERE user_id = p_user_id AND app = p_app),
         NOT v_is_guest
     );
 END;
 $$;
-SELECT apply_worker_ownership('check_user_app_entitlement(bigint,text)'::regprocedure);
+SELECT public.apply_worker_ownership('public.check_user_app_entitlement(bigint,text)'::regprocedure);

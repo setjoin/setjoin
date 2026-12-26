@@ -214,6 +214,8 @@ test.describe('Network resilience @user-parallel', () => {
     await loginAs(page, workerUser.email, workerUser.password);
     const dialog = await openNewTaskModal(page, title, description);
 
+    const reminder = dialog.locator('input[name="reminderAt"]');
+    await reminder.fill('2031-02-03T08:30');
     let abortedOnce = false;
     const abortHandler = async (route: Route) => {
       if (!abortedOnce && isTaskSetRequest(route.request())) {
@@ -228,6 +230,7 @@ test.describe('Network resilience @user-parallel', () => {
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
     await expect(dialog.getByRole('alert')).toBeVisible({ timeout: 10000 });
     expect(abortedOnce).toBe(true);
+    await expect(reminder).toHaveValue('2031-02-03T08:30');
     await expect(dialog.getByLabel('Title')).toHaveValue(title);
     await expect(dialog.getByLabel('Description')).toHaveValue(description);
 

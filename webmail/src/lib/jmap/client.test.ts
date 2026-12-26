@@ -1872,6 +1872,15 @@ describe('jmap client', () => {
 			expect(out.created).toEqual(created);
 		});
 
+		it('preserves alreadyExists only for the requested creation key', async () => {
+			stubReply('Task/set', { notCreated: { c1: { type: 'alreadyExists' } } });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toMatchObject({ jmapType: 'alreadyExists' });
+			stubReply('Task/set', { notCreated: { other: { type: 'alreadyExists' } } });
+			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))
+				.rejects.toThrow('Unconfirmed task operation');
+		});
+
 		it('taskSet rejects a null used set section', async () => {
 			stubReply('Task/set', { created: null });
 			await expect(taskSet({ c1: { title: 'copy' } }, null, null, { verify: true }))

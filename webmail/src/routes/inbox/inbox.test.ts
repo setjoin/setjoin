@@ -1,7 +1,19 @@
 import { describe, it, expect } from 'vitest';
-import { computeListFilter, computeCounts, selectionFromUrl, isMonoBody, resendPrefill } from '$lib/stores/inboxModel';
+import { taskFromEmail, computeListFilter, computeCounts, selectionFromUrl, isMonoBody, resendPrefill } from '$lib/stores/inboxModel';
 import { parseSearch } from '$lib/stores/searchQuery';
 import type { Mailbox, Email } from '$lib/types/jmap';
+
+it('keeps shared message IDs out of personal tasks and carries personal follow-up times', () => {
+	const email = {
+		id: '17', subject: 'Review', receivedAt: '2026-07-01T03:00:00Z',
+		flagDueAt: '2026-07-02T03:00:00Z', flagReminderAt: '2026-07-02T02:00:00Z',
+	};
+	expect(taskFromEmail(email, true)).toBeNull();
+	expect(taskFromEmail(email, false)).toEqual({
+		title: email.subject, linkedMessageId: email.id, linkedMessageReceivedAt: email.receivedAt,
+		dueAt: email.flagDueAt, reminderAt: email.flagReminderAt,
+	});
+});
 
 // ── Fixtures ──
 function makeMailbox(id: string, overrides: Partial<Mailbox> = {}): Mailbox {

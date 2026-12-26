@@ -404,7 +404,7 @@
 				createJmapRefreshAdapter({
 					consumerId: 'pim:calendar',
 					mailboxScopeId: 'primary',
-					dataTypes: ['Calendar', 'CalendarEvent'],
+					dataTypes: ['Calendar', 'CalendarEvent', 'Task'],
 					debounceMs: PIM_DEBOUNCE_MS,
 					refresh: async () => {
 						if (!alive) return;
@@ -508,12 +508,12 @@
 		return date.toLocaleDateString(dateLocale, { month: 'long', year: 'numeric' });
 	}
 
-	function formatDateShort(iso: string | undefined) {
+	function formatDateShort(iso: string | null | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleDateString(dateLocale, { month: 'short', day: 'numeric' });
 	}
 
-	function formatTime(iso: string | undefined) {
+	function formatTime(iso: string | null | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleTimeString(dateLocale, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 	}

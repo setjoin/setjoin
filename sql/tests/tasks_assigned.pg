@@ -1,7 +1,7 @@
 -- pgTAP: tasks_assigned.pg — "Assigned to me" cross-mailbox read + assignee
 -- status-only mutation. Plan: 2026-07-08-shared-team-task-lists.md, Task 5.
 BEGIN;
-SELECT plan(14);
+SELECT plan(21);
 
 -- A = task owner/creator, B = assignee, C = stranger.
 SELECT mk_account('taA') AS mba \gset
@@ -80,5 +80,71 @@ SELECT ok(
   NOT (tasks_assigned_to_me(:ub) @> jsonb_build_array(jsonb_build_object('id', :pid::TEXT))),
   'unassigning removes the task from the former assignee''s view');
 
+-- A transaction-local, fixed-operation wrapper runs with app table privileges.
+-- No runtime grant or object survives rollback.
+CREATE FUNCTION pg_temp.assignee_action(p_user bigint,p_mailbox bigint,p_task bigint)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $$
+BEGIN
+  IF current_user <> 'setjoin_app' OR NOT pg_catalog.row_security_active('public.tasks'::regclass) THEN
+    RAISE EXCEPTION 'expected constrained task caller';
+  END IF;
+  PERFORM set_config('app.current_user_id',p_user::text,true);
+  PERFORM set_config('app.current_mailbox_id',p_mailbox::text,true);
+  RETURN public.task_assignee_set_status(p_user,p_task,'completed')->>'status';
+END;
+$$;
+ALTER FUNCTION pg_temp.assignee_action(bigint,bigint,bigint) OWNER TO setjoin_app;
+
+-- Build two independent owner follow-ups before creating any lookalike relations.
+INSERT INTO public.messages(mailbox_id,folder_id,message_id,subject,from_addr,size_bytes,thread_id,raw_ref,
+                            received_at,is_flagged,flag_reminder_at,flag_due_at)
+SELECT :mba,get_tag_id('Inbox',:mba),label,'Follow up','owner@example.test',10,label,'s3://'||label,
+       now(),true,now(),now() FROM (VALUES ('self-a08'),('other-a08')) f(label);
+INSERT INTO public.tasks(mailbox_id,title,assignee_user_id,linked_message_id,linked_message_received_at,reminder_at)
+SELECT :mba,message_id,CASE WHEN message_id='self-a08' THEN :ua ELSE :ub END,id,received_at,now()
+FROM public.messages WHERE mailbox_id=:mba AND message_id IN ('self-a08','other-a08');
+SELECT id AS self_id FROM public.tasks WHERE mailbox_id=:mba AND title='self-a08' \gset
+SELECT id AS other_id FROM public.tasks WHERE mailbox_id=:mba AND title='other-a08' \gset
+INSERT INTO public.reminders(mailbox_id,source_type,source_id,fire_at,fired_at,title)
+SELECT :mba,'task',id,now(),now(),title FROM public.tasks WHERE id IN (:self_id,:other_id);
+SELECT public.enqueue_scheduled_action('remind', now(), jsonb_build_object('source_type','task','source_id',id), :mba)
+FROM public.tasks WHERE id IN (:self_id,:other_id);
+
+-- The former member cannot regain access via a temporary list. A fail-only
+-- sentinel rejects any attempt to write to the decoy capture table.
+CREATE TEMP TABLE task_lists(id bigint,owner_user_id bigint);
+INSERT INTO pg_temp.task_lists VALUES (:lid,:ub);
+CREATE TEMP TABLE _test_notify_log (LIKE public._test_notify_log);
+CREATE TEMP SEQUENCE _test_notify_log_seq;
+ALTER TABLE pg_temp.task_lists OWNER TO setjoin_app;
+ALTER TABLE pg_temp._test_notify_log OWNER TO setjoin_app;
+ALTER SEQUENCE pg_temp._test_notify_log_seq OWNER TO setjoin_app;
+CREATE FUNCTION pg_temp.reject_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'unexpected write to decoy notification log';
+END;
+$$;
+CREATE TRIGGER reject_capture BEFORE INSERT ON pg_temp._test_notify_log
+FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_capture();
+GRANT SELECT ON pg_temp.task_lists TO setjoin_worker;
+GRANT INSERT ON pg_temp._test_notify_log TO setjoin_worker;
+GRANT USAGE ON SEQUENCE pg_temp._test_notify_log_seq TO setjoin_worker;
+SELECT throws_ok(format('SELECT pg_temp.assignee_action(%s,%s,%s)',:ub,:mbb,:ltid),
+  'BZ132',NULL,'temporary list cannot confer membership');
+SELECT is(pg_temp.assignee_action(:ub,:mbb,:other_id),'completed','non-owner assignee completes task');
+SELECT ok((SELECT is_flagged AND flag_due_at IS NOT NULL AND flag_reminder_at IS NOT NULL
+ FROM public.messages WHERE mailbox_id=:mba AND message_id='other-a08'),'non-owner cannot clear owner follow-up');
+SELECT is(pg_temp.assignee_action(:ua,:mba,:self_id),'completed','self-assignee completes task');
+SELECT ok((SELECT NOT is_flagged AND flag_due_at IS NULL AND flag_reminder_at IS NULL
+ FROM public.messages WHERE mailbox_id=:mba AND message_id='self-a08'),'owner completion clears follow-up');
+SELECT ok((SELECT count(*) FROM public.reminders WHERE mailbox_id=:mba AND source_type='task'
+  AND source_id IN (:self_id,:other_id) AND dismissed_at IS NOT NULL)=2
+  AND NOT EXISTS (SELECT FROM public.scheduled_actions WHERE mailbox_id=:mba AND action_kind='remind'
+    AND payload->>'source_type'='task' AND (payload->>'source_id')::bigint IN (:self_id,:other_id)),
+  'both assignments cancel pending and active task reminders');
+SELECT ok(NOT EXISTS (SELECT FROM pg_temp._test_notify_log)
+  AND NOT (SELECT is_called FROM pg_temp._test_notify_log_seq)
+  AND EXISTS (SELECT FROM public._test_notify_log WHERE channel='task:'||:mba AND payload::jsonb->>'task_id'=:'self_id'),
+  'only the public notification log and sequence are used');
 SELECT * FROM finish();
 ROLLBACK;

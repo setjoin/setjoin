@@ -327,6 +327,20 @@ describe('Calendar result ownership and Tasks board isolation (#844)', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('refreshes calendar deadlines on a task-only wakeup', async () => {
+		const h = createHarness();
+		h.setAutoEvents(() => [JUNE_EVENT]);
+		h.setAutoTasks(() => [JUNE_TASK]);
+		render(CalendarApp);
+		await screen.findByText('June Deadline');
+		h.setAutoTasks(() => [{ ...JUNE_TASK, title: 'Revised deadline' }]);
+		const coordinator = getWebmailSyncCoordinator('member');
+		coordinator.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Task'] });
+		await coordinator.flush();
+		await screen.findByText('Revised deadline');
+		expect(screen.queryByText('June Deadline')).toBeNull();
+	});
+
 	it('normal-order control: June -> July displays July event and deadline cleanly', async () => {
 		const h = createHarness();
 		h.setAutoEvents((f) => (rangeMonthKey(f.after, f.before) === '2026-07' ? [JULY_EVENT] : [JUNE_EVENT]));

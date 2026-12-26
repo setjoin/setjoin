@@ -20,20 +20,13 @@
 -- BZ219: guest account not active. BZ162 reused for bad arguments; BZ170
 -- reused for guest-not-found (both established codes, not new allocations).
 
--- r3 (CARDDAV-V-002 hold finding, transitive): this helper declares its OWN
--- search_path, which OVERRIDES the outer gal_visibility_record's pg_temp-LAST
--- pin for the duration of its execution when the journal seam reaches it
--- through directory_visible_users. With pg_temp omitted, PostgreSQL searches
--- an existing TEMP schema FIRST, so an app-owned empty TEMP guest_accounts
--- flipped a real enabled guest to "non-guest" and let the seam journal an
--- org-invisible guest into the REAL journal. Same V254 trusted-seam form as
--- the r2 seam fixes: qualify the relation AND pin pg_temp LAST. Pinned by
--- tests/gal_visibility_journal.pg section 10b (guest-shadow regression).
+-- This definer has its own path. Always use the real guest table even
+-- when the caller has a temporary relation of the same name (V020).
 CREATE OR REPLACE FUNCTION is_guest_account(p_user_id bigint) RETURNS boolean
-LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $$
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT EXISTS (SELECT 1 FROM public.guest_accounts WHERE user_id = p_user_id);
 $$;
-SELECT apply_worker_ownership('is_guest_account(bigint)'::regprocedure);
+SELECT public.apply_worker_ownership('public.is_guest_account(bigint)'::regprocedure);
 
 CREATE OR REPLACE FUNCTION guest_account_status(p_user_id bigint)
 RETURNS TABLE(status text, expires_at timestamptz)

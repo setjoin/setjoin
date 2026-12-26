@@ -7,6 +7,7 @@ import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
 import { validateAvailabilityQuery, checkedAvailability, isPositiveBigIntId } from "./calendarAvailability";
 import type {
+  Reminder,
   JmapSession,
   JmapMethodCall,
   JmapResponse,
@@ -1604,6 +1605,12 @@ function verifiedTaskWrite(
   destroy: string[] | null,
 ): JmapMethodResponse {
   const response = taskResponse(data, method, scope);
+  const key = create && Object.keys(create)[0];
+  if (key && response.notCreated?.[key]?.type === "alreadyExists" &&
+      Object.keys(response.notCreated).length === 1 &&
+      [response.created, response.updated, response.destroyed, response.notUpdated, response.notDestroyed].every(emptyTaskSection)) {
+    throw new JmapMethodError("alreadyExists");
+  }
   if (![response.notUpdated, response.notCreated, response.notDestroyed].every(emptyTaskSection)) {
     throw new Error("Unconfirmed task operation");
   }
@@ -2126,15 +2133,7 @@ export async function setMessageFocus(
 
 // ── Reminders (A6 — Scheduled Actions remind surface) ──
 
-export interface Reminder {
-  id: string;
-  sourceType: "event" | "task" | "flag";
-  sourceId: string;
-  fireAt: string;
-  firedAt: string | null;
-  title: string;
-  body: string | null;
-}
+export type { Reminder } from "$lib/types/jmap";
 
 /** Reminder/get — the account's active (fired, not dismissed, not snoozed) reminders. */
 export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[]> {

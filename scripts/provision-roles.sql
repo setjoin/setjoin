@@ -393,6 +393,10 @@ BEGIN
         ('public.work_queue_dlq_replay(bigint,boolean,boolean)'),
         ('public.work_queue_dlq_purge(bigint,text,integer,boolean)'),
         ('public.prune_work_dead_letters(integer,integer)'),
+        -- A08 (#979): preserve worker-only reminder and mail-work dispatch after the blanket grant.
+        ('public.scan_due_reminders()'),
+        ('public.scheduled_action_remind(public.scheduled_actions)'),
+        ('public.mail_work_outbox_dispatch_internal(bigint)'),
         ('public.promote_due_scheduled_actions(integer)'),
         ('public.execute_scheduled_action_work(uuid,text,integer,integer,boolean)'),
         -- #549 (V291): distributed SKIP LOCKED worker schedule leases stay strictly worker-only.

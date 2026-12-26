@@ -13,6 +13,13 @@ PREDECESSOR = Path(__file__).with_name("v002_mailbox_entitlement.sql")
 ROUTINES_PREDECESSOR = Path(__file__).with_name("v002_entitlement_routines.sql")
 WRAPPER = "public.check_app_entitlement(bigint,text)"
 
+MIGRATIONS = Path(__file__).resolve().parents[4] / "sql/dbschema"
+V012 = MIGRATIONS / "V012__notes_notebooks_sections_pages.sql"
+V020 = MIGRATIONS / "V020__a08_mail_task_reminders_and_ref_separation.sql"
+V012_ENTITLEMENT_SHA = "9bd3830142db588eb91274658b2b0b68878d4c3241903c38d3c78cfbdd432946"
+V020_ENTITLEMENT_SHA = "bbf90a4b8dcd7773a620d90baeb8a1b432beea03cc03f49078928362c533a6f1"
+ENTITLEMENT_SIG = r"check_user_app_entitlement\(\s*p_user_id\s+BIGINT,\s*p_app\s+TEXT\s*\)"
+
 # V012 updates these three surviving routines to add 'notes' (and changes
 # effective_capabilities(bigint,bigint) from LANGUAGE sql to LANGUAGE plpgsql).
 # Pin exact V002 -> V012 prosrc SHA-256 digests so V003 and V012 both validate.
@@ -28,7 +35,7 @@ V012_UPDATES = {
     (
         "check_user_app_entitlement",
         "47efa8dc6326b8bef8d2b13058891c3b09499082989080eb38710d7d023cf234",
-    ): "9bd3830142db588eb91274658b2b0b68878d4c3241903c38d3c78cfbdd432946",
+    ): V012_ENTITLEMENT_SHA,
 }
 V012_AFTER = {(name, digest) for (name, _before), digest in V012_UPDATES.items()}
 _SOURCE_SPECS = (
@@ -52,10 +59,10 @@ _SOURCE_SPECS = (
     ),
     (
         "check_user_app_entitlement",
-        r"check_user_app_entitlement\(\s*p_user_id\s+BIGINT,\s*p_app\s+TEXT\s*\)",
+        ENTITLEMENT_SIG,
         "sql/reducers/check_user_app_entitlement.sql",
         "47efa8dc6326b8bef8d2b13058891c3b09499082989080eb38710d7d023cf234",
-        "9bd3830142db588eb91274658b2b0b68878d4c3241903c38d3c78cfbdd432946",
+        V012_ENTITLEMENT_SHA,
         "plpgsql",
         "plpgsql",
     ),
@@ -63,7 +70,7 @@ _SOURCE_SPECS = (
 WRAPPER_DIGEST = "7d3d933d77e758f28ba609565f34f00ca785a8800896e13e095d7d1e08d11810"
 
 
-def _extract_body_and_lang(text, sig_re):
+def routine_definition(text, sig_re):
     pat = re.compile(
         rf"CREATE\s+OR\s+REPLACE\s+FUNCTION\s+(?:public\.)?{sig_re}"
         rf"(?P<head>.*?)AS\s*\$\$(?P<body>.*?)\$\$(?P<tail>[^;]*);",
@@ -71,7 +78,15 @@ def _extract_body_and_lang(text, sig_re):
     )
     matches = list(pat.finditer(text))
     assert len(matches) == 1, f"expected 1 definition for {sig_re}, got {len(matches)}"
-    m = matches[0]
+    return matches[0]
+
+
+def _extract_body_and_lang(text, sig_re):
+    m = routine_definition(text, sig_re)
+    if sig_re == ENTITLEMENT_SIG:
+        assert re.search(r"SET\s+search_path\s*=\s*pg_catalog,\s*public\s*$", m["head"], re.I), (
+            "unexpected check_user_app_entitlement search path"
+        )
     lang_match = re.search(
         r"LANGUAGE\s+(sql|plpgsql)\b", m.group("head") + " " + m.group("tail"), re.I
     )
@@ -80,7 +95,7 @@ def _extract_body_and_lang(text, sig_re):
 
 
 def check_sources(*, v012=True):
-    """Pin V002 predecessor, HEAD reducer, and V012 embedded prosrc SHA-256 digests."""
+    """Pin each historical body separately from the current canonical reducer."""
     root = Path(__file__).resolve().parents[4]
     pred_text = ROUTINES_PREDECESSOR.read_text(encoding="utf-8")
     wrapper_text = PREDECESSOR.read_text(encoding="utf-8")
@@ -90,13 +105,7 @@ def check_sources(*, v012=True):
     assert wrapper_lang == "plpgsql"
     assert hashlib.sha256(wrapper_body.encode("utf-8")).hexdigest() == WRAPPER_DIGEST
 
-    v012_text = (
-        (root / "sql/dbschema/V012__notes_notebooks_sections_pages.sql").read_text(
-            encoding="utf-8"
-        )
-        if v012
-        else None
-    )
+    v012_text = V012.read_text(encoding="utf-8") if v012 else None
     for name, sig_re, rel, before_sha, after_sha, before_lang, after_lang in _SOURCE_SPECS:
         pred_body, pred_lang = _extract_body_and_lang(pred_text, sig_re)
         assert pred_lang == before_lang, f"V002 language mismatch for {name}"
@@ -104,13 +113,17 @@ def check_sources(*, v012=True):
             f"V002 body mismatch for {name}"
         )
         if v012_text is not None:
-            for label, src in (
-                ("reducer", (root / rel).read_text(encoding="utf-8")),
-                ("V012", v012_text),
-            ):
+            current_sha = V020_ENTITLEMENT_SHA if sig_re == ENTITLEMENT_SIG else after_sha
+            sources = [
+                ("V012", v012_text, after_sha),
+                ("reducer", (root / rel).read_text(encoding="utf-8"), current_sha),
+            ]
+            if sig_re == ENTITLEMENT_SIG:
+                sources.append(("V020", V020.read_text(encoding="utf-8"), current_sha))
+            for label, src, expected_sha in sources:
                 body, lang = _extract_body_and_lang(src, sig_re)
                 assert lang == after_lang, f"{label} language mismatch for {name}"
-                assert hashlib.sha256(body.encode("utf-8")).hexdigest() == after_sha, (
+                assert hashlib.sha256(body.encode("utf-8")).hexdigest() == expected_sha, (
                     f"{label} body mismatch for {name}"
                 )
 
@@ -169,6 +182,14 @@ def verify_step(dsn, before, added_versions):
             assert V012_AFTER.issubset(present), (
                 f"expected V012 entitlement digests on post-V002 preimage, got {present}"
             )
+    if 20 in added_versions:
+        (gate,) = [row for row in survivors if row[0] == "check_user_app_entitlement"]
+        assert gate[6] == ["search_path=pg_catalog, public"]
+        assert gate[9] == V012_ENTITLEMENT_SHA
+        survivors = [
+            [*row[:9], V020_ENTITLEMENT_SHA] if row is gate else row
+            for row in survivors
+        ]
     assert after["routines"] == survivors
     start = len(before["ledger"])
     assert after["ledger"][:start] == before["ledger"]

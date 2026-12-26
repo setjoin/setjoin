@@ -16,6 +16,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Outlook imports (V021)](DOX.md#outlook-imports) cover staging, deduplication, recovery, purge and retention.
 - [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
 - [Shared scheduling (V019)](DOX.md#shared-scheduling-v019) covers ACLs, DST, occurrence delivery, cancellation and rooms.
+- [Mail tasks and reminders](DOX.md#mail-tasks-and-reminders-v020) covers upgrade roles, helper paths, dispatch grants, mail links and mailbox-scoped wakeup replacement.
 - [Scheduling windows (V008)](DOX.md#scheduling-windows) cover legacy slot ranking and midnight. [Verified calendar availability (V009)](DOX.md#verified-calendar-availability) covers personal scope, bounded recurrence and unknown participants.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.
 - [V006 identity entry points](DOX.md#v006-identity-entry-points) cover source-bound SCIM and historical address reports.

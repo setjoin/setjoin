@@ -487,7 +487,7 @@ $$ LANGUAGE plpgsql STABLE;
 CREATE OR REPLACE FUNCTION jmap_email_set_update(
   p_mailbox_id BIGINT,
   p_updates    JSONB
-) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public, pg_temp AS $$
+) RETURNS JSONB SECURITY INVOKER SET search_path = pg_catalog, public AS $$
 DECLARE
   v_id           BIGINT;
   v_patch        JSONB;
@@ -502,6 +502,8 @@ DECLARE
   -- Patchable message fields before/after this message's patch, and whether
   -- anything (fields or labels) actually changed.
   v_fields_before JSONB;
+  v_unflag BOOLEAN;
+  v_trash BOOLEAN;
   v_fields_after  JSONB;
   v_changed       BOOL;
   -- RFC 8620 §5.3 JSON Pointer patch-path accumulators (per message).
@@ -520,7 +522,7 @@ DECLARE
   v_updated_ids  BIGINT[] := '{}'::BIGINT[];
 BEGIN
   -- Capture oldState + acquire canonical #481 mailbox lock BEFORE locking messages.
-  SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  SELECT jmap_email_state INTO v_old_state FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   v_new_state := v_old_state;  -- fallback if no messages are updated
 
   FOR v_id, v_patch IN SELECT k::BIGINT, v FROM jsonb_each(p_updates) AS t(k, v) ORDER BY k::BIGINT
@@ -531,7 +533,7 @@ BEGIN
              jsonb_build_array(is_read, is_flagged, is_answered, is_draft,
                                flag_due_at, flag_reminder_at, pinned_at)
       INTO v_is_read, v_msg_received_at, v_fields_before
-      FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
+      FROM public.messages WHERE id = v_id AND mailbox_id = p_mailbox_id FOR UPDATE;
       v_changed := FALSE;
 
       IF NOT FOUND THEN
@@ -540,7 +542,7 @@ BEGIN
         CONTINUE;
       END IF;
       SELECT mt.tag_id INTO v_old_folder
-      FROM message_tags mt JOIN tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
+      FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id AND t.mailbox_id = p_mailbox_id
       WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at AND mt.is_primary
       LIMIT 1
       FOR UPDATE OF mt;
@@ -598,7 +600,7 @@ BEGIN
               EXIT;
             END IF;
             v_tag_id_chk := v_subkey::BIGINT;
-            PERFORM 1 FROM tags
+            PERFORM 1 FROM public.tags
             WHERE id = v_tag_id_chk AND mailbox_id = p_mailbox_id;
             IF NOT FOUND THEN
               RAISE EXCEPTION 'Tag not found'
@@ -631,6 +633,10 @@ BEGIN
         CONTINUE;
       END IF;
 
+      v_unflag := COALESCE((CASE WHEN v_has_kw_patch THEN v_patch_kw ELSE v_patch->'keywords' END
+                            ->>'$flagged')::BOOLEAN = FALSE, FALSE);
+      v_trash := FALSE;
+
       -- Handle keywords update (whole object or RFC 8620 keywords/* patch paths)
       IF v_patch ? 'keywords' OR v_has_kw_patch THEN
         DECLARE
@@ -639,9 +645,9 @@ BEGIN
           v_old_read BOOL;
         BEGIN
           SELECT is_read INTO v_old_read
-          FROM messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
+          FROM public.messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
 
-          UPDATE messages SET
+          UPDATE public.messages SET
             is_read = COALESCE((v_kw->>'$seen')::BOOL, is_read),
             is_flagged = COALESCE((v_kw->>'$flagged')::BOOL, is_flagged),
             is_answered = COALESCE((v_kw->>'$answered')::BOOL, is_answered),
@@ -655,12 +661,12 @@ BEGIN
 
           -- Adjust unread count on ALL tags for this message
           IF v_new_read IS DISTINCT FROM v_old_read THEN
-            UPDATE tags SET
+            UPDATE public.tags SET
                 unread_count = GREATEST(0, unread_count + CASE WHEN v_new_read THEN -1 ELSE 1 END),
                 jmap_state   = jmap_state + 1
             WHERE mailbox_id = p_mailbox_id
               AND id IN (
-                SELECT tag_id FROM message_tags
+                SELECT tag_id FROM public.message_tags
                 WHERE message_id = v_id
                   AND received_at = v_msg_received_at
               );
@@ -668,19 +674,19 @@ BEGIN
         END;
       END IF;
 
-      -- Handle follow-up flag fields (A2). Stored only; A6's scan fires them.
-      IF v_patch ? 'flagDueAt' THEN
-        UPDATE messages SET flag_due_at = NULLIF(v_patch->>'flagDueAt', '')::TIMESTAMPTZ
+      -- Only flagReminderAt schedules delivery. Unflag wins over dates in the same patch.
+      IF NOT v_unflag AND v_patch ? 'flagDueAt' THEN
+        UPDATE public.messages SET flag_due_at = NULLIF(v_patch->>'flagDueAt', '')::TIMESTAMPTZ
         WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
-      IF v_patch ? 'flagReminderAt' THEN
-        UPDATE messages SET flag_reminder_at = NULLIF(v_patch->>'flagReminderAt', '')::TIMESTAMPTZ
+      IF NOT v_unflag AND v_patch ? 'flagReminderAt' THEN
+        UPDATE public.messages SET flag_reminder_at = NULLIF(v_patch->>'flagReminderAt', '')::TIMESTAMPTZ
         WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
 
       -- Handle pinned toggle (true → NOW(), null/false → NULL)
       IF v_patch ? 'pinned' THEN
-        UPDATE messages SET pinned_at = CASE WHEN (v_patch->>'pinned')::BOOL THEN NOW() ELSE NULL END
+        UPDATE public.messages SET pinned_at = CASE WHEN (v_patch->>'pinned')::BOOL THEN NOW() ELSE NULL END
         WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
 
@@ -699,7 +705,7 @@ BEGIN
             FOR v_tag_id IN SELECT key::BIGINT FROM jsonb_each(v_patch->'mailboxIds')
             LOOP
               -- Verify tag belongs to p_mailbox_id's mailbox (R3: ownership check)
-              PERFORM 1 FROM tags
+              PERFORM 1 FROM public.tags
               WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
               IF NOT FOUND THEN
                 RAISE EXCEPTION 'Tag not found'
@@ -712,8 +718,8 @@ BEGIN
             -- Start from current tag set and apply mailboxIds/* add/remove patches.
             SELECT COALESCE(array_agg(mt.tag_id ORDER BY mt.is_primary DESC, mt.tag_id), '{}'::BIGINT[])
             INTO v_want_tags
-            FROM message_tags mt
-            JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+            FROM public.message_tags mt
+            JOIN public.messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
             WHERE mt.message_id = v_id
               AND mt.received_at = v_msg_received_at
               AND m.mailbox_id = p_mailbox_id;
@@ -728,14 +734,14 @@ BEGIN
             FOREACH v_tag_id IN ARRAY v_patch_mb_add
             LOOP
               SELECT exclusive_group INTO v_add_group
-              FROM tags WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
+              FROM public.tags WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
               IF v_add_group IS NOT NULL THEN
                 SELECT COALESCE(array_agg(t), '{}'::BIGINT[])
                 INTO v_want_tags
                 FROM unnest(v_want_tags) AS t
                 WHERE t = v_tag_id
                    OR NOT EXISTS (
-                     SELECT 1 FROM tags tg
+                     SELECT 1 FROM public.tags tg
                      WHERE tg.id = t AND tg.mailbox_id = p_mailbox_id
                        AND tg.exclusive_group = v_add_group
                    );
@@ -758,7 +764,7 @@ BEGIN
           ELSE
             SELECT u.t INTO v_new_primary
             FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
-            JOIN tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
+            JOIN public.tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
             ORDER BY (tg.exclusive_group IS NOT DISTINCT FROM 'location') DESC, u.ord
             LIMIT 1;
           END IF;
@@ -768,8 +774,8 @@ BEGIN
           IF EXISTS (
             WITH cur AS (
               SELECT mt.tag_id, mt.is_primary
-              FROM message_tags mt
-              JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+              FROM public.message_tags mt
+              JOIN public.messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
               WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at
                 AND m.mailbox_id = p_mailbox_id
             ), want AS (
@@ -787,15 +793,15 @@ BEGIN
               AND NOT public.rule_message_in_inbox(p_mailbox_id, v_id, v_msg_received_at);
 
             -- Remove all current tags (counters handled by trigger)
-            DELETE FROM message_tags
+            DELETE FROM public.message_tags
             WHERE message_id = v_id AND received_at = v_msg_received_at
-              AND EXISTS (SELECT 1 FROM messages m
+              AND EXISTS (SELECT 1 FROM public.messages m
                           WHERE m.id = v_id AND m.received_at = v_msg_received_at
                             AND m.mailbox_id = p_mailbox_id);
 
             FOREACH v_tag_id IN ARRAY v_want_tags
             LOOP
-              INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+              INSERT INTO public.message_tags (message_id, received_at, tag_id, added_by, is_primary)
               VALUES (v_id, v_msg_received_at, v_tag_id, 'user',
                       v_new_primary IS NOT NULL AND v_tag_id = v_new_primary);
             END LOOP;
@@ -804,10 +810,27 @@ BEGIN
               PERFORM public.rule_rescue(p_mailbox_id, v_id, v_msg_received_at, 'inbox');
             END IF;
             -- Bump mailbox state
-            PERFORM bump_tag_mailbox_state(p_mailbox_id);
+            PERFORM public.bump_tag_mailbox_state(p_mailbox_id);
             v_changed := TRUE;
           END IF;
         END;
+      END IF;
+
+      -- Inspect final membership even when only the follow-up instant changed.
+      IF v_patch ? 'flagReminderAt' OR v_patch ? 'mailboxIds' OR v_has_mb_patch THEN
+        v_trash := EXISTS (
+          SELECT 1 FROM public.message_tags mt JOIN public.tags t ON t.id = mt.tag_id
+          WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at
+            AND t.mailbox_id = p_mailbox_id AND t.tag_type = 'system' AND t.name = 'Trash'
+        );
+      END IF;
+      IF v_trash THEN
+        UPDATE public.messages SET flag_reminder_at = NULL
+        WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_msg_received_at;
+      END IF;
+      IF v_unflag OR v_trash OR (v_patch ? 'flagReminderAt' AND
+          (v_fields_before->>5)::TIMESTAMPTZ IS DISTINCT FROM NULLIF(v_patch->>'flagReminderAt','')::TIMESTAMPTZ) THEN
+        PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_id);
       END IF;
 
       -- Collect id for the post-loop batch bump (one bump + N journal rows + one
@@ -816,7 +839,7 @@ BEGIN
         SELECT jsonb_build_array(is_read, is_flagged, is_answered, is_draft,
                                  flag_due_at, flag_reminder_at, pinned_at)
         INTO v_fields_after
-        FROM messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
+        FROM public.messages WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
         v_changed := v_fields_after IS DISTINCT FROM v_fields_before;
       END IF;
       IF v_changed THEN
@@ -835,11 +858,11 @@ BEGIN
   -- Batch-collapse (offline #3): ONE bump + N precise journal rows at that seq + ONE push.
   -- All N ids land at the same state_seq; jmap_email_changes pages by seq (never splits a group).
   IF array_length(v_updated_ids, 1) IS NOT NULL THEN
-    v_new_state := bump_email_state(p_mailbox_id);
+    v_new_state := public.bump_email_state(p_mailbox_id);
     FOREACH v_id IN ARRAY v_updated_ids LOOP
-      PERFORM append_email_change(p_mailbox_id, v_new_state, v_id, 'updated');
+      PERFORM public.append_email_change(p_mailbox_id, v_new_state, v_id, 'updated');
     END LOOP;
-    PERFORM app_notify('tag:' || p_mailbox_id, json_build_object(
+    PERFORM public.app_notify('tag:' || p_mailbox_id, json_build_object(
       'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);
     PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Email');
   END IF;
@@ -881,14 +904,14 @@ DECLARE
   v_idx            INT;
 BEGIN
   -- Capture oldState and lock mailbox before any tag/message reads or writes.
-  SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  SELECT jmap_email_state INTO v_old_state FROM public.mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
   v_new_state := v_old_state;
 
-  SELECT id INTO v_trash_id FROM tags
+  SELECT id INTO v_trash_id FROM public.tags
   WHERE name = 'Trash' AND mailbox_id = p_mailbox_id;
 
   -- Capture oldState + acquire canonical #481 mailbox lock BEFORE mutating messages.
-  SELECT jmap_email_state INTO v_old_state FROM mailboxes WHERE id = p_mailbox_id FOR UPDATE;
+  SELECT jmap_email_state INTO v_old_state FROM public.mailboxes WHERE id = p_mailbox_id FOR UPDATE;
   v_new_state := v_old_state;
 
   FOR v_id IN SELECT x FROM unnest(COALESCE(p_ids, ARRAY[]::BIGINT[])) AS x ORDER BY x
@@ -896,8 +919,8 @@ BEGIN
     BEGIN
       -- Verify message exists and get metadata
       SELECT received_at, size_bytes, imap_uid INTO v_received_at, v_size_bytes, v_imap_uid
-      FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND NOT is_deleted;
+      FROM public.messages
+      WHERE id = v_id AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
@@ -905,27 +928,31 @@ BEGIN
         CONTINUE;
       END IF;
 
+      UPDATE public.messages SET flag_reminder_at = NULL
+      WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_received_at;
+      PERFORM public.cancel_source_reminders(p_mailbox_id, 'flag', v_id);
+
       -- Find current primary (location) tag
       SELECT tag_id INTO v_primary_tag
-      FROM message_tags
+      FROM public.message_tags
       WHERE message_id = v_id AND received_at = v_received_at AND is_primary = TRUE
       LIMIT 1;
 
       IF v_trash_id IS NOT NULL AND v_primary_tag IS DISTINCT FROM v_trash_id THEN
         -- Move to Trash through the single location seam. p_notify=FALSE: the
         -- post-loop batch bump below owns the single bump + push.
-        PERFORM transition_message_location(v_id, v_received_at, 'Trash', p_mailbox_id, 'user', FALSE);
+        PERFORM public.transition_message_location(v_id, v_received_at, 'Trash', p_mailbox_id, 'user', FALSE);
       ELSE
         -- Already in Trash (or no Trash tag exists) → soft-delete
-        DELETE FROM message_tags
+        DELETE FROM public.message_tags
         WHERE message_id = v_id AND received_at = v_received_at;
 
-        UPDATE messages SET is_deleted = TRUE, deleted_at = NOW()
+        UPDATE public.messages SET is_deleted = TRUE, deleted_at = NOW()
         WHERE id = v_id AND received_at = v_received_at
           AND mailbox_id = p_mailbox_id;
 
         -- Adjust quota: soft-deleted messages don't count
-        UPDATE mailboxes SET used_bytes = GREATEST(0, used_bytes - v_size_bytes)
+        UPDATE public.mailboxes SET used_bytes = GREATEST(0, used_bytes - v_size_bytes)
         WHERE id = p_mailbox_id;
       END IF;
 
@@ -942,14 +969,14 @@ BEGIN
 
   -- Batch-collapse (offline #3, #554): ONE bump + N precise journal rows at that seq + ONE push.
   IF array_length(v_destroyed_ids, 1) IS NOT NULL THEN
-    v_new_state := bump_email_state(p_mailbox_id);
+    v_new_state := public.bump_email_state(p_mailbox_id);
     FOR v_idx IN 1..array_length(v_destroyed_ids, 1) LOOP
-      PERFORM append_email_change(
+      PERFORM public.append_email_change(
         p_mailbox_id, v_new_state, v_destroyed_ids[v_idx], 'destroyed',
         v_destroyed_tags[v_idx], v_destroyed_uids[v_idx]
       );
     END LOOP;
-    PERFORM app_notify('tag:' || p_mailbox_id, json_build_object(
+    PERFORM public.app_notify('tag:' || p_mailbox_id, json_build_object(
       'event', 'state_change', 'tag_id', NULL, 'state', v_new_state)::TEXT);
     PERFORM public.emit_wakeup_bell('sync', 'mailbox:' || p_mailbox_id || ':0:Email');
   END IF;
@@ -962,7 +989,7 @@ BEGIN
     'notDestroyed', v_notDestroyed
   );
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = pg_catalog, public;
 
 -- jmap_email_query_deleted: list soft-deleted emails for recovery.
 CREATE OR REPLACE FUNCTION jmap_email_query_deleted(

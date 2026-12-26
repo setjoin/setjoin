@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn owner_bound_accepts_only_anchored_reducer_calls() {
         for (sql, params) in [
-            (read_sql!("SELECT reminders_get($1,$3)::text").0, 1),
+            (read_sql!("SELECT reminders_get($1,$3,$4)::text").0, 2),
             (read_sql!("SELECT reminder_list($1)::text").0, 0),
             (read_sql!("SELECT mail_work_get($1,$2,$3)::text").0, 1),
             (
@@ -1288,10 +1288,10 @@ mod tests {
         }
         for (sql, params) in [
             (
-                write_sql!("SELECT reminder_snooze($1,$4,$5::text::timestamptz)::text").0,
-                2,
+                write_sql!("SELECT reminder_snooze($1,$4,$5::text::timestamptz,$6)::text").0,
+                3,
             ),
-            (write_sql!("SELECT reminder_dismiss_all($1)::text").0, 0),
+            (write_sql!("SELECT reminder_dismiss_all($1,$4)::text").0, 1),
             (write_sql!("SELECT mail_work_set($1,$2,$4)::text").0, 1),
             (
                 write_sql!("SELECT mail_draft_replace($1,$2,$3::text::uuid,$4)::text").0,
@@ -2499,10 +2499,14 @@ mod db {
             "p_id",
             "email_templates.sql:50: row id deleted WHERE id = p_id AND mailbox_id = p_mailbox_id",
         ),
-        ("reminders_get", "p_limit", "reminders_get.sql:27,32: row limit clamped to 1..500; reads scoped WHERE r.mailbox_id = p_mailbox_id"),
-        ("reminder_dismiss", "p_reminder_id", "reminders_actions.sql:55: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
-        ("reminder_snooze", "p_reminder_id", "reminders_actions.sql:113: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
-        ("reminder_snooze", "p_until", "reminders_actions.sql:104-112: future snooze timestamp payload"),
+        ("reminders_get", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_dismiss_all", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_dismiss", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminder_snooze", "p_allowed_source_types", "reminders_actions.sql: reminder_sources intersects app grants with the server-derived source filter"),
+        ("reminders_get", "p_limit", "reminders_get.sql: row limit clamped to 1..500; reads scoped WHERE r.mailbox_id = p_mailbox_id"),
+        ("reminder_dismiss", "p_reminder_id", "reminders_actions.sql: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
+        ("reminder_snooze", "p_reminder_id", "reminders_actions.sql: updated only WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id"),
+        ("reminder_snooze", "p_until", "reminders_actions.sql: future snooze timestamp payload"),
         (
             "mail_draft_get",
             "p_ids",

@@ -68,7 +68,7 @@ CREATE OR REPLACE FUNCTION resolve_identity(
 LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
-SET search_path = pg_catalog, public, pg_temp
+SET search_path = pg_catalog, public
 AS $$
 BEGIN
   IF NOT public.rls_caller_is_privileged() THEN
@@ -81,30 +81,30 @@ BEGIN
   RETURN QUERY
   SELECT
     u.id,
-    (SELECT mb.id FROM mailboxes mb
+    (SELECT mb.id FROM public.mailboxes mb
        WHERE mb.user_id = u.id AND mb.is_primary
        ORDER BY mb.id LIMIT 1),
     u.domain_id
-  FROM users u
+  FROM public.users u
   WHERE u.enabled = TRUE
     AND p_address IS NOT NULL
     AND (
       lower(u.email) = lower(p_address)
       OR lower(u.ad_upn) = lower(p_address)
       OR EXISTS (
-        SELECT 1 FROM aliases a
-        JOIN mailboxes m ON m.id = a.mailbox_id
-        WHERE m.user_id = u.id AND lower(a.email) = lower(p_address)
+        SELECT 1 FROM public.aliases a
+        JOIN public.mailboxes mb ON mb.id = a.mailbox_id
+        WHERE mb.user_id = u.id AND lower(a.email) = lower(p_address)
       )
     )
-    AND identity_address_claim_count(lower(p_address)) = 1
-    AND NOT identity_address_quarantined(lower(p_address))
+    AND public.identity_address_claim_count(lower(p_address)) = 1
+    AND NOT public.identity_address_quarantined(lower(p_address))
   ORDER BY u.id
   LIMIT 1;
 END;
 $$;
 
-SELECT apply_worker_ownership('public.resolve_identity(text)'::regprocedure);
+SELECT public.apply_worker_ownership('public.resolve_identity(text)'::regprocedure);
 
 COMMENT ON FUNCTION resolve_identity(TEXT) IS
   'Address-aware identity seam (ADR-004 §3): resolve a person by ANY of their '

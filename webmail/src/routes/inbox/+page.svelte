@@ -14,13 +14,14 @@
 		FULL_EMAIL_PROPS,
 		getAccountId,
 		getDelegatedAccounts,
+		isJmapMethodError,
 	} from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
 	import type { ComposeOpts } from '$lib/stores/compose';
 	import { createTask } from '$lib/stores/tasks';
 	import { isOnline, onNetworkChange } from '$lib/offline/network';
 	import { logger } from '$lib/logger';
-	import { selectionFromUrl, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
+	import { selectionFromUrl, taskFromEmail, replyAllRecipients, forwardPrefill, resendPrefill } from '$lib/stores/inboxModel';
 	import { isCiphertext } from '$lib/mail/protectedMail';
 	import { blocks, composeSource, messagePolicy, threadWithListSensitivity, withKnownSensitivity, withReplySensitivity } from '$lib/mail/sensitivity';
 	import { InboxStore } from '$lib/stores/inboxStore.svelte';
@@ -855,15 +856,19 @@
 	// passed or the link is unenforced.
 	async function createTaskFromEmail() {
 		const em = store.selectedEmail;
-		if (!em) return;
+		if (!em || !guardMutate()) return;
+		const task = taskFromEmail(em, inSharedContext);
+		const current = workspace();
+		if (!task || !current()) return;
 		try {
-			await createTask({
-				title: em.subject || '(no subject)',
-				linkedMessageId: em.id,
-				linkedMessageReceivedAt: em.receivedAt,
-			});
-			showToast(t('triage.task_created'));
+			await createTask(task);
+			if (current()) showToast(t('triage.task_created'));
 		} catch (e) {
+			if (!current()) return;
+			if (isJmapMethodError(e, 'alreadyExists')) {
+				showToast(t('triage.task_exists'));
+				return;
+			}
 			store.error = parseError(e).message;
 		}
 	}
@@ -1089,7 +1094,7 @@
 		onResend: resendEmail,
 		onToggleRead: (read) => setRead(read),
 		onFollowUp: setFollowUp,
-		onCreateTask: createTaskFromEmail,
+		onCreateTask: inSharedContext ? undefined : createTaskFromEmail,
 		onBlockSender:
 			store.selectedRole !== 'spam' && store.selectedRole !== 'junk'
 				? () => blockSender()

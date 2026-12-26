@@ -285,24 +285,15 @@ SELECT is(
   7842::BIGINT, 'r2: the REAL journal row is the disclosed member (not the forged id)');
 
 -- ── 10b. Guest-shadow regression (r3 hold finding, transitive helper) ──────
--- The r2 pins on the two journal seams are not self-sufficient: the writer's
--- resolution chain is gal_visibility_record → directory_visible_users →
--- is_guest_account, and is_guest_account declares its OWN search_path — which
--- OVERRIDES the outer definer's pg_temp-last pin for the duration of its
--- execution. With pg_temp omitted there, PostgreSQL searches an existing TEMP
--- schema FIRST, so an app-owned empty TEMP guest_accounts (real guest absent)
--- made a real enabled guest classify as NON-guest and let the seam journal an
--- org-invisible guest into the REAL journal. The helper now carries the same
--- V254 trusted-seam form (qualified relation + pg_temp LAST); this section
--- replays the attack as the app role and requires the REAL table to answer.
-
+-- V020 qualifies the guest table explicitly even when a temporary table
+-- would otherwise take precedence. Exercise the stored pin and real access.
 -- The mechanism, pinned on the helper's stored SET clause (mirrors section 10).
 SELECT is(
   (SELECT s FROM pg_proc p, LATERAL unnest(p.proconfig) s
     WHERE p.oid = 'is_guest_account(bigint)'::regprocedure
       AND s LIKE 'search_path=%'),
-  'search_path=pg_catalog, public, pg_temp',
-  'r3: is_guest_account pins pg_temp LAST (its own SET clause overrides the caller''s pin while it runs)');
+  'search_path=pg_catalog, public',
+  'V020: is_guest_account pins only trusted schemas');
 
 SET LOCAL ROLE setjoin_app;
 -- The shadow: matching shape, deliberately EMPTY (the attack needs the real

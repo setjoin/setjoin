@@ -25,12 +25,7 @@ pub(crate) async fn resolve(cx: &Cx<'_>, raw: &str) -> Result<Scope, MethodError
 pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
     let tx_factory = &cx.tx_factory;
     let app = cx.method.app;
-    let allowed = tx_factory
-        .run_public_read_contract(&crate::sql::SEAM_APP_ENTITLED, &[&cx.user, &app])
-        .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
-        == Some(true);
+    let allowed = super::app_entitled(cx, app).await;
     if !allowed {
         if let Ok(user_principal) = tx_factory
             .mint_capability_user(cx.primary.actor(), "", "")

@@ -64,3 +64,75 @@ BEGIN
   RETURN v_user_id;
 END;
 $$ LANGUAGE plpgsql;
+
+-- Pre-V020 helpers retained after the retirement.
+CREATE OR REPLACE FUNCTION public.identity_address_claims(p_address text) RETURNS TABLE(user_id bigint)
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+    AS $$
+  SELECT u.id
+    FROM public.users u
+   WHERE u.enabled = TRUE
+     AND (
+       lower(u.email) = lower(p_address)
+       OR lower(u.ad_upn) = lower(p_address)
+       OR EXISTS (
+         SELECT 1 FROM public.aliases a
+         JOIN public.mailboxes m ON m.id = a.mailbox_id
+         WHERE m.user_id = u.id AND lower(a.email) = lower(p_address)
+       )
+     )
+$$;
+
+CREATE OR REPLACE FUNCTION public.identity_address_claim_count(p_address text) RETURNS bigint
+    LANGUAGE sql STABLE
+    SET search_path TO 'pg_catalog', 'public'
+    AS $$
+  SELECT count(*)::bigint FROM identity_address_claims(p_address)
+$$;
+
+CREATE OR REPLACE FUNCTION resolve_identity(
+  p_address TEXT
+) RETURNS TABLE(
+  user_id          BIGINT,
+  primary_mailbox  BIGINT,
+  domain_id        BIGINT
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+BEGIN
+  IF NOT public.rls_caller_is_privileged() THEN
+    IF NULLIF(current_setting('app.current_user_id', true), '') IS NULL
+       AND NULLIF(current_setting('app.current_mailbox_id', true), '') IS NULL THEN
+      RETURN;
+    END IF;
+  END IF;
+
+  RETURN QUERY
+  SELECT
+    u.id,
+    (SELECT mb.id FROM mailboxes mb
+       WHERE mb.user_id = u.id AND mb.is_primary
+       ORDER BY mb.id LIMIT 1),
+    u.domain_id
+  FROM users u
+  WHERE u.enabled = TRUE
+    AND p_address IS NOT NULL
+    AND (
+      lower(u.email) = lower(p_address)
+      OR lower(u.ad_upn) = lower(p_address)
+      OR EXISTS (
+        SELECT 1 FROM aliases a
+        JOIN mailboxes m ON m.id = a.mailbox_id
+        WHERE m.user_id = u.id AND lower(a.email) = lower(p_address)
+      )
+    )
+    AND identity_address_claim_count(lower(p_address)) = 1
+    AND NOT identity_address_quarantined(lower(p_address))
+  ORDER BY u.id
+  LIMIT 1;
+END;
+$$;

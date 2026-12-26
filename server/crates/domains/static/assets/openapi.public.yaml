@@ -6918,6 +6918,12 @@ paths:
             description: |
                 A JMAP request (RFC 8620 §3): a `using` array of capability URNs plus
                 `methodCalls`. Returns `methodResponses`.
+                Task/set accepts RFC 3339 startAt, dueAt and reminderAt values. A mail link
+                requires linkedMessageId and linkedMessageReceivedAt from the same mailbox.
+                Set linkedMessageId to null to detach. Inaccessible mail returns notFound.
+                Reminder/get, Reminder/dismiss and Reminder/snooze use the enabled mail,
+                calendar and tasks sources. Snooze accepts an RFC 3339 until instant.
+                Reminder/get includes snoozedUntil for a rescheduled reminder.
             requestBody:
                 content:
                     application/json:

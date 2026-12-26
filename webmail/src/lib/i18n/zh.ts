@@ -4230,6 +4230,7 @@ const zh: Record<string, string> = {
   "triage.follow_up": "标记跟进",
   "triage.print": "打印",
   "triage.create_task": "创建任务",
+  "triage.task_exists": "已为此邮件创建任务",
   "triage.task_created": "任务已创建",
   "triage.followup.title": "跟进",
   "triage.followup.today": "今天",

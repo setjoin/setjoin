@@ -26,28 +26,35 @@ export class RemindersStore {
 	// and clears the old view synchronously, before Svelte disposes the window.
 	#login = mailLoginSignal();
 	#closed = false;
+	#revision = 0;
 
 	constructor() {
 		this.#login.addEventListener('abort', this.dispose, { once: true });
 	}
 
+	resetForRevoke() {
+		this.#revision++;
+		this.list = [];
+		this.loading = false;
+	}
+
 	dispose = () => {
 		this.#login.removeEventListener('abort', this.dispose);
 		this.#closed = true;
-		this.list = [];
-		this.loading = false;
+		this.resetForRevoke();
 	};
 
 	async load(): Promise<void> {
 		if (this.#closed || this.loading) return;
+		const revision = this.#revision;
 		this.loading = true;
 		try {
 			const list = await reminderGet(this.#login);
-			if (!this.#closed) this.list = list;
+			if (revision === this.#revision) this.list = list;
 		} catch {
 			// A transient error can only preserve rows of this still-open login.
 		} finally {
-			if (!this.#closed) this.loading = false;
+			if (revision === this.#revision) this.loading = false;
 		}
 	}
 
