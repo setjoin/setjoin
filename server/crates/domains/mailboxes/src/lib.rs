@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod mailbox_quota;
 pub mod mailboxes;
 pub mod migration;
+pub mod migration_batch_scheduler;
 pub mod oab_v4;
 pub mod pf_pst_migrator;
 pub use setjoin_mime as mimeutil;
