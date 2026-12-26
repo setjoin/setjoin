@@ -2909,6 +2909,18 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### Identity sources, people and conflicts (W20, #910)
+
+[`webmail20IdentitySources.ts`](src/lib/acceptance/webmail20IdentitySources.ts)
+and its [synthetic tests](src/lib/acceptance/webmail20IdentitySources.test.ts)
+form a pure TypeScript Stage-0 contract. Fresh selection and input snapshots
+bind details, failed-decision rechecks, source plans and transition handoffs.
+The model blocks ambiguous UPN/email matches and requires explicit approval
+for the reviewed link candidate. It also separates loaded audit rows from
+pending queries and retirement from pause or resume. Identity flags stay
+default-OFF. Live server and browser handoff verification, localized UI,
+accessibility, responsive layouts and E2E checks remain pending.
+
 #### Controlled acceptance requests by scenario (J06, #1056)
 
 [`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
