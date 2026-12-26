@@ -14,7 +14,7 @@
 	const checking = $derived($authInitializing || ($authenticated && !$sessionResolved));
 	const allowed = $derived.by(() => {
 		if ($authenticated !== true || $sessionResolved !== true || $impersonating !== false
-			|| $user?.accountType !== 'member' || $user.isAdmin !== false || $isGuestSession) return false;
+			|| $user?.accountType !== 'member' || $isGuestSession) return false;
 		if (!$jmapSession || typeof $jmapSession !== 'object' || Array.isArray($jmapSession)
 			|| ($jmapSession.isGuest !== undefined && $jmapSession.isGuest !== false)
 			|| !Object.hasOwn($jmapSession, 'effectiveCapabilities')) return false;

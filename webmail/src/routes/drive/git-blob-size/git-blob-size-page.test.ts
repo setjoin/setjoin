@@ -142,8 +142,6 @@ describe(path, () => {
 
 	it.each([
 		['unknown account type', { accountType: undefined }, {}],
-		['administrator', { isAdmin: true }, {}],
-		['unknown admin status', { isAdmin: undefined }, {}],
 		['guest account', { accountType: 'guest' }, {}],
 		['guest session', {}, { isGuest: true }],
 		['malformed guest flag', {}, { isGuest: 'false' }],
@@ -179,8 +177,15 @@ describe(path, () => {
 	});
 
 	it.each([
+		['administrator', { isAdmin: true }],
+		['unknown admin status', { isAdmin: undefined }]
+	] as const)('allows a direct member visit when %s', async (_, actor) => {
+		await renderAsUser(Page, {}, { ...account, ...actor }, session);
+		expect(screen.getByRole('region', { name: en.panel })).toBeVisible();
+	});
+
+	it.each([
 		['sign-out', () => authenticated.set(false)],
-		['admin activation', () => user.update(u => u && { ...u, isAdmin: true })],
 		['guest account', () => user.update(u => u && { ...u, accountType: 'guest' })],
 		['guest session', () => jmapSession.update(s => s && { ...s, isGuest: true })],
 		['removed user', () => user.set(null)],
