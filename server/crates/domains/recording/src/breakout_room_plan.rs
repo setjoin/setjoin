@@ -221,8 +221,7 @@ impl BreakoutRoomPlan {
             return Err(PlanError::InvalidTransition);
         };
         if now_secs >= deadline_secs {
-            self.roster.clear();
-            self.state = State::Closed;
+            self.close();
             return Ok(0);
         }
         let remaining = deadline_secs
@@ -238,19 +237,27 @@ impl BreakoutRoomPlan {
         Ok(remaining)
     }
 
+    fn close(&mut self) {
+        self.roster.clear();
+        self.state = State::Closed;
+    }
+
     /// Trusted global revocation bypasses all host, phase and clock checks.
     /// Return the old role and room for eviction. No command can reinsert them.
+    /// Losing the last host cancels a draft or starts immediate recall if open.
     pub fn revoke(&mut self, actor: ActorId) -> Option<Participant> {
         let removed = self.roster.remove(&actor)?;
-        // Without a host, an open session would have no way to start recall.
-        if self.state == State::Open
-            && removed.role == Role::Host
-            && !self.roster.values().any(|p| p.role == Role::Host)
-        {
-            self.state = State::Closing {
-                deadline_secs: 0,
-                remaining_secs: 0,
-            };
+        if removed.role == Role::Host && !self.roster.values().any(|p| p.role == Role::Host) {
+            match self.state {
+                State::Draft => self.close(),
+                State::Open => {
+                    self.state = State::Closing {
+                        deadline_secs: 0,
+                        remaining_secs: 0,
+                    };
+                }
+                State::Closing { .. } | State::Closed => {}
+            }
         }
         Some(removed)
     }
@@ -462,6 +469,31 @@ mod tests {
         assert_eq!(plan.tick(12), Ok(3));
         assert_eq!(plan.tick(20), Ok(0));
         assert_eq!(plan.revoke(member), None);
+    }
+
+    #[test]
+    fn only_losing_the_last_draft_host_cancels_assignments() {
+        let (host, other, member) = (actor(1), actor(2), actor(3));
+        let mut plan =
+            BreakoutRoomPlan::new(2, &[(host, Host), (other, Host), (member, Member)]).unwrap();
+        plan.assign(host, member, Some(1)).unwrap();
+        plan.revoke(host);
+        assert_eq!(plan.state(), State::Draft);
+        assert_eq!(plan.assignments().next(), Some((member, 1)));
+
+        plan.assign(other, other, Some(2)).unwrap();
+        assert_eq!(
+            plan.revoke(other),
+            Some(Participant {
+                role: Host,
+                room: Some(2)
+            })
+        );
+        assert_eq!(plan.state(), State::Closed);
+        assert_eq!(plan.assignments().next(), None);
+        assert_eq!(plan.participant(member), None);
+        assert_eq!(plan.open(other), Err(NotHost));
+        assert_eq!(plan.tick(0), Err(InvalidTransition));
     }
 
     #[test]

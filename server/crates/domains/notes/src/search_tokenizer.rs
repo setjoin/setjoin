@@ -78,9 +78,17 @@ fn tokenize(fields: [&str; 2]) -> Vec<String> {
                 previous_cjk = false;
                 if is_word_char(ch) {
                     let mut word = String::new();
-                    fold_into(ch, &mut word);
-                    while let Some(next) = chars.next_if(|&c| is_word_char(c)) {
-                        fold_into(next, &mut word);
+                    let mut letter = ch;
+                    loop {
+                        fold_into(letter, &mut word);
+                        // NFC leaves lowercase i followed by a combining dot decomposed.
+                        if letter == 'i' {
+                            chars.next_if_eq(&'\u{0307}');
+                        }
+                        let Some(next) = chars.next_if(|&c| is_word_char(c)) else {
+                            break;
+                        };
+                        letter = next;
                     }
                     tokens.push(word);
                 }
@@ -109,6 +117,7 @@ fn is_word_char(ch: char) -> bool {
 
 fn fold_into(ch: char, word: &mut String) {
     match ch {
+        '\u{0130}' => word.push('i'),
         'ß' | 'ẞ' => word.push_str("ss"),
         'ſ' => word.push('s'),
         // Restrict compatibility expansion to ligatures and fullwidth
@@ -155,6 +164,17 @@ mod tests {
             page.tokens(),
             ["café", "café", "strasse", "strasse", "office", "set"]
         );
+    }
+
+    #[test]
+    fn dotted_i_folds_to_a_single_stable_word() {
+        for input in ["İSTANBUL", "i\u{0307}stanbul", "I\u{0307}STANBUL"] {
+            let page = SharedIndexDoc::from_page("", input);
+            assert_eq!(page.tokens(), ["istanbul"]);
+            let again = SharedIndexDoc::from_page("", &page.tokens().join(" "));
+            assert_eq!(again.tokens(), page.tokens());
+        }
+        assert_eq!(tokenize(["q\u{0307}b", ""]), ["q", "b"]);
     }
 
     #[test]
