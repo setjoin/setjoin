@@ -63,6 +63,16 @@
 			&& !path.split('/').some((part) => part === '.' || part === '..');
 	}
 
+	function validBranches(rows: Props['branches']): rows is NonNullable<Props['branches']> {
+		if (!Array.isArray(rows)) return false;
+		for (const branch of rows) {
+			if (typeof branch?.name !== 'string' || !branch.name.trim()
+				|| typeof branch.protected !== 'boolean') return false;
+		}
+		return new Set(rows.map(branch => branch.name)).size === rows.length;
+	}
+
+	const branchList = $derived(validBranches(branches) ? branches : null);
 	const remote = $derived(enabled === true && isPublicRemote(remoteUrl)
 		? { url: remoteUrl, gh: ghCompatible === true }
 		: null);
@@ -105,7 +115,7 @@
 {#snippet line(text: string, action: string)}
 	<div class="line">
 		<code dir="ltr">{text}</code>
-		<Button variant="secondary" disabled={status === 'pending'} onclick={() => copyText(text)}>{action}</Button>
+		<Button variant="secondary" disabled={status === 'pending'} onclick={() => void copyText(text)}>{action}</Button>
 	</div>
 {/snippet}
 
@@ -146,9 +156,9 @@
 			</div>
 			<div>
 				<h3 id="{uid}-branches">{labels.protection}</h3>
-				{#if branches?.length}
+				{#if branchList?.length}
 					<ul aria-labelledby="{uid}-branches">
-						{#each branches as branch (branch.name)}
+						{#each branchList as branch (branch.name)}
 							<li>
 								<code><bdi>{branch.name}</bdi></code>
 								<Badge dot variant={branch.protected ? 'success' : 'warning'}
@@ -157,7 +167,7 @@
 						{/each}
 					</ul>
 				{:else}
-					<p>{branches ? labels.empty : labels.unknown}</p>
+					<p>{branchList ? labels.empty : labels.unknown}</p>
 				{/if}
 			</div>
 		</div>
@@ -231,6 +241,10 @@
 	}
 	section :global(.badge) {
 		font-size: var(--text-sm);
+		height: auto;
+		white-space: normal;
+		overflow-wrap: anywhere;
+		padding-block: var(--space-0-5);
 	}
 
 	@media (pointer: coarse), (max-width: 767px) {
