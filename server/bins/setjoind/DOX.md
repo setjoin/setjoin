@@ -834,6 +834,32 @@ WebSocket lifetimes remain owned by the existing upgrade handlers.
 socket tests. `tls_front` checks idle h2, slow h1 bodies, pending h1/h2 responses,
 shared TLS/loopback overflow and capacity recovery.
 
+## Read-only LDAP GAL
+
+The `protocols` subsystem binds the [GAL listener](../../crates/protocols/ldap/DOX.md)
+directly before readiness. No address is enabled by default. With an address
+configured, the request pool must read exactly one `feature.ldap_gal` row.
+False skips activation. A missing or unreadable decision fails startup.
+
+- Set `LDAPS_ADDR` to an IP address and port and `LDAP_DOMAIN` to the DNS
+  name used for the directory base and CN binds. `LDAP_MAX_CONNS` defaults
+  to 100 and must be positive. Leave `LDAP_ADDR` empty. The protocol refuses
+  STARTTLS and plaintext Bind, so startup rejects that address when enabled.
+- Supply a matching `LDAP_TLS_CERT_FILE` and `LDAP_TLS_KEY_FILE` pair.
+  The fallback pairs are `TLS_CERT_FILE` with `TLS_KEY_FILE`, then `TLS_CERT`
+  with `TLS_KEY`. A partial or invalid selected pair fails before bind.
+- The listener requires the shared threat gate, request transaction factory
+  (`DB_DSN`), verified `setjoin_worker` pool (`DB_WORKER_DSN`), initial
+  revocation snapshot and live `DB_DIRECT_DSN` notification hub. The host
+  denylist forwards revocations to the GAL session registry.
+- The host rechecks the switch after subscribing to `config_changed`, on
+  notifications and every 30 seconds. Turning it off or losing the ability
+  to read it closes the GAL socket and sessions until restart. A listener
+  error initiates host shutdown. Directory sync is configured separately.
+
+Run `cargo test --locked -p setjoind --lib runtime::ldap::tests` from
+`server/` for configuration, TLS handshake and shutdown checks.
+
 ## Shared protocol threat runtime (#420)
 
 Named IMAP descriptors load the shared `setjoin-threat::Gate` and its independent
