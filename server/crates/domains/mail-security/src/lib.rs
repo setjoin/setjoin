@@ -7,6 +7,7 @@
 //! authority. Permissions and domain scope are resolved live per request via `TxFactory`.
 //! The HTTP wire crate defines input validation and Problem Details.
 #![forbid(unsafe_code)]
+pub mod arc_chain_seal_guard;
 pub mod arc_chain_validator;
 pub mod arc_signer_policy;
 pub mod bimi_cache_guard;
@@ -34,6 +35,7 @@ pub mod quarantine_ttl_guard;
 pub mod queue;
 pub mod received;
 pub mod smime;
+pub mod smime_cert_chain_guard;
 pub mod spam;
 pub mod spam_model;
 pub mod spam_verdict_floor;
@@ -42,6 +44,7 @@ pub mod spf_macro_guard;
 pub mod sql;
 pub mod threat;
 pub mod tls;
+pub mod tls_rpt_aggregate_guard;
 pub mod tlsrpt_report_parser;
 pub mod trace;
 pub mod worker;

@@ -193,7 +193,7 @@ fn authorize<'a>(
     }
 }
 
-fn measure(page: &Snapshot<'_>, limits: Limits) -> Result<Usage, ExportError> {
+fn validate_limits(limits: Limits) -> Result<(), ExportError> {
     if !(1..=MAX_LIMITS.pages).contains(&limits.pages)
         || limits.images > MAX_LIMITS.images
         || limits.pixels > MAX_LIMITS.pixels
@@ -203,6 +203,10 @@ fn measure(page: &Snapshot<'_>, limits: Limits) -> Result<Usage, ExportError> {
     {
         return Err(ExportError::InvalidLimits);
     }
+    Ok(())
+}
+
+fn measure(page: &Snapshot<'_>, limits: Limits) -> Result<Usage, ExportError> {
     if !page.uri_actions.is_empty() {
         return Err(ExportError::UnsafeUrl);
     }
@@ -258,6 +262,8 @@ fn prepare(
     access: Access<'_>,
     limits: Limits,
 ) -> Result<Usage, ExportError> {
+    // Invalid configuration reveals nothing about the page or its protection.
+    validate_limits(limits)?;
     let resources = access.resources;
     let proof = authorize(target, &page, access)?;
     // Finish all arithmetic before advancing the session clock. Until the gate
@@ -657,7 +663,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_limits_empty_sheets_and_overflows() {
+    fn invalid_limits_are_audited_equally_without_advancing_the_unlock_clock() {
+        let ttl = Duration::from_secs(10);
+        let mut gate = SectionPasswordLock::new(OWNER, SECTION, OWNER, ttl, Verifier).unwrap();
+        gate.unlock(Duration::ZERO, b"x").unwrap();
         for limits in [
             Limits { pages: 0, ..LIMITS },
             Limits {
@@ -685,7 +694,20 @@ mod tests {
                 check(page(OWNER), access(&Resolver(OWNER)), limits),
                 Err(ExportError::InvalidLimits)
             );
+            let mut source = page(OWNER);
+            source.live.protection = Protection::UnlockedFor(OWNER);
+            let mut viewer = access(&Resolver(OWNER));
+            viewer.unlock = Some(UnlockProof::new(TARGET, ttl, &mut gate));
+            assert_eq!(
+                check(source, viewer, limits),
+                Err(ExportError::InvalidLimits)
+            );
         }
+        assert!(!gate.is_locked(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn rejects_empty_sheets_and_overflows() {
         assert_eq!(
             owner(Snapshot {
                 pages: 0,

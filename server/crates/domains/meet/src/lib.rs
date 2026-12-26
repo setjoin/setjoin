@@ -4,10 +4,12 @@
 
 pub mod breakout_allocator;
 pub mod breakout_broadcast_guard;
+pub mod breakout_room_cap_guard;
 pub mod breakout_roster_cap;
 pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
 pub mod caption_stream_rate_guard;
+pub mod cohost_limit_acl_guard;
 pub mod cohost_quota_guard;
 pub mod dial_in_pstn_policy;
 pub mod hand_raise_queue;
@@ -17,6 +19,7 @@ pub mod live_caption_policy;
 pub mod live_poll_guard;
 pub mod livekit;
 pub mod lobby_guest_policy;
+pub mod lobby_knock_rate_guard;
 pub mod lobby_pin_guard;
 pub mod lobby_rate_guard;
 pub mod participant_role_cap;

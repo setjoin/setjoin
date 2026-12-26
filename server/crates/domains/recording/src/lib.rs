@@ -4,6 +4,7 @@ pub mod accepted_drain_adapter;
 #[cfg(test)]
 mod accepted_drain_adapter_tests;
 pub mod audio_norm_budget_guard;
+pub mod audio_only_export_guard;
 pub mod audio_track_guard;
 pub mod breakout_room_plan;
 pub mod caption_sync_guard;
@@ -19,7 +20,9 @@ pub mod hls_segment_hmac_guard;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;
+pub mod playback_seek_acl_guard;
 pub mod playback_token_guard;
+pub mod retention_auto_purge_guard;
 pub mod retention_gc_planner;
 pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;

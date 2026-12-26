@@ -75,6 +75,10 @@ impl<'a> Base<'a> {
             (Self::Domain, Self::Domain) => Some(0),
             (Self::Domain, Self::Ou(_)) => Some(1),
             (Self::Domain, Self::Leaf { .. }) => Some(2),
+            // Compare the validated DN spelling with ASCII case folding only.
+            // RFC 4514 permits multiple spellings, but this scope guard has no
+            // schema matching rules. Fail closed on alternate escapes (\, vs
+            // \2C) and non-ASCII case differences. Hex digit case may differ.
             (Self::Ou(a), Self::Ou(b)) | (Self::Leaf { dn: a, .. }, Self::Leaf { dn: b, .. }) => {
                 a.eq_ignore_ascii_case(b).then_some(0)
             }
@@ -384,6 +388,19 @@ mod tests {
             let req = request(base, Children);
             assert_eq!(guard.admit(Some(USER), &req).err(), Some(UnsupportedScope));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_scope_folds_ascii_case_without_normalizing_escapes() -> Result<(), SearchError> {
+        let guard = SearchBaseScopeGuard::new(7, DOMAIN, PEOPLE)?;
+        let req = request(r"cn=René\2C Ada,ou=People,dc=example,dc=test", Object);
+        let SearchTarget::Directory(window) = guard.admit(Some(USER), &req)? else {
+            return Err(RootDseDenied);
+        };
+        assert!(window.contains(7, r"CN=RENé\2c ADA,OU=PEOPLE,DC=EXAMPLE,DC=TEST"));
+        assert!(!window.contains(7, r"cn=René\, Ada,ou=People,dc=example,dc=test"));
+        assert!(!window.contains(7, r"cn=RenÉ\2C Ada,ou=People,dc=example,dc=test"));
         Ok(())
     }
 

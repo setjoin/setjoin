@@ -321,7 +321,9 @@ fn check_predicate(rule: Node<'_, '_>) -> Result<()> {
             }
             if text.is_empty()
                 || text.chars().any(unsafe_char)
-                || operator.is_some_and(|op| op != kind)
+                || operator.is_some_and(|op| {
+                    op != kind && (kind, op) != ("notContainsText", "notContains")
+                })
             {
                 return Err(invalid());
             }
@@ -838,6 +840,26 @@ mod tests {
         ] {
             let err = check(&rule).unwrap_err();
             assert!(!format!("{err} {err:?}").contains("private"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_operators_must_match_the_rule_type() -> Result<()> {
+        for kind in ["containsText", "notContainsText", "beginsWith", "endsWith"] {
+            let rule = |op: &str| {
+                check(&format!(
+                    r#"<cfRule type="{kind}" operator="{op}" text="x" priority="1"/>"#
+                ))
+            };
+            assert_eq!(rule(kind)?.rules, 1);
+            if kind == "notContainsText" {
+                assert_eq!(rule("notContains")?.rules, 1);
+                assert!(matches!(rule("containsText"), Err(Error::Invalid(_))));
+            } else {
+                assert!(matches!(rule("notContains"), Err(Error::Invalid(_))));
+            }
+            assert!(matches!(rule("notContainsX"), Err(Error::Invalid(_))));
         }
         Ok(())
     }

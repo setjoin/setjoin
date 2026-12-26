@@ -36,13 +36,16 @@ pub mod page_export_pdf_guard;
 pub mod page_history_gc_guard;
 pub mod page_merge;
 pub mod page_tag_acl_index;
+pub mod page_version_prune_guard;
 pub mod print_layout_plan;
 #[cfg(test)]
 mod proptest_test;
 pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
+pub mod section_export_html_guard;
 pub mod section_export_plan;
+pub mod section_move_acl_guard;
 pub mod section_move_guard;
 pub mod section_password_lock;
 pub mod section_template_safe_guard;
