@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod acme_challenge_token_guard;
 pub mod certificate;
+pub mod crl_delta_freshness_guard;
 pub mod hybrid_trust;
 pub mod ocsp_staple_freshness_guard;
 pub mod self_signed;
