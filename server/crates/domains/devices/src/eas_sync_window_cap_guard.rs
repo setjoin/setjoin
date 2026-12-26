@@ -48,7 +48,8 @@ impl<'a> Access<'a> {
             device,
             tenant_id: user.domain_id(),
             actor: user.user(),
-            direct: !user.is_guest()
+            direct: user.generation().0 != 0
+                && !user.is_guest()
                 && user.impersonator().is_none()
                 && user.agent_grant_id().is_none(),
             folder_id,
@@ -205,10 +206,10 @@ impl<'a> Guard<'a> {
         reserved_bytes: usize,
         now: i64,
     ) -> Result<Window, Denial> {
-        // Observe matching terminal evidence even on an otherwise invalid
-        // request. Do not disclose the result to a foreign principal.
-        let status = self.refresh(access.device);
         access.require_direct_user(self.binding)?;
+        // Observe matching terminal evidence even on an otherwise invalid
+        // request once the direct caller binding is verified.
+        let status = self.refresh(access.device);
         if policy.tenant_id != self.binding.tenant_id {
             return Err(Denial::BindingMismatch);
         }

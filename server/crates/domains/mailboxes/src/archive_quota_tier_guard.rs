@@ -102,6 +102,7 @@ pub struct Decision {
 
 pub struct ArchiveQuotaGuard {
     binding: Binding,
+    held: bool,
     held_floor: Option<Policy>,
     revoked: bool,
 }
@@ -143,6 +144,7 @@ impl ArchiveQuotaGuard {
         }
         Ok(Self {
             binding,
+            held: false,
             held_floor: None,
             revoked: false,
         })
@@ -167,10 +169,14 @@ impl ArchiveQuotaGuard {
             user.agent_grant_id(),
         )?;
         let tenant = self.binding.archive.tenant_id;
-        if user.domain_id() != Some(tenant) || !admin.is_unconfined() {
+        let assignments = admin.role_group_ids().len();
+        if user.domain_id() != Some(tenant) || !admin.is_unconfined() || assignments == 0 {
             return Err(Denial::Forbidden);
         }
         let [permission] = operation.permission();
+        if assignments > 1 && !admin.global_any(&[permission]) {
+            return Err(Denial::Forbidden);
+        }
         let proof = admin
             .require_permission(permission)
             .map_err(|_| Denial::Forbidden)?;
@@ -180,6 +186,9 @@ impl ArchiveQuotaGuard {
             proof.sod_enforced(),
             admin.active_sod_classes().contains("system"),
         )?;
+        if proof.enforced_domain_scope().is_none() && !admin.global_any(&[permission]) {
+            return Err(Denial::Forbidden);
+        }
         self.check(live, budget, operation, now)
     }
 
@@ -190,25 +199,21 @@ impl ArchiveQuotaGuard {
         // Only matching evidence can tighten these fences. Even a failed
         // observation must keep them, independently of clock and policy.
         self.revoked |= live.state == State::Revoked;
-        if matches!(live.hold, Some(Hold::Litigation | Hold::Discovery)) {
-            self.held_floor.get_or_insert(live.policy);
-        }
+        self.held |= matches!(live.hold, Some(Hold::Litigation | Hold::Discovery));
         if self.revoked {
             return Err(Denial::Revoked);
         }
-        if let Some(floor) = self.held_floor {
-            if live.policy.shrinks(floor) {
+        if self.held {
+            if matches!(operation, Operation::Purge { .. }) {
                 return Err(Denial::LegalHold);
             }
-            // Confirmed growth raises the floor even on a rejected request.
-            // A proposal must never affect it.
-            self.held_floor = Some(live.policy);
-            match operation {
-                Operation::Purge { .. } => return Err(Denial::LegalHold),
-                Operation::ChangePolicy(next) if next.shrinks(live.policy) => {
+            if let Some(floor) = self.held_floor {
+                if live.policy.shrinks(floor) {
                     return Err(Denial::LegalHold);
                 }
-                _ => {}
+                if matches!(operation, Operation::ChangePolicy(next) if next.shrinks(live.policy)) {
+                    return Err(Denial::LegalHold);
+                }
             }
         }
         Ok(())
@@ -221,12 +226,12 @@ impl ArchiveQuotaGuard {
         operation: Operation,
         now: i64,
     ) -> Result<Decision, Denial> {
-        self.enforce_fences(live, operation)?;
         if budget.tenant_id != self.binding.archive.tenant_id
             || matches!(operation, Operation::Migrate { source, .. } if source != self.binding.primary)
         {
             return Err(Denial::Forbidden);
         }
+        self.enforce_fences(live, operation)?;
         if now < 0 {
             return Err(Denial::InvalidTime);
         }
@@ -235,6 +240,21 @@ impl ArchiveQuotaGuard {
         }
         live.hold.ok_or(Denial::UnknownHold)?;
         live.policy.validate(budget.ceiling_bytes)?;
+        // Only initialize or raise held_floor from a validated live policy.
+        if self.held {
+            if let Some(floor) = self.held_floor {
+                if live.policy.shrinks(floor) {
+                    return Err(Denial::LegalHold);
+                }
+            }
+            self.held_floor = Some(match self.held_floor {
+                Some(floor) if floor.hard_cap_bytes > live.policy.hard_cap_bytes => floor,
+                _ => live.policy,
+            });
+            if matches!(operation, Operation::ChangePolicy(next) if next.shrinks(live.policy)) {
+                return Err(Denial::LegalHold);
+            }
+        }
         if live.confirmed_capacity_bytes == 0 || live.used_bytes > live.confirmed_capacity_bytes {
             return Err(Denial::InvalidUsage);
         }
@@ -301,13 +321,13 @@ impl ArchiveQuotaGuard {
         Ok(Decision {
             disposition,
             expansion,
-            held: self.held_floor.is_some(),
+            held: self.held,
         })
     }
 }
 
 fn require_scope(tenant: i64, scope: Option<i64>, sod: bool, system: bool) -> Result<(), Denial> {
-    if scope != Some(tenant) || (sod && !system) {
+    if scope.is_some_and(|id| id != tenant) || (sod && !system) {
         return Err(Denial::Forbidden);
     }
     Ok(())

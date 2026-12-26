@@ -33,6 +33,16 @@ pub enum Rejection {
     Capacity,
 }
 
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+const ZERO_THUMBPRINT: [u8; 32] = [0u8; 32];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Binding<'a> {
     /// From authenticated tenant context.
@@ -259,6 +269,9 @@ impl<'a> OidcDiscoveryPinGuard<'a> {
             if !matches!((alg, key.kty), ("RS256" | "PS256", "RSA") | ("ES256", "EC")) {
                 return Err(Rejection::DisallowedAlgorithm);
             }
+            if ct_eq_32(&key.thumbprint, &ZERO_THUMBPRINT) {
+                return Err(Rejection::InvalidKeySet);
+            }
             next.push(Pin {
                 kid,
                 alg,
@@ -273,7 +286,7 @@ impl<'a> OidcDiscoveryPinGuard<'a> {
             if let Some(current) = next.iter().find(|pin| pin.kid == old.kid) {
                 if old.retired_until.is_some()
                     || current.alg != old.alg
-                    || current.thumbprint != old.thumbprint
+                    || !ct_eq_32(&current.thumbprint, &old.thumbprint)
                 {
                     return Err(Rejection::KeyMismatch);
                 }
@@ -317,7 +330,8 @@ impl<'a> OidcDiscoveryPinGuard<'a> {
             .find(|pin| pin.kid == kid)
             .ok_or(Rejection::KeyMismatch)?;
         if pin.alg != alg
-            || &pin.thumbprint != thumbprint
+            || ct_eq_32(thumbprint, &ZERO_THUMBPRINT)
+            || !ct_eq_32(&pin.thumbprint, thumbprint)
             || pin.retired_until.is_some_and(|end| now >= end)
         {
             return Err(Rejection::KeyMismatch);

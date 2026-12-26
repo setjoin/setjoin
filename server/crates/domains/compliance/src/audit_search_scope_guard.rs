@@ -101,7 +101,7 @@ fn require_direct_user(
     impersonator: Option<ActorId>,
     agent_grant: Option<&str>,
 ) -> Result<(), Error> {
-    if user != admin || guest || impersonator.is_some() || agent_grant.is_some() {
+    if user.1 == Generation(0) || user != admin || guest || impersonator.is_some() || agent_grant.is_some() {
         return Err(Error::Forbidden);
     }
     Ok(())
@@ -150,7 +150,7 @@ fn admit_for(
     if request.tenant_id != tenant_id
         || policy.tenant_id != tenant_id
         || !has_global(&[permission])
-        || sod_classes.is_some_and(|classes| classes.len() != 1 || !classes.contains("security"))
+        || sod_classes.is_some_and(|classes| classes.len() != 1 || !classes.contains("audit"))
     {
         return Err(Error::Forbidden);
     }
@@ -287,11 +287,11 @@ mod tests {
     }
 
     #[test]
-    fn exact_global_grant_and_exclusive_security_class_precede_validation() {
-        let security = BTreeSet::from(["security".to_owned()]);
+    fn exact_global_grant_and_exclusive_audit_class_precede_validation() {
+        let audit = BTreeSet::from(["audit".to_owned()]);
         for (request, permission) in [(SEARCH, "audit.read"), (EXPORT, "audit.export")] {
             let global = |required: &[&str]| required == [permission];
-            for classes in [None, Some(&security)] {
+            for classes in [None, Some(&audit)] {
                 assert!(admit_for(Some(7), global, classes, POLICY, request, 11).is_ok());
             }
             let invalid = Request {
@@ -315,14 +315,14 @@ mod tests {
             }
             // A domain-only assignment yields no global permission proof.
             assert_eq!(
-                admit_for(Some(7), |_| false, Some(&security), POLICY, request, 11).err(),
+                admit_for(Some(7), |_| false, Some(&audit), POLICY, request, 11).err(),
                 Some(Error::Forbidden)
             );
             for classes in [
                 BTreeSet::new(),
-                BTreeSet::from(["audit".into()]),
-                BTreeSet::from(["Security".into()]),
-                BTreeSet::from(["security".into(), "audit".into()]),
+                BTreeSet::from(["security".into()]),
+                BTreeSet::from(["Audit".into()]),
+                BTreeSet::from(["audit".into(), "security".into()]),
             ] {
                 assert_eq!(
                     admit_for(Some(7), global, Some(&classes), POLICY, invalid, -1).err(),
@@ -330,6 +330,16 @@ mod tests {
                 );
             }
         }
+        assert_eq!(
+            require_direct_user(
+                (ActorId::new(1).unwrap(), Generation(0)),
+                (ActorId::new(1).unwrap(), Generation(0)),
+                false,
+                None,
+                None,
+            ),
+            Err(Error::Forbidden)
+        );
     }
 
     #[test]
