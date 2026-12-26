@@ -91,6 +91,7 @@
 	} = $props();
 
 	const id = $props.id();
+	let panel: HTMLElement;
 	const text = $derived(copy[$locale]);
 	const dateTime = $derived(new Intl.DateTimeFormat($locale, {
 		dateStyle: 'medium', timeStyle: 'short', hour12: false, timeZone: 'UTC'
@@ -114,9 +115,21 @@
 	const selected = $derived(selection && selection.command === onWipe && rows?.includes(selection.row)
 		? selection.row : null);
 
-	$effect(() => {
-		if (selection && !selected) selection = null;
+	$effect.pre(() => {
+		if (!selection || selected) return;
+		// Check focus before the dialog unmounts and its trap restores the opener.
+		if (panel.querySelector('[role="dialog"]')?.contains(document.activeElement)) {
+			void focusDevice(selection.row.deviceId);
+		}
+		selection = null;
 	});
+
+	async function focusDevice(deviceId: string) {
+		await tick();
+		const target = rows?.find(current => current.deviceId === deviceId);
+		const heading = target && document.getElementById(id + '-device-' + target.number);
+		(heading ?? document.getElementById(id + '-title'))?.focus();
+	}
 
 	function locked(row: Row) {
 		return row.state === 'WipePending' || row.state === 'Wiped'
@@ -131,7 +144,10 @@
 
 	async function send(row: Row, command: Command | undefined) {
 		if (typeof command !== 'function' || !rows?.includes(row) || locked(row)) return;
+		const actions = document.getElementById(id + '-actions-' + row.number);
+		const hadFocus = actions?.contains(document.activeElement);
 		pending.add(row.deviceId);
+		if (hadFocus) void focusDevice(row.deviceId);
 		row.status = 'idle';
 		try {
 			await command(row.deviceId);
@@ -143,18 +159,16 @@
 		}
 	}
 
-	async function confirmWipe() {
+	function confirmWipe() {
 		const row = selected;
 		if (!row) return;
 		selection = null;
 		void send(row, onWipe);
-		await tick();
-		const target = rows?.find(current => current.deviceId === row.deviceId);
-		document.getElementById(target ? id + '-device-' + target.number : id + '-title')?.focus();
+		void focusDevice(row.deviceId);
 	}
 </script>
 
-<section aria-labelledby="{id}-title">
+<section bind:this={panel} aria-labelledby="{id}-title">
 	<h2 id="{id}-title" tabindex="-1">{text.title}</h2>
 	{#if !rows}
 		<p role="alert">{text.unavailable}</p>
@@ -188,7 +202,7 @@
 							</dd>
 						</div>
 					</dl>
-					<div class="actions" role="group" aria-labelledby={label} aria-busy={pending.has(row.deviceId)}>
+					<div class="actions" id="{id}-actions-{row.number}" role="group" aria-labelledby={label} aria-busy={pending.has(row.deviceId)}>
 						<Button variant="secondary" disabled={disabled || row.state === 'Allowed' || typeof onAllow !== 'function'}
 							aria-describedby={label} onclick={() => void send(row, onAllow)}>{text.allow}</Button>
 						<Button variant="secondary" disabled={disabled || row.state === 'Blocked' || typeof onBlock !== 'function'}
@@ -214,7 +228,7 @@
 				<p>{text.warning}</p>
 				{#snippet footer()}
 					<Button variant="secondary" onclick={() => selection = null}>{t('common.cancel')}</Button>
-					<Button variant="danger" onclick={() => void confirmWipe()}>{text.erase}</Button>
+					<Button variant="danger" onclick={confirmWipe}>{text.erase}</Button>
 				{/snippet}
 			</Dialog>
 		{/if}
@@ -243,7 +257,7 @@
 	dl div { min-width: 0; }
 	dt, p { color: var(--text-secondary); }
 	p + p { margin-top: var(--space-2); }
-	[role="alert"], .actions :global(.wipe:enabled) { color: var(--danger-fg); }
+	[role="alert"], .actions :global(.wipe:enabled:not(:active)) { color: var(--danger-fg); }
 	.state { display: inline-flex; align-items: center; gap: var(--space-2); font-weight: var(--weight-medium); }
 	.state::before {
 		content: '';
@@ -281,7 +295,8 @@
 	}
 
 	@media (forced-colors: active) {
-		li, section :global(button) { border-color: ButtonBorder; box-shadow: none; }
+		li, section :global(:is(.sj-btn, .sj-dialog__close)) { border-color: ButtonBorder; box-shadow: none; }
+		.state::before { border: 1px solid CanvasText; }
 		section :global(.sj-btn:disabled) { border-color: GrayText; color: GrayText; }
 		section :global(:is(.sj-btn, .sj-dialog__close):focus-visible),
 		h2:focus-visible, h3:focus-visible, section :global(.sj-dialog:focus) {
