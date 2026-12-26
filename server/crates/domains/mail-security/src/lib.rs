@@ -13,6 +13,7 @@ pub mod certificate;
 pub mod dkim_key_rotation_plan;
 pub mod dlp;
 pub mod dmarc;
+pub mod dmarc_report_quota;
 pub mod exchange_smime_facade;
 pub mod http;
 pub mod mtasts_cache_guard;
