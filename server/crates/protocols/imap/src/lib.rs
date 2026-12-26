@@ -4,6 +4,7 @@
 pub mod acl_admin_guard;
 pub mod acl_rights_matrix;
 mod append;
+pub mod append_literal_cap_guard;
 pub mod appendlimit_guard;
 mod auth;
 pub mod compress_deflate_budget;
