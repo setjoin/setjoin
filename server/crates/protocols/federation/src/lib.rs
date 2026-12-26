@@ -4,6 +4,7 @@ pub mod discover;
 pub mod error;
 pub mod flags;
 pub mod log;
+pub mod oidc_discovery_pin_guard;
 pub mod receiver;
 pub mod sender;
 pub mod service;
