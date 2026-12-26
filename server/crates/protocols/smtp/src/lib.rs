@@ -35,6 +35,7 @@ pub mod queue_fairness_plan;
 pub mod rcpt_limit_window_guard;
 pub mod receive_connector;
 pub mod received_header_privacy;
+pub mod recipient_rcpt_rate_guard;
 mod reducer_reply;
 pub mod relay_hop_guard;
 pub mod requiretls_policy;
