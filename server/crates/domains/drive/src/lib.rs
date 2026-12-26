@@ -6,6 +6,7 @@ pub mod lfs_pointer;
 pub mod part_b;
 pub mod part_c;
 pub mod sql;
+pub mod sync_conflict_policy;
 pub mod watch;
 pub use sql::SQL_CONTRACTS;
 
