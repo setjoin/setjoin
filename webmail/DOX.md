@@ -2361,6 +2361,20 @@ gateway.
 
 ---
 
+### First-round candidate review (J01, #1010)
+
+The [pure Stage-0 model](src/lib/governance/firstRoundCandidateAdjudication.ts)
+groups 68 expected original IDs across apps. The [tests](src/lib/governance/firstRoundCandidateAdjudication.test.ts)
+use synthetic records. The original roster and owner decisions remain unverified.
+Each proposal records its dated source, version, scope, duplicate target, evidence
+and expected versus actual outcome. Missing evidence, changed or unsigned records,
+device checks and Classic lifecycle conflicts stay pending. The retirement date
+is preserved. A signed review can recommend a merge, evidence retention or a new
+requirement. It cannot adopt a requirement or assign implementation.
+
+Rollout remains OFF. Live server validation, review UI, device checks with
+app-specific minimum samples and independent product comparisons remain pending.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
