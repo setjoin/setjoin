@@ -1352,6 +1352,20 @@ when the admission or reconnect reports an active recording.
 
 ---
 
+### Telephony, emergency calling and meeting rooms (G23, #1044)
+
+The [Stage 0 contract](src/lib/collab/telephonyRoomsContract.ts) is pure
+TypeScript and default OFF. A virtual provider can declare its scope and room
+device references for one site. Availability stays false.
+The [synthetic cases](src/lib/collab/telephonyRoomsContract.test.ts) specify
+refusal without configuration, failed handoffs and manual fallback. Emergency
+receipts always refuse handoff and identify an independent emergency service
+as the fallback. The contract handles no calls, numbers, emergency addresses,
+routing or hardware. Live server and admin UI integration, device checks and
+independent product comparison remain pending approval and evidence.
+
+---
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
