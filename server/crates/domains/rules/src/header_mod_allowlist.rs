@@ -64,12 +64,14 @@ fn valid_prefix(prefix: &str) -> bool {
         "dmarc",
         "domainkey",
         "envelope",
+        "failed",
         "forefront",
         "forwarded",
         "from",
         "journal",
         "linkprotect",
         "loop",
+        "mailing",
         "mailserver",
         "microsoft",
         "mime",
@@ -82,6 +84,7 @@ fn valid_prefix(prefix: &str) -> bool {
         "setjoin",
         "spam",
         "spf",
+        "virus",
     ];
     !RESERVED.iter().any(|key| root.eq_ignore_ascii_case(key))
 }
@@ -256,6 +259,12 @@ mod tests {
             "X-Journal-",
             "X-Originating-",
             "X-Loop-",
+            "X-Mailing-",
+            "x-MaiLing-List-",
+            "X-Failed-",
+            "X-FAILED-Recipients-",
+            "X-Virus-",
+            "x-virus-scanned-",
         ] {
             let policy = ["X-Team-", prefix];
             assert_eq!(validate(&[], &policy), Err(Error::InvalidPrefix));

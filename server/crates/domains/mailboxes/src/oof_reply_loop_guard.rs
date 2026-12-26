@@ -2,6 +2,8 @@
 //! deliveries and retries. Supply the live directory classification of MAIL
 //! FROM and all unfolded headers, including duplicates. Only an admitted
 //! delivery may reserve a reply. The caller owns dispatch and durable state.
+//! Unfolded field values may contain horizontal tabs but no line breaks.
+//! Both reply bodies must be single-line text without tabs or other controls.
 #![forbid(unsafe_code)]
 
 use crate::oof_engine::{AutoReply, ExternalAudience, Incoming, OofSettings, OofState, SenderKind};
@@ -129,8 +131,8 @@ fn unsafe_text(c: char) -> bool {
         || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}')
 }
 
-// Bound this extra pass independently of the ledger. Reject even horizontal
-// tabs and directional controls in otherwise unrelated unfolded fields.
+// Bound this extra pass independently of the ledger. HTAB is the only
+// control permitted in an unfolded field value.
 fn check_header_text(headers: &[(&str, &str)]) -> Result<(), LedgerError> {
     if headers.len() > MAX_HEADERS {
         return Err(LedgerError::InvalidHeaders);
@@ -145,12 +147,12 @@ fn check_header_text(headers: &[(&str, &str)]) -> Result<(), LedgerError> {
         // non-ASCII spacing must not hide a bulk or OOF token.
         let token_field = name.eq_ignore_ascii_case("Precedence")
             || name.eq_ignore_ascii_case("X-Auto-Response-Suppress");
-        if value.contains(unsafe_text)
+        if value.contains(|c| c != '\t' && unsafe_text(c))
             || (token_field
                 && (value.trim().is_empty()
                     || !value
                         .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"-_ ,;()".contains(&b))))
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_ \t,;()".contains(&b))))
         {
             return Err(LedgerError::InvalidHeaders);
         }
@@ -290,6 +292,8 @@ mod tests {
             (("Auto-Submitted", "unknown"), AutoSubmitted),
             (("Auto-Submitted", "no; x=y, auto-replied"), AutoSubmitted),
             (("PRECEDENCE", "normal, BuLk"), MailingList),
+            (("Precedence", "normal\tbulk"), MailingList),
+            (("Precedence", "\t"), InvalidHeaders),
             (("Precedence", "list"), MailingList),
             (("precedence", "junk (automated)"), MailingList),
             (("Precedence", "\u{a0}bulk"), InvalidHeaders),
@@ -299,6 +303,7 @@ mod tests {
             (("List-Unsubscribe", ""), MailingList),
             (("X-Mailing-List", "yes"), MailingList),
             (("X-Auto-Response-Suppress", "DR, oOf"), ResponseSuppressed),
+            (("X-Auto-Response-Suppress", "DR\tOOF"), ResponseSuppressed),
             (("X-Auto-Response-Suppress", "DR/OOF"), InvalidHeaders),
         ] {
             let message = Incoming {
@@ -322,7 +327,12 @@ mod tests {
             );
         }
         let manual = Incoming {
-            headers: &[("Auto-Submitted", " No ; x=y"), ("Precedence", "normal")],
+            headers: &[
+                ("Subject", "one\ttwo"),
+                ("Auto-Submitted", " No ;\tx=y"),
+                ("Precedence", "\tnormal"),
+                ("X-Auto-Response-Suppress", "DR,\tNDR"),
+            ],
             ..incoming(FIRST)
         };
         assert!(guard.evaluate(0, live, &manual).is_ok());
@@ -414,7 +424,6 @@ mod tests {
         let mut guard = OofReplyLoopGuard::new(live.scope, &KEY, 10, 1)?;
         for value in [
             "\0",
-            "\t",
             "\r",
             "\n",
             "\u{85}",
@@ -449,6 +458,12 @@ mod tests {
         assert_eq!(
             guard.evaluate(0, live, &message),
             Err(Suppression::Ledger(LedgerError::InvalidHeaders))
+        );
+        let mut invalid = live;
+        invalid.settings.internal_body = "Away\ttoday";
+        assert_eq!(
+            guard.evaluate(0, invalid, &incoming(FIRST)),
+            Err(Suppression::InvalidPolicy)
         );
         let mut invalid = live;
         invalid.settings.external_body = "  ";
