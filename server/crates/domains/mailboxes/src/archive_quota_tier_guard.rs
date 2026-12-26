@@ -531,7 +531,10 @@ mod tests {
         assert_eq!(ChangePolicy(BIGGER).permission(), ["users.create"]);
         assert_eq!(migrate(1).permission(), ["users.create"]);
         assert_eq!(Purge { bytes: 1 }.permission(), ["users.delete"]);
-        assert_eq!(require_scope(1, Some(2), false, true), Err(Denial::Forbidden));
+        assert_eq!(
+            require_scope(1, Some(2), false, true),
+            Err(Denial::Forbidden)
+        );
         assert_eq!(require_scope(1, None, false, true), Ok(()));
         assert_eq!(
             require_scope(1, Some(1), true, false),
@@ -726,7 +729,7 @@ mod tests {
             };
             assert_eq!(
                 g.check(invalid, BUDGET, Inspect, 0),
-                Err(Denial::HardCap)
+                Err(Denial::InvalidPolicy)
             );
             assert!(g.check(grown, BUDGET, Inspect, 0)?.held);
             assert_eq!(g.check(LIVE, BUDGET, Inspect, 0), Err(Denial::LegalHold));
