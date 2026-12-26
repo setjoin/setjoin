@@ -579,7 +579,15 @@ mod tests {
         let live = current(req.binding);
         let mut guard = MfaExemptionPolicyGuard::new(7, 60).unwrap();
         assert_eq!(
-            guard.issue(Request { ttl_secs: -1, ..req }, live, -1, || Err(Denial::Forbidden)),
+            guard.issue(
+                Request {
+                    ttl_secs: -1,
+                    ..req
+                },
+                live,
+                -1,
+                || Err(Denial::Forbidden)
+            ),
             Err(Denial::Forbidden)
         );
         for (ttl_secs, now, error) in [
