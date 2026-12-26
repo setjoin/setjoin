@@ -30,7 +30,7 @@
 	}
 
 	let {
-		slides, displayMode, elapsedSeconds, currentIndex, paused = false, blackScreen = false,
+		slides, displayMode, elapsedSeconds, currentIndex, paused: hostPaused, blackScreen: hostBlackScreen,
 		readOnly = false, revoked = false, preview, onSlideChange, onBlackScreenChange,
 		onPauseChange, onEnd,
 	}: Props = $props();
@@ -40,10 +40,19 @@
 	let size = $state(2);
 	let ended = $state(false);
 	let picking = $state(false);
+	let localIndex = $state<number>();
+	let localPaused = $state(false);
+	let localBlackScreen = $state(false);
 	let consoleRoot: HTMLElement | undefined;
 
+	const paused = $derived(hostPaused ?? localPaused);
+	const blackScreen = $derived(hostBlackScreen ?? localBlackScreen);
 	const visible = $derived(slides.flatMap((slide, i) => slide.hidden ? [] : [i]));
-	const index = $derived(currentIndex ?? visible[0]);
+	const index = $derived.by(() => {
+		const selected = currentIndex ?? localIndex;
+		if (selected === undefined || selected < 0 || selected >= slides.length) return visible[0];
+		return selected;
+	});
 	const position = $derived(visible.indexOf(index));
 	const previous = $derived(visible[position - 1]);
 	const next = $derived(visible[position + 1]);
@@ -64,20 +73,22 @@
 		if (!enabled || target === undefined || !visible.includes(target)) return;
 		picking = false;
 		if (target === index) return;
-		currentIndex = target;
+		if (currentIndex === undefined) localIndex = target;
 		onSlideChange?.(target);
 	}
 
 	function toggleBlack() {
 		if (!enabled) return;
-		blackScreen = !blackScreen;
-		onBlackScreenChange?.(blackScreen);
+		const requested = !blackScreen;
+		if (hostBlackScreen === undefined) localBlackScreen = requested;
+		onBlackScreenChange?.(requested);
 	}
 
 	function togglePause() {
 		if (!enabled) return;
-		paused = !paused;
-		onPauseChange?.(paused);
+		const requested = !paused;
+		if (hostPaused === undefined) localPaused = requested;
+		onPauseChange?.(requested);
 	}
 
 	function end() {
@@ -117,7 +128,8 @@
 		if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey
 			|| (event.shiftKey && event.key !== 'B') || revoked || readOnly || ended || picking) return;
 		const target = event.target;
-		if (target instanceof Element && target !== document.body && !consoleRoot?.contains(target)) return;
+		if (target instanceof Element && target !== document.body && target !== document.documentElement
+			&& !consoleRoot?.contains(target)) return;
 		if (target instanceof Element && target.closest('input, textarea, select, [contenteditable], a')) return;
 		if (event.key === ' ' && target instanceof Element && target.closest('button')) return;
 		if (event.repeat || (!enabled && event.key !== 'Escape')) return;
