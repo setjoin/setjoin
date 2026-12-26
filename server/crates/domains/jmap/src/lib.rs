@@ -14,6 +14,7 @@ pub mod http;
 pub mod http_blob;
 pub mod identity;
 pub mod mailbox;
+pub mod mailbox_import_quota_guard;
 pub mod mailbox_set;
 pub mod messages;
 pub mod ports;
