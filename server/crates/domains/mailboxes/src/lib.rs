@@ -15,6 +15,7 @@ pub mod mailboxes;
 pub mod migration;
 pub mod migration_shadow;
 pub use setjoin_mime as mimeutil;
+pub mod permission_migrator;
 pub mod private_policy;
 pub mod sql;
 pub mod three_way_reconcile;
