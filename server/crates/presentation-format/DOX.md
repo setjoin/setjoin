@@ -372,6 +372,40 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   geometry (blinds/checker/comb/strips/randomBar/dissolve), ±100 ms start-time
   accuracy and host UI wiring remain **未验 / UNVERIFIED**.
 
+## Embedded media (#1107)
+
+`media::inspect(&bytes)` is a separate read-only path. The editor's `open`
+gate still refuses media decks. Show `diagnostics()` before starting a
+controller. A structural error blocks the deck. A clip error identifies its
+slide and object and excludes that clip from playback. `original_bytes()`
+always borrows the complete original ZIP. `payload(id)` supplies the exact
+decompressed part for an admitted clip. No save, fetch or transcoding occurs.
+
+- Inspection follows presentation order, slide-local relationships and
+  content-type overrides/defaults. A `p14:media` or `a:wavAudioFile` embed
+  must resolve to a local file directly under `ppt/media/`. An accompanying
+  compatibility link must resolve to the same internal part. Linked-only
+  media and external MP4 data references are refused.
+- The bounded metadata check admits mono/stereo PCM WAV and a narrow
+  nonfragmented MP4 subset with H.264 (`avc1`) and optional AAC-LC, or
+  AAC-LC audio alone. It checks codec configuration, duration, sample tables
+  and chunk bounds. It cannot establish that every frame decodes on a host.
+  The archive/XML limits above apply, plus 256 media items, 16 MiB per
+  admitted part and 24 hours per playback window.
+- `p14:trim` and in-memory `set_trim` use absolute source milliseconds in
+  `[st, end)`. `p:cMediaNode` binds volume, mute, slide span, indefinite
+  repeat and direct start conditions. Entering a slide or clicking a slide
+  or shape triggers all matching clips together. A missing timing node
+  defaults to clicking the media shape. The controller's `advance` uses
+  caller-supplied elapsed milliseconds. Pause, resume and seek operate on
+  active positions. Use `enter_slide` directly for sequential continuation
+  within the span, including the origin slide. Jumps and re-entry reset
+  playback. Explicit exit, stop-all and close discard all active positions.
+
+`tests/media_d13.rs` uses in-memory synthetic packages and a virtual clock.
+Media authoring, arbitrary animation command sequences, device decoding,
+native PowerPoint timing and host integration remain unverified.
+
 ## Verification
 
 ```powershell

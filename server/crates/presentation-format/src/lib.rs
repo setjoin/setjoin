@@ -86,6 +86,7 @@ mod document;
 pub mod master_layout;
 mod master_package;
 pub mod master_theme;
+pub mod media;
 mod model;
 pub mod objects;
 mod ooxml;
