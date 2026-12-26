@@ -6557,6 +6557,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "proptest",
+ "regex",
  "roxmltree",
  "tempfile",
  "zip",
