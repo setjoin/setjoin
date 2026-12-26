@@ -623,7 +623,7 @@ export class ComposeStore {
 			const recordAddr = (addr: EmailAddress) => {
 				const norm = addr.email.toLowerCase().trim();
 				const tracked = this.#recipientSources.get(norm);
-				recordSend(addr.email, addr.name, tracked, account);
+				recordSend(addr.email, addr.name, tracked, sender);
 			};
 			for (const addr of msg.to as EmailAddress[]) recordAddr(addr);
 			if (msg.cc) for (const addr of msg.cc as EmailAddress[]) recordAddr(addr);

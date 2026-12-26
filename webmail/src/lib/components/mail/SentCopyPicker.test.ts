@@ -8,7 +8,8 @@ import { stubFetchRoutes } from '$lib/test-utils';
 import { switchLocale, t } from '$lib/i18n';
 import { clearToasts } from '$lib/components/ui';
 import { emailSet, emailSubmissionSet } from '$lib/jmap/offline-client';
-import { emailSubmissionCancel, jmapCall } from '$lib/jmap/client';
+import { removeRecipient, suggestRecipients } from '$lib/utils/contactRanking';
+import { emailSubmissionCancel, getDelegatedAccounts, jmapCall, loadSession, mailboxGet } from '$lib/jmap/client';
 import { composeStore } from '$lib/stores/compose';
 import { user } from '$lib/stores/auth';
 import { endMailLogin } from '$lib/offline/personalSession';
@@ -79,6 +80,69 @@ describe('Sent copy picker in Compose', () => {
 		clearToasts();
 		endMailLogin();
 		user.set(null);
+	});
+
+	it('learns and forgets a personal recipient under the sender identity with custom filing', async () => {
+		await mount();
+		expect(composeStore.collectLiveSnapshots()[0].accountId).toBeNull();
+		await fireEvent.click(send());
+		await screen.findByText(t('compose.sentCopyFailed'));
+		const email = 'recipient@example.test';
+		const key = 'setjoin-contact-frequencies:email:sender@example.test';
+		expect(localStorage.getItem(key)).toEqual(expect.stringContaining(email));
+		expect(localStorage.getItem('setjoin-contact-frequencies:shared:["email:sender@example.test","owner"]')).toBeNull();
+		expect(suggestRecipients('recipient', 5, null)).toEqual([expect.objectContaining({ email, count: 1 })]);
+		removeRecipient(email, null);
+		expect(suggestRecipients('recipient', 5, null)).toEqual([]);
+		expect(localStorage.getItem(key)).not.toContain(email);
+	});
+
+	it('clears shared tags during personal reload and keeps shared filing recovery live', async () => {
+		const team = { id: 'team', name: 'team@example.test', isReadOnly: false, grants: ['full_access'], sendAsAliases: [] };
+		vi.mocked(getDelegatedAccounts).mockResolvedValueOnce([team]);
+		const discovery = await loadSession();
+		discovery.accounts.team = {
+			name: team.name, isPersonal: false, isReadOnly: false,
+			accountCapabilities: { 'urn:setjoin:params:jmap:mail': { delegateGrants: team.grants } },
+		};
+		const personal = Promise.withResolvers<Awaited<ReturnType<typeof mailboxGet>>>();
+		vi.mocked(mailboxGet).mockResolvedValueOnce([
+			{ id: 'team-drafts', role: 'drafts', name: 'Drafts' }, { id: 'team-tag', name: 'Team tag' },
+		]).mockReturnValueOnce(personal.promise);
+		vi.mocked(jmapCall).mockImplementation(async ([[name, , tag]]) => ({
+			methodResponses: [[name, { accountId: team.id, list: name === 'Mailbox/get' ? folders : [] }, tag]],
+		}));
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: team.id, created: { 'email-1': { id: 'draft' } } },
+		}).mockResolvedValueOnce({ kind: 'unknown' });
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { accountId: team.id, created: { 'sub-1': { id: 'team-copy' } } },
+		});
+
+		await vi.mocked(loadSession).withImplementation(async () => discovery, async () => {
+			composeStore.open({ accountId: team.id, to: 'recipient@example.test', subject: 'Team update' });
+			render(ComposeScreen);
+			await screen.findByText('Team tag');
+			await screen.findByRole('option', { name: 'Project' });
+			const signal = vi.mocked(mailboxGet).mock.calls[0][2];
+			await fireEvent.change(picker(), { target: { value: target.id } });
+			await fireEvent.click(send());
+			await screen.findByText(t('compose.sentCopyFailed'));
+			expect(screen.queryByText('Team tag')).toBeNull();
+			expect(mailboxGet).toHaveBeenLastCalledWith(undefined, null, signal);
+			personal.resolve([{ id: 'mine', name: 'Personal tag' }, { id: 'my-drafts', name: 'Drafts', role: 'drafts' }]);
+			await screen.findByText('Personal tag');
+			expect(signal?.aborted).toBe(false);
+			vi.mocked(emailSet).mockResolvedValueOnce({
+				kind: 'online', response: { accountId: team.id, updated: { 'team-copy': null } },
+			});
+			await fireEvent.click(retry());
+			await screen.findByText(t('compose.sentCopyFiled'));
+			expect(emailSet).toHaveBeenCalledTimes(3);
+			expect(emailSet).toHaveBeenLastCalledWith(null, { 'team-copy': { 'mailboxIds/1': null, 'mailboxIds/2': true } },
+				null, team.id, { onlineOnly: true, current: expect.any(Function) });
+			expect(emailSubmissionSet).toHaveBeenCalledOnce();
+		});
 	});
 
 	it('blocks Send with a custom folder until the user explicitly reselects an advisory label', async () => {

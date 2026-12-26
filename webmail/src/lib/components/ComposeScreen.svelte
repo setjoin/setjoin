@@ -1473,7 +1473,13 @@
 		exitSaveBusy = false;
 		exitSaveOutcome = 'idle';
 		localSaveError = false;
+		const wasShared = compose.sharedAccountId !== null;
 		compose.resetOwnedState();
+		if (wasShared) {
+			// The accepted Sent copy still needs the original mailbox signal for retries.
+			compose.mailboxes = [];
+			void loadMailboxes(true);
+		}
 		initialDraftKey = null;
 		mailboxError = ''; draftLoadError = ''; replyContextFailed = false;
 		showMore = false; scheduleMode = 'now';

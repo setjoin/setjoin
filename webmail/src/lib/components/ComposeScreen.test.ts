@@ -1563,6 +1563,10 @@ describe('ComposeScreen', () => {
 			});
 
 			it('uses the personal sender and envelope for a new message after shared acceptance', async () => {
+				const personal = { id: 'my-drafts', role: 'drafts', name: 'Drafts' };
+				vi.mocked(mailboxGet).mockResolvedValueOnce([personal])
+					.mockResolvedValueOnce([{ ...personal, id: 'team-drafts' }])
+					.mockResolvedValueOnce([personal]);
 				await mount();
 				await advance();
 				const alias = screen.getByRole('option', { name: 'sales@example.test' }) as HTMLOptionElement;
@@ -1571,6 +1575,7 @@ describe('ComposeScreen', () => {
 				await fireEvent.click(send());
 				await advance();
 				expect(emailSetMock.mock.calls[0][3]).toBe('9200');
+				expect(lastEmailCreatePayload()).toMatchObject({ mailboxIds: { 'team-drafts': true } });
 				expect(lastEmailCreatePayload()?.from).toEqual([{ email: 'sales@example.test' }]);
 				expect(emailSubmissionSetMock.mock.calls[0][0]['sub-1']).toMatchObject({
 					emailId: 'stage-1',
@@ -1587,6 +1592,7 @@ describe('ComposeScreen', () => {
 				expect(emailSetMock.mock.calls.map(call => call[3])).toEqual(['9200', null]);
 				expect(emailSubmissionSetMock).toHaveBeenCalledTimes(2);
 				expect(lastEmailCreatePayload()).toMatchObject({
+					mailboxIds: { 'my-drafts': true },
 					from: [{ email: member.email }], subject: 'Personal message', to: [{ email: 'new@example.test' }],
 				});
 				expect(emailSubmissionSetMock.mock.calls[1][0]['sub-1']).toMatchObject({
