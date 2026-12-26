@@ -1,8 +1,5 @@
-//! APPEND and IDLE over the selected IMAP session (#345).
-use crate::{
-    conn::LineError,
-    session::{canonical_mailbox, Session},
-};
+//! APPEND over the selected IMAP session (#345).
+use crate::session::{canonical_mailbox, Session};
 use setjoin_pg::{CommandOutcome, MailboxTx, ReadWrite, StatementFailure, Type};
 use std::time::{Duration, Instant};
 
@@ -308,44 +305,6 @@ impl Session {
                 Err(Abort::OverQuota)
             }
             _ => Err(Abort::Failed),
-        }
-    }
-
-    /// IDLE (`idleSimple`): send an untagged continuation, then lines are read
-    /// with no deadline until a trimmed `DONE`. A read error just leaves IDLE and
-    /// the command loop meets the same error. Returns false when the session ends.
-    pub(crate) async fn idle(&mut self, tag: &str) -> bool {
-        if !self.authed {
-            self.reply(tag, "NO [AUTHENTICATIONREQUIRED] Authenticate before IDLE");
-            return true;
-        }
-        self.reply("+", "idling");
-        if !self.flush().await {
-            return false;
-        }
-        let mut closed = self.close_rx.clone();
-        loop {
-            let line = tokio::select! {
-                _ = async { let _ = closed.wait_for(|v| *v).await; } => return false,
-                line = self.conn.read_line() => line,
-            };
-            match line {
-                Ok(line) => {
-                    if line.trim_ascii() == b"DONE" {
-                        self.reply(tag, "OK IDLE completed");
-                        return true;
-                    }
-                }
-                // A disconnected client must release the session slot.
-                Err(LineError::Closed) => return false,
-                Err(LineError::TooLong) => {
-                    // read_line consumed the first 64 KiB only. Complete the
-                    // failed command and discard its tail before accepting
-                    // another tag. Close on a second overflow or read failure.
-                    self.reply(tag, "BAD IDLE line too long");
-                    return self.continuation().await.is_ok();
-                }
-            }
         }
     }
 }
