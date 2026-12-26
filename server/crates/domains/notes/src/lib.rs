@@ -34,6 +34,7 @@ pub mod outlook_import;
 pub mod page_history_gc_guard;
 pub mod page_merge;
 pub mod page_tag_acl_index;
+pub mod page_version_prune_guard;
 pub mod print_layout_plan;
 #[cfg(test)]
 mod proptest_test;
