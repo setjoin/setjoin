@@ -139,6 +139,23 @@ Additional HTTP routes (family 23, now 21 registrations):
 `DELETE /api/notes/{pageId}/mail-refs/{refId}`. `BZ338` honors `hint_slug` so
 cross-page attach conflicts return `notes_mail_ref_conflict`.
 
+## E08 Ink and recognition (#1148)
+
+`src/ink.rs` replays strokes in strictly increasing sequence with finite
+coordinates and pressure in [0, 1]. A drawing admits 4,096 IDs including
+erased strokes, 8,192 points per stroke and 131,072 active points. Erase
+requires an ID or a unique exact bounding box.
+
+Recognition freezes the strokes or image bytes and their SHA-256 digest.
+Corrections override machine text across retries. Errors and timeouts set
+`RecognitionFailed` without losing the source. Each search checks the caller's
+live access to each private original, shared copy or email reference before
+matching, returning only authorized target IDs. The caller supplies the
+resolver and must check both Notes and mail access for references.
+
+`tests/e08_ink.rs` covers this in-memory contract. A live OCR engine, canvas
+UI, SQL persistence and native OneNote ink parity remain pending.
+
 ## Out of scope (W2+)
 
 Webmail Notes UI/rail, E04 sharing/ACL, Tier-2 external search, and release
