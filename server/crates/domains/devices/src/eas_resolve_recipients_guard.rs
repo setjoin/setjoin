@@ -161,8 +161,7 @@ impl Guard {
     /// The target is the authenticated binding. Resolve device evidence
     /// independently. Terminal observations have no clock or policy horizon.
     pub fn refresh(&mut self, target: Binding, device: Device) -> Result<(), Denial> {
-        self.observe(target, device)?;
-        self.check_fence(target)
+        self.observe(target, device)
     }
 
     fn observe(&mut self, target: Binding, device: Device) -> Result<(), Denial> {
@@ -195,6 +194,7 @@ impl Guard {
             }
             return Err(reason);
         }
+        self.check_fence(target)?;
         if device.state != Some(State::Allowed) {
             return Err(Denial::DeviceNotAllowed);
         }
@@ -227,7 +227,6 @@ impl Guard {
         let expires_at = now
             .checked_add(WINDOW_SECONDS)
             .ok_or(Denial::InvalidClock)?;
-        self.check_fence(target)?;
         if request.queries.is_empty() {
             return Err(Denial::InvalidQuery);
         }
@@ -739,6 +738,17 @@ mod tests {
                     Some(reason)
                 );
                 assert_eq!(attempt(&mut guard, d, &["Li"], 62), Err(reason));
+                for bad_now in [-1, 0, i64::MAX] {
+                    assert_eq!(guard.admit(d.binding, d, bad, bad_now).err(), Some(reason));
+                }
+                for stale_state in [None, Some(State::Quarantined), Some(State::Blocked)] {
+                    let stale = Device {
+                        state: stale_state,
+                        ..d
+                    };
+                    assert_eq!(guard.refresh(d.binding, stale), Err(reason));
+                    assert_eq!(guard.admit(d.binding, stale, bad, 62).err(), Some(reason));
+                }
                 assert_eq!(
                     attempt(&mut guard, device(1, 7, 11, 2), &["Li"], 62),
                     Ok(())

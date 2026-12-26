@@ -192,7 +192,7 @@ fn check_names(
     if state.parent_in_source_subtree {
         return Err(LoopDetect);
     }
-    if request.deleteoldrdn && state.immutable_system {
+    if state.immutable_system {
         return Err(NotALlowedOnRDN);
     }
     if state.destination_exists {
@@ -587,7 +587,10 @@ mod tests {
             Err(NotALlowedOnRDN)
         );
         req.deleteoldrdn = false;
-        assert_eq!(check_names(7, BASE, &req, |_| Some(system)), Ok(()));
+        assert_eq!(
+            check_names(7, BASE, &req, |_| Some(system)),
+            Err(NotALlowedOnRDN)
+        );
     }
 
     #[test]
