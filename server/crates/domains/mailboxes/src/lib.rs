@@ -31,6 +31,7 @@ pub mod migration_shadow;
 pub mod move_throttle_budget;
 pub mod oab_v4;
 pub mod oof_engine;
+pub mod oof_reply_loop_guard;
 pub mod oof_suppression_ledger;
 pub mod permission_migrator;
 pub mod pf_pst_migrator;
