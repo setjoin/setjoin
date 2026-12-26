@@ -36,6 +36,7 @@ pub mod sharing;
 pub mod sql;
 #[cfg(test)]
 mod tests;
+pub mod web_clip_sanitizer;
 
 pub use sql::SQL_CONTRACTS;
 

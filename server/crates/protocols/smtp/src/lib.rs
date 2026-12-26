@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 pub mod bdat_chunking_guard;
+pub mod bounce_suppression_ledger;
 mod delivery;
 pub mod dmarc_alignment_eval;
 pub mod dsn_delivery_status;

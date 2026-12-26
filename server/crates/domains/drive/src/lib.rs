@@ -14,6 +14,7 @@ pub mod git_smart_http;
 pub mod git_subrepo_mount;
 pub mod git_tag_policy;
 pub mod git_version_graph;
+pub mod lfs_gc_sweep_guard;
 pub mod lfs_multipart_plan;
 pub mod lfs_pointer;
 pub mod part_b;

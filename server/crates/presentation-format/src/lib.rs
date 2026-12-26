@@ -108,6 +108,7 @@ pub mod morph;
 pub mod notes_handout;
 pub mod objects;
 mod ooxml;
+pub mod presenter_notes_isolator;
 pub mod review;
 mod slide;
 pub mod slide_diff;

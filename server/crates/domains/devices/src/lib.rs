@@ -13,6 +13,7 @@ pub mod input;
 pub mod lockdown;
 pub mod mam;
 pub mod mdm;
+pub mod mdm_compliance_eval;
 pub mod offline;
 pub mod remote_wipe_ledger;
 pub mod sql;

@@ -166,6 +166,9 @@ fn authorize<'a>(
     let calendar = booking.calendar;
     if actor.tenant_id <= 0
         || actor.tenant_id != calendar.tenant_id
+        || actor.actor_id <= 0
+        || calendar.owner_id <= 0
+        || actor.actor_id == calendar.owner_id
         || calendar.calendar_id <= 0
         || booking.series_id <= 0
     {
@@ -353,14 +356,31 @@ mod tests {
     }
 
     #[test]
-    fn invalid_and_self_delegated_identities_fail_even_when_the_grant_matches() {
-        for actor_id in [0, -1, CALENDAR.owner_id] {
+    fn invalid_and_self_delegated_identities_fail_before_grant_checks() {
+        for (actor_id, owner_id) in [
+            (0, CALENDAR.owner_id),
+            (-1, CALENDAR.owner_id),
+            (ACTOR.actor_id, 0),
+            (ACTOR.actor_id, -1),
+            (CALENDAR.owner_id, CALENDAR.owner_id),
+        ] {
             let actor = Actor { actor_id, ..ACTOR };
-            let grant = Grant { actor_id, ..GRANT };
-            denied(
-                evaluate(actor, Some(grant), VACANT, Create, 10),
-                Denial::InvalidScope,
-            );
+            let calendar = Calendar {
+                owner_id,
+                ..CALENDAR
+            };
+            let booking = Booking { calendar, ..VACANT };
+            let matching = Grant {
+                actor_id,
+                calendar,
+                ..GRANT
+            };
+            for grant in [None, Some(GRANT), Some(matching)] {
+                denied(
+                    evaluate(actor, grant, booking, Create, 10),
+                    Denial::InvalidScope,
+                );
+            }
         }
         let invalid = Booking {
             series_id: 0,
