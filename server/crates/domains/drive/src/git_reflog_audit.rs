@@ -187,7 +187,7 @@ impl ReflogAudit {
             at_unix_secs,
             evidence,
             decision,
-            compliance_pinned: policy.compliance_pinned,
+            compliance_pinned: policy.compliance_pinned && evidence.ref_digest.is_some(),
         });
         self.sequence = sequence;
         decision
@@ -223,22 +223,16 @@ impl RefEvidence {
         if update.name != policy.name {
             return Err(AuditError::PolicyMismatch);
         }
-        self.ref_digest = Some(Sha256::digest(update.name.as_bytes()).into());
-        let (old, new) = (
-            update.old.map(parse_oid).transpose()?,
-            update.new.map(parse_oid).transpose()?,
-        );
-        self.old = old;
-        self.new = new;
         match policy.protection {
             Protection::SignedTag { current, verified } => {
                 if !update.name.starts_with("refs/tags/") {
                     return Err(AuditError::PolicyMismatch);
                 }
-                if current.is_some() || old.is_some() || new.is_none() {
+                self.record_update(update)?;
+                if current.is_some() || self.old.is_some() || self.new.is_none() {
                     return Err(AuditError::ImmutableTag);
                 }
-                if new != verified {
+                if self.new != verified {
                     return Err(AuditError::UnverifiedTag);
                 }
                 Ok(Change::CreateSignedTag)
@@ -248,11 +242,26 @@ impl RefEvidence {
                     .name
                     .strip_prefix("refs/heads/")
                     .ok_or(AuditError::PolicyMismatch)?;
+                if matches!(branch, "HEAD" | "@") || branch.starts_with("refs/") {
+                    return Err(AuditError::InvalidRef);
+                }
+                self.record_update(update)?;
                 let protected = matches!(policy.protection, Protection::ProtectedBranch);
                 self.protected_branch = Some(protected);
-                decide_branch(graph, branch, protected, old, new)
+                decide_branch(graph, branch, protected, self.old, self.new)
             }
         }
+    }
+
+    // A digest admits the policy pin even if the update itself is refused.
+    // Record it only after the ref and its policy namespace have matched.
+    fn record_update(&mut self, update: &RefUpdate<'_>) -> Result<(), AuditError> {
+        self.ref_digest = Some(Sha256::digest(update.name.as_bytes()).into());
+        (self.old, self.new) = (
+            update.old.map(parse_oid).transpose()?,
+            update.new.map(parse_oid).transpose()?,
+        );
+        Ok(())
     }
 }
 
@@ -283,9 +292,6 @@ fn decide_branch(
 ) -> Result<Change, AuditError> {
     if old == new {
         return Err(AuditError::NoChange);
-    }
-    if matches!(branch, "HEAD" | "@") || branch.starts_with("refs/") {
-        return Err(AuditError::InvalidRef);
     }
     if graph.branch(branch) != old {
         return Err(AuditError::StaleTip);
@@ -332,6 +338,10 @@ mod tests {
         protection: ProtectedBranch,
         compliance_pinned: false,
     };
+    const PINNED: RefPolicy<'static> = RefPolicy {
+        compliance_pinned: true,
+        ..MAIN
+    };
 
     fn ledger(capacity: usize) -> Result<ReflogAudit, AuditError> {
         let mut log = ReflogAudit::new(capacity, Active(FENCE.grant_epoch))?;
@@ -356,6 +366,13 @@ mod tests {
             old,
             new,
         }
+    }
+
+    fn assert_unpinned_refusal(log: &ReflogAudit) {
+        let entry = log.entries(FENCE).unwrap().last().unwrap();
+        assert!(entry.decision.is_err());
+        assert_eq!(entry.evidence, RefEvidence::default());
+        assert!(!entry.compliance_pinned);
     }
 
     #[test]
@@ -501,12 +518,13 @@ mod tests {
         let wrong = RefPolicy {
             name: "refs/heads/other",
             protection: UnprotectedBranch,
-            ..MAIN
+            ..PINNED
         };
         assert_eq!(
             log.evaluate(FENCE, &graph, &update, &wrong, 1),
             Err(AuditError::PolicyMismatch)
         );
+        assert_unpinned_refusal(&log);
         for name in [
             "refs/heads/../main",
             "refs/heads/HEAD",
@@ -514,19 +532,47 @@ mod tests {
             "refs/heads/a\n",
             &"x".repeat(4097),
         ] {
-            let policy = RefPolicy { name, ..MAIN };
+            let policy = RefPolicy { name, ..PINNED };
             assert_eq!(
                 log.evaluate(FENCE, &graph, &RefUpdate { name, ..update }, &policy, 1),
                 Err(AuditError::InvalidRef)
             );
+            assert_unpinned_refusal(&log);
         }
         for name in ["main", "refs/tags/main", "refs/remotes/main"] {
-            let policy = RefPolicy { name, ..MAIN };
+            let policy = RefPolicy { name, ..PINNED };
             assert_eq!(
                 log.evaluate(FENCE, &graph, &RefUpdate { name, ..update }, &policy, 1),
                 Err(AuditError::PolicyMismatch)
             );
+            assert_unpinned_refusal(&log);
         }
+    }
+
+    #[test]
+    fn revoked_device_cannot_pin_the_last_audit_slot() {
+        let mut log = ledger(1).unwrap();
+        let mut graph = VersionGraph::default();
+        let tip = commit(&mut graph, &[], "root").unwrap().to_string();
+        let update = branch(None, Some(&tip));
+        let revoked = Fence {
+            device_id: 4,
+            ..FENCE
+        };
+        log.observe_device(revoked.device_id, Revoked(revoked.device_epoch))
+            .unwrap();
+        assert_eq!(
+            log.evaluate(revoked, &graph, &update, &PINNED, 1),
+            Err(AuditError::Revoked)
+        );
+        assert_unpinned_refusal(&log);
+        assert_eq!(
+            log.evaluate(FENCE, &graph, &update, &PINNED, 2),
+            Ok(Change::CreateBranch)
+        );
+        let approval = log.entries(FENCE).unwrap().next().unwrap();
+        assert_eq!(approval.sequence, 2);
+        assert!(approval.compliance_pinned);
     }
 
     #[test]
@@ -566,9 +612,10 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                log.evaluate(fence, &graph, &update, &MAIN, 1),
+                log.evaluate(fence, &graph, &update, &PINNED, 1),
                 Err(AuditError::Access(error))
             );
+            assert_unpinned_refusal(&log);
             assert!(log.entries(fence).is_err());
         }
         log.observe_device(3, Revoked(1)).unwrap();

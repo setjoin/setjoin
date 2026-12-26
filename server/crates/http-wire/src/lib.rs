@@ -4,10 +4,10 @@
 #[cfg(feature = "artifact")]
 pub mod artifact;
 pub mod autodiscover;
-pub mod autodiscover_scp_plan;
-pub mod eas_activesync_air_filter;
 #[cfg(feature = "wire")]
 pub mod autodiscover_conformance;
+pub mod autodiscover_scp_plan;
+pub mod eas_activesync_air_filter;
 pub mod eas_folder_sync;
 pub mod eas_meeting_response;
 pub mod eas_policy;

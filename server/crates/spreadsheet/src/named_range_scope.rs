@@ -18,8 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::eval::{is_builtin, parse_with_bindings, Expr};
 use crate::formula::{
-    identifier_run_end, normalize_formula, parse_cell_ref_at, parse_qualifier_after_colon,
-    parse_whole_column_range, parse_whole_row_range, sheet_names_equal,
+    identifier_run_end, is_unquoted_sheet_char, normalize_formula, parse_cell_ref_at,
+    parse_qualifier_after_colon, parse_quoted_qualifier, parse_whole_column_range,
+    parse_whole_row_range, sheet_names_equal, skip_double_quoted,
 };
 use crate::formula_audit::parse_range;
 use crate::model::MAX_FORMULA_CHARS;
@@ -35,6 +36,7 @@ pub const MAX_NAMES: usize = 4096;
 pub const MAX_NAME_DEPTH: usize = 64;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_VISITS: usize = 262_144;
+const PARAMETER_PREFIX: &str = "_xlpm.";
 
 type Scope = Option<usize>;
 
@@ -362,9 +364,16 @@ fn name_key(name: &str) -> Result<String> {
     let reserved = matches!(
         key.as_str(),
         "r" | "c" | "print_area" | "print_titles" | "_filterdatabase"
-    ) || ["_xlnm.", "_xlfn.", "_xlpm.", "_xlws.", "_xll.", "_xludf."]
-        .iter()
-        .any(|prefix| key.starts_with(prefix));
+    ) || [
+        "_xlnm.",
+        "_xlfn.",
+        PARAMETER_PREFIX,
+        "_xlws.",
+        "_xll.",
+        "_xludf.",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix));
     if rc || (reserved && !name.eq_ignore_ascii_case(PRINT_AREA)) {
         return Err(Error::Invalid(format!("reserved Excel name {name:?}")));
     }
@@ -481,10 +490,36 @@ fn delete_references(formula: &str, deleted: &str) -> Result<String> {
     })
 }
 
+// The expression parser strips _xlpm. from both names and call targets.
+// Check complete identifier runs while the authored spelling is still available.
+fn reject_parameter_tokens(mut text: &str) -> Result<()> {
+    while let Some(ch) = text.chars().next() {
+        let end = match ch {
+            '"' => skip_double_quoted(text, 0)?,
+            '\'' => parse_quoted_qualifier(text, 0)?.1,
+            _ if is_unquoted_sheet_char(ch) => {
+                if text
+                    .get(..PARAMETER_PREFIX.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PARAMETER_PREFIX))
+                {
+                    return Err(Error::Unsupported(
+                        "lexical parameter in defined name".into(),
+                    ));
+                }
+                identifier_run_end(text, 0)
+            }
+            _ => ch.len_utf8(),
+        };
+        text = text.get(end..).ok_or_else(invalid_reference)?;
+    }
+    Ok(())
+}
+
 fn dependencies(
     formula: &str,
     sheets: &BTreeMap<String, usize>,
 ) -> Result<BTreeSet<(Scope, String)>> {
+    reject_parameter_tokens(formula)?;
     let mut edges = BTreeSet::new();
     let input = scan_targets(formula, |sheet, key| {
         check_sheet(sheet)?;
@@ -519,9 +554,25 @@ fn dependencies(
                             | "OFFSET"
                             | "LET"
                             | "LAMBDA"
+                            | "ISOMITTED"
+                            | "BYCOL"
+                            | "BYROW"
+                            | "MAKEARRAY"
+                            | "MAP"
+                            | "REDUCE"
+                            | "SCAN"
+                            | "CUBEMEMBER"
+                            | "CUBEMEMBERPROPERTY"
+                            | "CUBEKPIMEMBER"
+                            | "CUBERANKEDMEMBER"
+                            | "CUBESET"
+                            | "CUBESETCOUNT"
+                            | "CUBEVALUE"
                             | "CALL"
                             | "REGISTER.ID"
                             | "WEBSERVICE"
+                            | "FILTERXML"
+                            | "ENCODEURL"
                             | "RTD"
                             | "IMAGE"
                             | "STOCKHISTORY"
@@ -736,6 +787,37 @@ mod tests {
     }
 
     #[test]
+    fn lexical_parameter_prefix_is_rejected_only_at_unquoted_token_starts() -> Result<()> {
+        let mut names = DefinedNameRegistry::new(
+            &["_xlpm.Rate", "Bob's _xlpm.Rate"],
+            &[
+                binding("Rate", "1", None),
+                binding("Tax_xlpm.Rate", "2", None),
+            ],
+        )?;
+        for formula in [
+            "_xlpm.Rate",
+            "_XLPM.rate",
+            "_xlpm.SUM(1,2)",
+            "IF(FALSE,_XlPm.Rate,0)",
+            r#""_xlpm.Rate"&_xlpm.Rate"#,
+        ] {
+            assert!(
+                matches!(
+                    names.insert("Test", formula, None),
+                    Err(Error::Unsupported(_))
+                ),
+                "{formula}"
+            );
+        }
+        names.insert("Literal", r#""_xlpm.Rate""#, None)?;
+        names.insert("Escaped", r#""a""_xlpm.Rate""b""#, None)?;
+        names.insert("Qualified", "'_xlpm.Rate'!A1+'Bob''s _xlpm.Rate'!B2", None)?;
+        names.insert("Embedded", "Tax_xlpm.Rate+Rate", None)?;
+        Ok(())
+    }
+
+    #[test]
     fn static_formulas_reject_malformed_dynamic_and_unknown_targets() -> Result<()> {
         let mut names = DefinedNameRegistry::new(&["S", "Other"], &[])?;
         names.insert("Base", r#" =IF(TRUE,"Base!A1",BASE(LOG10(1E5),2)) "#, None)?;
@@ -759,6 +841,17 @@ mod tests {
             "INDIRECT(\"Base\")",
             "OFFSET(A1,1,1)",
             "IF(TRUE,1,_xlfn.WEBSERVICE(\"x\"))",
+            "CUBEMEMBER(\"Model\",\"Item\")",
+            "_xlfn.CUBEVALUE(\"Model\")",
+            "FILTERXML(\"<r/>\",\"/r\")",
+            "ENCODEURL(\"x\")",
+            "ISOMITTED(Base)",
+            "_xlfn.MAP(A1,Base)",
+            "BYROW(A1,Base)",
+            "BYCOL(A1,Base)",
+            "MAKEARRAY(1,1,Base)",
+            "REDUCE(0,A1,Base)",
+            "SCAN(0,A1,Base)",
             "Custom(Base)",
             "Base ()",
             &"(".repeat(300),
