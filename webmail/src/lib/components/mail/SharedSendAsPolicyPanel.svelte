@@ -103,7 +103,7 @@
 	const view = $derived(snapshot(report));
 	const rows = $derived(view?.rows.map(({ key, count }) => ({
 		key, label: copy[key], hint: copy[`${key}Hint`],
-		value: formatNumber(count || 0).replace(/[\p{Cc}\p{Cf}\u2028\u2029\u034f]/gu, '')
+		value: formatNumber(count || 0).replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, '').replaceAll('\u034f', '')
 	})));
 	const action = $derived(view && typeof onRefresh === 'function' ? { run: onRefresh } : null);
 	let phase = $state<'pending' | 'complete' | 'failed'>();
