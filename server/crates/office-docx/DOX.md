@@ -12,6 +12,12 @@ Save As to an explicit new path.
 The B01 package editor and [B02 fixed-font pagination](#b02-deterministic-cjklatin-pagination-engine-1024)
 share parsing and layout primitives with the opt-in [B03 mixed body editor](#b03-tables-and-pictures-1069).
 The text-only B01 and B02 entry points retain their original contracts.
+The [B02 layout engine](#b02-deterministic-cjklatin-pagination-engine-1024)
+also supplies pagination for [B05 heading navigation and TOCs](#b05-heading-navigation-and-tocs-1070).
+For organization styles and long documents use the separate
+[B14 template editor](#b14-templates-and-long-documents-1073).
+For grouped shapes, text boxes, equations and embedded resources, use the
+separate [B15 inventory and editor](#b15-complex-objects-1132).
 
 ## Contract
 
@@ -333,7 +339,125 @@ PDF rendering remain outside this model.
 shift, raw ZIP part identity, reopen and subsequent edits, all four wrap
 modes, inline reading order, malformed input and resource ceilings.
 `src/proptest_test.rs` checks generated grid admission and layout after
-reopen. Native Word LTSC 2024 comparison remains pending isolated review.
+reopen. The flow integration tests also check that image admission stays
+separate from TOC style inspection and that write protection blocks edits
+through the body, flow, caption, TOC, template and exchange APIs.
+Native Word LTSC 2024 comparison remains pending isolated review.
+
+## Captions and cross-references (B06 / #1130)
+
+Use `captions::CaptionDocument::open` and `save` for an independent DOCX
+copy, or `from_xml` and `xml` for a standalone part. B06 uses the B03
+package reader, image bindings and layout with field results projected
+as ordinary runs. B01 and B03 retain their separate input rules.
+
+- `insert_caption` adds a paragraph after a table or a body paragraph
+  with one picture. `insert_object` inserts one B03 XML block and its
+  caption together. Pictures must reuse existing media relationships.
+  Block indices include caption paragraphs. `move_object` moves the table
+  or whole picture paragraph with its caption before a pre-edit block.
+  `delete_object` removes both, retaining other text and bookmarks in a
+  shared picture paragraph. Keep the returned document-local `Target`
+  across edits. Re-read block indices after each successful edit.
+- `SEQ` counts each label separately in body order. Supply one consistent
+  heading level per label to add `STYLEREF` and restart at each matching
+  `Heading1` through `Heading9` paragraph. The prefix counts occurrences
+  of that style, independent of any custom list numbering. Missing headings
+  reject the edit. `index(label)` returns an owned snapshot in reading order.
+- `insert_reference` appends a simple field to a body paragraph. Paired
+  `_Ref` bookmarks span the label and number or the caption text. `REF`
+  resolves each independently. `PAGEREF` uses the first line of the number
+  bookmark. `paginate` uses B03 with B02 metrics and section numbering,
+  allowing up to eight layout passes for page field widths to stabilize.
+  `resolve` reports `MissingLayout` until pagination and after edits.
+  Reopen retains numeric caches for copying only. Deleted targets render a
+  visible error and return `BrokenReference` for every kind. Their references
+  still reserve the IDs after reopen.
+- The writable field subset is the generated `w:fldSimple` and caption
+  markup. Other fields, ambiguous pairs and bookmarks spanning blocks
+  fail closed. Unrelated same-paragraph bookmarks survive edits. Limits
+  are 2,048 captions, 4,096 bookmarks, 4,096 references, 40 Unicode
+  characters per label and 4,096 UTF-8 bytes of single-line caption text,
+  plus B03 resource limits. Labels start with a letter and exclude double
+  quotes, backslashes, control characters and trailing whitespace.
+
+`tests/captions_b06.rs` covers synthetic package handoff, repeated moves
+with identical captions, chapter numbering, field updates, broken targets,
+pagination, malformed input and resource limits. Native Microsoft Word
+LTSC 2024 comparison remains pending.
+
+## B15 complex objects (#1132)
+
+`complex_objects::ObjectDocument::open(&bytes)` accepts a bounded DOCX copy.
+Use `objects()` to present each object's `kind`, `editability` and `reason`.
+The inventory lists package markers and relationships in part-name order,
+then the main document in XML preorder, followed by conventional header,
+footer, footnote, endnote and comment parts. A payload part, a relationship
+and its visible reference can have separate entries. IDs are document-local
+indices stable across B15 edits. Never reuse them across unrelated packages
+or structural changes. Each entry records its part, native and relationship
+IDs when available, parent and ordered children. Anchors include the enclosing
+paragraph ordinal and optional ID, inline or floating placement, drawing IDs,
+extent, position bases, offsets in EMUs and alignment when present.
+
+- `Editable` exposes existing `values` in source order. `ShapeName` replaces
+  the local nonvisual name or the enclosing drawing name for a top-level
+  group or shape. `TextRuns` replaces individual plain `w:p/w:r/w:t` leaves
+  inside `w:txbxContent`. The surrounding `wps:txbx` counts as the same box.
+  `MathRuns` replaces direct `m:r/m:t` leaves in `m:oMath`. For
+  `EditableChildren`, follow the child IDs of a group, shape or
+  `m:oMathPara` to the editable leaves.
+- `PreservedReadOnly` covers unsupported structures such as fractions,
+  rich text boxes, alternate-content branches, other stories, protected
+  contexts and internal chart or picture data. B15 does not edit geometry,
+  layout, formula structure, relationships or payloads.
+- `NativeOnly` flags items requiring native tooling, including embedded
+  objects, OLE, ActiveX, field instructions (including DDE), unresolved or
+  external references and macros. No helper launches, field evaluation,
+  network access, disk extraction or external file reads occur. Relationship
+  lookup uses only package keys, including chart parts with external links.
+  The original payloads remain untrusted in every output. Native-only status
+  grants no permission to open or activate them.
+
+An external relationship can also carry a VBA or ActiveX marker. The
+inventory retains both signals. Legacy VML pictures expose `r:pict` and
+`o:relid` IDs and flag `o:href` as a link. VBA parts and macro
+relationships block all edits regardless of target mode.
+Macro and ActiveX content type declarations also block editing. A quarantined
+shape retains its claim to the drawing name, so a sibling cannot edit it.
+
+Relationship parts must use the exact `_rels` directory and `.rels` suffix.
+The package uses `_rels/.rels`. A source file uses `_rels/<file>.rels` in
+its own directory, including at the package root. Repeated suffixes are
+invalid. Source and target part names compare without regard to ASCII
+case, while relationship IDs remain case-sensitive. Complex field boundaries
+are local to each story, including nested text boxes. Field delimiters in
+deleted text, fallback branches or content controls cannot change the
+surrounding field state.
+
+Pass `ObjectEdit { id, slot, value }` entries to `apply`. The slot indexes
+`values`. A batch replaces distinct ranges in the original main XML with
+escaped strings. Values must be nonempty single-line XML text without edge
+whitespace. The editor raw-copies other ZIP entries, reopens the candidate,
+and compares the entire main XML and expected inventory including edited
+values before publishing the new state. Any error leaves the previous copy
+intact. `save()` returns those verified bytes or the exact unedited input.
+Malformed packages, DTDs, duplicate relationship IDs, ambiguous labels and
+limit violations fail closed. B01 and B03 admission policies are unchanged.
+
+B15 applies the default ZIP limits above and charges all entries against
+the actual decompression budget. Each inspected XML part is limited to
+8 MiB, 262,144 nodes and depth 64. A conservative lexical check caps tag
+fragments at 64 KiB, 128 equals signs per fragment and 256 occurrences of
+`xmlns` across fragments. Metadata fields are capped at 256 bytes. Package
+limits are 8,192 relationships, 4,096 inventory entries and 16,384 editable
+values. A batch accepts up to 256 edits of at most 16 KiB each.
+
+`tests/b15_complex_objects.rs` uses synthetic packages for two successive
+edit and reopen cycles, byte preservation, inert resources, rollback and
+resource limits. The fixed-seed parser properties also exercise B15.
+Native Word LTSC 2024 reopen, re-editing and rendering parity remain
+**pending**. No runtime integration or rollout is included.
 
 ## Dual-author review slice (B04 / #1025)
 
@@ -453,6 +577,23 @@ rejection, `w:moveFrom` `w:t` text, and threaded reply
 Native Microsoft Word LTSC 2024 reopen/rendering comparison of these review
 fragments and runtime/UI wiring remain **NOT** covered or verified.
 
+## Three-way review merge (B17 / #1074)
+
+Use `branch_merge::BranchMerge::compare` with a B04 base and two tracked
+copies in the same paragraph order. A change on one side carries forward
+automatically. When both sides change a paragraph, choose left, right,
+both in order, or a plain replacement of up to 4,096 UTF-8 bytes. Review
+attribution and comments stay with each retained paragraph. Choices can be
+undone until confirmation. Paired moves and unresolved merges are refused.
+
+The host binds the three distinct version IDs to immutable inputs.
+`BranchReadAuthority` must check live access to all three before and after
+each operation, failing closed on lookup errors. Confirmation returns an
+independent snapshot with a fresh ID. The host must reauthorize publication.
+Each input allows 1,024 paragraphs, 4,096 characters per paragraph, 512
+revisions and comments combined, and 4 MiB of expanded content. A separate
+work limit bounds repeated scans. See `tests/branch_merge_b17.rs`.
+
 ## Mail merge slice (B09 / #1026, Refs only)
 
 `src/mail_merge/` is a pure-library CSV/XLSX data-table, mapping and
@@ -468,7 +609,7 @@ crate), explicit `SourceEncoding`, the optional selected sheet name, validated
 headers (non-empty, unique exact and ASCII case-insensitive) and `DataRow`s
 with 1-based source row indices (header row is row 1). `CellValue` preserves
 text/leading zeros/date strings verbatim (`"00123"`, `"010-1234"`,
-`"2026-12-23"`), numeric raw lexemes, booleans, spreadsheet date serials plus
+`"2024-06-15"`), numeric raw lexemes, booleans, spreadsheet date serials plus
 resolved ISO string and `DateSystem` (`Excel1900`, `Excel1904` from
 `workbookPr/@date1904`), literal errors and empty cells. `FormulaStatus` is
 `Literal`, `ConfirmedValue { formula, value }`,
@@ -500,7 +641,7 @@ serials (for example 1900 serial 60) error instead of inventing a date, and
 second rounding carries across midnight into the next day. Time-only and
 elapsed-duration cells preserve their serial and format as `HH:MM:SS` without
 fabricating calendar dates: time-only formats wrap modulo 86,400 seconds
-(`0.999999` -> `00:00:00`, `46379.5` -> `12:00:00`) while elapsed-duration
+(`0.999999` -> `00:00:00`, `45458.5` -> `12:00:00`) while elapsed-duration
 formats stay unwrapped (`1.5` -> `36:00:00`). Formula
 cells classify cached scalar values as `ConfirmedValue` only when fresh and
 non-error; missing/empty caches, `t="str"` cached strings and workbooks with
@@ -548,6 +689,53 @@ plus cloned text; diagnostics beyond the budget are omitted (their headers or
 formulas are never cloned) and folded into one `DiagnosticsTruncated`
 summary per affected row, which still blocks the row.
 
+## B05 heading navigation and TOCs (#1070)
+
+[`toc::Engine`](src/toc/mod.rs) operates on immutable DOCX bytes. Use
+`inspect` to read the outline and cached fields, `insert` to prepend a TOC
+with a Word instruction, and `refresh` after editing the source DOCX. The
+last two return an independent `Refreshed.docx` and the final `report`.
+The B01 `Document` editor still treats fields and bookmarks as read-only.
+The TOC path reuses B01 ZIP and package protection checks, includes
+`word/styles.xml` in the shared decompression budget when present, and
+replaces only `word/document.xml`.
+
+- Headings use paragraph style IDs or names (`Heading1` through `Heading9`),
+  style and direct `w:outlineLvl` (0 through 8, with 9 meaning body text),
+  and `Engine.custom_styles`. A field's `\t "Custom Title,1,SubTitle,2"`
+  selects additional styles and overrides their entry levels. `\o "1-3"`
+  restricts the style range, `\u` uses direct outline levels, `\h` adds
+  hyperlinks and `\z` is retained for Word web view. A lone style list
+  selects only those styles. All generated entries have a nested PAGEREF
+  with a cached decimal number and a TOC1 through TOC9 paragraph style.
+- `Report::at(section, paragraph)` uses zero-based section and global XML
+  paragraph indices, including TOC paragraphs. `by_bookmark` resolves
+  paired, unambiguous `_Toc` bookmarks. Refresh installs missing targets
+  in document order, reserving names still referenced by old entries.
+  Each heading carries a physical page index and a displayed page number.
+  Missing, broken, conflicting or stale results identify the field,
+  paragraph and XML byte offset. `input_diagnostics` preserves original
+  locations even after a deleted chapter disappears from the saved TOC.
+- B02 measures actual result paragraphs, direct paragraph/run formatting,
+  manual page breaks, next-page section boundaries, page size, margins and
+  decimal numbering restarts. Refresh repeats until the measured XML and
+  regenerated XML match. It clears dirty on rebuilt fields. A lock on any
+  field marker, including a nested PAGEREF, preserves the entire enclosing
+  TOC verbatim and emits `Problem::Locked`. Failures return no partial copy.
+- Bounds include 8 MiB per document or style part, XML body depth 64,
+  50,000 paragraphs, 1,000,000 layout text bytes, 10,000 headings,
+  32 TOCs, 20,000 total entries, levels 1 through 9, 4,096 instruction
+  bytes per field, 256 caller mappings and eight pagination passes.
+  Complex TOCs must occupy dedicated consecutive paragraphs, optionally
+  inside a block content control. Unsupported switches, unrelated complex
+  fields, tables and unsupported section breaks fail closed. Style
+  inheritance, theme formatting and native Word layout remain unverified.
+
+`tests/toc_b05.rs` exercises synthetic DOCX edits, reflow of a multi-page
+TOC, locked and deleted results, section restarts, custom styles, bounded
+failures, idempotence and save/reopen. Word LTSC 2024 comparison remains
+pending separate approval and an isolated reference environment.
+
 ## Mail merge approval (B11 / #1160)
 
 `mail_merge::BatchApproval` starts with a complete B10 batch and a trusted
@@ -572,8 +760,97 @@ batch and advances revisions on every upstream change, including reversions.
 The gate is in memory only. Restart requires fresh approval. B10 provides
 attachment metadata only, so any future delivery must verify payload bytes
 against those digests. `tests/mail_merge_b11.rs` uses synthetic batches.
-Native Word comparison, isolated approval service and B12 delivery remain
-unverified. This slice sends no mail.
+Native Word comparison and the isolated approval service remain unverified.
+
+## Synthetic mail merge delivery (B12 / #1172)
+
+`mail_merge::delivery::BatchDelivery` owns the B11 gate and exclusively
+borrows one `SyntheticSink` per batch. The trusted caller supplies the original
+approval deadline when creating the sink, current time in the same units
+and fresh grants and revisions. B11 has no clock. At or after the deadline
+the ledger closes. The authenticated initiator must separately confirm the
+displayed B11 digest under either policy. The digest covers the complete
+binding above. B12 adds no new approval format.
+
+Each wave checks B11 before the first submission and borrows the batch
+immutably. The caller samples controls, time and authority before every
+recipient. Changed facts go back through B11. Pause and stop preserve the
+queue. Resume requires the initiator and a fresh release check. Cancellation,
+revocation, expiry and invalidation prevent further dispatch. Keep the
+session alive to reconcile outstanding items even after a terminal halt.
+Inspect `recipients()` and `counts()` after interrupted waves, including errors.
+
+Only Pending rows can submit. Keys hash the v1 delivery domain, then the
+length-prefixed snapshot digest, ASCII-lowercase recipient address and draft
+digest. The private sink records keys and outcomes only. InFlight stays
+separate from Unknown. A lost reply, timeout or disconnect requires a
+ledger lookup. Late evidence must match key and attempt. Only verified
+non-acceptance allows a retry. A rejection or third verified miss is final.
+The B11 ceiling is 1,000 rows. Ledger capacity must cover the full batch,
+with no eviction. A wave and the combined outstanding queue each cap at 64.
+
+`tests/mail_merge_b12.rs` checks both policies and reconciles synthetic
+acceptances against independently encoded approved keys. Duplicate requests
+must reuse the same ledger and snapshot. State is in memory only. Loss of
+the ledger requires independent reconciliation and fresh review before any
+replay. No mail, attachment bytes or network traffic leave the crate.
+Word and Outlook Classic LTSC 2024 comparison and end-to-end testing with
+a real isolated SMTP sink remain **UNVERIFIED / NOT RUN**.
+
+## Document exchange (B16 / #1027)
+
+`exchange::plan(&bytes)` inspects the supplied slice in memory. Show
+`Plan::preview()` and `Preview::policy(choice)` before calling
+`Plan::execute(choice)`. The plan borrows that exact source. There is no
+caller-supplied filename, replacement input or policy override. The preview
+reports font, field and content-control fidelity plus a set of independent
+protection, signature, active-content and unsupported-structure findings.
+Unknown means the payload is opaque. NotDetected is limited to the markers
+this reader recognizes.
+
+| Source | Import and convert-to-copy policy |
+| --- | --- |
+| Editable B01 DOCX with no findings | Import an editable model or return an independent byte-identical DOCX, including font definitions. |
+| Supported RTF 1 or ODT | Import or generate a plain-text DOCX. Formatting, font choices, styles and metadata are lost. |
+| Binary Word CFB | Preserve only. The reader recognizes ASCII and UTF-16LE stream markers including WordDocument, EncryptionInfo, EncryptedPackage and DRMEncryptedDataSpace. It does not traverse allocation tables or recover binary text. |
+| DOCM, protected, signed, encrypted, IRM, active or unsupported content | Refuse both operations. Fields and SDTs also require the original. |
+
+`PreserveOriginal` always returns the exact borrowed bytes of a planned
+input. Treat them as potentially active. A refusal returns a receipt and
+`Output::Refused` without an artifact. Unknown, malformed or over-budget
+inputs may fail planning with `ExchangeError`. No code opens a native
+application, extracts files, fetches templates, executes VBA, ActiveX, scripts
+or DDE, evaluates fields, decrypts data or validates signatures. Detection is
+conservative, including disabled editing restriction markers. It provides
+neither a malware verdict nor a determination of access rights.
+
+The RTF subset accepts ASCII syntax, basic formatting controls, font tables,
+escaped delimiters, paragraphs, tabs, line breaks and printable single-unit
+Unicode escapes with one question-mark fallback. ODT requires the text
+mimetype and standard office/text namespaces. The text body supports direct
+paragraphs and headings, spans, explicit spaces, tabs and line breaks.
+Generated packages use fresh XML and three stored ZIP entries dated
+2024-06-15. Import returns an independent editable `Document`.
+
+Receipts include the request, applied policy, full preview, original SHA-256
+and a content-addressed `sha256:<hex>` original ID. Store the receipt with
+the exported copy and retain its original separately. Only a successful
+conversion has a copy digest. `exchange::verify_copy` repeats the deterministic
+export and compares the complete receipt and payload. It checks consistency,
+without authenticating a publisher or storing a lookup record.
+
+The default 32 MiB input, 512 entries and 64 MiB total declared ZIP limits
+apply. Inspected entries must match their bounded declared sizes. XML parts
+are limited to 8 MiB, 100,000 nodes and depth 64 with DTDs disabled and
+conservative namespace and attribute budgets. RTF has a 256 KiB input limit
+and depth 64. Text conversion allows at most 256 KiB of decoded text,
+4,096 paragraphs and 8,192 tabs or breaks.
+
+`tests/b16_exchange.rs` covers synthetic classifications, independent reopen
+and edit, deterministic receipts, tampering, combined risks and limits.
+`src/proptest_test.rs` exercises arbitrary and mutated inputs. Native Word
+LTSC 2024 reopen, fidelity, signatures, protection and remote-licence
+comparisons remain pending. This library adds no rollout or runtime wiring.
 
 ## Verification
 
@@ -719,6 +996,71 @@ B02 headers/footers/page numbers, `O(N)` URL scanning on large whitespace,
 non-ASCII auto-detected URLs, and hyperlink escaping plus unsafe-scheme
 refusal.
 
+## B14 templates and long documents (#1073)
+
+`templates::TemplateDocument::open(&bytes)` opens a bounded in-memory DOCX
+or non-macro DOTX with an existing, related `word/styles.xml`. No Word
+process, script engine, extraction, network access or runtime wiring is
+involved. The caller retains both input packages. On `Error::Missing { kind,
+id }`, keep the original and donor bytes, surface the unresolved dependency
+and retry with a complete package. An unsafe or unrecognized part blocks the
+operation. There is no partial import or stripped fallback copy.
+
+Use `styles().chain` for root-first inheritance, `styles().resolve` for an
+individual style plus direct properties and `effective(paragraph, run)` for
+body previews. Indices are zero-based and include paragraphs and runs in
+tables and controls. The cascade covers document defaults, the containing
+table, list paragraph properties, paragraph and character styles, and direct
+formatting. Keys include `rPr.sz`, `pPr.spacing.after` and `tblPr.tblW.w`.
+Default selection is per style type. Only `basedOn` inherits. The editor
+checks `link` and `next` separately and rejects cycles, invalid types and
+missing references. Style-level bold toggles inherited bold, while direct
+bold sets an absolute value.
+
+`preview(Change)` returns a separate candidate. `apply` replaces state only
+after the candidate ZIP has been saved and reopened successfully. `save`
+returns exact current bytes and `undo` restores up to eight prior packages
+within 32 MiB. A failed edit leaves undo history intact. Template switching
+copies the validated style sheet including defaults, keeping the destination
+body, sections, controls, numbering, relationships and other parts. Styles
+that depend on numbering or a theme require matching XML in both packages.
+Other changes patch one selected part and raw-copy all other entries.
+They support style or direct run bold and size, list start overrides, section
+break type and equal column count/spacing. Content locks prevent direct
+run changes. Edits refuse to discard extra properties on a replaced leaf.
+
+`structure()` records half-open section paragraph ranges, including an
+implicit final section, signed vertical margins in twips, column widths and
+spacing, explicit header/footer relationship IDs by type, and SDT IDs,
+aliases, tags and locks. Omitted header/footer slots link to the preceding
+section. `numbering()` exposes abstract levels and instance overrides.
+Paragraph counter snapshots are keyed by list instance. A section break
+continues the same instance unless `w15:restartNumberingAfterBreak` is set.
+Direct levels precede style associations. `startOverride` precedes the
+replacement or abstract level start. Advancing the ancestor selected by
+`lvlRestart` or any higher ancestor clears the deeper counter immediately.
+The default selects the parent. Zero disables restarts from ancestor advances.
+
+Default package limits apply, with 8 MiB per XML part, 262,144 nodes per
+part, XML depth 64, bounded attributes and namespace declarations, 4,096
+styles, 32 inheritance steps, 65,536 paragraphs, nine list levels and 45
+columns. Only the admitted UTF-8 XML parts and internal relationship targets
+are supported. Refusals include DTDs, processing instructions, fields,
+external links, attached templates, macros, ActiveX, scripts, embedded
+objects, secondary relationship files, custom XML bindings and alternate
+style sheets. Only DrawingML fonts in `word/theme/theme1.xml` may carry an
+unqualified `script` attribute with a four-letter ASCII writing-system tag.
+This is a formatting subset. Unsupported nested formatting
+such as conditional table rules stays in the XML without contributing to
+preview. There is no theme color computation, list label rendering, section
+pagination, SDT content editing or general Word schema validation.
+
+`tests/b14_templates.rs` exercises synthetic DOCX/DOTX switching, preview,
+undo, hostile inputs, missing dependencies, locked controls, section and list
+changes and reopen. Fixed-seed parser properties also exercise arbitrary and
+mutated packages. Native Word LTSC 2024 comparison remains **pending**
+separate approval and isolation. These tests establish no native parity.
+
 ## Not covered / unverified
 
 - No native Microsoft Word / Office LTSC 2024 reopen, rendering, pagination,
@@ -732,7 +1074,7 @@ refusal.
   not parse or write DOCX header/footer parts, section-break paragraphs,
   manual page breaks or pagination fields into a package; callers supply the
   `LayoutDocument`/`Section` model explicitly.
-- No paragraph or run moves/reordering, no style-definition/theme/numbering
+- B01 has no paragraph or run moves/reordering, no style-definition/theme/numbering
   editing, no changes to an existing paragraph's properties (only the style
   reference of an inserted paragraph), and no in-place change of an existing
   run's `w:rPr` (replace runs via `set_paragraph_runs` / insert+delete or edit
@@ -798,7 +1140,7 @@ refusal.
   revisions, comments, authors, and timestamps before DOCX and `CleanCopy` PDF
   emission. Native Microsoft Word,
   Excel, and Outlook Classic LTSC 2024 comparative verification, UI wiring, and
-  B12 delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
+  end-to-end delivery remain **UNVERIFIED / NOT RUN**; zero real email sending,
   SMTP/network, DB, or runtime wiring is included.
 - B08 (#1072): native Microsoft Word LTSC 2024 + host PDF reader visual
   comparison (page count, fonts, clickable links, selection order, CleanCopy vs

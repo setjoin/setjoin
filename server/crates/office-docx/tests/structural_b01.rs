@@ -23,7 +23,7 @@ use support::{
 const ORIGINAL_TEXTS: [&str; 6] = [
     "  甲方（Party A）：星河科技有限公司  Agreement",
     "The parties agree to cooperate on the “星河” project.",
-    "第一段：交付日期为 2027 年 3 月 31 日。",
+    "第一段：交付日期为 2024 年 6 月 15 日。",
     "",
     "English closing paragraph.",
     "  \tIndented\nnext line ",
