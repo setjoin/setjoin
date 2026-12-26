@@ -940,15 +940,15 @@ CREATE OR REPLACE FUNCTION calendar_busy_intervals(
     'start', o.occ_start, 'end', o.occ_end,
     'status', CASE WHEN ce.status = 'tentative' THEN 'tentative' ELSE 'busy' END
   ) ORDER BY o.occ_start, ce.id), '[]'::jsonb)
-  FROM calendars c
-  CROSS JOIN LATERAL calendar_event_occurrences(c.id, p_start, p_end) o
-  JOIN calendar_events ce ON ce.calendar_id = c.id AND ce.id = o.event_id
+  FROM public.calendars c
+  CROSS JOIN LATERAL public.calendar_event_occurrences(c.id, p_start, p_end) o
+  JOIN public.calendar_events ce ON ce.calendar_id = c.id AND ce.id = o.event_id
   WHERE (c.mailbox_id = p_mailbox_id OR (p_mailbox_id IS NULL AND c.id = p_calendar_id))
     AND (p_calendar_id IS NULL OR c.id = p_calendar_id)
     AND (p_calendar_id IS NOT NULL OR c.resource_type IN ('room','equipment')
-         OR EXISTS (SELECT 1 FROM mailboxes m WHERE m.id = c.mailbox_id AND m.user_id IS NOT NULL))
+         OR EXISTS (SELECT 1 FROM public.mailboxes m WHERE m.id = c.mailbox_id AND m.user_id IS NOT NULL))
     AND (ce.transp IS DISTINCT FROM 'TRANSPARENT' OR ce.status = 'tentative');
-$$ LANGUAGE sql STABLE;
+$$ LANGUAGE sql STABLE SET search_path = pg_catalog, public;
 
 REVOKE ALL ON FUNCTION calendar_busy_intervals(bigint,bigint,timestamptz,timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION calendar_busy_intervals(bigint,bigint,timestamptz,timestamptz) TO setjoin_app, setjoin_worker;
@@ -967,17 +967,8 @@ DECLARE
   v_gate       BOOLEAN;
   v_viewer_uid BIGINT;
 BEGIN
-  IF NOT public.rls_caller_is_privileged() THEN
-    IF NOT public.rls_mailbox_in_scope(p_mailbox_id) THEN
-      RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
-    END IF;
-  END IF;
-
-  v_gate := coalesce((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), false);
-  SELECT user_id INTO v_viewer_uid FROM account_scope(p_mailbox_id);
-  IF NOT FOUND THEN
-    RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
-  END IF;
+  v_viewer_uid := public.calendar_availability_caller(p_mailbox_id);
+  v_gate := coalesce((SELECT enabled FROM public.feature_toggles WHERE key = 'sharing.defaults'), false);
 
   FOREACH v_uid IN ARRAY p_user_ids LOOP
     v_intervals := NULL;
@@ -998,7 +989,7 @@ BEGIN
 
   RETURN v_result;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.calendar_free_busy(bigint,bigint[],timestamptz,timestamptz)'::regprocedure);
 
@@ -1021,30 +1012,33 @@ BEGIN
   END IF;
 
   -- Foreign personal calendar IDs cannot be probed through the room API.
-  PERFORM 1 FROM calendars c WHERE c.id = p_calendar_id
+  PERFORM 1 FROM public.calendars c WHERE c.id = p_calendar_id
     AND (c.mailbox_id = p_mailbox_id OR c.resource_type IN ('room','equipment'))
     AND (p_owner_mailbox_id IS NULL OR c.mailbox_id = p_owner_mailbox_id);
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
   END IF;
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id;
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
   END IF;
 
   SELECT array_agg(DISTINCT o.event_id ORDER BY o.event_id) INTO v_conflicts
-  FROM calendar_event_occurrences(p_calendar_id, p_start, p_end) o
+  FROM public.calendar_event_occurrences(p_calendar_id, p_start, p_end) o
   WHERE o.event_id IS DISTINCT FROM p_exclude_event_id;
 
   RETURN COALESCE(v_conflicts, '{}'::BIGINT[]);
+EXCEPTION WHEN invalid_parameter_value OR invalid_datetime_format OR datetime_field_overflow THEN
+  -- Unknown availability must not authorize a reservation.
+  RETURN NULL;
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.calendar_check_conflict(bigint,bigint,timestamptz,timestamptz,bigint,bigint)'::regprocedure);
 
 -- calendar_find_free_slots: rank free times ahead of conflicts for the
 -- requested mailboxes. The full-day pair preserves a client-clipped window.
-CREATE OR REPLACE FUNCTION calendar_find_free_slots(
+CREATE OR REPLACE FUNCTION public.calendar_find_free_slots(
   p_mailbox_id        BIGINT,
   p_user_ids          BIGINT[],
   p_start             TIMESTAMPTZ,
@@ -1088,7 +1082,7 @@ BEGIN
     RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'start must be before end');
   END IF;
 
-  v_free_busy := calendar_free_busy(p_mailbox_id, p_user_ids, p_start, p_end);
+  v_free_busy := public.calendar_free_busy(p_mailbox_id, p_user_ids, p_start, p_end);
 
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_free_busy) AS b
              WHERE b->>'state' IS DISTINCT FROM 'known') THEN
@@ -1243,6 +1237,9 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+REVOKE ALL ON FUNCTION public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_find_free_slots(bigint,bigint[],timestamptz,timestamptz,integer,integer,time,time,integer) TO setjoin_app, setjoin_worker;
+
 -- calendar_book_resource: book a room/equipment calendar for an event.
 CREATE OR REPLACE FUNCTION calendar_book_resource(
   p_mailbox_id            BIGINT,
@@ -1269,7 +1266,7 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT * INTO v_cal FROM calendars WHERE id = p_resource_calendar_id
+  SELECT * INTO v_cal FROM public.calendars WHERE id = p_resource_calendar_id
     AND (p_owner_mailbox_id IS NULL OR mailbox_id = p_owner_mailbox_id);
   IF NOT FOUND THEN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'Resource calendar not found');
@@ -1280,7 +1277,7 @@ BEGIN
   -- the caller is a real mailbox: p_mailbox_id is the booker's primary mailbox id from
   -- parseAccountID — NOT a users.id; an `m.user_id = p_mailbox_id` predicate would be a
   -- type-confusion bug that rejected EVERY real room booking (room mailbox user_id IS NULL).
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id;
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
   END IF;
@@ -1290,8 +1287,8 @@ BEGIN
   END IF;
 
   SELECT ce.calendar_id, c.mailbox_id INTO v_event_cal_id, v_event_mbox
-  FROM calendar_events ce
-  JOIN calendars c ON c.id = ce.calendar_id
+  FROM public.calendar_events ce
+  JOIN public.calendars c ON c.id = ce.calendar_id
   WHERE ce.id = p_event_id
     AND c.mailbox_id = p_mailbox_id
     AND (p_owner_mailbox_id IS NULL OR c.mailbox_id = p_owner_mailbox_id);
@@ -1301,22 +1298,22 @@ BEGIN
   END IF;
 
   -- Canonical lock order: all distinct mailboxes (sorted) -> both calendars (sorted) -> event.
-  PERFORM 1 FROM mailboxes
+  PERFORM 1 FROM public.mailboxes
   WHERE id IN (p_mailbox_id, v_cal.mailbox_id, v_event_mbox)
   ORDER BY id FOR KEY SHARE;
 
-  PERFORM 1 FROM calendars
+  PERFORM 1 FROM public.calendars
   WHERE id IN (p_resource_calendar_id, v_event_cal_id)
   ORDER BY id FOR NO KEY UPDATE;
 
   -- Re-check resource calendar, caller mailbox, and event under lock (TOCTOU safe).
-  SELECT * INTO v_cal FROM calendars WHERE id = p_resource_calendar_id
+  SELECT * INTO v_cal FROM public.calendars WHERE id = p_resource_calendar_id
     AND (p_owner_mailbox_id IS NULL OR mailbox_id = p_owner_mailbox_id);
   IF NOT FOUND THEN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'Resource calendar not found');
   END IF;
 
-  IF NOT EXISTS (SELECT 1 FROM mailboxes WHERE id = p_mailbox_id) THEN
+  IF NOT EXISTS (SELECT 1 FROM public.mailboxes WHERE id = p_mailbox_id) THEN
     RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
   END IF;
 
@@ -1325,8 +1322,8 @@ BEGIN
   END IF;
 
   SELECT ce.* INTO v_event
-  FROM calendar_events ce
-  JOIN calendars c ON c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id
+  FROM public.calendar_events ce
+  JOIN public.calendars c ON c.id = ce.calendar_id AND c.mailbox_id = p_mailbox_id
   WHERE ce.id = p_event_id AND ce.calendar_id = v_event_cal_id
   FOR SHARE OF ce;
 
@@ -1334,10 +1331,16 @@ BEGIN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'Event not found');
   END IF;
 
+  IF NOT public.calendar_valid_timezone(v_event.timezone) THEN
+    RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid event time zone');
+  END IF;
   v_conflicts := calendar_check_conflict(
     p_mailbox_id, p_resource_calendar_id, v_event.start_at, v_event.end_at, NULL
   );
 
+  IF v_conflicts IS NULL THEN
+    RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Resource availability is unknown');
+  END IF;
   IF v_cal.booking_policy = 'decline-conflict' AND array_length(v_conflicts, 1) > 0 THEN
     RETURN jsonb_build_object(
       'type', 'conflict',
@@ -1346,7 +1349,7 @@ BEGIN
     );
   END IF;
 
-  INSERT INTO calendar_events (
+  INSERT INTO public.calendar_events (
     calendar_id, uid, title, description, location,
     start_at, end_at, all_day, timezone, status,
     is_meeting, organizer_email, organizer_name,
@@ -1361,16 +1364,16 @@ BEGIN
     v_event.start_at,
     v_event.end_at,
     v_event.all_day,
-    COALESCE(v_event.timezone, 'UTC'),
+    COALESCE(nullif(v_event.timezone, ''), 'UTC'),
     CASE WHEN v_cal.booking_policy = 'manual' THEN 'tentative' ELSE 'confirmed' END,
     TRUE,
-    (SELECT email FROM users WHERE id = p_booked_by),
-    (SELECT display_name FROM users WHERE id = p_booked_by),
+    (SELECT email FROM public.users WHERE id = p_booked_by),
+    (SELECT display_name FROM public.users WHERE id = p_booked_by),
     generate_etag(),
     1
   ) RETURNING id INTO v_booking_id;
 
-  INSERT INTO event_attendees (event_id, email, name, role, status, rsvp)
+  INSERT INTO public.event_attendees (event_id, email, name, role, status, rsvp)
   VALUES (
     p_event_id,
     'calendar-' || p_resource_calendar_id || '@resources',
@@ -1396,7 +1399,7 @@ BEGIN
     'conflicts', COALESCE(to_jsonb(v_conflicts), '[]'::JSONB)
   );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.calendar_book_resource(bigint,bigint,bigint,bigint,bigint)'::regprocedure);
 
@@ -1420,15 +1423,15 @@ BEGIN
 
   -- p_mailbox_id is required for R1 auth-context propagation (the caller must be a real
   -- account); rooms themselves are org-shared, so the projection lists all of them.
-  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id;
+  PERFORM 1 FROM public.mailboxes WHERE id = p_mailbox_id;
   IF NOT FOUND THEN
     RETURN jsonb_build_object('accountId', p_mailbox_id::TEXT, 'list', '[]'::JSONB);
   END IF;
 
   FOR v_row IN
     SELECT c.id, c.name, c.resource_type, c.capacity, c.booking_policy, mb.email
-    FROM calendars c
-    JOIN mailboxes mb ON mb.id = c.mailbox_id
+    FROM public.calendars c
+    JOIN public.mailboxes mb ON mb.id = c.mailbox_id
     WHERE c.resource_type IN ('room', 'equipment')
     ORDER BY c.name
   LOOP
@@ -1447,6 +1450,6 @@ BEGIN
     'list', v_result
   );
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.jmap_calendar_resource_list(bigint)'::regprocedure);

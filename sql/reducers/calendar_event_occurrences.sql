@@ -21,5 +21,5 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, public AS $$
      ));
 $$;
 
-REVOKE ALL ON FUNCTION public.calendar_event_occurrences FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.calendar_event_occurrences TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_event_occurrences(bigint,timestamptz,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_event_occurrences(bigint,timestamptz,timestamptz) TO setjoin_app, setjoin_worker;

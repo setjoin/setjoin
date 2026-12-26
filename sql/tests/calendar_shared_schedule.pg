@@ -1,7 +1,7 @@
 -- #975. Calendar, user and mailbox namespaces are deliberately disjoint.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(36);
+SELECT plan(69);
 
 SELECT mk_account('a04-owner') AS own, mk_account('a04-writer') AS writer,
        mk_account('a04-peer') AS peer, mk_shared_mailbox('a04-room') AS room \gset
@@ -36,6 +36,30 @@ SELECT is((SELECT array_agg(occ_start ORDER BY occ_start) FROM expand_recurrence
 
 SELECT set_config('app.current_user_id', :writer_uid::text, true);
 SELECT set_config('app.current_mailbox_id', :writer::text, true);
+-- Isolated pgTAP transaction only. Exercise the real FORCE RLS caller.
+SET LOCAL ROLE setjoin_app;
+SELECT ok(NOT public.rls_caller_is_privileged(),'app cannot bypass RLS');
+SELECT set_config('app.current_user_id', :peer_uid::text, true);
+SELECT throws_ok(format('SELECT public.calendar_free_busy(%s,ARRAY[%s]::bigint[],now(),now()+interval %L)',
+          :writer,:own,'1 day'),'42501',NULL,'actor must own the scoped primary mailbox');
+SELECT set_config('app.current_user_id', :writer_uid::text, true);
+SELECT throws_ok(format('SELECT public.calendar_availability_visible(%s,%s,97501,true)',
+          :writer_uid,:own),'42501',NULL,'app cannot invoke worker visibility helper');
+SELECT throws_ok(format('SELECT public.calendar_check_conflict(%s,97501,%L,%L)',
+          :writer,'2026-03-02','2026-03-03'),'BZ001',NULL,'no conflict probe of foreign personal calendar');
+SELECT throws_ok(format('SELECT public.jmap_calendar_event_set_occurrence_as_actor(%s,%s,97501,%L,%L,%L)',
+          :writer,:owner_uid,'2026-03-09 13:00Z','this','{}'),'42501',NULL,'cannot forge actor');
+SELECT throws_ok(format('SELECT public.jmap_calendar_event_set_occurrence_as_actor(%s,%s,97501,%L,%L,%L)',
+          :writer,:writer_uid,'2026-03-09 13:00Z','series','{}'),'BZ001',NULL,'writer cannot edit series');
+SELECT throws_ok(format('SELECT public.jmap_calendar_event_set_occurrence_as_actor(%s,%s,97501,%L,%L,%L)',
+          :writer,:writer_uid,'2026-03-09 13:00Z','this','{"privacy":"secret"}'),
+          'BZ001',NULL,'writer cannot turn a public event confidential');
+SELECT is(jmap_calendar_event_set_occurrence_as_actor(:writer,:writer_uid,97501,
+          '2026-03-09 13:00Z','this','{"timeZone":"right/UTC"}')->>'type','invalidArguments','invalid zone rejected');
+SELECT is(jmap_calendar_event_set_occurrence_as_actor(:writer,:writer_uid,97501,
+          '2026-03-09 13:00Z','this','{"end":"2026-03-09T13:00:00Z"}')->>'type','invalidArguments','empty interval rejected');
+SELECT throws_ok(format('SELECT public.jmap_calendar_event_set_occurrence(%s,97501,%L,%L,%L,NULL,3,true)',
+          :writer,'2026-03-09 13:00Z','this','{}'),'42501',NULL,'worker controls barred to app');
 SET LOCAL app.capture_notify = 'on';
 CREATE TEMP TABLE a04_edit AS SELECT jmap_calendar_event_set_occurrence_as_actor(
   :writer,:writer_uid,97501,'2026-03-09 13:00Z','this',
@@ -54,6 +78,7 @@ CREATE TEMP VIEW a04_enqueue AS SELECT calendar_enqueue_imip(:writer_uid,'a04-se
   ARRAY[:'peer_email'], 'imip/' || repeat('a',64) || '.eml',result->'invitePayload') AS inserted FROM a04_edit;
 SELECT is((SELECT inserted FROM a04_enqueue),true,'live ACL permits enqueue');
 SELECT is((SELECT inserted FROM a04_enqueue),false,'same revision deduplicates');
+RESET ROLE;
 SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='a04-series' AND dedup_key IS NOT NULL),
           1::bigint,'one queue row');
 
@@ -61,8 +86,10 @@ SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='a04-series' AND
 INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,timezone,rrule,exdate)
 VALUES (97502,97502,'room-weekly','Room','2026-03-02 16:00Z','2026-03-02 17:00Z',
         'America/New_York','FREQ=WEEKLY;COUNT=4',ARRAY['2026-03-16 15:00Z'::timestamptz]);
+SET LOCAL ROLE setjoin_app;
 SELECT is(calendar_book_resource(:writer,97502,:detached,:writer_uid)->>'type','notFound',
           'a write grant cannot book on behalf of the owner');
+RESET ROLE;
 SELECT set_config('app.current_user_id', :owner_uid::text, true);
 SELECT set_config('app.current_mailbox_id', :own::text, true);
 SELECT is(calendar_book_resource(:own,97502,:detached,:owner_uid)->>'type','conflict','room conflict across DST');
@@ -94,36 +121,76 @@ SELECT is(jmap_calendar_event_rsvp(:own,:detached,upper(:'peer_email'),'tentativ
           :detached::text,'mixed-case RSVP updates existing attendee');
 SELECT is((SELECT sequence FROM calendar_events WHERE id=:detached),3,'RSVP preserves sequence');
 SELECT is(jmap_calendar_event_set_occurrence(:own,97501,'2026-03-16 13:00Z','this','{"excluded":true}')
-          #>> '{invitePayload,sequence}','3','cancel advances master sequence');
+          #>> '{invitePayload,sequence}','3','cancellation emits the next occurrence sequence');
+SELECT is((SELECT sequence FROM calendar_events WHERE id=97501),2,'cancellation preserves the master sequence');
+SELECT is(calendar_process_itip_reply('a04-series',:'peer_email','Peer','accepted',2,:own)->>'processed',
+          'true','series REPLY survives a sibling cancellation');
 SELECT is(calendar_process_itip_reply('a04-series',:'peer_email','Peer','accepted',4,
           :own,'2026-03-16 13:00Z')->>'reason','cancelled_occurrence','late reply stays cancelled');
 
+-- The writer must have authority on the actual organizer series.
+SELECT ok(rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'writer_email'),
+          'live writer authorized by the organizer calendar');
+SELECT ok(NOT rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'peer_email'),
+          'an attendee cannot act as SENT-BY');
+INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,timezone,rrule,is_meeting,organizer_email)
+ VALUES (97503,'a04-series','Attendee','2026-03-02 14:00Z','2026-03-02 15:00Z',
+         'America/New_York','FREQ=WEEKLY;COUNT=4',true,:'owner_email');
+CREATE TEMP TABLE a04_inbound AS SELECT
+  jsonb_build_object('user',:peer_uid,'mailbox',:peer,'email',:'peer_email',
+    'authenticatedSender',:'writer_email','domain','mk.test') AS ctx,
+  jsonb_build_object('uid','a04-series','organizerEmail',:'owner_email','sequence',3,
+    'title','Delegated','timeZone','America/New_York','start','2026-03-09T15:00:00Z',
+    'end','2026-03-09T16:00:00Z') AS patch;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2026-03-09 13:00Z')->>'ok'
+          FROM a04_inbound),'true','authenticated writer REQUEST with live organizer grant');
+SELECT is(rust_smtp_imip_cancel('a04-series',:'owner_email',:'writer_email',3,'mk.test',:peer,
+          '2026-03-16 13:00Z')->>'ok','true','live SENT-BY cancels the recipient occurrence');
+SET LOCAL ROLE setjoin_app;
 SELECT jmap_calendar_share_set(:own,97501,jsonb_build_array(
   jsonb_build_object('userEmail',:'writer_email','level','read')));
+RESET ROLE;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"sequence":4}'::jsonb,
+          '2026-03-09 13:00Z') FROM a04_inbound),NULL::jsonb,'revoked writer cannot update attendee copy');
+SELECT is(rust_smtp_imip_cancel('a04-series',:'owner_email',:'writer_email',4,'mk.test',:peer,
+          '2026-03-23 13:00Z'),NULL::jsonb,'downgraded SENT-BY cannot cancel a sibling');
 SELECT ok(EXISTS (SELECT FROM scope_revocations WHERE user_id=:writer_uid AND scope_id=:own
           AND reason='calendar_share_revoked'),'write to read revokes the previous scope');
 SELECT set_config('app.current_user_id', :writer_uid::text, true);
 SELECT set_config('app.current_mailbox_id', :writer::text, true);
+SET LOCAL ROLE setjoin_app;
 SELECT throws_ok('SELECT * FROM a04_enqueue','42501',NULL,'downgrade stops detached enqueue before dedup');
 SELECT throws_ok(format('SELECT jmap_calendar_event_set_occurrence_as_actor(%s,%s,97501,%L,%L,%L)',
           :writer,:writer_uid,'2026-03-09 13:00Z','this','{"title":"Denied"}'),
           'BZ001',NULL,'read cannot edit');
-UPDATE calendar_events SET classification='CONFIDENTIAL' WHERE id=:detached;
+RESET ROLE;
+UPDATE calendar_events SET classification='CONFIDENTIAL',location='SECRET',description='HIDDEN' WHERE id=:detached;
+SET LOCAL ROLE setjoin_app;
+SELECT ok((jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
+          #> '{list,0}') @> '{"title":"Busy","description":null,"location":null,"recurrenceRule":null}'::jsonb,
+          'read redaction covers all sensitive fields');
 SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
           #>> '{list,0,title}','Busy','read grant redacts confidential overrides');
 
+RESET ROLE;
 UPDATE calendar_events SET classification='PUBLIC' WHERE id=:detached;
 UPDATE calendar_acls SET permission='freebusy' WHERE calendar_id=97501 AND user_id=:writer_uid;
+SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
           #>> '{list,0,title}','Busy','freebusy masks even public details');
+RESET ROLE;
 UPDATE calendar_events SET classification='PRIVATE' WHERE id=:detached;
+SET LOCAL ROLE setjoin_app;
 SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
           #>> '{list,0,title}','Busy','freebusy masks private details');
+
+RESET ROLE;
 
 -- A04-04. The caller cannot distinguish an inaccessible target from an absent one.
 SELECT set_config('app.current_user_id', :peer_uid::text, true);
 SELECT set_config('app.current_mailbox_id', :peer::text, true);
 UPDATE feature_toggles SET enabled=true WHERE key='sharing.defaults';
+SET LOCAL ROLE setjoin_app;
 SELECT is(calendar_free_busy(:peer,ARRAY[:own,-1]::bigint[],'2026-03-09','2026-03-10'),
           '[{"state":"unknown","intervals":null},{"state":"unknown","intervals":null}]'::jsonb,'closed mailbox results');
 SELECT is(calendar_free_busy_multi(:peer,ARRAY[97501,-1]::bigint[],'2026-03-09','2026-03-10'),
@@ -132,6 +199,65 @@ SELECT is(calendar_find_free_slots(:peer,ARRAY[:own]::bigint[],'2026-03-09 09:00
           '[]'::jsonb,'no ranked opening for unknown coverage');
 SELECT is(calendar_free_busy_multi(:peer,ARRAY[97502]::bigint[],'2026-03-09','2026-03-10')->0->>'state',
           'known','ownerless room stays queryable');
+
+RESET ROLE;
+INSERT INTO calendars(id,mailbox_id,name) VALUES (97504,:own,'Secondary');
+INSERT INTO calendar_acls VALUES (97504,:peer_uid,'admin');
+SET LOCAL ROLE setjoin_app;
+SELECT is(calendar_free_busy_multi(:peer,ARRAY[97504]::bigint[],'2026-03-09','2026-03-10')->0->>'state',
+          'known','explicit secondary grant works without primary access');
+SELECT is(jmap_calendar_share_set(:peer,97504,jsonb_build_array(
+          jsonb_build_object('userEmail',:'peer_email','level','write')))->>'ok',
+          'true','admin may downgrade self before losing authority');
+RESET ROLE;
+SELECT ok(EXISTS (SELECT FROM scope_revocations WHERE user_id=:peer_uid AND scope_id=:own
+          AND reason='calendar_share_revoked'),'admin to write emits a revocation');
+SELECT set_config('app.current_user_id', :writer_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :writer::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT is(calendar_free_busy_multi(:writer,ARRAY[97504]::bigint[],'2026-03-09','2026-03-10')->0,
+          '{"state":"unknown","intervals":null}'::jsonb,'primary grant cannot reveal secondary');
+RESET ROLE;
+UPDATE mailboxes SET hidden_from_gal=true WHERE id=:own;
+SELECT set_config('app.current_user_id', :owner_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :own::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT is(calendar_free_busy(:own,ARRAY[:own]::bigint[],'2026-03-09','2026-03-10')->0->>'state',
+          'known','hidden owner can read self');
+-- A temporary relation with the same name cannot redirect the definer.
+CREATE TEMP TABLE calendar_events(fake text);
+SELECT is(calendar_free_busy_multi(:own,ARRAY[97501]::bigint[],'2026-03-09','2026-03-10')
+          #>> '{0,intervals,0,status}','busy','public event relation is pinned');
+DROP TABLE pg_temp.calendar_events;
+RESET ROLE;
+UPDATE mailboxes SET hidden_from_gal=false WHERE id=:own;
+INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,timezone)
+ VALUES (97502,'bad-room-zone','Room','2026-03-09 14:00Z','2026-03-09 16:00Z','Factory'),
+        (97501,'bad-shared-zone','Shared','2026-03-09 14:00Z','2026-03-09 16:00Z','Invalid/Zone');
+SELECT is(calendar_check_conflict(:own,97502,'2026-03-09 15:00Z','2026-03-09 16:00Z'),
+          NULL::bigint[],'invalid room zone does not establish a free slot');
+SELECT is(calendar_book_resource(:own,97502,:detached,:owner_uid)->>'type',
+          'invalidArguments','invalid room timing blocks booking');
+SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')->>'type',
+          'invalidArguments','invalid shared zone returns a controlled failure');
+INSERT INTO user_app_entitlements(user_id,app,enabled) VALUES (:writer_uid,'calendar',false);
+SELECT set_config('app.current_user_id', :writer_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :writer::text, true);
+SET LOCAL ROLE setjoin_app;
+SELECT throws_ok(format('SELECT calendar_free_busy(%s,ARRAY[%s]::bigint[],now(),now()+interval %L)',
+          :writer,:own,'1 day'),'BZ001',NULL,'unentitled caller cannot read peers');
+SELECT throws_ok(format('SELECT calendar_free_busy_multi(%s,ARRAY[97502]::bigint[],now(),now()+interval %L)',
+          :writer,'1 day'),'BZ001',NULL,'unentitled caller cannot read rooms');
+RESET ROLE;
+
+SELECT is((SELECT occ_start FROM expand_recurrence_tz('2026-10-25 05:30Z','2026-10-25 06:30Z',
+          'FREQ=WEEKLY; COUNT=2','2026-11-01','2026-11-02','America/New_York')),
+          '2026-11-01 05:30Z'::timestamptz,'fold chooses first EDT occurrence');
+SELECT is((SELECT occ_start FROM expand_recurrence_tz('2026-03-01 07:30Z','2026-03-01 08:30Z',
+          'FREQ=WEEKLY;COUNT=2','2026-03-08','2026-03-09','America/New_York')),
+          '2026-03-08 07:30Z'::timestamptz,'gap uses pre-transition offset');
+SELECT throws_ok($$SELECT * FROM expand_recurrence_tz('2026-03-01','2026-03-02',NULL,
+          '2026-03-01','2026-03-02','posix/UTC')$$,'22023',NULL,'standalone event must have a real zone');
 
 SELECT * FROM finish();
 ROLLBACK;

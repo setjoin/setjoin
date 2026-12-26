@@ -13,22 +13,13 @@ DECLARE
     v_gate       BOOLEAN;
     v_viewer_uid BIGINT;
 BEGIN
-    IF NOT public.rls_caller_is_privileged() THEN
-        IF NOT public.rls_mailbox_in_scope(p_mailbox_id) THEN
-            RAISE EXCEPTION 'Forbidden' USING ERRCODE = '42501';
-        END IF;
-    END IF;
-
-    v_gate := coalesce((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), false);
-    SELECT user_id INTO v_viewer_uid FROM account_scope(p_mailbox_id);
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Calendar not found' USING ERRCODE = 'BZ001';
-    END IF;
+    v_viewer_uid := public.calendar_availability_caller(p_mailbox_id);
+    v_gate := coalesce((SELECT enabled FROM public.feature_toggles WHERE key = 'sharing.defaults'), false);
     FOREACH v_cal_id IN ARRAY p_cal_ids LOOP
         SELECT c.mailbox_id, c.resource_type, coalesce(u.email, m.email, c.name || '@resources') AS email
-          INTO v_cal FROM calendars c
-          JOIN mailboxes m ON m.id = c.mailbox_id
-          LEFT JOIN users u ON u.id = m.user_id
+          INTO v_cal FROM public.calendars c
+          JOIN public.mailboxes m ON m.id = c.mailbox_id
+          LEFT JOIN public.users u ON u.id = m.user_id
          WHERE c.id = v_cal_id;
         v_intervals := NULL;
         IF calendar_availability_visible(v_viewer_uid, v_cal.mailbox_id, v_cal_id, v_gate) THEN
@@ -51,6 +42,6 @@ BEGIN
 
     RETURN v_result;
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.calendar_free_busy_multi(bigint,bigint[],timestamptz,timestamptz)'::regprocedure);

@@ -325,6 +325,9 @@ BEGIN
         ('public.migration_aux_object_complete(bigint,uuid,text,text,bigint)'),
         -- #526: preserve SMTP's cross-tenant worker-only wrapper after the broad grant.
         ('public.rust_smtp_inbound_security(jsonb,text,text,boolean,text)'),
+        ('public.calendar_availability_caller(bigint)'),
+        ('public.rust_smtp_imip_sender_authorized(text,text,text)'),
+        ('public.rust_smtp_imip_cancel(text,text,text,integer,text,bigint,timestamptz)'),
         ('public.rust_smtp_imip_request_gate(jsonb,text)'),
         ('public.rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz)'),
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),

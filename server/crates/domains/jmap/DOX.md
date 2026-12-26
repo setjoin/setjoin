@@ -93,7 +93,8 @@ in the first two SQL positions. The [wrapper](../../../../sql/reducers/calendar_
 passes the actor to the locked occurrence edit. Explicit writers can change
 one public instance. They cannot book a room on the owner's behalf.
 `CalendarEvent/freeBusy` preserves mailbox order and returns null intervals
-for unknown targets. `queryFreeSlots` then yields no suggestions. This
+for unknown targets. Both `freeBusy` and `queryFreeSlots` take mailbox IDs in
+`userIds`. With unknown coverage `queryFreeSlots` yields no suggestions. This
 does not restrict whom the organizer may invite.
 
 ## Personal calendar availability

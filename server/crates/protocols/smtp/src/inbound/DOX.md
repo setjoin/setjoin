@@ -119,19 +119,26 @@ verification is disabled. Use the first resolvable recipient-domain trust
 pool and only the verified content. Revoked or blocklisted signers cannot
 authorize a calendar mutation.
 
-Check SPF and aligned full-body DKIM roles or the verified S/MIME signer
-against the relevant owner's domain. Inspect every signer `rfc822Name`.
-A positive DKIM `l=` cannot authenticate iMIP. REQUEST requires a body
-attendee who owns the envelope recipient's resolved mailbox. Charge the
-per-user budget before checking the primary mailbox, deduplication and
-import. Worker-only `rust_smtp_imip_*` reducers own these decisions.
-`rust_smtp_imip_request_apply` rechecks the primary mailbox and user and
-persists organizer, attendees, meeting status and exclusions. A UTC wire time
-without a TZID is stored with the UTC zone. Occurrence
-REQUEST and CANCEL lock the organizer-bound recipient copy and pass the wire
-sequence without sending another invite. REPLY uses the resolved envelope
-mailbox, attendee, sequence and original instant. A stale or cancelled
-occurrence does not change participation. Series CANCEL retains its domain gate.
+Authenticate occurrence REQUEST, revision-bearing REQUEST, delegated
+REQUEST and every CANCEL against the organizer or the explicit SENT-BY
+address. Require matching envelope SPF, aligned full-body DKIM or a
+verified S/MIME signer trusted for the receiving domain. Inspect every
+signer `rfc822Name`. Positive DKIM `l=` is insufficient. If SENT-BY is
+present, only that address can authorize the message. The worker locks
+the live write/admin grant on the organizer's unique local series or a
+manage-calendar/full-access delegation in the same transaction as the
+recipient change. Remote or ambiguous delegations fail closed.
+
+The recipient gate still requires an attendee who owns the delivered
+envelope mailbox. Charge the per-user budget before primary selection and
+deduplication. Transport identity travels in the server-owned context.
+`rust_smtp_imip_request_apply` rechecks the recipient, owner, domain, zone
+and sequence. A first authenticated instance without a local series creates
+one standalone invitation. A conflicting organizer cannot reuse a known UID.
+An initial ordinary REQUEST at sequence zero retains the recipient gate.
+REPLY targets an existing attendee on the exact recipient copy. Occurrence
+CANCEL records the revision for that instant. Series CANCEL checks the
+incoming sequence independently for each matching domain and calendar.
 
 The 46 calendar scripts and additional boundary cases cover role checks,
 recurrence, the active and expired rate buckets, S/MIME and DKIM. Observe

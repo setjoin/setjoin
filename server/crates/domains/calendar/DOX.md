@@ -63,7 +63,9 @@ gateway target for both scheduled refresh and immediate refresh.
   JMAP enqueues once per revision after storage and rechecks shared writes.
   The writer sends as themselves with the owner as ORGANIZER and the writer
   in SENT-BY. Timed invitations render both instants in the named Jiff zone
-  for human text and TZID fields. RECURRENCE-ID remains UTC.
+  for human text and TZID fields. Unrecognized and empty zones display
+  UTC instants. RECURRENCE-ID remains UTC. A writer who is an attendee
+  remains in the envelope and To header.
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the
@@ -143,7 +145,9 @@ and due fields when present. REPORT accepts calendar-query and
 calendar-multiget for owned masters. Sync uses `caldav_changes` with the collection owner's mailbox GUC.
 Free/busy returns VFREEBUSY for the owned target under the caller's primary
 mailbox. The complete interval list must decode before rendering. Foreign
-targets return an empty multistatus for free/busy.
+targets return an empty multistatus for free/busy. An explicit unknown
+availability result also withholds the CalDAV response element. Only
+known coverage can produce VFREEBUSY. Empty PUT time zones persist as UTC.
 
 GET, PROPFIND and REPORT require complete results. A failed calendar,
 event, attendee, detached occurrence, timezone or free/busy read returns

@@ -733,27 +733,38 @@ check the same method over HTTP and WebSocket.
 
 #### Shared scheduling V019
 
-[The A04 migration](dbschema/V019__a04_shared_calendar_imip_dst.sql) requires
-direct `setjoin_owner`, the V001 through V018 ledger and a lock timeout capped at
-five seconds. It installs functions only. Roll back a failed step as one transaction.
-Do not replay newer reducer bodies as historical V008 or V009 preimages.
+[The A04 migration](dbschema/V019__a04_shared_calendar_imip_dst.sql) takes
+the operator lock and requires the V001 through V018 ledger with a lock
+timeout capped at five seconds. Upgrades require direct `setjoin_owner`.
+A direct bootstrap administrator must own the unrestricted, empty users and
+mailboxes tables. The transaction checks isolated runtime roles, function
+ownership, settings and grants, retired overloads and the removal of worker
+schema creation rights before recording V019. It installs functions only.
 
 The [mailbox](reducers/calendar_freebusy.sql) and [calendar](reducers/calendar_freebusy_multi.sql)
 readers keep request order. A missing or ineligible target and a denied personal
-calendar produce exactly `{"state":"unknown","intervals":null}`. Eligible peers
-are visible while `sharing.defaults` is off. When enabled, require a live grant
-or effective default. Room and equipment calendars remain bookable. Bounded
-shared event reads expand in local time and mask private and confidential
-details at every grant level.
+calendar produce exactly `{"state":"unknown","intervals":null}`. Require
+enabled, entitled primary callers with lifecycle access. Hidden owners can
+read themselves. Primary availability is organization-wide with
+`sharing.defaults` off and follows effective grants with it on. A named
+secondary calendar requires its own grant. Room and equipment calendars
+remain bookable. Indeterminate conflict checks return SQL NULL and block
+booking. Shared reads mask private and confidential details and withhold
+partial lists on timing errors.
 
-[Single-occurrence edits](reducers/calendar_recurrence.sql) lock the owner calendar,
-the explicit write or admin grant for a shared actor, and the series. A changed
-instance advances the greater of the master and override sequences. Cancellation
-removes the override and stores the new sequence on the excluded master.
-Replays leave state and invitations unchanged. Shared edits record the actor
-in mailbox audit and notify the owner. Downgrades to read revoke write scope.
-[Queue admission](reducers/calendar_enqueue_imip.sql) rechecks a shared actor
-and serializes revision keys through a transaction advisory lock.
+[Single-occurrence edits](reducers/calendar_recurrence.sql) lock the owner
+calendar, the explicit write or admin grant for a shared actor, and the
+series. Changes advance the greatest applicable revision. A cancellation
+removes the override, adds EXDATE and records the original instant and
+sequence in the owner mailbox audit log. The master sequence and siblings
+stay independent. A newer authenticated REQUEST may reopen a cancelled
+instant only with retained cancellation evidence. An imported EXDATE or
+expired evidence keeps the instant excluded. Unchanged edits have no effects.
+Share reductions emit revocation before removing the caller's authority.
+[Queue admission](reducers/calendar_enqueue_imip.sql) rechecks shared access
+and locks each revision key. The deduplication column has no dedicated
+index. Filter by the actor's indexed mailbox ID in the same probe.
+
 [Shared scheduling](tests/calendar_shared_schedule.pg) and [SMTP](tests/rust_smtp_imip.pg)
 cover delivery, replay, privacy and room conflicts. Native Outlook Classic
 parity for A04-01, A04-02, A04-03 and A04-04 remains pending.
@@ -783,8 +794,8 @@ Use half-open intervals. Clip and merge overlapping or touching busy spans.
 Tentative events block even when marked transparent. Cancelled events and
 transparent confirmed events leave time free. Expand supported date-level
 rules in the [event time zone](reducers/expand_recurrence_tz.sql), selecting
-positions over complete local frequency periods. A legacy SQL NULL zone uses
-UTC. An invalid stored zone leaves coverage unknown. Match
+positions over complete local frequency periods. Legacy SQL NULL and empty zones use UTC. The first offset resolves
+folds and the pre-transition offset resolves gaps. An invalid stored zone leaves coverage unknown. Match
 exceptions by calendar, UID and exact original instant. Apply RDATE,
 EXDATE and moved occurrences at their actual instants. A legacy
 `recurrence_id` without a matching `recurrence_override`, an orphaned
@@ -3162,8 +3173,9 @@ charge before import. #544: the gate takes the delivered envelope recipient and
 accepts only a body attendee who owns the mailbox it resolves to (alias, mailbox
 address or catch-all as `deliver()` resolves it); the user/primary mailbox derive
 from that attendee and the rate charge follows only a match; apply re-proves ownership. Occurrence cancellation locks the target
-under recipient mailbox, UID and authenticated organizer. Occurrence REQUEST
-also matches the stored organizer. Both preserve the supplied sequence and
+under recipient mailbox, UID and authenticated organizer. [SMTP authentication](../server/crates/protocols/smtp/src/inbound/DOX.md#imip)
+binds occurrence REQUEST and CANCEL to the organizer or an authorized
+SENT-BY sender. A known UID must match the stored organizer. Both preserve the supplied sequence and
 suppress invitation egress. A stale REQUEST cannot undo cancellation. REPLY
 matches the exact override first, ignores stale or cancelled instances and
 preserves organizer sequence, as does local RSVP.

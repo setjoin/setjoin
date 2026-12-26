@@ -17,7 +17,7 @@ ROLES = ("setjoin_app", "setjoin_owner", "setjoin_worker")
 _CANONICAL = {
     FIND: (
         "calendar_freebusy.sql",
-        "CREATE OR REPLACE FUNCTION calendar_find_free_slots(",
+        "CREATE OR REPLACE FUNCTION public.calendar_find_free_slots(",
     ),
     AVAIL: (
         "calendar_query_availability.sql",

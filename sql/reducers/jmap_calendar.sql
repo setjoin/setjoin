@@ -280,7 +280,7 @@ BEGIN
         COALESCE((v_obj->>'start')::TIMESTAMPTZ, now()),
         COALESCE((v_obj->>'end')::TIMESTAMPTZ, now() + interval '1 hour'),
         COALESCE((v_obj->>'isAllDay')::BOOL, FALSE),
-        COALESCE(v_obj->>'timeZone', 'UTC'),
+        COALESCE(NULLIF(v_obj->>'timeZone', ''), 'UTC'),
         COALESCE(v_obj->>'status', 'confirmed'),
         -- freeBusyStatus: 'free' → TRANSPARENT; anything else (incl. absent) → OPAQUE/busy.
         CASE WHEN v_obj->>'freeBusyStatus' = 'free' THEN 'TRANSPARENT' ELSE 'OPAQUE' END,
@@ -828,7 +828,8 @@ BEGIN
             start_at = COALESCE((v_patch->>'start')::TIMESTAMPTZ, ce.start_at),
             end_at = COALESCE((v_patch->>'end')::TIMESTAMPTZ, ce.end_at),
             all_day = COALESCE((v_patch->>'isAllDay')::BOOL, ce.all_day),
-            timezone = COALESCE(v_patch->>'timeZone', ce.timezone),
+            timezone = CASE WHEN v_patch->>'timeZone' = '' THEN 'UTC'
+                            ELSE COALESCE(v_patch->>'timeZone', ce.timezone) END,
             status = COALESCE(v_patch->>'status', ce.status),
             -- freeBusyStatus patch-present guard: only touch transp when the key is
             -- present (an unrelated update keeps the existing value). 'tentative' is
@@ -890,3 +891,6 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.jmap_calendar_event_set_update(bigint,jsonb) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.jmap_calendar_event_set_update(bigint,jsonb) TO setjoin_app, setjoin_worker;

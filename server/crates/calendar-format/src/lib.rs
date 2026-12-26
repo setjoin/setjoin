@@ -196,6 +196,24 @@ fn strip<'a>(line: &'a str, prefix: &str) -> &'a str {
     line.strip_prefix(prefix).unwrap_or(line)
 }
 
+// RFC 5545 parameters can contain quoted colons and semicolons.
+fn unquoted(delimiter: char) -> impl FnMut(char) -> bool {
+    let mut quoted = false;
+    move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && ch == delimiter
+    }
+}
+
+fn calendar_address(value: &str) -> &str {
+    match value.split_at_checked(7) {
+        Some((prefix, email)) if prefix.eq_ignore_ascii_case("mailto:") => email,
+        _ => value,
+    }
+}
+
 fn component_line(ev: &mut Event, line: &str) {
     let upper = line.to_ascii_uppercase();
     let is = |p: &str| upper.starts_with(p);
@@ -227,16 +245,16 @@ fn component_line(ev: &mut Event, line: &str) {
             "rdate".into(),
             serde_json::json!(values.iter().map(|v| rfc3339(*v)).collect::<Vec<_>>()),
         );
-    } else if is("ATTENDEE") {
-        if let Some((name, value)) = line.split_once(':') {
-            let email = value.strip_prefix("mailto:").unwrap_or(value);
+    } else if is("ATTENDEE:") || is("ATTENDEE;") {
+        if let Some((name, value)) = line.split_once(unquoted(':')) {
+            let email = calendar_address(value);
             let (mut cn, mut role, mut status, mut rsvp) = (
                 String::new(),
                 String::new(),
                 "needs-action".to_owned(),
                 true,
             );
-            for param in name.split(';') {
+            for param in name.split(unquoted(';')) {
                 if let Some((key, value)) = param.split_once('=') {
                     match key.to_ascii_uppercase().as_str() {
                         "CN" => cn = value.to_owned(),
@@ -255,23 +273,24 @@ fn component_line(ev: &mut Event, line: &str) {
             }
             ev.attendees.push(serde_json::json!({"email":email,"name":cn,"role":role,"participationStatus":status,"expectReply":rsvp}));
         }
-    } else if is("ORGANIZER") {
-        // A quoted SENT-BY or CN may contain a colon before the value.
-        let mut quoted = false;
-        if let Some((name, value)) = line.split_once(|ch| {
-            if ch == '"' {
-                quoted = !quoted;
-            }
-            !quoted && ch == ':'
-        }) {
+    } else if is("ORGANIZER:") || is("ORGANIZER;") {
+        if let Some((name, value)) = line.split_once(unquoted(':')) {
             ev.migration.insert(
                 "organizer_email".into(),
-                serde_json::json!(value.strip_prefix("mailto:").unwrap_or(value)),
+                serde_json::json!(calendar_address(value)),
             );
-            for param in name.split(';') {
-                if let Some(cn) = param.strip_prefix("CN=") {
+            for param in name.split(unquoted(';')).skip(1) {
+                let Some((key, val)) = param.split_once('=') else {
+                    continue;
+                };
+                if key.eq_ignore_ascii_case("CN") {
                     ev.migration
-                        .insert("organizer_name".into(), serde_json::json!(cn));
+                        .insert("organizer_name".into(), serde_json::json!(val));
+                } else if key.eq_ignore_ascii_case("SENT-BY") {
+                    ev.migration.insert(
+                        "sent_by".into(),
+                        serde_json::json!(calendar_address(val.trim_matches('"'))),
+                    );
                 }
             }
         }
@@ -501,24 +520,29 @@ pub enum Zone {
 }
 
 impl Zone {
-    /// `time.Date`'s local-to-UTC resolution: the offset at the wall time read as UTC,
-    /// re-looked-up when that offset is not valid at the resulting instant.
+    /// RFC 5545 section 3.3.5 uses the first offset for a fold and the
+    /// offset before a gap. Apply it to the original wall time so a skipped
+    /// 02:30 preserves its minutes instead of snapping to the transition.
     fn to_utc(&self, wall: i64) -> i64 {
         let Zone::Tz(zone) = self else { return wall };
-        let offset_at = |unix: i64| {
-            zone.find_local_time_type(unix)
-                .map(|t| i64::from(t.ut_offset()))
-                .unwrap_or(0)
+        let Ok(dt) = tz::UtcDateTime::from_timespec(wall, 0) else {
+            return wall;
         };
-        let mut offset = offset_at(wall);
-        if offset != 0 {
-            let utc = wall - offset;
-            if offset_at(utc) != offset {
-                offset = offset_at(utc);
-            }
-            return wall - offset;
-        }
-        wall
+        let found = tz::DateTime::find(
+            dt.year(),
+            dt.month(),
+            dt.month_day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            0,
+            zone.as_ref().as_ref(),
+        );
+        found
+            .ok()
+            .and_then(|times| times.earliest())
+            .and_then(|first| wall.checked_sub(i64::from(first.local_time_type().ut_offset())))
+            .unwrap_or(wall)
     }
 }
 
@@ -623,7 +647,11 @@ pub fn events_to_json(events: &[Event]) -> String {
             }
             m.push_str(&format!(
                 ",\"timeZone\":{},\"title\":{},\"uid\":{}}}",
-                s(&e.timezone),
+                s(if e.timezone.is_empty() {
+                    "UTC"
+                } else {
+                    &e.timezone
+                }),
                 s(&e.title),
                 s(&e.uid)
             ));
@@ -712,6 +740,60 @@ pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     if method.is_empty() || lines.is_empty() {
         return Err("missing METHOD or VEVENT");
     }
+    let mut organizer = false;
+    let mut sequence = false;
+    let mut recurrence = false;
+    for line in lines
+        .iter()
+        .take_while(|line| line.as_str() != "END:VEVENT")
+    {
+        let property = line.split([';', ':']).next().unwrap_or("");
+        if property.eq_ignore_ascii_case("ORGANIZER") {
+            if organizer {
+                return Err("duplicate ORGANIZER");
+            }
+            organizer = true;
+            let (params, _) = line.split_once(unquoted(':')).ok_or("invalid ORGANIZER")?;
+            let mut delegated = false;
+            for param in params.split(unquoted(';')).skip(1) {
+                if param
+                    .split('=')
+                    .next()
+                    .is_some_and(|k| k.trim().eq_ignore_ascii_case("SENT-BY"))
+                {
+                    let (key, value) = param.split_once('=').ok_or("invalid SENT-BY")?;
+                    if delegated
+                        || key.trim() != key
+                        || !value.starts_with('"')
+                        || !value.ends_with('"')
+                        || !value
+                            .get(1..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+                        || value.len() <= 9
+                    {
+                        return Err("invalid SENT-BY");
+                    }
+                    delegated = true;
+                }
+            }
+        } else if property.eq_ignore_ascii_case("SEQUENCE") {
+            let (_, n) = line.split_once(':').ok_or("invalid SEQUENCE")?;
+            if sequence
+                || !n
+                    .trim()
+                    .parse::<i32>()
+                    .is_ok_and(|v| (0..i32::MAX).contains(&v))
+            {
+                return Err("invalid SEQUENCE");
+            }
+            sequence = true;
+        } else if property.eq_ignore_ascii_case("RECURRENCE-ID") {
+            if recurrence || !matches!(recurrence_dates(line).as_slice(), [t] if *t != ZERO_UNIX) {
+                return Err("invalid RECURRENCE-ID");
+            }
+            recurrence = true;
+        }
+    }
     Ok((method, parse_component(&lines.join("\n"))?))
 }
 
@@ -773,9 +855,9 @@ mod tests {
     #[test]
     fn new_york_gap_and_fold_follow_the_wall_offset_rule() {
         let zone = load_location("America/New_York");
-        // The gap normalizes backwards. The fold selects the first occurrence.
+        // Both use the offset before the transition.
         for (wall, utc) in [
-            ("20260308T023000", "2026-03-08T06:30:00Z"),
+            ("20260308T023000", "2026-03-08T07:30:00Z"),
             ("20261101T013000", "2026-11-01T05:30:00Z"),
         ] {
             assert_eq!(rfc3339(parse_in(wall, &zone).unwrap()), utc);
@@ -786,11 +868,29 @@ mod tests {
     fn quoted_sent_by_does_not_replace_the_organizer() {
         let (_, event) = parse_itip(
             "METHOD:REQUEST\nBEGIN:VEVENT\nUID:one\nSEQUENCE:3\n\
-             ORGANIZER;SENT-BY=\"mailto:writer@example.test\":mailto:owner@example.test\nEND:VEVENT",
+             ORGANIZER;SENT-BY=\"mailto:writer@example.test\":MAILTO:owner@example.test\n\
+             ATTENDEE;CN=\"Guest: One\":MailTo:guest@example.test\nEND:VEVENT",
         )
         .unwrap();
         assert_eq!(event.migration["organizer_email"], "owner@example.test");
         assert_eq!(event.sequence, 3);
+        assert_eq!(event.migration["sent_by"], "writer@example.test");
+        assert_eq!(event.attendees[0]["email"], "guest@example.test");
+    }
+
+    #[test]
+    fn itip_refuses_ambiguous_authority_and_bad_revision_fields() {
+        for line in [
+            "SEQUENCE:2147483647",
+            "SEQUENCE:-1",
+            "RECURRENCE-ID:bad",
+            "ORGANIZER;SENT-BY=\"mailto:a@b\";SENT-BY=\"mailto:c@d\":mailto:x@y",
+        ] {
+            assert!(parse_itip(&format!(
+                "METHOD:CANCEL\nBEGIN:VEVENT\nUID:u\n{line}\nEND:VEVENT"
+            ))
+            .is_err());
+        }
     }
 
     #[test]

@@ -47,15 +47,15 @@ BEGIN
   -- Defaults layer (ON only): the visibility decision routes through
   -- calendar_effective_acl; only freebusy/read can come from the ladder.
   IF v_owner_uid IS NOT NULL
-     AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
+     AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
     v_default_level := calendar_effective_acl(p_viewer_id, v_owner_uid);
     IF v_default_level IN ('freebusy', 'read') THEN
-      SELECT c.id INTO v_default_cal FROM calendars c
+      SELECT c.id INTO v_default_cal FROM public.calendars c
        WHERE c.mailbox_id = v_owner_mbox
        ORDER BY c.is_default DESC, c.id LIMIT 1;
       -- an explicit row on the primary calendar is already emitted by the join
       IF v_default_cal IS NOT NULL AND EXISTS (
-           SELECT 1 FROM calendar_acls
+           SELECT 1 FROM public.calendar_acls
             WHERE calendar_id = v_default_cal AND user_id = p_viewer_id) THEN
         v_default_cal := NULL;
       END IF;
@@ -64,8 +64,8 @@ BEGIN
 
   FOR v_row IN
     SELECT c.*, COALESCE(a.permission, v_default_level) AS grant_level
-    FROM calendars c
-    LEFT JOIN calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
+    FROM public.calendars c
+    LEFT JOIN public.calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
     WHERE c.mailbox_id = v_owner_mbox
       AND (a.user_id IS NOT NULL OR c.id = v_default_cal)
     ORDER BY c.name
@@ -98,7 +98,7 @@ BEGIN
     'list', v_result
   );
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.jmap_calendar_get_shared(bigint,text)'::regprocedure);
 
@@ -144,14 +144,14 @@ BEGIN
   -- Defaults layer (ON only): the visibility decision routes through
   -- calendar_effective_acl (explicit ▸ defaults ladder ▸ none).
   IF v_owner_uid IS NOT NULL
-     AND COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
+     AND COALESCE((SELECT enabled FROM public.feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
     v_default_level := calendar_effective_acl(p_viewer_id, v_owner_uid);
     IF v_default_level IN ('freebusy', 'read') THEN
-      SELECT c.id INTO v_default_cal FROM calendars c
+      SELECT c.id INTO v_default_cal FROM public.calendars c
        WHERE c.mailbox_id = v_owner_mbox
        ORDER BY c.is_default DESC, c.id LIMIT 1;
       IF v_default_cal IS NOT NULL AND EXISTS (
-           SELECT 1 FROM calendar_acls
+           SELECT 1 FROM public.calendar_acls
             WHERE calendar_id = v_default_cal AND user_id = p_viewer_id) THEN
         v_default_cal := NULL;
       END IF;
@@ -161,8 +161,8 @@ BEGIN
   FOR v_row IN
     WITH visible AS MATERIALIZED (
       SELECT c.id, coalesce(a.permission, v_default_level) AS grant_level
-        FROM calendars c
-        LEFT JOIN calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
+        FROM public.calendars c
+        LEFT JOIN public.calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
        WHERE c.mailbox_id = v_owner_mbox
          AND (a.permission IN ('freebusy','read','write','admin') OR c.id = v_default_cal)
     )
@@ -170,19 +170,22 @@ BEGIN
       FROM visible c
       CROSS JOIN LATERAL (
         -- Unbounded reads retain the stored master/override representation.
-        SELECT e.id, e.start_at, e.end_at FROM calendar_events e
+        SELECT e.id, e.start_at, e.end_at FROM public.calendar_events e
          WHERE e.calendar_id = c.id AND (p_after IS NULL OR p_before IS NULL)
            AND (p_after IS NULL OR e.end_at > p_after)
            AND (p_before IS NULL OR e.start_at < p_before)
         UNION ALL
         SELECT o.event_id, o.occ_start, o.occ_end
-          FROM calendar_event_occurrences(c.id, p_after, p_before) o
+          FROM public.calendar_event_occurrences(c.id, p_after, p_before) o
          WHERE p_after IS NOT NULL AND p_before IS NOT NULL
       ) AS occurrence(event_id, starts_at, ends_at)
-      JOIN calendar_events ce ON ce.calendar_id = c.id AND ce.id = occurrence.event_id
+      JOIN public.calendar_events ce ON ce.calendar_id = c.id AND ce.id = occurrence.event_id
      WHERE ce.status <> 'cancelled'
     ORDER BY occurrence.starts_at, ce.id
   LOOP
+    IF NOT public.calendar_valid_timezone(v_row.timezone) THEN
+      RAISE EXCEPTION 'Invalid calendar time zone' USING ERRCODE = '22023';
+    END IF;
     -- SECURITY (redaction contract): a non-owner shared-calendar viewer sees
     -- only a 'Busy' block for (a) a freebusy grant OR (b) a PRIVATE/CONFIDENTIAL
     -- event, REGARDLESS of grant level — a `read`+ viewer must NOT see a private
@@ -212,8 +215,10 @@ BEGIN
     'ownerEmail', p_owner_email,
     'list', v_result
   );
+EXCEPTION WHEN invalid_parameter_value OR invalid_datetime_format OR datetime_field_overflow THEN
+  RETURN jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid shared calendar timing');
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.jmap_calendar_event_get_shared(bigint,text,timestamptz,timestamptz)'::regprocedure);
 
@@ -262,7 +267,7 @@ BEGIN
     'list', v_result
   );
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.jmap_calendar_share_get(bigint,bigint)'::regprocedure);
 
@@ -297,7 +302,7 @@ BEGIN
     END IF;
   END IF;
 
-  SELECT mailbox_id INTO v_owner_mbox FROM calendars WHERE id = p_calendar_id;
+  SELECT mailbox_id INTO v_owner_mbox FROM public.calendars WHERE id = p_calendar_id;
   IF v_owner_mbox IS NULL THEN
     RAISE EXCEPTION 'Calendar not found'
       USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
@@ -318,12 +323,12 @@ BEGIN
   WHERE ri.user_id IS NOT NULL;
 
   IF v_target_uids IS NOT NULL THEN
-    PERFORM 1 FROM users WHERE id = ANY(v_target_uids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM public.users WHERE id = ANY(v_target_uids) ORDER BY id FOR KEY SHARE;
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id IN (p_mailbox_id, v_owner_mbox) ORDER BY id FOR KEY SHARE;
 
-  SELECT mailbox_id INTO v_owner_mbox FROM calendars WHERE id = p_calendar_id FOR NO KEY UPDATE;
+  SELECT mailbox_id INTO v_owner_mbox FROM public.calendars WHERE id = p_calendar_id FOR NO KEY UPDATE;
   IF NOT FOUND THEN
     RAISE EXCEPTION 'Calendar not found'
       USING ERRCODE = 'BZ001', HINT = '{"type":"forbidden"}';
@@ -336,16 +341,16 @@ BEGIN
   -- Resolve the user behind the caller's mailbox via the one resolver seam
   -- (ADR-003), not a hand-join of `mailboxes`. NULL (shared mailbox) → no admin
   -- grant, identical to the prior hand-join.
-  SELECT user_id INTO v_owner_uid FROM mailboxes WHERE id = v_owner_mbox;
+  SELECT user_id INTO v_owner_uid FROM public.mailboxes WHERE id = v_owner_mbox;
   SELECT user_id INTO v_caller_uid FROM account_scope(p_mailbox_id);
   IF v_caller_uid IS NOT NULL THEN
     v_is_admin := EXISTS (
-      SELECT 1 FROM calendar_acls
+      SELECT 1 FROM public.calendar_acls
       WHERE calendar_id = p_calendar_id AND user_id = v_caller_uid AND permission = 'admin'
     );
   END IF;
 
-  IF NOT (v_is_owner OR v_is_admin) THEN
+  IF (v_is_owner OR v_is_admin) IS NOT TRUE THEN
     RAISE EXCEPTION 'Not authorized to manage shares on this calendar'
       USING ERRCODE = 'BZ001',
             HINT = '{"type":"forbidden","calendar_id":"' || p_calendar_id || '"}';
@@ -366,18 +371,19 @@ BEGIN
         CONTINUE;
       END IF;
       SELECT permission INTO v_prev_level
-        FROM calendar_acls
+        FROM public.calendar_acls
        WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-      INSERT INTO calendar_acls (calendar_id, user_id, permission)
-      VALUES (p_calendar_id, v_target_uid, v_level)
-      ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
-      IF ((v_level = 'freebusy' AND v_prev_level <> 'freebusy')
-          OR (v_level = 'read' AND v_prev_level IN ('write','admin')))
-         AND (v_owner_uid IS NULL OR v_target_uid <> v_owner_uid) THEN
+      -- The caller may be relinquishing their own admin authority.
+      IF array_position(ARRAY['freebusy','read','write','admin'], v_level)
+         < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)
+         AND v_target_uid IS DISTINCT FROM v_owner_uid THEN
         PERFORM public.emit_scope_revoked(
           v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
         );
       END IF;
+      INSERT INTO public.calendar_acls (calendar_id, user_id, permission)
+      VALUES (p_calendar_id, v_target_uid, v_level)
+      ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
     END LOOP;
   END IF;
 
@@ -388,20 +394,22 @@ BEGIN
       -- Revoke grantee resolved address-aware (primary ∪ alias ∪ UPN), one seam.
       SELECT user_id INTO v_target_uid FROM resolve_identity(v_revoke->>'userEmail');
       IF v_target_uid IS NOT NULL THEN
-        DELETE FROM calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-        IF FOUND AND (v_owner_uid IS NULL OR v_target_uid <> v_owner_uid) THEN
+        IF v_target_uid IS DISTINCT FROM v_owner_uid AND EXISTS (
+          SELECT 1 FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid
+        ) THEN
           PERFORM public.emit_scope_revoked(
             v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
           );
         END IF;
+        DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
       END IF;
     END LOOP;
   END IF;
 
   -- Reflect whether any grant remains on is_shared (the business UPDATE); the
   -- jmap_state bump + push route through the calendar seam (no event) below.
-  UPDATE calendars
-  SET is_shared = EXISTS (SELECT 1 FROM calendar_acls WHERE calendar_id = p_calendar_id),
+  UPDATE public.calendars
+  SET is_shared = EXISTS (SELECT 1 FROM public.calendar_acls WHERE calendar_id = p_calendar_id),
       updated_at = now()
   WHERE id = p_calendar_id AND mailbox_id = v_owner_mbox;
 
@@ -412,9 +420,9 @@ BEGIN
   RETURN jsonb_build_object(
     'ok', TRUE,
     'calendarId', p_calendar_id::TEXT,
-    'newState', (SELECT jmap_state FROM calendars WHERE id = p_calendar_id)::TEXT
+    'newState', (SELECT jmap_state FROM public.calendars WHERE id = p_calendar_id)::TEXT
   );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.jmap_calendar_share_set(bigint,bigint,jsonb,jsonb)'::regprocedure);

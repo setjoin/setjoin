@@ -14,17 +14,25 @@ BEGIN
          WHERE c.mailbox_id = m.id AND c.resource_type IN ('room','equipment')
            AND (c.id = p_calendar_id OR (p_calendar_id IS NULL AND m.user_id IS NULL))
       ) OR (
-        u.enabled AND m.type = 'personal' AND m.is_primary AND NOT m.hidden_from_gal
+        u.enabled AND m.type = 'personal' AND m.is_primary AND (p_viewer_id = u.id OR NOT m.hidden_from_gal)
         AND EXISTS (SELECT 1 FROM public.calendars c WHERE c.mailbox_id = m.id
                      AND c.resource_type = 'personal' AND (p_calendar_id IS NULL OR c.id = p_calendar_id))
         AND NOT public.is_guest_account(u.id)
         AND public.check_user_app_entitlement(u.id, 'calendar')
-        AND (NOT p_gate OR p_viewer_id = u.id OR (p_viewer_id IS NOT NULL AND
-             public.calendar_effective_acl(p_viewer_id, u.id) IN ('freebusy','read','write','admin')))
+        AND (p_viewer_id = u.id OR CASE
+          -- Defaults and the primary grant do not authorize a named secondary.
+          WHEN p_calendar_id IS NULL OR p_calendar_id = (
+            SELECT c.id FROM public.calendars c WHERE c.mailbox_id = m.id
+             ORDER BY c.is_default DESC, c.id LIMIT 1)
+          THEN NOT p_gate OR public.calendar_effective_acl(p_viewer_id, u.id) IN ('freebusy','read','write','admin')
+          ELSE EXISTS (SELECT 1 FROM public.calendar_acls a
+                        WHERE a.calendar_id = p_calendar_id AND a.user_id = p_viewer_id
+                          AND a.permission IN ('freebusy','read','write','admin'))
+        END)
       ))
   );
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.calendar_availability_visible FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.calendar_availability_visible TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.calendar_availability_visible(bigint,bigint,bigint,boolean) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.calendar_availability_visible(bigint,bigint,bigint,boolean) TO setjoin_worker;

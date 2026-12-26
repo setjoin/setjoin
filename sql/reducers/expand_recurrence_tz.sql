@@ -8,7 +8,7 @@ CREATE OR REPLACE FUNCTION public.expand_recurrence_tz(
 LANGUAGE plpgsql STABLE SET search_path = pg_catalog, public SET timezone = 'UTC' AS $$
 DECLARE
   -- NULL means a legacy floating event. Never replace an invalid named zone.
-  v_zone text := coalesce(p_timezone, 'UTC');
+  v_zone text := coalesce(nullif(p_timezone, ''), 'UTC');
   v_length interval := p_end_at - p_start_at;
   v_rule text := regexp_replace(upper(nullif(btrim(p_rrule), '')), '^RRULE:', '');
   v_unit text;
@@ -22,7 +22,11 @@ DECLARE
   v_days integer;
   v_starts timestamptz[] := ARRAY[p_start_at];
 BEGIN
+  IF NOT public.calendar_valid_timezone(v_zone) THEN
+    RAISE EXCEPTION 'Invalid calendar time zone' USING ERRCODE = '22023';
+  END IF;
   IF v_rule IS NOT NULL THEN
+    SELECT string_agg(btrim(part), ';') INTO v_rule FROM unnest(string_to_array(v_rule, ';')) AS parts(part);
     v_unit := CASE substring(v_rule FROM 'FREQ=([^;]+)')
       WHEN 'YEARLY' THEN 'year' WHEN 'MONTHLY' THEN 'month'
       WHEN 'WEEKLY' THEN 'week' WHEN 'DAILY' THEN 'day' END;
@@ -35,7 +39,7 @@ BEGIN
     IF right(v_until_text, 1) = 'Z' THEN
       v_until := v_until_text::timestamptz;
     ELSE
-      v_until := v_until_text::timestamp AT TIME ZONE v_zone;
+      v_until := public.calendar_wall_instant(v_until_text::timestamp, v_zone);
     END IF;
     v_anchor := p_start_at AT TIME ZONE v_zone;
     v_through := least(p_range_end, v_until + interval '1 microsecond') AT TIME ZONE v_zone;
@@ -73,7 +77,7 @@ BEGIN
           WINDOW period AS (PARTITION BY date_trunc(v_unit, wall - v_shift))
       ), instants AS (
         SELECT CASE WHEN wall = p_start_at AT TIME ZONE v_zone THEN p_start_at
-                    ELSE wall AT TIME ZONE v_zone END AS t
+                    ELSE public.calendar_wall_instant(wall, v_zone) END AS t
           FROM numbered
          WHERE v_positions IS NULL OR forward_pos = ANY(v_positions) OR -reverse_pos = ANY(v_positions)
       ), picked AS (
@@ -93,5 +97,5 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.expand_recurrence_tz FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.expand_recurrence_tz TO setjoin_app, setjoin_worker;
+REVOKE ALL ON FUNCTION public.expand_recurrence_tz(timestamptz,timestamptz,text,timestamptz,timestamptz,text,timestamptz[],timestamptz[]) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.expand_recurrence_tz(timestamptz,timestamptz,text,timestamptz,timestamptz,text,timestamptz[],timestamptz[]) TO setjoin_app, setjoin_worker;

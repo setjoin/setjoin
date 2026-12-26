@@ -2763,11 +2763,13 @@ paths:
                                                             type: array
                                                         state:
                                                             const: known
+                                                            type: string
                                                         type:
                                                             enum:
                                                                 - user
                                                                 - room
                                                                 - equipment
+                                                            type: string
                                                     required:
                                                         - state
                                                         - entity_id
@@ -2782,6 +2784,7 @@ paths:
                                                             type: "null"
                                                         state:
                                                             const: unknown
+                                                            type: string
                                                     required:
                                                         - state
                                                         - intervals

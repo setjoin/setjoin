@@ -11,8 +11,8 @@ use setjoin_calendar::imip::{MAX_MESSAGES_PER_REQUEST, METHODS};
 use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
 use setjoin_contracts::command::CommandEnvelope;
 use setjoin_contracts::ids::{ActorId, Digest, Generation, OperationId};
-use sha2::{Digest as _, Sha256};
 use setjoin_pg::{StatementFailure, Type};
+use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,7 +140,14 @@ impl RequestMailQueue for RequestQueue<'_> {
                 return match outcome {
                     // A duplicate revision is also a successful delivery decision.
                     setjoin_pg::CommandOutcome::Committed(_) => Ok(()),
-                    _ => Err("enqueue failed"),
+                    setjoin_pg::CommandOutcome::RolledBack(error) => {
+                        eprintln!(
+                            "setjoin-gateway: imip enqueue failed: {}",
+                            error.log_summary()
+                        );
+                        Err("enqueue failed")
+                    }
+                    setjoin_pg::CommandOutcome::Unknown { .. } => Err("enqueue outcome unknown"),
                 };
             }
             self.tx
@@ -443,7 +450,9 @@ mod db {
             };
             for mail in [&spoofed, &malformed, &oversize] {
                 assert!(
-                    deliver(&tx, &memory, actor, METHOD, mail, None).await.is_err(),
+                    deliver(&tx, &memory, actor, METHOD, mail, None)
+                        .await
+                        .is_err(),
                     "{}",
                     mail.message_id
                 );
@@ -585,7 +594,10 @@ impl setjoin_jmap::ports::CalendarEgress for Calendar {
         let event: serde_json::Value = serde_json::from_str(payload).ok()?;
         let method = if counter {
             "COUNTER"
-        } else if event["method"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("CANCEL")) {
+        } else if event["method"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("CANCEL"))
+        {
             "CANCEL"
         } else {
             "REQUEST"

@@ -93,7 +93,7 @@ impl Call<'_> {
             event["title"] = json!(title);
             event["description"] = json!("");
             event["location"] = json!("");
-            event["timezone"] = json!("");
+            event["timezone"] = json!("UTC");
             event["etag"] = json!(tag);
             event["updated_at"] = self.window.stamp(&saved["updated_at"])?;
             increment(&mut event["jmap_state"])?;
@@ -112,7 +112,7 @@ impl Call<'_> {
         let mut event = json!({
             "id":id,"calendar_id":CAL,"uid":uid,"title":title,"component_type":"VEVENT",
             "description":"","location":"","url":null,"start_at":"2100-01-02T10:00:00+00:00",
-            "end_at":"2100-01-02T11:00:00+00:00","all_day":self.label=="todo-date","timezone":"",
+            "end_at":"2100-01-02T11:00:00+00:00","all_day":self.label=="todo-date","timezone":"UTC",
             "priority":null,"percent_complete":null,"completed_at":null,"due_at":null,
             "rrule":if recurring{"FREQ=DAILY;COUNT=3"}else{""},"rdate":null,"exdate":null,"recurrence_id":null,
             "status":if todo{"needs-action"}else{"confirmed"},"transp":"OPAQUE","is_meeting":false,"meeting_url":null,
@@ -152,6 +152,7 @@ impl Call<'_> {
             exception["title"] = json!("Changed occurrence");
             exception["etag"] = json!(ex_tag);
             exception["rrule"] = Value::Null;
+            exception["sequence"] = json!(1);
             event["updated_at"] = self.window.stamp(&new["updated_at"])?;
             event["exdate"] = json!([instant]);
             self.changed(state, delta, ex_id, "event_updated")?;

@@ -197,7 +197,7 @@ pub(super) fn apply(
                 detached.as_object_mut().unwrap().extend(json!({
                     "title":"Updated meeting","description":"","location":"","rrule":null,"status":"tentative",
                     "start_at":"2030-01-03T12:00:00+00:00","end_at":"2030-01-03T13:00:00+00:00",
-                    "recurrence_override":SLOT,"event_state":1,"exdate":null,
+                    "recurrence_override":SLOT,"event_state":1,"exdate":null,"timezone":"UTC",
                 }).as_object().unwrap().clone());
                 calendar["states"].as_array_mut().unwrap().push(detached);
                 let mut attendee = calendar["attendees"][0].clone();
@@ -318,6 +318,26 @@ async fn spf_covers_the_full_role_address_and_recurrence_belongs_to_the_recipien
         true,
     )
     .await;
+}
+
+#[tokio::test]
+async fn occurrence_request_requires_the_role_even_for_a_high_sequence() {
+    let scripts: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../oracle/security-imip-roles-requests.json"
+    ))
+    .unwrap();
+    let mut case = scripts
+        .into_iter()
+        .find(|c| c["name"] == "request-occurrence")
+        .unwrap();
+    case["steps"][3]["send"] = json!(case["steps"][3]["send"]
+        .as_str()
+        .unwrap()
+        .replace("SUMMARY:", "SEQUENCE:2147483646\r\nSUMMARY:"));
+    case["mail_auth"] = json!({});
+    case["dns"] = json!({});
+    // The message is still delivered. There is no calendar mutation or rate charge.
+    run(&case, ACCEPT, true).await;
 }
 
 #[tokio::test]

@@ -161,7 +161,7 @@ BEGIN
     IF v_known THEN
       FOR v_event IN
         WITH scoped AS MATERIALIZED (
-          SELECT e.calendar_id, e.uid, e.timezone, e.start_at, e.end_at, e.status, e.transp,
+          SELECT e.calendar_id, e.uid, nullif(e.timezone, '') AS timezone, e.start_at, e.end_at, e.status, e.transp,
                  nullif(btrim(e.rrule), '') AS rule, e.rdate, e.exdate,
                  e.recurrence_id, e.recurrence_override, e.parent_event_uid
             FROM public.calendars AS c

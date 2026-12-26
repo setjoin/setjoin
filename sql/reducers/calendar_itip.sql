@@ -321,7 +321,7 @@ DROP FUNCTION IF EXISTS calendar_process_itip_cancel(TEXT, BIGINT);
 DROP FUNCTION IF EXISTS calendar_process_itip_cancel(TEXT, BIGINT, TEXT);
 --
 -- p_organizer_email (iMIP/SMTP path only): the verified organizer of the cancelled
--- meeting (the Go caller authenticates the sender == organizer before calling). It
+-- meeting (SMTP verifies the organizer or authorized SENT-BY before calling). It
 -- BOUNDS the blast radius: only copies whose organizer_email matches are cancelled,
 -- so a cross-tenant UID collision (RFC-5545 UIDs are *meant* to be globally unique,
 -- but nothing enforces it across tenants) cannot let one org's CANCEL nuke an
@@ -329,17 +329,19 @@ DROP FUNCTION IF EXISTS calendar_process_itip_cancel(TEXT, BIGINT, TEXT);
 --
 -- p_signer_domain (iMIP/SMTP path only, round 4 tenant binding — Astra HOLD,
 -- D-MAILSERVER-INTERNAL-CALDAV-004): the DNS domain of the transport evidence that
--- authenticated the sender (the Go caller derives it from the verified DKIM
+-- authenticated the sender (the transport derives it from the verified DKIM
 -- alignment / S/MIME signer email / SPF'd envelope). organizer_email matching alone
 -- still sweeps EVERY tenant whose copies share the uid+organizer, so trust earned
 -- under one tenant's S/MIME anchor pool could cancel another tenant's copies. The
 -- sweep below therefore joins through the calendar owner mailbox and cancels only
 -- copies whose owner domain == p_signer_domain. Required on the iMIP path (BZ002).
+DROP FUNCTION IF EXISTS public.calendar_process_itip_cancel(text,bigint,text,text);
 CREATE OR REPLACE FUNCTION calendar_process_itip_cancel(
   p_uid             TEXT,
   p_mailbox_id      BIGINT DEFAULT NULL,
   p_organizer_email TEXT DEFAULT NULL,
-  p_signer_domain   TEXT DEFAULT NULL
+  p_signer_domain   TEXT DEFAULT NULL,
+  p_sequence        integer DEFAULT 0
 ) RETURNS JSONB AS $$
 DECLARE
   v_event_id     BIGINT;
@@ -384,7 +386,7 @@ BEGIN
   END IF;
 
   -- iMIP (SMTP) path: the organizer cancelled the meeting (organizer authority is
-  -- verified by the Go caller before this is invoked). EVERY local copy of this UID
+  -- verified by the transport and worker before this is invoked). EVERY local copy of this UID
   -- that shares the SAME organizer_email — the organizer's and each attendee's —
   -- belongs to the cancelled meeting. Cancel them ALL and push per mailbox. The old
   -- `LIMIT 1` without ORDER BY cancelled an arbitrary storage-order copy, leaving the
@@ -416,6 +418,9 @@ BEGIN
             HINT = jsonb_build_object('type', 'invalidArguments', 'uid', p_uid)::TEXT;
   END IF;
 
+  IF p_sequence IS NULL OR p_sequence NOT BETWEEN 0 AND 2147483646 THEN
+    RETURN jsonb_build_object('ignored', true, 'reason', 'invalid_sequence');
+  END IF;
   SELECT array_agg(DISTINCT c.mailbox_id ORDER BY c.mailbox_id),
          array_agg(DISTINCT c.id ORDER BY c.id),
          array_agg(ce.id ORDER BY ce.id)
@@ -439,7 +444,7 @@ BEGIN
 
   FOR v_rec IN
     UPDATE calendar_events ce SET
-      status = 'cancelled', jmap_state = ce.jmap_state + 1, updated_at = now(), etag = generate_etag()
+      status = 'cancelled', sequence = p_sequence, jmap_state = ce.jmap_state + 1, updated_at = now(), etag = generate_etag()
     FROM calendars c
     JOIN mailboxes mb ON mb.id = c.mailbox_id
     JOIN domains d ON d.id = mb.domain_id
@@ -449,6 +454,12 @@ BEGIN
       AND lower(ce.organizer_email) = lower(p_organizer_email)
       AND lower(d.name) = lower(p_signer_domain)
       AND ce.status <> 'cancelled'
+      AND ce.sequence <= p_sequence
+      AND NOT EXISTS (
+        SELECT 1 FROM public.calendar_events sibling
+         WHERE sibling.calendar_id = ce.calendar_id AND sibling.uid = ce.uid
+           AND sibling.status <> 'cancelled' AND sibling.sequence > p_sequence
+      )
     RETURNING ce.id AS event_id, c.mailbox_id AS mailbox_id
   LOOP
     v_count := v_count + 1;
@@ -458,12 +469,15 @@ BEGIN
   END LOOP;
 
   IF v_count = 0 THEN
-    RETURN jsonb_build_object('type', 'notFound', 'description', 'No matching event for UID');
+    RETURN jsonb_build_object('ignored', true, 'reason', 'stale_sequence');
   END IF;
 
   RETURN jsonb_build_object('eventId', v_event_id::TEXT, 'cancelled', TRUE, 'count', v_count);
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION public.calendar_process_itip_cancel(text,bigint,text,text,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.calendar_process_itip_cancel(text,bigint,text,text,integer) TO setjoin_app, setjoin_worker;
 
 -- jmap_calendar_event_send_update: re-issue an iTIP REQUEST for an existing meeting.
 -- Bumps SEQUENCE (so attendees' clients treat it as an update, not a duplicate), bumps

@@ -9,8 +9,11 @@ retains independent parse results and counts errors by component.
 TZID parsing searches the directory named by `ZONEINFO` first, then the system
 zoneinfo roots. Supply a TZif directory on hosts without system data. Missing
 zones fall back to UTC in the wire parser. The New York gap test expects
-02:30 to normalize to 01:30 and the fold test selects the first 01:30.
-A quoted SENT-BY address leaves the organizer address intact.
+02:30 to normalize to 03:30 EDT and the fold test selects the first 01:30
+EDT. Both use the pre-transition offset under RFC 5545 section 3.3.5.
+Empty TZIDs serialize as UTC. Parse quoted parameters before separating
+addresses, strip mailto case-insensitively and retain SENT-BY separately.
+iTIP rejects ambiguous organizer, recurrence and sequence fields.
 
 The crate has no database, authentication or calendar authority. Run
 `cargo test --locked -p setjoin-calendar-format` for byte and component cases.

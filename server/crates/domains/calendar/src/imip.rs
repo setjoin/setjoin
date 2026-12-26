@@ -426,17 +426,18 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
         _ => "Notification",
     };
 
-    let zone = if !p.all_day
-        && !p.timezone.is_empty()
-        && p.timezone != "UTC"
-        && valid_tzid(p.timezone)
-    {
-        jiff::tz::TimeZone::get(p.timezone).ok()
-    } else {
-        None
-    };
+    let zone =
+        if !p.all_day && !p.timezone.is_empty() && p.timezone != "UTC" && valid_tzid(p.timezone) {
+            jiff::tz::TimeZone::get(p.timezone).ok()
+        } else {
+            None
+        };
     let known_tz = zone.is_some();
-    if let Some(zone) = zone {
+    if !p.all_day {
+        let zone = zone.unwrap_or(jiff::tz::TimeZone::UTC);
+        if !known_tz {
+            p.timezone = "UTC";
+        }
         p.start.0 = p.start.1.to_zoned(zone.clone()).datetime();
         p.end.0 = p.end.1.to_zoned(zone).datetime();
     }
@@ -477,7 +478,7 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
     let ical = build_itip_calendar(&p, known_tz, now);
 
     let mut to_addrs = Vec::new();
-    if p.method == "COUNTER" && p.organizer_email != p.from_email {
+    if p.method == "COUNTER" && !p.organizer_email.eq_ignore_ascii_case(p.from_email) {
         let mut entry = strip_header_ctrl(p.organizer_name);
         entry.push_str(" <");
         entry.push_str(&strip_header_ctrl(p.organizer_email));
@@ -485,7 +486,12 @@ fn render_imip_mime(mut p: RenderParams<'_>) -> String {
         to_addrs.push(entry);
     }
     for att in p.attendees {
-        if att.email != p.from_email {
+        // Use the same recipients as the envelope. A writer may also be
+        // an attendee and must remain in To even when they are the sender.
+        if p.method != "COUNTER"
+            && !att.email.is_empty()
+            && !att.email.eq_ignore_ascii_case(p.organizer_email)
+        {
             let mut entry = strip_header_ctrl(&att.name);
             entry.push_str(" <");
             entry.push_str(&strip_header_ctrl(&att.email));
@@ -594,7 +600,9 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> 
         email: p.organizer_email.to_owned(),
         name: p.organizer_name.to_owned(),
         role: "organizer".to_owned(),
-        delegated_from: if p.method != "COUNTER" && p.from_email != p.organizer_email {
+        delegated_from: if p.method != "COUNTER"
+            && !p.from_email.eq_ignore_ascii_case(p.organizer_email)
+        {
             p.from_email.to_owned()
         } else {
             String::new()
@@ -1048,6 +1056,24 @@ mod tests {
     }
 
     #[test]
+    fn shared_writer_in_roster_and_unknown_zone_use_envelope_and_utc() {
+        for zone in ["", "UTC", "No/SuchZone"] {
+            let event = serde_json::json!({
+                "uid":"clock","start":"2026-03-09T09:00:00-04:00","end":"2026-03-09T10:00:00-04:00",
+                "timezone":zone,"organizerEmail":"Owner@example.test","sentBy":"writer@example.test",
+                "attendees":[{"email":"owner@example.test"},{"email":"WRITER@example.test","name":"Writer"}]
+            });
+            let mail = Imip::invite(&event.to_string()).unwrap();
+            assert_eq!(mail.recipients, ["WRITER@example.test"]);
+            assert!(mail.mime.contains("To: Writer <WRITER@example.test>\r\n"));
+            assert!(mail.mime.contains("at 1:00 PM UTC"));
+            assert!(mail.mime.contains("at 2:00 PM UTC"));
+            assert!(mail.mime.contains("DTSTART:20260309T130000Z"));
+            assert!(!mail.mime.contains("No/SuchZone"));
+        }
+    }
+
+    #[test]
     fn shared_invite_keeps_the_organizer_and_converts_both_instants() {
         let mut event = serde_json::json!({
             "uid":"occurrence","title":"Sync","timezone":"America/New_York",
@@ -1059,9 +1085,15 @@ mod tests {
             event["end"] = format!("2026-03-{day}T{end}:00:00Z").into();
             let mail = Imip::invite(&event.to_string()).unwrap();
             assert_eq!(mail.from, "writer@example.test");
-            assert!(mail.mime.contains("ORGANIZER;SENT-BY=\"mailto:writer@example.test\":mailto:owner@example.test"));
-            assert!(mail.mime.contains(&format!("DTSTART;TZID=America/New_York:202603{day}T090000")));
-            assert!(mail.mime.contains(&format!("DTEND;TZID=America/New_York:202603{day}T100000")));
+            assert!(mail.mime.contains(
+                "ORGANIZER;SENT-BY=\"mailto:writer@example.test\":mailto:owner@example.test"
+            ));
+            assert!(mail
+                .mime
+                .contains(&format!("DTSTART;TZID=America/New_York:202603{day}T090000")));
+            assert!(mail
+                .mime
+                .contains(&format!("DTEND;TZID=America/New_York:202603{day}T100000")));
             assert!(mail.mime.contains("at 9:00 AM (America/New_York)"));
         }
     }

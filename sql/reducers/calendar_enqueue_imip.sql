@@ -47,7 +47,12 @@ BEGIN
        AND EXISTS (SELECT 1 FROM public.resolve_identity(p_context->>'organizerEmail') ri
                     WHERE ri.primary_mailbox = m.id)
        AND ((v_method = 'REQUEST' AND e.sequence = v_sequence AND e.recurrence_override = v_recurrence)
-         OR (v_method = 'CANCEL' AND e.sequence >= v_sequence AND e.recurrence_override IS NULL
+         OR (v_method = 'CANCEL' AND e.recurrence_override IS NULL
+             AND v_sequence = (
+               SELECT max((log.details->>'sequence')::integer) FROM public.mailbox_audit_log log
+                WHERE log.mailbox_id = m.id AND log.action = 'calendar_occurrence_cancelled'
+                  AND log.details @> jsonb_build_object('calendarId', c.id, 'masterId', e.id,
+                                                        'originalEpoch', extract(epoch FROM v_recurrence)))
              AND v_recurrence = ANY(e.exdate) AND NOT EXISTS (
                SELECT 1 FROM public.calendar_events o WHERE o.calendar_id = c.id
                  AND o.uid = e.uid AND o.recurrence_override = v_recurrence)))
@@ -67,10 +72,13 @@ BEGIN
     lower(p_from), p_uid, v_calendar_id, v_event_id, v_method, v_sequence,
     extract(epoch FROM v_recurrence), p_context->'proposal'
   )::text, 'UTF8')), 'hex');
+  -- Bound the unindexed dedup_key probe by outbound_queue_mailbox_idx.
+  -- Queue attribution comes from the authenticated actor, including SENT-BY.
   PERFORM pg_advisory_xact_lock(hashtextextended(v_dedup_key, 0));
-  IF NOT EXISTS (SELECT 1 FROM public.outbound_queue WHERE dedup_key = v_dedup_key) THEN
-    INSERT INTO public.outbound_queue(message_id, from_addr, rcpt_addrs, raw_ref, status, dedup_key)
-    VALUES (p_uid, p_from, p_recipients, p_raw_ref, 'pending', v_dedup_key);
+  IF NOT EXISTS (SELECT 1 FROM public.outbound_queue
+                  WHERE mailbox_id = v_actor_mbox AND dedup_key = v_dedup_key) THEN
+    INSERT INTO public.outbound_queue(mailbox_id, message_id, from_addr, rcpt_addrs, raw_ref, status, dedup_key)
+    VALUES (v_actor_mbox, p_uid, p_from, p_recipients, p_raw_ref, 'pending', v_dedup_key);
     RETURN true;
   END IF;
   RETURN false;

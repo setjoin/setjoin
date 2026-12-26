@@ -955,6 +955,7 @@ pub async fn calendar_freebusy(
         for email_raw in &raw_emails[..take_emails] {
             let email = email_raw.trim().to_owned();
             if email.is_empty() {
+                truncated = true;
                 continue;
             }
             let r_rows = tx
@@ -1027,6 +1028,7 @@ pub async fn calendar_freebusy(
                 .copied()
                 .filter(|&id| id > 0)
                 .collect();
+            truncated |= cal_ids.len() != take_cals;
             if !cal_ids.is_empty() {
                 let fb_rows = tx
                     .run_calendar_read_contract(
@@ -1042,6 +1044,7 @@ pub async fn calendar_freebusy(
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_else(|| json!([]));
                 if let Some(arr) = fb_json.as_array() {
+                    truncated |= arr.len() != cal_ids.len();
                     for item in arr {
                         let Some(intervals) = known_intervals(item) else {
                             truncated = true;
@@ -1069,6 +1072,8 @@ pub async fn calendar_freebusy(
                             intervals,
                         });
                     }
+                } else {
+                    truncated = true;
                 }
             }
         }
@@ -1712,7 +1717,9 @@ mod tests {
     fn only_known_availability_can_have_an_empty_interval_list() {
         assert!(known_intervals(&json!({"state":"unknown","intervals":null})).is_none());
         assert!(known_intervals(&json!({"state":"unknown","intervals":[]})).is_none());
-        assert!(known_intervals(&json!({"state":"known","intervals":[]})).unwrap().is_empty());
+        assert!(known_intervals(&json!({"state":"known","intervals":[]}))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
