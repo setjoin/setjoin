@@ -2,6 +2,7 @@
 mod clamav;
 pub mod disclaimer_stamp;
 pub mod dmarc_align;
+pub mod exchange_inbound_pipeline;
 pub mod exchange_policy;
 pub(crate) mod imip;
 mod links;
