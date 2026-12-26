@@ -5,6 +5,7 @@ pub mod attachment_sandbox_gate;
 pub mod authority;
 pub mod connector_tls_pin_guard;
 pub mod disclaimer_idempotence;
+pub mod disclaimer_inject_guard;
 pub mod dlp_pattern_gate;
 pub mod encrypt_policy_gate;
 pub mod exchange_rule_migrator;
