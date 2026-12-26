@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+	FILE_POST_CUTOVER_DELTA_POSTURE,
 	planFileRecovery,
 	replayFileDelta,
 	startFilePostCutover,
@@ -21,6 +22,14 @@ function append(state: FilePostCutover, side: FileDelta['side'], change: FileCha
 }
 
 describe('H10 synthetic post-cutover replay', () => {
+	it('keeps Stage 0 disabled by default with live verification pending', () => {
+		expect(FILE_POST_CUTOVER_DELTA_POSTURE).toEqual({
+			enabledByDefault: false,
+			liveVerification: 'pending',
+		});
+		expect(Object.isFrozen(FILE_POST_CUTOVER_DELTA_POSTURE)).toBe(true);
+	});
+
 	it('requires a pause and approval of the current pair before proposing a reverse add', () => {
 		const empty = startFilePostCutover(scope, null);
 		const added = append(empty, 'target', add);
