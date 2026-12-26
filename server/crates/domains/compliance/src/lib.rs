@@ -7,6 +7,7 @@ pub mod content;
 pub mod export;
 pub mod kql;
 pub mod retention;
+pub mod retention_mrm;
 pub mod search;
 pub mod sql;
 
