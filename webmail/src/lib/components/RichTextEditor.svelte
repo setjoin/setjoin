@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { Editor } from '@tiptap/core';
+	import { composePlainText, type OrganizationTemplate } from '$lib/mail/organizationTemplates';
 	import StarterKit from '@tiptap/starter-kit';
 	import Placeholder from '@tiptap/extension-placeholder';
 	// TableKit (3.26 line) bundles Table + TableRow + TableHeader + TableCell. `resizable`
@@ -200,7 +201,7 @@
 			element: editorEl,
 			extensions: [
 				StarterKit.configure({
-					heading: false,
+					heading: import.meta.env.VITE_ORG_MAIL_TEMPLATES === 'true' ? { levels: [2, 3] } : false,
 					codeBlock: false,
 					link: {
 						openOnClick: false,
@@ -304,7 +305,7 @@
 				},
 			},
 			onUpdate: ({ editor: ed }) => {
-				onUpdate?.(ed.getHTML(), ed.getText());
+				onUpdate?.(ed.getHTML(), editorText(ed));
 			},
 			onFocus: () => onFocus?.(),
 			onBlur: () => onBlur?.(),
@@ -353,8 +354,24 @@
 		return editor?.getHTML() ?? '';
 	}
 
+	let templated = false;
+
+	export function insertOrganizationTemplate(template: OrganizationTemplate) {
+		if (!editor) return;
+		// Prepend whole blocks outside the reply quote regardless of selection.
+		// Replace only the initial empty paragraph.
+		const first = editor.state.doc.firstChild;
+		const to = first?.type.name === 'paragraph' && !first.content.size ? first.nodeSize : 0;
+		templated = true;
+		editor.commands.insertContentAt({ from: 0, to }, template.content);
+	}
+
+	function editorText(ed: Editor): string {
+		return templated ? composePlainText(ed.state.doc) : ed.getText();
+	}
+
 	export function getText(): string {
-		return editor?.getText() ?? '';
+		return editor ? editorText(editor) : '';
 	}
 
 	// The SINGLE deliberate post-mount body-write path (arch A3 — see the `content`
@@ -365,6 +382,7 @@
 	}
 
 	export function clearContent(): void {
+		templated = false;
 		editor?.commands.clearContent();
 	}
 
