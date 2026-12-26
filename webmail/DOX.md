@@ -1724,6 +1724,19 @@ the current join window and require existing attachment access on both sides.
 Live server enforcement, UI, second-device checks and an authorized isolated
 Teams comparison remain unverified.
 
+#### Team recovery after cutover (H11, #1196)
+
+[`teamPostCutoverDelta.ts`](src/lib/migration/teamPostCutoverDelta.ts) and its
+[synthetic cases](src/lib/migration/teamPostCutoverDelta.test.ts) model one
+paused channel in pure TypeScript. Stage 0 remains default OFF. Replay accepts
+contiguous log positions, ignores exact retries and blocks gaps or conflicts.
+Removal revokes all reads immediately. Silent backfill keeps the original
+author and limits readers to the source audience within their current membership
+interval. Deletion survives late arrivals. A writer recommendation requires an
+explicit choice and matching readback from a return or approved read-only copy.
+No writes resume here. Live server enforcement, UI, second-device recovery and
+an authorized isolated Teams comparison remain unverified.
+
 #### Cross-organization chat boundary (G18, #1189)
 
 [`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
