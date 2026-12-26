@@ -29,9 +29,9 @@ function setup() {
 	return createFileApi(grant, tokenKey, subscription);
 }
 
-function success<R extends { readonly ok: boolean }>(result: R): Extract<R, { readonly ok: true }> {
+function success<R extends { readonly ok: true } | { readonly ok: false; readonly reason: string }>(result: R): Extract<R, { readonly ok: true }> {
 	expect(Object.isFrozen(result)).toBe(true);
-	if (!result.ok) throw new Error((result as { readonly reason: string }).reason);
+	if (!result.ok) throw new Error(result.reason);
 	return result as Extract<R, { readonly ok: true }>;
 }
 
