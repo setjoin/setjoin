@@ -14,6 +14,7 @@ pub mod distribution_group;
 pub mod exchange;
 pub mod exchange_artifact;
 pub mod exchange_claim;
+pub mod exchange_mailbox_facade;
 pub mod import_export;
 pub mod lifecycle;
 pub mod mailbox_quota;
