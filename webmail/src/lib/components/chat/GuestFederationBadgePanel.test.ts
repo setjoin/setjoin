@@ -1,5 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import { describe, expect, it, vi } from 'vitest';
+import { setLocale } from '$lib/i18n';
 import GuestFederationBadgePanel from './GuestFederationBadgePanel.svelte';
 
 const guest = {
@@ -72,10 +74,23 @@ describe('GuestFederationBadgePanel', () => {
 		expect(screen.getAllByText('Guest')).toHaveLength(2);
 		expect(screen.queryByText('Federated')).toBeNull();
 		expect(screen.getByText(/History only since joining/)).toBeVisible();
-		expect(screen.getByText(/7 May 2026.*09:15:42 UTC/)).toHaveAttribute('datetime', guest.sinceJoinedAt);
+		expect(screen.getByText(/May 7, 2026.*09:15:42 UTC/)).toHaveAttribute('datetime', guest.sinceJoinedAt);
 		expect(screen.getByText('History start unavailable')).toBeVisible();
 		expect(screen.getByText('Downloads are disabled by policy.')).toBeVisible();
 		expect(screen.getByText('Exports are disabled by policy.')).toBeVisible();
+	});
+
+	it('reformats the join instant in UTC when the locale changes', async () => {
+		render(GuestFederationBadgePanel, room);
+		const joined = screen.getByText(/May 7, 2026.*09:15:42 UTC/);
+		try {
+			setLocale('de');
+			await tick();
+			expect(joined).toHaveTextContent(/07\.05\.2026.*09:15:42 UTC/);
+			expect(joined).toHaveAttribute('datetime', guest.sinceJoinedAt);
+		} finally {
+			setLocale('en');
+		}
 	});
 
 	it('updates policy restrictions without granting full history on a malformed timestamp', async () => {
@@ -128,6 +143,24 @@ describe('GuestFederationBadgePanel', () => {
 		expect(screen.getByRole('heading', { level: 2 })).toHaveFocus();
 		expect(screen.queryByText('Guest')).toBeNull();
 		expect(screen.getByText('Federated')).toBeVisible();
+	});
+
+	it('reports failure in the current room when the guest disappears during revocation', async () => {
+		let fail!: (error: Error) => void;
+		const request = new Promise<void>((_, reject) => { fail = reject; });
+		const onRevokeGuest = vi.fn(() => request);
+		const { rerender } = render(GuestFederationBadgePanel, { ...room, onRevokeGuest });
+		await fireEvent.click(revokeButton());
+		await fireEvent.click(confirmButton());
+		const emptyRoom = { ...room, guests: [], federatedDomains: [], onRevokeGuest };
+		await rerender(emptyRoom);
+		expect(screen.queryByRole('group')).toBeNull();
+		fail(new Error('private details'));
+		expect(await screen.findByRole('alert')).toHaveTextContent('Could not revoke access');
+		expect(screen.getByRole('status')).toHaveTextContent(/^$/);
+		expect(screen.queryByText(/private details/)).toBeNull();
+		await rerender({ ...emptyRoom, channelId: 13, channelName: 'Review' });
+		expect(screen.queryByRole('alert')).toBeNull();
 	});
 
 	it('allows a retry after failure without displaying private error details', async () => {
