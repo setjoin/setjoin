@@ -16,3 +16,4 @@ pub mod segment_crypto_meta;
 pub mod slide_overlay_plan;
 pub mod transcript_retention_plan;
 pub mod watermark_burn_policy;
+pub mod watermark_verify_plan;

@@ -8,7 +8,7 @@
 //! form of mx-host when present and recognizes the §6.6 result types.
 #![forbid(unsafe_code)]
 
-use serde::de::{Error, SeqAccess, Visitor};
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use setjoin_contracts::{
@@ -184,9 +184,16 @@ fn valid_https(uri: &str) -> bool {
         })
 }
 
+// Keep count violations separate from Serde's syntax and type errors.
+type Bounded<T> = Result<Vec<T>, ParseError>;
+
+fn empty<T>() -> Bounded<T> {
+    Ok(Vec::new())
+}
+
 // Stop sequence allocation at the field limit. The document byte budget
 // applies before even the shared duplicate-key and UTF-8 validation pass.
-fn bounded<'de, D, T, const MAX: usize>(decoder: D) -> Result<Vec<T>, D::Error>
+fn bounded<'de, D, T, const MAX: usize>(decoder: D) -> Result<Bounded<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -194,24 +201,26 @@ where
     struct Items<T, const MAX: usize>(PhantomData<T>);
 
     impl<'de, T: Deserialize<'de>, const MAX: usize> Visitor<'de> for Items<T, MAX> {
-        type Value = Vec<T>;
+        type Value = Bounded<T>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(f, "at most {MAX} items")
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut items = Vec::new();
             while items.len() < MAX {
                 let Some(item) = seq.next_element()? else {
-                    return Ok(items);
+                    return Ok(Ok(items));
                 };
                 items.push(item);
             }
-            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
-                return Err(A::Error::custom("array too long"));
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                // Finish the array without retaining any excess elements.
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                return Ok(Err(ParseError::TooLarge));
             }
-            Ok(items)
+            Ok(Ok(items))
         }
     }
 
@@ -233,7 +242,7 @@ struct Report<'a> {
     report_id: String,
     date_range: Object<DateRange>,
     #[serde(borrow, deserialize_with = "bounded::<_, _, MAX_POLICIES>")]
-    policies: Vec<&'a RawValue>,
+    policies: Bounded<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -248,8 +257,11 @@ struct DateRange {
 struct PolicyResult {
     policy: Object<Policy>,
     summary: Object<Counts>,
-    #[serde(default, deserialize_with = "bounded::<_, _, MAX_FAILURE_DETAILS>")]
-    failure_details: Vec<Object<Failure>>,
+    #[serde(
+        default = "empty",
+        deserialize_with = "bounded::<_, _, MAX_FAILURE_DETAILS>"
+    )]
+    failure_details: Bounded<Object<Failure>>,
 }
 
 #[derive(Deserialize)]
@@ -257,10 +269,16 @@ struct PolicyResult {
 struct Policy {
     policy_type: String,
     policy_domain: String,
-    #[serde(default, deserialize_with = "bounded::<_, _, MAX_POLICY_LINES>")]
-    policy_string: Vec<String>,
-    #[serde(default, deserialize_with = "bounded::<_, _, MAX_POLICY_LINES>")]
-    mx_host: Vec<String>,
+    #[serde(
+        default = "empty",
+        deserialize_with = "bounded::<_, _, MAX_POLICY_LINES>"
+    )]
+    policy_string: Bounded<String>,
+    #[serde(
+        default = "empty",
+        deserialize_with = "bounded::<_, _, MAX_POLICY_LINES>"
+    )]
+    mx_host: Bounded<String>,
 }
 
 #[derive(Deserialize)]
@@ -311,20 +329,21 @@ fn timestamp(value: &str) -> Result<jiff::Timestamp, ParseError> {
 }
 
 impl Policy {
-    fn valid(&self) -> bool {
+    fn validate(self) -> Result<(), ParseError> {
+        let lines = self.policy_string?;
+        let hosts = self.mx_host?;
         if !valid_domain(&self.policy_domain)
-            || !self.policy_string.iter().all(|line| valid_text(line))
-            || !self
-                .mx_host
+            || !lines.iter().all(|line| valid_text(line))
+            || !hosts
                 .iter()
                 .all(|mx| valid_domain(mx.strip_prefix("*.").unwrap_or(mx)))
         {
-            return false;
+            return Err(ParseError::InvalidReport);
         }
         match self.policy_type.as_str() {
-            "no-policy-found" => self.policy_string.is_empty() && self.mx_host.is_empty(),
-            "sts" | "tlsa" => !self.policy_string.is_empty(),
-            _ => false,
+            "no-policy-found" if lines.is_empty() && hosts.is_empty() => Ok(()),
+            "sts" | "tlsa" if !lines.is_empty() => Ok(()),
+            _ => Err(ParseError::InvalidReport),
         }
     }
 }
@@ -382,27 +401,27 @@ pub fn parse_report(input: &[u8]) -> Result<ReportSummary, ParseError> {
     let Object(report): Object<Report<'_>> =
         parse_json(input).map_err(|_| ParseError::InvalidReport)?;
     let Object(range) = report.date_range;
+    let policies = report.policies?;
     if !valid_text(&report.organization_name)
         || !valid_text(&report.report_id)
         || !valid_mailbox(&report.contact_info)
         || timestamp(&range.start_datetime)? >= timestamp(&range.end_datetime)?
-        || report.policies.is_empty()
+        || policies.is_empty()
     {
         return Err(ParseError::InvalidReport);
     }
 
     let mut summary = ReportSummary {
-        policy_count: report.policies.len(),
+        policy_count: policies.len(),
         ..ReportSummary::default()
     };
     // parse_json already validated every raw subtree. Borrowing their spans
     // keeps only one policy's decoded strings and failure buckets live.
-    for raw in report.policies {
+    for raw in policies {
         let Object(entry): Object<PolicyResult> =
             serde_json::from_str(raw.get()).map_err(|_| ParseError::InvalidReport)?;
-        if !entry.policy.0.valid() {
-            return Err(ParseError::InvalidReport);
-        }
+        let details = entry.failure_details?;
+        entry.policy.0.validate()?;
         let Object(counts) = entry.summary;
         let failed = counts.total_failure_session_count;
         add(
@@ -412,14 +431,14 @@ pub fn parse_report(input: &[u8]) -> Result<ReportSummary, ParseError> {
         add(&mut summary.failed_sessions, failed)?;
         summary.failure_detail_count = summary
             .failure_detail_count
-            .checked_add(entry.failure_details.len())
+            .checked_add(details.len())
             .filter(|&n| n <= MAX_FAILURE_DETAILS)
             .ok_or(ParseError::TooLarge)?;
 
         // RFC 8460 §4 allows different results to overlap. Buckets within
         // one result type still have to fit the policy's failed sessions.
         let mut by_type = BTreeMap::new();
-        for Object(detail) in &entry.failure_details {
+        for Object(detail) in &details {
             if !detail.valid() {
                 return Err(ParseError::InvalidReport);
             }
@@ -699,22 +718,25 @@ mod tests {
         let mut entry = policy(0, 0);
         entry["policy"]["policy-type"] = json!("sts");
         entry["policy"]["policy-string"] = json!(vec!["mode: testing"; MAX_POLICY_LINES]);
-        entry["policy"]["mx-host"] = json!(["*.example.org"]);
+        entry["policy"]["mx-host"] = json!(vec!["*.example.org"; MAX_POLICY_LINES]);
         let mut input = report(vec![entry]);
         input["organization-name"] = json!("x".repeat(MAX_TEXT_BYTES));
         assert!(parse(&input).is_ok());
+        for field in ["policy-string", "mx-host"] {
+            for count in [MAX_POLICY_LINES + 1, MAX_POLICY_LINES + 2] {
+                let mut bad = input.clone();
+                bad["policies"][0]["policy"][field] = json!(vec!["mx.example.org"; count]);
+                assert_eq!(parse(&bad), Err(ParseError::TooLarge), "{field} {count}");
+            }
+        }
         for (pointer, value) in [
             ("/organization-name", json!("x".repeat(MAX_TEXT_BYTES + 1))),
             ("/policies/0/policy/mx-host", json!("*.example.org")),
             ("/policies/0/policy/mx-host", json!(["a.*.example.org"])),
-            (
-                "/policies/0/policy/policy-string",
-                json!(vec!["x"; MAX_POLICY_LINES + 1]),
-            ),
         ] {
             let mut bad = input.clone();
             *bad.pointer_mut(pointer).unwrap() = value;
-            assert!(parse(&bad).is_err(), "{pointer}");
+            assert_eq!(parse(&bad), Err(ParseError::InvalidReport), "{pointer}");
         }
     }
 
@@ -765,7 +787,7 @@ mod tests {
         let mut policies = vec![policy(1, 0); MAX_POLICIES];
         assert!(parse(&report(policies.clone())).is_ok());
         policies.push(policy(1, 0));
-        assert!(parse(&report(policies)).is_err());
+        assert_eq!(parse(&report(policies)), Err(ParseError::TooLarge));
 
         let mut full = policy(0, MAX_FAILURE_DETAILS as u64);
         full["failure-details"] = Value::Array(vec![detail(1); MAX_FAILURE_DETAILS]);
@@ -780,6 +802,6 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(detail(1));
-        assert!(parse(&report(vec![full])).is_err());
+        assert_eq!(parse(&report(vec![full])), Err(ParseError::TooLarge));
     }
 }

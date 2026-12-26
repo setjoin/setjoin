@@ -23,6 +23,7 @@ pub mod password_policy_eval;
 pub mod proxy_address_resolver;
 pub mod schema_attr_validator;
 mod tls;
+pub mod vlv_cursor_cap;
 pub mod vlv_sort_plan;
 mod wire;
 use futures_util::{SinkExt, StreamExt};

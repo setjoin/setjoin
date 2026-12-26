@@ -202,7 +202,8 @@ fn filename_kind(name: &str) -> Result<Kind, Reason> {
         return Err(Reason::BidiControl);
     }
     if name.contains([
-        '/', '\\', ':', '\u{2028}', '\u{2029}', '\u{200b}', '\u{feff}',
+        '/', '\\', ':', '\u{00ad}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2028}', '\u{2029}',
+        '\u{2060}', '\u{feff}',
     ]) || name.contains(char::is_control)
     {
         return Err(Reason::InvalidFilename);
@@ -469,6 +470,10 @@ mod tests {
             "../a.txt",
             "a\\b.txt",
             "a.e\u{200b}xe.txt",
+            "a.e\u{200c}xe.txt",
+            "a.e\u{200d}xe.txt",
+            "a.e\u{2060}xe.txt",
+            "a.e\u{00ad}xe.txt",
             &"a".repeat(256),
         ] {
             assert_eq!(

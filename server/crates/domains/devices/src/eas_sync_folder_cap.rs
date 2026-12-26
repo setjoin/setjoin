@@ -72,7 +72,7 @@ pub enum Denial {
 }
 
 impl Limits {
-    fn check(self, command: Command<'_>) -> Result<(), Denial> {
+    fn validate(self) -> Result<(), Denial> {
         if !(1..=hierarchy::MAX_FOLDERS).contains(&self.max_folders)
             || !(1..=hierarchy::MAX_DEPTH).contains(&self.max_depth)
             || !(1..=MAX_WINDOW_SIZE).contains(&self.max_window_size)
@@ -81,6 +81,10 @@ impl Limits {
         {
             return Err(Denial::InvalidPolicy);
         }
+        Ok(())
+    }
+
+    fn check(self, command: Command<'_>) -> Result<(), Denial> {
         match command {
             Command::FolderSync(folders) => self.check_hierarchy(folders),
             Command::Sync { window_size } => {
@@ -192,6 +196,7 @@ impl SyncBudget {
         if access.state != State::Allowed {
             return Err(Denial::AccessDenied);
         }
+        access.limits.validate()?;
         // Charge malformed commands too, before walking any folder tree.
         self.charge(now)?;
         access.limits.check(command)
@@ -366,6 +371,8 @@ mod tests {
                 budget.admit(Access { limits, ..a }, SYNC, 0),
                 Err(Denial::InvalidPolicy)
             );
+            // A server policy error must leave the full device budget intact.
+            burst(&mut budget, a, 0);
         }
     }
 
