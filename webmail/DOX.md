@@ -1052,6 +1052,22 @@ inactive is a recommendation. Original compatibility remains unverified.
 The pure model opens no files, loads no add-ins and executes or migrates
 nothing. Live inventory, approval and UI wiring and host validation remain pending.
 
+### Windows COM/VSTO boundary (#1051)
+
+[`comVstoBoundary.ts`](src/lib/extensions/comVstoBoundary.ts) compares synthetic
+metadata with an independent review and an isolated Windows Office profile.
+Only an exact approved sample with trusted signature evidence, scoped permissions,
+matching Office build, process bitness, dependencies, user registration and a
+restore point can be a trial candidate. Browser and Electron always refuse
+native loading and execution. Ribbon commands and task panes are possible web
+replacements. They provide no evidence of original compatibility.
+
+The [pure tests](src/lib/extensions/comVstoBoundary.test.ts) cover refusal and
+exit decisions. Exit records describe required cleanup without performing it.
+Rollout remains off. Live inventory, signature and approval checks, UI wiring,
+isolated Office comparison and verified restoration remain pending. Production
+Office stays untouched.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
