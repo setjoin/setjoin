@@ -74,7 +74,14 @@ browser_policy() {
     file="$1"
     shift
     if ! awk -v kind="$kind" -v name="$name" -v group="$group" '
-      BEGIN { pr = kind == "pr" }
+      function exact_ver(s) {
+        if (length(s) >= 2 &&
+            ((substr(s, 1, 1) == sq && substr(s, length(s), 1) == sq) ||
+             (substr(s, 1, 1) == "\"" && substr(s, length(s), 1) == "\"")))
+          s = substr(s, 2, length(s) - 2)
+        return s ~ /^[0-9]+\.[0-9]+\.[0-9]+$/
+      }
+      BEGIN { pr = kind == "pr"; sq = sprintf("%c", 39) }
       /^[[:space:]]*(#|$)/ { next }
       { sub(/[[:space:]]+#.*$/, "") }
       /^[^[:space:]]/ { section = $0; job = 0 }
@@ -92,11 +99,37 @@ browser_policy() {
       perms && /^    [^[:space:]]/ { perms = 0 }
       perms { if ($0 == "      contents: read") readonly = 1; else bad = 1 }
       /^      - (if|continue-on-error):/ { bad = 1 }
-      /^      - / { step++; always = 0; checkout = 0; run = 0 }
+      /^      - / { step++; always = 0; checkout = 0; node = 0; rust = 0; run = 0 }
+      /^      (- |  )uses:/ {
+        ref = $0
+        sub(/^      (- |  )uses:[[:space:]]*/, "", ref)
+        sub(/[[:space:]]+$/, "", ref)
+        if (ref !~ /^[^@[:space:]]+@[0-9a-f]+$/) bad = 1
+        else {
+          sub(/^.*@/, "", ref)
+          if (length(ref) != 40) bad = 1
+        }
+      }
       /^        if:/ { if (pr || $0 != "        if: always()") bad = 1; always = 1 }
       /^        uses: actions\/checkout@/ { checkout = 1 }
       checkout && /^          ref:/ { bad = 1 }
       checkout && /^          persist-credentials: false$/ { head = 1 }
+      /^      (- |  )uses: actions\/setup-node@/ { node = step; node_steps++ }
+      node == step && /^          node-version:/ {
+        val = $0
+        sub(/^          node-version:[[:space:]]*/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        if (!exact_ver(val)) bad = 1
+        node_pinned++
+      }
+      /^      (- |  )uses: dtolnay\/rust-toolchain@/ { rust = step; rust_steps++ }
+      rust == step && /^          toolchain:/ {
+        val = $0
+        sub(/^          toolchain:[[:space:]]*/, "", val)
+        sub(/[[:space:]]+$/, "", val)
+        if (!exact_ver(val)) bad = 1
+        rust_pinned++
+      }
       /^        working-directory: webmail$/ { web = step }
       /^        run: npm run test:e2e:tools$/ && web == step { tools = 1 }
       /^        run: \|$/ { run = 1 }
@@ -107,13 +140,13 @@ browser_policy() {
       /^          retention-days: 14$/ && upload == step { retained = 1 }
       /^        run: docker rm -f setjoin-e2e-pg17 / && always { cleanup = step }
       END {
-        if (bad || !hosted || !head) exit 1
+        if (bad || !hosted || !head || !node_steps || node_pinned != node_steps || rust_pinned != rust_steps) exit 1
         if (pr) exit !(events == "  pull_request:|" && readonly && tools && !named)
         exit !(events == "  merge_group:|    types: [checks_requested]|  schedule:|    - cron: \0470 4 * * *\047|  workflow_dispatch:|" &&
-          isolated && keep && named && matrix && summary > matrix && upload > summary && required && retained && cleanup > upload)
+          isolated && keep && named && rust_steps && matrix && summary > matrix && upload > summary && required && retained && cleanup > upload)
       }
     ' "$file"; then
-      echo "test-gate-wiring: invalid browser-complete $kind event, job or evidence steps in $file" >&2
+      echo "test-gate-wiring: invalid browser-complete $kind event, job, pins or evidence steps in $file" >&2
       return 1
     fi
   done
@@ -307,8 +340,15 @@ if [[ "${1:-}" == "--self-test" ]]; then
   browser_mutant "$BROWSER_WORKFLOW" 's/--gate/--require-verdict/'
   browser_mutant "$BROWSER_WORKFLOW" 's/if-no-files-found: error/if-no-files-found: warn/'
   browser_mutant "$BROWSER_WORKFLOW" '/if: always()/d'
+  browser_mutant "$BROWSER_WORKFLOW" 's|uses: actions/cache@[0-9a-f]\{40\}|uses: actions/cache@v4|'
+  browser_mutant "$BROWSER_WORKFLOW" 's|uses: dtolnay/rust-toolchain@[0-9a-f]\{40\}|uses: dtolnay/rust-toolchain@stable|'
+  browser_mutant "$BROWSER_WORKFLOW" "s/toolchain: '[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*'/toolchain: 'stable'/"
+  browser_mutant "$BROWSER_WORKFLOW" '/^          toolchain:/d'
   for source in "$PR_WORKFLOW" "$BROWSER_WORKFLOW"; do
     browser_mutant "$source" 's/persist-credentials: false/persist-credentials: true/'
+    browser_mutant "$source" 's|uses: actions/checkout@[0-9a-f]\{40\}|uses: actions/checkout@v7|'
+    browser_mutant "$source" 's|uses: actions/setup-node@[0-9a-f]\{40\}|uses: actions/setup-node@v7|'
+    browser_mutant "$source" "s/node-version: '[0-9][0-9]*\\.[0-9][0-9]*\\.[0-9][0-9]*'/node-version: '26'/"
     browser_mutant "$source" '/^  browser-complete:$/a\
     if: false'
     browser_mutant "$source" '/^  browser-complete:$/a\

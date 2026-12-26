@@ -25,8 +25,8 @@ calls for both `aggregate` and `browser-complete` from GitHub Actions on `main`.
 
 | Event | Source of `browser-complete` | Evidence |
 |---|---|---|
-| `pull_request` | [PR pre-check](workflows/pr-precheck.yml) | Node 26 runs the browser evidence tests with synthetic inputs. |
-| `merge_group` | [Browser Complete E2E](workflows/browser-complete.yml) | All [six phases](../webmail/e2e/COVERAGE.md#canonical-phases) run on the queue SHA. |
+| `pull_request` | [PR pre-check](workflows/pr-precheck.yml) | Node 26.13.1 runs the browser evidence tests with synthetic inputs. |
+| `merge_group` | [Browser Complete E2E](workflows/browser-complete.yml) | All [six phases](../webmail/e2e/COVERAGE.md#canonical-phases) run on the queue SHA (Node 26.13.1, Rust 1.101.0). |
 
 Both paths run without file filters. An older PR missing the new check needs
 a synchronize or reopen event. Verify both contexts and their GitHub Actions
