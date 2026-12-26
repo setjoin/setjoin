@@ -15,6 +15,7 @@ pub mod mailboxes;
 pub mod migration;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
+pub mod sent_copy_policy;
 pub mod sql;
 pub mod ziparchive;
 pub use sql::SQL_CONTRACTS;
