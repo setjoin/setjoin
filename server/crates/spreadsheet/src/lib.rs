@@ -98,6 +98,7 @@
 
 mod address;
 mod calc_mode;
+pub mod chart_series_plan;
 pub mod charts;
 pub mod collab;
 pub mod compat_365;
@@ -122,6 +123,7 @@ pub mod monthly_report;
 pub mod monthly_report_recovery;
 mod names;
 pub mod pivot;
+pub mod pivot_aggregator;
 pub mod power_query;
 pub mod print_pdf;
 mod recalc;

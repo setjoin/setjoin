@@ -10,12 +10,14 @@ mod idle;
 pub mod idle_notify;
 mod messages;
 mod oauth;
+pub mod qresync_plan;
 pub mod quota_move;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
 mod session;
 pub mod shared_namespace;
+pub mod sort_thread;
 mod tls;
 mod tracker {
     pub use setjoin_threat::tracker::*;

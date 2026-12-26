@@ -89,10 +89,10 @@ fn quoted_mailbox(mailbox: &str) -> Result<String, ResponseError> {
     quoted(mailbox).ok_or(ResponseError::InvalidMailbox)
 }
 
-/// Withhold the entire MYRIGHTS response when no rights remain.
+/// RFC 4314 §4, Table 1 requires at least one of l, r, i, k, x or a for MYRIGHTS.
 pub fn myrights_response(mailbox: &str, requester: Grant<'_>) -> Result<String, ResponseError> {
     let rights = requester.rights();
-    if rights.is_empty() {
+    if !rights.contains(['l', 'r', 'i', 'k', 'x', 'a']) {
         return Err(ResponseError::AccessDenied);
     }
     let mailbox = quoted_mailbox(mailbox)?;
@@ -117,11 +117,11 @@ pub fn getacl_response(
         if !seen.insert(identifier) {
             return Err(ResponseError::DuplicateIdentifier);
         }
+        let identifier = quoted(identifier).ok_or(ResponseError::InvalidIdentifier)?;
         let rights = grant.rights();
         if rights.is_empty() {
             continue;
         }
-        let identifier = quoted(identifier).ok_or(ResponseError::InvalidIdentifier)?;
         response.push(' ');
         response.push_str(&identifier);
         response.push(' ');
@@ -221,6 +221,30 @@ mod tests {
     }
 
     #[test]
+    fn myrights_requires_a_table_one_right_and_returns_all_granted_rights() {
+        for permission in [Post, SetSeen, WriteFlags, SetDeleted, Expunge] {
+            assert_eq!(
+                myrights_response("INBOX", Grant::Active(&[permission])),
+                Err(AccessDenied)
+            );
+        }
+        for permission in [
+            Lookup,
+            Read,
+            Insert,
+            CreateMailbox,
+            DeleteMailbox,
+            Administer,
+        ] {
+            assert!(myrights_response("INBOX", Grant::Active(&[permission])).is_ok());
+        }
+        assert_eq!(
+            myrights_response("INBOX", Grant::Active(&[Insert, Post, WriteFlags])).as_deref(),
+            Ok("* MYRIGHTS \"INBOX\" wip\r\n")
+        );
+    }
+
+    #[test]
     fn getacl_requires_the_requesters_own_admin_right() {
         let entries = [("owner", ADMIN)];
         assert_eq!(
@@ -252,11 +276,13 @@ mod tests {
     #[test]
     fn invalid_or_conflicting_entries_fail_the_whole_acl() {
         for id in ["", "a\r", "a\n", "a\0", "a\r\n* OK"] {
-            let entries = [("first", READER), (id, ADMIN)];
-            assert_eq!(
-                getacl_response("INBOX", ADMIN, &entries),
-                Err(InvalidIdentifier)
-            );
+            for grant in [ADMIN, Grant::Revoked, Grant::Active(&[])] {
+                let entries = [("first", READER), (id, grant)];
+                assert_eq!(
+                    getacl_response("INBOX", ADMIN, &entries),
+                    Err(InvalidIdentifier)
+                );
+            }
         }
         for grants in [[READER, Grant::Revoked], [Grant::Revoked, READER]] {
             let entries = grants.map(|grant| ("same", grant));

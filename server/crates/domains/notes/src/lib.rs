@@ -14,11 +14,13 @@ pub mod canonical;
 pub mod canvas;
 pub mod capture;
 pub mod ink;
+pub mod ink_stroke_model;
 pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_merge;
 #[cfg(test)]
 mod proptest_test;
+pub mod quick_capture_parser;
 pub mod recovery;
 pub mod search_tokenizer;
 pub mod sharing;

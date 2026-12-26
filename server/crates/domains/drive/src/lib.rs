@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 pub mod core;
 pub mod git_blob_gc_plan;
+pub mod git_merge_trees;
 pub mod git_pack_index;
+pub mod git_smart_http;
 pub mod git_version_graph;
 pub mod lfs_pointer;
 pub mod part_b;

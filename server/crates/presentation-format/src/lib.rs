@@ -85,6 +85,7 @@
 #![forbid(unsafe_code)]
 
 pub mod animation;
+pub mod animation_timeline;
 mod archive;
 pub mod compat_365;
 mod complex_transition;
@@ -109,6 +110,7 @@ pub mod slide_sorter_ops;
 mod slideshow;
 mod spatial;
 mod spatial_render;
+pub mod theme_color_resolve;
 mod transition;
 mod transition_mask;
 mod transition_patterns;

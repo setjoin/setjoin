@@ -42,6 +42,7 @@ export function createOfflineStatusEvents(now = () => performance.now()) {
 	const lastToast = new Map<string, number>();
 
 	function subscribe(send: OfflineStatusSender): () => void {
+		if (typeof send !== "function") throw new TypeError("Invalid offline status sender");
 		if (senders.size >= MAX_OFFLINE_STATUS_LISTENERS) {
 			throw new RangeError("Offline status listener limit reached");
 		}

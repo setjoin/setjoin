@@ -15,6 +15,7 @@ function fixture(allowMeteredOutbox = false) {
 	const purgeAccount = vi
 		.fn<OfflineSyncDependencies["purgeAccount"]>()
 		.mockResolvedValue(undefined);
+	const onPurgeError = vi.fn<NonNullable<OfflineSyncDependencies["onPurgeError"]>>();
 	const networkCost = vi
 		.fn<NonNullable<OfflineSyncDependencies["networkCost"]>>()
 		.mockResolvedValue("unmetered");
@@ -22,10 +23,11 @@ function fixture(allowMeteredOutbox = false) {
 		readMail,
 		flushOutbox,
 		purgeAccount,
+		onPurgeError,
 		networkCost,
 		allowMeteredOutbox,
 	});
-	return { sync, readMail, flushOutbox, purgeAccount, networkCost };
+	return { sync, readMail, flushOutbox, purgeAccount, onPurgeError, networkCost };
 }
 
 describe("Electron offline sync", () => {
@@ -35,6 +37,68 @@ describe("Electron offline sync", () => {
 	afterEach(() => {
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+	});
+
+	it("rejects invalid account IDs and reserves null for logout", async () => {
+		const { sync, purgeAccount } = fixture();
+		await sync.switchAccount("a");
+		for (const input of [undefined, 1, { trim: () => "a" }, "", " ", " a", "a\t", "a\0b"]) {
+			expect(() => sync.switchAccount(input as string)).toThrow(TypeError);
+			expect(() => sync.purgeAccount(input as string)).toThrow(TypeError);
+		}
+		expect(() => sync.purgeAccount(null as unknown as string)).toThrow(TypeError);
+		expect(purgeAccount).not.toHaveBeenCalled();
+		await sync.switchAccount(null);
+		expect(purgeAccount.mock.calls).toEqual([["a"]]);
+	});
+
+	it("aborts immediately and drains the adapter on every dispose without purging", async () => {
+		const { sync, flushOutbox, readMail, purgeAccount, networkCost } = fixture();
+		const send = gate();
+		flushOutbox.mockImplementationOnce(async () => {
+			await send.promise;
+			return "retry";
+		});
+		await sync.switchAccount("a");
+		await sync.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		const [, ctx] = flushOutbox.mock.calls[0];
+		const stopped = vi.fn();
+		const first = sync.dispose().then(stopped);
+		const second = sync.dispose().then(stopped);
+		expect(ctx.signal.aborted).toBe(true);
+		expect(ctx.fence.isCommitAllowed()).toBe(false);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(stopped).not.toHaveBeenCalled();
+		send.release();
+		await Promise.all([first, second]);
+		await sync.switchAccount("b");
+		await sync.updateNetwork(true);
+		await sync.sync();
+		expect(networkCost).toHaveBeenCalledOnce();
+		expect(flushOutbox).toHaveBeenCalledOnce();
+		expect(readMail).not.toHaveBeenCalled();
+		expect(purgeAccount).not.toHaveBeenCalled();
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("drains an existing purge on disposal without starting the incoming account", async () => {
+		const { sync, flushOutbox, purgeAccount } = fixture();
+		const purge = gate();
+		purgeAccount.mockReturnValueOnce(purge.promise);
+		await sync.switchAccount("a");
+		const switching = sync.switchAccount("b");
+		await sync.updateNetwork(true);
+		expect(purgeAccount.mock.calls).toEqual([["a"]]);
+		const stopped = vi.fn();
+		const shutdown = sync.dispose().then(stopped);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(stopped).not.toHaveBeenCalled();
+		purge.release();
+		await Promise.all([switching, shutdown]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(flushOutbox).not.toHaveBeenCalled();
+		expect(purgeAccount).toHaveBeenCalledOnce();
 	});
 
 	it("requires positive unmetered evidence by default and ignores duplicate link events", async () => {
@@ -266,10 +330,11 @@ describe("Electron offline sync", () => {
 	});
 
 	it("keeps admission closed on purge failure and permits a sanitized retry offline", async () => {
-		const { sync, purgeAccount, readMail, flushOutbox } = fixture();
+		const { sync, purgeAccount, readMail, flushOutbox, onPurgeError } = fixture();
 		purgeAccount.mockRejectedValueOnce(new Error("private diagnostic"));
 		await sync.switchAccount("a");
 		await expect(sync.switchAccount("b")).rejects.toThrow(/^Offline account purge failed$/);
+		expect(onPurgeError).not.toHaveBeenCalled();
 		await sync.updateNetwork(true);
 		await sync.sync();
 		expect(flushOutbox).not.toHaveBeenCalled();
@@ -279,6 +344,26 @@ describe("Electron offline sync", () => {
 		await sync.switchAccount("b");
 		await sync.purgeAccount("a");
 		await sync.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(readMail.mock.calls.map(([id]) => id)).toEqual(["b"]);
+	});
+
+	it("reports a failed background purge and blocks sync until a successful retry", async () => {
+		const { sync, purgeAccount, readMail, flushOutbox, onPurgeError } = fixture();
+		flushOutbox.mockResolvedValueOnce("revoked");
+		purgeAccount.mockRejectedValueOnce(new Error("private diagnostic"));
+		await sync.switchAccount("a");
+		await sync.updateNetwork(true);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(onPurgeError.mock.calls).toEqual([["a"]]);
+		await sync.updateNetwork(false);
+		await sync.updateNetwork(true);
+		await sync.sync();
+		expect(flushOutbox).toHaveBeenCalledOnce();
+		expect(readMail).not.toHaveBeenCalled();
+		await sync.purgeAccount("a");
+		expect(purgeAccount.mock.calls).toEqual([["a"], ["a"]]);
+		await sync.switchAccount("b");
 		await vi.advanceTimersByTimeAsync(0);
 		expect(readMail.mock.calls.map(([id]) => id)).toEqual(["b"]);
 	});

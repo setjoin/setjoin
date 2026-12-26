@@ -23,6 +23,7 @@ pub trait Network: Send + Sync {
     fn mx<'a>(&'a self, domain: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>>;
     fn connect<'a>(&'a self, host: &'a str) -> BoxFuture<'a, Result<TcpStream, String>>;
 }
+pub mod arc_chain_validator;
 pub mod connector_policy;
 pub mod dane;
 pub mod exchange_pipeline;

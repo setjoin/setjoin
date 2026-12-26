@@ -271,10 +271,14 @@ fn number(value: &str, min: i16, max: i16) -> Result<i16, ExpansionError> {
 }
 
 fn numbers(list: Option<&str>, min: i16, max: i16) -> Result<Vec<i16>, ExpansionError> {
-    list.into_iter()
+    let mut values = list
+        .into_iter()
         .flat_map(|s| s.split(','))
         .map(|s| number(s, min, max))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    values.sort_unstable();
+    values.dedup();
+    Ok(values)
 }
 
 impl Rule {
@@ -333,6 +337,8 @@ impl Rule {
                 };
                 days.push((weekday(name)?, ordinal));
             }
+            days.sort_unstable_by_key(|&(day, ordinal)| (day.to_monday_zero_offset(), ordinal));
+            days.dedup();
         }
         if !parts.is_empty() {
             return Err(UnsupportedRule);
@@ -762,6 +768,28 @@ mod tests {
             starts(&s, "2026-03-01T00:00Z", "2027-04-01T00:00Z"),
             [ts("2026-03-08T09:00Z"), ts("2027-03-14T09:00Z")]
         );
+    }
+
+    #[test]
+    fn by_lists_are_sorted_and_unique_after_parsing() {
+        let rule = Rule::parse(
+            "FREQ=YEARLY;BYMONTH=12,3,03;BYMONTHDAY=31,-1,1,-1;\
+             BYDAY=SU,1MO,MO,-1MO,+1MO,SU;BYSETPOS=2,-1,1,2",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rule.months, [3, 12]);
+        assert_eq!(rule.month_days, [-1, 1, 31]);
+        assert_eq!(
+            rule.days,
+            [
+                (Weekday::Monday, None),
+                (Weekday::Monday, Some(-1)),
+                (Weekday::Monday, Some(1)),
+                (Weekday::Sunday, None),
+            ]
+        );
+        assert_eq!(rule.positions, [-1, 1, 2]);
     }
 
     #[test]

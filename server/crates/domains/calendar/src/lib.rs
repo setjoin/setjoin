@@ -8,7 +8,9 @@
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
 pub mod booking_mail;
+pub mod booking_slots;
 pub mod carddav;
+pub mod contact_dedup;
 pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
@@ -21,6 +23,7 @@ pub mod reminder_planner;
 pub mod resource_booking_itip;
 pub mod room_policy;
 pub mod sql;
+pub mod task_dependency_dag;
 pub mod vcard_merge;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;

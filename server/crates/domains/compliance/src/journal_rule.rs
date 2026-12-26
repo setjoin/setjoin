@@ -67,16 +67,17 @@ impl JournalRule {
 }
 
 /// Return one copy per exact message ID and destination across the entire batch.
+/// Skip messages with empty IDs and rules with non-positive destination IDs.
 /// Callers must enforce uniqueness of this key across retries when queuing copies.
 #[must_use]
 pub fn evaluate<'a>(rules: &[JournalRule], messages: &[Message<'a>]) -> BTreeSet<JournalCopy<'a>> {
     let mut copies = BTreeSet::new();
     for message in messages {
-        if message.already_journaled {
+        if message.already_journaled || message.message_id.is_empty() {
             continue;
         }
         for rule in rules {
-            if rule.enabled && rule.matches(message) {
+            if rule.enabled && rule.journal_mailbox_id > 0 && rule.matches(message) {
                 copies.insert(JournalCopy {
                     message_id: message.message_id,
                     journal_mailbox_id: rule.journal_mailbox_id,
@@ -226,6 +227,23 @@ mod tests {
         assert_eq!(
             evaluate(&rules, &[report, MESSAGE]),
             evaluate(&rules, &[MESSAGE])
+        );
+    }
+
+    #[test]
+    fn invalid_copy_keys_do_not_suppress_valid_copies_in_the_same_batch() {
+        let unidentified = Message {
+            message_id: "",
+            ..MESSAGE
+        };
+        let rules = [
+            rule(Global, -1, None),
+            rule(Global, 0, None),
+            rule(Global, 1, None),
+        ];
+        assert_eq!(
+            evaluate(&rules, &[unidentified, MESSAGE]),
+            BTreeSet::from([copy("m1", 1)])
         );
     }
 

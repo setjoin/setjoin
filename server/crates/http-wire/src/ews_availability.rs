@@ -218,13 +218,13 @@ fn operation_tokens(body: &[u8]) -> Result<Vec<Token<'_>>, AvailabilityError> {
                 let quote = value.next().ok_or(InvalidRequest)?;
                 let (uri, tail) = value.as_str().split_once(quote).ok_or(InvalidRequest)?;
                 rest = tail.trim_start();
-                match key.trim_end() {
-                    "xmlns" => bindings.push(("", uri)),
-                    key if key.starts_with("xmlns:") => {
-                        bindings.push((key.trim_start_matches("xmlns:"), uri))
-                    }
-                    _ if in_body => return Err(InvalidRequest),
-                    _ => {}
+                let key = key.trim_end();
+                if key == "xmlns" {
+                    bindings.push(("", uri));
+                } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                    bindings.push((prefix, uri));
+                } else if in_body {
+                    return Err(InvalidRequest);
                 }
             }
             let (prefix, local) = name.split_once(':').unwrap_or(("", name));
@@ -620,6 +620,8 @@ impl CalendarEvent {
 
 /// Encode one authorized result per requested mailbox, preserving order.
 /// Events must intersect the requested window. Only merged views take slots.
+/// For events longer than 42 days, pass only the intersection with the
+/// request window. The encoder enforces [`MAX_WINDOW_DAYS`] on each event.
 pub fn encode_response(
     request: &AvailabilityRequest,
     results: &[FreeBusyView],
@@ -796,6 +798,7 @@ mod tests {
         let xml = request(MAILBOX);
         for bad in [
             xml.replace("GetUserAvailabilityRequest", "GetItem"),
+            xml.replace("xmlns:t=", "xmlns:xmlns:t="),
             xml.replace("<t:Email>", "<t:Email xmlns:t='urn:other'>"),
             xml.replace("t:MailboxData", "m:MailboxData"),
             xml.replace(
@@ -933,6 +936,21 @@ mod tests {
             ),
             Ok(Operation::GetUserAvailability)
         );
+    }
+
+    #[test]
+    fn long_events_must_be_clipped_to_the_request_window() {
+        let req = parse(&request(MAILBOX)).unwrap();
+        let mut view = result();
+        let event = view.events.first_mut().unwrap();
+        event.window.start = "2024-01-01T00:00:00Z".into();
+        event.window.end = "2024-04-01T00:00:00Z".into();
+        assert_eq!(
+            encode_response(&req, std::slice::from_ref(&view)),
+            Err(InvalidWindow)
+        );
+        view.events.first_mut().unwrap().window = req.window.clone();
+        assert!(encode_response(&req, &[view]).is_ok());
     }
 
     #[test]

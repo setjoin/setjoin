@@ -22,12 +22,14 @@ pub mod cutover_orchestrator;
 pub mod delta_checkpoint;
 pub mod ews;
 pub mod ews_batch_plan;
+pub mod ews_throttle_budget;
 mod ews_xml;
 mod folder_i18n;
 pub mod imap;
 pub mod m365;
 mod microsoft;
 pub mod parity_diff_report;
+pub mod pst_export_plan;
 
 pub use imap::{ImapConfig, ImapConnector};
 
