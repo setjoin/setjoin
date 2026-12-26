@@ -50,6 +50,7 @@ pub mod drive_native;
 pub mod eas_air_filter_adapter;
 pub mod eas_command_adapter;
 pub mod eas_handler;
+pub mod ews_delegate_ops_adapter;
 pub mod ews_handler;
 pub mod ews_oof_adapter;
 pub mod ews_streaming_notify_adapter;
