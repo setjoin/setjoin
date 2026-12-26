@@ -100,7 +100,7 @@ describe('channel history for an internal member (#1175)', () => {
 		expect(read(31, [{ ...first, channelId: 8 }])).toEqual([]);
 		expect(read(31, ledger, [
 			message(30, { channelId: 8 }), message(31, { parentMessageId: 130 }),
-			message(30.5), message(NaN),
+			message(30.5, { messageId: 201 }), message(NaN, { messageId: 202 }),
 		])).toEqual([message(31)]);
 		expect(read(31, ledger, [message(9), message(30, { messageId: 109 })])).toEqual([]);
 	});
