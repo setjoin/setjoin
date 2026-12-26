@@ -17,7 +17,7 @@ function validTime(ms: number): boolean {
 type GrantKey = Readonly<{ domainId: number; ownerId: number; grantId: string }>;
 
 function validKey(key: GrantKey): boolean {
-	return Number.isSafeInteger(key.domainId) && key.domainId > 0
+	return Number.isSafeInteger(key?.domainId) && key.domainId > 0
 		&& Number.isSafeInteger(key.ownerId) && key.ownerId > 0 && validId(key.grantId);
 }
 
@@ -200,7 +200,11 @@ export function decideRuleProposal(current: ProposalState, access: RuleAccess, r
 	decision: 'approve' | 'reject';
 	withinRuleCaps: boolean;
 }>): ProposalState | null {
-	if (current.status !== 'pending' || review.interactiveHuman !== true
+	if (current.status !== 'pending' || current.tool !== 'rules_propose'
+		|| !validId(current.actionId) || !validKey(current.key)
+		|| !validTime(current.createdAt) || !validTime(current.expiresAt)
+		|| current.expiresAt <= current.createdAt || current.expiresAt - current.createdAt > PENDING_TTL
+		|| review.interactiveHuman !== true
 		|| review.actionId !== current.actionId || !sameGrant(current.key, access.key)
 		|| !validTime(access.now) || access.now < current.createdAt || access.now >= current.expiresAt) return null;
 	if (review.decision === 'reject') return Object.freeze({ status: 'rejected', actionId: current.actionId });
@@ -271,9 +275,13 @@ function reviewable(grant: GrantSnapshot, now: number): boolean {
 function attributed(event: GrantEvent, grant: GrantSnapshot, now: number): boolean {
 	if (!sameGrant(event.key, grant.key) || !isAgentScope(event.scope)
 		|| !validTime(event.at) || event.at < grant.createdAt || event.at > now) return false;
-	if (event.source === 'pending') return validId(event.id) && event.scope.endsWith(':act');
-	return event.source === 'audit' && Number.isSafeInteger(event.id) && event.id > 0
-		&& (event.outcome !== 'confirmation_required' || event.scope.endsWith(':act'));
+	if (event.source === 'pending') {
+		return validId(event.id) && event.scope.endsWith(':act')
+			&& (event.outcome === 'human_rejection' || event.outcome === 'other');
+	}
+	if (event.source !== 'audit' || !Number.isSafeInteger(event.id) || event.id <= 0) return false;
+	return event.outcome === 'success' || event.outcome === 'scope_denied_BZ330' || event.outcome === 'other'
+		|| (event.outcome === 'confirmation_required' && event.scope.endsWith(':act'));
 }
 
 /** For authorized Connected Agents and Admin Agent Access views only. */
@@ -296,9 +304,12 @@ export function adviseAgentGrant(grant: GrantSnapshot, history: GrantHistory, no
 		}
 		seen.set(id, event);
 		if (at < start) continue;
-		if (outcome === 'success' || outcome === 'confirmation_required') used.add(scope);
-		if (outcome === 'scope_denied_BZ330') denials.set(scope, (denials.get(scope) ?? 0) + 1);
-		if (outcome === 'human_rejection') rejections.set(scope, (rejections.get(scope) ?? 0) + 1);
+		if (event.source === 'audit') {
+			if (outcome === 'success' || outcome === 'confirmation_required') used.add(scope);
+			if (outcome === 'scope_denied_BZ330') denials.set(scope, (denials.get(scope) ?? 0) + 1);
+		} else if (outcome === 'human_rejection') {
+			rejections.set(scope, (rejections.get(scope) ?? 0) + 1);
+		}
 	}
 
 	// A repeated signal merits review even for a removed scope. It never adds rights.

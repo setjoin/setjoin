@@ -135,6 +135,33 @@ describe('Stage-0 rule tools', () => {
 		}
 	});
 
+	it('rejects malformed pending timestamps and lifetimes over 15 minutes', () => {
+		const { pending } = stage();
+		for (const patch of [
+			{ createdAt: NaN }, { expiresAt: NaN },
+			{ createdAt: -Infinity }, { expiresAt: Infinity },
+			{ createdAt: now - 0.5, expiresAt: now + 1 }, { expiresAt: now + 0.5 },
+			{ expiresAt: now }, { expiresAt: now - 1 }, { expiresAt: now + 15 * 60_000 + 1 }
+		]) {
+			expect(decideRuleProposal({ ...pending, ...patch }, access, approve)).toBeNull();
+		}
+		expect(decideRuleProposal({ ...pending, expiresAt: now + 1 }, access, approve)?.status).toBe('approved');
+	});
+
+	it('validates pending identity and tool even when the review and access match', () => {
+		const { pending } = stage();
+		for (const patch of [
+			{ actionId: 'invalid' }, { key: { ...key, ownerId: 0 } }, { key: { ...key, grantId: 'invalid' } },
+			{ key: null }, { tool: 'rules_preview' }
+		]) {
+			const current = { ...pending, ...patch } as typeof pending;
+			for (const decision of ['approve', 'reject'] as const) {
+				const review = { ...approve, decision, actionId: current.actionId };
+				expect(decideRuleProposal(current, { ...access, key: current.key }, review)).toBeNull();
+			}
+		}
+	});
+
 	it('makes both decisions terminal without activating a rule', () => {
 		for (const decision of ['approve', 'reject'] as const) {
 			const { pending } = stage();
@@ -213,6 +240,19 @@ describe('AgentGrant review', () => {
 		] satisfies Partial<GrantHistory>[]) {
 			expect(adviseAgentGrant(grant, { ...history, ...patch }, now)).toBeNull();
 		}
+	});
+
+	it('suppresses advice for mismatched or unknown runtime outcomes from either source', () => {
+		for (const event of [
+			{ ...staged, outcome: 'human_rejection' }, { ...staged, outcome: 'unknown' },
+			{ ...rejected, outcome: 'success' }, { ...rejected, outcome: 'confirmation_required' },
+			{ ...rejected, outcome: 'scope_denied_BZ330' }, { ...rejected, outcome: 'unknown' }
+		]) {
+			expect(adviseAgentGrant(grant, { ...history, events: [read, event as GrantEvent] }, now)).toBeNull();
+		}
+		const events: GrantEvent[] = [read, { ...staged, outcome: 'other' }, { ...rejected, outcome: 'other' }];
+		expect(adviseAgentGrant(grant, { ...history, events }, now))
+			.toEqual(adviseAgentGrant(grant, { ...history, events: [read] }, now));
 	});
 
 	it('checks absolute and idle expiry, scope age, uniqueness and active ownership', () => {
