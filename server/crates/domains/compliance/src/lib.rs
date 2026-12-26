@@ -1,5 +1,6 @@
 //! Compliance (F04), foundation dependencies only. See DOX.md.
 #![forbid(unsafe_code)]
+pub mod archive_retention_export_guard;
 pub mod archive_stub_resolver;
 pub mod audit;
 pub mod audit_export_hmac_guard;
@@ -38,6 +39,7 @@ pub mod mailbox_audit_query;
 pub mod mrm_retention_tags;
 pub mod redaction_log_verifier;
 pub mod retention;
+pub mod retention_hold_override_guard;
 pub mod retention_label_cascade;
 pub mod retention_lock_plan;
 pub mod retention_mrm;

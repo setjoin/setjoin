@@ -116,14 +116,15 @@ pub fn build_transcript_export<'a>(
     {
         return Err(ExportError::LimitExceeded);
     }
+    // The planner checks viewer access and retention before we disclose review status.
+    let segments = transcript.segments;
+    let plan = redact(transcript, current.retention, now_secs, current.authority)?;
     if current.audience == Audience::External
-        && (!current.redaction_complete
-            || transcript.segments.iter().any(|s| s.pii_bytes.is_none()))
+        && (!current.redaction_complete || segments.iter().any(|s| s.pii_bytes.is_none()))
     {
         return Err(ExportError::IncompleteRedaction);
     }
 
-    let plan = redact(transcript, current.retention, now_secs, current.authority)?;
     encode(plan.segments(), request.format, current.max_bytes)
 }
 
@@ -546,6 +547,29 @@ mod tests {
                 Err(ExportError::InvalidTranscript)
             );
         }
+    }
+
+    #[test]
+    fn external_denial_precedes_incomplete_review() {
+        let denied = [Participant {
+            may_view: false,
+            ..participant(1)
+        }];
+        let mut incomplete = grant(&denied, &[]);
+        incomplete.redaction_complete = false;
+        assert_eq!(export(Json, incomplete), Err(ExportError::Denied));
+
+        let roster = [participant(1)];
+        let unreviewed = [TranscriptSegment {
+            pii_bytes: None,
+            ..cue(1, 0, "private")
+        }];
+        let mut expired = grant(&roster, &unreviewed);
+        expired.retention.transcript = Retention::Days(1);
+        assert_eq!(
+            build_transcript_export(request(Srt), 86_410, |_| Some(expired)),
+            Err(ExportError::Denied)
+        );
     }
 
     #[test]

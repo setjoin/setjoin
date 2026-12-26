@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 pub mod arc_sealing_policy;
+pub mod auth_mechanism_policy_guard;
 pub mod auth_rate_guard;
 pub mod bdat_chunk_limit_guard;
 pub mod bdat_chunking_guard;
@@ -17,6 +18,7 @@ pub mod dsn_rate_guard;
 pub mod dsn_receipt_policy_guard;
 pub mod ehlo_verb_allowlist_guard;
 mod envelope;
+pub mod envelope_sender_size_guard;
 pub mod exchange_transport_policy;
 mod framing;
 pub mod inbound;
