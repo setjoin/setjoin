@@ -6,8 +6,10 @@ use setjoin_spreadsheet::Workbook;
 use sha2::{Digest as _, Sha256};
 use std::time::{Duration, UNIX_EPOCH};
 
+#[allow(clippy::duplicate_mod)]
 #[path = "../../tests/support/deck.rs"]
 mod slides;
+#[allow(clippy::duplicate_mod)]
 #[path = "../../tests/support/mod.rs"]
 mod word;
 
