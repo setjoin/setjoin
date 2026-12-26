@@ -86,6 +86,7 @@ CREATE OR REPLACE FUNCTION public.exchange_assessment_decision_set(
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, public AS $$
 DECLARE
+  v_now timestamptz := pg_catalog.statement_timestamp();
   v_run public.exchange_assessment_runs%ROWTYPE;
   v_row public.exchange_assessment_decisions%ROWTYPE;
   v_mappings CONSTANT text[] := ARRAY['none','alternative','transformed','native'];
@@ -106,7 +107,7 @@ BEGIN
          (p_reason IS NULL OR pg_catalog.octet_length(pg_catalog.btrim(p_reason)) NOT BETWEEN 1 AND 2048))
      OR ((p_decision='waived')<>(p_waiver_expires_at IS NOT NULL))
      OR (p_decision='waived' AND (NOT pg_catalog.isfinite(p_waiver_expires_at)
-                                  OR p_waiver_expires_at <= pg_catalog.now()))
+                                  OR p_waiver_expires_at <= v_now))
      OR NOT EXISTS (
        SELECT 1 FROM public.exchange_registry_snapshots s
        CROSS JOIN LATERAL pg_catalog.jsonb_array_elements(s.projection->'capabilities') c
@@ -118,14 +119,14 @@ BEGIN
      ) THEN
     RAISE EXCEPTION 'Invalid Exchange assessment decision' USING ERRCODE='BZ316', HINT='{"type":"invalidArguments"}';
   END IF;
-  INSERT INTO public.exchange_assessment_decisions(run_id,capability_id,outcome_mapping,decision,reason,waiver_expires_at,actor_id)
-  VALUES(v_run.id,p_capability_id,p_outcome_mapping,p_decision,pg_catalog.btrim(p_reason),p_waiver_expires_at,p_actor_id)
+  INSERT INTO public.exchange_assessment_decisions(run_id,capability_id,outcome_mapping,decision,reason,waiver_expires_at,actor_id,decided_at)
+  VALUES(v_run.id,p_capability_id,p_outcome_mapping,p_decision,pg_catalog.btrim(p_reason),p_waiver_expires_at,p_actor_id,v_now)
   ON CONFLICT(run_id,capability_id) DO UPDATE SET outcome_mapping=excluded.outcome_mapping,decision=excluded.decision,
-    reason=excluded.reason,waiver_expires_at=excluded.waiver_expires_at,actor_id=excluded.actor_id,decided_at=pg_catalog.statement_timestamp()
+    reason=excluded.reason,waiver_expires_at=excluded.waiver_expires_at,actor_id=excluded.actor_id,decided_at=v_now
   RETURNING * INTO v_row;
-  UPDATE public.exchange_assessment_runs SET generation=generation+1,updated_at=pg_catalog.statement_timestamp()
+  UPDATE public.exchange_assessment_runs SET generation=generation+1,updated_at=v_now
     WHERE id=v_run.id AND project_id=v_run.project_id;
-  UPDATE public.exchange_assessment_claim_snapshots SET invalidated_at=pg_catalog.statement_timestamp(),invalidation_reason='decision_changed'
+  UPDATE public.exchange_assessment_claim_snapshots SET invalidated_at=v_now,invalidation_reason='decision_changed'
     WHERE run_id=v_run.id AND invalidated_at IS NULL;
   PERFORM public.audit_write(p_actor_id,'exchange.assessment.decision.set','exchange_assessment_run',v_run.id,NULL,pg_catalog.to_jsonb(v_row),NULL,p_reason,'core');
   PERFORM public.app_notify('exchange_assessment',pg_catalog.jsonb_build_object('event','decision.set','runId',v_run.id,'capabilityId',p_capability_id)::text);
@@ -134,13 +135,29 @@ BEGIN
     ELSE '{}'::jsonb END;
 END;
 $$;
-SELECT public.apply_worker_ownership('public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz)'::regprocedure);
+
+REVOKE ALL ON FUNCTION public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz) FROM PUBLIC;
+DO $ownership$
+DECLARE
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$ownership$;
+GRANT EXECUTE ON FUNCTION public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz) TO setjoin_app, setjoin_worker;
 
 CREATE OR REPLACE FUNCTION public.exchange_assessment_claim_resolve(
   p_actor_id bigint, p_run_id bigint, p_expected_generation bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = pg_catalog, public AS $$
 DECLARE
+  v_now timestamptz := pg_catalog.statement_timestamp();
   v_run public.exchange_assessment_runs%ROWTYPE;
   v_row public.exchange_assessment_claim_snapshots%ROWTYPE;
   v_registry jsonb;
@@ -163,10 +180,10 @@ BEGIN
     SELECT 1 FROM pg_catalog.jsonb_array_elements(v_registry->'supportCells') cell
     WHERE cell->>'id'=v_run.support_cell_id AND cell->>'digest'=v_run.support_cell_digest);
   IF v_support_stale THEN
-    UPDATE public.exchange_assessment_evidence SET invalidated_at=pg_catalog.statement_timestamp(),
+    UPDATE public.exchange_assessment_evidence SET invalidated_at=v_now,
       invalidation_reason=COALESCE(invalidation_reason,'registry_or_support_cell_drift')
       WHERE run_id=v_run.id AND invalidated_at IS NULL;
-    UPDATE public.exchange_assessment_claim_snapshots SET invalidated_at=pg_catalog.statement_timestamp(),
+    UPDATE public.exchange_assessment_claim_snapshots SET invalidated_at=v_now,
       invalidation_reason=COALESCE(invalidation_reason,'registry_or_support_cell_drift')
       WHERE run_id=v_run.id AND invalidated_at IS NULL;
   END IF;
@@ -185,11 +202,12 @@ BEGIN
       'evidenceTier',COALESCE(e.tier,'unassessed'),
       'claimState',CASE
         WHEN v_support_stale THEN 'stale'
-        WHEN COALESCE(d.decision,'pending') NOT IN ('accepted','waived') THEN 'unassessed'
+        WHEN d.id IS NULL THEN 'unassessed'
         WHEN policy.mapping_allowed IS NOT TRUE THEN 'stale'
         WHEN d.decision<>'waived' AND d.waiver_expires_at IS NOT NULL THEN 'stale'
         WHEN d.decision='waived' AND (d.waiver_expires_at IS NULL OR NOT pg_catalog.isfinite(d.waiver_expires_at)
-                                     OR d.waiver_expires_at <= pg_catalog.now()) THEN 'stale'
+                                     OR d.waiver_expires_at <= v_now) THEN 'stale'
+        WHEN d.decision NOT IN ('accepted','waived') THEN 'unassessed'
         WHEN e.id IS NULL THEN CASE WHEN stale.has_stale THEN 'stale' ELSE 'unassessed' END
         WHEN c->>'claimMaximum' IN ('excluded','unsupported','unassessed') THEN c->>'claimMaximum'
         WHEN c->>'claimMaximum' IS NULL OR c->>'claimMaximum' NOT IN ('experimental','provisional','supported') THEN 'unassessed'
@@ -211,7 +229,7 @@ BEGIN
   LEFT JOIN LATERAL (SELECT ev.* FROM public.exchange_assessment_evidence ev
     WHERE ev.run_id=v_run.id AND ev.capability_id=c->>'id'
       AND ev.support_cell_digest=v_run.support_cell_digest AND ev.invalidated_at IS NULL
-      AND ev.expires_at>pg_catalog.statement_timestamp()
+      AND ev.expires_at>v_now
     ORDER BY ev.tier DESC,ev.captured_at DESC,ev.id DESC LIMIT 1) e ON true
   LEFT JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM public.exchange_assessment_evidence ev
     WHERE ev.run_id=v_run.id AND ev.capability_id=c->>'id') has_stale) stale ON true;
@@ -219,26 +237,194 @@ BEGIN
   v_digest:=pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(v_projection::text,'UTF8')),'hex');
   -- A waiver can expire without a generation bump. Retire the prior publishable digest.
   UPDATE public.exchange_assessment_claim_snapshots
-    SET invalidated_at=pg_catalog.statement_timestamp(),invalidation_reason='claim_changed'
+    SET invalidated_at=v_now,invalidation_reason='claim_changed'
     WHERE run_id=v_run.id AND run_generation=v_run.generation
       AND projection_digest<>v_digest AND invalidated_at IS NULL;
-  INSERT INTO public.exchange_assessment_claim_snapshots(run_id,run_generation,registry_digest,support_cell_digest,projection,projection_digest,resolved_by)
-  VALUES(v_run.id,v_run.generation,v_run.registry_digest,v_run.support_cell_digest,v_projection,v_digest,p_actor_id)
+  INSERT INTO public.exchange_assessment_claim_snapshots(run_id,run_generation,registry_digest,support_cell_digest,projection,projection_digest,resolved_by,resolved_at)
+  VALUES(v_run.id,v_run.generation,v_run.registry_digest,v_run.support_cell_digest,v_projection,v_digest,p_actor_id,v_now)
   ON CONFLICT(run_id,run_generation,projection_digest) DO UPDATE SET projection=excluded.projection RETURNING * INTO v_row;
   PERFORM public.audit_write(p_actor_id,'exchange.assessment.claim.resolve','exchange_assessment_run',v_run.id,NULL,pg_catalog.jsonb_build_object('projectionDigest',v_digest),NULL,NULL,'core');
   RETURN pg_catalog.to_jsonb(v_row);
 END;
 $$;
-SELECT public.apply_worker_ownership('public.exchange_assessment_claim_resolve(bigint,bigint,bigint)'::regprocedure);
 
-REVOKE ALL ON FUNCTION public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz) FROM PUBLIC;
 REVOKE ALL ON FUNCTION public.exchange_assessment_claim_resolve(bigint,bigint,bigint) FROM PUBLIC;
+DO $ownership$
+DECLARE
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.exchange_assessment_claim_resolve(bigint,bigint,bigint) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$ownership$;
+GRANT EXECUTE ON FUNCTION public.exchange_assessment_claim_resolve(bigint,bigint,bigint) TO setjoin_app, setjoin_worker;
+
+CREATE OR REPLACE FUNCTION public.exchange_assessment_publish(
+  p_actor_id bigint, p_run_id bigint, p_projection_digest text, p_receipt_artifact_id bigint
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_now timestamptz := pg_catalog.statement_timestamp();
+  v_run public.exchange_assessment_runs%ROWTYPE;
+  v_snapshot public.exchange_assessment_claim_snapshots%ROWTYPE;
+  v_row public.exchange_assessment_publications%ROWTYPE;
+BEGIN
+  SELECT r.* INTO v_run FROM public.exchange_assessment_runs r JOIN public.exchange_assessment_projects p ON p.id=r.project_id
+  WHERE r.id=p_run_id AND public.exchange_assessment_domain_authorized(p_actor_id,p.domain_id,'exchange.assessment.publish') FOR UPDATE OF r;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Exchange assessment run not found' USING ERRCODE='BZ317'; END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.exchange_assessment_decisions d
+    WHERE d.run_id=p_run_id AND (
+      (d.decision='waived' AND (d.waiver_expires_at IS NULL OR NOT pg_catalog.isfinite(d.waiver_expires_at)
+                                OR d.waiver_expires_at <= v_now))
+      OR (d.decision<>'waived' AND d.waiver_expires_at IS NOT NULL)
+    )
+  ) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+
+  SELECT * INTO v_snapshot FROM public.exchange_assessment_claim_snapshots WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND invalidated_at IS NULL;
+  IF NOT FOUND OR v_snapshot.run_generation<>v_run.generation OR v_run.state<>'ready'
+     OR v_snapshot.projection->>'supportCellStale'='true'
+     OR EXISTS(SELECT 1 FROM jsonb_array_elements(v_snapshot.projection->'rows') r WHERE r->>'claimState' IN ('unassessed','stale')) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+  IF EXISTS(SELECT 1 FROM public.exchange_assessment_decisions d WHERE d.run_id=p_run_id AND d.actor_id=p_actor_id AND d.decision='waived') THEN
+    RAISE EXCEPTION 'Waiver decider cannot publish the dependent claim' USING ERRCODE='BZ320',HINT='{"type":"separation_of_duties"}';
+  END IF;
+  IF NOT EXISTS(SELECT 1 FROM public.exchange_assessment_artifacts a WHERE a.id=p_receipt_artifact_id AND a.run_id=p_run_id AND a.kind='receipt') THEN
+    RAISE EXCEPTION 'Publication receipt artifact not found' USING ERRCODE='BZ317';
+  END IF;
+  INSERT INTO public.exchange_assessment_publications(run_id,projection_digest,receipt_artifact_id,published_by,published_at)
+  VALUES(p_run_id,p_projection_digest,p_receipt_artifact_id,p_actor_id,v_now)
+  ON CONFLICT(run_id,projection_digest) DO UPDATE SET revoked_at=NULL RETURNING * INTO v_row;
+  PERFORM public.audit_write(p_actor_id,'exchange.assessment.publish','exchange_assessment_run',p_run_id,NULL,to_jsonb(v_row),NULL,NULL,'core');
+  PERFORM public.app_notify('exchange_assessment',jsonb_build_object('event','publication.created','runId',p_run_id)::text);
+  RETURN to_jsonb(v_row);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.exchange_assessment_publish(bigint,bigint,text,bigint) FROM PUBLIC;
+DO $ownership$
+DECLARE
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.exchange_assessment_publish(bigint,bigint,text,bigint) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$ownership$;
+GRANT EXECUTE ON FUNCTION public.exchange_assessment_publish(bigint,bigint,text,bigint) TO setjoin_app, setjoin_worker;
+
+CREATE OR REPLACE FUNCTION public.exchange_assessment_publish_signed(
+  p_actor_id bigint, p_run_id bigint, p_projection_digest text,
+  p_receipt_sha256 text, p_object_key text, p_crypto_profile text, p_key_id text,
+  p_ciphertext_size bigint, p_nonce bytea, p_wrapped_dek bytea, p_aad_sha256 text,
+  p_receipt jsonb, p_signature_algorithm text, p_signing_key_id text, p_signature bytea
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = pg_catalog, public AS $$
+DECLARE
+  v_now timestamptz := pg_catalog.statement_timestamp();
+  v_run public.exchange_assessment_runs%ROWTYPE;
+  v_snapshot public.exchange_assessment_claim_snapshots%ROWTYPE;
+  v_artifact public.exchange_assessment_artifacts%ROWTYPE;
+  v_publication public.exchange_assessment_publications%ROWTYPE;
+BEGIN
+  SELECT r.* INTO v_run FROM public.exchange_assessment_runs r
+  JOIN public.exchange_assessment_projects p ON p.id=r.project_id
+  WHERE r.id=p_run_id AND public.exchange_assessment_domain_authorized(p_actor_id,p.domain_id,'exchange.assessment.publish')
+  FOR UPDATE OF r;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Exchange assessment run not found' USING ERRCODE='BZ317'; END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.exchange_assessment_decisions d
+    WHERE d.run_id=p_run_id AND (
+      (d.decision='waived' AND (d.waiver_expires_at IS NULL OR NOT pg_catalog.isfinite(d.waiver_expires_at)
+                                OR d.waiver_expires_at <= v_now))
+      OR (d.decision<>'waived' AND d.waiver_expires_at IS NOT NULL)
+    )
+  ) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+
+  SELECT * INTO v_publication FROM public.exchange_assessment_publications
+  WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND revoked_at IS NULL;
+  IF FOUND THEN RETURN to_jsonb(v_publication)||'{"replayed":true}'::jsonb; END IF;
+
+  SELECT * INTO v_snapshot FROM public.exchange_assessment_claim_snapshots
+  WHERE run_id=p_run_id AND projection_digest=p_projection_digest AND invalidated_at IS NULL;
+  IF NOT FOUND OR v_snapshot.run_generation<>v_run.generation OR v_run.state<>'ready'
+     OR v_snapshot.projection->>'supportCellStale'='true'
+     OR EXISTS(SELECT 1 FROM jsonb_array_elements(v_snapshot.projection->'rows') row
+       WHERE row->>'claimState' IN ('unassessed','stale')) THEN
+    RAISE EXCEPTION 'Exchange assessment publication evidence is incomplete' USING ERRCODE='BZ320',HINT='{"type":"evidenceIncomplete"}';
+  END IF;
+  IF EXISTS(SELECT 1 FROM public.exchange_assessment_decisions d
+    WHERE d.run_id=p_run_id AND d.actor_id=p_actor_id AND d.decision='waived') THEN
+    RAISE EXCEPTION 'Waiver decider cannot publish the dependent claim' USING ERRCODE='BZ320',HINT='{"type":"separation_of_duties"}';
+  END IF;
+  IF p_projection_digest !~ '^[0-9a-f]{64}$' OR p_receipt_sha256 !~ '^[0-9a-f]{64}$'
+     OR p_aad_sha256 !~ '^[0-9a-f]{64}$' OR octet_length(p_object_key) NOT BETWEEN 1 AND 1024
+     OR p_crypto_profile NOT IN ('standard','smx','hybrid') OR octet_length(p_key_id) NOT BETWEEN 1 AND 128
+     OR p_ciphertext_size NOT BETWEEN 1 AND 1073741952 OR octet_length(p_nonce) NOT BETWEEN 12 AND 32
+     OR octet_length(p_wrapped_dek) NOT BETWEEN 32 AND 4096
+     OR jsonb_typeof(p_receipt)<>'object' OR p_receipt#>>'{claims,kind}'<>'publication'
+     OR p_receipt#>>'{claims,subjectSha256}'<>p_projection_digest
+     OR p_signature_algorithm<>'ed25519' OR octet_length(p_signing_key_id) NOT BETWEEN 1 AND 128
+     OR octet_length(p_signature)<>64 THEN
+    RAISE EXCEPTION 'Invalid signed Exchange publication receipt' USING ERRCODE='BZ316';
+  END IF;
+
+  INSERT INTO public.exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id,
+    disposition,ciphertext_size,nonce,wrapped_dek,aad_sha256,created_at)
+  VALUES(p_run_id,'receipt',p_object_key,p_receipt_sha256,p_crypto_profile,p_key_id,'active',
+    p_ciphertext_size,p_nonce,p_wrapped_dek,p_aad_sha256,v_now) RETURNING * INTO v_artifact;
+  INSERT INTO public.exchange_assessment_receipts(run_id,kind,subject_digest,receipt,
+    signature_algorithm,signing_key_id,signature,created_by,created_at)
+  VALUES(p_run_id,'publication',p_projection_digest,p_receipt,p_signature_algorithm,
+    p_signing_key_id,p_signature,p_actor_id,v_now);
+  INSERT INTO public.exchange_assessment_publications(run_id,projection_digest,receipt_artifact_id,published_by,published_at)
+  VALUES(p_run_id,p_projection_digest,v_artifact.id,p_actor_id,v_now) RETURNING * INTO v_publication;
+  PERFORM public.audit_write(p_actor_id,'exchange.assessment.publish','exchange_assessment_run',p_run_id,NULL,
+    jsonb_build_object('projectionDigest',p_projection_digest,'receiptArtifactId',v_artifact.id),NULL,NULL,'core');
+  PERFORM public.app_notify('exchange_assessment',jsonb_build_object('event','publication.created','runId',p_run_id)::text);
+  RETURN to_jsonb(v_publication)||jsonb_build_object('receiptArtifactId',v_artifact.id);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea) FROM PUBLIC;
+DO $ownership$
+DECLARE
+  v_had_create boolean := pg_catalog.has_schema_privilege('setjoin_worker','public','CREATE');
+BEGIN
+  IF NOT v_had_create THEN
+    GRANT CREATE ON SCHEMA public TO setjoin_worker;
+  END IF;
+  ALTER FUNCTION public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea) OWNER TO setjoin_worker;
+  IF NOT v_had_create THEN
+    REVOKE CREATE ON SCHEMA public FROM setjoin_worker;
+  END IF;
+END;
+$ownership$;
+GRANT EXECUTE ON FUNCTION public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea) TO setjoin_app, setjoin_worker;
 
 DO $postcondition$
 DECLARE
     v_definers oid[] := ARRAY[
         'public.exchange_assessment_decision_set(bigint,bigint,bigint,text,text,text,text,timestamptz)'::regprocedure,
-        'public.exchange_assessment_claim_resolve(bigint,bigint,bigint)'::regprocedure
+        'public.exchange_assessment_claim_resolve(bigint,bigint,bigint)'::regprocedure,
+        'public.exchange_assessment_publish(bigint,bigint,text,bigint)'::regprocedure,
+        'public.exchange_assessment_publish_signed(bigint,bigint,text,text,text,text,text,bigint,bytea,bytea,text,jsonb,text,text,bytea)'::regprocedure
     ];
 BEGIN
     IF pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE')
@@ -252,7 +438,7 @@ BEGIN
                   SELECT 1 FROM pg_catalog.aclexplode(
                       COALESCE(p.proacl,pg_catalog.acldefault('f',p.proowner))) a
                   WHERE a.grantee = 0 AND a.privilege_type = 'EXECUTE'
-              )) <> 2 THEN
+              )) <> 4 THEN
         RAISE EXCEPTION 'V022 Exchange definer privileges or search path mismatch';
     END IF;
     IF NOT EXISTS (

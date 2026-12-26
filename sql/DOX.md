@@ -1912,6 +1912,17 @@ audit and notify. Active-store deletion leaves tombstones and
 Focused pgTAP lives in `exchange_replacement_schema.pg` and the three
 `exchange_assessment_*.pg` files.
 
+### Exchange assessment V022
+
+V022 updates registry v1 in place. The registry guard compares each version
+with its last seed in numeric migration order. `EXSE-CU1-ONPREM` remains
+unassessed with no admitted builds. Existing runs retain their bound digest.
+The [four worker-owned reducers](reducers/README.md#exchange-assessment-v022)
+use one statement timestamp each. Resolution treats an invalid stored mapping
+or expiry as stale even for pending and rejected decisions. Both publication
+paths recheck every decision under the authorized run lock and reject invalid
+expiry with `BZ320` even when the snapshot generation still matches.
+
 ### Office foundation and Drive History (V220–V221 plus V223 registry compatibility)
 
 V220 adds six FORCE-RLS Office control/receipt tables, file-history indexing,

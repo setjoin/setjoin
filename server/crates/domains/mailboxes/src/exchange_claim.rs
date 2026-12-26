@@ -3,7 +3,14 @@
 //! row in a snapshot and revalidate stored decisions when resolving them.
 #![forbid(unsafe_code)]
 
-use std::time::SystemTime;
+use setjoin_contracts::rfc3339::{parse_strict, StrictParts};
+use std::{str::FromStr, time::SystemTime};
+
+/// Check the wire format and PostgreSQL's numeric time zone and year bounds.
+/// The reducer compares the instant with its own statement clock.
+pub fn parse_waiver_expiry(raw: &str) -> Option<StrictParts> {
+    parse_strict(raw).filter(|p| p.year > 0 && p.offset_secs.abs() < 16 * 3600)
+}
 
 /// Declaration order matches the registry's mapping ceiling.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -40,6 +47,49 @@ pub enum Claim {
     Provisional,
     Supported,
 }
+
+macro_rules! parse_tokens {
+    ($kind:ident { $($token:literal => $variant:ident),+ $(,)? }) => {
+        impl FromStr for $kind {
+            type Err = &'static str;
+
+            fn from_str(raw: &str) -> Result<Self, Self::Err> {
+                match raw {
+                    $($token => Ok(Self::$variant),)+
+                    _ => Err(concat!("invalid Exchange ", stringify!($kind))),
+                }
+            }
+        }
+    };
+}
+
+parse_tokens!(Mapping {
+    "none" => None,
+    "alternative" => Alternative,
+    "transformed" => Transformed,
+    "native" => Native,
+});
+parse_tokens!(Decision {
+    "pending" => Pending,
+    "rejected" => Rejected,
+    "accepted" => Accepted,
+    "waived" => Waived,
+});
+parse_tokens!(Evidence {
+    "unassessed" => Missing,
+    "stale" => Stale,
+    "T0" => T0,
+    "T1" => T1,
+    "T2" => T2,
+});
+parse_tokens!(Claim {
+    "excluded" => Excluded,
+    "unsupported" => Unsupported,
+    "unassessed" => Unassessed,
+    "experimental" => Experimental,
+    "provisional" => Provisional,
+    "supported" => Supported,
+});
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InvalidClaim {
@@ -117,6 +167,38 @@ mod tests {
             waiver_expires_at: Some(UNIX_EPOCH + Duration::from_micros(1)),
             ..ACCEPTED
         }
+    }
+
+    #[test]
+    fn expiry_requires_a_strict_timestamp_representable_by_postgres() {
+        assert!(parse_waiver_expiry("2099-01-01T00:00:00Z").is_some());
+        let parts = parse_waiver_expiry("2028-02-29T12:34:56.123456-03:30").unwrap();
+        assert_eq!(parts.offset_secs, -12600);
+        assert_eq!(parts.nanosecond, 123456000);
+        for invalid in [
+            "2099-01-01",
+            "tomorrow",
+            "infinity",
+            "0000-01-01T00:00:00Z",
+            "2099-02-29T00:00:00Z",
+            "2099-01-01 00:00:00Z",
+            "2099-01-01T00:00:00",
+            "2099-01-01T00:00:00+16:00",
+        ] {
+            assert_eq!(parse_waiver_expiry(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn registry_and_decision_tokens_are_exact() {
+        assert_eq!("alternative".parse(), Ok(Mapping::Alternative));
+        assert_eq!("waived".parse(), Ok(Decision::Waived));
+        assert_eq!("T0".parse(), Ok(Evidence::T0));
+        assert_eq!("experimental".parse(), Ok(Claim::Experimental));
+        assert!("Native".parse::<Mapping>().is_err());
+        assert!("waived ".parse::<Decision>().is_err());
+        assert!("t0".parse::<Evidence>().is_err());
+        assert!("unknown".parse::<Claim>().is_err());
     }
 
     #[test]

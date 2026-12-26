@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(45);
+SELECT plan(51);
 SELECT set_config('app.capture_notify','on',true);
 
 INSERT INTO domains(id,name,is_local) OVERRIDING SYSTEM VALUE VALUES(98201,'exchange-assessment.test',true);
@@ -114,8 +114,8 @@ SELECT throws_ok(
   'BZ316',NULL,'a past waiver is rejected');
 SELECT throws_ok(
   $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
-    'EX-ROOM-LISTS','alternative','waived','boundary',now())$$,
-  'BZ316',NULL,'expiry at the transaction timestamp is already expired');
+    'EX-ROOM-LISTS','alternative','waived','boundary',statement_timestamp())$$,
+  'BZ316',NULL,'expiry at the statement timestamp is already expired');
 SELECT throws_ok(
   $$SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),5,
     'EX-ROOM-LISTS','alternative','waived','missing',NULL)$$,
@@ -156,6 +156,13 @@ CREATE FUNCTION pg_temp.cu1_claim() RETURNS jsonb LANGUAGE sql VOLATILE AS $$
 $$;
 SELECT is(pg_temp.cu1_claim()->>'claimState','unassessed','a waiver cannot replace missing evidence');
 
+-- Resolve a complete one-capability fixture so no unrelated row blocks publication.
+UPDATE exchange_registry_snapshots SET projection=jsonb_set(projection,'{capabilities}',(
+  SELECT jsonb_agg(c) FROM jsonb_array_elements(projection->'capabilities') c
+  WHERE c->>'id'='EX-ROOM-LISTS'
+)) WHERE registry_version=1;
+SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),6,'processing',NULL);
+SELECT exchange_assessment_run_transition(98201,(SELECT id FROM cu1_run),7,'ready',NULL);
 WITH artifact AS (
   INSERT INTO exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id)
   SELECT id,'report_json','exchange/cu1-fixture.json',repeat('e',64),'standard','test-key' FROM cu1_run
@@ -175,10 +182,40 @@ SELECT is((SELECT count(*) FROM exchange_assessment_claim_snapshots
              '[{"capabilityId":"EX-ROOM-LISTS","claimState":"experimental"}]'),
   1::bigint,'a different session time zone does not change the waiver digest');
 
--- Model old rows without sleeps or a generation bump.
-UPDATE exchange_assessment_decisions SET waiver_expires_at=now()
+-- An independent publisher must recheck the stored decision even without
+-- a generation bump or another resolution. Use the same digest throughout.
+INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES(98202,1,98201);
+INSERT INTO exchange_assessment_artifacts(run_id,kind,object_key,sha256,crypto_profile,key_id)
+SELECT id,'receipt','exchange/cu1-receipt.json',repeat('a',64),'standard','test-key' FROM cu1_run;
+CREATE TEMP TABLE cu1_snapshot AS
+  SELECT s.run_id,s.projection_digest,a.id AS artifact_id
+  FROM exchange_assessment_claim_snapshots s JOIN cu1_run r ON r.id=s.run_id
+  JOIN exchange_assessment_artifacts a ON a.run_id=r.id AND a.kind='receipt'
+  WHERE s.run_generation=r.generation AND s.invalidated_at IS NULL;
+PREPARE cu1_unsigned AS
+  SELECT exchange_assessment_publish(98202,run_id,projection_digest,artifact_id) FROM cu1_snapshot;
+PREPARE cu1_signed AS
+  SELECT exchange_assessment_publish_signed(98202,run_id,projection_digest,
+    repeat('b',64),'exchange/cu1-signed.json','standard','test-key',512,
+    decode(repeat('01',12),'hex'),decode(repeat('02',32),'hex'),repeat('c',64),
+    jsonb_build_object('claims',jsonb_build_object('kind','publication','subjectSha256',projection_digest)),
+    'ed25519','test-continuity',decode(repeat('03',64),'hex')) FROM cu1_snapshot;
+SELECT is((SELECT count(*) FROM cu1_snapshot),1::bigint,'exactly one current CU1 snapshot is selected');
+UPDATE exchange_assessment_decisions SET waiver_expires_at=statement_timestamp()
 WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
-SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a stored waiver stops qualifying at equality');
+SELECT throws_ok('cu1_unsigned','BZ320','Exchange assessment publication evidence is incomplete',
+  'unsigned publication rejects a waiver expired since resolution');
+SELECT throws_ok('cu1_signed','BZ320','Exchange assessment publication evidence is incomplete',
+  'signed publication rejects a waiver expired since resolution');
+-- Restore only the original expiry to prove this snapshot is otherwise publishable.
+UPDATE exchange_assessment_decisions SET waiver_expires_at=now()+interval '1 day'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT lives_ok('cu1_signed','the same snapshot publishes with the original future expiry');
+UPDATE exchange_assessment_decisions SET waiver_expires_at=statement_timestamp()
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+DEALLOCATE cu1_unsigned;
+DEALLOCATE cu1_signed;
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a stored waiver stops qualifying at expiry');
 SELECT ok(NOT EXISTS (
   SELECT 1 FROM exchange_assessment_claim_snapshots
   WHERE run_id=(SELECT id FROM cu1_run) AND invalidated_at IS NULL
@@ -201,13 +238,19 @@ UPDATE exchange_registry_snapshots s SET projection=jsonb_set(s.projection,'{cap
   FROM jsonb_array_elements(s.projection->'capabilities') WITH ORDINALITY AS cells(c,n)
 )) WHERE s.registry_version=1;
 SELECT is(pg_temp.cu1_claim()->>'claimState','unsupported','a waiver cannot lift an unsupported claim ceiling');
-SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),6,
+SELECT exchange_assessment_decision_set(98201,(SELECT id FROM cu1_run),8,
   'EX-ROOM-LISTS','none','accepted','reviewed');
 SELECT ok(NOT (pg_temp.cu1_claim() ? 'waiverExpiresAt'),
   'a non-waiver clears the old expiry from the projection');
 UPDATE exchange_assessment_decisions SET waiver_expires_at=now()+interval '1 day'
 WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
 SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a legacy acceptance carrying an expiry fails closed');
+UPDATE exchange_assessment_decisions SET decision='pending'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a pending decision with an expiry is stale');
+UPDATE exchange_assessment_decisions SET decision='rejected',waiver_expires_at=NULL,outcome_mapping='native'
+WHERE run_id=(SELECT id FROM cu1_run) AND capability_id='EX-ROOM-LISTS';
+SELECT is(pg_temp.cu1_claim()->>'claimState','stale','a rejected decision above mappingMaximum is stale');
 
 SELECT * FROM finish();
 ROLLBACK;
