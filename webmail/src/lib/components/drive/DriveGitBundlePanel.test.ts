@@ -52,6 +52,24 @@ describe('DriveGitBundlePanel', () => {
 		expect(screen.queryByText('Limit exceeded')).toBeNull();
 	});
 
+	it('shows unsigned zeros for negative zero counts and limits', () => {
+		render(DriveGitBundlePanel, { report: {
+			...report, prerequisiteCount: -0, maxPrerequisites: -0, rejectedProtectedRefs: -0,
+		} });
+		expect(screen.getByRole('status')).toHaveTextContent('Preflight passed.');
+		expect(screen.getByText('Prerequisites').nextElementSibling).toHaveTextContent(/^0 · Limit 0$/);
+		expect(screen.getByText('Rejected protected refs').nextElementSibling).toHaveTextContent(/^0$/);
+	});
+
+	it.each(Object.keys(report))('withholds evidence and actions when %s is inherited', field => {
+		const input = { ...report };
+		Object.setPrototypeOf(input, report);
+		Reflect.deleteProperty(input, field);
+		const { container } = render(DriveGitBundlePanel, { report: input, onRefresh: vi.fn() });
+		expect(screen.getByRole('status')).toHaveTextContent('Bundle verification is unavailable.');
+		expect(container.querySelector('dl, button')).toBeNull();
+	});
+
 	it.each([
 		{ label: 'Prerequisites', change: { prerequisiteCount: 9 } },
 		{ label: 'Refs', change: { refCount: 17 } },
@@ -202,7 +220,12 @@ describe('DriveGitBundlePanel', () => {
 		expect(forced?.cssText).toMatch(/border-color: ButtonBorder;[^}]*box-shadow: none/i);
 		expect(forced?.cssText).toMatch(/p::before[^}]*border: 1px solid CanvasText/i);
 		expect(forced?.cssText).toMatch(/h2:focus[^}]*:focus-visible[^}]*outline: 2px solid Highlight;[^}]*box-shadow: none/i);
-		const gray = Array.from(forced?.cssRules ?? []).filter(rule => /GrayText/i.test(rule.cssText));
+		const forcedRules = Array.from(forced?.cssRules ?? []);
+		const selector = '.git-bundle :global(button.sj-btn:hover:not(:disabled, [aria-disabled="true"]))';
+		const enabledHover = forcedRules.find((rule): rule is CSSStyleRule => rule instanceof CSSStyleRule
+			&& rule.selectorText.replaceAll("'", '"') === selector);
+		expect(enabledHover?.style.borderColor).toMatch(/^Highlight$/i);
+		const gray = forcedRules.filter(rule => /GrayText/i.test(rule.cssText));
 		expect(gray).toHaveLength(1);
 		expect(gray[0].cssText).toMatch(disabledHover);
 		expect(gray[0].cssText).toMatch(/color: GrayText;[^}]*border-color: GrayText/i);

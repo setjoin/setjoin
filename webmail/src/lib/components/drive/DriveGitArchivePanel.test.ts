@@ -30,9 +30,9 @@ describe('DriveGitArchivePanel', () => {
 		expect(screen.queryByRole('button')).toBeNull();
 		expect(container.querySelector('dl')).toBeNull();
 
-		await rerender({ status: { ...passed, entryCount: 0, uncompressedBytes: 0 } });
+		await rerender({ status: { ...passed, entryCount: -0, uncompressedBytes: 0 } });
 		expect(message).toHaveTextContent('Archive passed the checks.');
-		expect(screen.getAllByRole('definition')[0]).toHaveTextContent('0');
+		expect(screen.getAllByRole('definition')[0]).toHaveTextContent(/^0$/);
 		await rerender({ status: passed });
 		expect(message).toHaveTextContent('Archive passed the checks.');
 		expect(message.querySelector('dl')).toBeNull();
@@ -94,6 +94,22 @@ describe('DriveGitArchivePanel', () => {
 		expect(container.innerHTML).not.toMatch(/private-|[\p{Cf}\p{Zl}\p{Zp}]/u);
 	});
 
+	it('rejects arrays and reports with any inherited verdict or metric', async () => {
+		const { rerender } = render(DriveGitArchivePanel, { status: passed, onRefresh: vi.fn() });
+		const inherited = Object.keys(passed).map(key => {
+			const value = { ...passed };
+			Reflect.deleteProperty(value, key);
+			Object.setPrototypeOf(value, passed);
+			return value;
+		});
+		for (const status of [Object.assign([], passed), ...inherited]) {
+			await rerender({ status });
+			expect(screen.getByRole('status')).toHaveTextContent('unavailable');
+			expect(screen.queryByRole('definition')).toBeNull();
+			expect(screen.queryByRole('button')).toBeNull();
+		}
+	});
+
 	it('keeps focus during refresh, suppresses duplicate activation and allows retry after a failure', async () => {
 		const pending = Promise.withResolvers<void>();
 		const onRefresh = vi.fn<() => Promise<void>>().mockReturnValueOnce(pending.promise)
@@ -101,9 +117,15 @@ describe('DriveGitArchivePanel', () => {
 		const { container } = render(DriveGitArchivePanel, { status: blocked, onRefresh });
 		const button = screen.getByRole('button');
 		const message = screen.getByRole('status');
+		expect(button.querySelector('svg')).toHaveAttribute('width', '16');
+		expect(button.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+		expect(button).toHaveAttribute('aria-describedby', message.id);
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		button.focus();
 		await fireEvent.click(button);
 		expect(button).toHaveAttribute('aria-disabled', 'true');
+		expect(button).toHaveAttribute('aria-busy', 'true');
+		expect(button).toHaveAccessibleDescription(/Refreshing results/);
 		expect(button).toHaveFocus();
 		expect(message).toHaveTextContent('Refreshing results');
 		expect(message).toHaveTextContent('Archive blocked.');
@@ -111,10 +133,12 @@ describe('DriveGitArchivePanel', () => {
 		expect(onRefresh.mock.calls).toEqual([[]]);
 		pending.reject(new Error('private-diagnostic'));
 		await waitFor(() => expect(message).toHaveTextContent('Please try again.'));
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(container.innerHTML).not.toContain('private-');
 		await fireEvent.click(button);
 		expect(onRefresh).toHaveBeenCalledTimes(2);
 		await waitFor(() => expect(message).not.toHaveTextContent(/try again|Refreshing results/));
+		expect(button).toHaveAttribute('aria-busy', 'false');
 		expect(button).toHaveFocus();
 	});
 
@@ -165,34 +189,45 @@ describe('DriveGitArchivePanel', () => {
 		const second = render(DriveGitArchivePanel, { status: blocked, onRefresh: vi.fn() });
 		const panel = within(second.container);
 		const button = panel.getByRole('button');
+		expect(button).toHaveAccessibleDescription(/Review the symbolic links and paths/);
+		const connected: boolean[] = [];
+		button.addEventListener('blur', () => connected.push(button.isConnected));
 		button.focus();
 		await first.rerender({ status: null });
 		expect(button).toHaveFocus();
 		await second.rerender({ onRefresh: undefined });
+		expect(connected).toEqual([true]);
 		expect(panel.getByRole('heading')).toHaveFocus();
 		expect(button).not.toBeInTheDocument();
 		await second.rerender({ onRefresh: vi.fn() });
-		panel.getByRole('button').focus();
+		const replacement = panel.getByRole('button');
+		replacement.addEventListener('blur', () => connected.push(replacement.isConnected));
+		replacement.focus();
 		await second.rerender({ status: null });
+		expect(connected).toEqual([true, true]);
 		expect(panel.getByRole('heading')).toHaveFocus();
 	});
 
-	it('localizes checks, numbers and safe failure text without replacing the focused button', async () => {
+	it('keeps both block reasons through locale changes and refresh failure without replacing the button', async () => {
 		const onRefresh = () => { throw new Error('private-marker'); };
-		const { container } = render(DriveGitArchivePanel, { status: blocked, onRefresh });
+		const status = { ...blocked, uncompressedBytes: 1_025 };
+		const { container } = render(DriveGitArchivePanel, { status, onRefresh });
 		const button = screen.getByRole('button');
+		expect(button).toHaveAccessibleDescription(
+			'Archive blocked. The uncompressed size exceeds the limit. Review the symbolic links and paths before trying again.'
+		);
 		button.focus();
 		await fireEvent.click(button);
 		setLocale('zh');
 		await tick();
 		expect(screen.getByRole('region', { name: 'Git 归档预检' })).toHaveAttribute('lang', 'zh');
-		expect(screen.getByRole('status')).toHaveTextContent('请您检查符号链接和路径');
+		expect(screen.getByRole('status')).toHaveTextContent('归档已被拦截。解压后大小超出限制。请您检查符号链接和路径');
 		expect(screen.getByRole('status')).toHaveTextContent('请您重试');
 		expect(button).toHaveAccessibleName('刷新结果');
 		setLocale('de');
 		await tick();
 		expect(screen.getByRole('region', { name: 'Vorprüfung des Git-Archivs' })).toHaveAttribute('lang', 'de');
-		expect(screen.getByRole('status')).toHaveTextContent('Prüfen Sie');
+		expect(screen.getByRole('status')).toHaveTextContent('Archiv blockiert. Die entpackte Größe überschreitet den Grenzwert. Prüfen Sie');
 		expect(screen.getByRole('status')).toHaveTextContent('Versuchen Sie es erneut.');
 		expect(screen.getAllByRole('definition')[2]).toHaveTextContent('1.024');
 		expect(button).toHaveAccessibleName('Ergebnisse aktualisieren');
@@ -205,7 +240,8 @@ describe('DriveGitArchivePanel styles', () => {
 	const sheet = new CSSStyleSheet();
 	sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
 	const button = '.git-archive :global(button.sj-btn)';
-	const hover = ".git-archive :global(button.sj-btn[aria-disabled='true']:hover)";
+	const hover = '.git-archive :global(button.sj-btn:hover:not([aria-disabled="true"]))';
+	const disabledHover = '.git-archive :global(button.sj-btn[aria-disabled="true"]:hover)';
 
 	function media(condition: string) {
 		const rule = Array.from(sheet.cssRules).find((item): item is CSSMediaRule =>
@@ -216,18 +252,28 @@ describe('DriveGitArchivePanel styles', () => {
 
 	function style(rules: CSSRuleList, selector: string) {
 		const rule = Array.from(rules).find((item): item is CSSStyleRule =>
-			item instanceof CSSStyleRule && item.selectorText.split(/,\s*/).includes(selector));
+			item instanceof CSSStyleRule && item.selectorText.replaceAll("'", '"').split(/,\s*/).includes(selector));
 		if (!rule) throw new Error('Missing selector ' + selector);
 		return rule.style;
 	}
 
 	it('overrides shared button dimensions, wrapping and disabled hover at the panel boundary', () => {
+		const panel = style(sheet.cssRules, '.git-archive');
+		expect(panel.minWidth).toMatch(/^0(?:px)?$/);
+		expect(panel.gridTemplateColumns).toBe('minmax(0, 1fr)');
 		const control = style(sheet.cssRules, button);
 		expect(control.height).toBe('auto');
 		expect(control.whiteSpace).toBe('normal');
 		expect(control.overflowWrap).toBe('anywhere');
 		expect(control.paddingBlock).toBe('var(--space-1)');
-		expect(style(sheet.cssRules, hover).background).toBe('var(--surface-card)');
+		expect(control.borderColor).toBe('var(--border-hover)');
+		expect(style(sheet.cssRules, hover).borderColor).toBe('var(--border-active)');
+		for (const suffix of ['', ':hover', ':active']) {
+			const disabled = '.git-archive :global(button.sj-btn[aria-disabled="true"]' + suffix + ')';
+			expect(style(sheet.cssRules, disabled)).toMatchObject({
+				background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)'
+			});
+		}
 		const touch = style(media('(pointer: coarse), (max-width: 767px)'), button);
 		expect(touch.minWidth).toBe('var(--touch-target-min)');
 		expect(touch.minHeight).toBe('var(--touch-target-min)');
@@ -244,7 +290,8 @@ describe('DriveGitArchivePanel styles', () => {
 		expect(style(forced, button).borderColor).toMatch(/^ButtonBorder$/i);
 		expect(style(forced, '.archive-dot').border).toMatch(/^1px solid CanvasText$/i);
 		expect(style(forced, 'dt').color).toMatch(/^CanvasText$/i);
-		expect(style(forced, hover).color).toMatch(/^GrayText$/i);
-		expect(style(forced, hover).borderColor).toMatch(/^GrayText$/i);
+		expect(style(forced, hover).borderColor).toMatch(/^Highlight$/i);
+		expect(style(forced, disabledHover).color).toMatch(/^GrayText$/i);
+		expect(style(forced, disabledHover).borderColor).toMatch(/^GrayText$/i);
 	});
 });

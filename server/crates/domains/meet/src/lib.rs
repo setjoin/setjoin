@@ -6,6 +6,7 @@ pub mod breakout_allocator;
 pub mod breakout_broadcast_guard;
 pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
+pub mod caption_stream_rate_guard;
 pub mod cohost_quota_guard;
 pub mod dial_in_pstn_policy;
 pub mod hand_raise_queue;
@@ -26,6 +27,7 @@ pub mod screen_share_guard;
 pub mod screen_share_office_policy;
 pub mod sql;
 pub mod waiting_room_guard;
+pub mod whiteboard_op_guard;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 

@@ -47,12 +47,18 @@
 		},
 	} satisfies Record<Locale, typeof en>;
 
-	function count(value: number) {
+	const reportFields = [
+		'version', 'objectFormat', 'verified', 'prerequisiteCount', 'maxPrerequisites',
+		'refCount', 'maxRefs', 'byteCount', 'maxBytes', 'rejectedProtectedRefs',
+	] as const satisfies readonly (keyof DriveGitBundleReport)[];
+
+	function validCount(value: number) {
 		return Number.isSafeInteger(value) && value >= 0;
 	}
 
 	function project(report: DriveGitBundleReport | null) {
 		if (!report || typeof report !== 'object' || Array.isArray(report)) return null;
+		if (!reportFields.every(field => Object.hasOwn(report, field))) return null;
 		const { version, objectFormat, verified, prerequisiteCount, maxPrerequisites,
 			refCount, maxRefs, byteCount, maxBytes, rejectedProtectedRefs } = report;
 		if ((version !== 2 && version !== 3) || typeof verified !== 'boolean'
@@ -68,9 +74,9 @@
 			{ key: 'refs', used: refCount, max: maxRefs },
 			{ key: 'bytes', used: byteCount, max: maxBytes },
 		] as const;
-		if (!limits.every(item => count(item.used) && count(item.max))
+		if (!limits.every(item => validCount(item.used) && validCount(item.max))
 			|| !refCount || !maxRefs || !byteCount || !maxBytes
-			|| !count(rejectedProtectedRefs) || rejectedProtectedRefs > refCount) return null;
+			|| !validCount(rejectedProtectedRefs) || rejectedProtectedRefs > refCount) return null;
 
 		const passed = verified && rejectedProtectedRefs === 0 && limits.every(item => item.used <= item.max);
 		return {
@@ -94,6 +100,10 @@
 	const text = $derived(copy[$locale]);
 	const number = $derived(new Intl.NumberFormat($locale));
 	const view = $derived(project(report));
+
+	function count(n: number) {
+		return number.format(n || 0).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
+	}
 
 	// Replacing either the report or its callback retires the old request's feedback.
 	class Refresh {
@@ -140,8 +150,8 @@
 				<div>
 					<dt>{text[item.key]}</dt>
 					<dd>
-						<bdi dir="auto">{number.format(item.used)}</bdi>
-						<span> · {text.limit} <bdi dir="auto">{number.format(item.max)}</bdi></span>
+						<bdi dir="auto">{count(item.used)}</bdi>
+						<span> · {text.limit} <bdi dir="auto">{count(item.max)}</bdi></span>
 						{#if item.used > item.max}<strong>{text.exceeded}</strong>{/if}
 					</dd>
 				</div>
@@ -149,7 +159,7 @@
 			<div>
 				<dt>{text.rejected}</dt>
 				<dd class:git-bundle-rejected={view.rejectedProtectedRefs > 0}>
-					<bdi dir="auto">{number.format(view.rejectedProtectedRefs)}</bdi>
+					<bdi dir="auto">{count(view.rejectedProtectedRefs)}</bdi>
 				</dd>
 			</div>
 		</dl>
@@ -257,6 +267,9 @@
 		}
 		p::before {
 			border: 1px solid CanvasText;
+		}
+		.git-bundle :global(button.sj-btn:hover:not(:disabled, [aria-disabled='true'])) {
+			border-color: Highlight;
 		}
 		.git-bundle :global(button.sj-btn[aria-disabled='true']),
 		.git-bundle :global(button.sj-btn[aria-disabled='true']:hover) {

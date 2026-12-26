@@ -219,7 +219,11 @@ describe('/admin/federation-policy', () => {
 		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
 		const rules = Array.from(sheet.cssRules);
 		const styles = rules.filter(rule => rule instanceof CSSStyleRule);
-		expect(styles.find(rule => rule.selectorText === 'h1:focus')?.style.overflow).toBe('visible');
+		expect(styles.find(rule => rule.selectorText === 'h1')?.style.margin).toBeFalsy();
+		expect(styles.find(rule => rule.selectorText === 'h1:focus')?.style).toMatchObject({
+			position: 'static', width: 'auto', height: 'auto', clipPath: 'none', overflow: 'visible',
+			margin: '0 0 var(--space-3)', fontSize: 'var(--text-xl)'
+		});
 		expect(styles.find(rule => rule.selectorText === 'a')?.style).toMatchObject({
 			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)',
 			height: 'auto', whiteSpace: 'normal', paddingInline: 'var(--space-2)'
