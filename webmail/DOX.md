@@ -2060,6 +2060,21 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### Teams channel preflight (H03, #1046)
+
+[`teamsChannelPreflight`](src/lib/migration/teamsChannelPreflight.ts) and its
+[synthetic cases](src/lib/migration/teamsChannelPreflight.test.ts) are pure
+Stage 0 metadata review, default OFF and separate from mailbox migration.
+Standard, private and shared channels list membership intervals, threads,
+edits, deletions and source file readers. Only a complete capture matching
+the controlled inventory can confirm empty history. Unreadable and uncollected
+history stay distinct. Collection gaps, unresolved or external references,
+missing files, reader expansion and capacity or rate risks require source
+retention and an approved read-only destination. Authors are attribution only.
+There are no target writes or sends. Live server scans and enforcement, UI,
+second-device checks and an authorized isolated Teams comparison with the
+controlled inventory as a member and non-member remain pending.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
