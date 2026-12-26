@@ -180,8 +180,19 @@ fn check_message_size(size: usize) -> Result<(), JournalError> {
 
 fn boundary(block: &str, original: &[u8]) -> Result<String, JournalError> {
     check_message_size(original.len())?;
-    let digest = format!("{:x}", Sha256::digest(block.as_bytes()));
+    // Bind the stem to both parts so metadata alone cannot predict all candidates.
+    let mut hash = Sha256::new();
+    hash.update(b"setjoin-journal-boundary-v1\0");
+    hash.update((block.len() as u64).to_be_bytes());
+    hash.update(block.as_bytes());
+    hash.update((original.len() as u64).to_be_bytes());
+    hash.update(original);
+    let digest = format!("{:x}", hash.finalize());
     let stem = format!("_setjoin-{}-", &digest[..32]);
+    select_boundary(&stem, block, original)
+}
+
+fn select_boundary(stem: &str, block: &str, original: &[u8]) -> Result<String, JournalError> {
     // Check all ten candidates in one pass, including occurrences mid-line.
     let mut used = [false; 10];
     for bytes in [block.as_bytes(), original] {
@@ -437,22 +448,40 @@ mod tests {
     }
 
     #[test]
-    fn deterministic_boundary_skips_collisions_and_fails_on_exhaustion() {
+    fn all_ten_metadata_only_boundaries_in_original_round_trip() {
         let envelope = sample();
         let block = metadata(&envelope).unwrap();
-        let first = boundary(&block, ORIGINAL).unwrap();
-        let stem = first.strip_suffix('0').unwrap();
-        let raw = format!("Subject: {first}\r\n\r\n--{stem}1--\r\n");
-        let report = build_journal_envelope(&envelope, raw.as_bytes()).unwrap();
+        let old_digest = format!("{:x}", Sha256::digest(block.as_bytes()));
+        let mut original = ORIGINAL.to_vec();
+        for digit in 0..10 {
+            original.extend_from_slice(
+                format!("--=_setjoin-{}-{digit}\r\n", &old_digest[..32]).as_bytes(),
+            );
+        }
+
+        let report = build_journal_envelope(&envelope, &original).unwrap();
         assert_eq!(
             report,
-            build_journal_envelope(&envelope, raw.as_bytes()).unwrap()
+            build_journal_envelope(&envelope, &original).unwrap()
         );
-        assert!(header_value(&report, "Content-Type").ends_with(format!("{stem}2\"").as_bytes()));
-        assert_eq!(parse_journal_envelope(&report).unwrap().1, raw.as_bytes());
-        let all: String = (0..10).map(|n| format!("--{stem}{n}\r\n")).collect();
         assert_eq!(
-            build_journal_envelope(&envelope, all.as_bytes()),
+            parse_journal_envelope(&report).unwrap(),
+            (envelope, original.as_slice())
+        );
+    }
+
+    #[test]
+    fn fixed_stem_skips_collisions_in_both_parts_and_fails_on_exhaustion() {
+        let stem = "_setjoin-0123456789abcdef0123456789abcdef-";
+        let block = format!("Expanded: list={stem}0\tmember@example.test");
+        let raw = format!("--={stem}1--\r\n");
+        assert_eq!(
+            select_boundary(stem, &block, raw.as_bytes()),
+            Ok(format!("={stem}2"))
+        );
+        let all: String = (0..10).map(|n| format!("--={stem}{n}\r\n")).collect();
+        assert_eq!(
+            select_boundary(stem, &block, all.as_bytes()),
             Err(BoundaryCollision)
         );
     }
@@ -573,6 +602,7 @@ mod tests {
             text.replace("Timestamp: 0", "Timestamp: 00"),
             text.replace("Recipients:", "Recipients:\r\nRecipients:"),
             text.replace("Bcc: Private", "Bcc: \0Private"),
+            text.replace("Subject: original", "Subject: modified"),
             text.replace(
                 "Subject: original",
                 &format!("--{token}\r\n{MESSAGE_HEADERS}extra"),
