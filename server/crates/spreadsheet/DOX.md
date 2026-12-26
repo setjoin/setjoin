@@ -1,7 +1,7 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C08, X09)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
-spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
+spreadsheet work (ARCH-043 direction, accepted in the root
 workspace; that ADR is a read-only reference and is not part of this baseline):
 it owns workbook structure, worksheet identity and reference rewriting,
 value/date/format classification, and safe XLSX serialization. It has no
@@ -338,13 +338,11 @@ cycle/truncation propagation. Unbounded CPU or memory work is refused.
 
 A final formula result is a scalar `CellValue`: finite `Number`, `Text`,
 `Boolean` or `Error`. An empty reference result becomes `Number(0)` at the top
-level; a multi-cell range in scalar context (outside functions) is `#VALUE!`
-because dynamic arrays, spill and implicit intersection are outside the
-profile. Errors propagate left to right for binary operators and in argument
-order for aggregate functions; `IF`, `IFERROR`, `IFNA` and `IS*` evaluate only
-the selected/failed arguments as needed, while malformed-arity calls to those
-six functions still evaluate their provided arguments so cycle or missing-cell
-errors are not masked by the arity error.
+level. A multi-cell range in a scalar context yields `#VALUE!`. C04 handles
+spill and explicit intersection separately. Errors propagate left to right
+for binary operators and in argument order for aggregates. Conditional calls
+select branches as described below. Malformed conditional and `IS*` calls
+still visit supplied arguments to preserve internal cycle and budget checks.
 
 - Arithmetic (`+ - * / ^` and unary `+/-`, `%`) coerces empty to 0, booleans to
   1/0, and text to a trimmed finite decimal/exponent number (including an
@@ -370,18 +368,61 @@ errors are not masked by the arity error.
   saved OOXML.
 
 Supported built-ins are `SUM`, `PRODUCT`, `AVERAGE`, `MIN`, `MAX`, `COUNT`,
-`COUNTA`, `AND`, `OR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
+`COUNTA`, `AND`, `OR`, `XOR`, `NOT`, `ABS`, `INT`, `SQRT`, `LOG10`, `LN`, `POWER`,
 `MOD`, `ROUND`, `CONCAT`, `CONCATENATE`, `LEN`, `UPPER`, `LOWER`, `TRIM`,
-`LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFERROR`, `IFNA`,
-`ISERROR`, `ISNA` and `ISBLANK`. Aggregate over ranges and single-cell
-references ignores empty, text and boolean items; `COUNT` also ignores error
+`LEFT`, `RIGHT`, `MID`, `VALUE`, `TRUE`, `FALSE`, `IF`, `IFS`, `SWITCH`, `IFERROR`,
+`IFNA`, `NA`, `ISERROR`, `ISNA` and `ISBLANK`. Numeric aggregation over ranges
+and single-cell references ignores empty, text and boolean items. `COUNT` also ignores error
 items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. Unknown functions evaluate to `#NAME?`.
+
+### Conditionals and logical values (X09, #1084)
+
+`src/eval.rs` accepts case-insensitive function names, including the XLSX
+spellings `_xlfn.IFS`, `_xlfn.SWITCH`, `_xlfn.IFNA` and `_xlfn.XOR`. Saving
+preserves the authored spelling. Invalid argument counts yield `#VALUE!`.
+
+- `IF(test, yes[, no])` evaluates only the selected result. A false test with
+  two arguments returns boolean `FALSE`. An explicitly empty result slot
+  such as the last argument in `IF(FALSE,1,)` gives zero as a cell result.
+- `IFS` accepts 1–127 test/result pairs. It stops at the first true test,
+  returns `#N/A` if all tests fail and rejects odd counts before selection.
+- `SWITCH` evaluates its selector once and checks 1–126 value/result pairs
+  in order using worksheet equality. Text comparison is case-insensitive
+  and literal, with no wildcards. Numbers, text and booleans stay distinct.
+  A blank compares as zero, empty text or false according to the other
+  operand. The first match wins. An optional final default runs only on a
+  miss. A miss without a default gives `#N/A`.
+- Errors in a visited test, selector, comparison value or selected result
+  propagate. Skipped results and later tests consume no evaluation work.
+  Static dependency collection still sees every branch for invalidation,
+  cycle detection and depth limits.
+- `IFERROR(value, fallback)` catches every scalar error in
+  `value.rs::ERROR_LITERALS`, including `#GETTING_DATA`. `IFNA` catches only
+  `#N/A`, including the result of `NA()`. Error-looking text stays text.
+  The fallback runs only on a caught error and its own errors propagate.
+  Internal cycles and resource limits remain outside both handlers.
+- `TRUE()` and `FALSE()` take no arguments. `NOT` takes one. Scalar tests
+  and `NOT` treat blanks and zero as false, nonzero numbers as true and
+  accept booleans and case-insensitive text `"TRUE"` and `"FALSE"`. Other
+  text, including numeric strings and `""`, yields `#VALUE!`.
+- `AND`, `OR` and `XOR` take 1–255 arguments. Direct scalars follow the
+  preceding coercions. Single-cell references, ranges and arrays contribute
+  numbers and booleans only. They skip blanks and all text, even logical
+  text. No contributing value yields `#VALUE!`. Errors propagate in order
+  even after a decisive true or false value. `XOR` returns true for an odd
+  count of true values.
+
+The conditional profile covers scalar selection and error handling.
+Element-wise array conditions and replacements remain unqualified.
+`tests/x09_logic_errors.rs` checks clean and poisoned XLSX inputs, an `A1`
+edit, incremental and full recalculation and save/reopen before and after
+the edit. Evaluator unit tests enforce branch laziness with a constrained
+work budget and cover every supported error and the argument limits.
+**Native Windows Excel LTSC 2024 parity remains pending** for these cases.
 
 ### Defined-name API
 
@@ -617,12 +658,10 @@ formula scanner/rewriter/translator/copy shift, expression parser/evaluator and
 coercion, defined-name parsing/validation, dependency graph dirty transforms,
 grid range arithmetic, merge/column-group fragment rewriting, styles, XML
 helpers), integration tests (`tests/roundtrip.rs`, `tests/grid_edits.rs`,
-`tests/formula_recalc.rs`, `tests/safety.rs`) and deterministic `proptest`
+`tests/formula_recalc.rs`, `tests/x09_logic_errors.rs`, `tests/safety.rs`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
-crate). The current suite is 114 unit tests (including 11 proptest properties),
-30 `formula_recalc`, 16 `roundtrip`, 14 `grid_edits` and 20 `safety` = 194
-passed, 0 failed, 0 ignored; doc-tests 0. Round-trip tests assert
+crate). Round-trip tests assert
 values/types, formats, active sheet, formula caches and full snapshots across
 save/reopen, and inspect raw parts for layout, defined names and recalculation
 flags. `grid_edits` uses the independent `grid_edit_workbook.xlsx` fixture to
@@ -967,12 +1006,11 @@ same operations remains pending in an authorized isolated environment.
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
   C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
+  C04 covers bounded spills and explicit intersection. The built-in function
+  set is a small core subset and the X series owns per-function semantics. Volatile
   functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  rendering for numbers and complex-currency/accounting rounding are not
+  implemented. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.

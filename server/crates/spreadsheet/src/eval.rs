@@ -989,6 +989,8 @@ impl Value {
             Self::Empty => Ok(false),
             Self::Bool(flag) => Ok(flag),
             Self::Number(number) => Ok(number != 0.0),
+            Self::Text(text) if text.eq_ignore_ascii_case("TRUE") => Ok(true),
+            Self::Text(text) if text.eq_ignore_ascii_case("FALSE") => Ok(false),
             Self::Text(_) => Err(ERR_VALUE.to_owned()),
             Self::Error(literal) => Err(literal),
             Self::Range(_) | Self::RangeRef { .. } | Self::Array { .. } => {
@@ -2206,6 +2208,61 @@ fn read_cell_value(
     Value::from_cell_value(&cell.value)
 }
 
+/// Leave results and later tests as expressions until their turn. The graph
+/// still tracks every argument so edits can change the selected branch.
+fn evaluate_conditional(
+    name: &str,
+    args: &[Expr],
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    let (selector, branches) = match (name, args) {
+        ("IF", [_, _] | [_, _, _]) => (None, args),
+        ("IFS", _) if (2..=254).contains(&args.len()) && args.len().is_multiple_of(2) => {
+            (None, args)
+        }
+        ("SWITCH", [key, rest @ ..]) if (2..=253).contains(&rest.len()) => {
+            let key = match evaluate_expr(key, sheet_index, ctx, depth + 1).scalar() {
+                Ok(value) => value,
+                Err(error) => return Value::Error(error),
+            };
+            (Some(key), rest)
+        }
+        _ => return malformed_arity_error(args, sheet_index, ctx, depth),
+    };
+
+    let (pairs, default) = branches.as_chunks::<2>();
+    for [test, result] in pairs {
+        let test = evaluate_expr(test, sheet_index, ctx, depth + 1);
+        let condition = match &selector {
+            Some(key) => evaluate_binary(BinaryOp::Eq, key.clone(), test.dereference(), ctx),
+            None => test,
+        };
+        match condition.coerce_bool() {
+            Ok(true) => return evaluate_branch(result, sheet_index, ctx, depth),
+            Ok(false) => continue,
+            Err(error) => return Value::Error(error),
+        }
+    }
+    match default.first() {
+        Some(expr) => evaluate_branch(expr, sheet_index, ctx, depth),
+        None if name == "IF" => Value::Bool(false),
+        None => Value::error(ERR_NA),
+    }
+}
+
+fn evaluate_branch(
+    expr: &Expr,
+    sheet_index: usize,
+    ctx: &mut EvalContext<'_>,
+    depth: usize,
+) -> Value {
+    evaluate_expr(expr, sheet_index, ctx, depth + 1)
+        .scalar()
+        .unwrap_or_else(Value::Error)
+}
+
 fn evaluate_call(
     name: &str,
     args: &[Expr],
@@ -2217,37 +2274,14 @@ fn evaluate_call(
         return Value::error(ERR_VALUE);
     }
     let upper = name.to_ascii_uppercase();
-    match upper.as_str() {
-        "IF" => {
-            if args.len() != 2 && args.len() != 3 {
-                return malformed_arity_error(args, sheet_index, ctx, depth);
-            }
-            let Some(condition) = args.first() else {
-                return Value::error(ERR_VALUE);
-            };
-            let condition = evaluate_expr(condition, sheet_index, ctx, depth + 1);
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            let flag = match condition.coerce_bool() {
-                Ok(flag) => flag,
-                Err(literal) => return Value::Error(literal),
-            };
-            let selected = if flag {
-                args.get(1)
-            } else if args.len() == 3 {
-                args.get(2)
-            } else {
-                return Value::Bool(false);
-            };
-            let Some(selected) = selected else {
-                return Value::error(ERR_VALUE);
-            };
-            let value = evaluate_expr(selected, sheet_index, ctx, depth + 1);
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            return value.scalar().unwrap_or_else(Value::Error);
+    // Excel stores these newer functions with a compatibility prefix in XLSX.
+    let name = match upper.strip_prefix("_XLFN.") {
+        Some(function @ ("IFNA" | "IFS" | "SWITCH" | "XOR")) => function,
+        _ => upper.as_str(),
+    };
+    match name {
+        "IF" | "IFS" | "SWITCH" => {
+            return evaluate_conditional(name, args, sheet_index, ctx, depth);
         }
         "IFERROR" | "IFNA" => {
             if args.len() != 2 {
@@ -2265,22 +2299,18 @@ fn evaluate_call(
                 return Value::error(ERR_CYCLE);
             }
             let should_fallback = match value.error_literal() {
-                Some(literal) => upper == "IFERROR" || literal == ERR_NA,
+                Some(literal) => name == "IFERROR" || literal == ERR_NA,
                 None => false,
             };
             if !should_fallback {
                 if ctx.boundary_overflow.is_none() {
                     ctx.boundary_overflow = saved_boundary;
                 }
-                return value;
+                return value.dereference();
             }
             // The boundary error was caught; do not leak it onto fallback results.
             ctx.boundary_overflow = saved_boundary;
-            let fallback = evaluate_expr(fallback, sheet_index, ctx, depth + 1);
-            if ctx.truncated {
-                return Value::error(ERR_VALUE);
-            }
-            return fallback.scalar().unwrap_or_else(Value::Error);
+            return evaluate_branch(fallback, sheet_index, ctx, depth);
         }
         "SUBTOTAL" => {
             if args.len() < 2 {
@@ -2356,7 +2386,7 @@ fn evaluate_call(
             }
             return match value.error_literal() {
                 Some(literal) => {
-                    if upper == "ISNA" {
+                    if name == "ISNA" {
                         Value::Bool(literal == ERR_NA)
                     } else {
                         Value::Bool(true)
@@ -2404,7 +2434,7 @@ fn evaluate_call(
         }
         evaluated.push(value);
     }
-    evaluate_function(&upper, evaluated, ctx)
+    evaluate_function(name, evaluated, ctx)
 }
 
 /// Arguments of a malformed-arity call are still evaluated in order so a
@@ -2522,8 +2552,8 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Number(count as f64)
         }
-        "AND" | "OR" => {
-            if args.is_empty() {
+        "AND" | "OR" | "XOR" => {
+            if !(1..=255).contains(&args.len()) {
                 return Value::error(ERR_VALUE);
             }
             let mut result = name == "AND";
@@ -2535,11 +2565,11 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 }
                 for flag in booleans {
                     seen = true;
-                    if name == "AND" {
-                        result = result && flag;
-                    } else {
-                        result = result || flag;
-                    }
+                    result = match name {
+                        "AND" => result && flag,
+                        "OR" => result || flag,
+                        _ => result ^ flag,
+                    };
                 }
             }
             if seen {
@@ -2800,11 +2830,14 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 None => Value::error(ERR_VALUE),
             }
         }
-        "TRUE" | "FALSE" => {
+        "NA" | "TRUE" | "FALSE" => {
             if !args.is_empty() {
                 return Value::error(ERR_VALUE);
             }
-            Value::Bool(name == "TRUE")
+            match name {
+                "NA" => Value::error(ERR_NA),
+                _ => Value::Bool(name == "TRUE"),
+            }
         }
         _ => Value::error(ERR_NAME),
     }
@@ -3872,6 +3905,86 @@ mod tests {
     }
 
     #[test]
+    fn conditional_calls_do_not_spend_work_on_unselected_expressions() {
+        // An eager evaluator that simply discards errors would still use up
+        // the budget on this string, even if it returned the correct branch.
+        let workbook = workbook();
+        let costly = format!("LEN(\"{}\")", "x".repeat(100));
+        for formula in [
+            format!("IF(TRUE,7,{costly})"),
+            format!("IF(FALSE,{costly},7)"),
+            format!("IFS(FALSE,{costly},TRUE,7,{costly},0)"),
+            format!("SWITCH(2,1,{costly},2,7,{costly},0,{costly})"),
+            format!("IFERROR(7,{costly})"),
+            format!("IFNA(7,{costly})"),
+            costly.clone(),
+        ] {
+            let mut budget = EvalBudget::new(20);
+            let result = evaluate_to_cell_value_with_budget(
+                &parse_formula(&formula).expect("parse"),
+                0,
+                &workbook,
+                &ParsedNames::new(),
+                &ResultOverlay::new(),
+                &mut budget,
+            );
+            assert_eq!(budget.is_truncated(), formula == costly, "{formula}");
+            if formula != costly {
+                assert_eq!(result, CellValue::Number(7.0), "{formula}");
+            }
+        }
+    }
+
+    #[test]
+    fn logical_argument_limits_count_pairs_and_optional_default() {
+        let workbook = workbook();
+        for (function, argument, limit, expected) in [
+            ("AND", "1", 255, CellValue::Boolean(true)),
+            ("OR", "1", 255, CellValue::Boolean(true)),
+            ("XOR", "1", 255, CellValue::Boolean(true)),
+            ("IFS", "1,7", 127, CellValue::Number(7.0)),
+            ("SWITCH", "0,7", 126, CellValue::Number(9.0)),
+        ] {
+            for count in [limit, limit + 1] {
+                let args = vec![argument; count].join(",");
+                let formula = if function == "SWITCH" {
+                    format!("SWITCH(1,{args},9)")
+                } else {
+                    format!("{function}({args})")
+                };
+                let actual = eval(&workbook, 0, &formula);
+                if count == limit {
+                    assert_eq!(actual, expected, "{function}");
+                } else {
+                    assert_eq!(actual, CellValue::Error(ERR_VALUE.into()), "{function}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn error_handlers_cover_every_supported_literal() {
+        let workbook = workbook();
+        for &literal in crate::value::ERROR_LITERALS {
+            assert_eq!(
+                eval(&workbook, 0, &format!("IFERROR({literal},7)")),
+                CellValue::Number(7.0),
+                "{literal}"
+            );
+            let expected = if literal == ERR_NA {
+                CellValue::Number(7.0)
+            } else {
+                CellValue::Error(literal.to_owned())
+            };
+            assert_eq!(
+                eval(&workbook, 0, &format!("IFNA({literal},7)")),
+                expected,
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
     fn cycle_errors_are_not_masked_by_unknown_or_malformed_calls() {
         let definitions = vec![("Loop".to_owned(), "Loop".to_owned())];
         let workbook = workbook();
@@ -3882,6 +3995,8 @@ mod tests {
             "IFERROR(CONCAT(Loop,\"x\"),10)",
             "IFERROR(ISERROR(Loop,1),10)",
             "IFERROR(IF(Loop),10)",
+            "IFERROR(IFS(TRUE,1,Loop),10)",
+            "IFERROR(SWITCH(Loop,1),10)",
             "IFERROR(IFERROR(Loop),10)",
             "IFERROR(IFNA(Loop),10)",
             "IFERROR(ISNA(Loop,1),10)",

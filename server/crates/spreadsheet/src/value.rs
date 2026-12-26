@@ -14,6 +14,7 @@ pub(crate) const ERROR_LITERALS: &[&str] = &[
     "#NAME?",
     "#NUM!",
     "#N/A",
+    "#GETTING_DATA",
     "#SPILL!",
     "#CALC!",
     "#FIELD!",
