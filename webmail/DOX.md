@@ -2060,6 +2060,19 @@ establish skipped counts. EWS and Microsoft 365 counts have no verified split
 across categories. No total is available for a percentage. See
 [synthetic browser checks](e2e/DOX.md#migration-receipts).
 
+### Isolated file batch resume (H05, #1123)
+
+The [pure Stage 0 model](src/lib/migration/isolatedFileBatchResume.ts) and
+[synthetic cases](src/lib/migration/isolatedFileBatchResume.test.ts) are **default OFF**.
+Preview produces a diff with no writes. Approval binds that report and records
+a read-only fallback. Resume checks receipts by file and version before retrying.
+Only verified source bytes can produce a hidden staging intent. Source or permission
+changes require rechecking the item. Conflicting receipts and corrupt bytes block
+the page until reviewed. The cursor advances only after every receipt matches.
+
+Live server authorization, durable checkpoints and idempotent staging, admin UI,
+device verification and an authorized isolated OneDrive comparison remain pending.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
