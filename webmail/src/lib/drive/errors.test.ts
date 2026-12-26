@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { driveErrorMessage, isUnauthorizedError, isUnknownOutcomeError } from './errors';
+import { driveErrorMessage, editorErrorKey, isUnauthorizedError, isUnknownOutcomeError } from './errors';
 import { DriveError } from './api';
 import { setLocale, t } from '$lib/i18n';
 import { extractSafeErrorDetails } from '$lib/errors';
@@ -57,6 +57,42 @@ describe('driveErrorMessage', () => {
 			status: 503,
 			requestId: 'req-drv-503',
 		});
+	});
+});
+
+describe('editorErrorKey', () => {
+	it.each([
+		['BZ139', 404], ['BZ140', 409], ['BZ141', 403], ['BZ142', 409],
+		['BZ143', 409], ['BZ144', 412], ['BZ145', 409], ['BZ146', 410],
+		['BZ147', 409], ['BZ148', 423], ['BZ150', 409],
+	] as const)('keeps %s on HTTP %i', (code, status) => {
+		expect(editorErrorKey(new DriveError({ code, status, detail: 'private' }))).toBe(`drive.errors.${code}`);
+	});
+
+	it.each([
+		['BZ149', 409, 'drive.errors.BZ145'],
+		['BZ321', 404, 'drive.errors.BZ139'],
+		['BZ323', 409, 'drive.errors.BZ140'],
+		['BZ324', 403, 'drive.office.conflict'],
+		['BZ325', 423, 'drive.office.conflict'],
+		['BZ326', 410, 'drive.office.conflict'],
+		['BZ327', 409, 'admin.unavailable.service_unavailable.title'],
+	] as const)('maps %s before HTTP %i', (code, status, key) => {
+		expect(editorErrorKey(new DriveError({ code, status, detail: 'private' }))).toBe(key);
+	});
+
+	it.each([
+		[401, 'drive.errors.sessionExpired'], [410, 'drive.errors.sessionExpired'],
+		[403, 'drive.errors.BZ140'], [404, 'drive.errors.BZ139'],
+		[409, 'drive.office.conflict'], [412, 'drive.office.conflict'],
+		[423, 'drive.errors.BZ145'], [503, 'admin.unavailable.service_unavailable.title'],
+	] as const)('falls back to HTTP %i for an unknown code', (status, key) => {
+		expect(editorErrorKey(new DriveError({ code: 'BZ999', status, detail: 'private' }))).toBe(key);
+	});
+
+	it('never returns raw detail for an unmapped failure', () => {
+		expect(editorErrorKey(err('BZ999'))).toBe('common.error');
+		expect(editorErrorKey(err('BZ999'), 'drive.upload.failed')).toBe('drive.upload.failed');
 	});
 });
 
