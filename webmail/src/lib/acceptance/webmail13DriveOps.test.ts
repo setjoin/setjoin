@@ -4,7 +4,7 @@ import {
 	auditStatus, confirmAccessChange, downloadRequest, downloadStatus, finishDriveRead, grantPicker,
 	nodeAccessDrawer, operationReceipt, removalStatus, reviewGrant, reviewInheritance, reviewOperation,
 	reviewRevoke, selectAuditMember, shareRecipients, startDriveRead, startGrantSearch, submitOperation,
-	verifiedLock, type DriveTarget, type DriveView,
+	verifiedLock, webmail13, type DriveTarget, type DriveView,
 } from './webmail13DriveOps';
 
 type Reply = Parameters<typeof finishDriveRead>[2];
@@ -51,6 +51,11 @@ function firstItem(view: DriveView) {
 	if (view.data?.kind !== 'folder' && view.data?.kind !== 'trash') throw new Error('Expected a listing');
 	return required(view.data.rows[0]);
 }
+
+it('keeps W13 disabled by default', () => {
+	expect(webmail13.enabled).toBe(false);
+	expect(Object.isFrozen(webmail13)).toBe(true);
+});
 
 describe('W13 T23 · files, folders and receipts', () => {
 	it('rejects late versions on switch, failure, retry and return to the same file', () => {
@@ -107,6 +112,16 @@ describe('W13 T23 · files, folders and receipts', () => {
 		}
 	});
 
+	it('requires a nonblank space even when trash is empty', () => {
+		const empty = { kind: 'trash', rows: [] } as const;
+		for (const spaceId of ['', ' \t ']) {
+			expect(read({ kind: 'trash', accountId, spaceId }, empty)).toMatchObject({
+				status: 'error', reason: 'unverified-target', data: null,
+			});
+		}
+		expect(read({ kind: 'trash', accountId, spaceId: '7' }, empty)).toMatchObject({ status: 'ready', data: empty });
+	});
+
 	it('keeps named trash, pending restore and irreversible subtree deletion distinct', () => {
 		const view = read(folder, listing);
 		const move = required(reviewOperation(view, { action: 'trash', item: firstItem(view) }, true));
@@ -134,6 +149,19 @@ describe('W13 T23 · files, folders and receipts', () => {
 });
 
 describe('W13 T24 · node access and explicit audiences', () => {
+	it('retains only declared fields in the frozen access snapshot and its sources', () => {
+		const source = { capability: 'preview', sourceKind: 'direct', sourceId: '31', anchorNodeId: null } as const;
+		const extra = { detail: 'unrelated' };
+		const reply = { ...access, extra, sources: [{ ...source, extra }] };
+		const { data } = read(target, { kind: 'access', access: reply });
+		if (data?.kind !== 'access') throw new Error('Expected an access snapshot');
+		expect(data.access).toStrictEqual({ ...access, sources: [source] });
+		expect(Object.isFrozen(data.access)).toBe(true);
+		expect(Object.isFrozen(data.access.sources[0])).toBe(true);
+		expect(Object.isFrozen(data.access.capabilities)).toBe(true);
+		expect(Object.isFrozen(data.access.presets)).toBe(true);
+	});
+
 	it('keeps each preset with its subject and derives self only from effective capabilities and sources', () => {
 		const grants = [direct, inherited];
 		const view = drawer({ grants });
@@ -200,10 +228,20 @@ describe('W13 T24 · node access and explicit audiences', () => {
 		const picked = required(picker.candidates[0]);
 		expect(reviewGrant(view, picker, alex, 'editor', 'self')).toBeNull();
 		expect(reviewGrant(view, picker, picked, 'folder_manager', 'self')).toBeNull();
+		expect(reviewGrant(view, picker, picked, 'viewer', 'subtree')).toBeNull();
 		expect(reviewGrant(view, picker, picked, 'viewer', 'self')).toMatchObject({
 			subjectKind: 'user', subjectId: '44', scope: 'self', preset: 'viewer', expectedEpoch: '8',
 		});
 		expect(reviewGrant(drawer(), picker, picked, 'viewer', 'self')).toBeNull();
+	});
+
+	it('allows a subtree grant for a folder', () => {
+		const view = drawer({ nodeKind: 'folder', nodeName: 'Plans' });
+		const request = startGrantSearch(view, 'Alex');
+		const picker = grantPicker(view, request, { request, candidates: [{ kind: 'user', id: '44', label: 'Alex' }] });
+		expect(reviewGrant(view, picker, required(picker.candidates[0]), 'viewer', 'subtree')).toMatchObject({
+			subjectId: '44', scope: 'subtree', preset: 'viewer',
+		});
 	});
 
 	it('binds self-download preview and pending receipt to the same file and trimmed draft', () => {
