@@ -355,7 +355,7 @@ fn envelope(mail_from: &str, rcpt: &str, body: &[u8]) -> Vec<(Vec<u8>, usize)> {
     let mut data = body.to_vec();
     data.extend_from_slice(b".\r\n");
     vec![
-        (b"EHLO peer.test\r\n".to_vec(), 5),
+        (b"EHLO peer.test\r\n".to_vec(), 9),
         (format!("MAIL FROM:<{mail_from}>\r\n").into_bytes(), 1),
         (format!("RCPT TO:<{rcpt}>\r\n").into_bytes(), 1),
         (b"DATA\r\n".to_vec(), 1),
@@ -677,7 +677,7 @@ async fn mail_is_never_acknowledged_without_a_delivered_recipient() {
     let replies = talk(
         live.addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<nobody@smtp1.test>\r\n".to_vec(), 1),
             (b"DATA\r\n".to_vec(), 1),
@@ -695,7 +695,7 @@ async fn mail_is_never_acknowledged_without_a_delivered_recipient() {
     let mut line = String::new();
     socket.read_line(&mut line).await.unwrap();
     for (send, lines) in [
-        ("EHLO peer.test\r\n", 5),
+        ("EHLO peer.test\r\n", 9),
         ("MAIL FROM:<s@remote.test>\r\n", 1),
         ("RCPT TO:<alice@smtp1.test>\r\n", 1),
         ("DATA\r\n", 1),
@@ -738,7 +738,7 @@ async fn a_recipient_lookup_outage_is_a_temporary_failure() {
     let replies = talk(
         live.addr,
         &[
-            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"EHLO peer.test\r\n".to_vec(), 9),
             (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
             (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
             (b"QUIT\r\n".to_vec(), 1),

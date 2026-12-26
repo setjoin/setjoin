@@ -1,4 +1,4 @@
-//! SMTP submission (MSA, port 587): #501. AUTH PLAIN/LOGIN only after STARTTLS, the shared threat gate (#420),
+//! SMTP submission (MSA, port 587): #501. AUTH only after STARTTLS, the shared threat gate (#420),
 //! `PolicyGate` + `TxFactory` + `MailboxPrincipal` `SubmitCapability`
 //! enforcement, envelope-from ownership, `smtp_submission_send` and the
 //! post-commit event.
@@ -10,7 +10,8 @@
 //! (which is explicitly `REVOKE ALL FROM setjoin_app; GRANT EXECUTE TO
 //! setjoin_worker` for cross-mailbox local recipient delivery) and pre-auth
 //! credential/rate-limit bookkeeping run on `WorkerPool`.
-use crate::{framing, message, reducer_reply};
+pub use crate::oauth::{OAuthIdentity, OAuthVerifier};
+use crate::{envelope::Envelope, framing, message, oauth::Bearer, reducer_reply};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -68,7 +69,13 @@ impl<F: Fn(&str) -> bool + Send + Sync> Flags for F {
 const MAX_RECIPIENTS: usize = 1000;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
 
+enum Credential<'a> {
+    Password(&'a str),
+    Bearer(&'a Bearer<'a>),
+}
+
 pub struct Submission {
+    oauth: Option<Arc<dyn OAuthVerifier>>,
     db: WorkerPool,
     tx_factory: Option<TxFactory>,
     gate: Option<Arc<dyn ThreatGate>>,
@@ -91,6 +98,7 @@ impl Submission {
         Self {
             db,
             tx_factory: None,
+            oauth: None,
             gate: None,
             webhooks: None,
             events: None,
@@ -124,6 +132,11 @@ impl Submission {
     /// How many password hashes were spent on accounts that do not exist.
     pub fn dummy_verifications(&self) -> usize {
         self.passwords.dummy_verifications()
+    }
+    /// Enable bearer verification. Without a verifier all bearer attempts fail.
+    pub fn with_oauth_verifier(mut self, verifier: Arc<dyn OAuthVerifier>) -> Self {
+        self.oauth = Some(verifier);
+        self
     }
     pub fn with_threat_gate(mut self, gate: Arc<dyn ThreatGate>) -> Self {
         self.gate = Some(gate);
@@ -238,8 +251,8 @@ impl Submission {
             user_principal: None,
             submit_cap: None,
             mail_grant: None,
-            from: Vec::new(),
-            to: Vec::new(),
+            envelope: Envelope::default(),
+            partial: None,
             slot: None,
             registry_release: None,
             closer: Arc::new(close_tx),
@@ -263,6 +276,10 @@ impl Submission {
                     Ok(line) => match line {
                         Err(_) => return Ok(()),
                         Ok(framing::Line::Eof) => return Ok(()),
+                        Ok(framing::Line::InvalidBdat) => {
+                            c.reply(501, "Syntax error").await?;
+                            return Ok(());
+                        }
                         Ok(framing::Line::TooLong) => {
                             c.reply(500, "5.5.2 Line too long").await?;
                             continue;
@@ -277,16 +294,8 @@ impl Submission {
             let (command, arg) = line.split_once(' ').unwrap_or((&line, ""));
             match command.to_ascii_uppercase().as_str() {
                 "EHLO" => {
-                    let mut text = String::from(
-                        "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n",
-                    );
-                    if self.starttls.is_some() && !c.tls {
-                        text.push_str("250-STARTTLS\r\n");
-                    }
-                    if c.tls {
-                        text.push_str("250-AUTH LOGIN PLAIN\r\n");
-                    }
-                    text.push_str("250 SIZE 157286400\r\n");
+                    c.reset();
+                    let text = framing::ehlo(self.starttls.is_some() && !c.tls, c.tls);
                     c.write(text.as_bytes()).await?;
                 }
                 "STARTTLS" => {
@@ -330,12 +339,16 @@ impl Submission {
                         c.reply(530, "Must issue STARTTLS first").await?;
                         return Ok(());
                     }
+                    c.clear_auth();
                     self.auth(c, arg).await?;
                 }
-                "MAIL" => self.mail(c, arg.as_bytes()).await?,
-                "RCPT" => self.rcpt(c, arg.as_bytes()).await?,
-                "DATA" => {
-                    if !self.data(c).await? {
+                "MAIL" | "RCPT" if c.partial.is_some() => {
+                    c.write(framing::SEQUENCE.as_bytes()).await?
+                }
+                "MAIL" => self.mail(c, arg).await?,
+                "RCPT" => self.rcpt(c, arg).await?,
+                verb @ ("DATA" | "BDAT") => {
+                    if !self.data(c, verb, arg).await? {
                         return Ok(());
                     }
                 }
@@ -365,6 +378,24 @@ impl Submission {
             return c.reply(501, "Syntax error").await;
         }
         match mech.to_ascii_uppercase().as_str() {
+            mechanism @ ("XOAUTH2" | "OAUTHBEARER") => {
+                let encoded = match response {
+                    Some(text) => Some(text.to_owned()),
+                    None => c.continuation("").await?,
+                };
+                let Some(data) = encoded.and_then(|s| STANDARD.decode(s).ok()) else {
+                    return c.reply(501, "Invalid base64").await;
+                };
+                let Some(bearer) = Bearer::parse(mechanism, &data) else {
+                    return c.reply(501, "Invalid bearer response").await;
+                };
+                self.authenticate(
+                    c,
+                    bearer.authzid.as_deref().unwrap_or_default(),
+                    Credential::Bearer(&bearer),
+                )
+                .await
+            }
             "PLAIN" => self.auth_plain(c, response).await,
             "LOGIN" if response.is_none() => self.auth_login(c).await,
             "LOGIN" => c.reply(501, "Syntax error").await,
@@ -396,7 +427,8 @@ impl Submission {
         if !authzid.is_empty() && authzid != email {
             return c.reply(501, "Authorization identity not supported").await;
         }
-        self.check_password(c, email, password).await
+        self.authenticate(c, email, Credential::Password(password))
+            .await
     }
 
     async fn auth_login(&self, c: &mut State) -> io::Result<()> {
@@ -406,7 +438,8 @@ impl Submission {
         let Some(password) = c.login_field("UGFzc3dvcmQ6").await? else {
             return c.reply(501, "Invalid LOGIN response").await;
         };
-        self.check_password(c, &username, &password).await
+        self.authenticate(c, &username, Credential::Password(&password))
+            .await
     }
 
     /// Persist the authentication outcome using a supported provider name.
@@ -463,7 +496,12 @@ impl Submission {
         }
     }
 
-    async fn check_password(&self, c: &mut State, email: &str, password: &str) -> io::Result<()> {
+    async fn authenticate(
+        &self,
+        c: &mut State,
+        email: &str,
+        credential: Credential<'_>,
+    ) -> io::Result<()> {
         let authenticated_at = std::time::SystemTime::now();
         let ip = c.ip.clone();
         let mut meta = ConnectionMeta {
@@ -499,108 +537,153 @@ impl Submission {
         }
         // Apply account and source counters independently of the gate.
         let ip_key = format!("ip:{ip}");
-        if let Ok(rows) = c
+        let Ok(rows) = c
             .query(
                 &self.db,
                 "SELECT rate_limit_check($1, 10, 5, 30)",
                 &[(&ip_key, Type::TEXT)],
             )
             .await
-        {
-            if rows.first().is_some_and(|r| !r.get::<_, bool>(0)) {
-                return c.reply(421, TOO_MANY).await;
+        else {
+            return c.reply(454, "4.7.0 Temporary authentication failure").await;
+        };
+        if !matches!(rows.as_slice(), [row] if row.try_get::<_, bool>(0).ok() == Some(true)) {
+            return c.reply(421, TOO_MANY).await;
+        }
+
+        if !email.is_empty() && !self.account_allowed(c, email).await {
+            return c.reply(421, TOO_MANY).await;
+        }
+
+        let is_bearer = matches!(credential, Credential::Bearer(_));
+        let verified = match credential {
+            Credential::Bearer(bearer) => {
+                // An absent gate or verifier must never authorize a token.
+                let identity = match &self.gate {
+                    Some(_) => {
+                        tokio::time::timeout(COMMAND_TIMEOUT, bearer.verify(self.oauth.as_deref()))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
+                let (Some(gate), Some(id)) = (&self.gate, identity) else {
+                    return self.auth_failed(c, &meta, "jwt").await;
+                };
+                // RFC 7628 permits an omitted authzid. Only the verifier can
+                // supply this account for rate limiting and lockout checks.
+                meta.username = id.email;
+                if email.is_empty()
+                    && (!self.account_allowed(c, &meta.username).await
+                        || gate.check_account_lockout(&meta).await.0 != ThreatAction::Allow)
+                {
+                    return c.reply(421, TOO_MANY).await;
+                }
+                id.user_id
+            }
+            Credential::Password(password) => {
+                // #393: shared TOTP refusal and constant-time dummy hashing.
+                let Some(policy) = ProtocolSurface::SmtpSubmission.basic_policy() else {
+                    return c.reply(454, "4.7.0 Temporary authentication failure").await;
+                };
+                let verdict = match self.tx_factory.as_ref() {
+                    Some(tx) => {
+                        setjoin_authz::basic::verify(tx, &self.passwords, email, password, policy)
+                            .await
+                    }
+                    None => setjoin_authz::basic::Verdict::Refused,
+                };
+                match verdict {
+                    setjoin_authz::basic::Verdict::AppPassword(account) => {
+                        meta.app_password = true;
+                        account.user_id
+                    }
+                    setjoin_authz::basic::Verdict::AccountPassword(account) => {
+                        self.log_event(c, Some(account.user_id), "login", "bcrypt", email, &ip)
+                            .await;
+                        self.webhook(true, email, "bcrypt", &ip).await;
+                        account.user_id
+                    }
+                    setjoin_authz::basic::Verdict::Refused => {
+                        return self.auth_failed(c, &meta, "bcrypt").await;
+                    }
+                }
+            }
+        };
+
+        if let Some(gate) = &self.gate {
+            gate.record_result(&meta, true, verified).await;
+            meta.user_id = verified;
+            let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
+            if action != ThreatAction::Allow {
+                self.log_event(
+                    c,
+                    Some(verified),
+                    "login_failed",
+                    "conditional_access",
+                    &meta.username,
+                    &ip,
+                )
+                .await;
+                return c
+                    .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
+                    .await;
             }
         }
-        if let Ok(rows) = c
+        if meta.app_password {
+            self.webhook(true, &meta.username, "app_password", &ip)
+                .await;
+        }
+        self.admit(c, verified, &meta.username, authenticated_at)
+            .await?;
+        if c.authed && is_bearer {
+            self.log_event(c, Some(verified), "login", "jwt", &meta.username, &ip)
+                .await;
+            self.webhook(true, &meta.username, "jwt", &ip).await;
+        }
+        Ok(())
+    }
+
+    async fn account_allowed(&self, c: &mut State, email: &str) -> bool {
+        let Ok(rows) = c
             .query(
                 &self.db,
                 "SELECT rate_limit_check('acct:' || lower($1), 5, 15, 60)",
                 &[(&email, Type::TEXT)],
             )
             .await
-        {
-            if rows.first().is_some_and(|r| !r.get::<_, bool>(0)) {
-                return c.reply(421, TOO_MANY).await;
+        else {
+            return false;
+        };
+        matches!(rows.as_slice(), [row] if row.try_get::<_, bool>(0).ok() == Some(true))
+    }
+
+    async fn auth_failed(
+        &self,
+        c: &mut State,
+        meta: &ConnectionMeta,
+        provider: &str,
+    ) -> io::Result<()> {
+        self.log_event(
+            c,
+            None,
+            "login_failed",
+            provider,
+            &meta.username,
+            &meta.source_ip,
+        )
+        .await;
+        self.webhook(false, &meta.username, provider, &meta.source_ip)
+            .await;
+        if let Some(gate) = &self.gate {
+            if meta.username.is_empty() {
+                gate.record_ip_failure(meta).await;
+            } else {
+                gate.record_result(meta, false, 0).await;
             }
         }
-        // #393 item 1: shared TOTP refusal and constant-time dummy hashing.
-        let Some(policy) = ProtocolSurface::SmtpSubmission.basic_policy() else {
-            return c.reply(454, "4.7.0 Temporary authentication failure").await;
-        };
-        let verdict = match self.tx_factory.as_ref() {
-            Some(tx) => {
-                setjoin_authz::basic::verify(tx, &self.passwords, email, password, policy).await
-            }
-            None => setjoin_authz::basic::Verdict::Refused,
-        };
-        match verdict {
-            setjoin_authz::basic::Verdict::AppPassword(verified) => {
-                let user = verified.user_id;
-                c.clear_auth();
-                c.authed = true;
-                if let Some(gate) = self.gate.clone() {
-                    meta.app_password = true;
-                    gate.record_result(&meta, true, user).await;
-                    meta.user_id = user;
-                    let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
-                    if action == ThreatAction::Reject {
-                        self.log_event(
-                            c,
-                            Some(user),
-                            "login_failed",
-                            "conditional_access",
-                            email,
-                            &ip,
-                        )
-                        .await;
-                        c.clear_auth();
-                        return c
-                            .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
-                            .await;
-                    }
-                }
-                self.webhook(true, email, "app_password", &ip).await;
-                self.admit(c, user, email, authenticated_at).await
-            }
-            setjoin_authz::basic::Verdict::AccountPassword(verified) => {
-                let user = verified.user_id;
-                self.log_event(c, Some(user), "login", "bcrypt", email, &ip)
-                    .await;
-                self.webhook(true, email, "bcrypt", &ip).await;
-                c.clear_auth();
-                c.authed = true;
-                if let Some(gate) = self.gate.clone() {
-                    gate.record_result(&meta, true, user).await;
-                    meta.user_id = user;
-                    let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
-                    if action == ThreatAction::Reject {
-                        self.log_event(
-                            c,
-                            Some(user),
-                            "login_failed",
-                            "conditional_access",
-                            email,
-                            &ip,
-                        )
-                        .await;
-                        c.clear_auth();
-                        return c
-                            .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
-                            .await;
-                    }
-                }
-                self.admit(c, user, email, authenticated_at).await
-            }
-            setjoin_authz::basic::Verdict::Refused => {
-                self.log_event(c, None, "login_failed", "bcrypt", email, &ip)
-                    .await;
-                self.webhook(false, email, "bcrypt", &ip).await;
-                if let Some(gate) = &self.gate {
-                    gate.record_result(&meta, false, 0).await;
-                }
-                c.reply(535, "Authentication failed").await
-            }
-        }
+        c.reply(535, "Authentication failed").await
     }
 
     /// Unified PolicyGate post-auth checks, sealed `UserPrincipal` /
@@ -636,6 +719,7 @@ impl Submission {
                 return c.reply(550, "Too many connections from this account").await;
             }
         }
+        c.authed = true;
         c.authorized = Some(authorized);
         c.user_principal = Some(user_principal);
         c.submit_cap = None;
@@ -714,24 +798,20 @@ impl Submission {
 
     // ---- envelope ------------------------------------------------------
 
-    async fn mail(&self, c: &mut State, arg: &[u8]) -> io::Result<()> {
+    async fn mail(&self, c: &mut State, arg: &str) -> io::Result<()> {
         if !c.authed {
             return c.reply(530, "Authentication required").await;
         }
-        if !has_prefix(arg, b"FROM:") {
-            return c.reply(501, "Syntax error").await;
-        }
-        // #309 item 5: RFC 5321 §4.1.1.2 — MAIL starts a fresh transaction,
-        // clearing any previously accumulated recipients.
         c.reset();
-        c.from = mime::extract_addr(&arg[5..]);
-        let from = String::from_utf8(c.from.clone()).ok();
+        let envelope = match Envelope::mail(arg) {
+            Ok(mail) => mail,
+            Err(error) => return c.write(error.reply().as_bytes()).await,
+        };
         let (Some(tx_factory), Some(authorized), Some(user_principal)) = (
             self.tx_factory.as_ref(),
             c.authorized.as_ref(),
             c.user_principal.as_ref(),
         ) else {
-            c.from.clear();
             return c
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
@@ -742,89 +822,80 @@ impl Submission {
             .mint_primary_mailbox_from_authorized(authorized, &c.ip)
             .await
         else {
-            c.from.clear();
             return c
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
         };
         let Ok(submit_cap) = mb_principal.require_submit() else {
-            c.from.clear();
             return c
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
         };
         let user = submit_cap.actor().get();
-        let selected = match from {
-            Some(address) => submission_address(tx_factory, user_principal, user, &address).await,
-            None => None,
-        };
+        let selected = submission_address(tx_factory, user_principal, user, &envelope.from).await;
         let Some((_, _, mode, grant)) = selected.filter(|(_, _, mode, _)| mode != "send_on_behalf")
         else {
-            c.from.clear();
             return c
                 .reply(553, "Envelope-from address not authorized for this user")
                 .await;
         };
+        c.envelope = envelope;
         c.mail_grant = if mode == "owner" { None } else { grant };
         c.submit_cap = Some(submit_cap);
         c.reply(250, "OK").await
     }
 
-    async fn rcpt(&self, c: &mut State, arg: &[u8]) -> io::Result<()> {
+    async fn rcpt(&self, c: &mut State, arg: &str) -> io::Result<()> {
         if !c.authed {
             return c.reply(530, "Authentication required").await;
         }
-        if !has_prefix(arg, b"TO:") {
-            return c.reply(501, "Syntax error").await;
-        }
-        if c.from.is_empty() {
+        let recipient = match c.envelope.rcpt(arg) {
+            Ok(recipient) => recipient,
+            Err(error) => return c.write(error.reply().as_bytes()).await,
+        };
+        if c.envelope.from.is_empty() {
             return c.reply(503, "Need MAIL before RCPT").await;
         }
-        if c.to.len() >= MAX_RECIPIENTS {
+        if c.envelope.to.len() >= MAX_RECIPIENTS {
             return c.reply(452, "Too many recipients").await;
         }
-        let Ok(recipient) = String::from_utf8(mime::extract_addr(&arg[3..])) else {
-            return c.reply(501, "Syntax error").await;
-        };
-        c.to.push(recipient);
+        c.envelope.accept(recipient);
         c.reply(250, "OK").await
     }
 
     /// Returns false when the connection must close.
-    async fn data(&self, c: &mut State) -> io::Result<bool> {
+    async fn data(&self, c: &mut State, verb: &str, arg: &str) -> io::Result<bool> {
+        // BDAT has no 354 handshake. Never resume command parsing after
+        // refusing a chunk whose payload can already be on the wire.
         if !c.authed {
             c.reply(530, "Authentication required").await?;
-            return Ok(true);
+            return Ok(verb != "BDAT");
         }
-        if c.from.is_empty() || c.to.is_empty() {
+        let transfer = match framing::Transfer::parse(verb, arg, &c.envelope, c.partial.as_ref()) {
+            Ok(transfer) => transfer,
+            Err(reply) => {
+                c.write(reply.as_bytes()).await?;
+                return Ok(verb != "BDAT");
+            }
+        };
+        if c.envelope.from.is_empty() || c.envelope.to.is_empty() {
             c.reply(503, "Need MAIL and RCPT before DATA").await?;
-            return Ok(true);
+            return Ok(verb != "BDAT");
         }
-        c.reply(354, "Start mail input; end with <CRLF>.<CRLF>")
-            .await?;
         // Submission has its own connection limits and message cap.
         let unlimited = Arc::new(tokio::sync::Semaphore::new(
             tokio::sync::Semaphore::MAX_PERMITS,
         ));
-        let body = match tokio::time::timeout(COMMAND_TIMEOUT, framing::data(&mut c.io, unlimited))
-            .await
+        let body = match transfer
+            .receive(&mut c.io, unlimited, &mut c.partial)
+            .await?
         {
-            Ok(Err(framing::DataError::BareLf)) => {
-                c.reply(500, "5.5.2 Bare LF not allowed").await?;
-                return Ok(false);
-            }
-            Ok(Err(_)) | Err(_) => {
-                c.reply(451, "Error reading message").await?;
-                return Ok(true);
-            }
-            Ok(Ok(body)) => body,
+            framing::Received::Close => return Ok(false),
+            framing::Received::More => return Ok(true),
+            framing::Received::Complete(body) => body,
         };
-        if body.bytes.len() > framing::MAX_MESSAGE {
-            c.reply(552, "Message size exceeds fixed maximum message size")
-                .await?;
-            return Ok(true);
-        }
-        if let Some(error) = framing::long_line(&body.bytes) {
+        if let Some(error) = body.line_error(c.envelope.binary()) {
+            c.reset();
             c.write(error.as_bytes()).await?;
             return Ok(true);
         }
@@ -882,12 +953,12 @@ impl Submission {
             c.reply(550, "5.7.1 Sender not authorized").await?;
             return Ok(false);
         };
-        let envelope_from = String::from_utf8_lossy(&c.from).into_owned();
+        let envelope_from = &c.envelope.from;
         if mode != "owner" && c.mail_grant.is_none() {
             mode = "send_on_behalf".to_owned();
         }
         if (mode == "send_as"
-            && (!from_addr.eq_ignore_ascii_case(&envelope_from)
+            && (!from_addr.eq_ignore_ascii_case(envelope_from)
                 || c.mail_grant != grant
                 || sender.is_some()))
             || (mode != "send_as"
@@ -924,7 +995,7 @@ impl Submission {
                 &from_addr,
                 (mode == "send_on_behalf").then_some(auth_email.as_str()),
             );
-            from_addr = envelope_from;
+            from_addr = envelope_from.clone();
         } else if !from_addr.eq_ignore_ascii_case(&auth_email) && sender.is_none() {
             let mut prefixed = format!("Sender: <{auth_email}>\r\n").into_bytes();
             prefixed.extend_from_slice(&msg);
@@ -994,7 +1065,7 @@ impl Submission {
                 return Ok(false);
             }
         }
-        let envelope = Value::from(c.to.clone()).to_string();
+        let envelope = Value::from(c.envelope.to.clone()).to_string();
         let (body_text, body_html) = message::body(&msg);
         let size = msg.len() as i64;
         let none: Option<&str> = None;
@@ -1093,7 +1164,7 @@ impl Submission {
             if let (Some(events), Some(user), Some(mailbox)) =
                 (&self.events, result.subject_user, result.subject_mailbox)
             {
-                for rcpt in &c.to {
+                for rcpt in &c.envelope.to {
                     events.sent(user, mailbox, &from_addr, rcpt).await;
                 }
             }
@@ -1145,8 +1216,8 @@ struct State {
     user_principal: Option<UserPrincipal>,
     submit_cap: Option<SubmitCapability>,
     mail_grant: Option<String>,
-    from: Vec<u8>,
-    to: Vec<String>,
+    envelope: Envelope,
+    partial: Option<framing::Body>,
     slot: Option<UserSlot>,
     registry_release: Option<setjoin_threat::registry::SessionRelease>,
     closer: Closer,
@@ -1154,17 +1225,16 @@ struct State {
 
 impl State {
     fn clear_auth(&mut self) {
+        self.reset();
         self.authed = false;
         self.authorized = None;
         self.user_principal = None;
-        self.submit_cap = None;
-        self.mail_grant = None;
         self.slot = None;
         self.registry_release = None;
     }
     fn reset(&mut self) {
-        self.from.clear();
-        self.to.clear();
+        self.envelope = Envelope::default();
+        self.partial = None;
         self.submit_cap = None;
         self.mail_grant = None;
     }
@@ -1181,7 +1251,9 @@ impl State {
         self.reply(334, challenge).await?;
         match tokio::time::timeout(COMMAND_TIMEOUT, framing::command(&mut self.io)).await {
             Ok(Ok(framing::Line::Command(line))) => Ok(Some(line)),
-            Ok(Ok(framing::Line::TooLong | framing::Line::Invalid)) => Ok(None),
+            Ok(Ok(
+                framing::Line::TooLong | framing::Line::Invalid | framing::Line::InvalidBdat,
+            )) => Ok(None),
             Ok(Ok(framing::Line::Eof)) => Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(io::ErrorKind::TimedOut.into()),
@@ -1208,10 +1280,6 @@ impl State {
     }
 }
 
-fn has_prefix(arg: &[u8], prefix: &[u8]) -> bool {
-    arg.len() >= prefix.len() && arg[..prefix.len()].eq_ignore_ascii_case(prefix)
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -1222,4 +1290,41 @@ fn local_hostname() -> String {
         .map(|h| h.trim().to_string())
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "localhost".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncBufReadExt;
+
+    #[tokio::test]
+    async fn pre_tls_bearer_auth_is_refused_before_sasl_and_database_access() {
+        // The lazy pool has no endpoint. This exchange must never need a connection.
+        let pool = WorkerPool::from_dsn("application_name=setjoin-smtp-test", 1).unwrap();
+        let server = Arc::new(Submission::new(pool));
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        for mechanism in ["XOAUTH2", "OAUTHBEARER"] {
+            let mut peer = BufReader::new(
+                TcpStream::connect(listener.local_addr().unwrap())
+                    .await
+                    .unwrap(),
+            );
+            let (socket, _) = listener.accept().await.unwrap();
+            let task = tokio::spawn(server.clone().session(socket));
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("220 "));
+            peer.get_mut()
+                .write_all(format!("AUTH {mechanism}\r\n").as_bytes())
+                .await
+                .unwrap();
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "530 Must issue STARTTLS first\r\n");
+            drop(peer);
+            task.await.unwrap().unwrap();
+        }
+    }
 }
