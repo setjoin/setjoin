@@ -16,6 +16,7 @@ pub mod dsn_policy_gate;
 pub mod dsn_rate_guard;
 pub mod ehlo_verb_allowlist_guard;
 mod envelope;
+pub mod envelope_sender_size_guard;
 pub mod exchange_transport_policy;
 mod framing;
 pub mod inbound;
