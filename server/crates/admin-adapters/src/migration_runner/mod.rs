@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 mod auxiliary;
+pub mod cutover_checkpoint;
 pub mod cutover_orchestrator;
 pub mod cutover_readiness;
 pub mod delta_checkpoint;
