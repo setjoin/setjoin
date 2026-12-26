@@ -233,8 +233,9 @@ impl Planner {
 
 /// Bind access to this viewer and destination. Verify ownership before using
 /// the owner audience. Supply trusted, premeasured owner tag boxes in display
-/// order and only ink approved for this audience. Recheck the same sources
-/// before rendering. Mail needs live mail access.
+/// order and only ink approved for this audience. A shared copy omits owner
+/// ink unless the caller explicitly selects and authorizes a shared print.
+/// Recheck the same sources before rendering. Mail needs live mail access.
 ///
 /// Retain blank slices between visible items and one sheet for an empty note.
 /// Blocks use canvas reading order, then tags, then strokes in paint order.
@@ -251,6 +252,10 @@ pub fn plan_print_layout(
     }
     let body = setup.printable()?;
     let shared = audience == Audience::Shared || matches!(layout.page, Source::SharedCopy(_));
+    let ink = match audience {
+        Audience::Owner(_) if shared => None,
+        _ => ink,
+    };
     if layout.blocks.len() > CONTENT_NODES_MAX {
         return Err(PlanError::BlockLimit);
     }
@@ -561,7 +566,7 @@ mod tests {
         }
     }
 
-    fn print_ink(points: &[Point]) -> Result<Vec<PrintPage>, PlanError> {
+    fn print_ink(page: Source, points: &[Point]) -> Result<Vec<PrintPage>, PlanError> {
         let strokes = [InkStroke {
             tool: Tool::Pen,
             color: InkColor::Blue,
@@ -574,7 +579,26 @@ mod tests {
             height: 10100.0,
             strokes: &strokes,
         };
-        plan_print_layout(&note(vec![]), &viewer(), Some(&ink), &[], PAPER, OWNER)
+        let layout = Layout {
+            page,
+            ..note(vec![])
+        };
+        plan_print_layout(&layout, &viewer(), Some(&ink), &[], PAPER, OWNER)
+    }
+
+    #[test]
+    fn shared_copy_omits_owner_ink_before_validation_and_pagination() {
+        let shared = Source::SharedCopy([5; 16]);
+        let dot = Point {
+            x: 10.0,
+            y: 200.0,
+            pressure: 0.5,
+        };
+        let blank = print(&note(vec![])).unwrap();
+        assert_eq!(print_ink(PAGE, &[dot]).unwrap().len(), 3);
+        assert_eq!(print_ink(shared, &[dot]).unwrap(), blank);
+        let invalid = Point { x: f32::NAN, ..dot };
+        assert_eq!(print_ink(shared, &[invalid]).unwrap(), blank);
     }
 
     #[test]
@@ -584,7 +608,7 @@ mod tests {
             y: 100.0,
             pressure: 0.5,
         };
-        let pages = print_ink(&[dot]).unwrap();
+        let pages = print_ink(PAGE, &[dot]).unwrap();
         assert_eq!(pages.len(), 2);
         for (page, y) in pages.iter().zip([15.0, 113.0]) {
             assert_eq!(
@@ -596,12 +620,12 @@ mod tests {
             );
         }
         assert_eq!(
-            print_ink(&[Point { x: f32::NAN, ..dot }]),
+            print_ink(PAGE, &[Point { x: f32::NAN, ..dot }]),
             Err(PlanError::Ink(InkError::InvalidCoordinate))
         );
         let mut long = vec![dot; MAX_POINTS_PER_STROKE];
         long[0].y = 10000.0;
-        assert_eq!(print_ink(&long), Err(PlanError::DrawLimit));
+        assert_eq!(print_ink(PAGE, &long), Err(PlanError::DrawLimit));
     }
 
     #[test]

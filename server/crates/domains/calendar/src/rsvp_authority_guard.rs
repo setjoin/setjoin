@@ -222,6 +222,9 @@ fn authorize<'a>(
     if sender.eq_ignore_ascii_case(invite.organizer) {
         return Err(ReplyError::OrganizerAsAttendee);
     }
+    // Only roster members may learn cancellation or revision state.
+    let rows = roster(invite, now)?;
+    let attendee = lookup(&rows, sender).ok_or(ReplyError::NotInvited)?;
     if invite.series_cancelled || invite.instance_cancelled {
         return Err(ReplyError::Cancelled);
     }
@@ -236,8 +239,6 @@ fn authorize<'a>(
     {
         return Err(ReplyError::InvalidDtstamp);
     }
-    let rows = roster(invite, now)?;
-    let attendee = lookup(&rows, sender).ok_or(ReplyError::NotInvited)?;
     if claim.delegated_from != attendee.delegated_from {
         return Err(ReplyError::InvalidDelegation);
     }
@@ -445,6 +446,31 @@ mod tests {
             process_reply(&INVITE, Some(OTHER), &unknown, 200),
             Err(ReplyError::NotInvited)
         );
+    }
+
+    #[test]
+    fn authenticated_non_attendee_cannot_learn_cancellation_or_revision_state() {
+        let invite = Invitation {
+            attendees: &[BOB_ROW],
+            ..INVITE
+        };
+        for cancelled in [
+            Invitation {
+                series_cancelled: true,
+                ..invite
+            },
+            Invitation {
+                instance_cancelled: true,
+                ..invite
+            },
+        ] {
+            assert_eq!(check(&cancelled, &REPLY), Err(ReplyError::NotInvited));
+        }
+        let invalid = Reply {
+            sequence: -1,
+            ..REPLY
+        };
+        assert_eq!(check(&invite, &invalid), Err(ReplyError::NotInvited));
     }
 
     #[test]

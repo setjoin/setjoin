@@ -20,6 +20,8 @@ pub const USER_LIMIT: usize = 10;
 pub const CHANNEL_LIMIT: usize = 60;
 /// Across all tenants. Reject new admissions before evicting any live charge.
 pub const MAX_LIVE_CHARGES: usize = 4_096;
+/// A single tenant may occupy at most a quarter of the shared guard.
+pub const MAX_TENANT_LIVE_CHARGES: usize = MAX_LIVE_CHARGES / 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Denial {
@@ -174,14 +176,15 @@ fn resolve<'a>(
 enum Scope {
     User(i64, i64),
     Channel(i64, i64),
+    Tenant(i64),
 }
 
 struct Charge {
     expires_ms: u64,
-    scopes: [Scope; 2],
+    scopes: [Scope; 3],
 }
 
-/// One expiry per admission and at most two counters per live charge.
+/// One expiry per admission covers the user, channel and tenant counters.
 /// A user's budget follows them across channels within their tenant.
 #[derive(Default)]
 pub struct SlashCommandGuard {
@@ -192,7 +195,7 @@ pub struct SlashCommandGuard {
 
 impl SlashCommandGuard {
     /// Admit a single line of the form "/name" or "/name arguments".
-    /// A successful admission spends both slots even if the bot later fails.
+    /// A successful admission charges all scopes even if the bot later fails.
     pub fn admit<'a>(
         &mut self,
         access: Access,
@@ -236,6 +239,7 @@ impl SlashCommandGuard {
 
         let user = Scope::User(channel.tenant_id, user_id);
         let room = Scope::Channel(channel.tenant_id, channel.channel_id);
+        let tenant = Scope::Tenant(channel.tenant_id);
         let next = |key, limit, denial| {
             self.counts
                 .get(&key)
@@ -247,20 +251,22 @@ impl SlashCommandGuard {
         };
         let user_count = next(user, USER_LIMIT, Denial::UserLimit)?;
         let room_count = next(room, CHANNEL_LIMIT, Denial::ChannelLimit)?;
+        let tenant_count = next(tenant, MAX_TENANT_LIVE_CHARGES, Denial::AtCapacity)?;
         if self.charges.len() >= MAX_LIVE_CHARGES {
             return Err(Denial::AtCapacity);
         }
-        // Finish all fallible work before charging either scope.
+        // Finish all fallible work before charging any scope.
+        let scopes = [user, room, tenant];
         self.charges
             .try_reserve(1)
             .map_err(|_| Denial::AtCapacity)?;
-        self.counts.try_reserve(2).map_err(|_| Denial::AtCapacity)?;
+        self.counts
+            .try_reserve(scopes.len())
+            .map_err(|_| Denial::AtCapacity)?;
         self.counts.insert(user, user_count);
         self.counts.insert(room, room_count);
-        self.charges.push_back(Charge {
-            expires_ms,
-            scopes: [user, room],
-        });
+        self.counts.insert(tenant, tenant_count);
+        self.charges.push_back(Charge { expires_ms, scopes });
         Ok(())
     }
 }
@@ -605,9 +611,9 @@ mod tests {
     }
 
     #[test]
-    fn capacity_never_evicts_live_charges_and_expiry_reclaims_both_scopes() {
+    fn tenant_at_capacity_leaves_room_for_another_tenant() {
         let mut guard = SlashCommandGuard::default();
-        for id in 1..=i64::try_from(MAX_LIVE_CHARGES).unwrap() {
+        for id in 1..=i64::try_from(MAX_TENANT_LIVE_CHARGES).unwrap() {
             send(
                 &mut guard,
                 Channel {
@@ -620,13 +626,33 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
+            send(&mut guard, ROOM, i64::MAX, WINDOW_MS - 1),
+            Err(Denial::AtCapacity)
+        );
+        assert_eq!(guard.charges.len(), MAX_TENANT_LIVE_CHARGES);
+        assert!(!guard
+            .counts
+            .contains_key(&Scope::User(ROOM.tenant_id, i64::MAX)));
+        send(&mut guard, OTHER_TENANT, i64::MAX, WINDOW_MS - 1).unwrap();
+        send(&mut guard, ROOM, i64::MAX, WINDOW_MS).unwrap();
+        assert_eq!(guard.counts.get(&Scope::Tenant(ROOM.tenant_id)), Some(&1));
+        assert_eq!(guard.charges.len(), 2);
+    }
+
+    #[test]
+    fn capacity_never_evicts_live_charges_and_expiry_reclaims_all_scopes() {
+        let mut guard = SlashCommandGuard::default();
+        for tenant_id in 1..=i64::try_from(MAX_LIVE_CHARGES).unwrap() {
+            send(&mut guard, Channel { tenant_id, ..ROOM }, 1, 0).unwrap();
+        }
+        assert_eq!(
             send(&mut guard, OTHER_TENANT, 1, WINDOW_MS - 1),
             Err(Denial::AtCapacity)
         );
         assert_eq!(guard.charges.len(), MAX_LIVE_CHARGES);
-        assert_eq!(guard.counts.len(), MAX_LIVE_CHARGES * 2);
+        assert_eq!(guard.counts.len(), MAX_LIVE_CHARGES * 3);
         send(&mut guard, OTHER_TENANT, 1, WINDOW_MS).unwrap();
         assert_eq!(guard.charges.len(), 1);
-        assert_eq!(guard.counts.len(), 2);
+        assert_eq!(guard.counts.len(), 3);
     }
 }
