@@ -35,6 +35,7 @@ pub mod scheduling_engine;
 pub mod series_dst_verifier;
 pub mod sql;
 pub mod task_dependency_dag;
+pub mod tz_cache_guard;
 pub mod vcard_merge;
 pub mod vtimezone_validator;
 pub mod worker;
