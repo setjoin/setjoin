@@ -1035,6 +1035,22 @@ The pure preview emits minimal audit metadata and proves no destruction or
 recall of downloaded copies. Live server enforcement and receipts, UI and
 device integration, and isolated OneDrive comparison remain pending.
 
+### Controlled Drive file API and change notifications (#1042)
+
+[`fileApiWebhooks.ts`](src/lib/drive/fileApiWebhooks.ts) is a pure TypeScript
+model with [synthetic tests](src/lib/drive/fileApiWebhooks.test.ts). The trusted
+host supplies current object rights and a fresh grant ID per authorization.
+List, download and version writes require independent grants. Signed cursors
+and deltas bind tenant, space, principal, app, grant, node and purpose.
+Revocation, credential failure or throttling retires the grant immediately.
+
+Only verified subscriptions can send or accept bounded HMAC hints. Unsubscribe
+blocks queued hints too. Poll from the last confirmed delta even if hints are
+lost, and restart listing after token expiry. Replay tracking is in memory.
+Rollout stays off. Live server enforcement, key custody, durable replay checks,
+UI and device wiring, and isolated OneDrive comparison remain pending.
+Downloaded plaintext copies cannot be recalled.
+
 ### Office editor entry points
 
 Version rows and comparison panes show a display name or a localized
