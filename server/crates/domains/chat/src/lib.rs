@@ -27,6 +27,7 @@ pub mod thread_depth_budget;
 pub mod thread_summary;
 pub mod thread_unread_cursor;
 pub mod upload_scan_gate;
+pub mod webhook_egress_guard;
 pub mod webhook_replay_guard;
 pub use sql::SQL_CONTRACTS;
 
