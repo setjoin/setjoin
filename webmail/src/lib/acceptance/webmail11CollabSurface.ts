@@ -52,16 +52,17 @@ export function projectTasks(
 ) {
 	const key = owner(current);
 	if (!key || key !== owner(snapshot.scope)) return null;
-	const { list, view, status, search } = filter;
+	const { list, status, search } = filter;
+	const view = list === 'assigned' ? 'table' : filter.view;
 	if (list.startsWith('shared:') && !validId(list.slice(7))) return null;
 	const source = snapshot.read === 'ready' ? snapshot.rows.filter(row => row.list === list) : [];
 	const query = search.trim().toLowerCase();
 	const rows = source.filter(row => (status === 'all' || row.status === status)
 		&& row.title.toLowerCase().includes(query)).map(row => {
-		const actions: TaskAction[] = ['details'];
+		const actions: TaskAction[] = list === 'assigned' ? [] : ['details'];
 		if (view === 'board' && row.status === 'needs-action') actions.push('start');
 		actions.push(row.status === 'completed' ? 'reopen' : 'complete');
-		if (view === 'table') actions.push('edit', 'delete');
+		if (view === 'table' && list !== 'assigned') actions.push('edit', 'delete');
 		const controls = actions.map(action => Object.freeze({
 			action,
 			role: view === 'table' && (action === 'complete' || action === 'reopen') ? 'checkbox' : 'button',
@@ -92,6 +93,7 @@ export function activateTask(
 	input: 'Enter' | ' ' | 'click' | 'repeat',
 ) {
 	if (owner(current) !== row.owner || input === 'repeat'
+		|| (row.list === 'assigned' && action !== 'complete' && action !== 'reopen')
 		|| !row.controls.some(control => control.action === action)) return null;
 	return Object.freeze({
 		owner: row.owner, id: row.id, list: row.list, title: row.title,
@@ -103,7 +105,8 @@ export function activateTask(
 export function confirmTaskDelete(
 	current: CollabScope, review: NonNullable<ReturnType<typeof activateTask>>, confirm: boolean,
 ) {
-	return confirm && review.action === 'review-delete' && review.owner === owner(current)
+	return confirm && review.list !== 'assigned'
+		&& review.action === 'review-delete' && review.owner === owner(current)
 		? Object.freeze({ owner: review.owner, id: review.id, list: review.list, action: 'delete' }) : null;
 }
 
@@ -165,7 +168,7 @@ type ApprovalState = Readonly<{
 }>;
 type ApprovalEvent = Readonly<{ scope: CollabScope }> & (
 	| Readonly<{ type: 'poll' | 'back' }>
-	| Readonly<{ type: 'loaded'; token: number; requests: readonly Approval[] }>
+	| Readonly<{ type: 'loaded'; token: number; requests: readonly Approval[] | null }>
 	| Readonly<{ type: 'queue'; queue: Queue }>
 	| Readonly<{ type: 'select'; id: string }>
 	| Readonly<{ type: 'write'; target: string; comment: string }>
@@ -179,7 +182,8 @@ function requestKey({ queue, id, revision }: Approval) {
 	return JSON.stringify([queue, id, revision]);
 }
 
-function reconcile(rows: readonly ApprovalRow[], requests: readonly Approval[]) {
+function reconcile(rows: readonly ApprovalRow[], requests: readonly Approval[] | null) {
+	if (!requests) return null;
 	const next: ApprovalRow[] = [];
 	for (const request of requests) {
 		const { id, revision, queue, label } = request;
@@ -232,7 +236,7 @@ export function approvalStep(
 	if (event.type === 'loaded') {
 		if (event.token !== state.poll) return state;
 		const loaded = reconcile(state.rows, event.requests);
-		if (!loaded) return state;
+		if (!loaded) return Object.freeze({ ...state, poll: null });
 		rows = loaded;
 	} else {
 		const row = state.rows.find(r => event.type === 'receipt'
@@ -375,6 +379,7 @@ type ChatState = Readonly<{
 	version: number;
 	review: Review | null;
 	sending: number | null;
+	check: number | null;
 	alert: 'forbidden' | 'failed' | 'check-result' | null;
 	createdId: number | null;
 	browse: 'closed' | 'loading' | 'failed' | 'empty' | 'results';
@@ -386,33 +391,38 @@ type ChatEvent = Readonly<{ scope: CollabScope }> & (
 	| Readonly<{ type: 'edit'; review: Review }>
 	| Readonly<{ type: 'send' | 'browse' | 'close' }>
 	| Readonly<{ type: 'sent'; token: number; status: number; channelId?: number }>
+	| Readonly<{ type: 'reconciled'; token: number }>
 	| Readonly<{ type: 'loaded'; token: number; channels: readonly Channel[] | null }>
 	| Readonly<{ type: 'join'; id: number }>
 	| Readonly<{ type: 'joined'; token: number; id: number; status: number }>
 );
 
 function refused(status: number) {
-	return status >= 400 && status < 500;
+	return Number.isInteger(status) && status >= 400 && status < 500;
+}
+
+function canReview(current: ChatAccess, key: string, review: Review) {
+	if (review.owner !== key) return false;
+	if (review.action === 'external') return current.external === true;
+	return review.action === 'create' || current.directory === true;
 }
 
 export function chatStep(current: ChatAccess, previous: ChatState | null, event: ChatEvent): ChatState | null {
 	const key = owner(current);
 	if (!key || current.member !== true || (previous && previous.owner !== key)) return null;
-	for (const review of [previous?.review, event.type === 'edit' ? event.review : null]) {
-		if (!review) continue;
-		if (review.owner !== key || (review.action === 'external' && current.external !== true)
-			|| ((review.action === 'local' || review.action === 'add') && current.directory !== true)) return null;
-	}
+	if (previous?.review && !canReview(current, key, previous.review)) return null;
 	if (key !== owner(event.scope)) return previous;
+	if (event.type === 'edit' && !canReview(current, key, event.review)) return null;
 	const state: ChatState = previous ?? Object.freeze({
-		owner: key, version: 0, review: null, sending: null, alert: null, createdId: null,
+		owner: key, version: 0, review: null, sending: null, check: null, alert: null, createdId: null,
 		browse: 'closed', query: null, channels: Object.freeze([]), joins: Object.freeze([]),
 	});
 	const version = state.version + 1;
 	switch (event.type) {
 		case 'edit':
 			return state.sending === null ? Object.freeze({
-				...state, review: event.review, alert: null, createdId: null,
+				...state, review: event.review, createdId: null,
+				alert: state.alert === 'check-result' ? state.alert : null,
 			}) : state;
 		case 'send':
 			if (!state.review || state.review.issues.length || state.sending !== null
@@ -426,8 +436,14 @@ export function chatStep(current: ChatAccess, previous: ChatState | null, event:
 				...state, sending: null, review: null, createdId: event.channelId ?? null,
 			});
 			const alert = event.status === 403 ? 'forbidden' : refused(event.status) ? 'failed' : 'check-result';
+			if (alert === 'check-result') {
+				// Only a confirmed read started after this receipt can release the send lock.
+				return Object.freeze({ ...state, version, sending: null, alert, check: version });
+			}
 			return Object.freeze({ ...state, sending: null, alert });
 		}
+		case 'reconciled':
+			return state.check === event.token ? Object.freeze({ ...state, check: null, alert: null }) : state;
 		case 'close':
 		case 'browse':
 			return Object.freeze({

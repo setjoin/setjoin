@@ -75,6 +75,32 @@ describe('T18 task controls', () => {
 		expect(confirmTaskDelete(scope, review, true)).toMatchObject({ list: 'personal', id: '1', action: 'delete' });
 	});
 
+	it('limits assigned tasks to table status changes even when the requested view is a board', () => {
+		const assigned = { ...tasks.rows[2], status: 'needs-action' } as const;
+		const rows = [assigned, { ...assigned, id: '5', status: 'completed' }] as const;
+		for (const view of ['table', 'board'] as const) {
+			const projected = required(projectTasks(scope, { ...tasks, rows }, { ...filter, list: 'assigned', view }, text));
+			expect(projected.view).toBe('table');
+			expect(projected.clear.view).toBe('table');
+			const [open, done] = projected.rows;
+			for (const [row, action] of [[open, 'complete'], [done, 'reopen']] as const) {
+				expect(row.role).toBe('row');
+				expect(row.controls).toMatchObject([{ action, role: 'checkbox' }]);
+				expect(activateTask(scope, row, action, ' ')?.action).toBe(action);
+				for (const blocked of ['start', 'edit', 'delete'] as const) {
+					expect(activateTask(scope, row, blocked, 'click')).toBeNull();
+				}
+			}
+		}
+	});
+
+	it('rejects assigned deletion even with controls or a review copied from a personal task', () => {
+		const row = required(projectTasks(scope, tasks, filter, text)).rows[0];
+		expect(activateTask(scope, { ...row, list: 'assigned' }, 'delete', 'click')).toBeNull();
+		const review = required(activateTask(scope, row, 'delete', 'click'));
+		expect(confirmTaskDelete(scope, { ...review, list: 'assigned' }, true)).toBeNull();
+	});
+
 	it('consumes one board activation without opening details or accepting repeats', () => {
 		const board = required(projectTasks(scope, tasks, { ...filter, view: 'board' }, text));
 		const row = board.rows[0];
@@ -154,6 +180,20 @@ function submit(state: Inbox, decision: 'approve' | 'deny' | 'cancel') {
 }
 
 describe('T21 personal approvals', () => {
+	it('consumes a malformed poll once and preserves the selected draft until a fresh read', () => {
+		const selected = write(select(refresh(null), 'a'), 'keep');
+		const polling = required(approvalStep(scope, selected, { scope, type: 'poll' }));
+		const loaded = { scope, type: 'loaded', token: required(polling.poll), requests: [] } as const;
+		for (const malformed of [null, [a, a], [{ ...a, label: ' ' }]]) {
+			const rejected = required(approvalStep(scope, polling, { ...loaded, requests: malformed }));
+			expect(rejected.poll).toBeNull();
+			expect(rejected.rows).toBe(selected.rows);
+			expect(rejected.selected).toBe(selected.selected);
+			expect(approvalStep(scope, rejected, loaded)).toBe(rejected);
+			expect(refresh(rejected, []).pendingCount).toBe(0);
+		}
+	});
+
 	it('isolates drafts across reselection, queues, polls and a reused ID with a new revision', () => {
 		const first = write(select(refresh(null), 'a'), 'first');
 		const second = write(select(select(first, 'a'), 'b'), 'second');
@@ -251,6 +291,18 @@ const local = { scope, action: 'local', entries: [' TEAM@EXAMPLE.TEST '] } as co
 const channels = [{ id: 10, name: 'General' }, { id: 11, name: 'Design' }];
 
 describe('T22 reviewed conversations', () => {
+	it('ignores foreign edits while still checking the active review and same-scope edits', () => {
+		const review = required(reviewChat(access, directory, local));
+		const active = required(chatStep(access, null, { scope, type: 'edit', review }));
+		const foreign = required(reviewChat({ ...access, ...other }, { ...directory, scope: other }, {
+			...local, scope: other,
+		}));
+		const edit = { scope: other, type: 'edit', review: foreign } as const;
+		expect(chatStep(access, active, edit)).toBe(active);
+		expect(chatStep({ ...access, directory: false }, active, edit)).toBeNull();
+		expect(chatStep(access, active, { ...edit, scope })).toBeNull();
+	});
+
 	it('disambiguates names and resolves aliases and UPNs to one primary address and stable ID', () => {
 		const results = searchMembers(access, directory, 'lee');
 		expect(results.map(person => person.email)).toEqual(['lee@example.test', peer.primary]);
@@ -325,10 +377,36 @@ describe('T22 reviewed conversations', () => {
 				scope, type: 'sent', token: required(retry.sending), status: draft.action === 'create' ? 201 : 200,
 			} as const;
 			expect(chatStep(access, retry, { ...result, token, channelId: 12 })).toBe(retry);
-			expect(chatStep(access, retry, result)?.alert).toBe('check-result');
+			const uncertain = required(chatStep(access, retry, result));
+			expect(uncertain.alert).toBe('check-result');
+			expect(chatStep(access, uncertain, { scope, type: 'send' })).toBe(uncertain);
+			const changed = required(chatStep(access, uncertain, { scope, type: 'edit', review }));
+			expect(changed.alert).toBe('check-result');
+			expect(chatStep(access, changed, { scope, type: 'send' })).toBe(changed);
 			expect(chatStep(access, retry, { ...result, channelId: 12 })).toMatchObject({ createdId: 12, review: null });
 			expectFrozen(retry);
 		}
+	});
+
+	it('requires a fresh check after a fractional 4xx even if the reviewed recipient changes', () => {
+		const review = required(reviewChat(access, directory, local));
+		const edited = chatStep(access, null, { scope, type: 'edit', review });
+		const sent = required(chatStep(access, edited, { scope, type: 'send' }));
+		const token = required(sent.sending);
+		const result = required(chatStep(access, sent, { scope, type: 'sent', token, status: 403.5 }));
+		expect(result.alert).toBe('check-result');
+		const revised = required(reviewChat(access, directory, { ...local, entries: [peer.primary] }));
+		const changed = required(chatStep(access, result, { scope, type: 'edit', review: revised }));
+		expect(changed.review).toBe(revised);
+		expect(changed.alert).toBe('check-result');
+		expect(chatStep(access, changed, { scope, type: 'send' })).toBe(changed);
+		const checked = { scope, type: 'reconciled', token: required(result.check) } as const;
+		expect(checked.token).toBeGreaterThan(token);
+		expect(chatStep(access, changed, { ...checked, token })).toBe(changed);
+		expect(chatStep(access, changed, { ...checked, scope: other })).toBe(changed);
+		const reconciled = required(chatStep(access, changed, checked));
+		expect(reconciled).toMatchObject({ check: null, alert: null });
+		expect(required(chatStep(access, reconciled, { scope, type: 'send' })).sending).not.toBeNull();
 	});
 });
 
@@ -362,6 +440,9 @@ describe('T22 channel browser', () => {
 		expect(chatStep(access, reopened, join)).toBe(reopened);
 		const receipt = { scope, type: 'joined', id: 10, token: pending.joins[0].token, status: 204 } as const;
 		expect(chatStep(access, reopened, { ...receipt, id: 11 })).toBe(reopened);
+		const uncertain = required(chatStep(access, reopened, { ...receipt, status: 400.5 }));
+		expect(uncertain.joins[0].status).toBe('unknown');
+		expect(chatStep(access, uncertain, join)).toBe(uncertain);
 		const failed = required(chatStep(access, reopened, { ...receipt, status: 403 }));
 		expect(failed.joins.map(j => j.status)).toEqual(['failed', 'pending']);
 		const retry = required(chatStep(access, failed, join));
