@@ -130,7 +130,7 @@ impl<'a> ScopeTokenBindingGuard<'a> {
 
     /// Apply trusted revocation even without a request or a usable clock.
     pub fn revoke(&mut self, binding: Binding<'_>) {
-        if binding == self.expected {
+        if binding == self.expected || binding.supersedes(&self.expected) {
             self.revoked = true;
         }
     }
@@ -159,6 +159,9 @@ impl<'a> ScopeTokenBindingGuard<'a> {
             GrantStatus::Active(live) if live == self.expected => {}
             GrantStatus::Active(_) | GrantStatus::Unavailable => return Err(Denied),
         }
+        if self.revoked {
+            return Err(Denied);
+        }
 
         if now < 0 || token.nbf < 0 || token.exp <= token.nbf {
             return Err(Denied);
@@ -172,7 +175,6 @@ impl<'a> ScopeTokenBindingGuard<'a> {
             || !token.scopes.iter().all(|s| self.allowed_scopes.contains(s))
             || !required_scopes.iter().all(|s| token.scopes.contains(s))
             || !(self.proof.matches(token.confirmation) & self.proof.matches(verified_proof))
-            || self.revoked
             || now < self.last_now
         {
             return Err(Denied);

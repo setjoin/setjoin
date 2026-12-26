@@ -155,7 +155,8 @@ pub struct SamlAssertionWindowGuard<P> {
     capacity: usize,
     last_now: i64,
     provider: P,
-    used_until: HashMap<[u8; 32], i64>,
+    // Keyed by (sha256(idp_id), sha256(assertion_id)) to isolate independent IdPs.
+    used_until: HashMap<([u8; 32], [u8; 32]), i64>,
 }
 
 impl<P: SamlProvider> SamlAssertionWindowGuard<P> {
@@ -189,22 +190,32 @@ impl<P: SamlProvider> SamlAssertionWindowGuard<P> {
         assertion: &Assertion<'_>,
         now: i64,
     ) -> Result<(), Denied> {
-        if now < 0
-            || now < self.last_now
-            || expected.tenant_id != self.tenant_id
+        if expected.tenant_id != self.tenant_id
             || assertion.tenant_id != self.tenant_id
+            || !visible_uri(expected.idp_id)
+            || assertion.idp_id != expected.idp_id
+            || !xml_id(assertion.assertion_id)
         {
+            return Err(Denied);
+        }
+        // Check the replay cache unconditionally before clock, horizon, URL,
+        // or InResponseTo work. Stored entries always have expires >= 1.
+        let key = (
+            self.provider.sha256(assertion.idp_id),
+            self.provider.sha256(assertion.assertion_id),
+        );
+        if self.used_until.get(&key).is_some_and(|until| *until > now) {
+            return Err(Denied);
+        }
+        if now < 0 || now < self.last_now {
             return Err(Denied);
         }
         let expires = assertion.valid_until(now, self.skew_seconds)?;
         if !assertion.signature.is_some_and(VerifiedSignature::allowed)
-            || !visible_uri(expected.idp_id)
             || !visible_uri(expected.expected_audience)
             || !visible_uri(expected.expected_acs_url)
-            || assertion.idp_id != expected.idp_id
             || assertion.audience != expected.expected_audience
             || assertion.acs_url != expected.expected_acs_url
-            || !xml_id(assertion.assertion_id)
             || !xml_id(expected.request_id)
             || !xml_id(assertion.in_response_to)
             || !self.provider.valid_acs(expected.expected_acs_url)
@@ -216,10 +227,6 @@ impl<P: SamlProvider> SamlAssertionWindowGuard<P> {
             return Err(Denied);
         }
 
-        let key = self.provider.sha256(assertion.assertion_id);
-        if self.used_until.get(&key).is_some_and(|until| *until > now) {
-            return Err(Denied);
-        }
         // Fence clock rollback before any expiry removal, even if a later
         // allocation fails. Never evict a live entry to make room.
         self.last_now = now;
