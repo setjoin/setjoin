@@ -1802,6 +1802,23 @@ transfer stays disabled. Live server enforcement and admin readback, participant
 UI, media and second-device checks, and an approved isolated Teams comparison
 remain pending. No rollout or live authorization is implied.
 
+
+### Webinars and large events (G19, #1198)
+
+[`webinarLargeEvent.ts`](src/lib/collab/webinarLargeEvent.ts) is a pure,
+default-OFF Stage 0 [synthetic preview](src/lib/collab/webinarLargeEvent.test.ts).
+Registration and waiting confer no live rights. Cancellation overrides admission.
+Re-registration needs a fresh generation for both the link and admission.
+Only the organizer sees the minimal roster and pending question IDs. Attendees
+can submit questions for review but cannot publish media or enter backstage.
+Opening requires verified capacity, license and media. The preview counts the
+organizer and admitted participants against capacity.
+
+Live server enforcement and revocation, UI, second-device and media checks,
+licensed load testing and isolated Teams comparison remain pending.
+
+---
+
 ### Apps launcher (`src/routes/apps/+page.svelte`)
 
 - The launcher uses the current discovery document and the deployment’s name and logo with a SetJoin fallback. Tagline, sign-out and progress text follow the active locale. Sign-out is single-flight.
