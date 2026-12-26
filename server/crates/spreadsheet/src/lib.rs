@@ -129,6 +129,7 @@ pub mod print_pdf;
 mod recalc;
 mod receipt;
 mod spill;
+pub mod spill_dependency_guard;
 mod styles;
 mod sum;
 mod table;
