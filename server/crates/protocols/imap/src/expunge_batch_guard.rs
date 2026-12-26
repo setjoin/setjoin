@@ -12,6 +12,7 @@ use crate::shared_namespace::{Grant, Permission};
 /// Even an uncompressed VANISHED set of ten-digit UIDs fits one line.
 pub const MAX_BATCH_UIDS: usize = 4_096;
 const MAX_GRANT_ENTRIES: usize = 32;
+const MAX_MODSEQ: u64 = i64::MAX as u64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Message {
@@ -128,7 +129,7 @@ pub fn plan_uid_expunge(
     }
     if checkpoint != selected.checkpoint
         || checkpoint.uid_validity == 0
-        || checkpoint.highest_modseq == 0
+        || !(1..=MAX_MODSEQ).contains(&checkpoint.highest_modseq)
     {
         return Err(Error::StaleCheckpoint);
     }
@@ -171,7 +172,7 @@ pub fn plan_uid_expunge(
             modseq,
         });
     }
-    if !targets.is_empty() && checkpoint.highest_modseq == u64::MAX {
+    if !targets.is_empty() && checkpoint.highest_modseq == MAX_MODSEQ {
         return Err(Error::StaleCheckpoint);
     }
     Ok(Batch {
@@ -204,7 +205,7 @@ impl Batch {
         let valid_state = if removed.is_empty() {
             after.highest_modseq == before
         } else {
-            after.highest_modseq > before
+            after.highest_modseq > before && after.highest_modseq <= MAX_MODSEQ
         };
         if after.uid_validity != self.checkpoint.uid_validity || !valid_state {
             return Err(Error::StaleCheckpoint);
@@ -455,6 +456,40 @@ mod tests {
             plan(&[message(1, 1), bad], "1"),
             Err(Error::StaleCheckpoint)
         );
+    }
+
+    #[test]
+    fn bigint_ceiling_allows_only_no_ops_and_bounds_commit_evidence() -> Result<(), Error> {
+        let at = |highest_modseq| Checkpoint {
+            highest_modseq,
+            ..NOW.checkpoint
+        };
+        let batch = |highest, set: &str| {
+            let checkpoint = at(highest);
+            plan_uid_expunge(
+                Selection {
+                    checkpoint,
+                    ..SELECTED
+                },
+                Snapshot { checkpoint, ..NOW },
+                &[message(1, 7)],
+                set,
+                1,
+            )
+        };
+        let ceiling = i64::MAX as u64;
+        assert_eq!(batch(ceiling, "7"), Err(Error::StaleCheckpoint));
+        assert!(batch(ceiling, "8")?.targets().is_empty());
+        assert_eq!(batch(ceiling + 1, "8"), Err(Error::StaleCheckpoint));
+        assert_eq!(
+            batch(ceiling - 1, "7")?.committed(KEY, at(ceiling), &[7]),
+            Ok(Removals::Expunge(vec![1]))
+        );
+        assert_eq!(
+            batch(ceiling - 1, "7")?.committed(KEY, at(ceiling + 1), &[7]),
+            Err(Error::StaleCheckpoint)
+        );
+        Ok(())
     }
 
     #[test]

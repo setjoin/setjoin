@@ -205,12 +205,13 @@ pub fn plan_notebook_share<'a>(
         if !row.active_at(now, policy)? {
             continue;
         }
+        if recipients.contains(&row.grant.recipient_id) {
+            return Err(ShareError::DuplicateRecipient);
+        }
         if recipients.len() >= policy.max_active_grants {
             return Err(ShareError::GrantLimit);
         }
-        if !recipients.insert(row.grant.recipient_id) {
-            return Err(ShareError::DuplicateRecipient);
-        }
+        recipients.insert(row.grant.recipient_id);
         if row.grant.external() {
             external_recipients = external_recipients
                 .checked_add(1)
@@ -290,6 +291,12 @@ mod tests {
             ..INTERNAL
         };
         let batch = [EXTERNAL, another];
+        for duplicate in [INTERNAL, EXTERNAL, another] {
+            assert_eq!(
+                plan(&book, &[EXTERNAL, another, duplicate]),
+                Err(ShareError::DuplicateRecipient)
+            );
+        }
         assert_eq!(
             plan(&book, &batch),
             Ok(SharePlan {

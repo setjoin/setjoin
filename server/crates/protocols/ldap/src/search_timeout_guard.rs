@@ -4,6 +4,7 @@
 //! apply. This module does not install itself on the listener.
 #![forbid(unsafe_code)]
 
+use crate::ad_schema_map::{map_ad_attributes, AdAttributes};
 use crate::gal_filter::{
     MAX_ASSERTION_BYTES, MAX_DEPTH, MAX_NODES, MAX_REQUESTED_ATTRIBUTES, MAX_WILDCARDS,
 };
@@ -15,7 +16,9 @@ use ldap3_proto::proto::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
-use LdapResultCode::{AdminLimitExceeded, InappropriateAuthentication, ProtocolError};
+use LdapResultCode::{
+    AdminLimitExceeded, InappropriateAuthentication, InvalidDNSyntax, ProtocolError,
+};
 
 pub const MAX_SIZE_LIMIT: i32 = 1_000;
 pub const MAX_TIME_LIMIT_SECONDS: i32 = 300;
@@ -54,34 +57,76 @@ pub fn validate_bind(request: &LdapBindRequest) -> Result<(), LdapResultCode> {
     let LdapBindCred::Simple(password) = &request.cred else {
         return Err(LdapResultCode::AuthMethodNotSupported);
     };
-    // The listener also accepts addresses in the name field.
     if request.dn.len() > MAX_DN_BYTES
         || password.len() > MAX_PASSWORD_BYTES
-        || !safe_text(&request.dn)
-        || !safe_text(password)
+        || password.trim().is_empty()
+        || password.chars().any(forbidden_text)
     {
         return Err(InappropriateAuthentication);
     }
-    if request
+    // A leading CN is always a DN to the listener. Other simple addresses
+    // may legitimately have '=' in the local part.
+    let leading_cn = request
         .dn
-        .get(..3)
-        .is_some_and(|s| s.eq_ignore_ascii_case("cn="))
+        .split_once('=')
+        .is_some_and(|(attr, _)| attr.eq_ignore_ascii_case("cn"));
+    if !leading_cn
+        && request.dn.contains('@')
+        && map_ad_attributes(AdAttributes {
+            mail: Some(&request.dn),
+            ..Default::default()
+        })
+        .is_ok()
     {
-        validate_dn(&request.dn).map_err(|_| InappropriateAuthentication)?;
+        return Ok(());
+    }
+    validate_name(&request.dn).map_err(|_| InappropriateAuthentication)
+}
+
+fn validate_name(dn: &str) -> Result<(), LdapResultCode> {
+    validate_dn(dn).map_err(|_| InvalidDNSyntax)?;
+    // The schema validator owns syntax. Apply this guard's extra character
+    // restrictions to the decoded octets too, without reinterpreting escapes.
+    let mut decoded = Vec::new();
+    let text = if dn.contains('\\') {
+        decoded
+            .try_reserve_exact(dn.len())
+            .map_err(|_| AdminLimitExceeded)?;
+        let mut bytes = dn.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte != b'\\' {
+                decoded.push(byte);
+                continue;
+            }
+            let first = bytes.next().ok_or(InvalidDNSyntax)?;
+            if first.is_ascii_hexdigit() {
+                let pair = [first, bytes.next().ok_or(InvalidDNSyntax)?];
+                let hex = std::str::from_utf8(&pair).map_err(|_| InvalidDNSyntax)?;
+                decoded.push(u8::from_str_radix(hex, 16).map_err(|_| InvalidDNSyntax)?);
+            } else {
+                decoded.push(first);
+            }
+        }
+        std::str::from_utf8(&decoded).map_err(|_| InvalidDNSyntax)?
+    } else {
+        dn
+    };
+    if text.chars().any(forbidden_name) {
+        return Err(InvalidDNSyntax);
     }
     Ok(())
 }
 
-fn safe_text(value: &str) -> bool {
-    !value.trim().is_empty()
-        && !value.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
-                        | '\u{2066}'..='\u{206f}' | '\u{feff}'
-                )
-        })
+fn forbidden_text(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}' | '\u{feff}')
+}
+
+fn forbidden_name(c: char) -> bool {
+    forbidden_text(c)
+        || matches!(c, '\u{00ad}' | '\u{034f}' | '\u{180e}' | '\u{200b}'
+            | '\u{2060}'..='\u{2065}' | '\u{e0000}'..='\u{e007f}')
 }
 
 pub struct SearchTimeoutGuard {
@@ -123,7 +168,7 @@ impl SearchTimeoutGuard {
             _ => return Err(LdapResultCode::UnwillingToPerform),
         }
         if !request.base.is_empty() {
-            validate_dn(&request.base).map_err(|_| LdapResultCode::InvalidDNSyntax)?;
+            validate_name(&request.base)?;
         }
         let entries = clamp_limit(request.sizelimit, self.policy.max_entries)?;
         let seconds = clamp_limit(request.timelimit, self.policy.max_seconds)?;
@@ -231,16 +276,13 @@ impl FilterBudget {
                 self.charge_wildcards(1)
             }
             LdapFilter::Equality(name, value) | LdapFilter::Approx(name, value) => {
-                self.assertion(name, std::iter::once(value))
+                self.assertion(name, std::iter::once(value), &[])
             }
             LdapFilter::Substring(name, parts) => {
                 // One gap plus one for each interior component. Charge before
                 // iterating so even empty fragments cannot bypass the bound.
                 self.charge_wildcards(parts.any.len().checked_add(1).ok_or(AdminLimitExceeded)?)?;
-                self.assertion(
-                    name,
-                    parts.initial.iter().chain(&parts.any).chain(&parts.final_),
-                )
+                self.assertion(name, parts.initial.iter().chain(&parts.final_), &parts.any)
             }
             _ => Err(LdapResultCode::InappropriateMatching),
         }
@@ -257,13 +299,22 @@ impl FilterBudget {
     fn assertion<'a>(
         &mut self,
         name: &str,
-        parts: impl Iterator<Item = &'a String>,
+        endpoints: impl Iterator<Item = &'a String>,
+        any: &'a [String],
     ) -> Result<(), LdapResultCode> {
         validate_oid(name).map_err(|_| ProtocolError)?;
         let mut bytes = MAX_ASSERTION_BYTES;
-        for part in parts {
+        for (part, interior) in endpoints
+            .map(|s| (s, false))
+            .chain(any.iter().map(|s| (s, true)))
+        {
             bytes = bytes.checked_sub(part.len()).ok_or(AdminLimitExceeded)?;
-            if !safe_text(part) || part.contains('*') {
+            // A space between wildcards is significant, as in (cn=John* *Smith).
+            if part.is_empty()
+                || (!interior && part.trim().is_empty())
+                || part.chars().any(forbidden_name)
+                || part.contains('*')
+            {
                 return Err(ProtocolError);
             }
             // The current directory matcher uses ILIKE for textual searches.
@@ -281,8 +332,8 @@ mod tests {
     use super::*;
     use ldap3_proto::proto::LdapSubstringFilter;
     use LdapResultCode::{
-        Busy, InappropriateMatching, InsufficentAccessRights, InvalidDNSyntax, OperationsError,
-        SizeLimitExceeded, TimeLimitExceeded, UnwillingToPerform,
+        Busy, InappropriateMatching, InsufficentAccessRights, OperationsError, SizeLimitExceeded,
+        TimeLimitExceeded, UnwillingToPerform,
     };
 
     const POLICY: SearchPolicy = SearchPolicy {
@@ -376,6 +427,39 @@ mod tests {
         );
         bind.version = 2;
         assert_eq!(validate_bind(&bind), Err(ProtocolError));
+    }
+
+    #[test]
+    fn bind_checks_all_dn_attributes_and_still_accepts_simple_addresses() {
+        let bind = |dn: &str| {
+            validate_bind(&LdapBindRequest {
+                version: 3,
+                dn: dn.into(),
+                cred: LdapBindCred::Simple("x".into()),
+            })
+        };
+        for name in [
+            "Ada+tag@example.test",
+            "Ada+tag=42@example.test",
+            "UID=ada,ou=People",
+            r"ou=Smith\, John,dc=example",
+            r"uid=J\C3\B6rg",
+            r"uid=literal\\E2\\80\\8B",
+        ] {
+            assert_eq!(bind(name), Ok(()));
+        }
+        for name in [
+            "bad-dn",
+            "uid=",
+            "ou=People,dc=",
+            r"uid=bad\00",
+            r"uid=a\E2\80\8Bb",
+            r"uid=a\F3\A0\80\81b",
+            "uid=a\u{200b}b",
+            "uid=a@example.test,broken",
+        ] {
+            assert_eq!(bind(name), Err(InappropriateAuthentication));
+        }
     }
 
     #[test]
@@ -535,6 +619,30 @@ mod tests {
     }
 
     #[test]
+    fn only_interior_substring_fragments_may_be_whitespace() {
+        let substring = |first: &str, middle: &str, last: &str| {
+            check_filter(LdapFilter::Substring(
+                "cn".into(),
+                LdapSubstringFilter {
+                    initial: Some(first.into()),
+                    any: vec![middle.into()],
+                    final_: Some(last.into()),
+                },
+            ))
+        };
+        assert_eq!(substring("John", " ", "Smith"), Ok(()));
+        for invalid in ["", "\t", "\n", "*", "\u{2028}", "\u{200b}"] {
+            assert_eq!(substring("John", invalid, "Smith"), Err(ProtocolError));
+        }
+        assert_eq!(substring(" ", "x", "Smith"), Err(ProtocolError));
+        assert_eq!(substring("John", "x", " "), Err(ProtocolError));
+        assert_eq!(
+            check_filter(LdapFilter::Equality("cn".into(), " ".into())),
+            Err(ProtocolError)
+        );
+    }
+
+    #[test]
     fn combines_substring_parts_and_wildcards_across_branches() {
         use LdapFilter::*;
         let substring = |parts| Substring("cn".into(), parts);
@@ -598,7 +706,12 @@ mod tests {
             assert_eq!(format!("{error:?}"), "Some(ProtocolError)");
         }
         req.filter = request().filter;
-        for base in [r"cn=private-dn\E2\80\AE", "cn=private-dn\u{2028}", "bad-dn"] {
+        for base in [
+            r"cn=private-dn\E2\80\AE",
+            r"ou=a\E2\80\8B",
+            "cn=private-dn\u{2028}",
+            "bad-dn",
+        ] {
             req.base = base.into();
             let error = guard.admit(Some(USER), &mut req).err();
             assert_eq!(error, Some(InvalidDNSyntax));

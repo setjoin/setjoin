@@ -10,6 +10,7 @@ use crate::thread_depth_budget::{BudgetError, MessageReactions, ThreadDepthBudge
 use std::collections::HashMap;
 
 pub const MAX_TRACKED_ACTORS: usize = 4_096;
+pub const MAX_TENANT_ACTORS: usize = MAX_TRACKED_ACTORS / 4;
 pub const BURST: u64 = 10;
 pub const INTERVAL_MS: u64 = 1_000;
 const REFILL_MS: u64 = BURST * INTERVAL_MS;
@@ -103,15 +104,20 @@ impl ReactionRateGuard {
             return Ok(());
         }
 
-        if self.tat_ms.len() >= MAX_TRACKED_ACTORS {
+        let next = now_ms.checked_add(INTERVAL_MS).ok_or(Denial::InvalidTime)?;
+        if self.tat_ms.len() >= MAX_TENANT_ACTORS {
             // Forget only fully refilled actors. Eviction of live debt would
             // allow a new burst by cycling through enough distinct accounts.
             self.tat_ms.retain(|_, tat| *tat > now_ms);
-            if self.tat_ms.len() >= MAX_TRACKED_ACTORS {
+            let tenant_actors = self
+                .tat_ms
+                .keys()
+                .filter(|(tenant, _)| *tenant == key.0)
+                .count();
+            if tenant_actors >= MAX_TENANT_ACTORS || self.tat_ms.len() >= MAX_TRACKED_ACTORS {
                 return Err(Denial::AtCapacity);
             }
         }
-        let next = now_ms.checked_add(INTERVAL_MS).ok_or(Denial::InvalidTime)?;
         self.tat_ms.try_reserve(1).map_err(|_| Denial::AtCapacity)?;
         self.tat_ms.insert(key, next);
         Ok(())
@@ -526,9 +532,26 @@ mod tests {
     }
 
     #[test]
-    fn capacity_reclaims_only_fully_refilled_actors() {
+    fn global_capacity_still_applies_across_tenants() {
         let mut guard = ReactionRateGuard::default();
-        for user_id in (1_i64..).take(MAX_TRACKED_ACTORS) {
+        for tenant_id in (1_i64..).take(MAX_TRACKED_ACTORS) {
+            let actor = Actor { tenant_id, ..ACTOR };
+            assert!(add(&mut guard, actor, 2, "👍", 0).is_ok());
+        }
+        let next = Actor {
+            tenant_id: i64::MAX,
+            ..ACTOR
+        };
+        assert_eq!(add(&mut guard, next, 2, "👍", 999), Err(AtCapacity));
+        assert_eq!(guard.tat_ms.len(), MAX_TRACKED_ACTORS);
+        assert!(add(&mut guard, next, 2, "👍", 1_000).is_ok());
+        assert_eq!(guard.tat_ms.len(), 1);
+    }
+
+    #[test]
+    fn tenant_capacity_reclaims_only_fully_refilled_actors() {
+        let mut guard = ReactionRateGuard::default();
+        for user_id in (1_i64..).take(MAX_TENANT_ACTORS) {
             assert!(add(&mut guard, Actor { user_id, ..ACTOR }, 2, "👍", 0).is_ok());
         }
         let next = Actor {
@@ -539,9 +562,14 @@ mod tests {
             assert!(add(&mut guard, ACTOR, 2, "👍", 0).is_ok());
         }
         assert_eq!(add(&mut guard, next, 2, "👍", 999), Err(AtCapacity));
-        assert_eq!(guard.tat_ms.len(), MAX_TRACKED_ACTORS);
+        assert_eq!(guard.tat_ms.len(), MAX_TENANT_ACTORS);
+        let other = Actor {
+            tenant_id: 2,
+            ..next
+        };
+        assert!(add(&mut guard, other, 2, "👍", 999).is_ok());
         assert!(add(&mut guard, next, 2, "👍", 1_000).is_ok());
-        assert_eq!(guard.tat_ms.len(), 2);
+        assert_eq!(guard.tat_ms.len(), 3);
         assert!(add(&mut guard, ACTOR, 2, "👍", 1_000).is_ok());
         assert_eq!(
             add(&mut guard, ACTOR, 2, "👍", 1_000),
