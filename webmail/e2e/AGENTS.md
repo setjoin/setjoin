@@ -7,7 +7,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Stack and phase evidence](DOX.md#stack) and [local ports, cleanup and self-tests](DOX.md#local-stack-checks)
 - [Browser coverage details](DOX.md#browser-coverage-details), [inbox and drafts](DOX.md#inbox-and-draft-checks-902), [single submit](DOX.md#single-task-submit-945), [navigation checks](DOX.md#browser-navigation-checks) and [continuation documents](DOX.md#continuation-document)
 - [Logs, audit, alerts, jobs and trace review](DOX.md#browser-coverage-details) — real-browser width/keyboard/touch evidence in `admin-logs-review.spec.ts`
-- [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria) and [nightly dates and phase timing](DOX.md#offline-nightly-review), plus [same-revision candidate review](DOX.md#same-revision-candidate-review)
+- [PR checks, merge queue and graduation criteria](DOX.md#ci-posture--graduation-criteria) and [nightly dates and phase timing](DOX.md#offline-nightly-review), plus [same-revision candidate review](DOX.md#same-revision-candidate-review)
 - [Evidence review](DOX.md#evidence-review) checks simulated purges, holds and selected MBOX bytes
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures and isolated policy setup](DOX.md#seeded-fixtures-fixturesseedsql)

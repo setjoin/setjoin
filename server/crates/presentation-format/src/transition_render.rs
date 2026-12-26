@@ -104,6 +104,7 @@ pub enum TransitionPatternParam {
     Orientation(TransitionOrientation),
     Corner(OrdinalDirection),
     WheelSpokes(u8),
+    Texture(crate::TextureEffect),
 }
 
 /// Deterministic compositing descriptor for a slide transition at normalized
@@ -123,8 +124,10 @@ pub struct TransitionFrameDescriptor {
     pub black_backdrop_opacity: f64,
     /// `true` for patterned/multi-region mask effects (`dissolve`, `blinds`,
     /// `checker`, `comb`, `strips`, `randomBar`, `circle`, `diamond`, `plus`,
-    /// `wheel`) whose full visual mask decomposes into sub-regions beyond a
+    /// `wheel`, `wedge`, `newsflash`, textures) whose full visual mask decomposes into sub-regions beyond a
     /// single rectangle.
+    /// Use [`Self::composite_pattern`] for these frames. Incoming opacity
+    /// represents fallback fade progress, never a second alpha multiplier.
     pub uses_pattern_mask: bool,
     /// Optional direction/orientation/spoke parameter for patterned and radial
     /// mask effects; `None` for non-parameterized or non-patterned effects.
@@ -510,9 +513,13 @@ pub fn evaluate_transition_frame(
         | TransitionEffect::Comb { .. }
         | TransitionEffect::Strips { .. }
         | TransitionEffect::RandomBar { .. }
+        | TransitionEffect::Texture(_)
+        | TransitionEffect::Wedge
+        | TransitionEffect::Newsflash
         | TransitionEffect::Circle
         | TransitionEffect::Diamond
         | TransitionEffect::Plus
+        | TransitionEffect::WheelReverse { .. }
         | TransitionEffect::Wheel { .. } => {
             uses_pattern_mask = true;
             pattern_param = match effect {
@@ -522,9 +529,10 @@ pub fn evaluate_transition_frame(
                 | TransitionEffect::RandomBar { orient } => {
                     Some(TransitionPatternParam::Orientation(*orient))
                 }
+                TransitionEffect::Texture(effect) => Some(TransitionPatternParam::Texture(*effect)),
                 TransitionEffect::Strips { dir } => Some(TransitionPatternParam::Corner(*dir)),
-                TransitionEffect::Wheel { spokes } => {
-                    Some(TransitionPatternParam::WheelSpokes(*spokes))
+                TransitionEffect::Wheel { spokes } | TransitionEffect::WheelReverse { spokes } => {
+                    Some(TransitionPatternParam::WheelSpokes((*spokes).clamp(1, 8)))
                 }
                 _ => None,
             };

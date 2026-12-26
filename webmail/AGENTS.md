@@ -20,7 +20,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Design system — setjoin flat/indigo](DOX.md#design-system--setjoin-flatindigo)
   - [Keyboard and touch](DOX.md#accessibility), [UI primitive library (`src/lib/components/ui/`)](DOX.md#ui-primitive-library-srclibcomponentsui) and [input descriptions](src/lib/components/ui/DOX.md#forms)
   - [JMAP client pattern](DOX.md#jmap-client-pattern)
-  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
+  - [e2e suite](DOX.md#e2e-suite), [continuation checks](e2e/DOX.md#continuation-document), [local stack checks](e2e/DOX.md#local-stack-checks) and [browser queue](e2e/DOX.md#ci-posture--graduation-criteria) and [nightly and candidate evidence](e2e/DOX.md#offline-nightly-review)
   - [API paths — everything under `/api`](DOX.md#api-paths--everything-under-api) and [guest invitation acceptance](src/routes/guest-invite/accept/+page.svelte) — disclosure, policy checks and activation outcomes
   - [Public booking](DOX.md#public-booking) — local weeks, conflict recovery, verification and cancellation receipts
   - [Booking availability](DOX.md#booking-availability) — owner schedules, save checks and public links
@@ -41,7 +41,7 @@ Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway
   - [Directory (`src/routes/directory/+page.svelte`)](DOX.md#directory-srcroutesdirectorypagesvelte)
   - [Reminders (`src/lib/components/RemindersWindow.svelte`, A6)](DOX.md#reminders-srclibcomponentsreminderswindowsvelte-a6)
   - [Approvals](DOX.md#approvals-srcroutesapprovalspagesvelte) — request drafts, queue checks, decision receipts and mail delivery references
-  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1)
+  - [Drive (`src/routes/drive/+page.svelte`, P1)](DOX.md#drive-srcroutesdrivepagesvelte-p1) — [Office keyboard access and save feedback](DOX.md#office-editor-entry-points)
   - [Guest G4 Drive view-only behavior](DOX.md#guest-g4-drive-view-only-behavior)
   - [Chat (`src/routes/chat/+page.svelte`, A1 Task 13 — shell only)](DOX.md#chat-srcrouteschatpagesvelte-a1-task-13--shell-only) — verified DM participants and channel membership
   - [Meet (`src/routes/meet/+page.svelte`, B1 core + B2 recording)](DOX.md#meet-srcroutesmeetpagesvelte-b1-core--b2-recording) — joining by link, checking creation receipts and leaving the public wait

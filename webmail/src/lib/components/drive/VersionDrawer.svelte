@@ -1,7 +1,9 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { hasActiveEscapeLayer } from '$lib/actions/focusTrap';
+	import type { VersionStatus } from '$lib/drive/versionSave.svelte';
+	import { tick, untrack } from 'svelte';
 	import type { DriveNode, DriveVersion, DriveBranch } from '$lib/drive/api';
 	import * as api from '$lib/drive/api';
 	import { contentUrl } from '$lib/drive/api';
@@ -12,7 +14,7 @@
 	import Icon from '$lib/components/Icon.svelte';
 	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
-	import { driveErrorMessage } from '$lib/drive/errors';
+	import { driveErrorMessage, editorErrorKey } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
 	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
@@ -20,6 +22,7 @@
 
 	let {
 		node,
+		versionStatus,
 		spaceId = 0,
 		versions,
 		versionsError = '',
@@ -37,6 +40,7 @@
 		onRetryVersions,
 	}: {
 		node: DriveNode;
+		versionStatus?: VersionStatus;
 		spaceId?: number;
 		versions: DriveVersion[];
 		versionsError?: string;
@@ -62,7 +66,34 @@
 	let officeChoices = $state<api.OfficeChoice[]>([]);
 	let localOfficeChoices = $state<Array<{ id: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'; label: string }>>([]);
 	let officeLoading = $state(false);
-	let officeError = $state('');
+	const uid = $props.id();
+	const family = $derived(node.name.match(/\.(docx|xlsx|pptx)$/i)?.[1].toLowerCase());
+	const context = $derived(family ? t(`drive.office.${family}`) + ' · ' + node.name : node.name);
+	let notice = $state<VersionStatus>();
+	const message = $derived(notice ? t(notice.message) : '');
+	$effect(() => {
+		void node.id;
+		notice = versionStatus;
+	});
+
+	// Overlay focus and Escape belong to the shared trap. Wide drawers are non-modal.
+	function enterDrawer(heading: HTMLElement) {
+		const pane = heading.closest<HTMLElement>('[data-drawer-mode="inline"]');
+		if (!pane) return;
+		heading.focus();
+		function handleKey(event: KeyboardEvent) {
+			if (!pane?.contains(document.activeElement)) return;
+			if (event.key !== 'Escape' || event.defaultPrevented || hasActiveEscapeLayer()) return;
+			event.preventDefault();
+			onClose();
+		}
+		document.addEventListener('keydown', handleKey);
+		return { destroy: () => document.removeEventListener('keydown', handleKey) };
+	}
+
+	function reject(error: unknown, fallback?: string) {
+		notice = { message: editorErrorKey(error, fallback), urgent: true };
+	}
 	let officeRequestSeq = 0;
 
 	$effect(() => {
@@ -71,7 +102,7 @@
 		const native = hasCapability('driveMirror') && getNative().driveMirror?.version === 3;
 		officeChoices = [];
 		localOfficeChoices = [];
-		officeError = '';
+		officeLoading = false;
 		void api.officeChoices(nodeId, native ? 'electron' : 'web').then(async (result) => {
 			if (reqId !== officeRequestSeq || node.id !== nodeId) return;
 			officeChoices = result.choices.filter((choice) => choice.available);
@@ -84,12 +115,13 @@
 			// Provider discovery is progressive enhancement: OFF/older servers keep
 			// the existing preview/download/version actions without a warning.
 		});
+		return () => { officeRequestSeq++; };
 	});
 
 	async function openOnline(choice: api.OfficeChoice): Promise<void> {
 		if (!node.headVersionId || officeLoading) return;
 		officeLoading = true;
-		officeError = '';
+		const request = officeRequestSeq;
 		try {
 			const launch = await api.officeLaunch(node.id, {
 				baseVersionId: node.headVersionId,
@@ -97,6 +129,7 @@
 				deviceId: crypto.randomUUID(),
 				cohortKey: `file-${node.id}`,
 			});
+			if (request !== officeRequestSeq || !canWrite) return;
 			const form = document.createElement('form');
 			form.method = 'POST';
 			form.action = launch.editorUrl;
@@ -109,32 +142,42 @@
 				input.type = 'hidden'; input.name = name; input.value = value; form.append(input);
 			}
 			document.body.append(form);
-			form.submit();
-			form.remove();
+			try {
+				form.submit();
+				notice = undefined;
+			} finally {
+				form.remove();
+			}
 		} catch (e) {
-			officeError = driveErrorMessage(e);
+			if (request === officeRequestSeq) reject(e);
 		} finally {
-			officeLoading = false;
+			if (request === officeRequestSeq) officeLoading = false;
 		}
 	}
 
 	async function openLocal(appId: 'microsoft-office' | 'wps-office' | 'libreoffice' | 'collabora-office'): Promise<void> {
-		officeError = '';
+		if (officeLoading) return;
+		const request = officeRequestSeq;
+		officeLoading = true;
 		try {
-			if (spaceId <= 0) throw new Error(t('drive.office.open_failed'));
-			await getNative().driveMirror?.openOffice(spaceId, node.id, appId);
+			const mirror = getNative().driveMirror;
+			if (spaceId <= 0 || !mirror) throw new Error();
+			await mirror.openOffice(spaceId, node.id, appId);
+			if (request === officeRequestSeq) notice = undefined;
 		} catch (e) {
-			officeError = e instanceof Error ? e.message : t('drive.office.open_failed');
+			if (request === officeRequestSeq) reject(e, 'drive.office.open_failed');
+		} finally {
+			if (request === officeRequestSeq) officeLoading = false;
 		}
 	}
 
 	function pickFile() {
-		fileInput?.click();
+		if (!versionStatus?.saving) fileInput?.click();
 	}
 
 	function handleFileChange(e: Event) {
 		const file = (e.target as HTMLInputElement).files?.[0];
-		if (file) onUploadNewVersion(file);
+		if (file && !versionStatus?.saving) onUploadNewVersion(file);
 		(e.target as HTMLInputElement).value = '';
 	}
 
@@ -192,7 +235,7 @@
 	// ── P4: version labels ───────────────────────────────────────────────────
 	let addingLabelFor = $state<number | null>(null);
 	let labelValue = $state('');
-	let error = $state('');
+	let labelBusy = $state(false);
 
 	// ── H0: normalized file history ──────────────────────────────────────────
 	// History is deliberately additive.  The existing version/branch actions
@@ -377,25 +420,48 @@
 		};
 	});
 
+	function focusInput(input: HTMLInputElement) {
+		input.focus();
+	}
+
+	async function finishLabel() {
+		const group = document.activeElement?.matches('.vd__label-input') ? document.activeElement.closest('.vd__labels') : null;
+		addingLabelFor = null;
+		labelValue = '';
+		await tick();
+		group?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
+	}
+
 	async function submitLabel(versionId: number): Promise<void> {
+		const target = node.id;
 		const label = labelValue.trim();
-		if (!label) return;
+		if (!label || labelBusy) return;
+		labelBusy = true;
 		try {
 			await api.setLabel(versionId, label);
-			labelValue = '';
-			addingLabelFor = null;
+			if (target !== node.id) return;
+			if (addingLabelFor === versionId) await finishLabel();
+			notice = { message: 'drive.office.labelSaved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (target === node.id) reject(e);
+		} finally {
+			labelBusy = false;
 		}
 	}
 
-	async function removeVersionLabel(versionId: number, label: string): Promise<void> {
+	async function removeVersionLabel(versionId: number, label: string, trigger: HTMLButtonElement): Promise<void> {
+		const target = node.id;
 		try {
 			await api.removeLabel(versionId, label);
+			if (target !== node.id) return;
+			if (document.activeElement === trigger) {
+				trigger.closest('.vd__labels')?.querySelector<HTMLButtonElement>('.vd__add button')?.focus();
+			}
+			notice = { message: 'drive.office.labelRemoved' };
 			onLabelsChanged?.();
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (target === node.id) reject(e);
 		}
 	}
 
@@ -437,7 +503,7 @@
 		try {
 			await driveWatches.toggle(node.id);
 		} catch (e) {
-			error = driveErrorMessage(e);
+			reject(e);
 		}
 	}
 </script>
@@ -446,7 +512,8 @@
 	{open}
 	{mode}
 	title={node.name}
-	ariaLabel={t('drive.version.timeline')}
+	class="version-drawer"
+	ariaLabel={family ? t('drive.version.timeline') + ' · ' + context : t('drive.version.timeline')}
 	size="compact"
 	{onClose}
 >
@@ -474,6 +541,9 @@
 		</IconButton>
 	{/snippet}
 
+	{#key node.id}
+		<h2 class="vd__context" tabindex="-1" use:enterDrawer id={uid}>{context}</h2>
+	{/key}
 	{#if node.lock}
 		<span class="vd__presence" aria-live="polite">
 			<Icon name="Lock" size={12} />
@@ -491,20 +561,25 @@
 				aria-hidden="true"
 				tabindex="-1"
 			/>
-			<Button variant="secondary" size="sm" onclick={pickFile}>{t('drive.upload.drop')}</Button>
+			{#if officeChoices.length}<span class="sr-only" id={uid + "-online"}>{t('drive.office.online')}</span>{/if}
+			{#if localOfficeChoices.length}<span class="sr-only" id={uid + "-local"}>{t('drive.office.local')}</span>{/if}
 			{#each officeChoices as choice (choice.providerId)}
-				<Button variant="primary" size="sm" onclick={() => openOnline(choice)} disabled={officeLoading}>
+				<Button variant="secondary" size="sm" onclick={() => openOnline(choice)} aria-disabled={officeLoading || !node.headVersionId} aria-describedby={uid + ' ' + uid + '-online'}>
 					{t('drive.office.edit_online', { provider: choice.providerId })}
 				</Button>
 			{/each}
 			{#each localOfficeChoices as app (app.id)}
-				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)}>
+				<Button variant="secondary" size="sm" onclick={() => openLocal(app.id)} aria-disabled={officeLoading} aria-describedby={uid + ' ' + uid + '-local'}>
 					{t('drive.office.open_local', { app: app.label })}
 				</Button>
 			{/each}
+			<Button variant="secondary" size="sm" onclick={pickFile} aria-disabled={versionStatus?.saving} aria-describedby={uid}>
+				{family ? t('drive.office.upload') : t('drive.upload.drop')}
+			</Button>
 		</div>
-		{#if officeError}<p class="vd__error" role="alert">{officeError}</p>{/if}
 	{/if}
+	<div aria-live="polite" aria-atomic="true">{notice?.urgent ? '' : message}</div>
+	<div class:vd__error={notice?.urgent} aria-live="assertive" aria-atomic="true">{notice?.urgent ? message : ''}</div>
 
 	{#if loading}
 		<div class="vd__loading"><Spinner /></div>
@@ -516,9 +591,6 @@
 					<Button variant="secondary" size="sm" onclick={onRetryVersions}>{t('common.retry')}</Button>
 				{/if}
 			</div>
-		{/if}
-		{#if error}
-			<p class="vd__error" role="alert">{error}</p>
 		{/if}
 
 		{#if historyStatus === 'ready'}
@@ -652,7 +724,7 @@
 				<ol class="vd__list">
 					{#each lane.versions as version (version.id)}
 						{@const isCurrent = version.id === node.headVersionId}
-						<li class="vd__row">
+						<li class="vd__row" aria-current={isCurrent ? 'true' : undefined} aria-label={t('drive.office.version', { id: String(version.id) })}>
 							<div class="vd__row-head">
 								{#if isCurrent}
 									<Badge variant="accent" label={t('drive.version.current')} />
@@ -676,7 +748,7 @@
 													type="button"
 													class="vd__label-remove"
 													aria-label={t('drive.label.remove', { label })}
-													onclick={() => removeVersionLabel(version.id, label)}
+													onclick={(event) => removeVersionLabel(version.id, label, event.currentTarget)}
 												>
 													<Icon name="X" size={10} />
 												</button>
@@ -687,6 +759,9 @@
 										{#if addingLabelFor === version.id}
 											<input
 												class="vd__label-input"
+												readonly={labelBusy}
+												use:focusInput
+												aria-label={t('drive.label.add') + ' · ' + t('drive.office.version', { id: String(version.id) })}
 												bind:value={labelValue}
 												placeholder={t('drive.label.placeholder')}
 												onblur={() => {
@@ -697,22 +772,23 @@
 													if (e.key === 'Escape') {
 														e.preventDefault();
 														e.stopPropagation();
-														addingLabelFor = null;
-														labelValue = '';
+														void finishLabel();
 													}
 												}}
 											/>
 										{:else}
-											<IconButton
-												label={t('drive.label.add')}
-												size="sm"
-												onclick={() => {
-													addingLabelFor = version.id;
-													labelValue = '';
-												}}
-											>
-												<Icon name="Plus" size={12} />
-											</IconButton>
+											<span class="vd__add">
+												<IconButton
+													label={t('drive.label.add')}
+													size="sm"
+													onclick={() => {
+														addingLabelFor = version.id;
+														labelValue = '';
+													}}
+												>
+													<Icon name="Plus" size={12} />
+												</IconButton>
+											</span>
 										{/if}
 									{/if}
 								</div>
@@ -770,6 +846,55 @@
 {/if}
 
 <style>
+	.vd__context {
+		font-size: var(--text-sm);
+		margin: var(--space-1) 0;
+		overflow-wrap: anywhere;
+	}
+	:global(.version-drawer .sj-drawer__head-actions),
+	.vd__row-head,
+	.vd__row-actions,
+	.vd__history-row-head,
+	.vd__upload {
+		flex-wrap: wrap;
+		min-width: 0;
+	}
+	:global(.version-drawer .sj-btn) {
+		height: auto;
+		min-height: var(--control-height-sm);
+		max-width: 100%;
+		white-space: normal;
+		overflow-wrap: anywhere;
+	}
+	:global(.version-drawer :focus-visible) {
+		outline: var(--space-0-5) solid transparent;
+		box-shadow: var(--focus-ring);
+		outline-offset: var(--space-0-5);
+	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		:global(.version-drawer .sj-btn) {
+			min-height: var(--touch-target-min);
+		}
+	}
+
+	@media (forced-colors: active) {
+		:global(.version-drawer :focus-visible) {
+			outline-color: Highlight;
+		}
+		.vd__row, .vd__label-input, .vd__upload {
+			border-color: CanvasText;
+		}
+		.vd__row[aria-current="true"] {
+			forced-color-adjust: auto;
+			background-color: Canvas;
+			color: CanvasText;
+			border: var(--space-0-5) solid Highlight;
+		}
+		.vd__label-remove {
+			color: ButtonText;
+		}
+	}
 	.vd__presence {
 		display: inline-flex;
 		align-items: center;
@@ -780,6 +905,8 @@
 		padding-bottom: var(--space-2);
 	}
 	.vd__upload {
+		display: flex;
+		gap: var(--space-2);
 		padding: var(--space-2) var(--space-3);
 		border-bottom: 1px solid var(--border-subtle);
 	}
@@ -873,7 +1000,7 @@
 		margin-left: auto;
 		font-size: var(--text-xs);
 		color: var(--text-caption);
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.vd__history-row-meta {
 		display: flex;
@@ -1007,9 +1134,7 @@
 		color: var(--text-secondary);
 	}
 	.vd__note {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
 	}
 	.vd__row-actions {
 		display: flex;

@@ -1,7 +1,8 @@
 //! Excel 1900-system serial dates for the narrow C01 slice.
 //!
-//! Calendar conversions here use the 1900 epoch. Workbook functions apply
-//! the workbook's date system to raw serials in `functions_x13`.
+//! Calendar conversions here use the 1900 epoch. For workbook serials use
+//! [`Workbook::serial_day`](crate::Workbook::serial_day). Worksheet functions
+//! apply the same workbook date system in `functions_x13`.
 //! Serial 60 is Excel's fictitious 1900-02-29: it stays representable as a
 //! serial but has no calendar date, so `to_ymd` returns `None`.
 

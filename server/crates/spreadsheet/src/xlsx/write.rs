@@ -18,6 +18,7 @@ use crate::conditional_format::{serialize_conditional_formatting, ConditionalFor
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
 use crate::model::{Cell, Row, Sheet, Workbook, MAX_FORMULA_CHARS};
+use crate::pivot::package as pivots;
 use crate::table::{serialize_table_xml, validate_tables, TableDef};
 use crate::validation::{serialize_data_validations, DataValidationRule};
 use crate::value::{is_xml_safe_text, validate_text, CellValue};
@@ -297,7 +298,7 @@ fn write_sheet(
     Ok(out)
 }
 
-fn write_sheet_rels(tables: &[&TableDef]) -> String {
+fn write_sheet_rels(tables: &[&TableDef], reports: &str) -> String {
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
     out.push_str(&format!("<Relationships xmlns=\"{REL_NS}\">"));
@@ -312,6 +313,7 @@ fn write_sheet_rels(tables: &[&TableDef]) -> String {
             escape_attr(file)
         ));
     }
+    out.push_str(reports);
     out.push_str("</Relationships>");
     out
 }
@@ -389,6 +391,7 @@ fn write_workbook_xml(workbook: &Workbook) -> Result<String> {
         out.push_str(&attr_list(&calc_attrs));
         out.push_str("/>");
     }
+    out.push_str(&pivots::workbook_links(workbook, false)?);
     out.push_str("</workbook>");
     Ok(out)
 }
@@ -431,6 +434,7 @@ fn write_workbook_rels(workbook: &Workbook) -> Result<String> {
             escape_attr(target)
         ));
     }
+    out.push_str(&pivots::workbook_links(workbook, true)?);
     let style_rel = match &workbook.style_rel_id {
         Some(id) => id.clone(),
         None => allocate_rel_id(&mut used),
@@ -517,6 +521,7 @@ fn write_content_types(workbook: &Workbook) -> String {
             escape_attr(&table.part)
         ));
     }
+    out.push_str(&pivots::content_types(workbook));
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -728,6 +733,13 @@ fn validate_workbook(workbook: &Workbook) -> Result<()> {
 
 /// Validate the model and emit a deterministic XLSX package.
 pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
+    let staged;
+    let workbook = if workbook.pivot_tables().is_empty() {
+        workbook
+    } else {
+        staged = crate::pivot::display::stage(workbook)?;
+        &staged
+    };
     validate_workbook(workbook)?;
     let (drop_caches, _full_calc) = workbook.write_hints();
     // `full_calc_on_load` alone keeps existing caches; only an actual value or
@@ -844,14 +856,16 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 &table_rel_ids,
             )?,
         ));
-        if !sheet_tables.is_empty() {
+        let reports = pivots::sheet_links(workbook, sheet_index)?;
+        if !sheet_tables.is_empty() || !reports.is_empty() {
             if let Some(rels_path) = sheet_rels_part(&sheet.part) {
-                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables)));
+                sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &reports)));
             }
         }
     }
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    pivots::write(workbook, &mut entries)?;
     entries.push((CONTENT_TYPES_PART.to_owned(), content_types.into_bytes()));
     entries.push((ROOT_RELS_PART.to_owned(), root_rels.into_bytes()));
     for extra in &workbook.extras {

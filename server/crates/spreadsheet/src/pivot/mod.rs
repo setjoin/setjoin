@@ -1,0 +1,640 @@
+//! Internal worksheet pivots. A loaded cache is always unverified.
+//! Only a successful full refresh publishes a current snapshot.
+
+mod aggregate;
+mod calculate;
+pub(crate) mod display;
+use crate::formula::sheet_names_equal;
+pub(crate) mod package;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use crate::grid::{shift_range_for_delete, shift_range_for_insert, GridEdit};
+use crate::{CellAddr, CellValue, Error, ExcelDate, Result, TotalsRowFunction, Workbook};
+
+pub const MAX_PIVOTS: usize = 32;
+pub const MAX_RECORDS: usize = 100_000;
+pub const MAX_FIELDS: usize = 128;
+pub const MAX_ITEMS: usize = 32_768;
+pub const MAX_BUCKETS: usize = 8192;
+pub const MAX_XML_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CELLS: usize = 500_000;
+const MAX_WORK: usize = 8_000_000;
+
+fn bound(actual: usize, limit: usize, what: &str) -> Result<()> {
+    if actual > limit {
+        return Err(Error::LimitExceeded(format!(
+            "pivot {what} exceeds {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid(reason: &str) -> Error {
+    Error::Invalid(format!("pivot: {reason}"))
+}
+
+fn label(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 1024 {
+        return Err(invalid("empty or oversized name"));
+    }
+    crate::value::validate_text(name)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PivotSource {
+    /// Inclusive range. The first row contains unique text headers.
+    Range {
+        sheet: String,
+        start: CellAddr,
+        end: CellAddr,
+    },
+    Table(String),
+    /// A structural edit removed the source header or entire range.
+    Deleted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Grouping {
+    Year,
+    Quarter,
+    Month,
+    Day,
+    Hour,
+    /// Half-open intervals, identified by the inclusive lower bound.
+    Numeric {
+        origin: f64,
+        width: f64,
+    },
+}
+
+/// Typed item identity keeps text "1", numeric 1 and errors distinct.
+#[derive(Clone, Debug)]
+pub struct Item(Arc<CellValue>);
+
+impl Item {
+    pub fn new(value: CellValue) -> Result<Self> {
+        value.validate()?;
+        Ok(Self::raw(match value {
+            CellValue::Text(ref s) if s.is_empty() => CellValue::Empty,
+            other => other,
+        }))
+    }
+
+    fn raw(value: CellValue) -> Self {
+        // total_cmp distinguishes signed zeros. Normalize dictionary and axis keys alike.
+        Self(Arc::new(match value {
+            CellValue::Number(0.0) => CellValue::Number(0.0),
+            CellValue::Date(d) if d.serial() == 0.0 => {
+                CellValue::Date(ExcelDate::from_serial(0.0).unwrap_or(d))
+            }
+            other => other,
+        }))
+    }
+
+    pub fn value(&self) -> &CellValue {
+        &self.0
+    }
+
+    pub fn caption(&self) -> String {
+        match self.value() {
+            CellValue::Empty => "(blank)".into(),
+            CellValue::Text(s) | CellValue::Error(s) => s.clone(),
+            CellValue::Boolean(b) => if *b { "TRUE" } else { "FALSE" }.into(),
+            CellValue::Number(n) => n.to_string(),
+            CellValue::Date(d) => d.serial().to_string(),
+        }
+    }
+
+    fn rank(&self) -> u8 {
+        match self.value() {
+            CellValue::Number(_) => 0,
+            CellValue::Date(_) => 1,
+            CellValue::Text(_) => 2,
+            CellValue::Boolean(_) => 3,
+            CellValue::Error(_) => 4,
+            CellValue::Empty => 5,
+        }
+    }
+}
+impl Ord for Item {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use CellValue::*;
+        match (self.value(), other.value()) {
+            (Number(a), Number(b)) => a.total_cmp(b),
+            (Date(a), Date(b)) => a.serial().total_cmp(&b.serial()),
+            (Text(a), Text(b)) | (Error(a), Error(b)) => a.cmp(b),
+            (Boolean(a), Boolean(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+impl PartialOrd for Item {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Item {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for Item {}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Selection {
+    Include(BTreeSet<Item>),
+    Exclude(BTreeSet<Item>),
+}
+impl Selection {
+    fn allows(&self, item: &Item) -> bool {
+        match self {
+            Self::Include(set) => set.contains(item),
+            Self::Exclude(set) => !set.contains(item),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalculatedItem {
+    pub field: String,
+    pub name: String,
+    pub formula: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PivotDefinition {
+    pub name: String,
+    pub source: PivotSource,
+    pub sheet: String,
+    pub anchor: CellAddr,
+    pub rows: Vec<String>,
+    pub columns: Vec<String>,
+    pub pages: Vec<String>,
+    pub values: Vec<(String, TotalsRowFunction)>,
+    pub groups: BTreeMap<String, Grouping>,
+    pub filters: BTreeMap<String, Selection>,
+    pub slicers: BTreeMap<String, Selection>,
+    pub calculated_fields: BTreeMap<String, String>,
+    pub calculated_items: Vec<CalculatedItem>,
+}
+
+impl PivotDefinition {
+    pub fn new(
+        name: impl Into<String>,
+        source: PivotSource,
+        sheet: impl Into<String>,
+        anchor: CellAddr,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            source,
+            sheet: sheet.into(),
+            anchor,
+            rows: vec![],
+            columns: vec![],
+            pages: vec![],
+            values: vec![],
+            groups: BTreeMap::new(),
+            filters: BTreeMap::new(),
+            slicers: BTreeMap::new(),
+            calculated_fields: BTreeMap::new(),
+            calculated_items: vec![],
+        }
+    }
+
+    fn dimensions(&self) -> impl Iterator<Item = &String> {
+        self.rows.iter().chain(&self.columns).chain(&self.pages)
+    }
+
+    fn allows(&self, name: &str, item: &Item) -> bool {
+        [&self.filters, &self.slicers]
+            .iter()
+            .all(|map| map.get(name).is_none_or(|s| s.allows(item)))
+    }
+}
+
+/// A key shorter than its axis is a subtotal. Empty keys are grand totals.
+pub type PivotGrid = BTreeMap<(Vec<Item>, Vec<Item>), Vec<CellValue>>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PivotSnapshot {
+    /// Placement and selections at this revision, even if a later edit fails.
+    pub definition: PivotDefinition,
+    pub version: u64,
+    pub fingerprint: u64,
+    pub fields: Vec<String>,
+    pub records: Vec<Vec<CellValue>>,
+    pub items: BTreeMap<String, BTreeSet<Item>>,
+    /// Items available after applying all selections on other fields.
+    pub available: BTreeMap<String, BTreeSet<Item>>,
+    pub grid: PivotGrid,
+    pub display: BTreeMap<CellAddr, CellValue>,
+    pub end: CellAddr,
+}
+
+#[derive(Clone, Debug)]
+pub struct PivotTable {
+    definition: PivotDefinition,
+    version: u64,
+    fingerprint: Option<u64>,
+    headers: Vec<String>,
+    snapshot: Option<Arc<PivotSnapshot>>,
+    stale: bool,
+    last_error: Option<String>,
+    preserved: package::Preserved,
+    imported_end: Option<CellAddr>,
+    imported_display: BTreeMap<CellAddr, CellValue>,
+}
+
+impl PivotTable {
+    pub fn definition(&self) -> &PivotDefinition {
+        &self.definition
+    }
+    /// Untrusted cached worksheet values, for explicitly marked stale previews only.
+    pub fn imported_display(&self) -> &BTreeMap<CellAddr, CellValue> {
+        &self.imported_display
+    }
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+    pub fn fingerprint(&self) -> Option<u64> {
+        self.fingerprint
+    }
+    pub fn current(&self) -> Option<&PivotSnapshot> {
+        self.previous().filter(|_| !self.stale)
+    }
+    /// Includes stale in-memory results, for explicitly labelled history only.
+    pub fn previous(&self) -> Option<&PivotSnapshot> {
+        self.snapshot.as_deref()
+    }
+}
+
+impl Workbook {
+    pub fn date_1904(&self) -> bool {
+        self.meta.date_1904
+    }
+
+    /// Change the interpretation of serials without changing stored numbers.
+    pub fn set_date_1904(&mut self, enabled: bool) -> Result<()> {
+        let raw = self.meta.workbook_pr.as_deref().unwrap_or("<workbookPr/>");
+        let start = crate::xml::start_tag_slice(raw, 0).ok_or_else(|| invalid("workbookPr"))?;
+        let mut tag = crate::xml::set_attr(start, "date1904", if enabled { "1" } else { "0" });
+        tag.push_str(&raw[start.len()..]);
+        self.meta.workbook_pr = Some(tag);
+        self.meta.date_1904 = enabled;
+        self.invalidate_pivots();
+        Ok(())
+    }
+
+    /// Calendar conversion for serials in this workbook, including 1904 day zero.
+    pub fn serial_day(&self, serial: f64) -> Result<(i32, u32, u32)> {
+        let day = serial.floor();
+        if day < 0.0 {
+            return Err(invalid("negative date"));
+        }
+        if !self.date_1904() && day == 60.0 {
+            return Ok((1900, 2, 29));
+        }
+        ExcelDate::from_serial(day + if self.date_1904() { 1462.0 } else { 0.0 })?
+            .to_ymd()
+            .ok_or_else(|| invalid("date out of range"))
+    }
+
+    pub fn pivot_tables(&self) -> &[PivotTable] {
+        &self.meta.pivots
+    }
+    pub fn pivot(&self, name: &str) -> Option<&PivotTable> {
+        self.meta
+            .pivots
+            .iter()
+            .find(|p| sheet_names_equal(&p.definition.name, name))
+    }
+
+    pub fn add_pivot(&mut self, definition: PivotDefinition) -> Result<()> {
+        bound(self.meta.pivots.len() + 1, MAX_PIVOTS, "count")?;
+        label(&definition.name)?;
+        if self.pivot(&definition.name).is_some() {
+            return Err(Error::Conflict("duplicate pivot name".into()));
+        }
+        self.meta.pivots.push(PivotTable {
+            definition,
+            version: 0,
+            fingerprint: None,
+            headers: vec![],
+            snapshot: None,
+            stale: true,
+            last_error: None,
+            preserved: Default::default(),
+            imported_end: None,
+            imported_display: Default::default(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_pivot(&mut self, name: &str) -> bool {
+        let len = self.meta.pivots.len();
+        self.meta
+            .pivots
+            .retain(|p| !sheet_names_equal(&p.definition.name, name));
+        len != self.meta.pivots.len()
+    }
+
+    /// Changing a definition always requires refresh, even after an earlier failure.
+    pub fn update_pivot(&mut self, definition: PivotDefinition) -> Result<()> {
+        let p = self
+            .meta
+            .pivots
+            .iter_mut()
+            .find(|p| sheet_names_equal(&p.definition.name, &definition.name))
+            .ok_or_else(|| invalid("unknown pivot"))?;
+        if p.definition.source != definition.source {
+            p.headers.clear();
+        }
+        p.definition = definition;
+        p.stale = true;
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_pivots(&mut self) {
+        for p in &mut self.meta.pivots {
+            p.stale = true;
+        }
+    }
+
+    pub fn refresh_pivot(&mut self, name: &str) -> Result<()> {
+        let index = self
+            .meta
+            .pivots
+            .iter()
+            .position(|p| sheet_names_equal(&p.definition.name, name))
+            .ok_or_else(|| invalid("unknown pivot"))?;
+        self.meta.pivots[index].stale = true;
+        let attempt = self.build_pivot(index);
+        let pivot = &mut self.meta.pivots[index];
+        match attempt {
+            Ok(snapshot) => {
+                pivot.version = snapshot.version;
+                pivot.fingerprint = Some(snapshot.fingerprint);
+                pivot.headers = snapshot.fields.clone();
+                pivot.snapshot = Some(Arc::new(snapshot));
+                pivot.last_error = None;
+                pivot.imported_display.clear();
+                pivot.stale = false;
+                Ok(())
+            }
+            Err(err) => {
+                pivot.last_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    fn build_pivot(&mut self, index: usize) -> Result<PivotSnapshot> {
+        // Rebuild the entire dependency graph first, including spill ghosts and
+        // formulas outside the source. Never fall back to imported <v> values.
+        self.recalculate()?;
+        let pivot = &self.meta.pivots[index];
+        let def = &pivot.definition;
+        if self.sheet_by_name(&def.sheet).is_none() {
+            return Err(invalid("missing report sheet"));
+        }
+        let (sheet, start, end, headers, totals, table) = match &def.source {
+            PivotSource::Deleted => return Err(invalid("deleted source")),
+            PivotSource::Range { sheet, start, end } => {
+                let index = self
+                    .sheet_index(sheet)
+                    .ok_or_else(|| invalid("missing source sheet"))?;
+                (index, *start, *end, 1, 0, None)
+            }
+            PivotSource::Table(name) => {
+                let table = self
+                    .table_by_name(name)
+                    .ok_or_else(|| invalid("missing table"))?;
+                (
+                    table.sheet_index,
+                    table.start,
+                    table.end,
+                    table.header_row_count,
+                    table.totals_row_count,
+                    Some(table),
+                )
+            }
+        };
+        if end < start || end.column() < start.column() {
+            return Err(invalid("reversed source"));
+        }
+        let width = (end.column() - start.column() + 1) as usize;
+        let first = start.row() + headers;
+        let last = end.row() - totals;
+        let count = (last + 1).saturating_sub(first) as usize;
+        bound(width, MAX_FIELDS, "fields")?;
+        bound(count, MAX_RECORDS, "records")?;
+        bound(count * width, MAX_CELLS, "cells")?;
+        let retained = self
+            .pivot_tables()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, p)| p.previous())
+            .map(|s| s.records.len() * s.fields.len() + s.display.len())
+            .sum::<usize>();
+        bound(retained + width * count, 2_000_000, "workbook cache cells")?;
+        let mut fields = vec![];
+        let mut unique = BTreeSet::new();
+        for col in start.column()..=end.column() {
+            let expected = table
+                .and_then(|t| t.columns.get(fields.len()))
+                .map(|c| c.name.as_str());
+            let name = if headers == 0 {
+                expected.ok_or_else(|| invalid("missing table column"))?
+            } else {
+                let Some(CellValue::Text(text)) =
+                    self.effective_value(sheet, CellAddr::new(start.row(), col)?)
+                else {
+                    return Err(invalid("missing text header"));
+                };
+                if expected.is_some_and(|s| s != text.trim()) {
+                    return Err(invalid("renamed table header"));
+                }
+                text.trim()
+            };
+            label(name)?;
+            if !unique.insert(name.to_lowercase()) {
+                return Err(invalid("duplicate header"));
+            }
+            fields.push(name.to_owned());
+        }
+        if !pivot.headers.is_empty() && fields != pivot.headers {
+            return Err(invalid("source fields changed"));
+        }
+        let mut records = Vec::with_capacity(count);
+        let mut bytes = 0;
+        let mut fingerprint = Fingerprint::default();
+        fingerprint.add(self.sheets[sheet].name().as_bytes());
+        fingerprint.add(&[u8::from(self.date_1904())]);
+        fingerprint.add(format!("{start}:{end}").as_bytes());
+        fingerprint.add(table.map_or("", |t| t.name.as_str()).as_bytes());
+        for field in &fields {
+            fingerprint.add(field.as_bytes());
+        }
+        let mut distinct = vec![BTreeSet::new(); width];
+        for row in first..=last {
+            let mut record = Vec::with_capacity(width);
+            for col in start.column()..=end.column() {
+                let addr = CellAddr::new(row, col)?;
+                let v = self
+                    .effective_value(sheet, addr)
+                    .unwrap_or(&CellValue::Empty);
+                if let CellValue::Text(s) = v {
+                    bytes += s.len();
+                    bound(bytes, MAX_XML_BYTES, "source text")?;
+                }
+                let set = &mut distinct[record.len()];
+                set.insert(Item::raw(v.clone()));
+                bound(set.len(), MAX_ITEMS, "field items")?;
+                if let Some(formula) = self.cell(sheet, addr).and_then(|c| c.formula.as_ref()) {
+                    fingerprint.add(formula.as_bytes());
+                } else {
+                    fingerprint.add(&[]);
+                }
+                fingerprint.value(v);
+                record.push(v.clone());
+            }
+            records.push(record);
+        }
+        let mut result = PivotSnapshot {
+            definition: def.clone(),
+            version: pivot
+                .version
+                .checked_add(1)
+                .ok_or_else(|| invalid("version overflow"))?,
+            fingerprint: fingerprint.0,
+            fields,
+            records,
+            items: BTreeMap::new(),
+            available: BTreeMap::new(),
+            grid: BTreeMap::new(),
+            display: BTreeMap::new(),
+            end: def.anchor,
+        };
+        aggregate::populate(self, def, &mut result)?;
+        display::render(self, index, &mut result)?;
+        bound(
+            retained + width * count + result.display.len(),
+            2_000_000,
+            "workbook cache cells",
+        )?;
+        package::check_size(self, pivot, &result)?;
+        Ok(result)
+    }
+
+    pub(crate) fn shift_pivots(&mut self, index: usize, edit: GridEdit) -> Result<()> {
+        let name = self.sheets[index].name();
+        for pivot in &mut self.meta.pivots {
+            let def = &mut pivot.definition;
+            if sheet_names_equal(&def.sheet, name) {
+                let a = def.anchor;
+                let point = if edit.is_rows() { a.row() } else { a.column() };
+                let (next, _) = shift(point, point, edit)?
+                    .ok_or_else(|| Error::Conflict("deleted pivot anchor".into()))?;
+                def.anchor = if edit.is_rows() {
+                    CellAddr::new(next, a.column())?
+                } else {
+                    CellAddr::new(a.row(), next)?
+                };
+            }
+            if let PivotSource::Range { sheet, start, end } = &mut def.source {
+                if !sheet_names_equal(sheet, name) {
+                    continue;
+                }
+                let (a, b) = if edit.is_rows() {
+                    (start.row(), end.row())
+                } else {
+                    (start.column(), end.column())
+                };
+                if let Some((lo, hi)) = shift(a, b, edit)? {
+                    if edit.is_rows() {
+                        if matches!(edit, GridEdit::DeleteRows { .. })
+                            && edit.at() <= a
+                            && edit.end() >= a
+                        {
+                            def.source = PivotSource::Deleted;
+                            continue;
+                        }
+                        *start = CellAddr::new(lo, start.column())?;
+                        *end = CellAddr::new(hi, end.column())?;
+                    } else {
+                        *start = CellAddr::new(start.row(), lo)?;
+                        *end = CellAddr::new(end.row(), hi)?;
+                    }
+                } else {
+                    def.source = PivotSource::Deleted;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn shift(a: u32, b: u32, edit: GridEdit) -> Result<Option<(u32, u32)>> {
+    match edit {
+        GridEdit::DeleteRows { .. } | GridEdit::DeleteColumns { .. } => {
+            Ok(shift_range_for_delete(a, b, edit.at(), edit.count()))
+        }
+        _ => shift_range_for_insert(
+            a,
+            b,
+            edit.at(),
+            edit.count(),
+            edit.limit(),
+            edit.axis_name(),
+        )
+        .map(Some),
+    }
+}
+
+/// FNV-1a over length-framed, typed inputs. Diagnostic only. Never a freshness gate.
+struct Fingerprint(u64);
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+impl Fingerprint {
+    fn value(&mut self, v: &CellValue) {
+        match v {
+            CellValue::Empty => self.add(b"m"),
+            CellValue::Boolean(b) => self.add(&[b'b', u8::from(*b)]),
+            CellValue::Number(n) => {
+                self.add(b"n");
+                self.add(&n.to_le_bytes());
+            }
+            CellValue::Date(d) => {
+                self.add(b"d");
+                self.add(&d.serial().to_le_bytes());
+            }
+            CellValue::Error(e) => {
+                self.add(b"e");
+                self.add(e.as_bytes());
+            }
+            CellValue::Text(s) => {
+                self.add(b"s");
+                self.add(s.as_bytes());
+            }
+        }
+    }
+
+    fn add(&mut self, value: &[u8]) {
+        for byte in (value.len() as u64).to_le_bytes().iter().chain(value) {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+}

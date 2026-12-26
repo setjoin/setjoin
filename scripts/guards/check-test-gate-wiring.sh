@@ -9,6 +9,8 @@ VERIFY_ALL="${TEST_GATE_VERIFY_ALL:-$ROOT/scripts/verify-all.sh}"
 ONBOARDING="${TEST_GATE_ONBOARDING:-$ROOT/scripts/dev/e2e-onboarding.sh}"
 PLAYWRIGHT_RUNNER="${TEST_GATE_PLAYWRIGHT_RUNNER:-$ROOT/scripts/ci/playwright-supported.sh}"
 WORKFLOW="${TEST_GATE_WORKFLOW:-$ROOT/.github/workflows/webmail.yml}"
+PR_WORKFLOW="$ROOT/.github/workflows/pr-precheck.yml"
+BROWSER_WORKFLOW="$ROOT/.github/workflows/browser-complete.yml"
 CLIENTS_WORKFLOW="${TEST_GATE_CLIENTS_WORKFLOW:-$ROOT/.github/workflows/clients.yml}"
 PACKAGE_JSON="${TEST_GATE_PACKAGE:-$ROOT/webmail/package.json}"
 VITE_CONFIG="${TEST_GATE_VITE:-$ROOT/webmail/vite.config.js}"
@@ -60,6 +62,61 @@ require_job_literal() {
     echo "test-gate-wiring: $label is missing required wiring in job $job: $literal" >&2
     return 1
   fi
+}
+
+# GitHub couples admission and merge-group status names (#707). Keep the
+# trigger blocks unfiltered and check the commands inside the reporting job.
+browser_policy() {
+  local name group kind file
+  name="\${{ github.event_name == 'merge_group' && 'browser-complete' || 'Full-stack browser-complete (ubuntu-24.04)' }}"
+  group='browser-complete-${{ github.event_name }}-${{ github.event.merge_group.head_sha || github.run_id }}'
+  for kind in pr full; do
+    file="$1"
+    shift
+    if ! awk -v kind="$kind" -v name="$name" -v group="$group" '
+      BEGIN { pr = kind == "pr" }
+      /^[[:space:]]*(#|$)/ { next }
+      { sub(/[[:space:]]+#.*$/, "") }
+      /^[^[:space:]]/ { section = $0; job = 0 }
+      section == "on:" && $0 != "on:" { events = events $0 "|" }
+      section == "concurrency:" {
+        if ($0 == "  group: " group) isolated = 1
+        if ($0 == "  cancel-in-progress: false") keep = 1
+      }
+      section == "jobs:" && /^  [^[:space:]]/ { job = ($0 == "  browser-complete:") }
+      !job { next }
+      /^    (if|needs|continue-on-error|strategy):/ || /^        continue-on-error:/ { bad = 1 }
+      /^    name:/ { if (pr || $0 != "    name: " name) bad = 1; named = 1 }
+      /^    runs-on: ubuntu-24.04$/ { hosted = 1 }
+      /^    permissions:$/ { perms = 1; next }
+      perms && /^    [^[:space:]]/ { perms = 0 }
+      perms { if ($0 == "      contents: read") readonly = 1; else bad = 1 }
+      /^      - (if|continue-on-error):/ { bad = 1 }
+      /^      - / { step++; always = 0; checkout = 0; run = 0 }
+      /^        if:/ { if (pr || $0 != "        if: always()") bad = 1; always = 1 }
+      /^        uses: actions\/checkout@/ { checkout = 1 }
+      checkout && /^          ref:/ { bad = 1 }
+      checkout && /^          persist-credentials: false$/ { head = 1 }
+      /^        working-directory: webmail$/ { web = step }
+      /^        run: npm run test:e2e:tools$/ && web == step { tools = 1 }
+      /^        run: \|$/ { run = 1 }
+      run && /^          bash scripts\/dev\/e2e-browser-complete.sh$/ && !always { matrix = step }
+      /^        run: node webmail\/e2e\/scripts\/summarize-browser-complete.mjs --gate webmail\/test-results\/browser-complete$/ && always { summary = step }
+      /^        uses: actions\/upload-artifact@/ && always { upload = step }
+      /^          if-no-files-found: error$/ && upload == step { required = 1 }
+      /^          retention-days: 14$/ && upload == step { retained = 1 }
+      /^        run: docker rm -f setjoin-e2e-pg17 / && always { cleanup = step }
+      END {
+        if (bad || !hosted || !head) exit 1
+        if (pr) exit !(events == "  pull_request:|" && readonly && tools && !named)
+        exit !(events == "  merge_group:|    types: [checks_requested]|  schedule:|    - cron: \0470 4 * * *\047|  workflow_dispatch:|" &&
+          isolated && keep && named && matrix && summary > matrix && upload > summary && required && retained && cleanup > upload)
+      }
+    ' "$file"; then
+      echo "test-gate-wiring: invalid browser-complete $kind event, job or evidence steps in $file" >&2
+      return 1
+    fi
+  done
 }
 
 # #797: GITHUB_PATH takes effect only in subsequent steps of the same job.
@@ -133,6 +190,7 @@ forbid_silent_selftest_skip() {
 
 run_check() {
   local failed=0
+  browser_policy "$PR_WORKFLOW" "$BROWSER_WORKFLOW" || failed=1
   require_clients_policy "$CLIENTS_WORKFLOW" || failed=1
   require_literal "$TEST_SH" 'npm run test:coverage' 'scripts/test.sh' || failed=1
   require_literal "$TEST_SH" 'run-guards.sh' 'scripts/test.sh structural guard manifest' || failed=1
@@ -225,6 +283,37 @@ if [[ "${1:-}" == "--self-test" ]]; then
   run_check >/dev/null
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
+  # Plant each violation in a private copy. A no-op substitution must fail.
+  browser_mutant() {
+    local source="$1" change="$2" pr="$PR_WORKFLOW" full="$BROWSER_WORKFLOW"
+    sed "$change" "$source" >"$tmp/browser.yml"
+    if [[ "$source" == "$pr" ]]; then pr="$tmp/browser.yml"; else full="$tmp/browser.yml"; fi
+    if cmp -s "$source" "$tmp/browser.yml" || browser_policy "$pr" "$full" >/dev/null 2>&1; then
+      echo "test-gate-wiring self-test: missed browser mutation $change in $source" >&2
+      exit 1
+    fi
+  }
+  browser_mutant "$PR_WORKFLOW" 's/^  pull_request:$/  pull_request: {paths: [webmail]}/'
+  browser_mutant "$PR_WORKFLOW" 's/^  browser-complete:$/  other:/'
+  browser_mutant "$PR_WORKFLOW" 's/^      contents: read$/      contents: write/'
+  browser_mutant "$PR_WORKFLOW" 's/npm run test:e2e:tools/true/'
+  browser_mutant "$BROWSER_WORKFLOW" '/^  merge_group:/d'
+  browser_mutant "$BROWSER_WORKFLOW" '/^  workflow_dispatch:/d'
+  browser_mutant "$BROWSER_WORKFLOW" '/cron:/d'
+  browser_mutant "$BROWSER_WORKFLOW" 's/head_sha/base_sha/'
+  browser_mutant "$BROWSER_WORKFLOW" 's/cancel-in-progress: false/cancel-in-progress: true/'
+  browser_mutant "$BROWSER_WORKFLOW" 's/^    name:.*/    name: renamed/'
+  browser_mutant "$BROWSER_WORKFLOW" '/bash scripts\/dev\/e2e-browser-complete.sh/d'
+  browser_mutant "$BROWSER_WORKFLOW" 's/--gate/--require-verdict/'
+  browser_mutant "$BROWSER_WORKFLOW" 's/if-no-files-found: error/if-no-files-found: warn/'
+  browser_mutant "$BROWSER_WORKFLOW" '/if: always()/d'
+  for source in "$PR_WORKFLOW" "$BROWSER_WORKFLOW"; do
+    browser_mutant "$source" 's/persist-credentials: false/persist-credentials: true/'
+    browser_mutant "$source" '/^  browser-complete:$/a\
+    if: false'
+    browser_mutant "$source" '/^  browser-complete:$/a\
+    continue-on-error: true'
+  done
   for required in "${client_commands[@]}"; do
     # Retain the literal in a different job. Downgrade strict mode in place.
     awk -v required="$required" '
