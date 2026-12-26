@@ -3017,6 +3017,18 @@ approver and scopes covered by the active grant, client and policy. Missing
 evidence denies review. Rollout stays OFF by default. Live server enforcement,
 UI integration and browser E2E checks for T10, T31 and T36 remain pending.
 
+#### Identity sources, people and conflicts (W20, #910)
+
+[`webmail20IdentitySources.ts`](src/lib/acceptance/webmail20IdentitySources.ts)
+and its [synthetic tests](src/lib/acceptance/webmail20IdentitySources.test.ts)
+form a pure TypeScript Stage-0 contract. Fresh selection and input snapshots
+bind details, failed-decision rechecks, source plans and transition handoffs.
+The model blocks ambiguous UPN/email matches and requires explicit approval
+for the reviewed link candidate. It also separates loaded audit rows from
+pending queries and retirement from pause or resume. Identity flags stay
+default-OFF. Live server and browser handoff verification, localized UI,
+accessibility, responsive layouts and E2E checks remain pending.
+
 #### Controlled acceptance requests by scenario (J06, #1056)
 
 [`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
