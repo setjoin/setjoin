@@ -201,6 +201,10 @@ The **app-agnostic offline store engine**: the one native substrate the whole su
 
 [`offline-core::multi_space`](rust/offline-core/src/multi_space.rs) models roots and shortcut grants in memory by server origin, account, space and root ID. The host supplies authenticated targets and verified folder observations. Overlapping roots and foreign markers block changes. Known-folder takeover requires preview and reserves the return path. Exclusion and relocation preserve upload checkpoints without deleting remote data. Revocation fences the affected space and incoming shortcuts while ordinary local copies remain. [Synthetic tests](rust/offline-core/tests/f09_multi_space.rs) cover the model. Durable state, live server and filesystem wiring, and isolated OneDrive comparison remain pending.
 
+##### F12 Drive transfer policy (#1119)
+
+[`offline-core::transfer_policy`](rust/offline-core/src/transfer_policy.rs) models uploads in memory with [synthetic tests](rust/offline-core/tests/f12_transfer_policy.rs). Each account reserves storage against account and space quotas and shares per-second and metered limits across spaces. Dispatch spends bandwidth. Only receiver-confirmed bytes advance progress. Pause permits outstanding acknowledgements and retains reservations. Cancellation releases storage only. The host supplies missing chunks and the measured final SHA-256. Live TypeScript, transport and UI integration, durable recovery, server version idempotency and OneDrive comparison remain pending.
+
 #### `setjoin-agent` (`clients/rust/setjoin-agent/`) — Agent Access CLI, `mcp-stdio` bridge & `SKILL.md`
 
 The local browser callback shows an English completion document on
@@ -270,5 +274,5 @@ Folded the eng-review **electron-native security-hardening** dimension into the 
 ## Child DOX Index
 
 - `rust/capability-session/` — one pure Rust guard/offline session authority: lock generation, secure KV, profile normalization, store lifecycle, wipe, and verified attachment caching. No MAM lifecycle, shell UI, OS capability, or bridge IDL ownership.
-- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives, [F03 conflict preservation](#f03-drive-conflict-preservation-1116), [F06 restore recovery](#drive-restore-recovery-f06-1117) and [F09 multi-space sync](#f09-drive-multi-space-sync-1118). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
+- `rust/offline-core/` — app-agnostic SQLCipher store engine, generic sync primitives, [F03 conflict preservation](#f03-drive-conflict-preservation-1116), [F06 restore recovery](#drive-restore-recovery-f06-1117), [F09 multi-space sync](#f09-drive-multi-space-sync-1118) and [F12 transfer policy](#f12-drive-transfer-policy-1119). Each app brings its own TS schema and sync engine. Offline-core provides `open_store`/`exec`/`query`/`wipe` over a `PRAGMA key` applied in-process from guard-core. See §offline-core above and `docs/adr/ARCH-012-offline-core-app-agnostic-store.md`.
 - `rust/setjoin-agent/` — cross-platform Agent Access Door CLI (`login`, `<domain> <cmd> --json`, `action-status`, `mcp-stdio`, `skill`) and bundled `< 500`-line `SKILL.md` + 1-level `references/`. See [ARCH-039](../docs/adr/ARCH-039-agent-access-door.md).
