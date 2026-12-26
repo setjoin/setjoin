@@ -129,17 +129,16 @@ fn preflight(xml: &str) -> Result<()> {
     let mut depth = 0usize;
     let mut rest = xml;
     while let Some((_, tag)) = rest.split_once('<') {
-        let terminator = if tag.starts_with("!--") {
-            Some("-->")
-        } else if tag.starts_with("![CDATA[") {
-            Some("]]>")
-        } else if tag.starts_with('?') {
-            Some("?>")
+        // A terminator must not reuse bytes from the opener (e.g. <!-->).
+        let delimited = if let Some(content) = tag.strip_prefix("!--") {
+            Some((content, "-->"))
+        } else if let Some(content) = tag.strip_prefix("![CDATA[") {
+            Some((content, "]]>"))
         } else {
-            None
+            tag.strip_prefix('?').map(|content| (content, "?>"))
         };
-        if let Some(end) = terminator {
-            rest = tag.split_once(end).ok_or(Error::InvalidXml)?.1;
+        if let Some((content, end)) = delimited {
+            rest = content.split_once(end).ok_or(Error::InvalidXml)?.1;
             continue;
         }
         if tag.starts_with('!') {
@@ -193,6 +192,15 @@ fn check_node(node: Node<'_, '_>, xml: &str) -> Result<()> {
     }
     if !node.is_element() {
         return Ok(());
+    }
+    // ancestors() includes this element. Exclude the synthetic document root.
+    if node
+        .ancestors()
+        .filter(Node::is_element)
+        .nth(MAX_XML_DEPTH)
+        .is_some()
+    {
+        return Err(Error::XmlLimit);
     }
     let tag = node.tag_name();
     if tag.namespace() != Some(W)
@@ -799,6 +807,51 @@ mod tests {
             assert!(validate(&body(&control("1", &alias, ""))).is_err());
             assert!(validate(&body(&format!("<w:p><w:r><w:t>a{bad}b</w:t></w:r></w:p>"))).is_err());
         }
+    }
+
+    #[test]
+    fn comment_openers_cannot_hide_excessive_xml_depth() {
+        let open = "<w:p>".repeat(60);
+        let close = "</w:p>".repeat(60);
+        for prefix in ["<!-->", "<!--->"] {
+            // The second comment balances the fake closes for a scanner
+            // that incorrectly treats both opening delimiters as terminators.
+            let xml = body(&format!(
+                "{open}{prefix}{close}-->\
+                 <w:p><w:p><w:p><w:r/></w:p></w:p></w:p>\
+                 {prefix}{open}-->{close}"
+            ));
+            assert_eq!(preflight(&xml), Err(Error::XmlLimit));
+            assert_eq!(validate(&xml), Err(Error::XmlLimit));
+        }
+    }
+
+    #[test]
+    fn preflight_requires_non_overlapping_terminators() {
+        for xml in ["<!-->", "<!--->", "<?>"] {
+            assert_eq!(preflight(xml), Err(Error::InvalidXml));
+        }
+        assert_eq!(
+            preflight("<!--></w:p>--><![CDATA[</w:p>]]><?pi </w:p>?>"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn parsed_element_depth_counts_the_root_and_empty_elements() {
+        let open = "<w:p>".repeat(MAX_XML_DEPTH - 2);
+        let close = "</w:p>".repeat(MAX_XML_DEPTH - 2);
+        let at_limit = body(&format!("{open}<w:r/>{close}"));
+        assert_eq!(validate(&at_limit), Ok(Report::default()));
+
+        // Exercise the tree check independently of preflight.
+        let over_limit = body(&format!("{open}<w:p><w:r/></w:p>{close}"));
+        let doc = Document::parse(&over_limit).unwrap();
+        let run = doc
+            .descendants()
+            .find(|n| n.has_tag_name((W, "r")))
+            .unwrap();
+        assert_eq!(check_node(run, &over_limit), Err(Error::XmlLimit));
     }
 
     #[test]
