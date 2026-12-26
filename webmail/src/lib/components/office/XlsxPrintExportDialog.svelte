@@ -92,12 +92,8 @@
 	// Only known codes may appear in the dialog. Never echo formula text or cell content.
 	const findings = $derived.by(() => {
 		if (formulaErrors == null) return null;
-		const recognized = new Set<string>();
-		for (const error of formulaErrors) {
-			const code = error.trim().toUpperCase();
-			if (formulaCodes.includes(code)) recognized.add(code);
-		}
-		const codes = formulaCodes.filter(code => recognized.has(code)).join(', ');
+		const normalized = formulaErrors.map(error => error.trim().toUpperCase());
+		const codes = formulaCodes.filter(code => normalized.includes(code)).join(', ');
 		return { hasErrors: formulaErrors.length > 0, codes };
 	});
 
