@@ -27,6 +27,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 ## Local contracts
 
 - [Desktop handoff](crates/domains/office/DOX.md#desktop-handoff-1062) checks Office packages, live grants and Drive versions in memory. Native launch stays gated.
+- [External editor qualification and exit](crates/domains/office/DOX.md#external-editor-qualification-and-exit-1063) keeps isolated receipts out of production and preserves the admin toggle during outages. Real WOPI provider and native Office LTSC 2024 channel parity remain pending.
 - [All Mail](crates/domains/jmap/DOX.md#mail-command-contracts) uses the [V010 query](../sql/DOX.md#all-mail-v010). [Upgrade checks](bins/mailctl/DOX.md#all-mail-rehearsal) verify query identity and recovery.
 - [Deleted-items discovery](crates/domains/jmap/DOX.md#deleted-items-discovery) and the [scheduled worker](crates/worker-adapters/DOX.md#deleted-items-sweep) share [V007 retention rules](../sql/DOX.md#deleted-items-retention-v007).
 - [CalDAV](crates/domains/calendar/DOX.md#caldav-http-slice-426) and [CardDAV](crates/domains/calendar/carddav.DOX.md) withhold partial results and sync tokens on failed reads. Resolve the saved ETag before committing a PUT. Validate CalDAV destruction in the interactive transaction before committing DELETE.
