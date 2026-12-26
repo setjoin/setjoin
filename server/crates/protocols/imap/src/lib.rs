@@ -24,6 +24,7 @@ pub mod list_status_guard;
 mod messages;
 pub mod metadata_annot_guard;
 pub mod multiappend_batch_plan;
+pub mod namespace_acl_guard;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_modseq_fence;
