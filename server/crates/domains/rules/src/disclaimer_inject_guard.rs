@@ -148,6 +148,13 @@ pub fn apply(
         return Err(Denial::InvalidPolicy);
     }
     let text = comparison_view(rule.text)?;
+    if text
+        .len()
+        .checked_add(text.bytes().filter(|&b| b == b'\n').count())
+        .is_none_or(|n| n > MAX_DISCLAIMER_BYTES)
+    {
+        return Err(Denial::Limit);
+    }
     let disclaimer = Disclaimer {
         rule_id: rule.trigger.rule_id,
         placement: rule.placement,
@@ -176,8 +183,22 @@ pub fn apply(
             rule.max_body_bytes,
         ),
         Body::Wrapped {
-            notice, original, ..
-        } => edit(Some(notice), None, disclaimer, &scope, budget(original)?),
+            reason,
+            notice,
+            original,
+        } => {
+            let remaining = budget(original)?;
+            // Authenticate existing markers and charge the proposed edit
+            // without publishing it when policy forbids changing the notice.
+            if rule.fallback != Fallback::Wrap {
+                stage(Some(notice), None, disclaimer, &scope, remaining)?;
+            }
+            match rule.fallback {
+                Fallback::Reject => Err(Denial::Rejected(*reason)),
+                Fallback::Ignore => Ok(Outcome::Ignored(*reason)),
+                Fallback::Wrap => edit(Some(notice), None, disclaimer, &scope, remaining),
+            }
+        }
         Body::Protected { reason, original } => {
             let remaining = budget(original)?;
             match rule.fallback {
@@ -202,6 +223,39 @@ pub fn apply(
     }
 }
 
+fn stage(
+    plain: Option<&str>,
+    html: Option<&str>,
+    disclaimer: Disclaimer<'_>,
+    scope: &MarkerScope<'_>,
+    budget: usize,
+) -> Result<Option<Envelope>, Denial> {
+    let mut remaining = budget;
+    for part in [plain, html].into_iter().flatten() {
+        remaining = remaining.checked_sub(part.len()).ok_or(Denial::Limit)?;
+        if part.chars().any(forbidden) {
+            return Err(Denial::InvalidBody);
+        }
+    }
+    let mut staged = Envelope::Clear {
+        plain: plain.map(comparison_view).transpose()?,
+        html: html.map(comparison_view).transpose()?,
+    };
+    // The shared codec authenticates every block, escapes the plain notice
+    // for HTML and charges the rendered sizes, including CRLF expansion.
+    match marker::apply(&mut staged, disclaimer, scope, budget) {
+        Ok(marker::Outcome::AlreadyPresent) => Ok(None),
+        Ok(marker::Outcome::Inserted) => Ok(Some(staged)),
+        Ok(marker::Outcome::Preserved) | Err(marker::Error::InvalidBody) => {
+            Err(Denial::InvalidBody)
+        }
+        Err(marker::Error::Limit) => Err(Denial::Limit),
+        Err(marker::Error::ConflictingMarker) => Err(Denial::ConflictingMarker),
+        Err(marker::Error::InvalidScope) => Err(Denial::InvalidScope),
+        Err(_) => Err(Denial::InvalidPolicy),
+    }
+}
+
 fn edit(
     plain: Option<&mut String>,
     html: Option<&mut String>,
@@ -209,29 +263,16 @@ fn edit(
     scope: &MarkerScope<'_>,
     budget: usize,
 ) -> Result<Outcome, Denial> {
-    let mut remaining = budget;
-    for part in [plain.as_deref(), html.as_deref()].into_iter().flatten() {
-        remaining = remaining.checked_sub(part.len()).ok_or(Denial::Limit)?;
-        if part.chars().any(forbidden) {
-            return Err(Denial::InvalidBody);
-        }
-    }
-    let mut staged = Envelope::Clear {
-        plain: plain.as_deref().map(|s| comparison_view(s)).transpose()?,
-        html: html.as_deref().map(|s| comparison_view(s)).transpose()?,
+    let Some(staged) = stage(
+        plain.as_deref().map(String::as_str),
+        html.as_deref().map(String::as_str),
+        disclaimer,
+        scope,
+        budget,
+    )?
+    else {
+        return Ok(Outcome::AlreadyPresent);
     };
-    // The shared codec authenticates every block, escapes the plain notice
-    // for HTML and charges the rendered sizes, including CRLF expansion.
-    match marker::apply(&mut staged, disclaimer, scope, budget) {
-        Ok(marker::Outcome::AlreadyPresent) => return Ok(Outcome::AlreadyPresent),
-        Ok(marker::Outcome::Inserted) => {}
-        Ok(marker::Outcome::Preserved) => return Err(Denial::InvalidBody),
-        Err(marker::Error::Limit) => return Err(Denial::Limit),
-        Err(marker::Error::ConflictingMarker) => return Err(Denial::ConflictingMarker),
-        Err(marker::Error::InvalidBody) => return Err(Denial::InvalidBody),
-        Err(marker::Error::InvalidScope) => return Err(Denial::InvalidScope),
-        Err(_) => return Err(Denial::InvalidPolicy),
-    }
     let Envelope::Clear {
         plain: new_plain,
         html: new_html,
@@ -533,6 +574,76 @@ mod tests {
                 matches!(message.body, Body::Wrapped { original, notice, .. }
                 if original == WIRE && notice.matches("Notice").count() == 2)
             );
+        }
+    }
+
+    #[test]
+    fn wrapped_notice_is_validated_before_applying_the_current_fallback() {
+        let reason = Protection::SmimeEncrypted;
+        let wrapped = |notice: &str| Body::Wrapped {
+            reason,
+            notice: notice.into(),
+            original: WIRE,
+        };
+        for fallback in [Fallback::Reject, Fallback::Ignore, Fallback::Wrap] {
+            let rule = Rule { fallback, ..RULE };
+            let mut message = Message {
+                scope: SCOPE,
+                body: wrapped("first"),
+            };
+            let result = apply(&TENANT, &mut message, rule);
+            match fallback {
+                Fallback::Reject => assert_eq!(result, Err(Denial::Rejected(reason))),
+                Fallback::Ignore => assert_eq!(result, Ok(Outcome::Ignored(reason))),
+                Fallback::Wrap => {
+                    assert_eq!(result, Ok(Outcome::Inserted));
+                    assert_eq!(
+                        apply(&TENANT, &mut message, rule),
+                        Ok(Outcome::AlreadyPresent)
+                    );
+                }
+            }
+            if fallback != Fallback::Wrap {
+                assert!(message.body == wrapped("first"));
+            }
+            for (notice, limit, error) in [
+                ("bad\u{200b}", MAX_BODY_BYTES, Denial::InvalidBody),
+                (
+                    "[setjoin-disclaimer:42]",
+                    MAX_BODY_BYTES,
+                    Denial::ConflictingMarker,
+                ),
+                ("first", WIRE.len() + 4, Denial::Limit),
+                ("first", WIRE.len() + 5, Denial::Limit),
+            ] {
+                message.body = wrapped(notice);
+                let limited = Rule {
+                    max_body_bytes: limit,
+                    ..rule
+                };
+                assert_eq!(apply(&TENANT, &mut message, limited), Err(error));
+                assert!(message.body == wrapped(notice));
+            }
+            message.body = Body::Wrapped {
+                reason,
+                notice: "first".into(),
+                original: &[],
+            };
+            assert_eq!(apply(&TENANT, &mut message, rule), Err(Denial::InvalidBody));
+        }
+    }
+
+    #[test]
+    fn protected_fallback_checks_crlf_expansion_before_dispatch() {
+        let text = "a\n".repeat(MAX_DISCLAIMER_BYTES / 2);
+        let mut message = protected(Protection::DkimPreserve);
+        for fallback in [Fallback::Ignore, Fallback::Reject] {
+            let rule = Rule {
+                text: &text,
+                fallback,
+                ..RULE
+            };
+            assert_eq!(apply(&TENANT, &mut message, rule), Err(Denial::Limit));
         }
     }
 

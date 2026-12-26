@@ -153,6 +153,67 @@ fn declaration(pi: &str) -> Result<()> {
     Ok(())
 }
 
+fn forbidden_text(c: char) -> bool {
+    !XML_S.contains(&c) && unsafe_character(c)
+}
+
+// Reject invalid scalars before roxmltree can replace them with U+FFFD.
+// Comments and CDATA are literal and never pass through this scanner.
+fn check_char_refs(mut value: &str, attribute: bool) -> Result<()> {
+    while let Some((_, after)) = value.split_once("&#") {
+        let (number, tail) = after.split_once(';').ok_or(Error::InvalidXml)?;
+        let scalar = match number.strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse::<u32>(),
+        };
+        let c = scalar
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or(Error::InvalidXml)?;
+        if forbidden_text(c) || (attribute && c.is_control()) {
+            return Err(Error::InvalidXml);
+        }
+        value = tail;
+    }
+    Ok(())
+}
+
+// Namespace declarations are absent from attributes(). Scan quoted values
+// so embedded '=' and '>' cannot hide a second declaration.
+fn check_header(mut header: &str) -> Result<()> {
+    let mut default_ns = false;
+    while let Some((key, after)) = header.split_once('=') {
+        let name = key
+            .split_ascii_whitespace()
+            .next_back()
+            .ok_or(Error::InvalidXml)?;
+        let mut chars = after.trim_start_matches(XML_S).chars();
+        let quote = chars
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'))
+            .ok_or(Error::InvalidXml)?;
+        let (raw, tail) = chars.as_str().split_once(quote).ok_or(Error::InvalidXml)?;
+        if name == "xmlns" {
+            if default_ns {
+                return Err(Error::InvalidXml);
+            }
+            default_ns = true;
+        }
+        if name.starts_with("xmlns:") && (name == "xmlns:xmlns" || raw.is_empty()) {
+            return Err(Error::InvalidXml);
+        }
+        let namespace = name == "xmlns" || name.starts_with("xmlns:");
+        if namespace && raw.contains(['\t', '\r', '\n']) {
+            return Err(Error::InvalidXml);
+        }
+        // Only shared strings may contain escaped tabs or line breaks.
+        // shape() knows the element and applies that restriction after decoding.
+        check_char_refs(raw, namespace)?;
+        header = tail;
+    }
+    Ok(())
+}
+
 // Bound recursive descent and the parser's initial delimiter-based allocations.
 fn preflight(xml: &str) -> Result<&str> {
     if xml.len() > MAX_XML_BYTES
@@ -163,10 +224,14 @@ fn preflight(xml: &str) -> Result<&str> {
         return Err(Error::XmlLimit);
     }
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    if xml.chars().any(forbidden_text) {
+        return Err(Error::InvalidXml);
+    }
     let mut content = xml;
     let mut rest = xml;
     let mut depth = 0usize;
     while let Some((before, tag)) = rest.split_once('<') {
+        check_char_refs(before, false)?;
         if let Some(comment) = tag.strip_prefix("!--") {
             rest = comment.split_once("-->").ok_or(Error::InvalidXml)?.1;
         } else if let Some(cdata) = tag.strip_prefix("![CDATA[") {
@@ -187,6 +252,7 @@ fn preflight(xml: &str) -> Result<&str> {
             if header.len() > 16_384 || header.matches('=').count() > 128 {
                 return Err(Error::XmlLimit);
             }
+            check_header(header)?;
             if header.starts_with("</") {
                 depth = depth.checked_sub(1).ok_or(Error::InvalidXml)?;
             } else if depth >= MAX_XML_DEPTH {
@@ -200,7 +266,7 @@ fn preflight(xml: &str) -> Result<&str> {
                 .ok_or(Error::InvalidXml)?;
         }
     }
-    if depth != 0 || content.starts_with('\u{feff}') {
+    if depth != 0 {
         return Err(Error::InvalidXml);
     }
     Ok(content)
@@ -239,7 +305,7 @@ fn unsafe_character(c: char) -> bool {
         || matches!(c,
         '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
         | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-        | '\u{e0000}'..='\u{e007f}')
+        | '\u{fffe}' | '\u{ffff}' | '\u{e0000}'..='\u{e007f}')
 }
 
 fn check_name(name: &str) -> Result<()> {
@@ -306,16 +372,19 @@ fn shape(node: Node<'_, '_>, attrs: &[&str], tags: &[&str]) -> Result<()> {
         if attr.namespace().is_some() || !attrs.contains(&attr.name()) {
             return Err(Error::Unsupported);
         }
-        if attr.name() == "v" && node.tag_name().name() == "s" {
-            continue;
-        }
+        let multiline = attr.name() == "v" && node.has_tag_name((MAIN_NS, "s"));
         // XML normalizes literal tabs and newlines before returning the value.
         let raw = node
             .document()
             .input_text()
             .get(attr.range_value())
             .ok_or(Error::InvalidXml)?;
-        if raw.contains(['\t', '\r', '\n']) || attr.value().chars().any(unsafe_character) {
+        if raw.contains(['\t', '\r', '\n'])
+            || attr.value().chars().any(|c| match c {
+                '\t' | '\r' | '\n' => !multiline,
+                _ => unsafe_character(c),
+            })
+        {
             return Err(Error::InvalidName);
         }
         if matches!(
@@ -1082,6 +1151,60 @@ mod tests {
             admit_pivot_fields(&bad, &[binding(&cache, 4, &[4])]),
             Err(Error::InvalidIndex)
         );
+    }
+
+    #[test]
+    fn shared_strings_allow_only_escaped_xml_whitespace() {
+        let cache = definition(1, 1).replace(
+            r#""Header0"/>"#,
+            r#""Header0"><sharedItems><s v="A&#10;B"/></sharedItems></cacheField>"#,
+        );
+        let xml = table(1, ROW, 1);
+        let run = |value: &str| {
+            let cache = cache.replace("&#10;", value);
+            admit_pivot_fields(&xml, &[binding(&cache, 1, &[1])])
+        };
+        for value in ["&#9;", "&#10;", "&#xD;"] {
+            assert!(run(value).is_ok());
+        }
+        for value in [
+            "\t",
+            "\r",
+            "\n",
+            "&#x202e;",
+            "&#x7f;",
+            "&#x200b;",
+            "&#xe0001;",
+            "&#xd800;",
+            "&#x110000;",
+            "&#55296;",
+            "&#1114112;",
+            "&#0;",
+            "&#xffff;",
+        ] {
+            assert!(run(value).is_err(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn preflight_checks_namespace_declarations_comments_and_boms() {
+        assert!(parse("\u{feff}<x xmlns:z='urn:x=a>b'><!-- &#xd800; --></x>").is_ok());
+        for bad in [
+            "<x xmlns='a' xmlns='b'/>",
+            "<x xmlns:xmlns='urn:x'/>",
+            "<x xmlns:z=''/>",
+            "<x xmlns:z='urn:\tx'/>",
+            "<x xmlns:z='urn:\rx'/>",
+            "<x xmlns:z='urn:\nx'/>",
+            "<x xmlns:z='urn:&#9;x'/>",
+            "<x xmlns:z='urn:&#x202e;'/>",
+            "<x xmlns:z='urn:&#x7f;'/>",
+            "<x><!-- \u{202e} --></x>",
+            "<?xml version='1.0'?> \u{feff}<x/>",
+            "\u{feff}\u{feff}<x/>",
+        ] {
+            assert_eq!(preflight(bad), Err(Error::InvalidXml), "{bad:?}");
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::review::{CommentId, TimestampUtc};
 
 const W14: &str = "http://schemas.microsoft.com/office/word/2010/wordml";
 const W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 const MAX_NODES: u32 = 262_144;
 pub const MAX_COMMENT_TEXT_BYTES: usize = 64 * 1024;
 pub const MAX_TOTAL_TEXT_BYTES: usize = 1024 * 1024;
@@ -132,6 +133,70 @@ fn declaration(instruction: &str) -> Result<()> {
     Ok(())
 }
 
+fn forbidden_text(c: char) -> bool {
+    !XML_S.contains(&c) && forbidden(c)
+}
+
+// Reject invalid scalars before roxmltree can replace them with U+FFFD.
+// Comments and CDATA are literal and never pass through this scanner.
+fn check_char_refs(mut value: &str, attribute: bool) -> Result<()> {
+    while let Some((_, after)) = value.split_once("&#") {
+        let (number, tail) = after.split_once(';').ok_or(Error::InvalidXml)?;
+        let scalar = match number.strip_prefix('x') {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => number.parse::<u32>(),
+        };
+        let c = scalar
+            .ok()
+            .and_then(char::from_u32)
+            .ok_or(Error::InvalidXml)?;
+        if forbidden_text(c) || (attribute && c.is_control()) {
+            return Err(Error::InvalidText);
+        }
+        value = tail;
+    }
+    Ok(())
+}
+
+// Namespace declarations are absent from attributes(). Scan quoted values
+// so embedded '=' and '>' cannot hide a second declaration.
+fn check_header(mut header: &str) -> Result<()> {
+    let mut default_ns = false;
+    while let Some((key, after)) = header.split_once('=') {
+        let name = key
+            .split_ascii_whitespace()
+            .next_back()
+            .ok_or(Error::InvalidXml)?;
+        let mut chars = after.trim_start_matches(XML_S).chars();
+        let quote = chars
+            .next()
+            .filter(|c| matches!(c, '\'' | '"'))
+            .ok_or(Error::InvalidXml)?;
+        let (raw, tail) = chars.as_str().split_once(quote).ok_or(Error::InvalidXml)?;
+        if name == "xmlns" {
+            if default_ns {
+                return Err(Error::InvalidXml);
+            }
+            default_ns = true;
+        }
+        if name.starts_with("xmlns:") && (name == "xmlns:xmlns" || raw.is_empty()) {
+            return Err(Error::InvalidXml);
+        }
+        // Preserve field-specific diagnostics even before namespace resolution.
+        let error = match name.rsplit(':').next() {
+            Some("author") => Error::InvalidAuthor,
+            Some("initials") => Error::InvalidInitials,
+            _ => Error::InvalidXml,
+        };
+        if raw.chars().any(forbidden) {
+            return Err(error);
+        }
+        check_char_refs(raw, true).map_err(|_| error)?;
+        header = tail;
+    }
+    Ok(())
+}
+
 // Bound roxmltree's delimiter-based reservations and recursive descent.
 // Consume each opener before looking for its terminator so no byte overlaps.
 fn preflight(xml: &str) -> Result<&str> {
@@ -147,6 +212,7 @@ fn preflight(xml: &str) -> Result<&str> {
     let mut rest = xml;
     let mut depth = 0usize;
     while let Some((before, tag)) = rest.split_once('<') {
+        check_char_refs(before, false)?;
         if let Some(comment) = tag.strip_prefix("!--") {
             rest = comment.split_once("-->").ok_or(Error::InvalidXml)?.1;
             continue;
@@ -176,6 +242,7 @@ fn preflight(xml: &str) -> Result<&str> {
         if header.len() > 16_384 || header.matches('=').count() > 128 {
             return Err(Error::XmlLimit);
         }
+        check_header(header)?;
         if header.starts_with('/') {
             depth = depth.checked_sub(1).ok_or(Error::InvalidXml)?;
         } else if depth >= MAX_XML_DEPTH {
@@ -184,7 +251,9 @@ fn preflight(xml: &str) -> Result<&str> {
             depth = depth.checked_add(1).ok_or(Error::XmlLimit)?;
         }
     }
-    if depth != 0 || content.starts_with('\u{feff}') {
+    // Check the entire source, including comments, CDATA and any second
+    // BOM, after giving attribution errors their more specific diagnostics.
+    if depth != 0 || xml.chars().any(forbidden_text) {
         return Err(Error::InvalidXml);
     }
     Ok(content)
@@ -216,6 +285,13 @@ fn check_nodes(doc: &Document<'_>) -> Result<()> {
         if node.is_pi() {
             return Err(Error::UnsupportedMarkup);
         }
+        if (node.is_text() || node.is_comment())
+            && node
+                .text()
+                .is_some_and(|text| text.chars().any(forbidden_text))
+        {
+            return Err(Error::InvalidText);
+        }
         if node.is_text()
             && !node
                 .parent_element()
@@ -232,11 +308,20 @@ fn check_nodes(doc: &Document<'_>) -> Result<()> {
         // ancestors() includes the element itself, even for empty leaves.
         if node.ancestors().filter(Node::is_element).count() > MAX_XML_DEPTH
             || node.tag_name().name().len() > 128
-            || node
-                .attributes()
-                .any(|a| a.name().len() > 128 || a.value().len() > 4096)
         {
             return Err(Error::XmlLimit);
+        }
+        for a in node.attributes() {
+            if a.name().len() > 128 || a.value().len() > 4096 {
+                return Err(Error::XmlLimit);
+            }
+            let raw = doc
+                .input_text()
+                .get(a.range_value())
+                .ok_or(Error::InvalidXml)?;
+            if raw.contains(['\t', '\r', '\n']) || a.value().chars().any(forbidden) {
+                return Err(Error::InvalidXml);
+            }
         }
     }
     Ok(())
@@ -269,25 +354,13 @@ fn attribution(node: Node<'_, '_>) -> Result<()> {
         ("author", Error::InvalidAuthor),
         ("initials", Error::InvalidInitials),
     ] {
-        let Some(attr) = node.attribute_node((W, key)) else {
+        let Some(name) = node.attribute((W, key)) else {
             if key == "author" {
                 return Err(error);
             }
             continue;
         };
-        // Literal XML whitespace is normalized to spaces before value().
-        let raw = node
-            .document()
-            .input_text()
-            .get(attr.range_value())
-            .ok_or(error)?;
-        let name = attr.value();
-        if raw.contains(['\t', '\r', '\n'])
-            || name.is_empty()
-            || name.len() > MAX_AUTHOR_BYTES
-            || name.trim() != name
-            || name.chars().any(forbidden)
-        {
+        if name.is_empty() || name.len() > MAX_AUTHOR_BYTES || name.trim() != name {
             return Err(error);
         }
     }
@@ -322,7 +395,7 @@ struct Inventory {
 fn definitions(xml: &str) -> Result<Inventory> {
     let doc = parse(xml)?;
     let root = doc.root_element();
-    if !root.has_tag_name((W, "comments")) {
+    if !root.has_tag_name((W, "comments")) || root.attributes().len() != 0 {
         return Err(Error::UnsupportedMarkup);
     }
     let mut inventory = Inventory::default();
@@ -369,6 +442,44 @@ fn definitions(xml: &str) -> Result<Inventory> {
     Ok(inventory)
 }
 
+// Keep formatting attributes local to their owning elements. In particular
+// no element in a comment body may carry a relationship or external target.
+fn valid_body_attributes(node: Node<'_, '_>) -> bool {
+    let tag = node.tag_name().name();
+    node.attributes()
+        .all(|a| match (tag, a.namespace(), a.name()) {
+            ("p", Some(W14), "paraId") => true,
+            ("t", Some(XML_NS), "space") => matches!(a.value(), "default" | "preserve"),
+            ("p", Some(W), "rsidR" | "rsidRDefault" | "rsidRPr" | "rsidP" | "rsidDel")
+            | ("r", Some(W), "rsidR" | "rsidRPr" | "rsidDel")
+            | ("br", Some(W), "type" | "clear")
+            | ("pStyle" | "jc" | "rStyle" | "b" | "i" | "sz", Some(W), "val")
+            | ("u", Some(W), "val" | "color")
+            | ("color", Some(W), "val")
+            | ("u" | "color", Some(W), "themeColor" | "themeTint" | "themeShade")
+            | ("lang", Some(W), "val" | "eastAsia" | "bidi")
+            | (
+                "rFonts",
+                Some(W),
+                "hint" | "ascii" | "hAnsi" | "eastAsia" | "cs" | "asciiTheme" | "hAnsiTheme"
+                | "eastAsiaTheme" | "cstheme",
+            )
+            | (
+                "spacing",
+                Some(W),
+                "before" | "beforeLines" | "beforeAutospacing" | "after" | "afterLines"
+                | "afterAutospacing" | "line" | "lineRule",
+            )
+            | (
+                "ind",
+                Some(W),
+                "left" | "leftChars" | "right" | "rightChars" | "start" | "startChars" | "end"
+                | "endChars" | "hanging" | "hangingChars" | "firstLine" | "firstLineChars",
+            ) => true,
+            _ => false,
+        })
+}
+
 // Only the final paragraph can carry the thread key in the review profile.
 // Sum every text node, including entity expansions and CDATA split by comments.
 fn comment_body(comment: Node<'_, '_>) -> Result<(usize, Option<u32>)> {
@@ -378,17 +489,10 @@ fn comment_body(comment: Node<'_, '_>) -> Result<(usize, Option<u32>)> {
     for node in comment.descendants().skip(1) {
         let parent = node.parent_element().ok_or(Error::UnsupportedMarkup)?;
         let cost = if node.is_text() && parent.has_tag_name((W, "t")) {
-            let text = node.text().ok_or(Error::InvalidXml)?;
-            if text
-                .chars()
-                .any(|c| !matches!(c, '\t' | '\r' | '\n') && forbidden(c))
-            {
-                return Err(Error::InvalidText);
-            }
-            text.len()
+            node.text().ok_or(Error::InvalidXml)?.len()
         } else if node.is_element() {
             let tag = node.tag_name();
-            if tag.namespace() != Some(W) {
+            if tag.namespace() != Some(W) || !valid_body_attributes(node) {
                 return Err(Error::UnsupportedMarkup);
             }
             match (parent.tag_name().name(), tag.name()) {
@@ -426,11 +530,35 @@ fn comment_body(comment: Node<'_, '_>) -> Result<(usize, Option<u32>)> {
     Ok((bytes, para))
 }
 
+fn thread_root(
+    parents: &HashMap<CommentId, Option<CommentId>>,
+    id: CommentId,
+) -> Result<(CommentId, usize)> {
+    let mut visited = [id; MAX_THREAD_DEPTH];
+    let mut current = id;
+    let mut depth = 1usize;
+    while let Some(&parent) = parents.get(&current).ok_or(Error::InvalidThread)?.as_ref() {
+        if visited
+            .get(..depth)
+            .ok_or(Error::ThreadLimit)?
+            .contains(&parent)
+        {
+            return Err(Error::InvalidThread);
+        }
+        *visited.get_mut(depth).ok_or(Error::ThreadLimit)? = parent;
+        depth = depth.checked_add(1).ok_or(Error::ThreadLimit)?;
+        current = parent;
+    }
+    Ok((current, depth))
+}
+
 impl Inventory {
     fn link_threads(&mut self, xml: &str) -> Result<()> {
         let doc = parse(xml)?;
         let root = doc.root_element();
-        if !root.has_tag_name((W15, "commentsEx")) || self.by_paragraph.len() != self.comments.len()
+        if !root.has_tag_name((W15, "commentsEx"))
+            || root.attributes().len() != 0
+            || self.by_paragraph.len() != self.comments.len()
         {
             return Err(Error::InvalidThread);
         }
@@ -471,19 +599,8 @@ impl Inventory {
         // Resolve only after indexing all entries. Walking at most the depth
         // budget per definition also bounds cycles without recursion.
         for (&id, comment) in &mut self.comments {
-            let mut current = id;
-            let mut depth = 1usize;
-            while let Some(&parent) = parents.get(&current).ok_or(Error::InvalidThread)?.as_ref() {
-                if parent == id {
-                    return Err(Error::InvalidThread);
-                }
-                depth = depth
-                    .checked_add(1)
-                    .filter(|&n| n <= MAX_THREAD_DEPTH)
-                    .ok_or(Error::ThreadLimit)?;
-                current = parent;
-            }
-            comment.root = current;
+            let (root, depth) = thread_root(&parents, id)?;
+            comment.root = root;
             self.report.max_thread_depth = self.report.max_thread_depth.max(depth);
         }
         Ok(())
@@ -633,6 +750,102 @@ mod tests {
                 Err(Error::InvalidId)
             );
         }
+    }
+
+    #[test]
+    fn comment_attributes_are_scoped_to_their_elements() {
+        let xml = comments(&definition("0", " ok "))
+            .replace("<w:p>", "<w:p w14:paraId='00000001'><w:pPr><w:spacing w:after='0'/></w:pPr>")
+            .replace("<w:r>", "<w:r><w:rPr><w:b w:val='1'/></w:rPr>")
+            .replace("<w:t>", "<w:t xml:space='preserve'>")
+            .replace("<w:comments ", "<w:comments xmlns:r='http://schemas.openxmlformats.org/officeDocument/2006/relationships' ");
+        assert!(validate(&xml).is_ok());
+        for bad in [
+            xml.replace("<w:comments ", "<w:comments w:id='1' "),
+            xml.replace("<w:p ", "<w:p r:id='1' "),
+            xml.replace("<w:r>", "<w:r href='url'>"),
+            xml.replace("<w:rPr>", "<w:rPr Target='url'>"),
+            xml.replace("<w:b ", "<w:b w:href='url' "),
+            xml.replace("<w:t ", "<w:t w14:paraId='00000002' "),
+            xml.replace("preserve", "unexpected"),
+            xml.replace("</w:r>", "<w:tab w:val='1'/></w:r>"),
+        ] {
+            assert_eq!(validate(&bad), Err(Error::UnsupportedMarkup));
+        }
+        let (defs, ext) = chain(1);
+        let bad = ext.replace("<w15:commentsEx ", "<w15:commentsEx w15:done='1' ");
+        assert_eq!(
+            validate_parts(&body(&format!("{START}{END}")), &defs, Some(&bad)),
+            Err(Error::InvalidThread)
+        );
+    }
+
+    #[test]
+    fn all_parts_reject_hidden_controls_in_text_comments_and_attributes() {
+        let (defs, ext) = chain(1);
+        let doc = body(&format!(
+            "{START}<w:r w:rsidR='AB'><w:t>ok\t&#10;</w:t></w:r>{END}"
+        ));
+        assert!(validate_parts(&doc, &defs, Some(&ext)).is_ok());
+        for bad in [
+            "\t",
+            "\r",
+            "\n",
+            "&#9;",
+            "&#x202e;",
+            "&#x7f;",
+            "&#x200b;",
+            "&#xe0001;",
+        ] {
+            let attr = format!("A{bad}B");
+            assert!(validate_parts(
+                &doc.replace("'AB'", &format!("'{attr}'")),
+                &defs,
+                Some(&ext)
+            )
+            .is_err());
+            assert!(validate(&defs.replace("<w:r>", &format!("<w:r w:rsidR='{attr}'>"))).is_err());
+            assert!(validate_parts(&doc, &defs, Some(&ext.replace("0000000A", &attr))).is_err());
+        }
+        for bad in ["\u{202e}", "&#x200b;", "&#x7f;", "&#xd800;", "&#x110000;"] {
+            assert!(validate_parts(&doc.replace("ok", bad), &defs, Some(&ext)).is_err());
+        }
+        let comment = "<!--\u{202e}-->";
+        assert!(validate_parts(&format!("{comment}{doc}"), &defs, Some(&ext)).is_err());
+        assert!(validate_parts(&doc, &format!("{comment}{defs}"), Some(&ext)).is_err());
+        assert!(validate_parts(&doc, &defs, Some(&format!("{comment}{ext}"))).is_err());
+    }
+
+    #[test]
+    fn preflight_rejects_invalid_scalars_namespaces_and_embedded_boms() {
+        let xml = comments(&definition("0", "text"));
+        for bad in [
+            "&#xd800;",
+            "&#x110000;",
+            "&#55296;",
+            "&#1114112;",
+            "&#0;",
+            "&#xfffe;",
+        ] {
+            assert!(preflight(&xml.replace("text", bad)).is_err());
+            assert!(preflight(&xml.replace("Reviewer", bad)).is_err());
+        }
+        for attr in [
+            "xmlns='a' xmlns='b'",
+            "xmlns:xmlns='urn:x'",
+            "xmlns:z=''",
+            "xmlns:z='urn:\tx'",
+            "xmlns:z='urn:\rx'",
+            "xmlns:z='urn:\nx'",
+            "xmlns:z='urn:&#9;'",
+            "xmlns:z='urn:&#x202e;'",
+            "xmlns:z='urn:&#x7f;'",
+        ] {
+            assert!(preflight(&xml.replace("<w:r>", &format!("<w:r {attr}>"))).is_err());
+        }
+        assert!(preflight(&format!("<?xml version='1.0'?> \u{feff}{xml}")).is_err());
+        assert!(preflight(&format!("\u{feff}\u{feff}{xml}")).is_err());
+        assert!(validate(&xml.replace("text", "<!--\t&#xd800;--><![CDATA[&#x110000;]]>")).is_ok());
     }
 
     #[test]
@@ -793,6 +1006,22 @@ mod tests {
         }
         ext.push_str("</w15:commentsEx>");
         (comments(&defs), ext)
+    }
+
+    #[test]
+    fn lasso_cycle_is_invalid_from_every_entry_point() {
+        let parents = HashMap::from([(0, Some(1)), (1, Some(2)), (2, Some(1))]);
+        for id in 0..=2 {
+            assert_eq!(thread_root(&parents, id), Err(Error::InvalidThread));
+        }
+        let (defs, ext) = chain(3);
+        let ext = ext
+            .replace("Parent='0000000A'", "Parent='0000000C'")
+            .replace("Id='0000000A'", "Id='0000000A' w15:paraIdParent='0000000B'");
+        assert_eq!(
+            validate_parts(&body(""), &defs, Some(&ext)),
+            Err(Error::InvalidThread)
+        );
     }
 
     #[test]

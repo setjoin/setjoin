@@ -84,7 +84,6 @@ impl Guard {
         {
             return Err(Denial::BindingMismatch);
         }
-        let horizon = now.checked_add(policy.max_horizon_seconds);
         let wipe = device.remote_wipe != RemoteWipe::None
             || matches!(
                 device.state,
@@ -98,9 +97,7 @@ impl Guard {
             self.closed
         };
         if let Some(reason) = stop {
-            if now >= 0 && horizon.is_some() {
-                self.closed = Some(reason);
-            }
+            self.closed = Some(reason);
             return Err(reason);
         }
         if device.state != Some(State::Allowed) {
@@ -120,7 +117,8 @@ impl Guard {
         {
             return Err(Denial::InvalidPolicy);
         }
-        horizon.ok_or(Denial::InvalidClock)
+        now.checked_add(policy.max_horizon_seconds)
+            .ok_or(Denial::InvalidClock)
     }
 
     /// Resolve only after authorization, scoped to the supplied binding.
@@ -457,9 +455,9 @@ mod tests {
         let (mut guard, access) = fixture();
         for now in [-1, i64::MAX] {
             denied_before_read(&mut guard, access, now, Denial::InvalidClock);
-            let mut wiped = access;
+            let (mut wiped_guard, mut wiped) = fixture();
             wiped.device.remote_wipe = RemoteWipe::Pending;
-            denied_before_read(&mut guard, wiped, now, Denial::WipeFenced);
+            denied_before_read(&mut wiped_guard, wiped, now, Denial::WipeFenced);
         }
         let policy = access.policy;
         for bad in [
@@ -496,6 +494,30 @@ mod tests {
         }
         assert!(guard.set(access, 2, replacement()).is_ok());
         denied_before_read(&mut guard, access, 1, Denial::InvalidClock);
+    }
+
+    #[test]
+    fn terminal_evidence_survives_invalid_clocks_and_overflowing_horizons() {
+        for (now, horizon) in [(-1, 60), (1, i64::MAX), (i64::MAX, 60)] {
+            for (state, remote, reason) in [
+                (State::Allowed, RemoteWipe::Pending, Denial::WipeFenced),
+                (
+                    State::WipeRequested(None),
+                    RemoteWipe::None,
+                    Denial::WipeFenced,
+                ),
+                (State::Revoked, RemoteWipe::None, Denial::Revoked),
+            ] {
+                let (mut guard, allowed) = fixture();
+                let mut stopped = allowed;
+                stopped.device.state = Some(state);
+                stopped.device.remote_wipe = remote;
+                stopped.policy.max_horizon_seconds = horizon;
+                denied_before_read(&mut guard, stopped, now, reason);
+                denied_before_read(&mut guard, allowed, 2, reason);
+                assert_eq!(guard.set(allowed, 3, replacement()), Err(reason));
+            }
+        }
     }
 
     #[test]
