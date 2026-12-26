@@ -775,10 +775,7 @@ mod tests {
                 text: &expanded_too_big,
                 ..ignore
             };
-            assert_eq!(
-                apply(&TENANT, &mut protected_msg, bad),
-                Err(Denial::Limit)
-            );
+            assert_eq!(apply(&TENANT, &mut protected_msg, bad), Err(Denial::Limit));
         }
     }
 }
