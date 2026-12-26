@@ -60,7 +60,11 @@ pub fn sanitize_export(
             blocks_left = blocks_left
                 .checked_sub(page.blocks.len())
                 .ok_or(NotesError::DocumentTooLarge)?;
-            let mut blocks: Vec<_> = page.blocks.iter().collect();
+            let mut blocks: Vec<&_> = Vec::new();
+            blocks
+                .try_reserve(page.blocks.len())
+                .map_err(|_| NotesError::DocumentTooLarge)?;
+            blocks.extend(page.blocks.iter());
             blocks.sort_unstable_by_key(|b| (b.bounds.y, b.bounds.x, b.id));
             for block in blocks {
                 if matches!(block.source, Source::EmailReference(_))
@@ -171,6 +175,7 @@ fn invisible(c: char) -> bool {
 struct Export {
     format: Format,
     body: String,
+    pending_prefix: &'static str,
     input_left: usize,
 }
 
@@ -179,19 +184,25 @@ impl Export {
         Self {
             format,
             body: String::new(),
+            pending_prefix: "",
             input_left: CONTENT_BYTES_MAX,
         }
     }
 
     fn emit(&mut self, part: &str) -> Result<(), NotesError> {
-        if self
-            .body
+        if part.is_empty() {
+            return Ok(());
+        }
+        let prefix = std::mem::take(&mut self.pending_prefix);
+        let additional = prefix
             .len()
             .checked_add(part.len())
-            .is_none_or(|n| n > CONTENT_BYTES_MAX)
-        {
-            return Err(NotesError::DocumentTooLarge);
-        }
+            .filter(|&n| n <= CONTENT_BYTES_MAX.saturating_sub(self.body.len()))
+            .ok_or(NotesError::DocumentTooLarge)?;
+        self.body
+            .try_reserve(additional)
+            .map_err(|_| NotesError::DocumentTooLarge)?;
+        self.body.push_str(prefix);
         self.body.push_str(part);
         Ok(())
     }
@@ -201,20 +212,19 @@ impl Export {
             .input_left
             .checked_sub(raw.len())
             .ok_or(NotesError::DocumentTooLarge)?;
-        if raw.is_empty() {
-            return Ok(());
-        }
-        match self.format {
-            Format::Html => self.emit("<p>")?,
-            Format::Markdown if !self.body.is_empty() => self.emit("\n\n")?,
-            Format::Markdown => {}
-        }
+        // Charge the input even when all spans are private. Only the first
+        // emitted span can spend output bytes on paragraph markup or spacing.
+        self.pending_prefix = match self.format {
+            Format::Html => "<p>",
+            Format::Markdown if !self.body.is_empty() => "\n\n",
+            Format::Markdown => "",
+        };
         if markdown {
             self.inline(raw)?;
         } else {
             self.text(raw)?;
         }
-        if self.format == Format::Html {
+        if self.format == Format::Html && self.pending_prefix.is_empty() {
             self.emit("</p>")?;
         }
         Ok(())
@@ -504,6 +514,35 @@ mod tests {
                 render("[ref][id]\n[id]:\n  EmailReference:private", format),
                 Err(NotesError::InvalidDocument)
             );
+        }
+    }
+
+    #[test]
+    fn omitted_inline_mail_leaves_no_paragraph_or_separator() {
+        let hidden = "[subject](EmailReference:id)![name](setjoin://mail/id)";
+        for (format, expected) in [
+            (Format::Markdown, "first\n\nlast"),
+            (Format::Html, "<p>first</p><p>last</p>"),
+        ] {
+            let mut output = Export::new(format);
+            for raw in [hidden, "first", hidden, hidden, "last", hidden] {
+                output.block(raw, true).unwrap();
+            }
+            assert_eq!(output.body, expected);
+            assert_eq!(output.input_left, CONTENT_BYTES_MAX - 4 * hidden.len() - 9);
+        }
+    }
+
+    #[test]
+    fn omitted_block_fits_even_when_output_budget_is_exhausted() {
+        for (format, markup) in [(Format::Markdown, 0), (Format::Html, 7)] {
+            let mut output = Export::new(format);
+            let budget = CONTENT_BYTES_MAX - markup;
+            let text = format!("{}{}", "&".repeat(budget / 5), "x".repeat(budget % 5));
+            output.block(&text, true).unwrap();
+            assert_eq!(output.body.len(), CONTENT_BYTES_MAX);
+            output.block("[private](setjoin://mail/id)", true).unwrap();
+            assert_eq!(output.body.len(), CONTENT_BYTES_MAX);
         }
     }
 

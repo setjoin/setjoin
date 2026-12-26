@@ -1,6 +1,11 @@
 //! Outbound ARC sealing decisions (RFC 8617 sections 5.1 and 5.2).
 //! The caller owns verification, key selection and signing. Never infer a
 //! verifier verdict or the origin of Authentication-Results from message text.
+//!
+//! Sealing deliberately requires UTF-8 headers, CRLF framing and nonblank
+//! continuations. Reject an ambiguous wire image before relaxing whitespace.
+//! A broken ARC set is a structural refusal. Only a well-formed chain with
+//! a conclusive verification failure can receive a new cv=fail marker.
 #![forbid(unsafe_code)]
 
 use crate::outbound::arc_chain_validator::parse_arc_chain;
@@ -148,6 +153,8 @@ fn valid_authserv_id(id: &str) -> bool {
 }
 
 fn local_results(fields: &[(&str, &str)], expected: &str) -> Result<Option<usize>, Refusal> {
+    // Apply the same restricted service syntax even to foreign results.
+    // Skipping a quoted or commented ID could hide a second local claim.
     let mut found = None;
     for (index, &(name, value)) in fields.iter().enumerate() {
         if !name.eq_ignore_ascii_case("Authentication-Results") {
