@@ -21,6 +21,7 @@
 </script>
 
 <script lang="ts">
+	import { onDestroy, untrack } from 'svelte';
 	import { Badge, Button, Checkbox, Dialog, Input, Select, Textarea } from '$lib/components/ui';
 
 	type Action = 'save' | 'record' | 'export';
@@ -104,7 +105,9 @@
 		};
 	}
 
-	let rows = $state<Draft[]>([]);
+	const source = $derived({ slideId, readOnly, revoked, rows: revoked ? [] : clips.map(draft) });
+	let previous = untrack(() => source);
+	let rows = $state(previous.rows);
 	let selected = $state(0);
 	let current = $derived(rows[selected]);
 	let dirty = $derived(rows.some(changed));
@@ -116,16 +119,23 @@
 	let failure = $state('');
 	let editor = $state<PptxMediaClip['captions']>();
 
-	// A new slide, source snapshot or access decision invalidates all local drafts.
-	const source = $derived({ slideId, clips, readOnly, revoked });
+	// A host can publish clips while its save or recording is still pending.
 	$effect(() => {
-		rows = source.revoked ? [] : source.clips.map(draft);
-		selected = 0;
+		if (source === previous) return;
+		const reset = source.slideId !== previous.slideId
+			|| (source.readOnly && !previous.readOnly) || (source.revoked && !previous.revoked);
+		previous = source;
+		const selectedId = untrack(() => current?.original.objectId);
+		rows = source.rows;
+		selected = reset ? 0 : Math.max(0, source.rows.findIndex(row => row.original.objectId === selectedId));
 		editor = undefined;
+		if (!reset) return;
+		untrack(() => pending?.controller.abort());
 		pending = undefined;
 		failure = message = '';
-		return () => pending?.controller.abort();
 	});
+
+	onDestroy(() => pending?.controller.abort());
 
 	function cancelRecording() {
 		if (pending?.action !== 'record') return;
@@ -139,6 +149,7 @@
 	});
 
 	function navigate(event: KeyboardEvent, index: number) {
+		if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		const count = rows.length;
 		switch (event.key) {
 			case 'ArrowDown': selected = (index + 1) % count; break;
@@ -179,10 +190,11 @@
 		failure = message = '';
 		try {
 			if (action === 'save') {
-				const updated = rows.map(snapshot);
+				const submitted = rows;
+				const updated = submitted.map(snapshot);
 				await onSave(slideId, updated);
 				if (pending !== request) return;
-				rows = updated.map(draft);
+				if (rows === submitted) rows = updated.map(draft);
 				message = 'Media changes saved.';
 			} else if (action === 'record') {
 				await onRecord(slideId, request.controller.signal);
