@@ -55,6 +55,7 @@
 //! independently of XLSX loading and formula calculation.
 //! [`data_model`] evaluates explicit in-memory relational reports and
 //! provides read-only refusal receipts for unsupported model sources.
+//! [`whatif`] provides in-memory scenarios, data tables and bounded solving.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -117,10 +118,12 @@ pub mod print_pdf;
 mod recalc;
 mod spill;
 mod styles;
+mod sum;
 mod table;
 mod undo;
 mod validation;
 mod value;
+pub mod whatif;
 mod xlsx;
 mod xml;
 

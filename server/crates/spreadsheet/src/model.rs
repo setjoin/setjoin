@@ -1524,8 +1524,19 @@ impl Workbook {
         value: CellValue,
     ) -> Result<()> {
         if self.calculates_on_edit() {
-            return self.automatic_edit(|book| book.set_cell_value(sheet_index, addr, value));
+            return self.automatic_edit(|book| book.stage_cell_value(sheet_index, addr, value));
         }
+        self.stage_cell_value(sheet_index, addr, value)
+    }
+
+    /// Apply a validated edit without triggering an intermediate automatic calculation.
+    /// What-if trials calculate the complete set of inputs under one shared budget.
+    pub(crate) fn stage_cell_value(
+        &mut self,
+        sheet_index: usize,
+        addr: CellAddr,
+        value: CellValue,
+    ) -> Result<()> {
         value.validate()?;
         let value = match value {
             CellValue::Date(date) => CellValue::Date(date.in_system(self.date1904())),

@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01–C09, C11–C12, X01–X29)
+# Spreadsheet engine (C01–C09, C11–C13, X01–X29)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted in the root
@@ -702,6 +702,7 @@ C04–C09 and X01–X29 suites under `tests/`) and deterministic `proptest`
 properties in `src/proptest_test.rs` (256 cases, fixed seed,
 `failure_persistence: None`; `check-proptest-admission.sh` requires this
 crate). The feature sections below describe additional integration suites.
+See [What-if analysis](#what-if-analysis-c13-1079) for the C13 integration suite.
 C03 tests use synthetic fixed inputs and exact binary fractions for
 the convergence boundary. They compare incremental, full and reopened runs,
 including a poisoned cache, budget failures and qualified XML attributes.
@@ -3093,6 +3094,92 @@ West 10, East 8 and North blank, with a grand total of 20 including an
 unmatched sale of 2. Changing the first amount from 4 to 40 yields 56.
 Native Excel LTSC 2024 data-model parity, refresh, incremental calculation
 and save/reopen comparison remain pending in an authorized reference environment.
+
+## What-if analysis (C13, #1079)
+
+`whatif` is an in-memory API. Saved workbooks contain confirmed values and
+normal recalculated formula results. Named scenarios, data tables and solver
+models live only in the caller's session. OOXML `<f t="dataTable">` remains
+unsupported. There is no runtime wiring or add-in execution.
+
+- `ScenarioManager::new` borrows a workbook exclusively and takes an ordered
+  set of 1–32 distinct changing cells. Each must be an existing, populated
+  literal. Formula cells, spill followers, blanks, errors and cells covered
+  by worksheet validation rules are refused. Custom validation expressions
+  have a separate evaluator budget. `validate` and `create` accept one valid
+  nonblank, non-error value per cell in that order. Names are case-insensitive,
+  up to 128 UTF-8 bytes. `list` includes the immutable `Original` and up to 64
+  named scenarios. Use `compare` with one or several names to preview the
+  inputs and typed formula outputs without editing the workbook.
+- `data_table` varies the first axis down rows. A single axis can evaluate
+  1–32 formulas across columns. A second distinct input varies across columns
+  for one formula. At most 4,096 result cells are returned. Each records
+  the source location, formula text and exact `CellValue`, including worksheet
+  errors. A failed calculation returns no partial grid.
+- `goal_seek` works on one numeric changing cell. It samples both finite
+  endpoints and the quarter, half and three-quarter points, brackets the
+  target and bisects. Each observation must respect the sampled monotone
+  order. This does not establish monotonicity between samples. A target
+  outside the observed range or a bracket with no representable interior
+  point fails as infeasible unless the absolute output tolerance is met.
+- `solve` handles up to six continuous, finite, box-bounded numeric changing
+  cells and 32 linear constraints. Coefficients follow variable order.
+  Supported relations are ≤, = and ≥. The objective must be a numeric
+  formula. The affine check follows arithmetic, signs, percentages, scalar
+  references across sheets and `SUM` over numeric cells or finite rectangles
+  to depth 32. Multiplication requires a constant factor and division a
+  constant denominator. Nonlinear objectives, names, other functions and
+  integer optimization are outside this profile.
+
+  After the affine check the solver uses `n + 1` full recalculations to
+  sample the lower corner and each single-axis upper endpoint. It shifts
+  variables by their lower bounds, adds upper-bound rows, and scales the
+  constraint rows. Phase I of primal simplex minimizes the sum of artificial
+  variables to find a feasible basis. Phase II optimizes the sampled linear
+  objective. Both use Bland's rule for entering variables and minimum-ratio
+  ties. A target can be interpolated between feasible extrema.
+
+  The solver checks the proposed point against the original bounds and
+  unscaled constraints, then fully recalculates its objective. Tolerance is
+  positive, finite and absolute. Non-finite arithmetic, an unstable equality
+  basis or an unbounded direction in a supposedly finite box produces
+  `InvalidModel`. An infeasible model or unreachable target produces
+  `Infeasible`. Exhausting the budget never returns a partial solution.
+- Both searches return `Solved`, `Infeasible`, `LimitExceeded`, `Cancelled`
+  or `InvalidModel`. Only `Solved` carries a single-use proposal. Inspect
+  `changes()` and `value()` before calling `confirm`. The manager rejects a
+  foreign, superseded or cancelled proposal. Scenario `apply` and solution
+  `confirm` swap in a fully staged workbook while preserving undo history.
+  Formula errors, including errors in spill followers even when the anchor
+  is clean, block publication. `restore` reinstates the exact initial
+  state, including styles, dirty flags and any untrusted file caches, even
+  when another calculation would fail. Dropping the manager ends restoration
+  and keeps the last applied state.
+- Every trial stages all inputs before one strict full recalculation on a
+  scratch workbook, including in automatic modes. No
+  imported `<v>` supplies an answer. `RunLimits` shares a `CancelToken` and
+  at most 16,000,000 work units across the operation. Before cloning, the
+  engine charges for cells, text, extra parts, defined-name XML, sheet layout,
+  spill values, chart definitions and pivot definitions, preserved XML, imported display values
+  and retained cache cells. Tableau work and full recalculations draw from
+  the same budget. The hard iteration ceiling is 65,536 scenario rows,
+  table trials, objective samples or simplex pivots, including final search
+  verification. Copies admit at most 256 sheets and
+  100,000 explicit cells. Engine memory and calculation limits also apply.
+- `describe` accepts 1–100,000 finite numeric observations and up to 255
+  increasing finite bin boundaries. It returns count, mean, population
+  variance, minimum, maximum, median and histogram counts with inclusive
+  upper edges and a final overflow bucket. It shares compensated summation
+  with pivot aggregation and rejects overflow.
+
+`tests/c13_whatif.rs` exercises synthetic poisoned intermediate and objective
+caches, typed tables and errors, scenario restoration, increasing and
+decreasing goals, fractional equality targets, extrema, parallel and
+dependent constraints, cycling, six-variable models through the 32-row
+constraint cap, spill errors, invalid models, infeasibility, snapshot and
+search budgets, cancellation, stale confirmation, statistics and
+save/reopen with source edits. **Native Excel LTSC 2024 parity is pending.**
+No isolated reference build or native Solver comparison was used.
 
 ## Unverified and next owners
 
