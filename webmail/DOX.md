@@ -1084,6 +1084,21 @@ or reconnect. The route reloads current permissions, including on restoration
 from the browser back-forward cache. Check the Notes store and sync validation
 tests and exercise owner, reader and editor in separate browser contexts.
 
+#### Quick note to shared page (E05, #1109)
+
+The [pure Stage 0 model](src/lib/notes/sharedPageCopy.ts) is default OFF and
+uses [synthetic inputs](src/lib/notes/sharedPageCopy.test.ts) only. The author
+must choose a shared section and its full audience. Review shows members,
+selected note text and the count of excluded mail references. Only selected,
+explicitly enabled reference IDs can pass, and only when the author and every
+reader already have mail access. Mail bodies, attachments and grants never
+transfer. Cancellation yields no page. Confirmation rechecks the preview and
+returns one independent snapshot per attempt.
+
+Live server authorization and idempotent writes, UI integration, second-device
+checks and the approved isolated Outlook Classic and OneNote comparison with
+two readers remain pending.
+
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
 Task reads and updates remain tied to the login that sent them. A late
