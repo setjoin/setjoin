@@ -16,6 +16,8 @@ pub const MAX_TOTAL_TRANSITIONS: usize = 65_536;
 // Apply the validator's wire bounds even on a cache hit.
 const MAX_COMPONENT_BYTES: usize = 64 * 1024;
 const MAX_TZID_BYTES: usize = 255;
+// Match vtimezone_validator::padded_window for local gaps and folds.
+const MARGIN: SignedDuration = SignedDuration::from_hours(36);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CacheError {
@@ -65,17 +67,21 @@ fn canonical_digest(raw: &str) -> Result<[u8; 32], CacheError> {
     }
     let mut hash = Sha256::new();
     for (index, line) in raw.lines().enumerate() {
-        if line.is_empty() || line.contains('\r') {
+        let continuation = line.strip_prefix([' ', '\t']);
+        let content = continuation.unwrap_or(line);
+        if line.is_empty()
+            || content.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
             return Err(CacheError::Zone(ZoneError::InvalidComponent));
         }
-        if let Some(tail) = line.strip_prefix([' ', '\t']) {
-            hash.update(tail);
-        } else {
-            if index != 0 {
-                hash.update(b"\r\n");
-            }
-            hash.update(line);
+        if continuation.is_none() && index != 0 {
+            hash.update(b"\r\n");
         }
+        hash.update(content);
     }
     hash.update(b"\r\n");
     Ok(hash.finalize().into())
@@ -102,12 +108,18 @@ impl ParsedZone {
         if parsed.tzid() != tzid {
             return Err(CacheError::Zone(ZoneError::TzidMismatch));
         }
-        if parsed.transitions().len() > max_transitions {
+        let visible = parsed.transitions();
+        if visible.len() > max_transitions {
             return Err(CacheError::TransitionLimit);
         }
+        let mut transitions = Vec::new();
+        transitions
+            .try_reserve_exact(visible.len())
+            .map_err(|_| CacheError::TransitionLimit)?;
+        transitions.extend_from_slice(visible);
         Ok(Self {
             initial: parsed.offset_at(window.start).map_err(CacheError::Zone)?,
-            transitions: parsed.transitions().into(),
+            transitions: transitions.into_boxed_slice(),
             window,
         })
     }
@@ -161,12 +173,19 @@ impl TzCache {
         {
             return Err(CacheError::Zone(ZoneError::InvalidWindow));
         }
+        if window.start.checked_sub(MARGIN).is_err() || window.end.checked_add(MARGIN).is_err() {
+            return Err(CacheError::Zone(ZoneError::OutOfRange));
+        }
+        let mut entries = VecDeque::new();
+        entries
+            .try_reserve_exact(max_zones)
+            .map_err(|_| CacheError::InvalidLimits)?;
         Ok(Self {
             window,
             max_zones,
             max_transitions,
             total_transitions: 0,
-            entries: VecDeque::with_capacity(max_zones),
+            entries,
         })
     }
 
@@ -371,6 +390,15 @@ mod tests {
     #[test]
     fn invalid_scope_control_characters_and_duplicate_ids_fail_closed() {
         let mut cache = TzCache::new(window(), 1, 1).unwrap();
+        for ch in [
+            '\0', '\t', '\u{061c}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}',
+        ] {
+            let raw = ZONE.replace("END:STANDARD", &format!("TZNAME:A{ch}B\nEND:STANDARD"));
+            assert_eq!(
+                cache.get_or_parse(1, "Custom/East", &raw).unwrap_err(),
+                CacheError::Zone(ZoneError::InvalidComponent)
+            );
+        }
         for tenant in [0, -1] {
             assert_eq!(
                 cache.get_or_parse(tenant, "Custom/East", ZONE).unwrap_err(),
@@ -422,6 +450,27 @@ mod tests {
         assert_eq!(cache.total_transitions(), 0);
         cache.get_or_parse(2, "Custom/East", &earlier).unwrap();
         assert_eq!(tenants(&cache), [2]);
+    }
+
+    #[test]
+    fn window_must_leave_room_for_both_validator_margins() {
+        let margin = SignedDuration::from_hours(36);
+        let tick = SignedDuration::from_nanos(1);
+        let first = Timestamp::MIN.checked_add(margin).unwrap();
+        let last = Timestamp::MAX.checked_sub(margin).unwrap();
+        let end = first.checked_add(tick).unwrap();
+        let start = last.checked_sub(tick).unwrap();
+        assert!(TzCache::new(first..end, 1, 1).is_ok());
+        assert!(TzCache::new(start..last, 1, 1).is_ok());
+        for range in [
+            first.checked_sub(tick).unwrap()..end,
+            start..last.checked_add(tick).unwrap(),
+        ] {
+            assert!(matches!(
+                TzCache::new(range, 1, 1),
+                Err(CacheError::Zone(ZoneError::OutOfRange))
+            ));
+        }
     }
 
     #[test]
