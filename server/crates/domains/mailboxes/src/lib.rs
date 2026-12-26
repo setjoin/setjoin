@@ -14,6 +14,7 @@ pub mod lifecycle;
 pub mod mailboxes;
 pub mod migration;
 pub use setjoin_mime as mimeutil;
+pub mod permission_migrator;
 pub mod private_policy;
 pub mod sql;
 pub mod ziparchive;
