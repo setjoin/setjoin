@@ -98,7 +98,12 @@ pub fn verify_watermark_receipt(
     if observed.epoch != expected.epoch {
         return Err(WatermarkError::EpochMismatch);
     }
-    if observed.commitment != expected.commitment {
+    // Accumulate all 32 differences without an early exit on the first mismatch.
+    let mut diff = 0u8;
+    for (a, b) in observed.commitment.0.into_iter().zip(expected.commitment.0) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    if diff != 0 {
         return Err(WatermarkError::CommitmentMismatch);
     }
     Ok(())
@@ -205,6 +210,14 @@ mod tests {
                 Err(CommitmentMismatch)
             );
         }
+        // Equal differences at opposite ends must never cancel each other.
+        let mut edited = receipt;
+        edited.commitment.0[0] ^= 0x80;
+        edited.commitment.0[31] ^= 0x80;
+        assert_eq!(
+            verify_watermark_receipt(current, edited),
+            Err(CommitmentMismatch)
+        );
         let missing = WatermarkReceipt {
             commitment: Digest([0; 32]),
             ..receipt

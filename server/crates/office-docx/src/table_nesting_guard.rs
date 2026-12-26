@@ -91,17 +91,12 @@ fn parse_xml(xml: &str) -> Result<Document<'_>> {
     let mut namespaces = 0usize;
     while let Some((_, tag)) = rest.split_once('<') {
         // A literal closing tag inside a comment or CDATA cannot reduce depth.
-        let terminator = if tag.starts_with("!--") {
-            Some("-->")
-        } else if tag.starts_with("![CDATA[") {
-            Some("]]>")
-        } else if tag.starts_with('?') {
-            Some("?>")
-        } else {
-            None
-        };
-        if let Some(end) = terminator {
-            rest = tag.split_once(end).ok_or(Invalid("XML"))?.1;
+        // The opening delimiter cannot supply any part of the terminator.
+        if let Some((body, end)) = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>")]
+            .into_iter()
+            .find_map(|(start, end)| tag.strip_prefix(start).map(|body| (body, end)))
+        {
+            rest = body.split_once(end).ok_or(Invalid("XML"))?.1;
             continue;
         }
         if tag.starts_with('!') {
@@ -584,6 +579,22 @@ mod tests {
         let full = table(MAX_COLUMNS, &rows);
         assert_eq!(validate(&full).unwrap().grid_slots, MAX_GRID_SLOTS);
         assert_eq!(validate(&wrap(&full)), Err(Limit("grid slots")));
+    }
+
+    #[test]
+    fn xml_openers_cannot_overlap_their_terminators() {
+        for section in [
+            "<!--></w:p>-->",
+            "<!---></w:p>-->",
+            "<![CDATA[</w:p>]]>",
+            "<?target </w:p>?>",
+        ] {
+            let xml = document(&format!("<w:p>{section}</w:p>"));
+            assert_eq!(validate(&xml), Ok(Report::default()), "{section}");
+        }
+        for unterminated in ["<!-->", "<!--->", "<![CDATA[>", "<?>"] {
+            assert_eq!(validate(&document(unterminated)), Err(Invalid("XML")));
+        }
     }
 
     #[test]
