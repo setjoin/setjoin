@@ -172,7 +172,7 @@ describe('/office/excel', () => {
 		expect(await screen.findByRole('grid', { name: 'Summary' })).toBeVisible();
 		const signal = vi.mocked(openOfficeDocument).mock.calls[0][1];
 		expect(recalculateWorkbook).toHaveBeenCalledWith(pin, signal);
-		expect(button('Export')).toBeDisabled();
+		expect(button('Print')).toBeDisabled();
 		await fireEvent.click(button('Save new version'));
 		expect(saveOfficeVersion).toHaveBeenCalledWith({
 			nodeId: 7, family: 'xlsx', baseVersionId: 23, versionToken: 'v23', contentBase64
@@ -203,7 +203,11 @@ describe('/office/excel', () => {
 
 	it('exports only a whole pinned workbook and downloads the PDF', async () => {
 		await show();
-		await fireEvent.click(button('Export'));
+		const trigger = button('Print');
+		expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+		await fireEvent.click(trigger);
+		expect(screen.getByRole('dialog', { name: 'Print area and PDF export' })).toBeVisible();
+		expect(screen.queryByText('Export started.')).toBeNull();
 		await fireEvent.click(button('Export PDF'));
 		expect(exportOfficePdf).not.toHaveBeenCalled();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Entire workbook' }));
@@ -216,7 +220,7 @@ describe('/office/excel', () => {
 		const pending = Promise.withResolvers<OfficePdf>();
 		vi.mocked(exportOfficePdf).mockReturnValue(pending.promise);
 		await show();
-		await fireEvent.click(button('Export'));
+		await fireEvent.click(button('Print'));
 		await fireEvent.click(screen.getByRole('tab', { name: 'Entire workbook' }));
 		await fireEvent.click(button('Export PDF'));
 		login.abort();

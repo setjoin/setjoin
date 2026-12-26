@@ -378,6 +378,9 @@
 					<Icon name="RefreshCw" size={16} aria-hidden="true" /> {t('inbox.shared.refresh')}
 				</Button>
 			{/if}
+			<Button variant="secondary" aria-haspopup="dialog" onclick={() => panel = 'print'} disabled={busy || book.changed}>
+				{t('triage.print')}
+			</Button>
 			<Button variant="ghost" onclick={() => panel = 'pivot'} disabled={busy} aria-haspopup="dialog">
 				<Icon name="Columns3" size={16} aria-hidden="true" /> {t('mail.summarize_title')}
 			</Button>
@@ -400,8 +403,7 @@
 
 	<OfficeWorkspaceShell family="sheet" title={book.title} baseVersionId={book.pin.versionId}
 		revoked={false} readOnly={!book.writable} preview={workspace} children={workspace}
-		onSave={book.writable && book.changed && !busy ? save : undefined}
-		onExport={!busy && !book.changed ? () => { panel = 'print'; } : undefined} />
+		onSave={book.writable && book.changed && !busy ? save : undefined} />
 
 	{#if panel === 'pivot'}
 		{@const headers = Object.keys(sheet.cells).filter(key => /^[A-Z]+1$/.test(key))}

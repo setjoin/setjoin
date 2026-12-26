@@ -325,6 +325,7 @@
 			|| options.orientation !== 'portrait' || options.marginPreset !== 'normal'
 			|| !options.includeHeader || !options.includeFooter) unavailable();
 		const signal = AbortSignal.any([current.signal, cancel]);
+		signal.throwIfAborted();
 		const viewer = print ? openPrintViewer() : null;
 		const close = () => viewer?.close();
 		signal.addEventListener('abort', close, { once: true });
