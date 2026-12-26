@@ -10,6 +10,7 @@
 pub mod certificate;
 pub mod dlp;
 pub mod dmarc;
+pub mod exchange_smime_facade;
 pub mod http;
 pub mod quarantine;
 pub mod queue;
