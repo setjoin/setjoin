@@ -5,6 +5,9 @@ use super::{deadline, envelope, invalid, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
+#[path = "exchange_claim.rs"]
+mod claim;
+
 pub async fn registry(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -226,9 +229,12 @@ pub async fn decide(
                 &d.expires,
             ],
             |rows, _| {
-                rows.first()
+                let raw = rows
+                    .first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
-                    .ok_or_else(invalid)
+                    .ok_or_else(invalid)?;
+                claim::validate_decision(d, &raw)?;
+                Ok(raw)
             },
         )
         .await
@@ -255,9 +261,12 @@ pub async fn resolve(
             &sql::EXCHANGE_RESOLVE,
             &[&run, &generation],
             |rows, _| {
-                rows.first()
+                let raw = rows
+                    .first()
                     .and_then(|r| r.try_get::<_, String>(0).ok())
-                    .ok_or_else(invalid)
+                    .ok_or_else(invalid)?;
+                claim::validate_snapshot(&raw)?;
+                Ok(raw)
             },
         )
         .await
