@@ -53,11 +53,16 @@
 		'stale-preview': 'The preview changed. Review the page and confirm again.'
 	};
 
-	$effect(() => {
-		if (approved && approved !== review) {
-			approved = undefined;
-			failed = false;
-		}
+	let generation = 0;
+	$effect.pre(() => {
+		// A replacement list can still contain the same selected notebook.
+		void destinations;
+		void review;
+		approved = undefined;
+		pending = false;
+		submitted = false;
+		failed = false;
+		return () => { generation += 1; };
 	});
 
 	async function copy() {
@@ -68,15 +73,16 @@
 			return;
 		}
 		const { sourcePageId, sourceRevision, aclVersion } = approved;
+		const attempt = generation;
 		pending = true;
 		failed = false;
 		try {
 			await onCopy(result.page, { sourcePageId, sourceRevision, aclVersion });
-			submitted = true;
+			if (attempt === generation) submitted = true;
 		} catch {
-			failed = true;
+			if (attempt === generation) failed = true;
 		} finally {
-			pending = false;
+			if (attempt === generation) pending = false;
 		}
 	}
 </script>

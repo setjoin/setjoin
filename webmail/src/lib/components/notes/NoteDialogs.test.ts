@@ -1,11 +1,17 @@
 import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import { describe, expect, it, vi } from 'vitest';
-import type { ComponentProps } from 'svelte';
+import { tick, type ComponentProps } from 'svelte';
 import type { PageScope } from '$lib/notes/offlineConflictRecovery';
 import NoteCopyToSharedDialog from './NoteCopyToSharedDialog.svelte';
 import NoteConflictResolverModal from './NoteConflictResolverModal.svelte';
 
 const button = (name: string) => screen.getByRole('button', { name });
+const lateSettlements = [
+	{ change: 'revocation', outcome: 'resolve' },
+	{ change: 'revocation', outcome: 'reject' },
+	{ change: 'revision change', outcome: 'resolve' },
+	{ change: 'revision change', outcome: 'reject' }
+] as const;
 
 // jsdom dispatches keyboard events without the browser's native activation click.
 async function activate(control: HTMLElement, key: 'Enter' | ' ') {
@@ -95,6 +101,37 @@ describe('Copy to shared notebook', () => {
 		expect(screen.getByRole('dialog')).not.toHaveTextContent(/Opening|Lee/);
 		expect(button('Copy page')).toBeDisabled();
 		expect(props.onCopy).not.toHaveBeenCalled();
+	});
+
+	it.each(lateSettlements)('ignores a late copy $outcome after $change', async ({ change, outcome }) => {
+		const props = copyProps();
+		const copy = Promise.withResolvers<void>();
+		props.onCopy.mockReturnValueOnce(copy.promise);
+		const { rerender } = render(NoteCopyToSharedDialog, props);
+		await chooseSection();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Copy page'));
+		expect(screen.getByRole('status')).toHaveTextContent('Copying');
+
+		const updated = change === 'revocation' ? { ...source, canRead: false } : { ...source, revision: 4 };
+		await rerender({ source: updated });
+		expect(button('Cancel')).toBeEnabled();
+		copy[outcome]();
+		await tick();
+		expect(screen.getByRole('status')).toHaveTextContent(/^$/);
+		if (change === 'revocation') {
+			expect(screen.getByRole('alert')).toHaveTextContent(/access/);
+			await rerender({ source });
+		}
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(button('Copy page'));
+		expect(props.onCopy).toHaveBeenCalledTimes(2);
+		expect(screen.getByRole('status')).toHaveTextContent('Copy submitted.');
+		await rerender({ newPageId: 'another-copy' });
+		expect(screen.getByRole('status')).toHaveTextContent(/^$/);
+		expect(screen.getByRole('checkbox')).toBeEnabled();
 	});
 
 	it('blocks read-only destinations and selections without note text', async () => {
@@ -220,6 +257,34 @@ describe('Offline note conflicts', () => {
 		expect(screen.getByRole('alert')).toHaveTextContent(/access/);
 		expect(screen.queryByRole('tablist')).toBeNull();
 		expect(props.onResolve).not.toHaveBeenCalled();
+	});
+
+	it.each(lateSettlements)('ignores a late choice $outcome after $change', async ({ change, outcome }) => {
+		const props = conflictProps();
+		const choice = Promise.withResolvers<void>();
+		props.onResolve.mockReturnValueOnce(choice.promise);
+		const { rerender } = render(NoteConflictResolverModal, props);
+		await fireEvent.click(button('Keep both'));
+		expect(screen.getByRole('status')).toHaveTextContent('Applying');
+
+		const updated = { ...check, remote: { revision: 10, body: 'Newer text' } };
+		await rerender({ check: change === 'revocation' ? 'revoked' : updated });
+		expect(button('Cancel')).toBeEnabled();
+		choice[outcome]();
+		await tick();
+		expect(button('Cancel')).toBeEnabled();
+		if (change === 'revocation') {
+			expect(screen.getByRole('alert')).toHaveTextContent(/access/);
+			await rerender({ check });
+		}
+		expect(screen.getByRole('status')).toHaveTextContent(/^$/);
+		expect(screen.queryByRole('alert')).toBeNull();
+		await fireEvent.click(button('Use server'));
+		expect(props.onResolve).toHaveBeenCalledTimes(2);
+		expect(screen.getByRole('status')).toHaveTextContent('Choice submitted.');
+		await rerender({ page: { ...page, local: { operationId: 'next', body: 'Next draft' } } });
+		expect(screen.getByRole('status')).toHaveTextContent(/^$/);
+		expect(button('Keep both')).toBeEnabled();
 	});
 
 	it('requires a return to the comparison before acting on an updated server revision', async () => {
