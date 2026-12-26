@@ -150,6 +150,7 @@ pub mod export_pdf;
 pub mod flow;
 pub mod footnote_ref_integrity;
 pub mod header_footer_sections;
+pub mod hyperlink_scheme_guard;
 pub mod mail_merge;
 pub mod mail_merge_eval;
 pub mod mail_merge_sanitizer;
