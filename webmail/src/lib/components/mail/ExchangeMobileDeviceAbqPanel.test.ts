@@ -1,0 +1,211 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { setLocale } from '$lib/i18n';
+import ExchangeMobileDeviceAbqPanel, { type ExchangeMobileDevice } from './ExchangeMobileDeviceAbqPanel.svelte';
+
+const phone: ExchangeMobileDevice = {
+	deviceId: 'private-phone-A123',
+	clientVersion: '16.1',
+	lastSyncUtc: '2028-02-29T14:05:00.123456Z',
+	state: 'Quarantined'
+};
+
+function mountPanel(devices: readonly ExchangeMobileDevice[] | null = [phone]) {
+	const command = () => vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined);
+	const props = { devices, onAllow: command(), onBlock: command(), onQuarantine: command(), onWipe: command() };
+	return { ...render(ExchangeMobileDeviceAbqPanel, props), props };
+}
+
+const button = (name: string) => screen.getByRole('button', { name });
+const wipe = () => button('Remote wipe');
+
+afterEach(() => {
+	cleanup();
+	setLocale('en');
+});
+
+describe('ExchangeMobileDeviceAbqPanel', () => {
+	it('isolates sanitized device details, masks short IDs and renders UTC and never-synced times', () => {
+		const { container } = mountPanel([
+			{ ...phone, clientVersion: 'م\u202eail\u2066\u0000\u0085\u200f 16.1\u2029' },
+			{ ...phone, deviceId: 'Q97', lastSyncUtc: null }
+		]);
+		expect(screen.getByRole('region', { name: 'ActiveSync devices' })).toBeVisible();
+		expect(screen.getByText('••••A123').matches('bdi[dir="auto"]')).toBe(true);
+		expect(screen.getByText('••••')).toBeVisible();
+		expect(screen.getByText('مail 16.1').matches('bdi[dir="auto"]')).toBe(true);
+		expect(container.innerHTML).not.toMatch(/private-phone|Q97|[\p{Cf}\u0085\u2029]/u);
+		const time = container.querySelector('time');
+		expect(time).toHaveAttribute('datetime', phone.lastSyncUtc);
+		expect(time).toHaveTextContent(/2028.*14:05/);
+		expect(screen.getByText('Never')).toBeVisible();
+	});
+
+	it('distinguishes unavailable from empty and disables commands without handlers', async () => {
+		const { rerender } = render(ExchangeMobileDeviceAbqPanel, { devices: null });
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('button')).toBeNull();
+		await rerender({ devices: [] });
+		expect(screen.getByRole('status')).toHaveTextContent('No ActiveSync devices');
+		await rerender({ devices: [phone] });
+		expect(button('Allow')).toBeDisabled();
+		expect(button('Block')).toBeDisabled();
+		expect(wipe()).toBeDisabled();
+		await fireEvent.click(wipe());
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it.each([
+		['duplicate ID', [phone, { ...phone, state: 'Blocked' }]],
+		['unknown state', [phone, { ...phone, deviceId: 'other', state: 'toString' }]],
+		['missing ID', [{ ...phone, deviceId: '' }]],
+		['ambiguous ID', [{ ...phone, deviceId: 'phone\u202eA123' }]],
+		['control-only version', [{ ...phone, clientVersion: '\u0001\u2069' }]],
+		['oversized version', [{ ...phone, clientVersion: 'v'.repeat(129) }]],
+		['invalid timestamp', [{ ...phone, lastSyncUtc: '2027-02-29T00:00:00Z' }]],
+		['missing row', [phone, null]],
+		['non-array payload', {}],
+		['oversized list', Array.from({ length: 501 }, (_, i) => ({ ...phone, deviceId: 'device-' + i }))]
+	] as const)('rejects the entire snapshot for %s', (_, input) => {
+		mountPanel(input as unknown as ExchangeMobileDevice[]);
+		expect(screen.getByRole('alert')).toHaveTextContent('unavailable');
+		expect(screen.queryByRole('list')).toBeNull();
+		expect(screen.queryByRole('button')).toBeNull();
+	});
+
+	it.each([
+		['Allowed', 'Block', 'onBlock', 'Allow'],
+		['Blocked', 'Quarantine', 'onQuarantine', 'Block'],
+		['Quarantined', 'Allow', 'onAllow', 'Quarantine']
+	] as const)('dispatches only a changed decision for an %s device with a colliding suffix', async (state, action, callback, current) => {
+		const other = { ...phone, state, deviceId: 'other-A123' };
+		const { props } = mountPanel([phone, other]);
+		const group = within(screen.getByRole('group', { name: 'Device 2 ••••A123' }));
+		expect(screen.getAllByText(state).length).toBeGreaterThan(0);
+		const unchanged = group.getByRole('button', { name: current });
+		expect(unchanged).toBeDisabled();
+		await fireEvent.click(unchanged);
+		await fireEvent.click(group.getByRole('button', { name: action }));
+		expect(props[callback]).toHaveBeenCalledExactlyOnceWith(other.deviceId);
+		for (const handler of [props.onAllow, props.onBlock, props.onQuarantine, props.onWipe]) {
+			if (handler !== props[callback]) expect(handler).not.toHaveBeenCalled();
+		}
+		expect(screen.getByRole('status')).toHaveTextContent('Request sent');
+		expect(group.getByRole('button', { name: 'Remote wipe' })).toBeDisabled();
+	});
+
+	it.each([['WipePending', 'Wipe pending'], ['Wiped', 'Wiped']] as const)(
+		'locks every command for %s', async (state, label) => {
+			const { props } = mountPanel([{ ...phone, state }]);
+			expect(screen.getByText(label)).toBeVisible();
+			for (const action of ['Allow', 'Block', 'Quarantine', 'Remote wipe']) {
+				expect(button(action)).toBeDisabled();
+				await fireEvent.click(button(action));
+			}
+			expect(screen.queryByRole('dialog')).toBeNull();
+			for (const handler of [props.onAllow, props.onBlock, props.onQuarantine, props.onWipe]) {
+				expect(handler).not.toHaveBeenCalled();
+			}
+		}
+	);
+
+	it('requires explicit wipe confirmation, restores focus and waits for a fresh device state', async () => {
+		const { props, rerender } = mountPanel();
+		const trigger = wipe();
+		trigger.focus();
+		await fireEvent.click(trigger);
+		const dialog = screen.getByRole('dialog', { name: 'Wipe this device?' });
+		expect(dialog).toHaveFocus();
+		expect(dialog).toHaveTextContent('Device 1 ••••A123');
+		expect(dialog.innerHTML).not.toContain(phone.deviceId);
+		expect(dialog).toHaveTextContent('You cannot undo this action');
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		expect(trigger).toHaveFocus();
+		await fireEvent.click(trigger);
+		await fireEvent.click(button('Cancel'));
+		expect(props.onWipe).not.toHaveBeenCalled();
+		await fireEvent.click(trigger);
+		await fireEvent.click(button('Wipe device'));
+		expect(props.onWipe).toHaveBeenCalledExactlyOnceWith(phone.deviceId);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(screen.getByRole('heading', { level: 3 })).toHaveFocus();
+		expect(screen.getByText('Quarantined')).toBeVisible();
+		expect(button('Allow')).toBeDisabled();
+		expect(trigger).toBeDisabled();
+		await rerender({ ...props, devices: [{ ...phone, state: 'WipePending' }] });
+		expect(screen.getByText('Wipe pending')).toBeVisible();
+		expect(button('Block')).toBeDisabled();
+	});
+
+	it('discards wipe confirmation on device replacement, data loss or callback revocation', async () => {
+		const { props, rerender } = mountPanel();
+		await fireEvent.click(wipe());
+		await rerender({ ...props, devices: [{ ...phone, deviceId: 'other-A123' }] });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await fireEvent.click(wipe());
+		await rerender({ ...props, devices: null });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender(props);
+		await fireEvent.click(wipe());
+		await rerender({ ...props, onWipe: undefined });
+		expect(screen.queryByRole('dialog')).toBeNull();
+		await rerender(props);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(props.onWipe).not.toHaveBeenCalled();
+	});
+
+	it('prevents duplicate commands and hides callback failure details', async () => {
+		const { props } = mountPanel();
+		const pending = Promise.withResolvers<void>();
+		props.onWipe.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(wipe());
+		await fireEvent.click(button('Wipe device'));
+		expect(screen.getByRole('group')).toHaveAttribute('aria-busy', 'true');
+		expect(screen.getByRole('status')).toHaveTextContent('Sending request');
+		expect(button('Block')).toBeDisabled();
+		await fireEvent.click(button('Block'));
+		await fireEvent.click(wipe());
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(props.onBlock).not.toHaveBeenCalled();
+		pending.reject(new Error(phone.deviceId));
+		await expect(pending.promise).rejects.toThrow(phone.deviceId);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent('Could not confirm');
+		expect(document.body.innerHTML).not.toContain(phone.deviceId);
+		expect(wipe()).toBeEnabled();
+		await fireEvent.click(wipe());
+		expect(screen.getByRole('dialog')).toBeVisible();
+		expect(props.onWipe).toHaveBeenCalledOnce();
+	});
+
+	it('keeps an in-flight device locked across refresh and ignores stale errors', async () => {
+		const { props, rerender } = mountPanel();
+		const pending = Promise.withResolvers<void>();
+		props.onAllow.mockReturnValueOnce(pending.promise);
+		await fireEvent.click(button('Allow'));
+		await rerender({ ...props, devices: [{ ...phone, state: 'Blocked' }] });
+		expect(button('Allow')).toBeDisabled();
+		pending.reject(new Error('Stale request'));
+		await expect(pending.promise).rejects.toThrow('Stale request');
+		await tick();
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(button('Allow')).toBeEnabled();
+	});
+
+	it('switches language with the confirmation open', async () => {
+		mountPanel();
+		await fireEvent.click(wipe());
+		for (const [language, title, status, confirmation, action] of [
+			['zh', 'ActiveSync 设备', '已隔离', '擦除此设备？', '擦除设备'],
+			['de', 'ActiveSync-Geräte', 'In Quarantäne', 'Dieses Gerät löschen?', 'Gerät löschen']
+		] as const) {
+			setLocale(language);
+			await tick();
+			expect(screen.getByRole('heading', { level: 2, name: title })).toBeVisible();
+			expect(screen.getByText(status)).toBeVisible();
+			expect(screen.getByRole('dialog', { name: confirmation })).toBeVisible();
+			expect(button(action)).toBeEnabled();
+		}
+	});
+});
