@@ -2,3 +2,4 @@
 pub mod accepted_drain_adapter;
 #[cfg(test)]
 mod accepted_drain_adapter_tests;
+pub mod slide_overlay_plan;
