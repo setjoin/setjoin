@@ -27,4 +27,5 @@ pub mod transcript_export_guard;
 pub mod transcript_redact_plan;
 pub mod transcript_retention_plan;
 pub mod watermark_burn_policy;
+pub mod watermark_opacity_guard;
 pub mod watermark_verify_plan;
