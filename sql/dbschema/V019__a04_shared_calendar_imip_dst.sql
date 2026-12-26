@@ -1637,8 +1637,7 @@ DECLARE
   v_caller_uid  BIGINT;
   v_is_owner    BOOLEAN := FALSE;
   v_is_admin    BOOLEAN := FALSE;
-  v_grant       JSONB;
-  v_revoke      JSONB;
+  v_changes     JSONB;
   v_target_uid  BIGINT;
   v_target_uids BIGINT[];
   v_level       TEXT;
@@ -1659,17 +1658,22 @@ BEGIN
   END IF;
 
   -- Canonical lock order: users (ORDER BY id) -> mailboxes (ORDER BY id) -> calendars.
-  SELECT array_agg(DISTINCT ri.user_id ORDER BY ri.user_id)
-    INTO v_target_uids
+  -- Resolve aliases once for both locking and mutation. Last valid grant
+  -- wins for each user, then an explicit revoke takes precedence.
+  SELECT array_agg(DISTINCT ri.user_id ORDER BY ri.user_id),
+         jsonb_object_agg(ri.user_id::text, req.level ORDER BY req.revoking, req.ord)
+    INTO v_target_uids, v_changes
   FROM (
-    SELECT g->>'userEmail' AS email
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_grants) = 'array' THEN p_grants ELSE '[]'::JSONB END) g
+    SELECT g->>'userEmail' AS email, g->>'level' AS level, false AS revoking, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_grants) = 'array' THEN p_grants ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS grants(g, ord)
      WHERE g->>'level' IN ('freebusy', 'read', 'write', 'admin')
     UNION ALL
-    SELECT r->>'userEmail' AS email
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_revokes) = 'array' THEN p_revokes ELSE '[]'::JSONB END) r
+    SELECT r->>'userEmail', NULL::text, true, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_revokes) = 'array' THEN p_revokes ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS revokes(r, ord)
   ) req
-  CROSS JOIN LATERAL resolve_identity(req.email) ri
+  CROSS JOIN LATERAL public.resolve_identity(req.email) ri
   WHERE ri.user_id IS NOT NULL;
 
   IF v_target_uids IS NOT NULL THEN
@@ -1706,55 +1710,31 @@ BEGIN
             HINT = '{"type":"forbidden","calendar_id":"' || p_calendar_id || '"}';
   END IF;
 
-  -- Apply grants (upsert).
-  IF jsonb_typeof(p_grants) = 'array' THEN
-    FOR v_grant IN SELECT * FROM jsonb_array_elements(p_grants)
-    LOOP
-      v_level := v_grant->>'level';
-      IF v_level NOT IN ('freebusy', 'read', 'write', 'admin') THEN
-        CONTINUE;  -- ignore unknown levels (enum enforcement is also at the CHECK)
-      END IF;
-      -- Resolve the grantee address-aware (primary ∪ alias ∪ UPN) through the one
-      -- seam (ADR-004) — a grantee addressed by an alias/UPN previously no-op'd.
-      SELECT user_id INTO v_target_uid FROM resolve_identity(v_grant->>'userEmail');
-      IF v_target_uid IS NULL THEN
-        CONTINUE;
-      END IF;
-      SELECT permission INTO v_prev_level
-        FROM public.calendar_acls
-       WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-      -- The caller may be relinquishing their own admin authority.
-      IF array_position(ARRAY['freebusy','read','write','admin'], v_level)
-         < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)
-         AND v_target_uid IS DISTINCT FROM v_owner_uid THEN
-        PERFORM public.emit_scope_revoked(
-          v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
-        );
-      END IF;
+  -- emit_scope_revoked checks live admin authority. Process the caller
+  -- last across BOTH input arrays, including a grant followed by a revoke.
+  FOR v_target_uid, v_level IN
+    SELECT key::bigint, value FROM jsonb_each_text(v_changes)
+     ORDER BY (key::bigint = v_caller_uid), key::bigint
+  LOOP
+    SELECT permission INTO v_prev_level
+      FROM public.calendar_acls
+     WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    IF v_prev_level IS NOT NULL AND v_target_uid IS DISTINCT FROM v_owner_uid
+       AND (v_level IS NULL OR
+            array_position(ARRAY['freebusy','read','write','admin'], v_level)
+            < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)) THEN
+      PERFORM public.emit_scope_revoked(
+        v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
+      );
+    END IF;
+    IF v_level IS NULL THEN
+      DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    ELSE
       INSERT INTO public.calendar_acls (calendar_id, user_id, permission)
       VALUES (p_calendar_id, v_target_uid, v_level)
       ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
-    END LOOP;
-  END IF;
-
-  -- Apply revokes.
-  IF jsonb_typeof(p_revokes) = 'array' THEN
-    FOR v_revoke IN SELECT * FROM jsonb_array_elements(p_revokes)
-    LOOP
-      -- Revoke grantee resolved address-aware (primary ∪ alias ∪ UPN), one seam.
-      SELECT user_id INTO v_target_uid FROM resolve_identity(v_revoke->>'userEmail');
-      IF v_target_uid IS NOT NULL THEN
-        IF v_target_uid IS DISTINCT FROM v_owner_uid AND EXISTS (
-          SELECT 1 FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid
-        ) THEN
-          PERFORM public.emit_scope_revoked(
-            v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
-          );
-        END IF;
-        DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-      END IF;
-    END LOOP;
-  END IF;
+    END IF;
+  END LOOP;
 
   -- Reflect whether any grant remains on is_shared (the business UPDATE); the
   -- jmap_state bump + push route through the calendar seam (no event) below.
@@ -1967,6 +1947,12 @@ BEGIN
         CONTINUE;
       END IF;
 
+      IF NOT public.calendar_valid_timezone(v_obj->>'timeZone') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
       v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
 
       IF v_has_replace_map
@@ -2125,6 +2111,12 @@ BEGIN
             jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err));
           CONTINUE;
         END IF;
+      END IF;
+
+      IF v_patch ? 'timeZone' AND NOT public.calendar_valid_timezone(v_patch->>'timeZone') THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
       END IF;
 
       SELECT ce.calendar_id INTO v_event_cal_id
@@ -3060,9 +3052,13 @@ BEGIN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'No matching event for UID');
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
-  PERFORM 1 FROM calendars WHERE id = ANY(v_calendar_ids) ORDER BY id FOR SHARE;
-  PERFORM 1 FROM calendar_events WHERE id = ANY(v_event_ids) ORDER BY id FOR NO KEY UPDATE;
+  -- No source event lock precedes the sweep. Acquire each set once in
+  -- ascending order and take write locks directly for the affected events.
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
+  PERFORM 1 FROM public.calendars WHERE id = ANY(v_calendar_ids) AND mailbox_id = ANY(v_mailbox_ids)
+    ORDER BY id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.calendar_events WHERE id = ANY(v_event_ids) AND calendar_id = ANY(v_calendar_ids)
+    ORDER BY id FOR NO KEY UPDATE;
 
   FOR v_rec IN
     UPDATE calendar_events ce SET
@@ -3072,6 +3068,7 @@ BEGIN
     JOIN domains d ON d.id = mb.domain_id
     WHERE c.id = ce.calendar_id
       AND ce.id = ANY(v_event_ids)
+      AND c.id = ANY(v_calendar_ids) AND c.mailbox_id = ANY(v_mailbox_ids)
       AND ce.uid = p_uid
       AND lower(ce.organizer_email) = lower(p_organizer_email)
       AND lower(d.name) = lower(p_signer_domain)
@@ -3102,23 +3099,24 @@ REVOKE ALL ON FUNCTION public.calendar_process_itip_cancel(text,bigint,text,text
 GRANT EXECUTE ON FUNCTION public.calendar_process_itip_cancel(text,bigint,text,text,integer) TO setjoin_app, setjoin_worker;
 
 -- sql/reducers/rust_smtp_imip_sender_authorized.sql
--- The worker supplies the authenticated transport address, never the body
--- alone. For SENT-BY resolve the local organizer's actual series and lock
--- its live grant through the recipient mutation. Ambiguous sources fail closed.
+-- Retire the helper that could not distinguish an instance from a series.
+DROP FUNCTION IF EXISTS public.rust_smtp_imip_sender_authorized(text,text,text);
 CREATE OR REPLACE FUNCTION public.rust_smtp_imip_sender_authorized(
-  p_uid text, p_organizer text, p_sender text
+  p_uid text, p_organizer text, p_sender text, p_occurrence_only boolean,
+  p_recipient_mailbox_id bigint DEFAULT NULL
 ) RETURNS boolean LANGUAGE plpgsql VOLATILE SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE
   v_actor bigint;
+  v_actor_mailbox bigint;
   v_owner bigint;
   v_calendar bigint;
 BEGIN
-  IF coalesce(p_uid, '') = '' OR coalesce(p_sender, '') = '' OR coalesce(p_organizer, '') = '' THEN
+  IF p_occurrence_only IS NULL OR coalesce(p_uid, '') = '' OR coalesce(p_sender, '') = '' OR coalesce(p_organizer, '') = '' THEN
     RETURN false;
   END IF;
   IF lower(p_sender) = lower(p_organizer) THEN RETURN true; END IF;
 
-  SELECT ri.user_id INTO v_actor FROM public.resolve_identity(p_sender) ri
+  SELECT ri.user_id, m.id INTO v_actor, v_actor_mailbox FROM public.resolve_identity(p_sender) ri
     JOIN public.mailboxes m ON m.id = ri.primary_mailbox AND m.user_id = ri.user_id
    WHERE m.enabled AND public.mailbox_lifecycle_access_allowed(m.id)
      AND NOT public.is_guest_account(ri.user_id)
@@ -3129,21 +3127,41 @@ BEGIN
    WHERE m.enabled AND public.mailbox_lifecycle_access_allowed(m.id);
   IF NOT FOUND THEN RETURN false; END IF;
 
-  SELECT min(c.id) INTO v_calendar FROM public.calendars c
-    JOIN public.calendar_events e ON e.calendar_id = c.id
-   WHERE c.mailbox_id = v_owner AND e.uid = p_uid AND e.recurrence_override IS NULL
-   HAVING count(*) = 1;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM public.calendars c JOIN public.calendar_events e ON e.calendar_id = c.id
-   WHERE c.mailbox_id = v_owner AND c.id = v_calendar AND c.resource_type = 'personal'
-     AND e.uid = p_uid AND e.recurrence_override IS NULL AND e.classification = 'PUBLIC'
-     AND (e.organizer_email IS NULL OR lower(e.organizer_email) = lower(p_organizer))
-   FOR SHARE OF c, e;
-  IF NOT FOUND THEN RETURN false; END IF;
-  PERFORM 1 FROM public.calendar_acls a
-   WHERE a.calendar_id = v_calendar AND a.user_id = v_actor AND a.permission IN ('write','admin')
-   FOR SHARE;
-  IF FOUND THEN RETURN true; END IF;
+  -- Whole-series authority is mailbox-wide. Never take source calendar
+  -- or event locks ahead of the domain sweep's ordered mailbox locks.
+  IF p_occurrence_only THEN
+    PERFORM 1 FROM public.mailboxes m
+     WHERE m.id IN (v_actor_mailbox, v_owner, p_recipient_mailbox_id)
+     ORDER BY m.id FOR SHARE;
+
+    SELECT min(c.id) INTO v_calendar FROM public.calendars c
+      JOIN public.calendar_events e ON e.calendar_id = c.id
+     WHERE c.mailbox_id = v_owner AND e.uid = p_uid AND e.recurrence_override IS NULL
+     HAVING count(*) = 1;
+    IF NOT FOUND THEN RETURN false; END IF;
+
+    -- Lock both sides of a forwarded instance in the same order. A first
+    -- invitation can create a standalone event in the recipient's default.
+    PERFORM 1 FROM public.calendars c
+     WHERE (c.id = v_calendar AND c.mailbox_id = v_owner)
+        OR (c.mailbox_id = p_recipient_mailbox_id AND (c.is_default OR EXISTS (
+          SELECT 1 FROM public.calendar_events e WHERE e.calendar_id = c.id AND e.uid = p_uid)))
+     ORDER BY c.id FOR NO KEY UPDATE;
+
+    -- The organizer may also be the recipient. Take the final lock mode
+    -- immediately rather than upgrading a shared event lock in the writer.
+    PERFORM 1 FROM public.calendars c JOIN public.calendar_events e ON e.calendar_id = c.id
+     WHERE c.mailbox_id = v_owner AND c.id = v_calendar AND c.resource_type = 'personal'
+       AND e.uid = p_uid AND e.recurrence_override IS NULL AND e.classification = 'PUBLIC'
+       AND (e.organizer_email IS NULL OR lower(e.organizer_email) = lower(p_organizer))
+     FOR UPDATE OF e;
+    IF NOT FOUND THEN RETURN false; END IF;
+    PERFORM 1 FROM public.calendar_acls a
+     WHERE a.calendar_id = v_calendar AND a.user_id = v_actor AND a.permission IN ('write','admin')
+     FOR SHARE;
+    IF FOUND THEN RETURN true; END IF;
+  END IF;
+
   PERFORM 1 FROM public.mailbox_delegates d
    WHERE d.mailbox_id = v_owner AND d.user_id = v_actor AND d.permission IN ('manage_calendar','full_access')
    FOR SHARE;
@@ -3151,9 +3169,9 @@ BEGIN
 END;
 $$;
 
-ALTER FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text) FROM PUBLIC, setjoin_app;
-GRANT EXECUTE ON FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text) TO setjoin_worker;
+ALTER FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text,boolean,bigint) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text,boolean,bigint) FROM PUBLIC, setjoin_app;
+GRANT EXECUTE ON FUNCTION public.rust_smtp_imip_sender_authorized(text,text,text,boolean,bigint) TO setjoin_worker;
 
 -- sql/reducers/rust_smtp_imip.sql
 -- Cross-tenant SMTP iMIP; no request-owned user/mailbox IDs. Gate commits the
@@ -3225,7 +3243,9 @@ BEGIN
  v_incoming_seq := coalesce((p_event->>'sequence')::integer, 0);
  -- The verified address arrives separately from the parsed calendar body.
  IF p_recurrence IS NOT NULL OR v_incoming_seq > 0 OR v_sender IS NOT NULL THEN
-   IF NOT public.rust_smtp_imip_sender_authorized(p_event->>'uid', p_event->>'organizerEmail', v_sender)
+   IF NOT public.rust_smtp_imip_sender_authorized(
+      p_event->>'uid', p_event->>'organizerEmail', v_sender,
+      p_recurrence IS NOT NULL, (p_context->>'mailbox')::bigint)
    THEN RETURN NULL; END IF;
  END IF;
  SELECT m.id,u.id INTO v_mailbox,v_user FROM public.mailboxes m JOIN public.users u ON u.id=m.user_id
@@ -3234,9 +3254,8 @@ BEGIN
              WHERE ri.user_id=u.id AND ri.primary_mailbox=m.id)
  AND m.is_primary=TRUE AND u.enabled AND m.enabled
  AND EXISTS (SELECT 1 FROM public.domains d WHERE d.id=m.domain_id AND lower(d.name)=p_context->>'domain')
- FOR SHARE OF m;
+ ORDER BY m.id FOR SHARE OF m;
  IF v_mailbox IS NULL THEN RETURN NULL; END IF;
- PERFORM 1 FROM public.mailboxes WHERE id=v_mailbox FOR KEY SHARE;
  IF p_recurrence IS NOT NULL AND EXISTS (
     SELECT 1 FROM public.calendar_events e JOIN public.calendars c ON c.id = e.calendar_id
      WHERE c.mailbox_id = v_mailbox AND e.uid = p_event->>'uid'
@@ -3260,7 +3279,7 @@ BEGIN
  IF EXISTS(SELECT 1 FROM public.calendar_events ce JOIN public.calendars c ON c.id=ce.calendar_id
   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox) THEN RETURN NULL; END IF;
 
- -- Canonical lock order: mailbox (KEY SHARE above) -> default calendar (NO KEY UPDATE).
+ -- Canonical lock order: mailbox (SHARE above) -> default calendar (NO KEY UPDATE).
  SELECT id INTO v_cal_id FROM public.calendars
   WHERE mailbox_id=v_mailbox AND is_default=TRUE
   ORDER BY id LIMIT 1 FOR NO KEY UPDATE;
@@ -3427,7 +3446,9 @@ CREATE OR REPLACE FUNCTION public.rust_smtp_imip_cancel(
 BEGIN
   IF p_sequence IS NULL OR p_sequence NOT BETWEEN 0 AND 2147483646
      OR coalesce(p_signer_domain, '') = ''
-     OR NOT public.rust_smtp_imip_sender_authorized(p_uid, p_organizer, p_sender) THEN
+     OR (p_recurrence IS NOT NULL AND p_mailbox_id IS NULL)
+     OR NOT public.rust_smtp_imip_sender_authorized(
+       p_uid, p_organizer, p_sender, p_recurrence IS NOT NULL, p_mailbox_id) THEN
     RETURN NULL;
   END IF;
   IF p_recurrence IS NULL THEN
@@ -3435,7 +3456,7 @@ BEGIN
   END IF;
   PERFORM 1 FROM public.mailboxes m JOIN public.domains d ON d.id = m.domain_id
    WHERE m.id = p_mailbox_id AND lower(d.name) = lower(p_signer_domain)
-   FOR SHARE OF m;
+   ORDER BY m.id FOR SHARE OF m;
   IF NOT FOUND THEN RETURN NULL; END IF;
   RETURN public.rust_smtp_imip_cancel_occurrence(p_uid, p_mailbox_id, p_organizer, p_recurrence, p_sequence);
 END;
@@ -3542,6 +3563,7 @@ DO $post$
 BEGIN
   IF pg_catalog.has_schema_privilege('setjoin_worker', 'public', 'CREATE')
      OR pg_catalog.to_regprocedure('public.jmap_calendar_event_set_occurrence(bigint,bigint,timestamptz,text,jsonb)') IS NOT NULL
+     OR pg_catalog.to_regprocedure('public.rust_smtp_imip_sender_authorized(text,text,text)') IS NOT NULL
      OR pg_catalog.to_regprocedure('public.calendar_process_itip_reply(text,text,text,text,integer,bigint)') IS NOT NULL
      OR pg_catalog.to_regprocedure('public.calendar_process_itip_cancel(text,bigint,text,text)') IS NOT NULL THEN
     RAISE EXCEPTION 'V019 worker CREATE or retired overload remains';
@@ -3579,7 +3601,7 @@ BEGIN
     SELECT 1 FROM unnest(ARRAY[
       'public.calendar_availability_caller(bigint)'::regprocedure,
       'public.calendar_availability_visible(bigint,bigint,bigint,boolean)'::regprocedure,
-      'public.rust_smtp_imip_sender_authorized(text,text,text)'::regprocedure,
+      'public.rust_smtp_imip_sender_authorized(text,text,text,boolean,bigint)'::regprocedure,
       'public.rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz)'::regprocedure,
       'public.rust_smtp_imip_request_gate(jsonb,text)'::regprocedure,
       'public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer)'::regprocedure,

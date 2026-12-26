@@ -287,8 +287,7 @@ DECLARE
   v_caller_uid  BIGINT;
   v_is_owner    BOOLEAN := FALSE;
   v_is_admin    BOOLEAN := FALSE;
-  v_grant       JSONB;
-  v_revoke      JSONB;
+  v_changes     JSONB;
   v_target_uid  BIGINT;
   v_target_uids BIGINT[];
   v_level       TEXT;
@@ -309,17 +308,22 @@ BEGIN
   END IF;
 
   -- Canonical lock order: users (ORDER BY id) -> mailboxes (ORDER BY id) -> calendars.
-  SELECT array_agg(DISTINCT ri.user_id ORDER BY ri.user_id)
-    INTO v_target_uids
+  -- Resolve aliases once for both locking and mutation. Last valid grant
+  -- wins for each user, then an explicit revoke takes precedence.
+  SELECT array_agg(DISTINCT ri.user_id ORDER BY ri.user_id),
+         jsonb_object_agg(ri.user_id::text, req.level ORDER BY req.revoking, req.ord)
+    INTO v_target_uids, v_changes
   FROM (
-    SELECT g->>'userEmail' AS email
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_grants) = 'array' THEN p_grants ELSE '[]'::JSONB END) g
+    SELECT g->>'userEmail' AS email, g->>'level' AS level, false AS revoking, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_grants) = 'array' THEN p_grants ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS grants(g, ord)
      WHERE g->>'level' IN ('freebusy', 'read', 'write', 'admin')
     UNION ALL
-    SELECT r->>'userEmail' AS email
-      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_revokes) = 'array' THEN p_revokes ELSE '[]'::JSONB END) r
+    SELECT r->>'userEmail', NULL::text, true, ord
+      FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p_revokes) = 'array' THEN p_revokes ELSE '[]'::JSONB END)
+           WITH ORDINALITY AS revokes(r, ord)
   ) req
-  CROSS JOIN LATERAL resolve_identity(req.email) ri
+  CROSS JOIN LATERAL public.resolve_identity(req.email) ri
   WHERE ri.user_id IS NOT NULL;
 
   IF v_target_uids IS NOT NULL THEN
@@ -356,55 +360,31 @@ BEGIN
             HINT = '{"type":"forbidden","calendar_id":"' || p_calendar_id || '"}';
   END IF;
 
-  -- Apply grants (upsert).
-  IF jsonb_typeof(p_grants) = 'array' THEN
-    FOR v_grant IN SELECT * FROM jsonb_array_elements(p_grants)
-    LOOP
-      v_level := v_grant->>'level';
-      IF v_level NOT IN ('freebusy', 'read', 'write', 'admin') THEN
-        CONTINUE;  -- ignore unknown levels (enum enforcement is also at the CHECK)
-      END IF;
-      -- Resolve the grantee address-aware (primary ∪ alias ∪ UPN) through the one
-      -- seam (ADR-004) — a grantee addressed by an alias/UPN previously no-op'd.
-      SELECT user_id INTO v_target_uid FROM resolve_identity(v_grant->>'userEmail');
-      IF v_target_uid IS NULL THEN
-        CONTINUE;
-      END IF;
-      SELECT permission INTO v_prev_level
-        FROM public.calendar_acls
-       WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-      -- The caller may be relinquishing their own admin authority.
-      IF array_position(ARRAY['freebusy','read','write','admin'], v_level)
-         < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)
-         AND v_target_uid IS DISTINCT FROM v_owner_uid THEN
-        PERFORM public.emit_scope_revoked(
-          v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
-        );
-      END IF;
+  -- emit_scope_revoked checks live admin authority. Process the caller
+  -- last across BOTH input arrays, including a grant followed by a revoke.
+  FOR v_target_uid, v_level IN
+    SELECT key::bigint, value FROM jsonb_each_text(v_changes)
+     ORDER BY (key::bigint = v_caller_uid), key::bigint
+  LOOP
+    SELECT permission INTO v_prev_level
+      FROM public.calendar_acls
+     WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    IF v_prev_level IS NOT NULL AND v_target_uid IS DISTINCT FROM v_owner_uid
+       AND (v_level IS NULL OR
+            array_position(ARRAY['freebusy','read','write','admin'], v_level)
+            < array_position(ARRAY['freebusy','read','write','admin'], v_prev_level)) THEN
+      PERFORM public.emit_scope_revoked(
+        v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
+      );
+    END IF;
+    IF v_level IS NULL THEN
+      DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
+    ELSE
       INSERT INTO public.calendar_acls (calendar_id, user_id, permission)
       VALUES (p_calendar_id, v_target_uid, v_level)
       ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
-    END LOOP;
-  END IF;
-
-  -- Apply revokes.
-  IF jsonb_typeof(p_revokes) = 'array' THEN
-    FOR v_revoke IN SELECT * FROM jsonb_array_elements(p_revokes)
-    LOOP
-      -- Revoke grantee resolved address-aware (primary ∪ alias ∪ UPN), one seam.
-      SELECT user_id INTO v_target_uid FROM resolve_identity(v_revoke->>'userEmail');
-      IF v_target_uid IS NOT NULL THEN
-        IF v_target_uid IS DISTINCT FROM v_owner_uid AND EXISTS (
-          SELECT 1 FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid
-        ) THEN
-          PERFORM public.emit_scope_revoked(
-            v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
-          );
-        END IF;
-        DELETE FROM public.calendar_acls WHERE calendar_id = p_calendar_id AND user_id = v_target_uid;
-      END IF;
-    END LOOP;
-  END IF;
+    END IF;
+  END LOOP;
 
   -- Reflect whether any grant remains on is_shared (the business UPDATE); the
   -- jmap_state bump + push route through the calendar seam (no event) below.

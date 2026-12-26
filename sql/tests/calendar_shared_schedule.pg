@@ -1,7 +1,7 @@
 -- #975. Calendar, user and mailbox namespaces are deliberately disjoint.
 BEGIN;
 SET LOCAL timezone = 'UTC';
-SELECT plan(69);
+SELECT plan(78);
 
 SELECT mk_account('a04-owner') AS own, mk_account('a04-writer') AS writer,
        mk_account('a04-peer') AS peer, mk_shared_mailbox('a04-room') AS room \gset
@@ -129,23 +129,53 @@ SELECT is(calendar_process_itip_reply('a04-series',:'peer_email','Peer','accepte
           :own,'2026-03-16 13:00Z')->>'reason','cancelled_occurrence','late reply stays cancelled');
 
 -- The writer must have authority on the actual organizer series.
-SELECT ok(rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'writer_email'),
+SELECT ok(rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'writer_email',true,:peer),
           'live writer authorized by the organizer calendar');
-SELECT ok(NOT rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'peer_email'),
+SELECT ok(NOT rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'peer_email',true,:peer),
           'an attendee cannot act as SENT-BY');
-INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,timezone,rrule,is_meeting,organizer_email)
- VALUES (97503,'a04-series','Attendee','2026-03-02 14:00Z','2026-03-02 15:00Z',
-         'America/New_York','FREQ=WEEKLY;COUNT=4',true,:'owner_email');
 CREATE TEMP TABLE a04_inbound AS SELECT
   jsonb_build_object('user',:peer_uid,'mailbox',:peer,'email',:'peer_email',
     'authenticatedSender',:'writer_email','domain','mk.test') AS ctx,
   jsonb_build_object('uid','a04-series','organizerEmail',:'owner_email','sequence',3,
     'title','Delegated','timeZone','America/New_York','start','2026-03-09T15:00:00Z',
     'end','2026-03-09T16:00:00Z') AS patch;
+-- Exercise the creation path before the UID exists in the attendee mailbox.
+-- A duplicate would otherwise return NULL even with an authorization bug.
+GRANT SELECT ON a04_inbound TO setjoin_worker;
+SELECT set_config('app.current_user_id','',true);
+SELECT set_config('app.current_mailbox_id','',true);
+SET LOCAL ROLE setjoin_worker;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,NULL) FROM a04_inbound),
+          NULL::jsonb,'calendar write alone cannot send a series REQUEST');
+SELECT is(rust_smtp_imip_cancel('a04-series',:'owner_email',:'writer_email',4,'mk.test',NULL,NULL),
+          NULL::jsonb,'calendar write alone cannot send a current series CANCEL');
+RESET ROLE;
+SELECT ok(NOT EXISTS (SELECT FROM calendar_events WHERE calendar_id=97503 AND uid='a04-series')
+          AND EXISTS (SELECT FROM calendar_events WHERE calendar_id=97501 AND id=97501 AND status='confirmed'),
+          'denied series messages neither create an attendee copy nor cancel the organizer master');
+UPDATE calendar_acls SET permission='admin' WHERE calendar_id=97501 AND user_id=:writer_uid;
+SELECT ok(NOT rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'writer_email',false),
+          'calendar admin alone also lacks series authority');
+UPDATE calendar_acls SET permission='write' WHERE calendar_id=97501 AND user_id=:writer_uid;
+INSERT INTO mailbox_delegates(mailbox_id,user_id,permission,granted_by)
+VALUES (:own,:writer_uid,'manage_calendar',:owner_uid);
+SELECT ok(rust_smtp_imip_sender_authorized('a04-series',:'owner_email',:'writer_email',false),
+          'a calendar mailbox delegate can act on the series');
+DELETE FROM mailbox_delegates WHERE mailbox_id=:own AND user_id=:writer_uid AND permission='manage_calendar';
+
+INSERT INTO calendar_events(calendar_id,uid,title,start_at,end_at,timezone,rrule,is_meeting,organizer_email)
+ VALUES (97503,'a04-series','Attendee','2026-03-02 14:00Z','2026-03-02 15:00Z',
+         'America/New_York','FREQ=WEEKLY;COUNT=4',true,:'owner_email');
+SET LOCAL ROLE setjoin_worker;
 SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2026-03-09 13:00Z')->>'ok'
           FROM a04_inbound),'true','authenticated writer REQUEST with live organizer grant');
 SELECT is(rust_smtp_imip_cancel('a04-series',:'owner_email',:'writer_email',3,'mk.test',:peer,
           '2026-03-16 13:00Z')->>'ok','true','live SENT-BY cancels the recipient occurrence');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id=:peer AND actor_user_id IS NULL
+           AND action='calendar_occurrence_cancelled'),1::bigint,'one worker cancellation audit on the recipient');
+SELECT set_config('app.current_user_id', :owner_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :own::text, true);
 SET LOCAL ROLE setjoin_app;
 SELECT jmap_calendar_share_set(:own,97501,jsonb_build_array(
   jsonb_build_object('userEmail',:'writer_email','level','read')));
@@ -202,16 +232,30 @@ SELECT is(calendar_free_busy_multi(:peer,ARRAY[97502]::bigint[],'2026-03-09','20
 
 RESET ROLE;
 INSERT INTO calendars(id,mailbox_id,name) VALUES (97504,:own,'Secondary');
-INSERT INTO calendar_acls VALUES (97504,:peer_uid,'admin');
+INSERT INTO calendar_acls VALUES (97504,:peer_uid,'admin'),(97504,:writer_uid,'write');
 SET LOCAL ROLE setjoin_app;
 SELECT is(calendar_free_busy_multi(:peer,ARRAY[97504]::bigint[],'2026-03-09','2026-03-10')->0->>'state',
           'known','explicit secondary grant works without primary access');
 SELECT is(jmap_calendar_share_set(:peer,97504,jsonb_build_array(
-          jsonb_build_object('userEmail',:'peer_email','level','write')))->>'ok',
-          'true','admin may downgrade self before losing authority');
+          jsonb_build_object('userEmail',:'peer_email','level','write')),
+          jsonb_build_array(jsonb_build_object('userEmail',:'writer_email')))->>'ok',
+          'true','admin can downgrade self in grants and revoke another user in the same batch');
 RESET ROLE;
+SELECT ok(NOT EXISTS (SELECT FROM calendar_acls WHERE calendar_id=97504 AND user_id=:writer_uid)
+          AND EXISTS (SELECT FROM calendar_acls WHERE calendar_id=97504 AND user_id=:peer_uid AND permission='write'),
+          'the peer revoke and caller downgrade both commit');
 SELECT ok(EXISTS (SELECT FROM scope_revocations WHERE user_id=:peer_uid AND scope_id=:own
           AND reason='calendar_share_revoked'),'admin to write emits a revocation');
+UPDATE calendar_acls SET permission='admin' WHERE calendar_id=97504 AND user_id=:peer_uid;
+INSERT INTO calendar_acls VALUES (97504,:writer_uid,'read');
+SET LOCAL ROLE setjoin_app;
+SELECT is(jmap_calendar_share_set(:peer,97504,'[]'::jsonb,jsonb_build_array(
+          jsonb_build_object('userEmail',:'peer_email'),
+          jsonb_build_object('userEmail',:'writer_email')))->>'ok',
+          'true','self-first revoke still authorizes the later peer revoke');
+RESET ROLE;
+SELECT is((SELECT count(*) FROM calendar_acls WHERE calendar_id=97504),0::bigint,
+          'both revoked entries are gone');
 SELECT set_config('app.current_user_id', :writer_uid::text, true);
 SELECT set_config('app.current_mailbox_id', :writer::text, true);
 SET LOCAL ROLE setjoin_app;

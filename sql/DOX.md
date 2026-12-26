@@ -760,7 +760,11 @@ sequence in the owner mailbox audit log. The master sequence and siblings
 stay independent. A newer authenticated REQUEST may reopen a cancelled
 instant only with retained cancellation evidence. An imported EXDATE or
 expired evidence keeps the instant excluded. Unchanged edits have no effects.
-Share reductions emit revocation before removing the caller's authority.
+Share batches apply other targets before changing the caller's own grant.
+For the same resolved user the last valid grant wins and a revoke takes
+precedence. Share reductions emit revocation before the grant changes.
+JMAP create, replacement and update reject invalid named zones with
+`invalidArguments` before changing the event or deleting a replacement.
 [Queue admission](reducers/calendar_enqueue_imip.sql) rechecks shared access
 and locks each revision key. The deduplication column has no dedicated
 index. Filter by the actor's indexed mailbox ID in the same probe.
@@ -3175,7 +3179,11 @@ address or catch-all as `deliver()` resolves it); the user/primary mailbox deriv
 from that attendee and the rate charge follows only a match; apply re-proves ownership. Occurrence cancellation locks the target
 under recipient mailbox, UID and authenticated organizer. [SMTP authentication](../server/crates/protocols/smtp/src/inbound/DOX.md#imip)
 binds occurrence REQUEST and CANCEL to the organizer or an authorized
-SENT-BY sender. A known UID must match the stored organizer. Both preserve the supplied sequence and
+SENT-BY sender. A calendar write or admin grant applies only to one public
+occurrence. Series REQUEST and CANCEL require the organizer or an active
+`manage_calendar` or `full_access` mailbox delegate. Lock the involved
+mailboxes in ID order before calendars and take event write locks directly.
+A known UID must match the stored organizer. Both preserve the supplied sequence and
 suppress invitation egress. A stale REQUEST cannot undo cancellation. REPLY
 matches the exact override first, ignores stale or cancelled instances and
 preserves organizer sequence, as does local RSVP.

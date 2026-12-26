@@ -67,7 +67,9 @@ BEGIN
  v_incoming_seq := coalesce((p_event->>'sequence')::integer, 0);
  -- The verified address arrives separately from the parsed calendar body.
  IF p_recurrence IS NOT NULL OR v_incoming_seq > 0 OR v_sender IS NOT NULL THEN
-   IF NOT public.rust_smtp_imip_sender_authorized(p_event->>'uid', p_event->>'organizerEmail', v_sender)
+   IF NOT public.rust_smtp_imip_sender_authorized(
+      p_event->>'uid', p_event->>'organizerEmail', v_sender,
+      p_recurrence IS NOT NULL, (p_context->>'mailbox')::bigint)
    THEN RETURN NULL; END IF;
  END IF;
  SELECT m.id,u.id INTO v_mailbox,v_user FROM public.mailboxes m JOIN public.users u ON u.id=m.user_id
@@ -76,9 +78,8 @@ BEGIN
              WHERE ri.user_id=u.id AND ri.primary_mailbox=m.id)
  AND m.is_primary=TRUE AND u.enabled AND m.enabled
  AND EXISTS (SELECT 1 FROM public.domains d WHERE d.id=m.domain_id AND lower(d.name)=p_context->>'domain')
- FOR SHARE OF m;
+ ORDER BY m.id FOR SHARE OF m;
  IF v_mailbox IS NULL THEN RETURN NULL; END IF;
- PERFORM 1 FROM public.mailboxes WHERE id=v_mailbox FOR KEY SHARE;
  IF p_recurrence IS NOT NULL AND EXISTS (
     SELECT 1 FROM public.calendar_events e JOIN public.calendars c ON c.id = e.calendar_id
      WHERE c.mailbox_id = v_mailbox AND e.uid = p_event->>'uid'
@@ -102,7 +103,7 @@ BEGIN
  IF EXISTS(SELECT 1 FROM public.calendar_events ce JOIN public.calendars c ON c.id=ce.calendar_id
   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox) THEN RETURN NULL; END IF;
 
- -- Canonical lock order: mailbox (KEY SHARE above) -> default calendar (NO KEY UPDATE).
+ -- Canonical lock order: mailbox (SHARE above) -> default calendar (NO KEY UPDATE).
  SELECT id INTO v_cal_id FROM public.calendars
   WHERE mailbox_id=v_mailbox AND is_default=TRUE
   ORDER BY id LIMIT 1 FOR NO KEY UPDATE;

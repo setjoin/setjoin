@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(67);
+SELECT plan(70);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -548,6 +548,20 @@ SELECT is(
   'false',
   'an {isMeeting:true} patch is a no-op — only meeting_create.sql may set it true'
 );
+
+-- V019 rejects bad zones before a replacement deletes anything and before
+-- an update can change another property, even without an RRULE patch.
+SELECT set_config('app.current_user_id','4301',true);
+SELECT set_config('app.current_mailbox_id','5301',true);
+SELECT is(jmap_calendar_event_set_create_with_replace(5301,4301,'owner@cal2.test',
+  '{"bad":{"calendarId":"5301","uid":"meet-hook-evt","timeZone":"Invalid/Zone"}}',
+  '{"calendarId":"5301","byUid":{"meet-hook-evt":[59100]}}')
+  #>> '{notCreated,bad,type}','invalidArguments','unknown time zone rejects replacement');
+SELECT is(jmap_calendar_event_set_update(5301,
+  '{"59100":{"timeZone":"Factory","title":"Rejected"}}') #>> '{notUpdated,59100,type}',
+  'invalidArguments','disallowed time zone rejects the entire event patch');
+SELECT is((SELECT title FROM calendar_events WHERE id=59100 AND calendar_id=5301),
+  'Standup','invalid replacement and update preserve the original event');
 
 -- ── #465: RRULE validation at create and update boundaries ───────────────────
 SELECT is(

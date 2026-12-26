@@ -124,10 +124,12 @@ REQUEST and every CANCEL against the organizer or the explicit SENT-BY
 address. Require matching envelope SPF, aligned full-body DKIM or a
 verified S/MIME signer trusted for the receiving domain. Inspect every
 signer `rfc822Name`. Positive DKIM `l=` is insufficient. If SENT-BY is
-present, only that address can authorize the message. The worker locks
-the live write/admin grant on the organizer's unique local series or a
-manage-calendar/full-access delegation in the same transaction as the
-recipient change. Remote or ambiguous delegations fail closed.
+present, only that address can authorize the message. The worker checks
+and locks the live grant in the same transaction as the recipient change.
+A calendar write or admin grant covers only one occurrence of a unique
+public organizer series. For a whole-series REQUEST or CANCEL, the sender
+must be the organizer or hold `manage_calendar` or `full_access` on the
+organizer's mailbox. Lock mailboxes before calendars and events.
 
 The recipient gate still requires an attendee who owns the delivered
 envelope mailbox. Charge the per-user budget before primary selection and
@@ -143,5 +145,6 @@ incoming sequence independently for each matching domain and calendar.
 The 46 calendar scripts and additional boundary cases cover role checks,
 recurrence, the active and expired rate buckets, S/MIME and DKIM. Observe
 real LISTEN notifications and resolve generated IDs by UID, mailbox and
-occurrence. Compare every journal entry with multiplicity because independent
+occurrence. The oracle expects the worker's `calendar_occurrence_cancelled`
+audit immediately after `message_delivered` for an occurrence cancellation. Compare every journal entry with multiplicity because independent
 datatype counters may tie.

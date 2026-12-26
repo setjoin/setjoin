@@ -7,7 +7,9 @@ CREATE OR REPLACE FUNCTION public.rust_smtp_imip_cancel(
 BEGIN
   IF p_sequence IS NULL OR p_sequence NOT BETWEEN 0 AND 2147483646
      OR coalesce(p_signer_domain, '') = ''
-     OR NOT public.rust_smtp_imip_sender_authorized(p_uid, p_organizer, p_sender) THEN
+     OR (p_recurrence IS NOT NULL AND p_mailbox_id IS NULL)
+     OR NOT public.rust_smtp_imip_sender_authorized(
+       p_uid, p_organizer, p_sender, p_recurrence IS NOT NULL, p_mailbox_id) THEN
     RETURN NULL;
   END IF;
   IF p_recurrence IS NULL THEN
@@ -15,7 +17,7 @@ BEGIN
   END IF;
   PERFORM 1 FROM public.mailboxes m JOIN public.domains d ON d.id = m.domain_id
    WHERE m.id = p_mailbox_id AND lower(d.name) = lower(p_signer_domain)
-   FOR SHARE OF m;
+   ORDER BY m.id FOR SHARE OF m;
   IF NOT FOUND THEN RETURN NULL; END IF;
   RETURN public.rust_smtp_imip_cancel_occurrence(p_uid, p_mailbox_id, p_organizer, p_recurrence, p_sequence);
 END;

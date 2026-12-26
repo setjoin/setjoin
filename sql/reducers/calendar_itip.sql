@@ -438,9 +438,13 @@ BEGIN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'No matching event for UID');
   END IF;
 
-  PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
-  PERFORM 1 FROM calendars WHERE id = ANY(v_calendar_ids) ORDER BY id FOR SHARE;
-  PERFORM 1 FROM calendar_events WHERE id = ANY(v_event_ids) ORDER BY id FOR NO KEY UPDATE;
+  -- No source event lock precedes the sweep. Acquire each set once in
+  -- ascending order and take write locks directly for the affected events.
+  PERFORM 1 FROM public.mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
+  PERFORM 1 FROM public.calendars WHERE id = ANY(v_calendar_ids) AND mailbox_id = ANY(v_mailbox_ids)
+    ORDER BY id FOR NO KEY UPDATE;
+  PERFORM 1 FROM public.calendar_events WHERE id = ANY(v_event_ids) AND calendar_id = ANY(v_calendar_ids)
+    ORDER BY id FOR NO KEY UPDATE;
 
   FOR v_rec IN
     UPDATE calendar_events ce SET
@@ -450,6 +454,7 @@ BEGIN
     JOIN domains d ON d.id = mb.domain_id
     WHERE c.id = ce.calendar_id
       AND ce.id = ANY(v_event_ids)
+      AND c.id = ANY(v_calendar_ids) AND c.mailbox_id = ANY(v_mailbox_ids)
       AND ce.uid = p_uid
       AND lower(ce.organizer_email) = lower(p_organizer_email)
       AND lower(d.name) = lower(p_signer_domain)

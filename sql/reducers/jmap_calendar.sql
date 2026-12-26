@@ -244,6 +244,12 @@ BEGIN
         CONTINUE;
       END IF;
 
+      IF NOT public.calendar_valid_timezone(v_obj->>'timeZone') THEN
+        v_notCreated := v_notCreated || jsonb_build_object(v_key,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
+      END IF;
+
       v_uid := COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT);
 
       IF v_has_replace_map
@@ -810,6 +816,12 @@ BEGIN
             jsonb_build_object('type', 'invalidArguments', 'description', v_rrule_err));
           CONTINUE;
         END IF;
+      END IF;
+
+      IF v_patch ? 'timeZone' AND NOT public.calendar_valid_timezone(v_patch->>'timeZone') THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidArguments', 'description', 'Invalid calendar time zone'));
+        CONTINUE;
       END IF;
 
       SELECT ce.calendar_id INTO v_event_cal_id
