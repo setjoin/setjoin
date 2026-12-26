@@ -20,6 +20,7 @@ pub mod dlp_exchange_policy;
 pub mod dlp_policy_tip_guard;
 pub mod dlp_rule_priority_guard;
 pub mod ediscovery_bundle_verify;
+pub mod ediscovery_export_cap_guard;
 pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
 pub mod ediscovery_hold_cap;
