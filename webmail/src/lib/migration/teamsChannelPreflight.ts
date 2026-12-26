@@ -54,9 +54,10 @@ export interface TeamsPreflightInput {
 }
 
 type Finding =
-	| 'ambiguous-channel' | 'membership-unconfirmed' | 'history-incomplete'
+	| 'ambiguous-channel' | 'unknown-channel-kind' | 'membership-unconfirmed' | 'history-incomplete'
 	| 'invalid-message' | 'author-unconfirmed' | 'unresolved-thread' | 'unresolved-quote'
-	| 'external-reference' | 'missing-attachment' | 'readers-unconfirmed' | 'reader-expansion'
+	| 'external-reference' | 'missing-attachment' | 'unknown-attachment-state'
+	| 'readers-unconfirmed' | 'reader-expansion'
 	| 'capacity-risk' | 'rate-risk';
 
 function positive(value: number): boolean {
@@ -79,8 +80,11 @@ function budget(estimate: number | null, limit: number | null) {
 }
 
 function reviewAttachment(file: TeamsAttachment) {
-	const { fileId, state, sourceReaderIds, proposedReaderIds } = file;
+	const { fileId, state: rawState, sourceReaderIds, proposedReaderIds } = file;
+	const state = rawState === 'available' || rawState === 'missing' || rawState === 'external'
+		? rawState : 'unknown';
 	const findings: Finding[] = [];
+	if (state === 'unknown') findings.push('unknown-attachment-state');
 	if (state === 'external') findings.push('external-reference');
 	if (state === 'missing' || !positive(fileId)) findings.push('missing-attachment');
 	if (!sourceReaderIds || !proposedReaderIds
@@ -96,7 +100,7 @@ function reviewAttachment(file: TeamsAttachment) {
 		state,
 		sourceReaderIds: sourceReaderIds && Object.freeze([...sourceReaderIds]),
 		findings: Object.freeze(findings),
-	});
+	} as const);
 }
 
 function reviewMemberships(memberships: readonly TeamsMembership[] | null) {
@@ -128,25 +132,28 @@ function reviewMessage(
 ) {
 	const { messageId, authorId, postedSeq, editedSeq, deletedSeq, parentId, quotedId } = row;
 	const findings = new Set<Finding>();
-	if (!index.get(messageId) || !positive(postedSeq)
+	const validPost = positive(postedSeq);
+	if (!index.get(messageId) || !validPost
 		|| (editedSeq !== null && (!positive(editedSeq) || editedSeq < postedSeq))
 		|| (deletedSeq !== null && (!positive(deletedSeq) || deletedSeq < (editedSeq ?? postedSeq)))) {
 		findings.add('invalid-message');
 	}
 	const periods = authorId === null ? undefined : byUser?.get(authorId);
-	if (!periods?.some(({ joinedSeq, leftSeq }) =>
+	if (!validPost || !periods?.some(({ joinedSeq, leftSeq }) =>
 		joinedSeq <= postedSeq && (leftSeq === null || postedSeq < leftSeq))) {
 		findings.add('author-unconfirmed');
 	}
+	const postedEarlier = (target: TeamsMessage) =>
+		validPost && positive(target.postedSeq) && target.postedSeq < postedSeq;
 	if (parentId !== null) {
 		const parent = index.get(parentId);
-		if (!parent || parent.parentId !== null || parent.postedSeq >= postedSeq) {
+		if (!parent || parent.parentId !== null || !postedEarlier(parent)) {
 			findings.add('unresolved-thread');
 		}
 	}
 	if (quotedId !== null) {
 		const quote = index.get(quotedId);
-		if (!quote || quote.postedSeq >= postedSeq) findings.add('unresolved-quote');
+		if (!quote || !postedEarlier(quote)) findings.add('unresolved-quote');
 	}
 	if (row.externalReferenceIds.length > 0) findings.add('external-reference');
 	const attachments = row.attachments.map(reviewAttachment);
@@ -162,9 +169,12 @@ function reviewMessage(
 }
 
 function reviewChannel(channel: TeamsChannel, ambiguous: boolean) {
-	const { channelId, kind, memberships, history, sourceMessageIds } = channel;
+	const { channelId, kind: rawKind, memberships, history, sourceMessageIds } = channel;
+	const kind = rawKind === 'standard' || rawKind === 'private' || rawKind === 'shared'
+		? rawKind : 'unknown';
 	const findings = new Set<Finding>();
 	if (ambiguous) findings.add('ambiguous-channel');
+	if (kind === 'unknown') findings.add('unknown-channel-kind');
 	const byUser = reviewMemberships(memberships);
 	if (!byUser) findings.add('membership-unconfirmed');
 
@@ -174,7 +184,8 @@ function reviewChannel(channel: TeamsChannel, ambiguous: boolean) {
 		const id = row.messageId;
 		index.set(id, positive(id) && !index.has(id) ? row : null);
 	}
-	const confirmed = !ambiguous && history.status === 'complete' && sourceMessageIds !== null
+	const confirmed = !ambiguous && kind !== 'unknown'
+		&& history.status === 'complete' && sourceMessageIds !== null
 		&& uniqueIds(sourceMessageIds) && sourceMessageIds.length === rows.length
 		&& sourceMessageIds.every((id) => index.get(id));
 	if (!confirmed) findings.add('history-incomplete');
@@ -208,6 +219,7 @@ function reviewChannel(channel: TeamsChannel, ambiguous: boolean) {
 
 /** Owner review metadata only. No account mapping, content replay or permission changes. */
 export function teamsChannelPreflight({ teamId, channels }: TeamsPreflightInput) {
+	const validTeam = positive(teamId);
 	const seen = new Set<number>();
 	const duplicates = new Set<number>();
 	for (const { channelId } of channels) {
@@ -215,13 +227,16 @@ export function teamsChannelPreflight({ teamId, channels }: TeamsPreflightInput)
 		seen.add(channelId);
 	}
 	const reports = channels.map((channel) => reviewChannel(channel,
-		!positive(teamId) || !positive(channel.channelId) || duplicates.has(channel.channelId)));
-	const group = (kind: TeamsChannelKind) => Object.freeze(reports.filter((row) => row.kind === kind));
+		!validTeam || !positive(channel.channelId) || duplicates.has(channel.channelId)));
+	const group = (kind: TeamsChannelKind | 'unknown') =>
+		Object.freeze(reports.filter((row) => row.kind === kind));
 	return Object.freeze({
 		teamId,
+		blocked: !validTeam || reports.some((row) => row.disposition === 'retain-at-source'),
 		standard: group('standard'),
 		private: group('private'),
 		shared: group('shared'),
+		unknown: group('unknown'),
 		liveScan: 'pending',
 		comparison: 'pending',
 		targetWrites: false,
