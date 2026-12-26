@@ -40,10 +40,10 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   canonical part name. Hidden/veryHidden sheets, duplicate names (case
   insensitive), duplicate ids and missing relationships are refused.
 - Values: plain text (shared or inline strings; normalized to shared strings
-  on write), finite numbers, 1900-system dates/times (numeric cells with a
+  on write), finite numbers, 1900/1904 dates and times (numeric cells with a
   date number format), booleans, the supported error literals in `value.rs`,
   empty cells and explicit blanks. Rich-text runs, phonetic runs, ISO
-  `t="d"` cells, the 1904 date system and unknown cell types are refused.
+  `t="d"` cells and unknown cell types are refused.
 - Formulas: plain `normal` `<f>` and single-anchor dynamic array
   `<f t="array" ref="...">` formulas (`shared` and `dataTable` are refused;
   non-anchor `ref` is refused as `Unsupported`, reversed/invalid `ref` as
@@ -307,7 +307,7 @@ endpoint applies to the whole range; a range whose endpoints name different
 sheets evaluates to `#REF!`, as does a reference to a missing sheet or a
 shifted out-of-grid target. Named expressions are case-insensitive; unknown
 names and functions produce `#NAME?`. Literal date cells take part in formulas
-as their numeric 1900-system serial.
+as raw numeric serials in the workbook's date system.
 
 An unqualified reference inside a defined name resolves against the sheet of
 the formula using the name (the same deterministic caller-sheet context used
@@ -378,9 +378,8 @@ items inside references without propagating them, while `SUM`/`AVERAGE`
 propagate errors stored in referenced cells. Direct scalar literals use the
 coercion rules above (`COUNT` counts direct booleans and numeric text, and
 direct errors propagate). `AVERAGE` over references with no numeric item
-returns `#DIV/0!`. This is a small core set for
-workbook-behaviour tests; the X series owns full
-per-function acceptance and semantics not listed here evaluates to `#NAME?`.
+returns `#DIV/0!`. See also [X13 date and time functions](#date-and-time-functions-x13-1087).
+Unknown functions evaluate to `#NAME?`.
 
 ### Defined-name API
 
@@ -496,7 +495,7 @@ caches that downstream `IFERROR` formulas could mask.
 
 ## Values, dates and formats
 
-Dates use the Excel 1900 system: serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
+The default is the Excel 1900 system. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
 the non-calendar 1900-02-29 and 61 = 1900-03-01; `ExcelDate::to_ymd` returns
 `None` for serial 60 and out-of-range values. `from_ymd` accepts 1900..=9999
 real dates; `from_ymd_hms` adds a time fraction. Time-only formats (for example
@@ -583,17 +582,76 @@ Corrupt ZIP/CRC, missing parts, malformed XML, out-of-range shared-string or
 style indices, invalid numbers, duplicate names and out-of-range `activeTab`
 all return `Invalid` before any edit. Unsupported objects (`vbaProject`,
 `calcChain`, charts, macro content types, unknown relationships/parts, hidden
-or protected sheets, 3D/external/structured/shared formulas, rich text, 1904
-dates, sheet-scoped names, `sheetProtection`, conditional formatting and
+or protected sheets, 3D/external/shared formulas, rich text, `sheetProtection` and
 extensions, etc.) return `Unsupported`; tests assert the input bytes and any
 existing destination are unchanged and no temp file remains. ZIP entries are
 never extracted. Failure-path tests cover a CRC flip in stored data, truncated
 ZIP, malformed XML, missing parts, unknown parts/relationships, macro content
 type, shared formula, 3D/external formulas, rich text, hidden/protected sheets,
-1904 dates, `calcChain`, extension lists, resource limits and existing
+invalid date-system flags, `calcChain`, extension lists, resource limits and existing
 destinations. Failure-path tests also cover forged ZIP uncompressed-size
 headers, explicit DTD/XXE rejection, reversed-column merge refs, attributed
 empty-row round trips and overlong rewritten formulas/defined names.
+
+## Date and time functions (X13, #1087)
+
+`src/functions_x13.rs` evaluates the following scalar worksheet functions,
+including case-insensitive names and the OOXML `_xlfn.` prefix. Each returns
+a numeric value or an Excel error. Formatting stays with the cell.
+
+| Functions | Result and boundaries |
+| --- | --- |
+| DATE, DATEVALUE, YEAR, MONTH, DAY | Whole serial or component. DATE adds 1900 to years 0–1899 and normalizes months and days. DATEVALUE validates calendar fields. |
+| TIME, TIMEVALUE, HOUR, MINUTE, SECOND | Fraction of a day or component. TIME wraps nonnegative totals at midnight. Components use the nearest whole second. |
+| TODAY, NOW | Whole day or day plus time from one clock sample. |
+| WEEKDAY, WEEKNUM, ISOWEEKNUM | Weekday or week number. Types 1, 2 and 11–17 select week starts. WEEKDAY also supports zero-based type 3. WEEKNUM type 21 uses ISO weeks. |
+| NETWORKDAYS, NETWORKDAYS.INTL | Signed inclusive count. Reversing endpoints negates the count. |
+| WORKDAY, WORKDAY.INTL | Serial after a signed workday shift excluding the starting day. Zero keeps the starting day. |
+| DATEDIF, DAYS, DAYS360 | Complete intervals (Y, M, D, YD, YM, MD), signed calendar days or US/European 30/360 days. DATEDIF rejects reversed inputs and borrows from the previous month for MD. |
+| EDATE, EOMONTH | Shift by truncated months and clamp to the target month or select its last day. |
+| YEARFRAC | Nonnegative year fraction for bases 0–4. Actual/actual uses the average year length across the calendar years touched for spans over a year. |
+
+**Epoch and parsing.** `Workbook::with_date_system(DateSystem::Excel1904)`
+creates a 1904 workbook. `date_system()` reports the epoch, including the
+validated `workbookPr@date1904` flag preserved on save. Date-formatted
+literal cells carry raw workbook serials. Standalone `ExcelDate` calendar
+methods use the 1900 epoch, so subtract 1,462 when converting a civil
+`ExcelDate` to a 1904 cell serial and add it back before Gregorian conversion.
+The formula evaluator treats serial zero as January day zero in 1900 and
+1904-01-01 in 1904. Only the 1900 system includes 1900-02-29 (serial 60)
+and the continuous Excel weekday sequence through that day. Serial inputs
+outside zero through the end of 9999-12-31 produce `#NUM!`.
+
+Parsing is locale-independent. Supported forms include year-first or
+US month-first numeric dates with four-digit years, English month names
+(`29-Feb-2024`, `February 29, 2024`), and `h:mm[:ss[.fraction]]` with optional
+AM/PM. Date and time may be joined with a space or `T`. Invalid text and
+wrong arity return `#VALUE!`. Host locale inference is outside this profile.
+
+**Work limits.** Default weekends are Saturday and Sunday. INTL accepts
+codes 1–7 and 11–17 or seven Monday-first bits (1 means weekend). Invalid
+codes yield `#NUM!`. Invalid strings including `1111111` yield `#VALUE!`.
+Holiday ranges and arrays are limited to 65,536 positions per call
+(`#NUM!` above that), subject to the evaluator's work and materialization
+budgets. Blank cells, duplicate dates and weekend holidays do not reduce
+the count. Whole weeks and two searches in sorted holidays leave at most
+six individual days per count. WORKDAY searches at most 22 times.
+
+**Volatility.** Every full or incremental recalculation samples the clock
+once for all TODAY and NOW calls, including defined names and spill retries.
+These formulas and their dependents recalculate even without edits. Cached
+values stay unchanged between calls. The default civil timezone is UTC.
+For another local timezone, the caller resolves timezone and daylight saving
+rules and supplies `set_local_clock(Some(local_date_time))` using a civil
+`ExcelDate::from_ymd_hms` reading before calculation.
+The reading is fixed until replaced or reset with
+`None`. It is never serialized. No background timer runs.
+
+`tests/x13_dates_workdays.rs` checks all 25 functions in both systems with
+synthetic inputs, poisoned caches, incremental edits, full recalculation and
+save/reopen. Types, errors and whole numbers are exact. Fractional results
+use absolute tolerance 1e-10 and zero relative tolerance. Native Windows
+Excel LTSC 2024 comparison, including locale and clock behavior, remains pending.
 
 ## Verification
 
@@ -896,13 +954,10 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
   insert/delete is implemented from the documented rules here and is not
   cross-checked against a native build.
 - **Formula calculation parity on native Excel LTSC 2024 is UNVERIFIED.**
-  C02's evaluator is a synthetic-tested profile, not a full Excel engine.
-  Dynamic arrays/spill and implicit intersection are out of scope (a multi-cell
-  range in scalar context is `#VALUE!`); the built-in function set is a small
-  core subset and the X series owns full per-function semantics; volatile
-  functions, locale/date formatting parity, Excel's General-format text
-  rendering for numbers, complex-currency/accounting rounding and array
-  results are not implemented. Circular dependencies are reported through
+  C02, C04, C05 and X13 cover the synthetic-tested profile above. Volatile
+  functions beyond TODAY and NOW, locale/date formatting parity, Excel's General-format text
+  rendering for numbers and complex-currency/accounting rounding remain
+  outside that profile. Circular dependencies are reported through
   `RecalcReport::cycle_cells` and cached as the native error `#VALUE!` rather
   than native Excel circular-reference behaviour; the non-native `#CYCLE!`
   literal is never written.
@@ -911,7 +966,7 @@ undo capabilities with zero new runtime dependencies or binary/DB/UI wiring:
 - Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
   rich text, comments, charts/drawings, pivot tables, worksheet-level
   autofilters outside tables, protection, macros, external links,
-  `calcChain`, 1904 dates, custom XML/metadata parts, hidden sheets, templates
+  `calcChain`, custom XML/metadata parts, hidden sheets, templates
   and non-canonical package layouts. (C05 adds structured tables with table
   `autoFilter`, sheet-scoped defined names, `delete_sheet`, `copy_sheet`
   rule/local-name cloning, data validation, and conditional formatting with

@@ -30,6 +30,9 @@ use crate::table::{
 };
 use crate::value::{is_supported_error, CellValue, MAX_TEXT_UNITS};
 
+#[path = "functions_x13.rs"]
+pub(crate) mod functions_x13;
+
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
 /// Work budget for one standalone evaluation (expression nodes, range cells
@@ -1091,6 +1094,7 @@ pub(crate) type ResultOverlay = BTreeMap<(usize, CellAddr), CellValue>;
 /// Shared evaluation work budget. A single cell evaluation gets its own
 /// budget; one recalculation shares a larger budget across all formula cells.
 pub(crate) struct EvalBudget {
+    pub(crate) clock_sample: Option<f64>,
     remaining: usize,
     value_elements_remaining: usize,
     name_cache_bytes_remaining: usize,
@@ -1109,6 +1113,7 @@ impl EvalBudget {
 
     fn with_limits(limit: usize, value_limit: usize, cache_byte_limit: usize) -> Self {
         Self {
+            clock_sample: None,
             remaining: limit,
             value_elements_remaining: value_limit,
             name_cache_bytes_remaining: cache_byte_limit,
@@ -2806,7 +2811,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
             }
             Value::Bool(name == "TRUE")
         }
-        _ => Value::error(ERR_NAME),
+        _ => functions_x13::evaluate(name, args, ctx),
     }
 }
 

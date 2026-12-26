@@ -282,9 +282,12 @@ fn unsupported_objects_are_refused_and_keep_the_original_bytes() {
     );
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {
-            xml.replace("<workbookPr/>", "<workbookPr date1904=\"1\"/>")
+            xml.replace(
+                "<workbookPr/>",
+                "<workbookPr date1904=\"1\"><ext/></workbookPr>",
+            )
         }),
-        "1904 date system",
+        "unsupported workbook property child in a 1904 workbook",
     );
     assert_unsupported(
         &replace_part_text(&base, "xl/workbook.xml", |xml| {

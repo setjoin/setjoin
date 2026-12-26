@@ -1443,11 +1443,7 @@ fn parse_workbook_xml(
                 for attribute in child.attributes() {
                     if attribute.name() == "date1904" && attribute.namespace().is_none() {
                         match parse_bool_attr(attribute.value()) {
-                            Some(true) => {
-                                return Err(Error::Unsupported(
-                                    "the 1904 date system is not supported".to_owned(),
-                                ));
-                            }
+                            Some(true) => meta.date_system = crate::DateSystem::Excel1904,
                             Some(false) => {}
                             None => {
                                 return Err(Error::Invalid(format!(
@@ -3609,10 +3605,6 @@ mod tests {
             (
                 workbook_xml("<workbookPr/><workbookPr/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
                 format!("{WORKBOOK_PART}: duplicate <workbookPr>"),
-            ),
-            (
-                workbook_xml("<workbookPr date1904=\"1\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),
-                "the 1904 date system is not supported".to_owned(),
             ),
             (
                 workbook_xml("<workbookPr date1904=\"maybe\"/><sheets><sheet name=\"First\" sheetId=\"1\" r:id=\"rId1\"/></sheets>"),

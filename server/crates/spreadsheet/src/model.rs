@@ -167,7 +167,8 @@ pub(crate) struct WorkbookMeta {
     pub root_attrs: Vec<(String, String)>,
     /// Raw `<fileVersion .../>` element.
     pub file_version: Option<String>,
-    /// Raw `<workbookPr .../>` element (validated: not 1904-date).
+    pub date_system: crate::DateSystem,
+    /// Raw `<workbookPr .../>` element, including the date system flag.
     pub workbook_pr: Option<String>,
     /// Raw empty `<workbookProtection/>` element (non-empty protection refused).
     pub workbook_protection: Option<String>,
@@ -1835,7 +1836,8 @@ impl Workbook {
         recalc::recalculate(self, RecalcMode::Full)
     }
 
-    /// Recalculate only formulas made dirty by edits since the last run.
+    /// Recalculate formulas made dirty by edits or volatile clock calls
+    /// and their dependents.
     ///
     /// A workbook that has not been calculated yet (for example one opened
     /// from XLSX) falls back to a full calculation, ensuring stale `<v>`

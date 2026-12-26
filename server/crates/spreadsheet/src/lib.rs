@@ -17,7 +17,7 @@
 //!   `xl/sharedStrings.xml`, `xl/theme/themeN.xml` and `docProps/core.xml`/
 //!   `docProps/app.xml` parts, plus their package relationships;
 //! - multiple visible worksheets; text via shared or inline strings, finite
-//!   numbers, 1900-system dates/times in date-formatted cells, booleans,
+//!   numbers, 1900/1904 dates and times in date-formatted cells, booleans,
 //!   supported error literals, empty cells and cells with a style only;
 //! - normal (non-shared, non-array, non-dataTable) formulas whose sheet
 //!   qualifiers are plain or quoted single-sheet references; row/column
@@ -44,8 +44,8 @@
 //! VBA/macros, external links, charts/drawings/pictures/OLE/controls,
 //! pivot tables, comments, worksheet-level autofilters outside tables,
 //! sheet/workbook protection, hidden sheets, rich-text strings, 3D/external
-//! formula references, shared/dataTable formulas, ISO `t="d"` cells and the
-//! 1904 date system are refused.
+//! formula references, shared/dataTable formulas and ISO `t="d"` cells
+//! are refused.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -109,6 +109,7 @@ pub use conditional_format::{
 };
 pub use date::ExcelDate;
 pub use error::{Error, Result};
+pub use eval::functions_x13::DateSystem;
 pub use format::{is_date_format_code, CellFormat, HorizontalAlignment, Rgb, VerticalAlignment};
 pub use formula::{
     quote_sheet_name, rewrite_sheet_references, scan_sheet_references, shift_formula_references,
