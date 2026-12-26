@@ -15,6 +15,7 @@ mod hooks;
 mod idle;
 pub mod idle_notify;
 mod messages;
+pub mod metadata_annot_guard;
 pub mod multiappend_batch_plan;
 pub mod notify_event_guard;
 mod oauth;

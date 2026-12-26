@@ -4,7 +4,7 @@
 use crate::{Body, RequestContext};
 use hyper::header::{self, HeaderValue};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use setjoin_authz::principals::{MailboxPrincipal, MutateCapability};
+use setjoin_authz::principals::{MailboxPrincipal, MutateCapability, PrincipalError};
 use setjoin_http_wire::{ews_batch_item_ops as batch, input, response};
 
 pub use crate::ews_oof_adapter::DispatchError;
@@ -59,10 +59,7 @@ impl EwsBatchItemOpsAdapter {
                 return Err(StatusCode::NOT_FOUND);
             }
             let principal = principal.ok_or(StatusCode::UNAUTHORIZED)?;
-            let body = read(request).await?;
-            let cap = principal
-                .require_mutate()
-                .map_err(|_| StatusCode::FORBIDDEN)?;
+            let (cap, body) = read_authorized(request, principal.require_mutate()).await?;
             process(
                 &body,
                 cap.mailbox().get(),
@@ -126,6 +123,15 @@ fn soap_content_type(headers: &HeaderMap) -> bool {
             v.eq_ignore_ascii_case("charset=utf-8") || v.eq_ignore_ascii_case("charset=\"utf-8\"")
         })
         && parts.next().is_none()
+}
+
+async fn read_authorized(
+    request: Request<Body>,
+    capability: Result<MutateCapability, PrincipalError>,
+) -> Result<(MutateCapability, Vec<u8>), StatusCode> {
+    let cap = capability.map_err(|_| StatusCode::FORBIDDEN)?;
+    let body = read(request).await?;
+    Ok((cap, body))
 }
 
 async fn read(mut request: Request<Body>) -> Result<Vec<u8>, StatusCode> {
@@ -315,6 +321,15 @@ mod tests {
                 .to_bytes()
                 .is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn denied_mutation_never_polls_the_soap_body() {
+        let denied = Err(PrincipalError::Forbidden("read-only mailbox"));
+        assert!(matches!(
+            read_authorized(unpollable(), denied).await,
+            Err(StatusCode::FORBIDDEN)
+        ));
     }
 
     #[tokio::test]

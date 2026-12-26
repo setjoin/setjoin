@@ -141,6 +141,12 @@ async fn authenticated<'a>(
     let &[ROP_SUBMIT_MESSAGE, logon, index, 0] = bytes.as_slice() else {
         return Err(StatusCode::BAD_REQUEST);
     };
+    // FullAccess alone must not allow probing the session's message handles.
+    let send_as = authority.has(DelegatePermission::SendAs);
+    let send_on_behalf = authority.has(DelegatePermission::SendOnBehalf);
+    if !authority.is_owner() && !send_as && !send_on_behalf {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let mut resolved = resolve(logon, index).await?;
     let context = &mut resolved.context;
     if mailbox_id != resolved.message.represented_mailbox_id
@@ -150,8 +156,8 @@ async fn authenticated<'a>(
     }
     // The general submit and send-as gates admit FullAccess. Intersect the
     // exact delegation bits with the live grant before wire validation.
-    context.rights.send_as &= authority.has(DelegatePermission::SendAs);
-    context.rights.send_on_behalf &= authority.has(DelegatePermission::SendOnBehalf);
+    context.rights.send_as &= send_as;
+    context.rights.send_on_behalf &= send_on_behalf;
     let plan = mapi_submit_message::validate_submit_message(&bytes, &resolved.message, context)
         .map_err(refusal)?;
     submit(resolved, plan).await?;
@@ -195,6 +201,10 @@ fn response(result: Result<u8, StatusCode>) -> Response<Body> {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
     );
     if status == StatusCode::OK {
         headers.insert(
@@ -273,6 +283,7 @@ mod tests {
         assert_eq!(reply.status(), status);
         let headers = reply.headers();
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
         assert_eq!(
             headers.contains_key(header::WWW_AUTHENTICATE),
             status == 401
@@ -404,6 +415,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delegates_without_send_rights_never_resolve_handles() {
+        for permission in [FullAccess, DelegatePermission::Read] {
+            let result = authenticated(
+                post(ROP),
+                22,
+                &MailboxAuthority::Delegated([permission].into()),
+                async |_, _| panic!("unexpected resolution"),
+                async |_, _| panic!("unexpected submission"),
+            )
+            .await;
+            refused(response(result), 403).await;
+        }
+    }
+
+    #[tokio::test]
     async fn full_access_and_mismatched_or_revoked_send_grants_fail_closed() {
         for (mode, granted, other) in [
             (SendMode::SendAs, SendAs, SendOnBehalf),
@@ -422,11 +448,12 @@ mod tests {
             revoked.context.rights.send_on_behalf = false;
             reject_snapshot(revoked, MailboxAuthority::Delegated([granted].into()), 403).await;
         }
+        // A delegate who can resolve the handle still cannot pose as the owner.
         let mut forged = snapshot(SendMode::Owner);
         forged.context.sender_mailbox_id = 22;
         reject_snapshot(
             forged,
-            MailboxAuthority::Delegated([FullAccess].into()),
+            MailboxAuthority::Delegated([FullAccess, SendAs].into()),
             403,
         )
         .await;
@@ -493,6 +520,7 @@ mod tests {
             .await;
             let reply = response(result);
             assert_eq!(reply.status(), 200);
+            assert_eq!(reply.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(reply.headers()["x-responsecode"], "0");
             assert_eq!(
                 reply.headers()[header::CONTENT_TYPE],

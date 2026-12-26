@@ -2,6 +2,7 @@
 
 <script module lang="ts">
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import type { Locale } from '$lib/i18n';
 	import type { DocxReviewAction, DocxReviewItem } from './DocxReviewPane.svelte';
 
 	export type DocxCommentThread = Omit<Extract<DocxReviewItem, { kind: 'comment' }>, 'kind'>;
@@ -24,13 +25,20 @@
 		return Array.isArray(items);
 	}
 
+	function validTimestamp(value: unknown): boolean {
+		if (typeof value !== 'string') return false;
+		const seconds = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,9})?Z$/.exec(value)?.[1];
+		if (!seconds) return false;
+		// Date normalizes impossible days. Round-trip whole seconds without losing the source fraction.
+		const date = new Date(seconds + 'Z');
+		return Number.isFinite(date.getTime()) && date.toISOString().startsWith(seconds);
+	}
+
 	function readMessage({ id, author, body, timestampUtc }: Message): Message | null {
 		if (!validId(id) || typeof author !== 'string' || author.length > MAX_AUTHOR ||
 			/[\t\n]/.test(author) || invalidXml.test(author) ||
 			typeof body !== 'string' || body.length > MAX_TEXT || invalidXml.test(body) ||
-			typeof timestampUtc !== 'string' ||
-			!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z$/.test(timestampUtc) ||
-			!Number.isFinite(Date.parse(timestampUtc))) return null;
+			!validTimestamp(timestampUtc)) return null;
 		const name = clean(author).trim();
 		const text = clean(body);
 		if (!name || !text.trim()) return null;
@@ -79,15 +87,16 @@
 		return { groups, full: ids.size === MAX_COMMENTS };
 	}
 
+	const en = {
+		title: 'Comments', unavailable: 'Comments unavailable.', empty: 'No comments.',
+		readOnly: 'Read-only', full: 'Comment limit reached.', saving: 'Saving…',
+		open: 'Open', resolved: 'Resolved', resolve: 'Resolve', reopen: 'Reopen',
+		parent: 'In reply to', reply: 'Reply', replyTo: 'Reply to', post: 'Post reply', cancel: 'Cancel',
+		invalid: 'Enter a non-empty reply using characters supported by Word.',
+		failed: 'Could not save the change. Try again.'
+	};
 	const copy = {
-		en: {
-			title: 'Comments', unavailable: 'Comments unavailable.', empty: 'No comments.',
-			readOnly: 'Read-only', full: 'Comment limit reached.', saving: 'Saving…',
-			open: 'Open', resolved: 'Resolved', resolve: 'Resolve', reopen: 'Reopen',
-			parent: 'In reply to', reply: 'Reply', replyTo: 'Reply to', post: 'Post reply', cancel: 'Cancel',
-			invalid: 'Enter a non-empty reply using characters supported by Word.',
-			failed: 'Could not save the change. Try again.'
-		},
+		en,
 		zh: {
 			title: '批注', unavailable: '批注暂不可用。', empty: '暂无批注。',
 			readOnly: '只读', full: '已达到批注数量上限。', saving: '正在保存…',
@@ -105,7 +114,7 @@
 			invalid: 'Geben Sie eine Antwort mit Zeichen ein, die Word unterstützt.',
 			failed: 'Die Änderung konnte nicht gespeichert werden. Versuchen Sie es erneut.'
 		}
-	};
+	} satisfies Record<Locale, typeof en>;
 </script>
 
 <script lang="ts">

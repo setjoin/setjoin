@@ -68,7 +68,9 @@ describe('/admin/public-folders', () => {
 		const heading = screen.getByRole('heading', { level: 1 });
 		const status = screen.getByRole('status');
 		const alert = screen.getByRole('alert');
+		expect(status).toHaveAttribute('aria-atomic', 'true');
 		expect(status).toHaveTextContent('Checking access…');
+		expect(alert).toHaveAttribute('aria-atomic', 'true');
 		expect(alert).toHaveTextContent(/^$/);
 		expect(container.querySelector('[aria-hidden="true"] [role="status"][aria-busy="true"]')).toBeInTheDocument();
 		expect(screen.queryByRole('region')).toBeNull();

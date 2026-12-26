@@ -7,6 +7,7 @@ import { authGeneration, user } from '$lib/stores/auth';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import Page from './+page.svelte';
+import source from './+page.svelte?raw';
 
 const member = { userId: 1, accountType: 'member', email: 'member@example.test' } as const;
 const panel = () => screen.getByRole('region', { name: 'ApplicationImpersonation scopes' });
@@ -100,6 +101,27 @@ describe('/settings/impersonation-policy', () => {
 		expect(container.querySelector('button, input, select, textarea, form, ul')).toBeNull();
 		expect(container).not.toHaveTextContent('No impersonation scopes are configured.');
 		expect(globalThis.fetch).not.toHaveBeenCalled();
+	});
+
+	it('keeps the settings link focus visible in forced colors and expands its touch target', () => {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(source.split('<style>')[1].split('</style>')[0]);
+		function style(selector: string, condition?: string) {
+			const rules = condition
+				? Array.from(sheet.cssRules).find((rule): rule is CSSMediaRule =>
+					rule instanceof CSSMediaRule && rule.conditionText === condition)?.cssRules
+				: sheet.cssRules;
+			return Array.from(rules ?? []).find((rule): rule is CSSStyleRule =>
+				rule instanceof CSSStyleRule && rule.selectorText === selector)?.style;
+		}
+		expect(style('a')?.display).toBe('inline-flex');
+		expect(style('a:focus-visible')).toMatchObject({
+			outline: 'var(--space-0-5) solid var(--accent)', outlineOffset: 'var(--space-0-5)'
+		});
+		expect(style('a', '(pointer: coarse), (max-width: 767px)')).toMatchObject({
+			minWidth: 'var(--touch-target-min)', minHeight: 'var(--touch-target-min)'
+		});
+		expect(style('a:focus-visible', '(forced-colors: active)')?.outlineColor).toBe('highlight');
 	});
 
 	it('retires the login listener on each owner change and on unmount', async () => {

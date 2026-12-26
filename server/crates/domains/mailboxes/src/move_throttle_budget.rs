@@ -111,9 +111,6 @@ impl Bandwidth {
         now_ms: u64,
         bytes: u64,
     ) -> Result<Bucket, ThrottleError> {
-        if bytes == 0 || bytes > self.burst_bytes {
-            return Err(ThrottleError::InvalidCharge);
-        }
         let scale = |n: u64| {
             u128::from(n)
                 .checked_mul(1000)
@@ -264,7 +261,8 @@ impl<'m> MoveThrottleBudget<'m> {
     }
 
     /// Reserve before copying. Only one chunk may be outstanding per move.
-    /// A denial advances the clock watermark but spends no resource's tokens.
+    /// Rate limiting advances the clock without spending tokens. Invalid
+    /// reservations leave the clock unchanged.
     pub fn reserve_bytes(
         &mut self,
         current: Checkpoint,
@@ -278,12 +276,20 @@ impl<'m> MoveThrottleBudget<'m> {
         if now_ms < self.last_ms {
             return Err(ThrottleError::ClockRegression);
         }
-        self.last_ms = now_ms;
         current
             .copied_bytes
             .checked_add(bytes)
             .ok_or(ThrottleError::Overflow)?;
         let mut next = current.next(State::Running)?;
+        let burst_bytes = self
+            .policy
+            .tenant_bandwidth
+            .burst_bytes
+            .min(self.policy.database_bandwidth.burst_bytes);
+        if bytes == 0 || bytes > burst_bytes {
+            return Err(ThrottleError::InvalidCharge);
+        }
+        self.last_ms = now_ms;
         next.reserved_bytes = bytes;
         let tenant = Resource::Tenant(current.tenant_id);
         let source = Resource::Database(current.route.source.store_id);
@@ -590,6 +596,31 @@ mod tests {
     }
 
     #[test]
+    fn invalid_charges_cannot_advance_the_shared_clock() -> Result<(), ThrottleError> {
+        let a = mailbox(1, 10);
+        let smaller = Bandwidth {
+            burst_bytes: 5,
+            ..RATE
+        };
+        for (tenant_bandwidth, database_bandwidth) in [(RATE, smaller), (smaller, RATE)] {
+            let mut budget = MoveThrottleBudget::new(Policy {
+                tenant_bandwidth,
+                database_bandwidth,
+                ..POLICY
+            })?;
+            let cp = start(&mut budget, 1, &a, 20)?;
+            for bytes in [0, 6] {
+                assert_eq!(
+                    budget.reserve_bytes(cp, bytes, u64::MAX),
+                    Err(InvalidCharge)
+                );
+            }
+            assert_eq!(budget.reserve_bytes(cp, 5, 1)?.reserved_bytes, 5);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fractional_credit_clock_watermark_and_idle_burst_cap() -> Result<(), ThrottleError> {
         let a = mailbox(1, 10);
         let mut budget = MoveThrottleBudget::new(POLICY)?;
@@ -711,6 +742,7 @@ mod tests {
         let chunk = budget.reserve_bytes(first, u64::MAX, 0)?;
         let cp = budget.record_progress(chunk, 1, 0)?;
         assert_eq!(budget.reserve_bytes(cp, 1, 1000), Err(Overflow));
+        assert_eq!(budget.last_ms, 0);
         assert_eq!(budget.checkpoint(1), Some(cp));
         Ok(())
     }
