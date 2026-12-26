@@ -2973,6 +2973,23 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP stale order line guard (T10.a, AC1)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpStaleOrderLineGuard.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [synthetic cases](src/lib/erp/erpStaleOrderLineGuard.test.ts) compare the preview
+and current order against an independent complete line manifest. Line order may
+change. Each key must occur once with the same revision, stock dimensions,
+eligibility, quantity and price. Amounts use whole units and integer minor
+currency units without taxes or discounts.
+
+The model requires a current inventory-manager grant for the same company and
+principal. Expiry is exclusive on the fixed UTC date. T07 writer controls and
+T08 lease, commit and isolated acceptance receipts are same-attempt fixture
+inputs. Both matched and blocked results create zero reservations and jobs.
+No stock allocation, live server, UI, database, Odoo or migration runs here.
+Host verification remains on hold. Synthetic results cannot close T10.AC1.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
