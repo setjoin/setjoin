@@ -10,7 +10,9 @@
 #![forbid(unsafe_code)]
 mod cmd;
 pub mod console;
+pub mod device_trust_floor_guard;
 pub mod exchange;
+pub mod ip_geo_fence_guard;
 pub mod locations;
 pub mod policies;
 pub mod policy;

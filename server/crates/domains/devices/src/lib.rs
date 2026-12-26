@@ -28,6 +28,7 @@ pub mod eas_sync_folder_cap;
 pub mod eas_sync_window_guard;
 pub mod eas_task_sync_cap;
 pub mod eas_wbxml_depth_guard;
+pub mod eas_wipe_command_guard;
 pub mod eas_wipe_proof_guard;
 pub mod exchange_mobile_policy;
 pub mod input;

@@ -1,7 +1,9 @@
 //! Certificate generation and shared Go certificate/PEM profile. Parsing grants no trust.
 #![forbid(unsafe_code)]
+pub mod acme_challenge_token_guard;
 pub mod certificate;
 pub mod hybrid_trust;
+pub mod ocsp_staple_freshness_guard;
 pub mod self_signed;
 pub mod trust;
 use base64::Engine as _;

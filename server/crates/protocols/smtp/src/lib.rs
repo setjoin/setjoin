@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 pub mod arc_sealing_policy;
+pub mod auth_brute_lockout_guard;
 pub mod auth_mechanism_policy_guard;
 pub mod auth_rate_guard;
 pub mod bdat_chunk_limit_guard;
@@ -35,6 +36,7 @@ pub mod queue_fairness_plan;
 pub mod rcpt_limit_window_guard;
 pub mod receive_connector;
 pub mod received_header_privacy;
+pub mod recipient_rcpt_rate_guard;
 mod reducer_reply;
 pub mod relay_hop_guard;
 pub mod requiretls_policy;

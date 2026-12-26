@@ -5,6 +5,7 @@ pub mod error;
 pub mod flags;
 pub mod log;
 pub mod receiver;
+pub mod saml_assertion_window_guard;
 pub mod sender;
 pub mod service;
 pub mod spam;

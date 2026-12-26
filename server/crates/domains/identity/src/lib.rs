@@ -40,12 +40,14 @@ pub mod password;
 
 pub mod push;
 pub mod totp;
+pub mod totp_replay_window_guard;
 
 pub mod push_delivery;
 
 pub mod recovery;
 
 pub mod webauthn;
+pub mod webauthn_sign_count_guard;
 
 pub mod oidc;
 pub mod possession;

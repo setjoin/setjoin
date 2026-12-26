@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 pub mod access_reviews;
 pub mod address_book_policy;
+pub mod break_glass_account_guard;
 pub mod idv2;
 pub mod idv2_ops;
 pub mod idv2_source;
@@ -15,6 +16,7 @@ pub mod idv2_upgrade;
 pub mod idv2_writes;
 pub mod lifecycle;
 pub mod org_policies;
+pub mod privilege_escalation_guard;
 pub mod roles;
 pub mod scope_sets;
 pub mod sod;

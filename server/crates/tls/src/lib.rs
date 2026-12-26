@@ -4,8 +4,10 @@
 //! termination with optional mTLS [`PeerCertificate`] extraction ([`Frontend`]),
 //! and rustls-native session resumption (built-in aws-lc-rs `Ticketer`).
 mod certificates;
+pub mod cipher_suite_floor_guard;
 mod policy;
 mod reloading_pem;
+pub mod sni_hostname_policy_guard;
 
 pub use policy::{
     aes_gcm_hardware, classical_client_provider, client_provider, client_provider_with_pqc,
