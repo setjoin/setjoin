@@ -932,18 +932,16 @@ pub async fn calendar_freebusy(
             .and_then(|r| r.try_get::<_, String>(0).ok())
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| json!([]));
-        let intervals = parse_intervals(
-            fb_json
-                .as_array()
-                .and_then(|a| a.first())
-                .and_then(|e| e.get("intervals")),
-        );
-        entries.push(AgentCalendarFreeBusyEntry {
-            target_type: "user".to_owned(),
-            target_id: mb_id.to_string(),
-            email: Some(admission.email().to_owned()),
-            intervals,
-        });
+        if let Some(intervals) = known_intervals(&fb_json[0]) {
+            entries.push(AgentCalendarFreeBusyEntry {
+                target_type: "user".to_owned(),
+                target_id: mb_id.to_string(),
+                email: Some(admission.email().to_owned()),
+                intervals,
+            });
+        } else {
+            truncated = true;
+        }
     } else {
         // Resolve emails (capped at remaining_slots <= 25).
         let take_emails = raw_emails.len().min(remaining_slots);
@@ -991,21 +989,24 @@ pub async fn calendar_freebusy(
                 .unwrap_or_else(|| json!([]));
             if let Some(arr) = fb_json.as_array() {
                 for item in arr {
-                    let uid_str = item.get("userId").and_then(Value::as_str).unwrap_or("");
-                    intervals_by_mb
-                        .insert(uid_str.to_owned(), parse_intervals(item.get("intervals")));
+                    if let (Some(uid), Some(intervals)) =
+                        (item["userId"].as_str(), known_intervals(item))
+                    {
+                        intervals_by_mb.insert(uid.to_owned(), intervals);
+                    }
                 }
             }
         }
 
         for (email, target_mb) in resolved_mbs {
-            let (target_id, intervals) = match target_mb {
-                Some(tmb) => {
-                    let k = tmb.to_string();
-                    let iv = intervals_by_mb.get(&k).cloned().unwrap_or_default();
-                    (k, iv)
-                }
-                None => (email.clone(), Vec::new()),
+            // The Agent contract has no nullable interval list. Withhold
+            // unknown entries uniformly, including unresolved addresses.
+            let Some((target_id, intervals)) = target_mb.and_then(|id| {
+                let key = id.to_string();
+                intervals_by_mb.get(&key).cloned().map(|items| (key, items))
+            }) else {
+                truncated = true;
+                continue;
             };
             entries.push(AgentCalendarFreeBusyEntry {
                 target_type: "user".to_owned(),
@@ -1042,6 +1043,10 @@ pub async fn calendar_freebusy(
                     .unwrap_or_else(|| json!([]));
                 if let Some(arr) = fb_json.as_array() {
                     for item in arr {
+                        let Some(intervals) = known_intervals(item) else {
+                            truncated = true;
+                            continue;
+                        };
                         let entity_id = item
                             .get("entity_id")
                             .and_then(Value::as_str)
@@ -1061,7 +1066,7 @@ pub async fn calendar_freebusy(
                             target_type: entity_type,
                             target_id: entity_id,
                             email,
-                            intervals: parse_intervals(item.get("intervals")),
+                            intervals,
                         });
                     }
                 }
@@ -1104,13 +1109,13 @@ pub async fn calendar_freebusy(
     Ok(resp)
 }
 
-fn parse_intervals(raw: Option<&Value>) -> Vec<AgentCalendarBusyInterval> {
-    let Some(arr) = raw.and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn known_intervals(item: &Value) -> Option<Vec<AgentCalendarBusyInterval>> {
+    let arr = item["intervals"].as_array()?;
+    if item["state"] != "known" || arr.len() > 256 {
+        return None;
+    }
     arr.iter()
-        .take(256)
-        .filter_map(|iv| {
+        .map(|iv| {
             let start = iv.get("start").and_then(Value::as_str)?.to_owned();
             let end = iv.get("end").and_then(Value::as_str)?.to_owned();
             let status = iv
@@ -1702,6 +1707,13 @@ pub async fn calendar_propose_mutate(
 mod tests {
     use super::*;
     use setjoin_edge_contract::generated::AgentCalendarAttendeeInput;
+
+    #[test]
+    fn only_known_availability_can_have_an_empty_interval_list() {
+        assert!(known_intervals(&json!({"state":"unknown","intervals":null})).is_none());
+        assert!(known_intervals(&json!({"state":"unknown","intervals":[]})).is_none());
+        assert!(known_intervals(&json!({"state":"known","intervals":[]})).unwrap().is_empty());
+    }
 
     #[test]
     fn rejects_attendees_shared_calendar_and_delete_before_db() {

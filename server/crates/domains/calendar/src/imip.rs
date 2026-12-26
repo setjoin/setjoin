@@ -6,7 +6,6 @@ use crate::ical_wire::{
     clean_rrule, param_value, strip_header_ctrl, valid_tzid_syntax as valid_tzid, MailAttendee,
 };
 use jiff::{civil::DateTime as CivilDateTime, Timestamp};
-use setjoin_calendar_format as ics;
 use std::fmt::Write as _;
 
 /// One serialized iMIP message.
@@ -217,6 +216,8 @@ struct InvitePayload {
     #[serde(deserialize_with = "null_default")]
     status: String,
     #[serde(deserialize_with = "null_default")]
+    sent_by: String,
+    #[serde(deserialize_with = "null_default")]
     organizer_email: String,
     #[serde(deserialize_with = "null_default")]
     organizer_name: String,
@@ -294,9 +295,15 @@ fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
         "REQUEST"
     };
 
+    let shared = !p.sent_by.is_empty() && !p.sent_by.eq_ignore_ascii_case(&p.organizer_email);
+    let from = if shared {
+        &p.sent_by
+    } else {
+        &p.organizer_email
+    };
     let mut recipients = Vec::new();
     for att in &p.attendees {
-        if !att.email.is_empty() && att.email != p.organizer_email {
+        if !att.email.is_empty() && !att.email.eq_ignore_ascii_case(&p.organizer_email) {
             recipients.push(att.email.clone());
         }
     }
@@ -321,13 +328,13 @@ fn build_invite_mime(payload: &str) -> Result<Option<Imip>, &'static str> {
         organizer_email: &p.organizer_email,
         organizer_name: &p.organizer_name,
         attendees: &p.attendees,
-        from_email: &p.organizer_email,
-        from_name: &p.organizer_name,
+        from_email: from,
+        from_name: if shared { from } else { &p.organizer_name },
     });
 
     Ok(Some(Imip {
         message_id: p.uid,
-        from: p.organizer_email,
+        from: from.to_owned(),
         recipients,
         mime,
     }))
@@ -403,7 +410,7 @@ struct RenderParams<'a> {
     from_name: &'a str,
 }
 
-fn render_imip_mime(p: RenderParams<'_>) -> String {
+fn render_imip_mime(mut p: RenderParams<'_>) -> String {
     let now = Timestamp::now();
     let nanos = i64::try_from(now.as_nanosecond()).unwrap_or(0);
     let mut boundary = String::from("mailserver-imip-");
@@ -419,10 +426,20 @@ fn render_imip_mime(p: RenderParams<'_>) -> String {
         _ => "Notification",
     };
 
-    let known_tz = !p.timezone.is_empty()
+    let zone = if !p.all_day
+        && !p.timezone.is_empty()
         && p.timezone != "UTC"
         && valid_tzid(p.timezone)
-        && matches!(ics::load_location(p.timezone), ics::Zone::Tz(_));
+    {
+        jiff::tz::TimeZone::get(p.timezone).ok()
+    } else {
+        None
+    };
+    let known_tz = zone.is_some();
+    if let Some(zone) = zone {
+        p.start.0 = p.start.1.to_zoned(zone.clone()).datetime();
+        p.end.0 = p.end.1.to_zoned(zone).datetime();
+    }
 
     let mut text = String::new();
     let _ = writeln!(&mut text, "{label}: {safe_title}");
@@ -460,7 +477,7 @@ fn render_imip_mime(p: RenderParams<'_>) -> String {
     let ical = build_itip_calendar(&p, known_tz, now);
 
     let mut to_addrs = Vec::new();
-    if !p.organizer_email.is_empty() && p.organizer_email != p.from_email {
+    if p.method == "COUNTER" && p.organizer_email != p.from_email {
         let mut entry = strip_header_ctrl(p.organizer_name);
         entry.push_str(" <");
         entry.push_str(&strip_header_ctrl(p.organizer_email));
@@ -577,6 +594,11 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> 
         email: p.organizer_email.to_owned(),
         name: p.organizer_name.to_owned(),
         role: "organizer".to_owned(),
+        delegated_from: if p.method != "COUNTER" && p.from_email != p.organizer_email {
+            p.from_email.to_owned()
+        } else {
+            String::new()
+        },
         ..Default::default()
     };
     if let Some(line) = build_attendee_line("ORGANIZER", &org) {
@@ -1023,6 +1045,25 @@ mod tests {
         }"#;
         let built = build_counter_mime(counter).unwrap();
         assert_eq!(built.recipients, vec!["org@setjoin.test"]);
+    }
+
+    #[test]
+    fn shared_invite_keeps_the_organizer_and_converts_both_instants() {
+        let mut event = serde_json::json!({
+            "uid":"occurrence","title":"Sync","timezone":"America/New_York",
+            "organizerEmail":"owner@example.test","sentBy":"writer@example.test",
+            "attendees":[{"email":"guest@example.test"}],"sequence":3
+        });
+        for (day, hour, end) in [("02", "14", "15"), ("09", "13", "14")] {
+            event["start"] = format!("2026-03-{day}T{hour}:00:00Z").into();
+            event["end"] = format!("2026-03-{day}T{end}:00:00Z").into();
+            let mail = Imip::invite(&event.to_string()).unwrap();
+            assert_eq!(mail.from, "writer@example.test");
+            assert!(mail.mime.contains("ORGANIZER;SENT-BY=\"mailto:writer@example.test\":mailto:owner@example.test"));
+            assert!(mail.mime.contains(&format!("DTSTART;TZID=America/New_York:202603{day}T090000")));
+            assert!(mail.mime.contains(&format!("DTEND;TZID=America/New_York:202603{day}T100000")));
+            assert!(mail.mime.contains("at 9:00 AM (America/New_York)"));
+        }
     }
 
     #[test]

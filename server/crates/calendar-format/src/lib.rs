@@ -256,7 +256,14 @@ fn component_line(ev: &mut Event, line: &str) {
             ev.attendees.push(serde_json::json!({"email":email,"name":cn,"role":role,"participationStatus":status,"expectReply":rsvp}));
         }
     } else if is("ORGANIZER") {
-        if let Some((name, value)) = line.split_once(':') {
+        // A quoted SENT-BY or CN may contain a colon before the value.
+        let mut quoted = false;
+        if let Some((name, value)) = line.split_once(|ch| {
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            !quoted && ch == ':'
+        }) {
             ev.migration.insert(
                 "organizer_email".into(),
                 serde_json::json!(value.strip_prefix("mailto:").unwrap_or(value)),
@@ -761,7 +768,30 @@ pub fn validate_rrule(raw: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_rrule;
+    use super::{load_location, parse_in, parse_itip, rfc3339, validate_rrule};
+
+    #[test]
+    fn new_york_gap_and_fold_follow_the_wall_offset_rule() {
+        let zone = load_location("America/New_York");
+        // The gap normalizes backwards. The fold selects the first occurrence.
+        for (wall, utc) in [
+            ("20260308T023000", "2026-03-08T06:30:00Z"),
+            ("20261101T013000", "2026-11-01T05:30:00Z"),
+        ] {
+            assert_eq!(rfc3339(parse_in(wall, &zone).unwrap()), utc);
+        }
+    }
+
+    #[test]
+    fn quoted_sent_by_does_not_replace_the_organizer() {
+        let (_, event) = parse_itip(
+            "METHOD:REQUEST\nBEGIN:VEVENT\nUID:one\nSEQUENCE:3\n\
+             ORGANIZER;SENT-BY=\"mailto:writer@example.test\":mailto:owner@example.test\nEND:VEVENT",
+        )
+        .unwrap();
+        assert_eq!(event.migration["organizer_email"], "owner@example.test");
+        assert_eq!(event.sequence, 3);
+    }
 
     #[test]
     fn validate_rrule_accepts_empty_and_supported_rules() {

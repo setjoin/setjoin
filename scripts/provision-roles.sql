@@ -295,6 +295,8 @@ BEGIN
         ('public.rust_smtp_imip_request_gate(jsonb,text)'),
         ('public.rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz)'),
         ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz)'),
+        ('public.rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer)'),
+        ('public.calendar_availability_visible(bigint,bigint,bigint,boolean)'),
         -- #473: bounded retention sweep for rust_operation_receipts (worker-only).
         ('public.prune_rust_operation_receipts(integer)'),
         -- #999 (V012): Notes account purge and receipt retention sweeps stay worker-only.

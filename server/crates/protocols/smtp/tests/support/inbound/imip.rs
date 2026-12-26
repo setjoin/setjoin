@@ -171,7 +171,7 @@ pub(super) fn apply(
                 )
             };
             row.as_object_mut().unwrap().extend(json!({
-                "uid":uid,"title":title,"all_day":false,"timezone":"","rrule":null,"organizer_email":organizer,"event_state":next,
+                "uid":uid,"title":title,"all_day":false,"timezone":"UTC","rrule":null,"organizer_email":organizer,"event_state":next,
                 "status":"tentative","start_at":start,"end_at":end,"is_meeting":true,
                 "sequence":0,"recurrence_override":null,"exdate":null,"description":null,"location":null
             }).as_object().unwrap().clone());

@@ -50,3 +50,10 @@ broken Drive chunk returns 500 and an oversized chunk returns 413.
 The [static file responder](src/catchall/static_file.rs) selects the
 representation and evaluates its validators before using the
 [shared range parser](../http-wire/DOX.md#responses).
+
+## JMAP calendar delivery
+
+[The adapter](src/jmap/imip.rs) preserves the verified sender check before
+upload. It passes revision identifiers to the [queue reducer](../../../sql/reducers/calendar_enqueue_imip.sql)
+under a fresh user transaction. A downgraded shared writer cannot enqueue.
+Agent Access keeps its existing queue path. Booking mail is separate.

@@ -42,6 +42,7 @@ DECLARE
  v_user bigint;
  v_mailbox bigint;
  v_master bigint;
+ v_incoming_seq integer := coalesce((p_event->>'sequence')::integer, 0);
  v_cal_id bigint;
  v_event_id bigint;
  v_old_state bigint;
@@ -62,12 +63,22 @@ BEGIN
  IF v_mailbox IS NULL THEN RETURN NULL; END IF;
  PERFORM 1 FROM mailboxes WHERE id=v_mailbox FOR KEY SHARE;
  IF p_recurrence IS NOT NULL THEN
-  SELECT ce.id INTO v_master FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id
-   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox AND ce.recurrence_override IS NULL LIMIT 1;
-  IF v_master IS NOT NULL THEN
-   RETURN jmap_calendar_event_set_occurrence(v_mailbox,v_master,p_recurrence,'this',
-     (p_event-'uid'-'timeZone'-'recurrenceRule'-'organizerEmail'-'organizerName'-'attendees'-'exdates')||jsonb_build_object('description',coalesce(p_event->>'description',''),'location',coalesce(p_event->>'location','')));
-  END IF;
+  SELECT ce.id, c.id INTO v_master, v_cal_id FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id
+   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox AND ce.recurrence_override IS NULL
+     AND lower(ce.organizer_email)=lower(p_event->>'organizerEmail') AND ce.status <> 'cancelled'
+   ORDER BY c.is_default DESC, ce.id LIMIT 1 FOR NO KEY UPDATE OF c;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  PERFORM 1 FROM calendar_events
+   WHERE id=v_master AND calendar_id=v_cal_id AND uid=p_event->>'uid' AND recurrence_override IS NULL
+     AND lower(organizer_email)=lower(p_event->>'organizerEmail') AND status <> 'cancelled'
+   FOR UPDATE;
+  IF NOT FOUND THEN RETURN NULL; END IF;
+  RETURN jmap_calendar_event_set_occurrence(v_mailbox,v_master,p_recurrence,'this',
+    (p_event-'uid'-'timeZone'-'recurrenceRule'-'organizerEmail'-'organizerName'-'attendees'-'exdates')
+    || CASE WHEN nullif(p_event->>'timeZone', '') IS NULL THEN '{}'::jsonb
+            ELSE jsonb_build_object('timeZone', p_event->>'timeZone') END
+    || jsonb_build_object('description',coalesce(p_event->>'description',''),'location',coalesce(p_event->>'location','')),
+    p_explicit_sequence => v_incoming_seq, p_suppress_invite => true);
  END IF;
  IF EXISTS(SELECT 1 FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id
   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox) THEN RETURN NULL; END IF;
@@ -111,7 +122,7 @@ BEGIN
  INSERT INTO calendar_events (
   calendar_id, uid, title, description, location,
   start_at, end_at, all_day, timezone, status, transp, classification,
-  rrule, exdate, is_meeting, organizer_email, organizer_name, etag, jmap_state
+  rrule, exdate, is_meeting, organizer_email, organizer_name, sequence, etag, jmap_state
  ) VALUES (
   v_cal_id,
   coalesce(p_event->>'uid', gen_random_uuid()::TEXT),
@@ -121,7 +132,8 @@ BEGIN
   coalesce((p_event->>'start')::TIMESTAMPTZ, now()),
   coalesce((p_event->>'end')::TIMESTAMPTZ, now() + interval '1 hour'),
   coalesce((p_event->>'isAllDay')::BOOL, FALSE),
-  coalesce(p_event->>'timeZone', 'UTC'),
+  -- A UTC wire value has no TZID. Persist a valid zone for new imports.
+  coalesce(nullif(p_event->>'timeZone', ''), 'UTC'),
   coalesce(p_event->>'status', 'tentative'),
   'OPAQUE',
   'PUBLIC',
@@ -130,6 +142,7 @@ BEGIN
   v_is_meeting,
   v_org_email,
   v_org_name,
+  v_incoming_seq,
   generate_etag(),
   (SELECT coalesce(MAX(ce2.jmap_state), 0) + 1
      FROM calendar_events ce2
@@ -177,14 +190,17 @@ BEGIN
   'notCreated', '{}'::jsonb
  );
 END $$;
-ALTER FUNCTION rust_smtp_imip_request_gate(jsonb,text) OWNER TO setjoin_worker;
 ALTER FUNCTION rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) OWNER TO setjoin_worker;
-REVOKE ALL ON FUNCTION rust_smtp_imip_request_gate(jsonb,text),rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) FROM PUBLIC,setjoin_app;
-GRANT EXECUTE ON FUNCTION rust_smtp_imip_request_gate(jsonb,text),rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) TO setjoin_worker;
+REVOKE ALL ON FUNCTION rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) FROM PUBLIC,setjoin_app;
+GRANT EXECUTE ON FUNCTION rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) TO setjoin_worker;
+
+ALTER FUNCTION rust_smtp_imip_request_gate(jsonb,text) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION rust_smtp_imip_request_gate(jsonb,text) FROM PUBLIC,setjoin_app;
+GRANT EXECUTE ON FUNCTION rust_smtp_imip_request_gate(jsonb,text) TO setjoin_worker;
 
 -- Role was bound to p_organizer by transport crypto. Re-prove the target under
 -- that same organizer and recipient mailbox, locking it through the mutation.
-CREATE OR REPLACE FUNCTION rust_smtp_imip_cancel_occurrence(p_uid text,p_mailbox_id bigint,p_organizer text,p_recurrence timestamptz)
+CREATE OR REPLACE FUNCTION rust_smtp_imip_cancel_occurrence(p_uid text,p_mailbox_id bigint,p_organizer text,p_recurrence timestamptz,p_sequence integer)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
 DECLARE v_master bigint; v_cal_id bigint;
 BEGIN
@@ -201,8 +217,18 @@ BEGIN
     AND recurrence_override IS NULL AND lower(organizer_email)=lower(p_organizer)
   FOR UPDATE;
  IF NOT FOUND THEN RETURN NULL; END IF;
- RETURN jmap_calendar_event_set_occurrence(p_mailbox_id,v_master,p_recurrence,'this','{"excluded":true}'::jsonb);
+ RETURN jmap_calendar_event_set_occurrence(p_mailbox_id,v_master,p_recurrence,'this','{"excluded":true}'::jsonb,
+   p_explicit_sequence => coalesce(p_sequence, 0), p_suppress_invite => true);
 END $$;
+ALTER FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer) OWNER TO setjoin_worker;
+REVOKE ALL ON FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer) FROM PUBLIC,setjoin_app;
+GRANT EXECUTE ON FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer) TO setjoin_worker;
+
+-- Older transports omitted SEQUENCE (RFC default zero).
+CREATE OR REPLACE FUNCTION rust_smtp_imip_cancel_occurrence(p_uid text,p_mailbox_id bigint,p_organizer text,p_recurrence timestamptz)
+RETURNS jsonb LANGUAGE sql VOLATILE AS $$
+ SELECT public.rust_smtp_imip_cancel_occurrence(p_uid,p_mailbox_id,p_organizer,p_recurrence,0);
+$$;
 ALTER FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz) OWNER TO setjoin_worker;
 REVOKE ALL ON FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz) FROM PUBLIC,setjoin_app;
 GRANT EXECUTE ON FUNCTION rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz) TO setjoin_worker;

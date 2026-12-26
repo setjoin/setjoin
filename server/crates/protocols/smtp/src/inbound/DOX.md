@@ -126,9 +126,12 @@ attendee who owns the envelope recipient's resolved mailbox. Charge the
 per-user budget before checking the primary mailbox, deduplication and
 import. Worker-only `rust_smtp_imip_*` reducers own these decisions.
 `rust_smtp_imip_request_apply` rechecks the primary mailbox and user and
-persists organizer, attendees, meeting status and exclusions. Occurrence
-CANCEL locks the organizer-bound copy. REPLY and series CANCEL call the
-calendar reducers.
+persists organizer, attendees, meeting status and exclusions. A UTC wire time
+without a TZID is stored with the UTC zone. Occurrence
+REQUEST and CANCEL lock the organizer-bound recipient copy and pass the wire
+sequence without sending another invite. REPLY uses the resolved envelope
+mailbox, attendee, sequence and original instant. A stale or cancelled
+occurrence does not change participation. Series CANCEL retains its domain gate.
 
 The 46 calendar scripts and additional boundary cases cover role checks,
 recurrence, the active and expired rate buckets, S/MIME and DKIM. Observe

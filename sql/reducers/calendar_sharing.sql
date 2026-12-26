@@ -159,16 +159,29 @@ BEGIN
   END IF;
 
   FOR v_row IN
-    SELECT ce.*, COALESCE(a.permission, v_default_level) AS grant_level
-    FROM calendar_events ce
-    JOIN calendars c ON c.id = ce.calendar_id
-    LEFT JOIN calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
-    WHERE c.mailbox_id = v_owner_mbox
-      AND (a.user_id IS NOT NULL OR c.id = v_default_cal)
-      AND ce.status <> 'cancelled'
-      AND (p_after  IS NULL OR ce.end_at   > p_after)
-      AND (p_before IS NULL OR ce.start_at < p_before)
-    ORDER BY ce.start_at
+    WITH visible AS MATERIALIZED (
+      SELECT c.id, coalesce(a.permission, v_default_level) AS grant_level
+        FROM calendars c
+        LEFT JOIN calendar_acls a ON a.calendar_id = c.id AND a.user_id = p_viewer_id
+       WHERE c.mailbox_id = v_owner_mbox
+         AND (a.permission IN ('freebusy','read','write','admin') OR c.id = v_default_cal)
+    )
+    SELECT ce.*, occurrence.starts_at, occurrence.ends_at, c.grant_level
+      FROM visible c
+      CROSS JOIN LATERAL (
+        -- Unbounded reads retain the stored master/override representation.
+        SELECT e.id, e.start_at, e.end_at FROM calendar_events e
+         WHERE e.calendar_id = c.id AND (p_after IS NULL OR p_before IS NULL)
+           AND (p_after IS NULL OR e.end_at > p_after)
+           AND (p_before IS NULL OR e.start_at < p_before)
+        UNION ALL
+        SELECT o.event_id, o.occ_start, o.occ_end
+          FROM calendar_event_occurrences(c.id, p_after, p_before) o
+         WHERE p_after IS NOT NULL AND p_before IS NOT NULL
+      ) AS occurrence(event_id, starts_at, ends_at)
+      JOIN calendar_events ce ON ce.calendar_id = c.id AND ce.id = occurrence.event_id
+     WHERE ce.status <> 'cancelled'
+    ORDER BY occurrence.starts_at, ce.id
   LOOP
     -- SECURITY (redaction contract): a non-owner shared-calendar viewer sees
     -- only a 'Busy' block for (a) a freebusy grant OR (b) a PRIVATE/CONFIDENTIAL
@@ -180,9 +193,9 @@ BEGIN
     v_result := v_result || jsonb_build_object(
       'id', v_row.id::TEXT,
       'calendarId', v_row.calendar_id::TEXT,
-      'isReadOnly', TRUE,
-      'start', v_row.start_at,
-      'end', v_row.end_at,
+      'isReadOnly', v_fb_only OR v_row.grant_level NOT IN ('write','admin'),
+      'start', v_row.starts_at,
+      'end', v_row.ends_at,
       'isAllDay', v_row.all_day,
       'timeZone', v_row.timezone,
       'status', v_row.status,
@@ -358,7 +371,8 @@ BEGIN
       INSERT INTO calendar_acls (calendar_id, user_id, permission)
       VALUES (p_calendar_id, v_target_uid, v_level)
       ON CONFLICT (calendar_id, user_id) DO UPDATE SET permission = EXCLUDED.permission;
-      IF v_level = 'freebusy' AND v_prev_level IS NOT NULL AND v_prev_level <> 'freebusy'
+      IF ((v_level = 'freebusy' AND v_prev_level <> 'freebusy')
+          OR (v_level = 'read' AND v_prev_level IN ('write','admin')))
          AND (v_owner_uid IS NULL OR v_target_uid <> v_owner_uid) THEN
         PERFORM public.emit_scope_revoked(
           v_target_uid, 'mailbox', v_owner_mbox, 'calendar_share_revoked', NULL
@@ -389,7 +403,7 @@ BEGIN
   UPDATE calendars
   SET is_shared = EXISTS (SELECT 1 FROM calendar_acls WHERE calendar_id = p_calendar_id),
       updated_at = now()
-  WHERE id = p_calendar_id;
+  WHERE id = p_calendar_id AND mailbox_id = v_owner_mbox;
 
   -- Bump calendars.jmap_state (scoped to the owner mailbox) + push
   -- {event:'calendar_shared', calendar_id} on calendar:{owner_mailbox_id}.

@@ -6,6 +6,12 @@ duplicate METHOD, requires exact VEVENT markers and takes the first event.
 components. Invalid text returns no events and one error. For valid text it
 retains independent parse results and counts errors by component.
 
+TZID parsing searches the directory named by `ZONEINFO` first, then the system
+zoneinfo roots. Supply a TZif directory on hosts without system data. Missing
+zones fall back to UTC in the wire parser. The New York gap test expects
+02:30 to normalize to 01:30 and the fold test selects the first 01:30.
+A quoted SENT-BY address leaves the organizer address intact.
+
 The crate has no database, authentication or calendar authority. Run
 `cargo test --locked -p setjoin-calendar-format` for byte and component cases.
 SMTP `enabled_imip_*`, the subscription worker and the live `caldav` tests

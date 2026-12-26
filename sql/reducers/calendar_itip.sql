@@ -59,7 +59,7 @@ BEGIN
   END IF;
 
   UPDATE event_attendees SET status = p_status
-  WHERE event_id = p_event_id AND email = p_attendee_email;
+  WHERE event_id = p_event_id AND lower(email) = lower(p_attendee_email);
 
   IF NOT FOUND THEN
     RETURN jsonb_build_object('type', 'notFound',
@@ -67,11 +67,10 @@ BEGIN
   END IF;
 
   UPDATE calendar_events SET
-    sequence = sequence + 1,
     jmap_state = jmap_state + 1,
     updated_at = now(),
     etag = generate_etag()
-  WHERE id = p_event_id;
+  WHERE id = p_event_id AND calendar_id = v_calendar_id;
 
   PERFORM app_notify(
     'calendar:' || p_mailbox_id,
@@ -96,6 +95,9 @@ BEGIN
   );
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION jmap_calendar_event_rsvp(bigint,bigint,text,text,bigint) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION jmap_calendar_event_rsvp(bigint,bigint,text,text,bigint) TO setjoin_app, setjoin_worker;
 
 -- calendar_send_invite: generate iMIP email payload for event attendees.
 -- Returns JSONB with the email details for the gateway to send.
@@ -175,15 +177,19 @@ $$ LANGUAGE plpgsql;
 
 -- calendar_process_itip_reply: process an incoming iTIP REPLY.
 -- Called by the gateway when an iMIP email with METHOD:REPLY is received.
+DROP FUNCTION IF EXISTS calendar_process_itip_reply(text,text,text,text,integer,bigint);
 CREATE OR REPLACE FUNCTION calendar_process_itip_reply(
   p_uid             TEXT,
   p_attendee_email  TEXT,
   p_attendee_name   TEXT,
   p_status          TEXT,
   p_sequence        INT DEFAULT 0,
-  p_mailbox_id      BIGINT DEFAULT NULL
+  p_mailbox_id      BIGINT DEFAULT NULL,
+  p_recurrence_id   TIMESTAMPTZ DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
+  v_sequence    integer;
+  v_exdate      timestamptz[];
   v_event_id    BIGINT;
   v_calendar_id BIGINT;
   v_account_id  BIGINT;
@@ -205,7 +211,10 @@ BEGIN
   FROM calendars c
   JOIN calendar_events ce ON ce.calendar_id = c.id
   WHERE ce.uid = p_uid
-    AND ce.is_meeting = TRUE
+    AND ce.recurrence_override IS NULL
+    AND (ce.is_meeting OR EXISTS (
+      SELECT 1 FROM event_attendees ea WHERE ea.event_id = ce.id
+        AND lower(ea.email) = lower(p_attendee_email)))
     AND (p_mailbox_id IS NULL OR c.mailbox_id = p_mailbox_id)
   ORDER BY
     CASE
@@ -226,8 +235,9 @@ BEGIN
   PERFORM 1 FROM calendars WHERE id = v_calendar_id AND mailbox_id = v_account_id FOR SHARE;
 
   IF FOUND THEN
-    PERFORM 1 FROM calendar_events
-    WHERE id = v_event_id AND calendar_id = v_calendar_id AND uid = p_uid AND is_meeting
+    SELECT sequence, exdate INTO v_sequence, v_exdate FROM calendar_events
+    WHERE id = v_event_id AND calendar_id = v_calendar_id AND uid = p_uid
+      AND recurrence_override IS NULL
     FOR NO KEY UPDATE;
   END IF;
 
@@ -235,7 +245,7 @@ BEGIN
     RETURN jsonb_build_object('type', 'notFound', 'description', 'No matching event for UID');
   END IF;
 
-  -- When p_mailbox_id is NULL (SMTP iMIP delivery path), verify the attendee email
+  -- For legacy unscoped callers, verify the attendee email
   -- belongs to a local user whose primary mailbox owns this calendar event.
   -- Address-aware (ADR-004): resolve the attendee by ANY of their addresses
   -- (primary ∪ alias ∪ UPN) through the one seam, so an attendee who replied from
@@ -251,23 +261,38 @@ BEGIN
     END IF;
   END IF;
 
+  IF p_recurrence_id IS NOT NULL THEN
+    -- Both edits and cancellations add EXDATE. A surviving exact override
+    -- takes precedence. Never apply an occurrence reply to the entire series.
+    SELECT id, sequence INTO v_event_id, v_sequence FROM calendar_events
+     WHERE calendar_id = v_calendar_id AND uid = p_uid
+       AND recurrence_override = p_recurrence_id AND status <> 'cancelled'
+     FOR NO KEY UPDATE;
+    IF NOT FOUND THEN
+      RETURN jsonb_build_object('ignored', true, 'reason',
+        CASE WHEN p_recurrence_id = ANY(coalesce(v_exdate, '{}')) THEN 'cancelled_occurrence'
+             ELSE 'unknown_occurrence' END);
+    END IF;
+  END IF;
+  IF coalesce(p_sequence, 0) < v_sequence THEN
+    RETURN jsonb_build_object('ignored', true, 'reason', 'stale_sequence');
+  END IF;
+
   IF p_status IN ('accepted', 'tentative', 'declined') THEN
     UPDATE event_attendees SET
       status = p_status,
       name = COALESCE(p_attendee_name, name)
-    WHERE event_id = v_event_id AND email = p_attendee_email;
+    WHERE event_id = v_event_id AND lower(email) = lower(p_attendee_email);
 
     IF NOT FOUND THEN
-      INSERT INTO event_attendees (event_id, email, name, role, status, rsvp)
-      VALUES (v_event_id, p_attendee_email, p_attendee_name, 'required', p_status, FALSE);
+      RETURN jsonb_build_object('ignored', true, 'reason', 'unknown_attendee');
     END IF;
 
     UPDATE calendar_events SET
-      sequence = GREATEST(sequence, p_sequence),
       jmap_state = jmap_state + 1,
       updated_at = now(),
       etag = generate_etag()
-    WHERE id = v_event_id;
+    WHERE id = v_event_id AND calendar_id = v_calendar_id;
 
     PERFORM app_notify(
       'calendar:' || v_account_id,
@@ -283,6 +308,10 @@ BEGIN
   RETURN jsonb_build_object('eventId', v_event_id::TEXT, 'processed', TRUE);
 END;
 $$ LANGUAGE plpgsql;
+
+REVOKE ALL ON FUNCTION calendar_process_itip_reply(text,text,text,text,integer,bigint,timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION calendar_process_itip_reply(text,text,text,text,integer,bigint,timestamptz)
+  TO setjoin_app, setjoin_worker;
 
 -- calendar_process_itip_cancel: process an incoming iTIP CANCEL.
 -- Drop the pre-organizer-scope 2-arg signature AND the pre-tenant-binding 3-arg

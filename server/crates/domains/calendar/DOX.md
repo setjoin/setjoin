@@ -38,7 +38,10 @@ gateway target for both scheduled refresh and immediate refresh.
   mailbox → calendar in canonical order before deleting the owned subscription
   calendar (#205, #481).
 - Free/busy requires the caller's primary mailbox and calendar authority.
-  `calendar_free_busy_multi` resolves requested calendar owners by mailbox.
+  `calendar_free_busy_multi` resolves calendar IDs in user then room order.
+  The handler preserves one result per input. Known rows have an interval
+  array. Unknown rows contain only `state` and null `intervals`. See
+  [shared scheduling](../../../../sql/DOX.md#shared-scheduling-v019).
   An unavailable or disabled `feature.caldav` returns a 404 Problem. Entitlement
   denial returns 403 and calls `audit_app_blocked`. Both this endpoint and
   booking use the shared RFC 3339 parser. A malformed timestamp, including a
@@ -57,7 +60,10 @@ gateway target for both scheduled refresh and immediate refresh.
   mailbox granting `send_as` or `full_access`. Calendar checks the exact
   seven headers and 10 MiB limit, discards invalid recipients, and refuses
   an empty recipient set. Only the content-addressed upload can retry.
-  The queue receives one request after successful storage.
+  JMAP enqueues once per revision after storage and rechecks shared writes.
+  The writer sends as themselves with the owner as ORGANIZER and the writer
+  in SENT-BY. Timed invitations render both instants in the named Jiff zone
+  for human text and TZID fields. RECURRENCE-ID remains UTC.
 - `src/ical_wire.rs` renders organizer and attendee lines for booking and
   iMIP. It strips ASCII controls from parameters and quotes empty values
   and delimiters. A delegated organizer's `SENT-BY` always quotes the

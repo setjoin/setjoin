@@ -626,7 +626,7 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 
 - **`jmap_calendar_get_shared(p_viewer_id, p_owner_email)` / `jmap_calendar_event_get_shared(p_viewer_id, p_owner_email, p_after, p_before)`** — the ACL-aware shared READ path. The viewer is always the authenticated `user.UserID` (never a body-supplied id; the gateway's `parseAccountID` same-mailbox guard is untouched). Returns only calendars/events the viewer holds a `calendar_acls` grant on, resolved by owner email. **Redaction contract (SECURITY):** the event detail path (`jmap_calendar_event_get_shared`) is the ONLY reducer that returns event detail to a non-owner, so it is the sole redaction seam. It redacts `title`→'Busy' + strips `location`/`description`/`recurrenceRule` (exposing only the time block) when EITHER the grant is `freebusy` OR the event's `classification <> 'PUBLIC'` (a PRIVATE/CONFIDENTIAL event; V082) — so a `read`+ viewer never sees a private event's detail. Any NEW non-owner read path MUST redact the same way. Both STABLE/read-only (no state bump).
 - **`jmap_calendar_share_get(p_mailbox_id, p_calendar_id)` / `jmap_calendar_share_set(p_mailbox_id, p_calendar_id, p_grants, p_revokes)`** — share CRUD on a calendar the account owns (or holds an `admin` grant on). Levels ∈ {freebusy,read,write,admin}; `share_set` upserts grants / deletes revokes, maintains `calendars.is_shared`, bumps state + pushes. `BZ001` for forbidden callers / unknown calendar.
-- **`jmap_calendar_event_set_occurrence(p_mailbox_id, p_master_id, p_recurrence_id, p_scope, p_patch)`** — occurrence-vs-series EDIT and DELETE (`retired-docs:superpowers/plans/archive/2026-07-08-recurring-event-occurrence-edit.md`, complete). `this` = upsert (`ON CONFLICT` against the V001-baseline unique constraint `calendar_events_calendar_id_uid_recurrence_key`, `NULLS NOT DISTINCT`) an override event (shared uid, `recurrence_override` set) + append the occurrence to the master `exdate`; `following` = strip any existing `UNTIL`/`COUNT` then `UNTIL`-split the master one second before the occurrence + INSERT a new (tail) master, re-parenting post-split overrides/exdates onto it; `series` = patch the master in place. `p_patch = {"excluded":true}` deletes instead of edits: `this` drops/skips the override row, `following` truncates with no tail master (drops detached occurrences/exdates at-or-after the cut), `series` destroys the whole series (master + siblings — the same cleanup `jmap_calendar_event_set_destroy` performs for a direct destroy of a recurring master). `BZ001` cross-account; `BZ123` when `p_recurrence_id` isn't a real occurrence (not an RDATE/EXDATE/existing override/`expand_recurrence` slot). The override upsert copies `color`/`classification`/`valarm`/attendees from the master (patch-present guards mirror `jmap_calendar_event_set_update`). `scope='this'` on an `is_meeting` master with attendees also returns `invitePayload` (REQUEST for an edit, CANCEL for `excluded:true`, `recurrenceId` UTC-Z) — the Go `CalendarEvent/setOccurrence` handler enqueues it through the same send-update egress path (`sendUpdateInvite`/`serializeAndEnqueueInvite`/`outbound_queue`) `CalendarEvent/sendUpdate` uses. Bumps calendar state + pushes. `jmap_calendar_event_get` emits the master's real RFC 8984 `recurrenceOverrides` map (one entry per override, diffed against the master; `{"excluded":true}` per pure EXDATE) and the override row's own `recurrenceId` — no bogus placeholder. `caldav_changes` (RFC 6578) dedups a `changed` entry by uid so one occurrence edit (which bumps both the master row and its override sibling in one transaction) surfaces as ONE delta entry keyed to the master's live etag, and a uid with any live representation is never reported `removed` even if one of its rows was destroyed in the window. CalDAV read/write: see `server/AGENTS.md` → CalDAV resource model. Inbound iTIP (`caldav/itip.go`): a RECURRENCE-ID `REQUEST`/`CANCEL` applies to the recipient's local master via this same `'this'` path instead of the whole-series dedup/cancel.
+- **`jmap_calendar_event_set_occurrence`** edits a real occurrence or rejects it with `BZ123`. The [V019 actor wrapper](#shared-scheduling-v019) admits shared writers for `this`. All other cross-account edits fail with `BZ001`. The first override inherits the master and attendee roster, subsequent patches preserve unchanged override fields. Only a changed instance with recipients produces a REQUEST or CANCEL, with a UTC recurrence ID. The owner can split `following` with UNTIL and move tail exceptions, or patch the entire `series`. With `excluded:true` the former truncates the tail and the latter removes the master and siblings. `jmap_calendar_event_get` emits the master's real RFC 8984 `recurrenceOverrides` map (one entry per override, diffed against the master; `{"excluded":true}` per pure EXDATE) and the override row's own `recurrenceId` — no bogus placeholder. `caldav_changes` (RFC 6578) dedups a `changed` entry by uid so one occurrence edit (which bumps both the master row and its override sibling in one transaction) surfaces as ONE delta entry keyed to the master's live etag, and a uid with any live representation is never reported `removed` even if one of its rows was destroyed in the window. CalDAV read/write: see `server/AGENTS.md` → CalDAV resource model. For [inbound iTIP](#rust-smtp-imip-transactions-526), a RECURRENCE-ID `REQUEST`/`CANCEL` applies to the recipient's local master via this same `'this'` path instead of the whole-series dedup/cancel.
 
 ### Calendar free/busy & resource booking
 
@@ -634,9 +634,9 @@ The `CalendarEvent/set` **create** path used to be the one place the Go gateway 
 - **Helper functions** — `day_of_week_num`, `positional_week`, `nth_day_of_week_in_month`, `day_in_byday`, `nth_month_day`, `is_excluded`, `is_byweekno_match` (all IMMUTABLE).
 - `calendar_free_busy(p_mailbox_id, …)` returns recurring and single busy intervals for the requested target mailboxes. Sharing defaults gate the caller’s visibility. `calendar_find_free_slots` passes the authenticated mailbox positionally.
 - `calendar_free_busy_multi(p_mailbox_id, …)` serves `POST /api/calendar/free-busy` for personal and resource calendars. A missing caller mailbox raises `BZ001`. The batch test covers divergent mailbox and user IDs.
-- **`calendar_check_conflict()`** — returns event IDs that overlap a proposed slot (excludes cancelled + self). Conflicts are scoped solely to the target `p_calendar_id`. Auth is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`) plus the calendar's existence — **not** per-calendar ownership, because rooms are org-shared resources whose `mailbox_id` differs from the booker. (A prior `mailboxes.user_id = p_mailbox_id` ownership PERFORM was a type-confusion bug — `p_mailbox_id` is a mailbox id — that broke `decline-conflict` for every room; fixed.)
-- [`calendar_find_free_slots()`](#scheduling-windows) ranks candidates by conflict count and score.
-- **`calendar_book_resource()`** — books a room/equipment calendar with conflict detection (returns `status` confirmed/tentative on success, `{type:'conflict', conflictingEventIds}` for a declined overlap, `{type:'forbidden'}` for a personal calendar). Rooms are **org-shared** — any authenticated caller may book one — so authorization is governed by `booking_policy`, not per-calendar ownership; the only auth gate is an R1 caller-mailbox existence check (`mailboxes.id = p_mailbox_id`, BZ001 if absent). The Go `calendarEventSet` create path calls it per `role='resource'` attendee.
+- `calendar_check_conflict` detects actual occurrences on owned or resource calendars. Cancelled instances and the specified event are excluded.
+- [`calendar_find_free_slots`](#scheduling-windows) ranks known candidates by conflict count and score. Unknown coverage returns no suggestions.
+- `calendar_book_resource` requires ownership of the source event. Room policy determines confirmation, tentative booking or conflict. A detached event's UID includes its original UTC instant.
 - **`jmap_calendar_resource_list(p_mailbox_id)`** — A3: bookable room/equipment calendars for the RoomFinder (`{id,name,email,resourceType,capacity,bookingPolicy}`); excludes personal calendars. STABLE, read-only.
 
 #### Scheduling windows
@@ -656,6 +656,33 @@ independent of the directory reader.
 [pgTAP](tests/calendar_find_free_slots.pg) covers working hours, time zones,
 daylight saving transitions and interval boundaries. The [JMAP cases](../server/bins/setjoind/tests/jmap_family_369.rs)
 check the same method over HTTP and WebSocket.
+
+#### Shared scheduling V019
+
+[The A04 migration](dbschema/V019__a04_shared_calendar_imip_dst.sql) requires
+direct `setjoin_owner`, the V001 through V018 ledger and a lock timeout capped at
+five seconds. It installs functions only. Roll back a failed step as one transaction.
+Do not replay newer reducer bodies as historical V008 or V009 preimages.
+
+The [mailbox](reducers/calendar_freebusy.sql) and [calendar](reducers/calendar_freebusy_multi.sql)
+readers keep request order. A missing or ineligible target and a denied personal
+calendar produce exactly `{"state":"unknown","intervals":null}`. Eligible peers
+are visible while `sharing.defaults` is off. When enabled, require a live grant
+or effective default. Room and equipment calendars remain bookable. Bounded
+shared event reads expand in local time and mask private and confidential
+details at every grant level.
+
+[Single-occurrence edits](reducers/calendar_recurrence.sql) lock the owner calendar,
+the explicit write or admin grant for a shared actor, and the series. A changed
+instance advances the greater of the master and override sequences. Cancellation
+removes the override and stores the new sequence on the excluded master.
+Replays leave state and invitations unchanged. Shared edits record the actor
+in mailbox audit and notify the owner. Downgrades to read revoke write scope.
+[Queue admission](reducers/calendar_enqueue_imip.sql) rechecks a shared actor
+and serializes revision keys through a transaction advisory lock.
+[Shared scheduling](tests/calendar_shared_schedule.pg) and [SMTP](tests/rust_smtp_imip.pg)
+cover delivery, replay, privacy and room conflicts. Native Outlook Classic
+parity for A04-01, A04-02, A04-03 and A04-04 remains pending.
 
 #### Verified calendar availability
 
@@ -681,14 +708,16 @@ event details or an explanation specific to the target.
 Use half-open intervals. Clip and merge overlapping or touching busy spans.
 Tentative events block even when marked transparent. Cancelled events and
 transparent confirmed events leave time free. Expand supported date-level
-rules in UTC, selecting positions over complete frequency periods. Match
+rules in the [event time zone](reducers/expand_recurrence_tz.sql), selecting
+positions over complete local frequency periods. A legacy SQL NULL zone uses
+UTC. An invalid stored zone leaves coverage unknown. Match
 exceptions by calendar, UID and exact original instant. Apply RDATE,
 EXDATE and moved occurrences at their actual instants. A legacy
 `recurrence_id` without a matching `recurrence_override`, an orphaned
 exception or uncertain timing leaves that person’s page unknown.
 
 Bound candidate rows and in-window occurrences to 4,096 each per person,
-expansion to 36,600 UTC dates and merged busy spans to 256 per person.
+expansion to 36,600 local dates and merged busy spans to 256 per person.
 Over-budget coverage is unknown. Never publish a partial busy list.
 Rank only fully verified common openings at a 15-minute stride. Finish
 the first window reaching 20 cumulative openings, then order checked
@@ -3059,7 +3088,11 @@ charge before import. #544: the gate takes the delivered envelope recipient and
 accepts only a body attendee who owns the mailbox it resolves to (alias, mailbox
 address or catch-all as `deliver()` resolves it); the user/primary mailbox derive
 from that attendee and the rate charge follows only a match; apply re-proves ownership. Occurrence cancellation locks the target
-under recipient mailbox+UID+authenticated organizer before the original reducer.
+under recipient mailbox, UID and authenticated organizer. Occurrence REQUEST
+also matches the stored organizer. Both preserve the supplied sequence and
+suppress invitation egress. A stale REQUEST cannot undo cancellation. REPLY
+matches the exact override first, ignores stale or cancelled instances and
+preserves organizer sequence, as does local RSVP.
 These cross-tenant transport functions belong only to `setjoin_worker`, including
 after role provisioning. No schema change. Proof: `tests/rust_smtp_imip.pg` and
 `setjoin-smtp` target `suite_misc` group `session::imip` for socket, row and notification checks.

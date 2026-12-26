@@ -8,7 +8,10 @@ use setjoin_calendar::imip::Imip;
 use setjoin_calendar::imip::RequestMailQueue;
 #[cfg(test)]
 use setjoin_calendar::imip::{MAX_MESSAGES_PER_REQUEST, METHODS};
-use setjoin_contracts::ids::ActorId;
+use setjoin_contracts::authority::{AuthorityKey, ResourceScope};
+use setjoin_contracts::command::CommandEnvelope;
+use setjoin_contracts::ids::{ActorId, Digest, Generation, OperationId};
+use sha2::{Digest as _, Sha256};
 use setjoin_pg::{StatementFailure, Type};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +20,8 @@ use std::time::Duration;
 /// the caller holds `send_as`/`full_access` on: the reducer's own
 /// `delegatedFrom` rule (jmap_calendar.sql:113). `$1` is the session user.
 const SENDER: &str = "SELECT EXISTS (SELECT 1 FROM resolve_identity($2) ri WHERE ri.user_id = $1 OR EXISTS (SELECT 1 FROM mailbox_delegates d WHERE d.mailbox_id = ri.primary_mailbox AND d.user_id = $1 AND d.permission IN ('send_as','full_access')))";
+
+const ENQUEUE_IMIP: &str = "SELECT calendar_enqueue_imip($1,$2,$3,$4,$5,$6::text::jsonb)";
 
 const OUTBOUND: &str = "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) VALUES ($1, $2, $3, $4, 'pending')";
 
@@ -61,6 +66,7 @@ async fn sender_allowed(
 struct RequestQueue<'a> {
     tx: &'a TxFactory,
     actor: ActorId,
+    queue_context: Option<&'a str>,
 }
 
 impl RequestMailQueue for RequestQueue<'_> {
@@ -86,6 +92,57 @@ impl RequestMailQueue for RequestQueue<'_> {
         key: &'a str,
     ) -> BoxFuture<'a, Result<(), &'static str>> {
         Box::pin(async move {
+            if let Some(context) = self.queue_context {
+                let user = self
+                    .tx
+                    .mint_capability_user(self.actor, "", "")
+                    .await
+                    .map_err(|_| "actor unavailable")?;
+                let mut operation = [0; 16];
+                getrandom::getrandom(&mut operation).map_err(|_| "operation id unavailable")?;
+                let envelope = CommandEnvelope {
+                    operation: OperationId(operation),
+                    authority: AuthorityKey {
+                        actor: self.actor,
+                        scope: ResourceScope::User(self.actor),
+                        generation: Generation(1),
+                    },
+                    binding: setjoin_pg::accepted_contract(),
+                    payload_digest: Digest(Sha256::digest(key.as_bytes()).into()),
+                    command: (),
+                };
+                let outcome = self
+                    .tx
+                    .run_user_write_pipelined(
+                        &user,
+                        &envelope,
+                        std::time::Instant::now() + Duration::from_secs(30),
+                        ENQUEUE_IMIP,
+                        &[
+                            (&self.actor.get(), Type::INT8),
+                            (&message_id, Type::TEXT),
+                            (&from, Type::TEXT),
+                            (&recipients, Type::TEXT_ARRAY),
+                            (&key, Type::TEXT),
+                            (&context, Type::TEXT),
+                        ],
+                        |rows| {
+                            rows.first()
+                                .and_then(|row| row.try_get::<_, bool>(0).ok())
+                                .ok_or_else(|| StatementFailure {
+                                    sqlstate: None,
+                                    message: "missing enqueue result".to_owned(),
+                                    hint: None,
+                                })
+                        },
+                    )
+                    .await;
+                return match outcome {
+                    // A duplicate revision is also a successful delivery decision.
+                    setjoin_pg::CommandOutcome::Committed(_) => Ok(()),
+                    _ => Err("enqueue failed"),
+                };
+            }
             self.tx
                 .app_pool()
                 .run_autocommit_statement(
@@ -116,8 +173,14 @@ async fn deliver(
     actor: ActorId,
     method: &str,
     mail: &Imip,
+    queue_context: Option<&str>,
 ) -> Result<(), &'static str> {
-    mail.deliver(store, &RequestQueue { tx, actor }, || {
+    let queue = RequestQueue {
+        tx,
+        actor,
+        queue_context,
+    };
+    mail.deliver(store, &queue, || {
         dropped(method, &mail.message_id, "invalid recipient address");
     })
     .await
@@ -125,10 +188,28 @@ async fn deliver(
 
 /// Detached and best effort, bounded like Go (5 minutes).
 pub fn spawn(tx: TxFactory, store: Arc<S3Store>, actor: ActorId, method: &'static str, mail: Imip) {
+    spawn_with_context(tx, store, actor, method, mail, None);
+}
+
+fn spawn_with_context(
+    tx: TxFactory,
+    store: Arc<S3Store>,
+    actor: ActorId,
+    method: &'static str,
+    mail: Imip,
+    queue_context: Option<String>,
+) {
     tokio::spawn(async move {
         let outcome = tokio::time::timeout(
             Duration::from_secs(300),
-            deliver(&tx, &GatewayBookingStore(store), actor, method, &mail),
+            deliver(
+                &tx,
+                &GatewayBookingStore(store),
+                actor,
+                method,
+                &mail,
+                queue_context.as_deref(),
+            ),
         )
         .await;
         match outcome {
@@ -313,7 +394,8 @@ mod db {
                 recipients: vec!["b@y.test".into()],
                 mime: head("A", &own),
             };
-            deliver(&tx, &memory, actor, METHOD, &good)
+            let context = r#"{"method":"REQUEST","sequence":2,"eventId":"42"}"#;
+            deliver(&tx, &memory, actor, METHOD, &good, Some(context))
                 .await
                 .expect("an allowed send");
             let key = format!("imip/{}.eml", crate::booking_mail::sha256_hex(&good.mime));
@@ -323,6 +405,15 @@ mod db {
                 assert_eq!(stored[0].0, key);
                 assert_eq!(stored[0].1, good.mime.as_bytes());
             }
+            let dedup: String = owner
+                .query_one(
+                    "SELECT dedup_key FROM outbound_queue WHERE message_id = $1",
+                    &[&good.message_id],
+                )
+                .await
+                .expect("JMAP enqueue")
+                .get(0);
+            assert!(dedup.starts_with("imip:"));
             let queued = rows(good.message_id.clone()).await;
             assert_eq!(queued.len(), 1, "exactly one queue row");
             assert_eq!(queued[0].get::<_, String>(0), own);
@@ -352,7 +443,7 @@ mod db {
             };
             for mail in [&spoofed, &malformed, &oversize] {
                 assert!(
-                    deliver(&tx, &memory, actor, METHOD, mail).await.is_err(),
+                    deliver(&tx, &memory, actor, METHOD, mail, None).await.is_err(),
                     "{}",
                     mail.message_id
                 );
@@ -364,7 +455,7 @@ mod db {
                 mime: head("A", &own),
             };
             assert_eq!(
-                deliver(&tx, &memory, actor, METHOD, &invalid_recipient).await,
+                deliver(&tx, &memory, actor, METHOD, &invalid_recipient, None).await,
                 Err("no valid recipients")
             );
             grant(&owner, f.mailbox, a.user, f.user, "manage_calendar").await;
@@ -373,7 +464,7 @@ mod db {
                 ..spoofed
             };
             assert_eq!(
-                deliver(&tx, &memory, actor, METHOD, &calendar_only).await,
+                deliver(&tx, &memory, actor, METHOD, &calendar_only, None).await,
                 Err("sender not allowed"),
                 "manage_calendar does not allow sending as the mailbox"
             );
@@ -446,7 +537,7 @@ mod db {
         };
         let memory = Memory::default();
         let previous_drop = LAST_DROP.with(|last| last.replace(None));
-        let outcome = deliver(&tx, &memory, actor, METHOD, &mail).await;
+        let outcome = deliver(&tx, &memory, actor, METHOD, &mail, None).await;
         let drop_reason = LAST_DROP.with(|last| last.replace(previous_drop));
         let queued = owner
             .query(
@@ -491,7 +582,27 @@ impl setjoin_jmap::ports::CalendarEgress for Calendar {
         } else {
             Imip::invite(payload)
         }?;
+        let event: serde_json::Value = serde_json::from_str(payload).ok()?;
+        let method = if counter {
+            "COUNTER"
+        } else if event["method"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("CANCEL")) {
+            "CANCEL"
+        } else {
+            "REQUEST"
+        };
+        let queue_context = serde_json::json!({
+            "method": method,
+            "eventId": event["eventId"],
+            "calendarId": event["calendarId"],
+            "recurrenceId": event["recurrenceId"],
+            "sequence": event["sequence"],
+            "sentBy": event["sentBy"],
+            "organizerEmail": event["organizerEmail"],
+            "proposal": counter.then(|| [&event["start"], &event["end"]]),
+        })
+        .to_string();
         Some(setjoin_jmap::ports::Invitation {
+            queue_context,
             message_id,
             from,
             recipients,
@@ -506,6 +617,7 @@ impl setjoin_jmap::ports::CalendarEgress for Calendar {
         mail: setjoin_jmap::ports::Invitation,
     ) {
         let setjoin_jmap::ports::Invitation {
+            queue_context,
             message_id,
             from,
             recipients,
@@ -514,7 +626,7 @@ impl setjoin_jmap::ports::CalendarEgress for Calendar {
         let Some(store) = self.0.clone() else {
             return dropped(method, &message_id, "no object store");
         };
-        spawn(
+        spawn_with_context(
             tx,
             store,
             actor,
@@ -525,6 +637,7 @@ impl setjoin_jmap::ports::CalendarEgress for Calendar {
                 recipients,
                 mime,
             },
+            Some(queue_context),
         )
     }
 }

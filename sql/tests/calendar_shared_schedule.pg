@@ -1,0 +1,137 @@
+-- #975. Calendar, user and mailbox namespaces are deliberately disjoint.
+BEGIN;
+SET LOCAL timezone = 'UTC';
+SELECT plan(36);
+
+SELECT mk_account('a04-owner') AS own, mk_account('a04-writer') AS writer,
+       mk_account('a04-peer') AS peer, mk_shared_mailbox('a04-room') AS room \gset
+SELECT user_id AS owner_uid, email AS owner_email FROM mailboxes WHERE id = :own \gset
+SELECT user_id AS writer_uid, email AS writer_email FROM mailboxes WHERE id = :writer \gset
+SELECT user_id AS peer_uid, email AS peer_email FROM mailboxes WHERE id = :peer \gset
+INSERT INTO calendars(id,mailbox_id,name,is_default,resource_type,booking_policy) VALUES
+  (97501,:own,'Owner',true,'personal','auto-accept'),
+  (97502,:room,'Room',true,'room','decline-conflict'),
+  (97503,:peer,'Peer',true,'personal','auto-accept');
+INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,timezone,rrule,
+                            is_meeting,organizer_email,sequence)
+VALUES (97501,97501,'a04-series','Weekly','2026-03-02 14:00Z','2026-03-02 15:00Z',
+        'America/New_York','FREQ=WEEKLY;COUNT=4',true,:'owner_email',2);
+INSERT INTO event_attendees(event_id,email,role,status)
+VALUES (97501,:'peer_email','required','needs-action');
+INSERT INTO calendar_acls VALUES (97501,:writer_uid,'write');
+UPDATE feature_toggles SET enabled = false WHERE key = 'sharing.defaults';
+
+-- A04-01. The same local Monday meeting straddles the US DST transition.
+SELECT is((jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-02','2026-03-03')
+           #>> '{list,0,start}')::timestamptz,'2026-03-02 14:00Z'::timestamptz,'first shared Monday');
+SELECT is((jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
+           #>> '{list,0,start}')::timestamptz,'2026-03-09 13:00Z'::timestamptz,'second shared Monday');
+SELECT is((calendar_free_busy(:peer,ARRAY[:own]::bigint[],'2026-03-09','2026-03-10')
+           #>> '{0,intervals,0,start}')::timestamptz,'2026-03-09 13:00Z'::timestamptz,'eligible, open by default');
+SELECT is((SELECT array_agg(occ_start ORDER BY occ_start) FROM expand_recurrence_tz(
+  '2026-02-02 04:30Z','2026-02-02 05:30Z','FREQ=MONTHLY;BYDAY=SU;BYSETPOS=1;COUNT=3',
+  '2026-02-01','2026-05-01','America/New_York')),
+  ARRAY['2026-02-02 04:30Z','2026-03-02 04:30Z','2026-04-06 03:30Z']::timestamptz[],
+  'BYSETPOS uses the local Sunday even when UTC is Monday');
+
+SELECT set_config('app.current_user_id', :writer_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :writer::text, true);
+SET LOCAL app.capture_notify = 'on';
+CREATE TEMP TABLE a04_edit AS SELECT jmap_calendar_event_set_occurrence_as_actor(
+  :writer,:writer_uid,97501,'2026-03-09 13:00Z','this',
+  '{"start":"2026-03-09T15:00:00Z","end":"2026-03-09T16:00:00Z","title":"Moved"}') AS result;
+SELECT (result->>'eventId')::bigint AS detached FROM a04_edit \gset
+SELECT ok((SELECT result->'invitePayload' @> jsonb_build_object(
+  'organizerEmail',:'owner_email','sentBy',:'writer_email','sequence',3,'method','REQUEST')
+  FROM a04_edit),'writer sends on behalf of organizer, sequence advances');
+SELECT is(jmap_calendar_event_set_occurrence_as_actor(:writer,:writer_uid,97501,
+  '2026-03-09 13:00Z','this','{"title":"Moved"}')->'invitePayload','null'::jsonb,
+  'replay preserves the moved time without another invitation');
+SELECT is(notify_count('calendar:' || :own),1,'one owner notification including replay');
+SELECT is((calendar_free_busy_multi(:writer,ARRAY[97501]::bigint[],'2026-03-09','2026-03-10')
+          #>> '{0,intervals,0,start}')::timestamptz,'2026-03-09 15:00Z'::timestamptz,'actual moved slot');
+CREATE TEMP VIEW a04_enqueue AS SELECT calendar_enqueue_imip(:writer_uid,'a04-series',:'writer_email',
+  ARRAY[:'peer_email'], 'imip/' || repeat('a',64) || '.eml',result->'invitePayload') AS inserted FROM a04_edit;
+SELECT is((SELECT inserted FROM a04_enqueue),true,'live ACL permits enqueue');
+SELECT is((SELECT inserted FROM a04_enqueue),false,'same revision deduplicates');
+SELECT is((SELECT count(*) FROM outbound_queue WHERE message_id='a04-series' AND dedup_key IS NOT NULL),
+          1::bigint,'one queue row');
+
+-- A04-02. Check a recurring conflict, its exception and the replacement slot.
+INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,timezone,rrule,exdate)
+VALUES (97502,97502,'room-weekly','Room','2026-03-02 16:00Z','2026-03-02 17:00Z',
+        'America/New_York','FREQ=WEEKLY;COUNT=4',ARRAY['2026-03-16 15:00Z'::timestamptz]);
+SELECT is(calendar_book_resource(:writer,97502,:detached,:writer_uid)->>'type','notFound',
+          'a write grant cannot book on behalf of the owner');
+SELECT set_config('app.current_user_id', :owner_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :own::text, true);
+SELECT is(calendar_book_resource(:own,97502,:detached,:owner_uid)->>'type','conflict','room conflict across DST');
+SELECT is(calendar_check_conflict(:own,97502,'2026-03-16 15:00Z','2026-03-16 16:00Z'),
+          '{}'::bigint[],'room EXDATE leaves no conflict');
+INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,recurrence_id,recurrence_override)
+VALUES (97503,97502,'room-weekly','Moved','2026-03-09 17:00Z','2026-03-09 18:00Z',
+        '2026-03-09 15:00Z','2026-03-09 15:00Z');
+SELECT is(calendar_check_conflict(:own,97502,'2026-03-09 17:00Z','2026-03-09 18:00Z'),
+          ARRAY[97503]::bigint[],'detached booking blocks its actual time');
+SELECT is(calendar_book_resource(:own,97502,:detached,:owner_uid)->>'status','confirmed',
+          'owner books the vacated time');
+SELECT ok(EXISTS (SELECT 1 FROM calendar_events WHERE calendar_id=97502
+          AND uid='a04-series-20260309T130000Z-resource-97502'),'resource UID includes original UTC instant');
+
+-- A04-03. Stale replies cannot alter the override or push state.
+CREATE TEMP TABLE a04_before AS SELECT etag,jmap_state,notify_count('calendar:' || :own) AS pushes
+  FROM calendar_events WHERE id=:detached;
+SELECT is(calendar_process_itip_reply('a04-series',upper(:'peer_email'),'Peer','accepted',2,
+          :own,'2026-03-09 13:00Z'),'{"ignored":true,"reason":"stale_sequence"}'::jsonb,'stale reply');
+SELECT ok((SELECT b.etag=e.etag AND b.jmap_state=e.jmap_state AND b.pushes=notify_count('calendar:' || :own)
+             FROM calendar_events e CROSS JOIN a04_before b WHERE e.id=:detached),'no stale write or push');
+SELECT is(calendar_process_itip_reply('a04-series',upper(:'peer_email'),'Peer','accepted',4,
+          :own,'2026-03-09 13:00Z')->>'eventId',:detached::text,'reply targets only the moved instance');
+SELECT is((SELECT sequence FROM calendar_events WHERE id=:detached),3,'reply does not change organizer sequence');
+SELECT is((SELECT status FROM event_attendees WHERE event_id=97501 AND email=:'peer_email'),
+          'needs-action','master RSVP untouched');
+SELECT is(jmap_calendar_event_rsvp(:own,:detached,upper(:'peer_email'),'tentative')->>'updated',
+          :detached::text,'mixed-case RSVP updates existing attendee');
+SELECT is((SELECT sequence FROM calendar_events WHERE id=:detached),3,'RSVP preserves sequence');
+SELECT is(jmap_calendar_event_set_occurrence(:own,97501,'2026-03-16 13:00Z','this','{"excluded":true}')
+          #>> '{invitePayload,sequence}','3','cancel advances master sequence');
+SELECT is(calendar_process_itip_reply('a04-series',:'peer_email','Peer','accepted',4,
+          :own,'2026-03-16 13:00Z')->>'reason','cancelled_occurrence','late reply stays cancelled');
+
+SELECT jmap_calendar_share_set(:own,97501,jsonb_build_array(
+  jsonb_build_object('userEmail',:'writer_email','level','read')));
+SELECT ok(EXISTS (SELECT FROM scope_revocations WHERE user_id=:writer_uid AND scope_id=:own
+          AND reason='calendar_share_revoked'),'write to read revokes the previous scope');
+SELECT set_config('app.current_user_id', :writer_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :writer::text, true);
+SELECT throws_ok('SELECT * FROM a04_enqueue','42501',NULL,'downgrade stops detached enqueue before dedup');
+SELECT throws_ok(format('SELECT jmap_calendar_event_set_occurrence_as_actor(%s,%s,97501,%L,%L,%L)',
+          :writer,:writer_uid,'2026-03-09 13:00Z','this','{"title":"Denied"}'),
+          'BZ001',NULL,'read cannot edit');
+UPDATE calendar_events SET classification='CONFIDENTIAL' WHERE id=:detached;
+SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
+          #>> '{list,0,title}','Busy','read grant redacts confidential overrides');
+
+UPDATE calendar_events SET classification='PUBLIC' WHERE id=:detached;
+UPDATE calendar_acls SET permission='freebusy' WHERE calendar_id=97501 AND user_id=:writer_uid;
+SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
+          #>> '{list,0,title}','Busy','freebusy masks even public details');
+UPDATE calendar_events SET classification='PRIVATE' WHERE id=:detached;
+SELECT is(jmap_calendar_event_get_shared(:writer_uid,:'owner_email','2026-03-09','2026-03-10')
+          #>> '{list,0,title}','Busy','freebusy masks private details');
+
+-- A04-04. The caller cannot distinguish an inaccessible target from an absent one.
+SELECT set_config('app.current_user_id', :peer_uid::text, true);
+SELECT set_config('app.current_mailbox_id', :peer::text, true);
+UPDATE feature_toggles SET enabled=true WHERE key='sharing.defaults';
+SELECT is(calendar_free_busy(:peer,ARRAY[:own,-1]::bigint[],'2026-03-09','2026-03-10'),
+          '[{"state":"unknown","intervals":null},{"state":"unknown","intervals":null}]'::jsonb,'closed mailbox results');
+SELECT is(calendar_free_busy_multi(:peer,ARRAY[97501,-1]::bigint[],'2026-03-09','2026-03-10'),
+          '[{"state":"unknown","intervals":null},{"state":"unknown","intervals":null}]'::jsonb,'closed calendar results');
+SELECT is(calendar_find_free_slots(:peer,ARRAY[:own]::bigint[],'2026-03-09 09:00Z','2026-03-09 11:00Z'),
+          '[]'::jsonb,'no ranked opening for unknown coverage');
+SELECT is(calendar_free_busy_multi(:peer,ARRAY[97502]::bigint[],'2026-03-09','2026-03-10')->0->>'state',
+          'known','ownerless room stays queryable');
+
+SELECT * FROM finish();
+ROLLBACK;

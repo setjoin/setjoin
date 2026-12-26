@@ -30,6 +30,7 @@ DECLARE
   v_mailboxes    bigint[];
   v_target       bigint;
   v_known        boolean;
+  v_zones        text[];
   v_event        record;
   v_busy         tstzmultirange;
   v_spans        tstzrange[];
@@ -71,13 +72,14 @@ BEGIN
      OR p_time_zone IS NULL OR length(p_time_zone) NOT BETWEEN 1 AND 128 THEN
     RAISE EXCEPTION 'Invalid availability request' USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
   END IF;
+  SELECT array_agg(z.name) INTO v_zones FROM pg_catalog.pg_timezone_names AS z
+   WHERE z.name !~ '^(posix/|right/|localtime$|Factory$)';
   IF jsonb_array_length(p_windows) NOT BETWEEN 1 AND 7
      OR EXISTS (
        SELECT 1 FROM unnest(p_person_ids) AS p(id) WHERE id IS NOT NULL
         GROUP BY id HAVING count(*) > 1 OR id <= 0 OR id = p_actor_user_id
      )
-     OR p_time_zone ~ '^(posix/|right/|localtime$|Factory$)'
-     OR NOT EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names AS z WHERE z.name = p_time_zone) THEN
+     OR (p_time_zone = ANY(v_zones)) IS NOT TRUE THEN
     RAISE EXCEPTION 'Invalid availability request' USING ERRCODE = 'BZ040', HINT = '{"type":"invalidArguments"}';
   END IF;
   v_duration := make_interval(mins => p_duration_minutes);
@@ -159,7 +161,7 @@ BEGIN
     IF v_known THEN
       FOR v_event IN
         WITH scoped AS MATERIALIZED (
-          SELECT e.calendar_id, e.uid, e.start_at, e.end_at, e.status, e.transp,
+          SELECT e.calendar_id, e.uid, e.timezone, e.start_at, e.end_at, e.status, e.transp,
                  nullif(btrim(e.rrule), '') AS rule, e.rdate, e.exdate,
                  e.recurrence_id, e.recurrence_override, e.parent_event_uid
             FROM public.calendars AS c
@@ -185,6 +187,7 @@ BEGIN
           FROM scoped AS s JOIN series AS f USING (calendar_id, uid)
       LOOP
         IF v_event.source_count > 4096
+           OR (v_event.timezone IS NOT NULL AND (v_event.timezone = ANY(v_zones)) IS NOT TRUE)
            OR (v_event.recurrence_id IS NOT NULL
                AND v_event.recurrence_id IS DISTINCT FROM v_event.recurrence_override)
            OR (v_event.parent_event_uid IS NOT NULL
@@ -226,13 +229,6 @@ BEGIN
             v_number     integer;
             v_positions  integer[];
             v_unit       text;
-            v_shift      interval := interval '0';
-            v_anchor     timestamptz := v_event.start_at;
-            v_through    timestamptz := v_page_end;
-            v_until      timestamptz;
-            v_days       integer;
-            v_length     interval := v_event.end_at - v_event.start_at;
-            v_starts     timestamptz[] := ARRAY[v_event.start_at];
             v_series     tstzrange[];
           BEGIN
             IF cardinality(v_event.rdate) > 4096 OR cardinality(v_event.exdate) > 4096
@@ -268,9 +264,9 @@ BEGIN
                                AND (v_key <> 'INTERVAL' OR v_text::integer <= 36600);
                   WHEN 'UNTIL' THEN
                     IF v_text ~ '^[0-9]{8}$' THEN
-                      v_until := v_text::date::timestamptz;
+                      PERFORM v_text::date;
                     ELSIF v_text ~ '^[0-9]{8}T([01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]Z?$' THEN
-                      v_until := (rtrim(v_text, 'Z') || 'Z')::timestamptz;
+                      PERFORM (rtrim(v_text, 'Z') || 'Z')::timestamptz;
                     ELSE
                       v_known := false;
                     END IF;
@@ -313,67 +309,14 @@ BEGIN
                 EXIT;
               END IF;
 
-              v_through := least(v_page_end, v_until + interval '1 microsecond');
-              v_starts := '{}';
-              IF v_through > v_anchor THEN
-                IF v_positions IS NOT NULL THEN
-                  -- Positions refer to each full frequency period, never the
-                  -- page as a whole. Apply COUNT and UNTIL after positioning.
-                  IF v_unit = 'week' THEN
-                    v_shift := make_interval(days =>
-                      public.day_of_week_num(coalesce(v_fields->>'WKST', 'MO')) - 1);
-                  END IF;
-                  v_anchor := date_trunc(v_unit, v_anchor - v_shift) + v_shift
-                              + (v_anchor - date_trunc('day', v_anchor));
-                  v_through := date_trunc(v_unit, v_through - interval '1 microsecond' - v_shift)
-                               + v_shift + ('1 ' || v_unit)::interval;
-                  SELECT string_agg(k || '=' || val, ';' ORDER BY k) INTO v_rule
-                    FROM jsonb_each_text(v_fields) AS f(k, val)
-                   WHERE k NOT IN ('BYSETPOS','COUNT','UNTIL');
-                END IF;
-                -- There is at most one generated occurrence per UTC date.
-                -- A limit one beyond that bound cannot truncate this page.
-                v_days := (v_through - interval '1 microsecond')::date - v_anchor::date + 1;
-                IF v_days > 36600 OR extract(year FROM v_anchor) < 1 THEN
-                  v_known := false;
-                  EXIT;
-                END IF;
-                IF v_positions IS NULL THEN
-                  SELECT array_agg(occ_start) INTO v_starts
-                    FROM public.expand_recurrence(v_anchor, v_anchor + v_length, v_rule,
-                         v_page_start, v_through, NULL, NULL, v_days + 1);
-                ELSE
-                  WITH numbered AS (
-                    SELECT occ_start,
-                           row_number() OVER (PARTITION BY date_trunc(v_unit, occ_start - v_shift)
-                                              ORDER BY occ_start) AS forward_pos,
-                           row_number() OVER (PARTITION BY date_trunc(v_unit, occ_start - v_shift)
-                                              ORDER BY occ_start DESC) AS reverse_pos
-                      FROM public.expand_recurrence(v_anchor, v_anchor + v_length, v_rule,
-                           v_anchor, v_through, NULL, NULL, v_days + 1)
-                  ), picked AS (
-                    SELECT occ_start FROM numbered
-                     WHERE occ_start >= v_event.start_at AND occ_start < v_page_end
-                       AND (v_until IS NULL OR occ_start <= v_until)
-                       AND (forward_pos = ANY(v_positions) OR -reverse_pos = ANY(v_positions))
-                     ORDER BY occ_start LIMIT (v_fields->>'COUNT')::integer
-                  )
-                  SELECT array_agg(occ_start) INTO v_starts FROM picked
-                   WHERE occ_start + v_length > v_page_start;
-                END IF;
-              END IF;
             END IF;
 
-            -- RDATE adds explicit starts independently of rule COUNT. Remove
-            -- exact excluded or overridden starts before clipping intervals.
-            WITH starts AS (
-              SELECT unnest(v_starts || v_event.rdate)
-              EXCEPT
-              SELECT unnest(v_event.exdate || v_event.overrides)
-            ), spans AS (
-              SELECT tstzrange(t, t + v_length, '[)') AS span FROM starts AS s(t)
-            )
-            SELECT array_agg(span) INTO v_series FROM spans WHERE span && v_requested;
+            -- Position in the event's zone before subtracting exact overrides.
+            SELECT array_agg(tstzrange(o.occ_start, o.occ_end, '[)')) INTO v_series
+              FROM public.expand_recurrence_tz(v_event.start_at, v_event.end_at, v_rule,
+                   v_page_start, v_page_end, v_event.timezone, v_event.rdate,
+                   v_event.exdate || v_event.overrides) AS o
+             WHERE tstzrange(o.occ_start, o.occ_end, '[)') && v_requested;
             v_spans := v_spans || v_series;
           EXCEPTION WHEN data_exception THEN
             -- Invalid imported date/integer values do not establish absence.
