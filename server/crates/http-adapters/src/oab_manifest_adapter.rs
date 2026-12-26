@@ -43,11 +43,11 @@ impl OabManifestAdapter {
         let Some(scope) = authorized else {
             return response(StatusCode::UNAUTHORIZED);
         };
-        if !xml_content_type(request.headers()) {
-            return response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        }
         if request.method() != Method::POST {
             return response(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        if !xml_content_type(request.headers()) {
+            return response(StatusCode::UNSUPPORTED_MEDIA_TYPE);
         }
         if scope.tenant_id <= 0 || scope.abp_id <= 0 || scope != publication.scope {
             return response(StatusCode::FORBIDDEN);
@@ -201,11 +201,12 @@ mod tests {
                 .await,
             StatusCode::NOT_FOUND,
         );
-        let mut get = xml_request();
-        *get.method_mut() = Method::GET;
-        let reply = ON.handle(get, Some(SCOPE), &published).await;
-        assert_eq!(reply.headers()[ALLOW], "POST");
-        check(reply, StatusCode::METHOD_NOT_ALLOWED);
+        for mut get in [request(), xml_request()] {
+            *get.method_mut() = Method::GET;
+            let reply = ON.handle(get, Some(SCOPE), &published).await;
+            assert_eq!(reply.headers()[ALLOW], "POST");
+            check(reply, StatusCode::METHOD_NOT_ALLOWED);
+        }
         let no_policy = Scope { abp_id: 0, ..SCOPE };
         let invalid_tenant = Scope {
             tenant_id: -1,
