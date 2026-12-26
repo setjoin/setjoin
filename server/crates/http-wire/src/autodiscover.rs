@@ -1,8 +1,8 @@
 //! Outlook Autodiscover POX and SOAP 1.1 wire documents. The caller must
 //! authorize the mailbox and supply trusted service settings before replying.
+//! Callers making connections must also check resolved addresses and redirects.
 
-use crate::{query::valid_url_text, xml_escape};
-use std::net::{Ipv4Addr, Ipv6Addr};
+use crate::{query::decode_query_component, xml_escape};
 
 /// Apply this limit to the HTTP reader as well as the complete XML document.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -222,15 +222,32 @@ pub fn parse_pox_request(body: &[u8]) -> Result<PoxRequest, AutodiscoverError> {
 }
 
 fn dns_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+    if name.len() > 253 {
+        return false;
+    }
+    let Some((_, tld)) = name.rsplit_once('.') else {
+        return false;
+    };
+    // URL parsers can interpret a numeric final label as IPv4, including hex.
+    if !tld.bytes().any(|b| b.is_ascii_alphabetic())
+        || tld
+            .strip_prefix("0x")
+            .or_else(|| tld.strip_prefix("0X"))
+            .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        || ["localhost", "internal", "local"]
+            .iter()
+            .any(|suffix| tld.eq_ignore_ascii_case(suffix))
+    {
+        return false;
+    }
+    name.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 // SMTP dot-atom addresses with a DNS domain. Preserve local-part case.
@@ -245,23 +262,10 @@ fn validate_email(email: &str) -> Result<(), AutodiscoverError> {
                     .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_~`{|}".contains(&b))
         })
         || !dns_name(domain)
-        || !domain
-            .rsplit_once('.')
-            .is_some_and(|(_, tld)| tld.bytes().any(|b| b.is_ascii_alphabetic()))
     {
         return Err(InvalidEmail);
     }
     Ok(())
-}
-
-fn valid_host(host: &str) -> bool {
-    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        return ip.parse::<Ipv6Addr>().is_ok();
-    }
-    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return host.parse::<Ipv4Addr>().is_ok();
-    }
-    dns_name(host)
 }
 
 fn https_endpoint(url: &str) -> bool {
@@ -272,22 +276,27 @@ fn https_endpoint(url: &str) -> bool {
         || !url
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~:/?[]@!$&'()*+,;=%".contains(&b))
-        || !valid_url_text(url)
     {
         return false;
     }
-    let authority = rest.split(['/', '?']).next().unwrap_or_default();
-    if !authority.ends_with(']') {
-        if let Some((host, port)) = authority.rsplit_once(':') {
-            return valid_host(host)
-                && port.bytes().all(|b| b.is_ascii_digit())
-                && port.parse::<u16>().is_ok_and(|n| n != 0);
-        }
+    if url.contains('%')
+        && decode_query_component(url).is_none_or(|text| text.bytes().any(|b| b.is_ascii_control()))
+    {
+        return false;
     }
-    valid_host(authority)
+    // Both networks require DNS names. A colon can only introduce a port.
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
+    match authority.split_once(':') {
+        Some((host, port)) => {
+            dns_name(host)
+                && port.bytes().all(|b| b.is_ascii_digit())
+                && port.parse::<u16>().is_ok_and(|n| n != 0)
+        }
+        None => dns_name(authority),
+    }
 }
 
-/// One network's Exchange server name and absolute HTTPS service URLs.
+/// One network's bare Exchange FQDN and absolute HTTPS URLs with DNS hosts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Endpoints<'a> {
     pub server: &'a str,
@@ -315,7 +324,7 @@ impl Settings<'_> {
         }
         validate_email(self.email)?;
         for endpoint in [self.internal, self.external] {
-            if !valid_host(endpoint.server) {
+            if !dns_name(endpoint.server) {
                 return Err(InvalidEndpoint);
             }
             for url in [
@@ -632,6 +641,8 @@ mod tests {
             "a@b_.org",
             "a@b.org.",
             "a@b.123",
+            "a@host.LOCAL",
+            "a@127.0x1",
             "a@example.org\nBcc:x",
             &long,
         ] {
@@ -652,6 +663,103 @@ mod tests {
         }
     }
 
+    fn assert_invalid_settings(s: &Settings<'_>, input: &str) {
+        assert_eq!(build_pox_response(s), Err(InvalidEndpoint), "{input}");
+        assert_eq!(
+            build_get_user_settings_response(s),
+            Err(InvalidEndpoint),
+            "{input}"
+        );
+    }
+
+    fn assert_invalid_url(url: &str) {
+        let mut s = settings();
+        s.external.ews_url = url;
+        assert_invalid_settings(&s, url);
+        assert_eq!(
+            build_get_user_settings_request(s.email, url),
+            Err(InvalidEndpoint),
+            "{url}"
+        );
+        let mut s = settings();
+        s.internal.oab_url = url;
+        assert_invalid_settings(&s, url);
+    }
+
+    #[test]
+    fn rejects_ip_literals_and_local_names_on_both_networks() {
+        for host in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.0.1",
+            "100.64.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.18.0.1",
+            "8.8.8.8",
+            "[::]",
+            "[::1]",
+            "[fe80::1]",
+            "[fd00::1]",
+            "[ff02::1]",
+            "[2001:db8::1]",
+            "[::ffff:127.0.0.1]",
+            "[::127.0.0.1]",
+            "[64:ff9b::a9fe:a9fe]",
+            "[2606:4700:4700::1111]",
+            "localhost",
+            "metadata",
+            "mail.LocalHost",
+            "metadata.google.internal",
+            "mail.LOCAL",
+            "mail.123",
+            "2130706433",
+            "0177.0.0.1",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "127.0X1",
+            "0x7f.0x0.0x0.0x1",
+        ] {
+            assert_invalid_url(&format!("https://{host}/ews"));
+            assert_invalid_url(&format!("https://{host}:443/ews"));
+        }
+    }
+
+    #[test]
+    fn server_fields_require_bare_dns_names() {
+        for server in [
+            "[::1]",
+            "[2606:4700:4700::1111]",
+            "[mail.example.org]",
+            "8.8.8.8",
+            "mail.example.org:443",
+            "metadata",
+        ] {
+            let mut s = settings();
+            s.internal.server = server;
+            assert_invalid_settings(&s, server);
+            let mut s = settings();
+            s.external.server = server;
+            assert_invalid_settings(&s, server);
+        }
+    }
+
+    #[test]
+    fn rejects_percent_encoded_ascii_controls_in_paths_and_queries() {
+        for byte in (0..=0x1f).chain([0x7f]) {
+            assert_invalid_url(&format!("https://mail.example.org/a%{byte:02X}b"));
+            assert_invalid_url(&format!("https://mail.example.org/?q=%{byte:02x}"));
+        }
+        let url = "https://mail.example.org/a%20b?q=%C3%A9";
+        let xml = build_get_user_settings_request(settings().email, url).unwrap();
+        assert!(xml.contains(url));
+    }
+
     #[test]
     fn rejects_insecure_or_ambiguous_endpoints_and_xml_controls() {
         for url in [
@@ -668,16 +776,10 @@ mod tests {
             "https://a b",
             "https://example.org/\0",
             "https://example.org/%xx",
+            "https://example.org/%FF",
             "https://example.org/#fragment",
         ] {
-            let mut s = settings();
-            s.external.ews_url = url;
-            assert_eq!(build_pox_response(&s), Err(InvalidEndpoint));
-            assert_eq!(build_get_user_settings_response(&s), Err(InvalidEndpoint));
-            assert_eq!(
-                build_get_user_settings_request(s.email, url),
-                Err(InvalidEndpoint)
-            );
+            assert_invalid_url(url);
         }
         let mut s = settings();
         s.internal.mapi_address_book_url = "http://example.org";
@@ -711,10 +813,12 @@ mod tests {
     #[test]
     fn builds_matching_soap_envelopes() {
         let s = settings();
-        let req =
-            build_get_user_settings_request(s.email, "https://[::1]:443/autodiscover.svc?a=1&b=2")
-                .unwrap();
-        assert!(req.contains("https://[::1]:443/autodiscover.svc?a=1&amp;b=2</a:To>"));
+        let req = build_get_user_settings_request(
+            s.email,
+            "https://mail.example.org:443/autodiscover.svc?a=1&b=2",
+        )
+        .unwrap();
+        assert!(req.contains("https://mail.example.org:443/autodiscover.svc?a=1&amp;b=2</a:To>"));
         assert!(req.contains("<GetUserSettingsRequestMessage>"));
         assert!(req.contains("<Mailbox>Sam&amp;Co@example.org</Mailbox>"));
         let reply = build_get_user_settings_response(&s).unwrap();
