@@ -3,6 +3,7 @@
 
 #[cfg(feature = "artifact")]
 pub mod artifact;
+pub mod eas_policy;
 #[cfg(feature = "wire")]
 pub mod input;
 #[cfg(feature = "wire")]
