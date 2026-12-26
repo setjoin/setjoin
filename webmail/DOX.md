@@ -2973,6 +2973,23 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP custom field lifecycle (T09)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT09.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+The [preregistered samples](src/lib/erp/erpCardT09.test.ts) cover one company-visible
+field. The fixture supplies a complete snapshot, normal authorization, an unexpired
+writer grant and rows locked in ascending key order. Creation and upgrade cover
+every row. A failed backfill leaves the old definition and values readable.
+References prevent withdrawal. Withdrawal retains values and blocks further writes.
+
+T01 scope and F1–F9 freeze, T06 authorization, T07 guards and the same-build
+rescan are synthetic receipt inputs. Reference and Rust observations require
+distinct receipts. Execution remains on hold. There is no live server, UI,
+database, Odoo or migration execution. Rows 16 and 21, their link to row 20
+and the T11 handoff still require independently authorized host evidence.
+This model grants no rollout approval and covers neither T79 nor T80.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
