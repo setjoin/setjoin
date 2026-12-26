@@ -2424,6 +2424,22 @@ The server owns signing, fresh authority, evidence and publication checks.
 Replacement readiness remains off. A confirmed deletion request names the
 project, run or artifact and means the request was accepted.
 
+### Windows Outlook Classic fresh profiles (A09, #980)
+
+[Stage 0](src/lib/mail/classicAutodiscoverIsolation.ts) and its
+[tests](src/lib/mail/classicAutodiscoverIsolation.test.ts) are pure TypeScript,
+synthetic only and default OFF. Each of two approved isolated Windows labs
+pairs fresh reference Exchange and candidate profiles on the same Classic
+build. Use independent copies of the same sample and a provisioned synthetic
+account. Keep redacted steps, values, differences and review on the receipt.
+
+Check approved HTTPS redirects, sign-in prompts, identity, direct MAPI/HTTP
+read and write, and online NSPI lookup separately. Protocol failures, identity
+mismatches and fallback stop the assessment. IMAP and EWS alone cannot prove
+direct access. Missing evidence stays pending. Local consistency leaves live
+server, UI, Windows device and isolated original-client comparison pending.
+Existing profiles and cache redownloads remain separate under A12.
+
 ### Legacy Outlook profile and cache scope (A12, #1058)
 
 [`assessLegacyProfileCacheScope`](src/lib/acceptance/legacyProfileCacheScope.ts)
