@@ -13,6 +13,7 @@ pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;
 pub mod cutover_preflight;
 pub mod cutover_receipt;
+pub mod delegate_calendar_acl_guard;
 pub mod delegate_inbox_guard;
 pub mod delegate_send_audit;
 pub mod delegate_send_policy;

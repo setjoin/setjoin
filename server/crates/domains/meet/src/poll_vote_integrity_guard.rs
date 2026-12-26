@@ -139,6 +139,14 @@ fn label(raw: &str, limit: usize, invalid: Denial) -> Result<String, Denial> {
     Ok(owned)
 }
 
+// Compare lowercase words with one separator per word, preserving display text.
+// Meet has no unicode-normalization dependency, so this does not apply NFC.
+fn option_key(text: &str) -> impl Iterator<Item = char> + '_ {
+    text.split_whitespace()
+        .flat_map(|word| word.chars().chain([' ']))
+        .flat_map(char::to_lowercase)
+}
+
 impl PollVoteIntegrityGuard {
     /// Create a draft with immutable zero-based option IDs in display order.
     /// A limit of one selects single-choice voting.
@@ -168,12 +176,10 @@ impl PollVoteIntegrityGuard {
             .map_err(|_| Denial::Capacity)?;
         for raw in options {
             let option = label(raw, MAX_OPTION_BYTES, Denial::InvalidOptions)?;
-            if labels.iter().any(|prior| {
-                prior
-                    .chars()
-                    .flat_map(char::to_lowercase)
-                    .eq(option.chars().flat_map(char::to_lowercase))
-            }) {
+            if labels
+                .iter()
+                .any(|prior| option_key(prior).eq(option_key(&option)))
+            {
                 return Err(Denial::InvalidOptions);
             }
             labels.push(option);
@@ -354,6 +360,23 @@ mod tests {
                 Some(Denial::InvalidSelectionLimit)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_options_collapse_whitespace_only_for_comparison() -> Result<(), Denial> {
+        let create = |options: &[&str]| {
+            PollVoteIntegrityGuard::create(AUTH, HOST, "Q", options, 1, Privacy::Standard)
+        };
+        for duplicate in ["Ä  B", " ä\u{a0}\u{3000}b ", "Ä\u{2003}B"] {
+            assert_eq!(
+                create(&["ä b", duplicate]).err(),
+                Some(Denial::InvalidOptions)
+            );
+        }
+        let mut poll = create(&[" Ä  B ", "ÄB"])?;
+        poll.start(AUTH, HOST)?;
+        assert_eq!(poll.view(AUTH, HOST)?.options, &["Ä  B", "ÄB"]);
         Ok(())
     }
 
