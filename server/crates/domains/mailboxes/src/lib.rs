@@ -17,6 +17,7 @@ pub mod exchange_claim;
 pub mod import_export;
 pub mod inbox_rule_quota;
 pub mod lifecycle;
+pub mod mailbox_move_plan;
 pub mod mailbox_quota;
 pub mod mailboxes;
 pub mod migration;
