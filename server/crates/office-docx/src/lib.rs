@@ -155,6 +155,7 @@ pub mod flow;
 pub mod footnote_integrity_guard;
 pub mod footnote_ref_guard;
 pub mod footnote_ref_integrity;
+pub mod footnotes_part_guard;
 pub mod header_footer_guard;
 pub mod header_footer_sections;
 pub mod hyperlink_scheme_guard;
