@@ -136,7 +136,9 @@ async fn authenticated(
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         return reply;
     }
-    if !soap_content_type(request.headers()) {
+    if request.headers().contains_key(header::CONTENT_ENCODING)
+        || !soap_content_type(request.headers())
+    {
         return reject(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let body = match input::read_body(&mut request, ews_soap::MAX_BODY_BYTES).await {
@@ -215,6 +217,7 @@ struct Soap<'a> {
 
 impl<'a> Soap<'a> {
     fn body(text: &'a str) -> Result<Self, StatusCode> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut reader = NsReader::from_str(text);
         reader.config_mut().expand_empty_elements = true;
         reader
@@ -316,6 +319,7 @@ impl<'a> Soap<'a> {
         let raw = std::str::from_utf8(text).map_err(|_| BAD)?;
         if raw.is_empty()
             || raw.len() > 2048
+            || raw.contains('&')
             || raw.contains("]]>")
             || !raw.bytes().all(|b| b.is_ascii_graphic())
         {
@@ -587,6 +591,30 @@ mod tests {
         "<m:Unsubscribe><m:SubscriptionId>opaque</m:SubscriptionId></m:Unsubscribe>";
 
     #[tokio::test]
+    async fn rejects_any_content_encoding_before_soap_dispatch() {
+        for value in ["gzip", "identity", ""] {
+            let mut request = post(envelope(UNSUBSCRIBE));
+            request
+                .headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(value));
+            refused(request, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
+        }
+    }
+
+    #[test]
+    fn accepts_a_utf8_bom_before_the_declaration_or_envelope() {
+        for prefix in ["\u{feff}", "\u{feff}<?xml version='1.0' encoding='UTF-8'?>"] {
+            let xml = format!("{prefix}{}", envelope(UNSUBSCRIBE));
+            assert!(matches!(
+                decode(xml.as_bytes()),
+                Ok(EwsRequest::Subscription(SubscriptionRequest::Unsubscribe {
+                    subscription_id
+                })) if subscription_id == "opaque"
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_entities_oversize_deep_and_ambiguous_documents() {
         let xml = envelope(UNSUBSCRIBE);
         let dtd = "<!DOCTYPE x [<!ENTITY remote SYSTEM 'https://example.org/entity'>]>";
@@ -598,6 +626,8 @@ mod tests {
         for invalid in [
             format!("{dtd}{}", xml.replace("opaque", "&remote;")),
             xml.replace("opaque", "&remote;"),
+            xml.replace("opaque", "a&b"),
+            xml.replace("opaque", "opaque&"),
             xml.replace("opaque", " opaque "),
             xml.replace("opaque", &nested),
             xml.replace("opaque", "<!DOCTYPE x>"),
