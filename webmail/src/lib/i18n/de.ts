@@ -9175,6 +9175,15 @@ const de: Record<string, string> = {
 
   // ── CommandBar & SplitButton UI-Komponenten (#739) ──
   "commandBar.moreActions": "Weitere Aktionen",
+  "quickCommands.title": "Schnellzugriff",
+  "quickCommands.edit": "Schnellzugriff anpassen",
+  "quickCommands.pin": "„{name}“ anheften",
+  "quickCommands.unpin": "„{name}“ lösen",
+  "quickCommands.up": "„{name}“ nach oben verschieben",
+  "quickCommands.down": "„{name}“ nach unten verschieben",
+  "quickCommands.empty": "Keine Befehle angeheftet",
+  "quickCommands.reset": "Standardbefehle wiederherstellen",
+  "quickCommands.unsaved": "Änderungen konnten auf diesem Gerät nicht gespeichert werden. Sie können beim Verlassen verloren gehen.",
   "splitButton.moreOptions": "Weitere Optionen",
   "mail.trash_review.action": "In den Papierkorb verschieben",
   "mail.trash_review.already_in_trash": "Diese Nachricht befindet sich bereits im Papierkorb",
