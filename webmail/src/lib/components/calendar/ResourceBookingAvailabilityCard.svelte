@@ -21,6 +21,11 @@
 
 	export type BookingStatus = 'available' | 'tentative' | 'conflict' | 'approval_required' | 'declined';
 
+	function parseInstant(value: string): number {
+		// Date.parse otherwise interprets an offset-free time in the viewer's zone.
+		return /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN;
+	}
+
 	// Preview only. Selecting a time never authorizes or submits a booking.
 	function statusFor(slot: BookingSlot, policy: CalendarResource['bookingPolicy']): BookingStatus {
 		if (slot.declined) return 'declined';
@@ -73,16 +78,33 @@
 		);
 	});
 
+	const formatters = $derived.by(() => {
+		void $locale;
+		const { timeZone } = resource;
+		// Intl may accept numeric offsets and ambiguous abbreviations such as PST.
+		// Use region names (including Etc/*) or the explicit zero-offset names.
+		if (typeof timeZone !== 'string' || !/^(?:UTC|GMT|[A-Za-z_]+\/\S+)$/i.test(timeZone)) return null;
+		try {
+			const day = new Intl.DateTimeFormat(localeCode(), { timeZone, dateStyle: 'medium' });
+			const clock = new Intl.DateTimeFormat(localeCode(), {
+				timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
+			});
+			return { day, clock };
+		} catch {
+			return null;
+		}
+	});
+
 	const rows = $derived.by(() => {
 		void $locale;
-		const { timeZone, bookingPolicy, minimumLeadMinutes } = resource;
-		const day = new Intl.DateTimeFormat(localeCode(), { timeZone, dateStyle: 'medium' });
-		const clock = new Intl.DateTimeFormat(localeCode(), {
-			timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'shortOffset'
-		});
+		const { bookingPolicy, minimumLeadMinutes } = resource;
+		const validLead = Number.isFinite(minimumLeadMinutes) && minimumLeadMinutes >= 0 &&
+			Number.isFinite(nowMs) && nowMs >= 0;
 		const percent = new Intl.NumberFormat(localeCode(), { style: 'percent', maximumSignificantDigits: 4 });
 
 		function timeRange(start: number, end: number) {
+			if (!formatters || !Number.isFinite(start) || !Number.isFinite(end) || start >= end) return null;
+			const { day, clock } = formatters;
 			const startDay = day.format(start);
 			const endDay = day.format(end);
 			const from = clock.formatToParts(start);
@@ -96,20 +118,19 @@
 		}
 
 		return slots.map((slot) => {
-			const start = Date.parse(slot.start);
-			const end = Date.parse(slot.end);
+			const start = parseInstant(slot.start);
+			const time = timeRange(start, parseInstant(slot.end));
 			const amount = slot.conflictPercentage;
-			const validTime = Number.isFinite(start) && Number.isFinite(end) && start < end;
 			const validAmount = Number.isFinite(amount) && amount >= 0 && amount <= 100;
-			const status = validTime && validAmount ? statusFor(slot, bookingPolicy) : null;
+			const status = time && validLead && validAmount ? statusFor(slot, bookingPolicy) : null;
 			const disabled = !status || status === 'conflict' || status === 'declined';
 			return {
 				slot, status, disabled,
 				// Retire the native checked state if a refresh replaces or blocks this interval.
 				key: JSON.stringify([resource.id, slot.id, slot.start, slot.end, disabled]),
-				time: validTime ? timeRange(start, end) : label('Invalid time', '时间无效', 'Ungültige Zeit'),
+				time: time ?? label('Invalid time', '时间无效', 'Ungültige Zeit'),
 				percentage: validAmount ? percent.format(amount / 100) : null,
-				shortNotice: validTime && start - nowMs < minimumLeadMinutes * 60_000
+				shortNotice: time !== null && validLead && start - nowMs < minimumLeadMinutes * 60_000
 			};
 		});
 	});
@@ -246,6 +267,7 @@
 	section:focus-visible, .slot:has(:focus-visible) { box-shadow: var(--focus-ring); }
 
 	@media (forced-colors: active) {
+		.slot .status::before { forced-color-adjust: none; background: CanvasText; }
 		.slot { border-color: ButtonBorder; }
 		.slot:has(:disabled) { border-color: GrayText; }
 		.slot:has(:checked) { border-color: Highlight; }

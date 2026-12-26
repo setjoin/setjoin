@@ -89,7 +89,11 @@
 
 	let toolbar: HTMLDivElement;
 	let focused = $state<Command | null>(null);
-	type Operation = { family: Props['family']; result: 'pending' | 'accepted' | 'rejected' | 'failed' };
+	type Operation = {
+		family: Props['family'];
+		readOnly: boolean;
+		result: 'pending' | 'accepted' | 'rejected' | 'failed';
+	};
 	let operation = $state.raw<Operation | null>(null);
 	const feedback = $derived(operation?.result);
 	const working = $derived(busy || feedback === 'pending');
@@ -97,9 +101,11 @@
 	const blocked = $derived(working || unavailable || error);
 	const failure = $derived(error ? labels.error : feedback === 'failed' ? labels.failed : '');
 
-	// An old editor's promise must not announce a result in the new editor.
+	// Retire pending requests and their feedback when the editor or review access changes.
 	$effect.pre(() => {
-		if (operation && operation.family !== family) operation = null;
+		if (operation && (unavailable || operation.family !== family || operation.readOnly !== readOnly)) {
+			operation = null;
+		}
 	});
 
 	function actionFor(type: Command): OfficeReviewAction | null {
@@ -124,7 +130,7 @@
 		const action = actionFor(type);
 		if (!action || !onReview) return;
 		const hadFocus = toolbar.contains(document.activeElement);
-		const request: Operation = { family, result: 'pending' };
+		const request: Operation = { family, readOnly, result: 'pending' };
 		operation = request;
 		let result: Operation['result'] | null = null;
 		try {
@@ -135,7 +141,7 @@
 			result = 'failed';
 		}
 		if (operation !== request) return;
-		operation = result ? { family, result } : null;
+		operation = result ? { ...request, result } : null;
 		await tick();
 		if (hadFocus && toolbar?.isConnected && (document.activeElement === document.body ||
 			toolbar.querySelector('button:disabled:focus'))) {
@@ -146,7 +152,9 @@
 	function keydown(event: KeyboardEvent, index: number) {
 		if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.shiftKey) return;
 		if (event.altKey) {
-			const match = commands.find(item => !item.disabled && shortcuts[item.type] === event.key.toUpperCase());
+			// macOS Option can produce a symbol or a dead key instead of the letter.
+			const letter = /^[a-z]$/i.test(event.key) ? event.key.toUpperCase() : /^Key([A-Z])$/.exec(event.code)?.[1];
+			const match = commands.find(item => !item.disabled && shortcuts[item.type] === letter);
 			if (!match) return;
 			event.preventDefault();
 			event.stopPropagation();
