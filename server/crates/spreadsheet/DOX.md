@@ -1861,6 +1861,90 @@ require the Euro Currency Tools add-in for EUROCONVERT. Its activation and
 supported code list can vary by installation. Setjoin evaluates the plain
 function locally without loading an add-in or fetching rates.
 
+### X23 engineering functions
+
+`src/eval/engineering.rs` implements 20 scalar functions for #1097. They use
+the C02 dependency graph, argument evaluation and cache rules. Function names
+are case-insensitive, including XLSX `_xlfn.BIT*` calls. Wrong argument counts
+and multi-cell scalar arguments give `#VALUE!`.
+
+| Input | Functions | Signed range |
+| --- | --- | --- |
+| Binary | `BIN2DEC BIN2HEX BIN2OCT` | −512 through 511 |
+| Octal | `OCT2BIN OCT2DEC OCT2HEX` | −536870912 through 536870911 |
+| Hexadecimal | `HEX2BIN HEX2DEC HEX2OCT` | −549755813888 through 549755813887 |
+| Decimal | `DEC2BIN DEC2HEX DEC2OCT` | Truncate toward zero, then enforce the destination range |
+
+For binary, octal and hexadecimal inputs, blank cell references count as zero
+and explicit empty text gives `#NUM!`.
+Base strings take one through ten digits, including leading zeros. Hex input
+accepts either case. The sign bit belongs to the full 10-, 30- or 40-bit
+word. Invalid digits, length or narrowing give `#NUM!`. Decimal results are
+numbers. Other results are uppercase text. Errors in `places` propagate and
+multi-cell ranges give `#VALUE!` even for negative results. Negative results
+always use ten two's-complement digits regardless of the scalar width.
+For zero or positive results, `places` truncates toward zero before validation.
+The zero-padded width must be 1 through 10 and fit all digits or the result
+is `#NUM!`.
+
+`BITAND BITOR BITXOR BITLSHIFT BITRSHIFT` take unsigned integers from 0
+through 281474976710655. Shift counts are integers from −53 through 53.
+Negative counts reverse direction. Fractional operands, out-of-range inputs
+and results exceeding 48 bits give `#NUM!`.
+
+`DELTA` tests exact equality and `GESTEP` tests greater than or equal. Both
+return numeric 1 or 0 and default the second argument to zero. Numeric text
+uses C02 number parsing. Booleans and nonnumeric text give `#VALUE!` for
+these comparisons.
+
+#### CONVERT unit table
+
+`CONVERT(number, from_unit, to_unit)` matches the following case-sensitive
+symbols without trimming. Whole symbols take precedence over prefixes.
+Unknown units and incompatible families give `#N/A`, even when both unknown
+names are identical. A non-finite result gives `#NUM!`. The first column
+names each reference scale used by `src/eval/engineering/units.rs`.
+
+| Family (reference) | Symbols accepting decimal prefixes | Unprefixed only |
+| --- | --- | --- |
+| Mass (g) | `g u` | `sg lbm ozm grain cwt shweight uk_cwt lcwt hweight stone ton uk_ton LTON brton` |
+| Distance (m) | `m ang ly pc parsec` | `mi survey_mi Nmi in ft yd ell Picapt Pica pica` |
+| Time (s) | `s sec` | `yr day d hr mn min` |
+| Pressure (Pa) | `Pa p atm at mmHg Torr` | `psi` |
+| Force (N) | `N dyn dy pond` | `lbf` |
+| Energy (J) | `J e c cal eV ev Wh wh` | `HPh hh flb BTU btu` |
+| Power (W) | `W w` | `HP h PS` |
+| Magnetism (T) | `T ga` | |
+| Temperature (K) | `K kel` | `C cel F fah Rank Reau` |
+| Volume (m³) | `l L lt` and cubes of `m ang ly` | `tsp tspm tbs oz cup pt us_pt uk_pt qt uk_qt gal uk_gal barrel bushel` and cubes of `ft in mi Nmi Picapt Pica pica yd` |
+| Area (m²) | `ar` and squares of `m ang ly` | `uk_acre us_acre ha Morgen` and squares of `ft in mi Nmi Picapt Pica pica yd` |
+| Information (bit) | `bit byte` | |
+| Speed (m/s) | `m/h m/hr m/s m/sec` | `admkn kn mph` |
+
+Append `2` or `^2` for squares and `3` or `^3` for cubes. The exponent
+includes the prefix, so `cm3` means 10⁻⁶ m³. Liter prefixes apply once.
+One year is 365.25 days. `Pica` and `Picapt` are 1/72 inch and `pica` is
+1/6 inch. `gal` is the US liquid gallon. At 0 °C the readings are 32 °F,
+273.15 K, 491.67 Rank and 0 Reau.
+
+Use at most one prefix. Decimal prefixes in descending powers of ten are
+`Y Z E P T G M k h da d c m u n p f a z y` with exponents
+`24 21 18 15 12 9 6 3 2 1 -1 -2 -3 -6 -9 -12 -15 -18 -21 -24`.
+`e` also denotes 10. Information alone accepts binary prefixes
+`ki` or `Ki`, then `Mi Gi Ti Pi Ei Zi Yi` for powers of two from 10 to
+80 in steps of 10.
+
+Run `cargo test -p setjoin-spreadsheet --test x23_eng_conv` from `server/`.
+The suite checks reference values and nested inverse conversions with
+absolute error at most `1e-12 * max(1, abs(expected))`. Tests near absolute
+zero use a relative error limit of `1e-12` for nonzero Kelvin and Rankine
+conversions so rounding to zero fails. Base text, integer results, errors
+and workbook cache comparisons are exact. All 20 functions run against clean
+and deliberately poisoned XLSX caches, an A1 edit, incremental and full
+recalculation, and save/reopen. Native Windows Excel LTSC 2024 parity remains
+pending, including unit factors, aliases, prefix acceptance, coercion and
+saved workbook recalculation.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

@@ -27,6 +27,8 @@ mod continuous;
 
 mod financial;
 
+mod engineering;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2666,6 +2668,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "CONVERT" | "DELTA" | "GESTEP" | "BITAND" | "BITOR" | "BITXOR" | "BITLSHIFT" | "BITRSHIFT" | "BIN2OCT" | "BIN2DEC" | "BIN2HEX" | "OCT2BIN" | "OCT2DEC" | "OCT2HEX" | "DEC2BIN" | "DEC2OCT" | "DEC2HEX" | "HEX2BIN" | "HEX2OCT" | "HEX2DEC") => engineering::evaluate(name, args).unwrap_or_else(Value::Error),
         "COUPDAYBS" | "COUPDAYS" | "COUPDAYSNC" | "COUPNCD" | "COUPNUM" | "COUPPCD" | "PRICE" | "YIELD" | "DURATION" | "MDURATION" | "ODDFPRICE" | "ODDFYIELD" | "ODDLPRICE" | "ODDLYIELD" | "PRICEDISC" | "YIELDDISC" | "DISC" | "INTRATE" | "RECEIVED" | "PRICEMAT" | "YIELDMAT" | "ACCRINTM" | "ACCRINT" | "TBILLEQ" | "TBILLPRICE" | "TBILLYIELD" => bonds::evaluate(name, args, ctx),
         "IRR" | "MIRR" | "NPV" | "XIRR" | "XNPV" | "FVSCHEDULE" | "CUMIPMT" | "CUMPRINC"
         | "IPMT" | "ISPMT" | "PMT" | "PPMT" | "EFFECT" | "FV" | "NOMINAL" | "NPER"
