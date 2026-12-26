@@ -8,6 +8,7 @@
 //! frozen Go does and returns their JSON text unchanged.
 #![forbid(unsafe_code)]
 pub mod booking_mail;
+pub mod booking_slots;
 pub mod carddav;
 pub mod contacts;
 pub mod dav;
