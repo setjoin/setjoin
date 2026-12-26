@@ -3,6 +3,7 @@
 pub mod attachment_ext_block_guard;
 pub mod attachment_sandbox_gate;
 pub mod authority;
+pub mod auto_reply_suppression_guard;
 pub mod connector_tls_pin_guard;
 pub mod disclaimer_idempotence;
 pub mod dlp_pattern_gate;
