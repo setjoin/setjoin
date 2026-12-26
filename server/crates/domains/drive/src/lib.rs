@@ -6,6 +6,7 @@ pub mod git_merge_trees;
 pub mod git_pack_index;
 pub mod git_repo_engine;
 pub mod git_smart_http;
+pub mod git_subrepo_mount;
 pub mod git_version_graph;
 pub mod lfs_multipart_plan;
 pub mod lfs_pointer;
