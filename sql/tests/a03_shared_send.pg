@@ -22,6 +22,9 @@ SELECT ok((SELECT from_addr=:'shared' AND sender_addr=:'personal'
   WHERE mailbox_id=:r AND sender_addr=:'personal'),'behalf sender reaches MIME and JMAP');
 SELECT is((SELECT sending_sent_today FROM mailboxes WHERE id=:s),2,'one quota increment per handoff');
 SELECT is((SELECT count(*) FROM outbound_queue_hot WHERE mailbox_id=:s),2::bigint,'blind handoffs exactly once');
+SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('bad',:'item'::jsonb ||
+  '{"onSendUndoWindowSeconds":"not an integer"}'))#>>'{notCreated,bad,type}',
+  'invalidProperties','invalid undo interval fails before dispatch');
 
 -- One hash and message id in separate partitions cannot bridge authority.
 INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type)
@@ -41,8 +44,5 @@ SELECT ok(mail_attachment_readable(repeat('b',64),:actor,:d),'personal access in
 SELECT is(mail_render_wire(E'From: old@test\nSender: old@test\nBcc: hidden@test\n hidden\nResent-X: private\nReturn-Path: old@test\nDisposition-Notification-To: old@test\nSubject: ok\n\nbody',
   '{"wire_from_name":"Shared","wire_from":"shared@test"}'),
   E'From: "Shared" <shared@test>\r\nSubject: ok\r\n\r\nbody','LF draft normalized without private headers');
-SELECT is(jmap_email_submission_set(:s,:actor,jsonb_build_object('bad',:'item'::jsonb ||
-  '{"onSendUndoWindowSeconds":"not an integer"}'))#>>'{notCreated,bad,type}',
-  'invalidProperties','invalid undo interval fails before dispatch');
 SELECT * FROM finish();
 ROLLBACK;

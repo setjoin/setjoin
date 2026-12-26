@@ -1000,7 +1000,13 @@ BEGIN
       spam_headers=CASE WHEN v_snapshot ? 'spam_headers' THEN
         COALESCE(spam_headers,'{}')||(v_snapshot->'spam_headers') ELSE spam_headers END
     WHERE mailbox_id=p_mailbox_id AND id=v_id AND received_at=p_source_received_at;
-    PERFORM public.tag_message(v_id,p_source_received_at,'Sent',p_mailbox_id,'schedule',true);
+    IF NOT EXISTS (
+      SELECT 1 FROM public.message_tags
+      WHERE message_id=v_id AND received_at=p_source_received_at
+        AND tag_id=public.get_tag_id('Sent',p_mailbox_id)
+    ) THEN
+      PERFORM public.tag_message(v_id,p_source_received_at,'Sent',p_mailbox_id,'schedule',true);
+    END IF;
     IF current_setting('app.skip_retention',true) IS DISTINCT FROM 'true' THEN
       PERFORM public.tag_retention(v_id,p_source_received_at,p_mailbox_id);
     END IF;
