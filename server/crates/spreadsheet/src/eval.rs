@@ -23,6 +23,8 @@ mod criteria;
 #[path = "functions_x14.rs"]
 mod functions_x14;
 
+mod continuous;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
@@ -2665,6 +2667,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
         }
         _ => crate::functions_x03::evaluate(name, args.iter().cloned().map(Value::coerce_number))
             .unwrap_or_else(|| crate::functions_x02::evaluate(name, args)),
+        _ => continuous::evaluate(name, args, ctx),
     }
 }
 

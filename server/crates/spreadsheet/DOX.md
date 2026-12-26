@@ -1429,6 +1429,71 @@ initialization, season detection, optimizer convergence, error metrics and
 confidence radii need comparison against a recorded native build. These
 tolerances describe synthetic tests only.
 
+### Continuous distributions (X17, #1091)
+
+`src/eval/continuous.rs` accepts scalar arguments through C02 coercion,
+including numeric or boolean cumulative flags. TRUE selects the CDF and
+FALSE selects the density. Evaluation also recognizes the OOXML `_xlfn.`
+prefix on these functions and preserves the stored formula spelling.
+`src/eval/continuous/special.rs` implements the binary64 methods locally.
+
+- `GAMMA` uses a factorial product for positive integers through 171 and
+  reflection with a reduced sine argument for negative nonintegers. Zero
+  and negative integers are poles. `GAMMALN` and `GAMMALN.PRECISE` require
+  positive arguments. Both use the same nine-term Lanczos log gamma
+  (g = 7) with one recurrence step below 0.5.
+- `BETA.DIST` and `BETA.INV` use optional lower and upper bounds (defaults
+  0 and 1) with lower strictly below upper. The density includes the
+  reciprocal interval width. The CDF uses a modified Lentz continued
+  fraction for the regularized incomplete beta, swapping shapes and
+  complementing above (a+1)/(a+b+2). The inverse reflects upper tails
+  before rescaling unless the quantile lies in the lower half.
+- `GAMMA.DIST` and `GAMMA.INV` use shape and scale. The regularized
+  incomplete gamma uses the lower power series for scaled x below
+  shape + 1 and a modified Lentz fraction for the upper tail otherwise.
+  Both families form densities in log space. For large arguments the
+  kernels use Stirling corrections through the inverse fifteenth power
+  starting at 8 and a series for ln(1+d) minus d near zero.
+- Beta and gamma inverses use bracketed Newton steps with bisection on
+  ordered positive floating-point representations at least every third
+  step. Beta starts on [0,1]. Gamma brackets above by
+  a + sqrt(2at) + t for shape a and t = -ln(1-p), evaluating the upper
+  tail directly for p above 0.5. Solvers stop at adjacent floats or a
+  residual within four machine epsilons of the target tail in relative
+  terms. The limit is 192 steps. Series and fractions use four machine
+  epsilons and at most 16,384 iterations per call. Their iterations
+  count against the existing evaluation work budget.
+- `NORM.S.DIST`, `NORM.DIST` and `LOGNORM.DIST` use the normal density
+  `PHI` or the erfc identity with upper gamma Q(1/2,z²/2). `GAUSS` uses
+  half the signed lower ratio to retain precision near zero. `NORM.S.INV`,
+  `NORM.INV` and `LOGNORM.INV` use Acklam's rational approximation with
+  one Halley refinement in the smaller tail. The lognormal pair applies
+  the natural logarithm and its Jacobian or exponentiates the quantile.
+- `EXPON.DIST` takes a rate. `WEIBULL.DIST` takes shape and scale. Both
+  CDFs use `exp_m1` for small arguments. `FISHER` and `FISHERINV` use
+  inverse hyperbolic tangent and hyperbolic tangent.
+
+All five distribution inverses require 0 < p < 1, including `BETA.INV`.
+Shapes, scales, rates and standard deviations must be positive. Beta
+observations must lie within their bounds, lognormal observations must
+be positive and gamma, exponential and Weibull observations must be
+nonnegative. `FISHER` requires |x| < 1. Domain errors, poles, singular
+endpoint densities, nonconvergence and nonfinite outputs give `#NUM!`.
+Invalid scalar coercions give `#VALUE!`. Input errors propagate.
+
+`tests/x17_dist_continuous.rs` checks closed forms, reference values,
+symmetry, inverse round-trips and seven-point CDF derivatives with an
+absolute error limit of 1e-12 times max(1, |reference|). Selected tail
+and inverse checks require relative error at most 1e-12, including
+p = 1e-10 and a normal round-trip at 1e-100. Upper-tail references use
+the represented binary64 input. These targets cover the tested values.
+Underflow or rounding to an endpoint can lose a tail entirely, so the
+round-trip tolerance does not extend past representable quantiles.
+Clean and deliberately poisoned XLSX packages exercise all 19 functions,
+first evaluation, incremental recalculation after an A1 edit, full
+recalculation and save/reopen. Native Windows Excel LTSC 2024 comparison
+of values, errors and saved formulas remains pending.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
