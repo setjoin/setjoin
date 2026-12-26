@@ -15,6 +15,7 @@ pub mod custody_transfer_receipt;
 pub mod discovery_scope_cap;
 pub mod disposition_review_flow;
 pub mod dlp_exchange_policy;
+pub mod dlp_rule_priority_guard;
 pub mod ediscovery_bundle_verify;
 pub mod ediscovery_export_manifest;
 pub mod ediscovery_hold;
