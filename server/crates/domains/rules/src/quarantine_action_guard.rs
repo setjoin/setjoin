@@ -155,9 +155,10 @@ impl Guard {
     }
 
     /// Use principals from the same request. Admin permissions are aggregated
-    /// across assignments. Verify that one live tenant-wide assignment grants
-    /// this exact permission in this tenant. Return false on lookup failure,
-    /// wildcard, global-only, OU-only or scope-set-only evidence.
+    /// across assignments. Verify that one live assignment grants this exact
+    /// permission for the actor's tenant (global unrestricted `domain_scope IS
+    /// NULL, scope_type IS NULL` or tenant-wide). Return false on lookup
+    /// failure, wildcard, foreign-domain, OU-only or scope-set-only evidence.
     pub fn evaluate(
         &mut self,
         user: &UserPrincipal,

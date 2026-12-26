@@ -115,30 +115,35 @@ impl<'a> ReferralChaseBlockGuard<'a> {
             return Err(ChaseError::Transport(ReferralError::InvalidUri));
         }
 
-        // Enforce exact host allowlist before transport.prepare consumes a hop
-        // on suffix matches against disallowed subdomains.
-        if let Some(after_scheme) = uri
-            .strip_prefix("ldaps://")
-            .or_else(|| uri.strip_prefix("LDAPS://"))
-        {
-            let authority = after_scheme
-                .split(['/', '?', '#'])
-                .next()
-                .unwrap_or(after_scheme);
-            let host_port = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, rest)| rest);
-            let host = if host_port.starts_with('[') {
-                host_port
-            } else {
-                host_port.split(':').next().unwrap_or(host_port)
-            };
-            if !query
-                .allowed_hosts
-                .iter()
-                .any(|allowed| allowed.eq_ignore_ascii_case(host))
-            {
-                return Err(ChaseError::Transport(ReferralError::HostDenied));
+        // Only short-circuit valid ASCII-graphic ldaps:// (case-insensitive)
+        // subdomain hits that would otherwise pass suffix matching in
+        // ReferralGuard::prepare and burn a hop, preserving InvalidUri on
+        // malformed URIs.
+        if uri.bytes().all(|b| b.is_ascii_graphic()) {
+            if let Some((scheme, rest)) = uri.split_once("://") {
+                if scheme.eq_ignore_ascii_case("ldaps") {
+                    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+                    let host = authority.strip_suffix(":636").unwrap_or(authority);
+                    let exact = query
+                        .allowed_hosts
+                        .iter()
+                        .any(|allowed| allowed.eq_ignore_ascii_case(host));
+                    let subdomain = !exact
+                        && host
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                        && query.allowed_hosts.iter().any(|allowed| {
+                            host.len() > allowed.len()
+                                && host.as_bytes().get(host.len() - allowed.len() - 1)
+                                    == Some(&b'.')
+                                && host
+                                    .get(host.len() - allowed.len()..)
+                                    .is_some_and(|tail| tail.eq_ignore_ascii_case(allowed))
+                        });
+                    if subdomain {
+                        return Err(ChaseError::Transport(ReferralError::HostDenied));
+                    }
+                }
             }
         }
 
@@ -513,6 +518,30 @@ mod tests {
             assert_eq!(
                 guard.prepare(ACTOR, 7, Anonymous, SECOND).err(),
                 Some(ReferralLimit)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn denied_subdomain_does_not_burn_hop_and_preserves_invalid_uri() -> Result<(), ChaseError> {
+        let mut guard = query(1, 4)?;
+        for sub in [
+            "ldaps://sub.dc.example.org",
+            "Ldaps://sub.dc.example.org",
+        ] {
+            assert_eq!(
+                guard.prepare(ACTOR, 7, Anonymous, sub).err(),
+                Some(Transport(ReferralError::HostDenied))
+            );
+        }
+        assert!(guard.prepare(ACTOR, 7, Anonymous, URI).is_ok());
+
+        for bad in ["ldaps://127.0.0.1", "ldaps://dc.example.org\0"] {
+            let mut g = query(1, 4)?;
+            assert_eq!(
+                g.prepare(ACTOR, 7, Anonymous, bad).err(),
+                Some(Transport(ReferralError::InvalidUri))
             );
         }
         Ok(())
