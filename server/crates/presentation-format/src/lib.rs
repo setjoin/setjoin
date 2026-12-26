@@ -27,8 +27,8 @@
 //! * slides made of `p:sp` text shapes (ordinary text boxes or shapes bound to
 //!   a text placeholder via `p:ph`) and an optional solid/gradient/theme
 //!   background; no non-text placeholder roles, pictures, groups, tables,
-//!   charts, media, SmartArt, comments, notes, OLE objects, animations,
-//!   transitions or unknown extensions;
+//!   charts, media, SmartArt, comments, notes or OLE objects;
+//! * slide transitions and an independent [object animation timeline](animation);
 //! * slide layouts, one or more slide masters, themes, presentation properties,
 //!   view properties, table styles, core properties and app properties that are
 //!   preserved byte-for-byte (a layout's content placeholders can seed a new
@@ -81,6 +81,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod animation;
 mod archive;
 mod document;
 pub mod master_layout;
@@ -99,6 +100,11 @@ mod proptest_test;
 #[cfg(test)]
 mod tests;
 
+pub use animation::{
+    AnimationClass, AnimationEffect, AnimationError, AnimationFrame, AnimationPlayer,
+    AnimationStart, AnimationStartMode, AnimationStep, AnimationTimeline, AnimationValue,
+    MotionPath, MotionPoint, TimingXml,
+};
 pub use document::{open, OpenOutcome, PresentationDocument, ReadOnlyPresentation};
 pub use model::{
     EditError, ObjectId, ParagraphSnapshot, PlaceholderKind, PlaceholderRef, PresentationSnapshot,

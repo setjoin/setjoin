@@ -18,7 +18,8 @@ sound metadata, timing, unknown preservation and unified preview/playback
 timeline, and the D06 (#1141) basic/directional variant catalog
 (`basic_transition_variant_catalog`), `p14:reveal` `<mc:AlternateContent>`
 compatibility emission and deterministic keyframe/occlusion/black-frame
-compositing model (`src/transition_render.rs`) are implemented and tested
+compositing model (`src/transition_render.rs`), and the D12 (#1106) object
+animation editor and virtual clock are implemented and tested
 **inside this library only**. Native
 PowerPoint LTSC 2024 re-open, round-trip, playback, timing, media,
 typography, missing-font prompts, overflow prompts, layout reapplication,
@@ -48,7 +49,9 @@ Admitted package parts (everything else is `UnsupportedPart`):
 
 Slides may contain only `p:sp` text shapes (simple or rich paragraphs), a
 background, `clrMapOvr`, and at most one `p:transition` (or
-`mc:AlternateContent` whose branches wrap solely `p:transition`). A `p:sp` may
+`mc:AlternateContent` whose branches wrap solely `p:transition`), followed by
+at most one [object timing tree](#object-animations-motion-paths-and-triggers-1106).
+A `p:sp` may
 be an ordinary text box or bind to a layout placeholder through exactly one
 `p:ph` inside `p:nvSpPr/p:nvPr`. Only
 text placeholder roles are admitted: `title`, `body`, `ctrTitle`, `subTitle`,
@@ -65,8 +68,8 @@ of the general edit surface.
 
 No pictures, groups, tables, charts, SmartArt,
 media, OLE, comments, notes, thumbnail/printer settings, custom XML, macros,
-digital signatures, animations (`p:timing`), unknown presentation children or
-unknown extension lists. External relationships, broken/unsupported
+digital signatures, unknown presentation children or unknown extension
+lists outside the preserved transition and timing subtrees. External relationships, broken/unsupported
 relationships, non-UTF-8 XML, DTDs, comments/PIs and inconsistent slides or
 sections are read-only; inconsistent slides include multiple `p:sldId`
 entries resolving to the same slide part. `pptm`/VBA and OLE compound
@@ -270,10 +273,67 @@ read-only in the PPTX slice and are supplied by the caller.
   second display blanks the old and new destinations in order before
   rebinding.
 
+## Object animations, motion paths and triggers (#1106)
+
+`src/animation/` contains the D12 object timeline, PresentationML codec and
+deterministic player. Use `PresentationDocument::slide_animations` to obtain a
+copy-on-write `AnimationTimeline`. Insert, replace, remove or reorder steps by
+zero-based index, then call `set_slide_animations` to commit one revision.
+An unchanged or rejected edit adds no history. An empty timeline clears the
+authored timing tree, retaining the container when needed to preserve other
+content. The snapshot and slideshow deck carry the typed timeline. Each
+target and optional trigger must identify an actual shape on that slide.
+The standalone D03 model can check both with `validate_objects`.
+
+- **Playback.** An initial with/after group runs on slide entry. Each
+  `advance_click` consumes one main click group. `fire_trigger(ObjectId)`
+  launches all groups for that shape once per visit. With/after steps
+  follow the preceding step in their group, including in triggered groups.
+  Delay is added to the previous start or the end of all repetitions.
+  `tick` visits crossed starts in timestamp and step order. `starts` records
+  slide, step, object and virtual milliseconds. Synthetic checks require
+  zero drift and test both edges of the inclusive 100 ms observation limit.
+- **Rendering.** `awaiting_entrance` identifies initially hidden targets.
+  `active_frames` gives the current iteration, progress and sampled effect.
+  `render_frames` includes held end values. The supported presets are
+  appear, fade, fly in, zoom, pulse, spin, grow/shrink, RGB color change,
+  disappear, fade out, fly out and absolute normalized motion. Paths use
+  an initial M, explicit L or cubic C segments, optional closing Z and
+  optional OOXML E. Coordinates are decimals in [0,1]. Segments receive
+  equal time. Cubics use de Casteljau interpolation.
+- **Lifecycle.** Pause suppresses active output and ignores input and
+  elapsed time. Resume retains delayed work and consumed triggers. Cancel
+  drops the visit. `jump_to_slide` starts a fresh visit in either direction.
+  The slideshow controller exposes `animations`, `fire_trigger`,
+  `pause_animations` and `resume_animations` separately from the presenter
+  timer. Its manual click first cancels an active transition, then on
+  subsequent clicks consumes main animation groups before slide advance.
+  Every slide change, replay, exit and cancel clears the previous visit.
+  Animation events never enter transition counts. The player accepts only
+  slide identities and typed timelines, with no notes or raw XML.
+- **OOXML.** `AnimationTimeline::to_xml` emits `p:timing/p:tnLst` with a
+  main sequence and independent interactive sequences. `p:cond` click
+  targets are separate from `p:cBhvr` effect targets. Reserved time-node
+  IDs encode interleaving across these sequences. `TimingXml::parse` and
+  `with_timeline` support standalone round trips. Edits replace only
+  recognized sequences and preserve surrounding bytes, including build
+  lists and unknown extension siblings. Noncanonical imported sequences
+  can be replayed when understood, but a rewrite that cannot verify the
+  entire sequence is refused. Invalid targets, malformed trees and
+  unsupported presets fail package admission with the original bytes.
+- **Limits.** Per slide, 256 steps, 1–100 repeats, 0–3,600,000 ms delay,
+  1–600,000 ms duration, 4,096 bytes and 128 segments per path. Timing XML
+  is capped at 2 MiB, 24,000 nodes and depth 32 inside the shared XML limits.
+
+`tests/animation_d12.rs` exercises the clock, XML, D03 identity, keyframes
+and controller. `src/animation/tests.rs` covers synthetic PPTX revisions,
+save/reopen and duplication. Native LTSC 2024 comparison, device start
+times, pixel rendering and UI integration remain unverified.
+
 ## Slide transitions, sound, timing and unknown preservation (#1104)
 
 `src/transition.rs` adds the pure D05 per-slide transition slice (`SlideTransition`,
-separate from object animations `p:timing`, which remain read-only, and from
+separate from object animations `p:timing` and from
 Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
 
 - **Supported profile.** `None`, `Fade` (`thruBlk`), `Push` (`l`/`r`/`u`/`d`),
@@ -309,12 +369,13 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
   `TransitionProgressed` -> `TransitionCompleted` -> `AutoAdvanceArmed` (if
   `advTm` set) -> `AutoAdvanceTriggered`. Manual click cancels an active
   transition and stops its sound without advancing past the current slide, and
-  advances when idle/completed only if `advClick` is true. Explicit cancel,
+  advances when idle/completed only after main click groups are consumed
+  and `advClick` is true. Explicit cancel,
   jump, slide switch, exit and repeat playback leave zero residual transition
   or audio state and never leak `SpeakerNotes` into `AudienceFrame`.
 - **Unverified / out of scope.** Native PowerPoint LTSC 2024 playback, easing
-  curves, ±100 ms start-time accuracy, Morph rendering, `p:timing` object
-  animations, binary audio embedding/playback (`ppt/media/*`), and desktop/web
+  curves, ±100 ms device start-time accuracy, Morph rendering,
+  binary audio embedding/playback (`ppt/media/*`), and desktop/web
   UI wiring remain **未验 / UNVERIFIED**.
 
 ### Basic transition variants and keyframe/occlusion model (#1141)
@@ -376,6 +437,7 @@ Morph `p159:morph`, which is preserved verbatim as `TransitionEffect::Unknown`).
 
 ```powershell
 cd server
+cargo fmt -p setjoin-presentation-format -- --check
 cargo test --locked -p setjoin-presentation-format
 cargo clippy --locked -p setjoin-presentation-format --all-targets -- -D warnings -D clippy::disallowed_methods
 ```

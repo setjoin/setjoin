@@ -18,6 +18,7 @@ use crate::transition::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSlide {
+    pub animations: crate::AnimationTimeline,
     pub hidden: bool,
     pub shapes: Vec<ParsedShape>,
     pub transition: Option<SlideTransition>,
@@ -124,6 +125,7 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
     let mut c_sld: Option<Node<'_, '_>> = None;
     let mut clr_map_ovr = 0usize;
     let mut transition: Option<SlideTransition> = None;
+    let mut timing = None;
     for candidate in element_children(root) {
         if is_el(candidate, PM_NS, "cSld") {
             if c_sld.replace(candidate).is_some() {
@@ -133,6 +135,10 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
             clr_map_ovr += 1;
             if clr_map_ovr > 1 {
                 return Err(slide_reason(format!("{part}: duplicate p:clrMapOvr")));
+            }
+        } else if is_el(candidate, PM_NS, "timing") {
+            if timing.replace(candidate).is_some() {
+                return Err(slide_reason(format!("{part}: duplicate p:timing")));
             }
         } else if is_el(candidate, PM_NS, "transition") {
             if transition.is_some() {
@@ -189,7 +195,19 @@ pub(crate) fn parse_slide(part: &str, xml: &str) -> Result<ParsedSlide, ReadOnly
     let sp_tree = sp_tree.ok_or_else(|| slide_reason(format!("{part}: p:cSld has no p:spTree")))?;
 
     let shapes = parse_sp_tree(part, sp_tree)?;
+    let animations = timing
+        .map(crate::animation::parse_slide_timing)
+        .transpose()
+        .map_err(|e| slide_reason(format!("{part}: p:timing: {e}")))?
+        .unwrap_or_default();
+    if !animations.steps().is_empty() {
+        let ids: BTreeSet<_> = shapes.iter().map(|s| s.id).collect();
+        animations
+            .check_targets(|id| ids.contains(&id.0))
+            .map_err(|e| slide_reason(format!("{part}: p:timing: {e}")))?;
+    }
     Ok(ParsedSlide {
+        animations,
         hidden,
         shapes,
         transition,
