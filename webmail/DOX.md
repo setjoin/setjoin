@@ -1682,6 +1682,19 @@ Quotes, thread links, search, summary sources, attachments and offline recovery
 use the same visible message metadata. Live server enforcement, UI integration,
 second-device recovery and an authorized isolated Teams comparison remain pending.
 
+#### Silent channel history import (H06, #1184)
+
+[`channelHistoryImportSilent.ts`](src/lib/migration/channelHistoryImportSilent.ts)
+and its [synthetic cases](src/lib/migration/channelHistoryImportSilent.test.ts)
+model one source team and channel in pure TypeScript. Stage 0 stays default OFF.
+Preview returns counts only. Restore requires an isolated target and returns a
+frozen in-memory archive. Both require separate channel approval and explicit
+notification suppression. No push, email or mention delivery is wired.
+Retries check source message IDs against the prior archive. Member reads use
+the current join window and require existing attachment access on both sides.
+Live server enforcement, UI, second-device checks and an authorized isolated
+Teams comparison remain unverified.
+
 #### Cross-organization chat boundary (G18, #1189)
 
 [`federationBoundary.ts`](src/lib/collab/federationBoundary.ts) and its
