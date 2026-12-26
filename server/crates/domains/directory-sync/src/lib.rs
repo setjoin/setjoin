@@ -8,6 +8,7 @@ pub mod ad;
 pub mod ldap;
 pub mod observers;
 pub mod scim;
+pub mod split_domain;
 pub mod sql;
 
 pub use sql::SQL_CONTRACTS;
