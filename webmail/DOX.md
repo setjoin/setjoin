@@ -428,6 +428,21 @@ Live server authorization, rendered UI and browser E2E verification remain pendi
 - Forgot password opens local account-support instructions. Opening or dismissing help sends no request. The Edge recovery operations are submission endpoints. This deployment exposes no verified browser page for them. `/recover` handles [deleted mail recovery](#deleted-mail-recovery).
 - `/setup` displays localized readiness, local `mailctl bootstrap-admin` and `mailctl restore` guidance, and an explicit sample-address substitution. Operator secrets stay on the server. One mount owns the `/setup/status` request and two-second follow-up timer. Language changes update the copy without restarting the probe. Explicit `false` records an open setup. Explicit `true` or a 404 after that observed `false` returns to `/` by replacement. Initial 404, unavailable or malformed replies keep polling. Unmount cancels the request and timer.
 
+#### AD login and session revocation (T06, #16)
+
+The [pure Stage 0 contract](src/lib/mail/adSessionRevocationEvidence.ts) and
+[synthetic cases](src/lib/mail/adSessionRevocationEvidence.test.ts) stay default OFF.
+During an AD outage, fresh verification and AD-dependent renewal fail explicitly
+without local password fallback. A read uses the same unexpired session and epoch.
+For AD disablement and forced sign-out, measure discovery and propagation separately.
+After the server confirms the epoch change, the first request on each selected
+path must be denied for revocation before token expiry. Elapsed time to each
+observed denial includes probe delay. Changed source fingerprints yield `STALE`.
+
+Live verification remains pending on #2, an approved identity and session bridge,
+a dedicated AD lab, server enforcement, UI and device runs, and isolated Exchange
+comparison. Synthetic consistency grants no access or rollout approval.
+
 ---
 
 ### Inbox (`src/routes/inbox/+page.svelte`)
@@ -1115,6 +1130,21 @@ IDs must match independently. This model stays **default OFF** and changes
 no authority, capability or route. Live server checks, desktop and narrow
 UI checks and [E2E verification](e2e/DOX.md#team-actions-901) remain pending.
 
+#### Quick note to shared page (E05, #1109)
+
+The [pure Stage 0 model](src/lib/notes/sharedPageCopy.ts) is default OFF and
+uses [synthetic inputs](src/lib/notes/sharedPageCopy.test.ts) only. The author
+must choose a shared section and its full audience. Review shows members,
+selected note text and the count of excluded mail references. Only selected,
+explicitly enabled reference IDs can pass, and only when the author and every
+reader already have mail access. Mail bodies, attachments and grants never
+transfer. Cancellation yields no page. Confirmation rechecks the preview and
+returns one independent snapshot per attempt.
+
+Live server authorization and idempotent writes, UI integration, second-device
+checks and the approved isolated Outlook Classic and OneNote comparison with
+two readers remain pending.
+
 ### Tasks (`src/routes/tasks/+page.svelte`)
 
 Task reads and updates remain tied to the login that sent them. A late
@@ -1359,6 +1389,19 @@ external saves or document comments.
 with mocked handoffs. Cross-family parity verification with native Windows
 Office LTSC 2024 desktop and OS screen readers (NVDA and Narrator) remains
 pending for Word, Excel and PowerPoint (#1064).
+
+### Excel LTSC 2024 function catalog (C10, #995)
+
+`src/lib/office/ltsc2024FunctionCatalog.ts` is a pure, default-OFF Stage 0
+model with synthetic fixtures in `ltsc2024FunctionCatalog.test.ts`. It joins
+the alphabetical and category indexes by spelling, preserves aliases and
+index differences such as JIS, and excludes Microsoft 365-only and preview
+entries. Assign each discovery a work package. A version lock describes
+the supplied Windows build, language, region and redacted input, wizard
+and reopen observations. It compares supplied SHA-256 digests without
+fetching catalogs or opening workbooks. Sign-off stays pending. Live server
+and UI integration, device checks and authorized comparisons with isolated
+Excel originals remain pending.
 
 ### Collaborative file conflicts (F13, #1120)
 
@@ -2114,6 +2157,22 @@ requires review before replay. Views omit credentials and raw errors.
 Live server, UI and E2E verification remain pending, including narrow screens,
 keyboard and screen reader checks. Permissions and rollout gates are unchanged.
 
+#### Mail migration failure recovery (T09, #20)
+
+The [Stage-0 contract](src/lib/migration/mailFailureRecoveryDelta.ts) and
+[tests](src/lib/migration/mailFailureRecoveryDelta.test.ts) use pure TypeScript
+and synthetic IDs only. The feature stays OFF by default. One new message
+reaches the target after cutover and before failure. Check the committed
+prefix and resumed inserts, queue delivery, target write ownership and one
+readable copy of every original and new message. DNS rollback alone fails.
+Changed run or source evidence returns `STALE` to root. Missing or historical
+evidence cannot establish a match.
+
+Live Exchange lab status stays pending after a synthetic match. #19, isolated
+old and new servers, a safe failure drill, UI and device readback and a live
+comparison still need verification. This grants no write transfer or source
+retirement and proves no recovery beyond the sample.
+
 ### User settings
 
 | Route                              | File                                             | Contents                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -2481,6 +2540,33 @@ secrets appear only as masked markers. No live settings or audit records change.
 Server receipts and permissions, UI focus and screen reader behavior, localized
 narrow layouts and browser E2E verification remain pending for W23.
 
+### First-round candidate review (J01, #1010)
+
+The [pure Stage-0 model](src/lib/governance/firstRoundCandidateAdjudication.ts)
+groups 68 expected original IDs across apps. The [tests](src/lib/governance/firstRoundCandidateAdjudication.test.ts)
+use synthetic records. The original roster and owner decisions remain unverified.
+Each proposal records its dated source, version, scope, duplicate target, evidence
+and expected versus actual outcome. Missing evidence, changed or unsigned records,
+device checks and Classic lifecycle conflicts stay pending. The retirement date
+is preserved. A signed review can recommend a merge, evidence retention or a new
+requirement. It cannot adopt a requirement or assign implementation.
+
+Rollout remains OFF. Live server validation, review UI, device checks with
+app-specific minimum samples and independent product comparisons remain pending.
+
+### Rolling audit adjudication (J03, #1012)
+
+The [pure TypeScript model](src/lib/governance/rollingAuditAdjudication.ts) and
+[synthetic tests](src/lib/governance/rollingAuditAdjudication.test.ts) cover
+Stage 0 only, default OFF. Each of 68 slots stays pending until product scope,
+dated sources, version differences, expected and actual findings, duplicate checks
+and an owner decision are recorded. Only public GA evidence before the last two
+rounds can support a proposal. Preview, tenant notices and independent reports
+stay separate. Retired items cannot enter scope. No decision creates a requirement.
+
+The original 68 records and owner sign-off remain unverified. Live server validation,
+review UI, device checks and product comparisons remain pending.
+
 ### Cross-app applicability evidence (J04, #1013)
 
 The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
@@ -2543,6 +2629,22 @@ as appropriate. Both need exactly 64 lowercase hexadecimal characters.
 The server owns signing, fresh authority, evidence and publication checks.
 Replacement readiness remains off. A confirmed deletion request names the
 project, run or artifact and means the request was accepted.
+
+### Windows Outlook Classic fresh profiles (A09, #980)
+
+[Stage 0](src/lib/mail/classicAutodiscoverIsolation.ts) and its
+[tests](src/lib/mail/classicAutodiscoverIsolation.test.ts) are pure TypeScript,
+synthetic only and default OFF. Each of two approved isolated Windows labs
+pairs fresh reference Exchange and candidate profiles on the same Classic
+build. Use independent copies of the same sample and a provisioned synthetic
+account. Keep redacted steps, values, differences and review on the receipt.
+
+Check approved HTTPS redirects, sign-in prompts, identity, direct MAPI/HTTP
+read and write, and online NSPI lookup separately. Protocol failures, identity
+mismatches and fallback stop the assessment. IMAP and EWS alone cannot prove
+direct access. Missing evidence stays pending. Local consistency leaves live
+server, UI, Windows device and isolated original-client comparison pending.
+Existing profiles and cache redownloads remain separate under A12.
 
 ### Legacy Outlook profile and cache scope (A12, #1058)
 
@@ -2609,6 +2711,20 @@ checks, UI integration and desktop and narrow-screen E2E verification remain
 pending. Use isolated fixtures for deployment, import, backup and restore.
 
 ### Shared / library (`src/lib/`)
+
+#### Twelve-round family review (J02, #1011)
+
+The [pure Stage 0 model](src/lib/governance/twelveRoundFamilyAdjudication.ts)
+and [synthetic tests](src/lib/governance/twelveRoundFamilyAdjudication.test.ts)
+join 65 candidate records and 17 downgrade proposals to the first-round and
+unverified lists by original number. These counts describe coverage only.
+Notes, duplicates and first-round matches add no scope. Open disputes, missing
+evidence and device checks stay pending. Only explicit owner approval of the
+current record can produce a simulated delivery commitment.
+
+J02 stays OFF by default. Original records and scope await owner verification.
+Live server approval checks, UI, device testing and authorized product comparisons
+remain pending. No product acceptance or rollout is granted.
 
 **JMAP client (`src/lib/jmap/`):**
 
@@ -2760,6 +2876,21 @@ Only a fresh read can restore actions after a missing or unconfirmed result.
 
 - Browser connectivity helpers: `isOnline`, `onNetworkChange` (legacy IndexedDB `action_queue` in `src/lib/db/offline.ts` deleted; offline mutations persist exclusively in native SQLCipher `action_queue`).
 
+#### Offline note edits and reconnect conflicts (#1110)
+
+The [pure Stage 0 model](src/lib/notes/offlineConflictRecovery.ts) and
+[synthetic tests](src/lib/notes/offlineConflictRecovery.test.ts) are default-OFF.
+Cold opens require an unexpired account, device and source grant. Check private
+pages, shared copies and mail references separately. Recheck access before
+showing either version or proposing a write. Compare the original revision,
+local draft and current head before choosing merged text, a separate copy or
+either version. A changed comparison invalidates the choice. Unknown receipts
+pause replay. Confirmed retries propose no second write.
+
+Live server authorization, atomic revision checks and durable receipts, recovery
+UI, device cache invalidation and the approved isolated OneNote comparison
+with two independent offline devices remain unverified.
+
 #### Notes dual-endpoint reconciliation (#1115)
 
 [The pure model](src/lib/notes/dualEndpointSync.ts) and [synthetic cases](src/lib/notes/dualEndpointSync.test.ts)
@@ -2785,6 +2916,23 @@ reference and candidate environments. Record existing profiles and cache
 redownloads separately. Compare identities, deltas and counts after reconnect
 before classifying support, required admin action or unsupported behavior.
 IMAP, standalone EWS and proxy results cannot establish direct compatibility.
+
+#### Standard client mail exchange (A14, #981)
+
+The [pure TypeScript contract](src/lib/mail/standardClientMailExchange.ts) and
+[synthetic tests](src/lib/mail/standardClientMailExchange.test.ts) are Stage 0,
+default OFF. They compare supplied attachment fingerprints and separate SMTP
+submission, receipt, bounce and Sent copies. IMAP and JMAP reconnect checks need
+folder counts, subscription readback and flags. IMAP command acknowledgement
+alone leaves persistence pending. POP retrieval and deletion are comparison
+targets only, with no identified listener or admin switch and no two-way sync.
+
+Live server, UI, standard client and second-device runs and isolated Outlook
+Classic comparison await approval. No equivalence is established. Use independent
+copies of the same synthetic sample and identical steps. Record sample ID and
+digest, builds, role, language, region, configuration and redacted reference and
+observed values per operation. Keep missing evidence pending and block unexplained
+differences. Cite the approved decision for each intentional difference.
 
 #### Collaboration acceptance evidence (#1122)
 
