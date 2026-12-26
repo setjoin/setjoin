@@ -466,6 +466,34 @@ distinguish overlapping addresses. Learned recipients belong to the signed-in
 owner and selected mailbox. An alias within a mailbox shares its history.
 See `stores/mailIsolation.test.ts` and `jmap/scopedReads.test.ts` for synthetic delayed reads and logout.
 
+#### Independent online archive search (#1021)
+
+[`onlineArchiveSearch.ts`](src/lib/mail/onlineArchiveSearch.ts) is a pure
+[synthetic model](src/lib/mail/onlineArchiveSearch.test.ts). Online archive
+requires a distinct mailbox linked to the member's primary. Neither the
+Inbox Archive filter nor storage tiering qualifies. Search excludes foreign,
+held, redacted and unreadable rows before matching, counting or producing
+plain-text snippets. Cursors stay in memory and bind the scope, generation,
+policy, revision and filter. Replace the whole page on revalidation so stale
+or unavailable access clears hits, count and cursor. Restore eligibility
+is advisory. Live discovery, server authorization, search, reading and restore,
+UI and device revocation handling, and isolated Outlook Classic / Exchange
+and native protocol comparisons remain pending.
+
+#### Mail security checks (#982, A16)
+
+[Security checks](src/lib/mail/securityChecks.ts) is a pure evaluator for
+[synthetic metadata](src/lib/mail/securityChecks.test.ts). It returns frozen
+decisions without message content or identifiers. Missing attachment evidence,
+denied access, blocked scans, damaged parts and MIME conflicts withhold the
+body. S/MIME, DKIM, DMARC and ARC verdicts stay separate. Sender warnings or
+inconclusive authentication require manual consent before sending a receipt.
+Requests, local refusal, delivery reports and reported display stay distinct.
+
+Live server evidence and enforcement, UI and device wiring, and isolated
+Outlook Classic comparisons with test certificates and attachment digests
+remain pending. This helper performs no scanning, verification or delivery.
+
 #### Inbox workflows (#902)
 
 Below 1280 CSS pixels the current folder, tag or saved search opens a shared
@@ -566,6 +594,22 @@ The coordinator uses three components in `src/lib/components/mail/`.
 `c` compose · `r` reply · `a` reply-all · `f` forward · `e` archive · `#` delete · `s` star · `z` snooze/undo · `i` mark read · `u` mark unread · `j`/`k` next/prev · `/` search · `Ctrl+K` command palette.
 
 ---
+
+### Cross-terminal notifications and accessibility (#984)
+
+[A18](src/lib/mail/notificationA11yMatrix.ts) defines pure synthetic checks
+for reading, sending and meeting responses in zh/en/de on Windows, macOS,
+Web, iOS and Android. Record keyboard completion and exit, focus, localized
+announcements, reflow at 200% zoom, reduced motion and contrast separately
+from visual and spoken previews, duplicate delivery, reconnect and click
+access. Missing observations stay pending. Lock or sharing uncertainty
+requires redaction. Do Not Disturb suppresses the alert.
+
+No server, UI, service worker or native device wiring changes here. Live
+delivery, second-terminal replay, revocation and the isolated Outlook Classic
+and Windows screen reader comparison remain pending. Keep sample digests,
+builds, role, locale, region, settings, steps and redacted reference and
+candidate results with the eventual review. Unexplained differences cannot pass.
 
 ### Deleted mail recovery
 
@@ -675,6 +719,35 @@ admin-client and i18n Vitest suites on hosted runners. Exercise direct and
 in-app navigation, partial receipts, permission loss, focus return, narrow
 screens and overlapping operations with isolated synthetic fixtures. These
 checks provide no authorization to purge real mail or change release settings.
+
+### Policy archive and controlled export (#1017)
+
+The [pure TypeScript preflight](src/lib/mail/policyArchiveExport.ts) and
+[synthetic tests](src/lib/mail/policyArchiveExport.test.ts) model a scoped
+grant for an exact message list and a UTC date range with an exclusive end.
+Preview reports bytes, attachment counts and overlapping hold and retention
+counts. Confirmation rechecks the current grant and selection. Archive plans
+preserve originals on the server. Export requires explicit sensitivity and
+DLP clearance for every message. Cancellation or revocation invalidates
+the review and manifest when supplied in the current snapshot.
+
+SHA-256 covers metadata with placeholder MIME digests. Live server enforcement,
+byte verification, UI and device wiring, and isolated Outlook Classic comparison
+remain pending. This helper performs no mail changes, downloads or PST moves.
+
+### Mail governance review (#983)
+
+The [pure evaluator](src/lib/mail/governanceReview.ts) and [synthetic tests](src/lib/mail/governanceReview.test.ts)
+separate visible, archived, trashed and recoverable mail from policy expiry.
+An active hold overrides expiry. Incomplete evidence preserves originals.
+Dates include both UTC boundary days. Export review requires a distinct
+authorized approver, an active case, the approved scope and ordered items,
+and permission and audit evidence for each item. The restricted review receipt
+records redactions and withheld exemptions. Logs contain only counts or refusal
+codes. Recheck the receipt against fresh evidence after permission or case changes.
+
+This model performs no deletion or export. Live server evidence, admin UI and
+device integration, and isolated Outlook Classic comparison remain unverified.
 
 ---
 
@@ -899,8 +972,15 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact CRUD**: create/edit/detail modal with displayName, firstName, lastName, company, jobTitle, department, multi-value email array, multi-value phone array, notes, avatar.
 - **Contact photo render**: the list/grid card, the detail modal, and the duplicate-merge cards render the stored contact photo via the `Avatar` `src` prop (blob at `/api/blobs/{blobId}`). The editor saves the verified upload hash and previews the selected file through a local object URL. Replacing the file, closing the editor or unmounting it releases that URL. Local `avatarSrc(c)` helper narrows `ContactCard.avatar` (`string` bare-blobId | `{blobId}`) to the URL; empty/dead/non-image blob → Avatar's initials fallback. (The `SenderCard` avatar is deliberately NOT wired — it needs a sender→contact resolve that carries the photo; see the ponytail note in `SenderCard.svelte`.)
 - **Saving contacts** requires an acknowledgement for the exact creation key or contact ID. Per-item failures keep edits and photo previews in the dialog. Updates omit unchanged photos, including older stored hashes. Only a new selection needs upload verification.
-- **vCard import**: import button → `fetch('/carddav/.../import')`.
-- **Contact import — CSV + vCard (A4)**: "Import CSV" topbar button opens `CsvImportModal.svelte`, which handles **both** `.csv` and `.vcf` (file `accept=".csv,.vcf,text/csv,text/vcard"`; it branches on the chosen file's extension via a `format` state). **CSV** is the 3-step wizard: step 1 POSTs the file to `/contacts/import/csv/preview` (multipart) for `{headers, mapping, sample}`; step 2 lets the user correct the auto-mapping per target field (firstName/lastName/fullName/email/company/jobTitle/phone/notes, index `-1` = not imported) + a dedupe `strategy` (`skip`/`overwrite`); step 3 POSTs file+`addressBookId`+`strategy`+`mapping` JSON to `/contacts/import/csv`. **vCard** is self-describing → it SKIPS the preview/column-map step (no `mapping`), reusing the same `map` step for just the strategy picker (+ a `contacts.vcf.hint` line), then POSTs file+`addressBookId`+`strategy` to `/contacts/import/vcf`. Both show `{imported, skipped, errors}` and emit `onDone` so ContactsApp refreshes. Backend (Go `internal/contacts` handler → `internal/migration` `ImportCSV`/`ImportVCF`) owns parsing + address-book ownership checks; on `imported>0` the handler bumps the contact state token (`notify_contact_state`) so other sessions / `Contact/changes` see the new rows. Keys: `contacts.import.{title,choose_file}`, `contacts.vcf.hint`.
+- **Contact import — CSV + vCard (A4)** opens `CsvImportModal.svelte` from Import CSV.
+  CSV posts the file to `/api/contacts/import/csv/preview` for headers, mapping and a
+  sample. Users can adjust the field mapping (index `-1` skips a column) and choose
+  skip or overwrite before posting the file, address book, strategy and mapping to
+  `/api/contacts/import/csv`. A `.vcf` file skips preview and mapping. The dialog
+  posts the file, address book and strategy to `/api/contacts/import/vcf`.
+  Both display imported, skipped and error counts and emit `onDone` to refresh contacts.
+  The [Rust handler](../server/crates/domains/calendar/src/http/contacts.rs) checks
+  address book ownership, parses cards and notifies other sessions after successful imports.
 - **Personal contact groups (A4)**: a "Groups" sidebar section (non-directory view) lists user-created groups with member counts; "New group" + per-group edit/delete open `ContactGroupModal.svelte` (name + member picker over the `contacts` store list + a free-email input; computes an add/remove member delta on save). Selecting a group filters the main pane to its expanded recipients via `expandGroup`. Backed by the `contactGroups` store and the `ContactGroup/*` JMAP methods. Distinct from admin/SCIM org distribution lists — these are strictly per-mailbox.
 - **Find and merge duplicates** shows a cluster of contacts sharing an address.
   Review one keeper and one removed entry at a time. A changed cluster or
@@ -919,6 +999,29 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **OrgChart** (`OrgChart.svelte`): organizational chart component.
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
+
+#### vCard preview and exchange (#1018)
+
+[Pure TypeScript](src/lib/contacts/vcardExchange.ts) and [synthetic cases](src/lib/contacts/vcardExchange.test.ts)
+cover one UTF-8 vCard 3.0 or 4.0 at a time. Limits are 64 KiB per card, 4 KiB per
+unfolded line, 128 properties and 16 entries per list. Select public names, company,
+department, title, phones, emails and HTTPS references for export. Notes stay out.
+Preview returns plain text and photo alt text without loading resources. Review
+all email or phone matches before choosing fields. No merge writes occur.
+UI, live server and device integration, photo loading policy and the isolated
+Outlook Classic comparison remain pending. Existing import and forwarding are unchanged.
+
+#### Organization address maps (#1019)
+
+`src/lib/contacts/orgAddressMap.ts` is a pure helper with synthetic cases in
+`orgAddressMap.test.ts`. It performs no lookup or navigation. On click, show
+only the approved HTTPS host and whether the service receives the postal
+address (`{address}`) or coordinates (`{lat}` and `{lon}`) in query values.
+Keep the address local for copying. Only explicit confirmation with current
+connectivity, availability and unchanged approved template yields a link.
+Cancel, missing or disabled configuration and invalid inputs yield no link.
+Live server policy and postal fields, localized UI, browser and device
+handoff, and isolated provider and Outlook Classic comparisons remain pending.
 
 #### Personal contacts and calendar sync (#1016)
 
@@ -1072,6 +1175,35 @@ scope or ordering changes and replace earlier pages when `restarted` is true.
 `discoveryViews.test.ts` uses synthetic inputs. Live data, UI invalidation on
 revocation, server checks at open time and isolated OneDrive comparison remain
 pending. The projection cannot recall downloaded plaintext copies.
+
+### Drive retention and disposition preview (#1003)
+
+[`retentionLifecycle.ts`](src/lib/drive/retentionLifecycle.ts) and its
+[synthetic tests](src/lib/drive/retentionLifecycle.test.ts) model per-file and
+per-version decisions with an explicit clock. Each action needs a fresh,
+scoped policy and effective hold lookup. Holds block destructive actions.
+Review approval requires a separate disposition check. Trash, admin-bin
+purge and history pruning have distinct effects. Export checks each item
+and source retirement requires coverage of every listed governance rule.
+The pure preview emits minimal audit metadata and proves no destruction or
+recall of downloaded copies. Live server enforcement and receipts, UI and
+device integration, and isolated OneDrive comparison remain pending.
+
+### Controlled Drive file API and change notifications (#1042)
+
+[`fileApiWebhooks.ts`](src/lib/drive/fileApiWebhooks.ts) is a pure TypeScript
+model with [synthetic tests](src/lib/drive/fileApiWebhooks.test.ts). The trusted
+host supplies current object rights and a fresh grant ID per authorization.
+List, download and version writes require independent grants. Signed cursors
+and deltas bind tenant, space, principal, app, grant, node and purpose.
+Revocation, credential failure or throttling retires the grant immediately.
+
+Only verified subscriptions can send or accept bounded HMAC hints. Unsubscribe
+blocks queued hints too. Poll from the last confirmed delta even if hints are
+lost, and restart listing after token expiry. Replay tracking is in memory.
+Rollout stays off. Live server enforcement, key custody, durable replay checks,
+UI and device wiring, and isolated OneDrive comparison remain pending.
+Downloaded plaintext copies cannot be recalled.
 
 ### Office editor entry points
 
@@ -1331,6 +1463,18 @@ English, Chinese and German summaries keep the original environment pending
 approved isolated comparisons of parameters, return values and trigger order.
 [Synthetic tests](src/lib/extensions/vbaAssessment.test.ts) cover static decisions
 only. Windows Excel and Word comparisons and external dependencies remain unverified.
+
+#### Photo timeline and scans (F15, #1004)
+
+`src/lib/drive/photoScanTimeline.ts` is a pure presentation module with synthetic
+fixtures only. Album references grant no access. Each call checks the current
+owner/share snapshot and exact version digest before grouping or counting.
+Days use the recorded offset, with upload time labeled only when capture data
+is absent. Ambiguous times and scans with inaccessible pages fail closed.
+Scan order and local deskew/OCR metadata preserve original page references
+on processing failure. No location data or media leaves the module.
+Live authorization, preview UI, device capture, PDF generation, OCR and
+isolated OneDrive comparison remain pending. F15 stays off.
 
 ### Guest G4 Drive view-only behavior
 
@@ -1828,6 +1972,37 @@ gateway.
 **Admin layout:** `admin/+layout.svelte` — M2-derived app rail, four-console sidebar (SidebarItem), content column ≤980px, mobile hamburger drawer, RBAC route guard, Assist toggle (gated on `effectiveCapabilities.features.assist`). |
 
 ---
+
+### Cross-app applicability evidence (J04, #1013)
+
+The [pure evaluator](src/lib/admin/applicabilityEvidence.ts) projects tenant-scoped
+rows by app, feature, platform, version and workflow. Business outcome, file round
+trip, legacy client compatibility, permissions and history each need a current,
+approved live result for full availability. A version, build hash, configuration
+digest, policy, role or key revision change invalidates prior evidence. Withdrawal
+and expiry (including exception expiry) also make it stale. Active exceptions
+remain restricted. Missing, ambiguous or synthetic evidence cannot establish a pass.
+
+Only authorized viewers receive rows with reason codes, expected and actual outcomes
+and evidence IDs. Raw materials stay out of the projection. The
+[fixtures](src/lib/admin/applicabilityEvidence.test.ts) are synthetic. Server-side
+authorization and evidence validation, admin UI integration and live device checks
+remain pending. No rollout or product acceptance is implied.
+
+### Platform deployment comparisons (#1055)
+
+[`buildPlatformDeployMatrix`](src/lib/admin/platformDeployMatrix.ts) and its
+[tests](src/lib/admin/platformDeployMatrix.test.ts) use synthetic inputs only.
+Profiles describe planned OS, client, browser and screen reader combinations.
+Supply redacted observations from separate copies of the same fixture. Evidence
+must match the device, builds and configuration. The matrix separates installation,
+workload, entitlement and license blocks from missing prerequisites. Local checks
+cannot establish server, second-device, peripheral, license or revocation results.
+Intentional differences require an approved decision reference.
+
+The pure helper grants no access and performs no cache cleanup. Live status stays
+unverified. Rollout remains off pending approval, server and admin UI integration,
+and isolated comparisons with licensed originals on each device and assistive setup.
 
 ### Exchange replacement assessment
 
