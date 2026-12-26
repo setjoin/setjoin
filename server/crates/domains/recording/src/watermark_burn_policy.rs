@@ -156,7 +156,12 @@ pub fn evaluate_watermark_burn_policy(
     }
     Ok(Watermark {
         xml_text: render(policy.template, request)?,
-        placement: policy.placement,
+        // After range validation, abs only changes negative zero.
+        placement: Placement {
+            opacity,
+            x: x.abs(),
+            y: y.abs(),
+        },
     })
 }
 
@@ -510,6 +515,19 @@ mod tests {
             render_for(&format!("{repeated}x"), Some(&name)).err(),
             Some(OutputTooLong)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn placement_canonicalizes_negative_zero() -> Result<(), PolicyError> {
+        let (access, request) = fixture(Playback);
+        let mut policy = POLICY;
+        policy.placement.x = -0.0;
+        policy.placement.y = -0.0;
+        let placement = evaluate_watermark_burn_policy(policy, access, request)?.placement();
+        assert_eq!(placement.x.to_bits(), 0);
+        assert_eq!(placement.y.to_bits(), 0);
+        assert_eq!(placement.opacity, POLICY.placement.opacity);
         Ok(())
     }
 

@@ -243,9 +243,9 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 	it('switches language with the confirmation open', async () => {
 		mountPanel();
 		await fireEvent.click(wipe());
-		for (const [language, title, status, confirmation, action] of [
-			['zh', 'ActiveSync 设备', '已隔离', '擦除此设备？', '擦除设备'],
-			['de', 'ActiveSync-Geräte', 'In Quarantäne', 'Dieses Gerät löschen?', 'Gerät löschen']
+		for (const [language, title, status, confirmation, action, cancel] of [
+			['zh', 'ActiveSync 设备', '已隔离', '擦除此设备？', '擦除设备', '取消'],
+			['de', 'ActiveSync-Geräte', 'In Quarantäne', 'Dieses Gerät löschen?', 'Gerät löschen', 'Abbrechen']
 		] as const) {
 			setLocale(language);
 			await tick();
@@ -253,6 +253,17 @@ describe('ExchangeMobileDeviceAbqPanel', () => {
 			expect(screen.getByText(status)).toBeVisible();
 			expect(screen.getByRole('dialog', { name: confirmation })).toBeVisible();
 			expect(button(action)).toBeEnabled();
+			expect(button(cancel)).toBeEnabled();
 		}
+	});
+
+	it('uses formal German when a device command fails', async () => {
+		setLocale('de');
+		const { props } = mountPanel();
+		props.onAllow.mockRejectedValueOnce(new Error('Request failed'));
+		await fireEvent.click(button('Zulassen'));
+		expect(await screen.findByRole('alert')).toHaveTextContent(
+			'Anfrage nicht bestätigt. Prüfen Sie vor einem erneuten Versuch den Gerätestatus.'
+		);
 	});
 });

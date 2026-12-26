@@ -13,6 +13,7 @@ pub mod audio_marks;
 pub mod canonical;
 pub mod canvas;
 pub mod capture;
+pub mod conflict_merge_plan;
 pub mod hierarchy_cycle_guard;
 pub mod ink;
 pub mod ink_pdf_export_plan;
@@ -23,6 +24,7 @@ pub mod onenote_import;
 pub mod outlook_import;
 pub mod page_merge;
 pub mod page_tag_acl_index;
+pub mod print_layout_plan;
 #[cfg(test)]
 mod proptest_test;
 pub mod quick_capture_parser;
@@ -34,6 +36,7 @@ pub mod sharing;
 pub mod sql;
 #[cfg(test)]
 mod tests;
+pub mod web_clip_sanitizer;
 
 pub use sql::SQL_CONTRACTS;
 

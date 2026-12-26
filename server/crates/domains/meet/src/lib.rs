@@ -2,6 +2,7 @@
 //! LiveKit SFU, Egress and ASR sidecars are peripherals and never stored here.
 #![forbid(unsafe_code)]
 
+pub mod breakout_timer_guard;
 pub mod caption_redact_guard;
 pub mod dial_in_pstn_policy;
 pub mod host_transfer_guard;
@@ -13,6 +14,7 @@ pub mod rtc;
 pub mod rtc_session_policy;
 pub mod screen_share_office_policy;
 pub mod sql;
+pub mod waiting_room_guard;
 pub mod worker;
 pub use sql::SQL_CONTRACTS;
 

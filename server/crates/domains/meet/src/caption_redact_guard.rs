@@ -216,11 +216,13 @@ fn sanitize(text: &str) -> Result<String, Denial> {
         .try_reserve_exact(text.len())
         .map_err(|_| Denial::Capacity)?;
     for ch in text.chars() {
-        // Unicode General_Category=Cc and the complete Bidi_Control property.
+        // Strip Cc, Bidi_Control, line/paragraph separators, zero-width space
+        // and BOM. Preserve joiners used by scripts and emoji.
         if !ch.is_control()
             && !matches!(
                 ch,
-                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}' | '\u{feff}'
             )
         {
             clean.push(ch);
@@ -271,7 +273,8 @@ mod tests {
         let mut guard = room()?;
         let controls: String = ('\0'..='\u{1f}').chain('\u{7f}'..='\u{9f}').collect();
         let bidi = "\u{061c}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
-        let raw = format!("你好{controls}سلام{bidi}👩\u{200d}💻");
+        let separators = "\u{2028}\u{2029}\u{200b}\u{feff}";
+        let raw = format!("你好{controls}سلام{bidi}{separators}👩\u{200d}💻");
         let expected = "你好سلام👩\u{200d}💻";
         let frame = guard.push(MEMBER, 0, 10, &raw)?;
         assert_eq!(frame.for_viewer(HOST)?.text, expected);
@@ -458,7 +461,7 @@ mod tests {
     #[test]
     fn raw_byte_limit_precedes_stripping_and_blank_results_are_rejected() -> Result<(), Denial> {
         let mut guard = room()?;
-        for raw in ["", "  \u{3000}", "\u{2067}\t\u{202c}\0"] {
+        for raw in ["", "  \u{3000}", "\u{2067}\t\u{202c}\0", "\u{200b}\u{feff}"] {
             assert_eq!(guard.push(HOST, 0, 1, raw).err(), Some(Denial::EmptyText));
         }
         let full = "é".repeat(MAX_SEGMENT_BYTES / 2);

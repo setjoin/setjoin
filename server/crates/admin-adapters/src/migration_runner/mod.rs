@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
+pub mod adaptive_throttle_policy;
 mod auxiliary;
 pub mod contact_task_migrator;
 pub mod cutover_checkpoint;

@@ -28,6 +28,7 @@ pub enum Access {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileLock {
     pub repo: SpaceId,
+    /// Monotonic within this repository. Identify a lock by (repo, id).
     pub id: u64,
     pub path: String,
     pub owner: ActorId,
@@ -103,7 +104,7 @@ fn reserved_device(part: &str) -> bool {
 
 fn repository(key: AuthorityKey) -> Result<SpaceId, LockError> {
     match key.scope {
-        ResourceScope::Drive(repo) => Ok(repo),
+        ResourceScope::Drive(repo) if key.generation != Generation(0) => Ok(repo),
         _ => Err(LockError::Denied),
     }
 }
@@ -112,7 +113,9 @@ fn repository(key: AuthorityKey) -> Result<SpaceId, LockError> {
 pub struct LockTable {
     grants: BTreeMap<(SpaceId, ActorId), (Generation, Access)>,
     locks: BTreeMap<(SpaceId, u64), FileLock>,
-    last_id: u64,
+    // Retain high-water marks after unlock and revocation. Every repository
+    // here has at least one retained grant, so MAX_GRANTS bounds this map.
+    last_id: BTreeMap<SpaceId, u64>,
 }
 
 impl LockTable {
@@ -184,10 +187,8 @@ impl LockTable {
         if self.locks.len() >= MAX_LOCKS || total >= MAX_REPO_LOCKS || owned >= MAX_OWNER_LOCKS {
             return Err(LockError::LimitExceeded);
         }
-        let id = self
-            .last_id
-            .checked_add(1)
-            .ok_or(LockError::LimitExceeded)?;
+        let last_id = self.last_id.entry(repo).or_default();
+        let id = last_id.checked_add(1).ok_or(LockError::LimitExceeded)?;
         let lock = FileLock {
             repo,
             id,
@@ -196,7 +197,7 @@ impl LockTable {
             locked_at_secs: now_secs,
         };
         self.locks.insert((repo, id), lock.clone());
-        self.last_id = id;
+        *last_id = id;
         Ok(lock)
     }
 
@@ -246,7 +247,10 @@ impl LockTable {
                 let latest = self.locks.range((repo, 0)..=(repo, u64::MAX)).next_back();
                 (0, latest.map_or(0, |(_, lock)| lock.id))
             }
-            Some(token) => parse_cursor(token, &prefix, self.last_id)?,
+            Some(token) => {
+                let last_id = self.last_id.get(&repo).copied().unwrap_or_default();
+                parse_cursor(token, &prefix, last_id)?
+            }
         };
         let mut rows = self
             .locks
@@ -393,11 +397,12 @@ mod tests {
                 );
             }
         }
-        let separate = table.lock(elsewhere, "art/car.psd", 43)?;
         assert_eq!(
             table.unlock(elsewhere, lock.id, true, 44, |_| unreachable!()),
             Err(NotFound)
         );
+        let separate = table.lock(elsewhere, "art/car.psd", 43)?;
+        assert_eq!(separate.id, lock.id);
         assert_eq!(
             table.unlock(owner, lock.id, false, 44, |_| unreachable!()),
             Ok(lock.clone())
@@ -480,6 +485,28 @@ mod tests {
     }
 
     #[test]
+    fn zero_generation_cannot_grant_or_revoke_access() -> Result<(), LockError> {
+        let mut table = LockTable::default();
+        let zero = key(1, 1, 0);
+        for role in [Writer, Admin, Revoked] {
+            assert_eq!(table.observe_access(zero, role), Err(Denied));
+        }
+        assert!(table.grants.is_empty());
+        let owner = grant(&mut table, 1, 1, Writer);
+        let lock = table.lock(owner, "a", 1)?;
+        assert_eq!(table.observe_access(zero, Revoked), Err(Denied));
+        assert_eq!(table.lock(zero, "b", 2), Err(Denied));
+        assert_eq!(table.list(zero, None, 1), Err(Denied));
+        assert_eq!(table.verify(zero, None, 1), Err(Denied));
+        assert_eq!(
+            table.unlock(zero, lock.id, true, 2, |_| unreachable!()),
+            Err(Denied)
+        );
+        assert_eq!(table.list(owner, None, 1)?.locks, [lock]);
+        Ok(())
+    }
+
+    #[test]
     fn delayed_revoke_releases_only_its_owner_and_fences_replays() -> Result<(), LockError> {
         let mut table = LockTable::default();
         let admin = key(1, 1, 5);
@@ -527,6 +554,11 @@ mod tests {
         table.lock(elsewhere, "ignored", 5)?;
         let b = table.lock(peer, "a", 5)?;
         let c = table.lock(me, "c", 5)?;
+        assert_eq!((a.id, b.id, c.id), (1, 2, 3));
+        assert_eq!(
+            table.list(elsewhere, Some("2:1:1:1:3"), 1),
+            Err(InvalidCursor)
+        );
         let first = table.list(me, None, 2)?;
         table.lock(elsewhere, "unrelated", 5)?;
         assert_eq!(first, table.list(me, None, 2)?);
@@ -606,15 +638,17 @@ mod tests {
     fn grant_capacity_and_id_exhaustion_fail_closed() -> Result<(), LockError> {
         let mut table = LockTable::default();
         let owner = grant(&mut table, 1, 1, Writer);
-        for actor in 2..=MAX_GRANTS {
+        let other = grant(&mut table, 2, 2, Writer);
+        for actor in 3..=MAX_GRANTS {
             grant(&mut table, 1, actor as i64, Writer);
         }
         let extra = key(2, 1, 1);
         assert_eq!(table.observe_access(extra, Admin), Err(LimitExceeded));
-        table.last_id = u64::MAX - 1;
+        table.last_id.insert(repository(owner)?, u64::MAX - 1);
         let lock = table.lock(owner, "last", 1)?;
         assert_eq!(lock.id, u64::MAX);
         assert_eq!(table.lock(owner, "overflow", 1), Err(LimitExceeded));
+        assert_eq!(table.lock(other, "first", 1)?.id, 1);
         assert_eq!(table.list(owner, None, 2)?.locks, [lock]);
         assert_eq!(table.observe_access(owner, Revoked), Ok(1));
         assert_eq!(table.observe_access(extra, Admin), Err(LimitExceeded));
