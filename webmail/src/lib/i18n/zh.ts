@@ -972,6 +972,8 @@ const zh: Record<string, string> = {
   "tasks.form.list": "列表视图",
   "tasks.form.start": "开始日期",
   "tasks.form.due": "截止日期",
+  "tasks.form.invalidDate": "请输入有效的日期和时间。",
+  "tasks.keyboard.verifyFailed": "无法验证任务访问权限。请在联网后重试。",
   "tasks.form.reminder": "提醒",
   "tasks.form.categories": "分类",
   "tasks.form.category": "分类",

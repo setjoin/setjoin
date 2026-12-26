@@ -1039,6 +1039,8 @@ const de: Record<string, string> = {
   "tasks.form.list": "Listenansicht",
   "tasks.form.start": "Startdatum",
   "tasks.form.due": "Fälligkeitsdatum",
+  "tasks.form.invalidDate": "Geben Sie ein gültiges Datum und eine gültige Uhrzeit ein.",
+  "tasks.keyboard.verifyFailed": "Der Zugriff auf Aufgaben konnte nicht geprüft werden. Versuchen Sie es erneut, sobald Sie verbunden sind.",
   "tasks.form.reminder": "Erinnerung",
   "tasks.form.categories": "Kategorien",
   "tasks.form.category": "Kategorie",

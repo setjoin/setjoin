@@ -17,6 +17,9 @@ type Row = {
 	description: string;
 	categories: string[];
 	checklist: unknown[];
+	dueAt?: string;
+	reminderAt?: string;
+	recurrenceRule?: string;
 };
 
 const h = vi.hoisted(() => {
@@ -118,6 +121,109 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		h.refreshListTaskTarget.mockResolvedValue(undefined);
 		h.taskActivityList.mockResolvedValue([]);
 		h.taskCommentCreate.mockResolvedValue(undefined);
+	});
+
+	it('U09-01 returns Escape to the exact row edit control', async () => {
+		h.tasks.set([alpha, beta, taskRow('13', 'Next', 'needs-action')]);
+		render(TasksApp);
+		const edit = await screen.findByRole('button', { name: 'Edit task — Review policy' });
+		edit.focus();
+		await fireEvent.click(edit);
+		const dialog = await screen.findByRole('dialog', { name: 'Edit task' });
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+		await settled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(edit).toHaveFocus();
+	});
+
+	it('U09-02 describes the schedule and rejects invalid due dates without changing status', async () => {
+		h.tasks.set([{ ...alpha, dueAt: '2024-06-15T10:00', reminderAt: '2024-06-15T09:00' }]);
+		render(TasksApp);
+		const open = await screen.findByRole('button', { name: 'View task — Prepare launch' });
+		expect(open).toHaveAccessibleDescription(/To Do.*Due date.*Reminder/);
+		await fireEvent.click(screen.getByRole('button', { name: 'Edit task — Prepare launch' }));
+		const dialog = within(await screen.findByRole('dialog'));
+		const due = dialog.getByLabelText('Due date') as HTMLInputElement;
+		due.setCustomValidity('invalid');
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		expect(h.updateTask).not.toHaveBeenCalled();
+		expect(due).toHaveFocus();
+		expect(due).toHaveAttribute('aria-invalid', 'true');
+		expect(due).toHaveAccessibleDescription('Enter a valid date and time.');
+		due.setCustomValidity('');
+		await fireEvent.input(due, { target: { value: '2024-06-15T11:00' } });
+		expect(due).not.toHaveAttribute('aria-invalid');
+		await fireEvent.click(dialog.getByRole('button', { name: 'Save' }));
+		expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({ status: 'needs-action', dueAt: '2024-06-15T11:00' }));
+	});
+
+	it('U09-02 focuses the next surviving row and announces one confirmed completion across re-renders', async () => {
+		const rows = [alpha, taskRow('12', '核对周报', 'needs-action'), taskRow('13', 'Next', 'needs-action')];
+		h.statusFilter.set('needs-action');
+		h.tasks.set(rows);
+		render(TasksApp);
+		await vi.waitFor(() => expect(h.loadTasks).toHaveBeenCalledOnce());
+		const changes: string[] = [];
+		const observer = new MutationObserver((records) => {
+			for (const record of records) {
+				const el = record.target instanceof Element ? record.target : record.target.parentElement;
+				const live = el?.closest('[aria-live="polite"]');
+				if (live?.textContent && (record.type === 'characterData' || record.addedNodes.length)) changes.push(live.textContent);
+			}
+		});
+		observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+		const check = screen.getByRole('checkbox', { name: 'Mark task done — 核对周报' });
+		check.focus();
+		h.loadTasks.mockImplementationOnce(async () => { h.tasks.set([rows[0], rows[2]]); return true; });
+		await fireEvent.click(check);
+		await settled();
+		await vi.waitFor(() => expect(screen.getByRole('checkbox', { name: 'Mark task done — Next' })).toHaveFocus());
+		await screen.findByRole('button', { name: 'Undo' });
+		h.tasks.set([{ ...rows[0] }, { ...rows[2] }]);
+		await settled();
+		observer.disconnect();
+		expect(changes).toEqual(['核对周报 — Done']);
+		expect(h.showToast).not.toHaveBeenCalled();
+		const undo = screen.getByRole('button', { name: 'Undo' });
+		undo.focus();
+		h.loadTasks.mockImplementationOnce(async () => { h.tasks.set(rows); return true; });
+		await fireEvent.click(undo);
+		await settled();
+		expect(h.updateTask).toHaveBeenLastCalledWith('12', { status: 'needs-action' });
+		await vi.waitFor(() => expect(screen.getByRole('checkbox', { name: 'Mark task done — 核对周报' })).toHaveFocus());
+	});
+
+	it('U09-02 keeps Undo focused on failure and clears the error after successful retry', async () => {
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('checkbox'));
+		const undo = await screen.findByRole('button', { name: 'Undo' });
+		h.updateTask.mockRejectedValueOnce(new Error('Undo failed'));
+		undo.focus();
+		await fireEvent.click(undo);
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveAttribute('aria-live', 'assertive');
+		expect(alert).toHaveTextContent('Undo failed');
+		expect(undo).toHaveFocus();
+		await fireEvent.click(undo);
+		await vi.waitFor(() => expect(screen.getByRole('checkbox')).toHaveFocus());
+		expect(screen.queryByRole('alert')).toBeNull();
+		expect(screen.getByRole('checkbox')).not.toBeChecked();
+	});
+
+	it('U09-02 rolls back a failed checkbox and announces one assertive error', async () => {
+		h.tasks.set([alpha]);
+		h.updateTask.mockRejectedValueOnce(new Error('Write failed'));
+		render(TasksApp);
+		const check = await screen.findByRole('checkbox');
+		check.focus();
+		await fireEvent.click(check);
+		const alert = await screen.findByRole('alert');
+		expect(alert).toHaveAttribute('aria-live', 'assertive');
+		expect(check).not.toBeChecked();
+		expect(check).toHaveFocus();
+		expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
 	});
 
 	it('names each list action after its task and renames the completed checkbox to reopen', async () => {
@@ -736,5 +842,60 @@ describe('TasksApp U09 — task reading, keyboard and focus', () => {
 		await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Vanishing task: temporary error'));
 		h.assignedTasks.set([]);
 		await vi.waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+	});
+
+	it('U09-02 does not promise to undo a recurring completion', async () => {
+		h.tasks.set([{ ...alpha, recurrenceRule: 'FREQ=WEEKLY' }]);
+		moveOnUpdate();
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('checkbox'));
+		expect(await screen.findByText('Prepare launch — Done')).toBeVisible();
+		expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+	});
+
+	it('retires stale Undo on a later reopen and allows another completion', async () => {
+		h.tasks.set([alpha]);
+		moveOnUpdate();
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('checkbox'));
+		await screen.findByRole('button', { name: 'Undo' });
+		h.tasks.set([{ ...alpha }]);
+		await settled();
+		expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+		await fireEvent.click(screen.getByRole('checkbox'));
+		expect(await screen.findByText('Prepare launch — Done')).toBeVisible();
+	});
+
+	it('announces two separate completions when the tasks share a title', async () => {
+		h.tasks.set([alpha, { ...alpha, id: '12' }]);
+		moveOnUpdate();
+		render(TasksApp);
+		const checks = await screen.findAllByRole('checkbox');
+		await fireEvent.click(checks[0]);
+		const first = await screen.findByText('Prepare launch — Done');
+		const message = first.firstChild;
+		await fireEvent.click(checks[1]);
+		await vi.waitFor(() => expect(first.firstChild).not.toBe(message));
+		expect(first).toHaveTextContent('Prepare launch — Done');
+	});
+
+	it('retires assigned feedback on withdrawal, even with a status change in flight', async () => {
+		const row = { id: '31', title: 'Review policy', status: 'needs-action', ownerName: 'Owner' };
+		h.activeView.set({ kind: 'assigned' });
+		h.assignedTasks.set([row]);
+		h.setAssignedStatus.mockImplementationOnce(async () => h.assignedTasks.set([{ ...row, status: 'in-progress' }]));
+		render(TasksApp);
+		const select = await screen.findByLabelText('Assigned to me: Review policy');
+		await fireEvent.change(select, { target: { value: 'in-progress' } });
+		expect(await screen.findByText('Review policy — In Progress')).toBeVisible();
+		const write = Promise.withResolvers<void>();
+		h.setAssignedStatus.mockReturnValueOnce(write.promise);
+		await fireEvent.change(select, { target: { value: 'completed' } });
+		h.assignedTasks.set([]);
+		await settled();
+		expect(document.body.innerHTML).not.toContain(row.title);
+		write.resolve();
+		await settled();
+		expect(document.body.innerHTML).not.toContain(row.title);
 	});
 });
