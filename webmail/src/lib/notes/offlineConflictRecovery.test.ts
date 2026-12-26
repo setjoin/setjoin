@@ -162,6 +162,29 @@ describe('reconnect and conflict recovery', () => {
 		}
 	});
 
+	it('invalidates explicit resolutions even when the new head matches the draft', () => {
+		const reviewed = review();
+		const head = { revision: 10, body: local.body };
+		const recheck = { ...checked, remote: head };
+		const comparison = { ...reviewed, remote: head };
+		for (const choice of [
+			{ kind: 'merge', reviewed, body: 'Other device\nDesktop' },
+			{ kind: 'keep-both', reviewed }
+		] as const) {
+			expect(reconnectPage(scope, edited, recheck, choice))
+				.toStrictEqual({ state: 'stale-review', comparison });
+			expect(reconnectPage(scope, edited, { ...recheck, permission: 'read' }, choice))
+				.toStrictEqual({ state: 'read-only', comparison });
+		}
+	});
+
+	it('requires a new review if the local draft reverted to the base', () => {
+		const choice = { kind: 'keep-both', reviewed: review() } as const;
+		const reverted = { ...edited, local: { operationId: 'edit-2', body: base.body } };
+		expect(reconnectPage(scope, reverted, checked, choice))
+			.toStrictEqual({ state: 'stale-review', comparison: { ...reverted, remote } });
+	});
+
 	it('waits for uncertain outcomes and consumes a confirmed copy exactly once across newer heads', () => {
 		const reviewed = review();
 		const choice = { kind: 'keep-both', reviewed } as const;
@@ -185,6 +208,33 @@ describe('reconnect and conflict recovery', () => {
 		const recheck = { ...checked, receipt: planned(choice) };
 		expect(reconnectPage(scope, edited, recheck, choice).state).toBe('replayed');
 		expect(reconnectPage(scope, edited, recheck, { ...choice, body: 'Different' }).state)
+			.toBe('operation-collision');
+	});
+
+	it('rejects invalid receipt heads even when the write targets the recorded revision', () => {
+		const receipt = planned({ kind: 'keep-local', reviewed: review() });
+		for (const head of [
+			{ revision: 6, body: 'Before base' },
+			{ revision: 10, body: 'Future' },
+			{ revision: 8.5, body: 'Invalid revision' },
+			{ revision: 8, body: null as unknown as string },
+			{ ...base, body: 'Reused base revision' },
+			{ ...remote, body: 'Reused head revision' }
+		]) {
+			const invalid = {
+				comparison: { ...receipt.comparison, remote: head },
+				write: { ...receipt.write, expectedRevision: head.revision }
+			};
+			expect(reconnectPage(scope, edited, { ...checked, receipt: invalid }).state)
+				.toBe('operation-collision');
+		}
+	});
+
+	it('requires a string update body when reopening a resolved conflict without the choice', () => {
+		const receipt = planned({ kind: 'merge', reviewed: review(), body: 'Combined' });
+		expect(reconnectPage(scope, edited, { ...checked, receipt }).state).toBe('replayed');
+		const invalid = { ...receipt, write: { ...receipt.write, body: null as unknown as string } };
+		expect(reconnectPage(scope, edited, { ...checked, receipt: invalid }).state)
 			.toBe('operation-collision');
 	});
 
