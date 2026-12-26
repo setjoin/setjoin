@@ -86,6 +86,14 @@ impl MeetOfficeSession {
             if discriminant(&position) != kind {
                 return Err(BroadcastError::RevisionMismatch.into());
             }
+            // Match the broadcast's private Position::validate for every binding.
+            let valid = match position {
+                Position::Slide { index } | Position::DocumentPage { index } => index < 500,
+                Position::Sheet { row, column, .. } => row < 1_048_576 && column < 16_384,
+            };
+            if !valid {
+                return Err(BroadcastError::InvalidPosition.into());
+            }
             if assets.insert(coordinates(position), slide).is_some() {
                 return Err(SessionError::DuplicatePosition);
             }
@@ -138,6 +146,9 @@ impl MeetOfficeSession {
         position: Position,
         pts_us: u64,
     ) -> Result<RecordingCue, SessionError> {
+        if self.state() != BroadcastState::Idle {
+            return Err(BroadcastError::InvalidTransition.into());
+        }
         if sha256 != self.sha256 {
             return Err(BroadcastError::RevisionMismatch.into());
         }
@@ -155,8 +166,31 @@ impl MeetOfficeSession {
         command: PresenterCommand,
         pts_us: u64,
     ) -> Result<RecordingCue, SessionError> {
+        // Only live and paused grants have snapshots. Preserve the broadcast's
+        // rejection order before exposing manifest or recording capacity errors.
+        let frame = self
+            .broadcast
+            .snapshot()
+            .ok_or(BroadcastError::InvalidTransition)?;
+        if command.epoch != frame.epoch {
+            return Err(BroadcastError::StaleEpoch.into());
+        }
+        if frame.presenter != Some(actor) {
+            return Err(BroadcastError::WrongPresenter.into());
+        }
+        if command.sha256 != frame.sha256 {
+            return Err(BroadcastError::RevisionMismatch.into());
+        }
+        if command.sequence <= frame.sequence {
+            return Err(BroadcastError::StaleSequence.into());
+        }
         let next = match command.action {
-            Action::Navigate(position) => Some(self.asset(position)?),
+            Action::Navigate(position) => {
+                if frame.state != BroadcastState::Presenting {
+                    return Err(BroadcastError::InvalidTransition.into());
+                }
+                Some(self.asset(position)?)
+            }
             _ => None,
         }
         .filter(|slide| self.open.is_some_and(|(_, current)| current != *slide));
@@ -230,6 +264,7 @@ mod tests {
     const DECK: Digest = Digest([9; 32]);
     const FIRST: Position = Position::Slide { index: 0 };
     const SECOND: Position = Position::Slide { index: 1 };
+    const UNMAPPED: Position = Position::Slide { index: 2 };
     const A: SlideAsset = SlideAsset {
         slide_id: 400,
         slide_sha256: [1; 32],
@@ -414,6 +449,103 @@ mod tests {
     }
 
     #[test]
+    fn manifest_checks_page_and_viewport_bounds_before_start() {
+        let sheet = |row, column| Position::Sheet {
+            index: 1,
+            row,
+            column,
+        };
+        for (last, invalid) in [
+            (
+                Position::Slide { index: 499 },
+                Position::Slide { index: 500 },
+            ),
+            (
+                Position::DocumentPage { index: 499 },
+                Position::DocumentPage { index: 500 },
+            ),
+            (sheet(1_048_575, 16_383), sheet(1_048_576, 0)),
+            (sheet(1_048_575, 16_383), sheet(0, 16_384)),
+        ] {
+            assert!(MeetOfficeSession::new(DECK, &[(last, A)]).is_ok());
+            assert_eq!(
+                MeetOfficeSession::new(DECK, &[(last, A), (invalid, B)]).err(),
+                Some(SessionError::Broadcast(BroadcastError::InvalidPosition))
+            );
+        }
+    }
+
+    fn assert_navigation_fenced(s: &mut MeetOfficeSession, next: Position, n: u64) {
+        let frame = s.snapshot().unwrap();
+        for position in [next, UNMAPPED] {
+            let navigate = command(frame.epoch, n, Action::Navigate(position));
+            for (actor, cmd, error) in [
+                (
+                    alice(),
+                    PresenterCommand {
+                        epoch: 0,
+                        ..navigate
+                    },
+                    BroadcastError::StaleEpoch,
+                ),
+                (bob(), navigate, BroadcastError::WrongPresenter),
+                (
+                    alice(),
+                    PresenterCommand {
+                        sha256: Digest([8; 32]),
+                        ..navigate
+                    },
+                    BroadcastError::RevisionMismatch,
+                ),
+                (
+                    alice(),
+                    PresenterCommand {
+                        sequence: frame.sequence,
+                        ..navigate
+                    },
+                    BroadcastError::StaleSequence,
+                ),
+            ] {
+                assert_eq!(s.apply(actor, cmd, n), Err(SessionError::Broadcast(error)));
+            }
+        }
+        assert_eq!(s.snapshot(), Some(frame));
+    }
+
+    #[test]
+    fn navigation_and_restart_cannot_probe_the_manifest() -> Result<(), SessionError> {
+        let invalid = Err(SessionError::Broadcast(BroadcastError::InvalidTransition));
+        for terminal in [BroadcastState::Revoked, BroadcastState::Ended] {
+            let mut s = session();
+            s.start(alice(), DECK, FIRST, 0)?;
+            assert_navigation_fenced(&mut s, SECOND, 1);
+            s.apply(alice(), command(1, 1, Action::Pause), 1)?;
+            for position in [SECOND, UNMAPPED] {
+                assert_eq!(
+                    s.apply(alice(), command(1, 2, Action::Navigate(position)), 2),
+                    invalid
+                );
+            }
+            if terminal == BroadcastState::Revoked {
+                s.revoke(alice(), 1, 2)?;
+            } else {
+                s.apply(alice(), command(1, 2, Action::End), 2)?;
+            }
+            for position in [SECOND, UNMAPPED] {
+                assert_eq!(
+                    s.apply(alice(), command(1, 3, Action::Navigate(position)), 3),
+                    invalid
+                );
+                assert_eq!(s.start(alice(), DECK, position, 3), invalid);
+                assert_eq!(s.start(alice(), Digest([8; 32]), position, 3), invalid);
+            }
+            assert_eq!(s.state(), terminal);
+            assert_eq!(s.recording_overlay()?.plan.keyframes(), [event(0, 2, A)]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejected_commands_leave_both_streams_unchanged() -> Result<(), SessionError> {
         let mut s = session();
         let other = Digest([8; 32]);
@@ -442,11 +574,7 @@ mod tests {
             mismatch
         );
         assert_eq!(
-            s.apply(
-                alice(),
-                command(1, 1, Action::Navigate(Position::Slide { index: 2 })),
-                11
-            ),
+            s.apply(alice(), command(1, 1, Action::Navigate(UNMAPPED)), 11),
             Err(SessionError::UnmappedPosition)
         );
         assert_eq!(
@@ -517,12 +645,24 @@ mod tests {
         }
         let current = s.snapshot();
         let next = if limit % 2 == 0 { FIRST } else { SECOND };
+        assert_eq!(s.events.len().checked_add(1), Some(MAX_SLIDE_EVENTS));
+        assert_navigation_fenced(&mut s, next, limit);
         assert_eq!(
             s.apply(alice(), command(1, limit, Action::Navigate(next)), limit),
             Err(SessionError::Overlay(PlanError::TooManyEvents))
         );
         assert_eq!(s.snapshot(), current);
         s.revoke(alice(), 1, 0)?;
+        for position in [next, UNMAPPED] {
+            assert_eq!(
+                s.apply(
+                    alice(),
+                    command(1, limit, Action::Navigate(position)),
+                    limit
+                ),
+                Err(SessionError::Broadcast(BroadcastError::InvalidTransition))
+            );
+        }
         let overlay = s.recording_overlay()?;
         assert_eq!(overlay.plan.keyframes().len(), MAX_SLIDE_EVENTS);
         assert!(overlay.plan.keyframes().len() > MAX_CUES);

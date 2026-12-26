@@ -347,24 +347,24 @@ fn object_ids(root: Node<'_, '_>) -> Result<BTreeSet<ObjectId>, DeckError> {
         .and_then(|s| child(s, PM_NS, "spTree"))
         .ok_or(INVALID)?;
     let mut ids = BTreeSet::new();
-    // Only drawing nodes spend the diff reader's object budget. An extension
-    // containing a stray cNvPr must not register another animation target.
-    for drawing in tree.descendants().filter(|node| {
-        node.tag_name().namespace() == Some(PM_NS)
-            && matches!(
-                node.tag_name().name(),
-                "sp" | "pic" | "graphicFrame" | "grpSp" | "cxnSp" | "contentPart"
-            )
-            && node
-                .parent_element()
-                .is_some_and(|p| p == tree || is_el(p, PM_NS, "grpSp"))
-    }) {
-        let props = drawing
-            .children()
-            .find_map(|n| child(n, PM_NS, "cNvPr"))
-            .ok_or(INVALID)?;
-        if !ids.insert(ObjectId(numeric_id(props)?)) {
-            return Err(INVALID);
+    // Follow only direct drawing children. Groups inside extensions or
+    // AlternateContent cannot introduce targets or collide with live IDs.
+    let mut stack = vec![tree];
+    while let Some(parent) = stack.pop() {
+        for drawing in parent.children() {
+            let tag = drawing.tag_name();
+            match (tag.namespace(), tag.name()) {
+                (Some(PM_NS), "grpSp") => stack.push(drawing),
+                (Some(PM_NS), "sp" | "pic" | "graphicFrame" | "cxnSp" | "contentPart") => {}
+                _ => continue,
+            }
+            let props = drawing
+                .children()
+                .find_map(|n| child(n, PM_NS, "cNvPr"))
+                .ok_or(INVALID)?;
+            if !ids.insert(ObjectId(numeric_id(props)?)) {
+                return Err(INVALID);
+            }
         }
     }
     Ok(ids)
@@ -424,7 +424,7 @@ fn plan(root: Node<'_, '_>, xml: &str) -> Result<TimelinePlan, AnimationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ooxml::A_NS;
+    use crate::ooxml::{A_NS, MC_NS};
     use crate::slide_diff::{Change, Reorder, Target};
     use crate::tests::fixture::Fixture;
     use crate::{AnimationEffect, AnimationStartMode, AnimationStep};
@@ -596,6 +596,58 @@ mod tests {
             deck.review(Some(b"bad archive"), &[pair]),
             Err(DeckError::Package(_))
         ));
+    }
+
+    #[test]
+    fn only_admitted_groups_supply_contrast_and_animation_targets() {
+        let mut f = Fixture::standard();
+        f.replace(
+            SLIDE,
+            "</p:spTree>",
+            r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="998"/></p:nvGrpSpPr>
+              <p:sp><p:nvSpPr><p:cNvPr id="999"/></p:nvSpPr></p:sp>
+            </p:grpSp></p:spTree>"#,
+        );
+        let scheme = ColorScheme::from_array([RgbColor::WHITE; 12]);
+        let map = ColorMap::new();
+        let mut pair = check(&scheme, &map);
+        pair.object = ObjectId(999);
+        let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
+        assert!(deck.review(None, &[pair]).is_ok());
+
+        f.replace(SLIDE, "<p:grpSp>", "<p:extLst><p:ext><p:grpSp>");
+        f.replace(SLIDE, "</p:grpSp>", "</p:grpSp></p:ext></p:extLst>");
+        let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
+        let unknown = DeckError::UnknownTarget(FIRST, pair.object);
+        assert_eq!(deck.review(None, &[pair]), Err(unknown.clone()));
+        animate(
+            &mut f,
+            SLIDE,
+            AnimationStep {
+                target: pair.object,
+                ..entrance()
+            },
+        );
+        assert_eq!(DeckPlayback::from_pptx(&f.bytes()).err(), Some(unknown));
+    }
+
+    #[test]
+    fn alternate_content_group_can_reuse_a_live_shape_id() {
+        let mut f = Fixture::standard();
+        f.replace(
+            SLIDE,
+            "</p:spTree>",
+            &format!(
+                r#"<mc:AlternateContent xmlns:mc="{MC_NS}"><mc:Fallback>
+                  <p:grpSp><p:nvGrpSpPr><p:cNvPr id="998"/></p:nvGrpSpPr>
+                    <p:sp><p:nvSpPr><p:cNvPr id="2"/></p:nvSpPr></p:sp>
+                  </p:grpSp>
+                </mc:Fallback></mc:AlternateContent></p:spTree>"#
+            ),
+        );
+        animate(&mut f, SLIDE, entrance());
+        let deck = DeckPlayback::from_pptx(&f.bytes()).unwrap();
+        assert!(deck.frame_at(FIRST, 1, 10).unwrap().is_visible(TITLE));
     }
 
     #[test]
