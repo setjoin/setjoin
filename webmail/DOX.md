@@ -2973,6 +2973,23 @@ read, write denial, expiry and cancellation remain unverified.
 
 ### Shared / library (`src/lib/`)
 
+#### ERP T24.a source inventory
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCardT24a.ts)
+and [fixtures](src/lib/erp/erpCardT24a.test.ts) keep `enabled: false`,
+`g0Status: 'no-go'` and `liveVerification: 'pending'`. A synthetic curator grant
+binds T23, G1-GO and G2-scope receipts to one company and frozen revision.
+The model compares 638 in-scope sources and 36 individually justified
+exclusions against an independent fixture roster. Approved signal rules
+classify mechanical findings. Supplements need a distinct receipt at an
+expected anchor. Source key, contributing addon and anchor identify each
+behavior, including private hooks and indirect contributions without menus.
+Differences withhold all rows. A match describes fixture agreement only.
+
+Execution remains on hold pending the original team's formal G1 and scope
+approval. No live server, UI, database, Odoo or migration execution occurs.
+The model neither assigns assertions nor selects representative samples.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
