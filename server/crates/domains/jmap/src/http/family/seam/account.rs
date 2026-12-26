@@ -272,8 +272,13 @@ mod db {
                 "mailbox access is suspended or detached"
             ))
         );
-        set_suspended(owner, f.mailbox, false).await;
         revoke(owner, f).await;
+        assert_eq!(
+            resolve(&cx(read), &foreign).await.err(),
+            Some(mismatch),
+            "revoking the grant hides the suspended mailbox"
+        );
+        set_suspended(owner, f.mailbox, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
