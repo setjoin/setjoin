@@ -15,6 +15,7 @@ mod hooks;
 mod idle;
 pub mod idle_notify;
 mod messages;
+pub mod multiappend_batch_plan;
 mod oauth;
 pub mod qresync_plan;
 pub mod quota_move;
