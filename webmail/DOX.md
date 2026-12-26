@@ -2920,6 +2920,23 @@ Even `ready-to-request` leaves approval, switching and publishing OFF.
 Live server authorization and receipt verification, UI integration, device
 runs and representative comparisons remain unverified.
 
+#### Migration exit drill and source retention (H14, #1199)
+
+[`exitDrillRetentionManifest.ts`](src/lib/migration/exitDrillRetentionManifest.ts)
+is a pure, default-OFF Stage 0 model with [synthetic tests](src/lib/migration/exitDrillRetentionManifest.test.ts).
+Every source ID needs a verified export and exactly one disposition. Each
+unmigrated object needs an approved read-only evidence path, unchanged access,
+an owner and a renewal date valid through the review day. An exit request
+also requires stop and recovery receipts within the rollback limit, rejection
+of a late write from an old device and a historical permissions check.
+Admin and member reviews can still record observation or rollback after a
+failed drill. No outcome recommends retirement, authorizes writes or retires the source.
+
+Live server enforcement, review UI, device replay and isolated OneDrive and
+Teams comparisons remain pending. Obtain separate migration authorization
+from mail tooling and retain redacted steps, reference and observed results,
+differences, approved decisions and both reviewers' conclusions.
+
 ---
 
 ## 5. Work Guidance
