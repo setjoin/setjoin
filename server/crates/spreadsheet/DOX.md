@@ -908,6 +908,55 @@ follower, resizing, grid edges and resource limits. **Native Windows Excel
 LTSC 2024 parity remains pending**, including zero versus omitted counts
 and native reopen of the generated files.
 
+### Conditionals and logical values (X09, #1084)
+
+`src/eval.rs` accepts case-insensitive function names, including the XLSX
+spellings `_xlfn.IFS`, `_xlfn.SWITCH`, `_xlfn.IFNA` and `_xlfn.XOR`. Saving
+preserves the authored spelling. Invalid argument counts yield `#VALUE!`.
+
+- `IF(test, yes[, no])` evaluates only the selected result. A false test with
+  two arguments returns boolean `FALSE`. An explicitly empty result slot
+  such as the last argument in `IF(FALSE,1,)` gives zero as a cell result.
+- `IFS` accepts 1–127 test/result pairs. It stops at the first true test,
+  returns `#N/A` if all tests fail and rejects odd counts before selection.
+- `SWITCH` evaluates its selector once and checks 1–126 value/result pairs
+  in order using worksheet equality. Text comparison is case-insensitive
+  and literal, with no wildcards. Numbers, text and booleans stay distinct.
+  A blank compares as zero, empty text or false according to the other
+  operand. The first match wins. An optional final default runs only on a
+  miss. A miss without a default gives `#N/A`.
+- Errors in a visited test, selector, comparison value or selected result
+  propagate. Skipped results and later tests consume no evaluation work.
+  Static dependency collection still sees every branch for invalidation,
+  cycle detection and depth limits.
+- `IFERROR(value, fallback)` catches every scalar error in
+  `value.rs::ERROR_LITERALS`, including `#GETTING_DATA`. `IFNA` catches only
+  `#N/A`, including the result of `NA()`. Error-looking text stays text.
+  The fallback runs only on a caught error and its own errors propagate.
+  Both return paths dereference single cells. A multi-cell range or array
+  (even a one-element array) yields `#VALUE!` without spilling. This scalar
+  check happens after fallback selection. An input expression that already
+  raised a boundary `#SPILL!` retains its diagnostic through `IFNA`.
+  Internal cycles and resource limits remain outside both handlers.
+- `TRUE()` and `FALSE()` take no arguments. `NOT` takes one. Scalar tests
+  and `NOT` treat blanks and zero as false, nonzero numbers as true and
+  accept booleans and case-insensitive text `"TRUE"` and `"FALSE"`. Other
+  text, including numeric strings and `""`, yields `#VALUE!`.
+- `AND`, `OR` and `XOR` take 1–255 arguments. Direct scalars follow the
+  preceding coercions. Single-cell references, ranges and arrays contribute
+  numbers and booleans only. They skip blanks and all text, even logical
+  text. No contributing value yields `#VALUE!`. Errors propagate in order
+  even after a decisive true or false value. `XOR` returns true for an odd
+  count of true values.
+
+The conditional profile covers scalar selection and error handling.
+Element-wise array conditions and replacements remain unqualified.
+`tests/x09_logic_errors.rs` checks clean and poisoned XLSX inputs, an `A1`
+edit, incremental and full recalculation and save/reopen before and after
+the edit. Evaluator unit tests enforce branch laziness with a constrained
+work budget and cover every supported error and the argument limits.
+**Native Windows Excel LTSC 2024 parity remains pending** for these cases.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is
