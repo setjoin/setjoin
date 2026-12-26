@@ -569,12 +569,17 @@ fn check_tree(doc: &Document<'_>) -> Result<(), Refusal> {
             {
                 return Err(XmlLimit);
             }
-            for ns in node.namespaces() {
-                if ns.uri().is_empty()
-                    || ns.name().is_some_and(|p| p == "xmlns" || p.len() > 128)
-                    || ns.uri().chars().any(forbidden)
-                {
-                    return Err(InvalidXml);
+            if start_tag_slice(doc.input_text(), node.range().start)
+                .ok_or(InvalidXml)?
+                .contains("xmlns")
+            {
+                for ns in node.namespaces() {
+                    if ns.uri().is_empty()
+                        || ns.name().is_some_and(|p| p == "xmlns" || p.len() > 128)
+                        || ns.uri().chars().any(forbidden)
+                    {
+                        return Err(InvalidXml);
+                    }
                 }
             }
             for attr in node.attributes() {
@@ -996,22 +1001,65 @@ mod tests {
 
     #[test]
     fn refuses_bad_namespaces_char_refs_and_hidden_chars() {
-        for xml in [
-            cache("<sheetName val='A&#xd800;B'/>"),
-            cache("<sheetName val='A&#x110000;B'/>"),
-            cache("<cell r='A1' t='str'><v>&#xd800;</v></cell>"),
-            cache("<cell r='A1' t='str'><v>&#x110000;</v></cell>"),
-            cache("<cell r='A1' t='str'><v>a\u{202e}\u{200b}\u{feff}b</v></cell>"),
-            cache("<!-- \x7f\u{85}\u{202e}\u{200b}\u{feff}\u{e0061}\u{fffd} -->"),
-            format!("<externalLink xmlns='{MAIN_NS}' xmlns='urn:spoof'/>"),
-            format!("<externalLink xmlns='{MAIN_NS}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'/>"),
-            format!("<externalLink xmlns='{MAIN_NS}' xmlns:xmlns='urn:spoof'/>"),
-            format!("<externalLink xmlns='{MAIN_NS}' r:xmlns='urn:spoof'/>"),
-            format!("<externalLink xmlns='{MAIN_NS}' xmlns:x=''/>"),
-            format!("<externalLink xmlns='{MAIN_NS}' xmlns:x='urn:&#x9;&#x202e;&#x200b;&#xd800;'/>"),
-            cache("<sheetName val='Data' xmlns=''/>"),
+        for (xml, expected) in [
+            (
+                book("<sheetNames><sheetName val='A&#xd800;B'/></sheetNames>"),
+                InvalidXml,
+            ),
+            (
+                book("<sheetNames><sheetName val='A&#x110000;B'/></sheetNames>"),
+                InvalidXml,
+            ),
+            (
+                book("<sheetNames><sheetName val='Data' xmlns=''/></sheetNames>"),
+                InvalidXml,
+            ),
+            (
+                cache("<cell r='A1' t='str'><v>&#xd800;</v></cell>"),
+                InvalidCache,
+            ),
+            (
+                cache("<cell r='A1' t='str'><v>&#x110000;</v></cell>"),
+                InvalidCache,
+            ),
+            (
+                cache("<cell r='A1' t='str'><v>a\u{202e}\u{200b}\u{feff}b</v></cell>"),
+                InvalidXml,
+            ),
+            (
+                cache("<!-- \x7f\u{85}\u{202e}\u{200b}\u{feff}\u{e0061}\u{fffd} -->"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns='urn:spoof' xmlns:r='{OFFICE_REL_NS}'><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns:r='{OFFICE_REL_NS}' xmlns:xml='http://www.w3.org/XML/1998/namespace' xmlns:xml='http://www.w3.org/XML/1998/namespace'><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns:r='{OFFICE_REL_NS}' xmlns:xmlns='urn:spoof'><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns:r='{OFFICE_REL_NS}' r:xmlns='urn:spoof'><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns:r='{OFFICE_REL_NS}' xmlns:x=''><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
+            (
+                format!("<externalLink xmlns='{MAIN_NS}' xmlns:r='{OFFICE_REL_NS}' xmlns:x='urn:&#x9;&#x202e;&#x200b;&#xd800;'><externalBook r:id='rId1'/></externalLink>"),
+                InvalidXml,
+            ),
         ] {
-            assert!(approved(Limits::default(), &pair(&xml, &relationships(TARGET)), TARGET).is_err(), "{xml}");
+            assert_eq!(
+                approved(Limits::default(), &pair(&xml, &relationships(TARGET)), TARGET),
+                Err(expected),
+                "{xml}"
+            );
         }
     }
 
