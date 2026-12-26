@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest';
+import {
+	adjudicateRollingAudit,
+	type AuditDecision,
+	type RollingCandidate
+} from './rollingAuditAdjudication';
+
+const period = { finalRound: 6, asOf: '2024-06-15' } as const;
+
+function candidate(slot: number, changes: Partial<RollingCandidate> = {}): RollingCandidate {
+	return {
+		slot, round: 4, kind: 'version', product: 'Mail', scope: 'Desktop',
+		applicable: true, changeId: `change-${slot}`, source: 'public-ga',
+		sourceRef: `fixture:release-${slot}`, publishedOn: '2024-06-01',
+		verifiedOn: '2024-06-10', verified: true, fromVersion: '1.0', toVersion: '1.1',
+		basis: 'Synthetic release note', expected: 'Manual refresh', actual: 'Automatic refresh',
+		difference: 'Refresh trigger changed', duplicateOf: null, ...changes
+	};
+}
+
+function reviewed(row: RollingCandidate, decision: AuditDecision, others: readonly RollingCandidate[] = []) {
+	const draft = adjudicateRollingAudit([...others, row], period);
+	const target = draft.rows[row.slot - 1]?.target;
+	if (!target) throw new Error('Fixture needs a complete candidate before owner review');
+	return {
+		...row,
+		review: {
+			ownerId: 'synthetic-owner', receiptRef: `fixture:review-${row.slot}`,
+			decidedOn: period.asOf, decision, target
+		}
+	};
+}
+
+describe('J03 rolling audit adjudication', () => {
+	it('starts with 68 pending slots and never infers sign-off from complete evidence', () => {
+		const empty = adjudicateRollingAudit([], period);
+		expect(empty.rows).toHaveLength(68);
+		expect(empty.rows.every((row) => row.issues.includes('missing-candidate'))).toBe(true);
+		const full = adjudicateRollingAudit(Array.from({ length: 68 }, (_, i) => candidate(i + 1)), period);
+		expect(full.counts).toEqual({ pending: 68, propose: 0, observe: 0, exclude: 0, duplicate: 0 });
+		expect(full.rows.every((row) => row.issues.includes('owner-review-required'))).toBe(true);
+		expect(full.counts).toEqual(empty.counts);
+	});
+
+	it('preserves conflicts and overflow without replacing missing slots or expanding scope', () => {
+		const first = reviewed(candidate(1), 'propose');
+		const result = adjudicateRollingAudit([
+			candidate(69), first, candidate(0), candidate(1.5), first, reviewed(candidate(68), 'exclude')
+		], period);
+		expect(result.rows[0].issues).toEqual(['conflicting-slot']);
+		expect(result.rows[0].submissions).toHaveLength(2);
+		expect(result.outsideScope.map((item) => item.slot)).toEqual([69, 0, 1.5]);
+		expect(result.counts).toEqual({ pending: 67, propose: 0, observe: 0, exclude: 1, duplicate: 0 });
+	});
+
+	it('keeps the final two rounds observation-only even with a proposal receipt', () => {
+		const result = adjudicateRollingAudit([
+			reviewed(candidate(1), 'propose'),
+			reviewed(candidate(2, { round: 5 }), 'propose'),
+			reviewed(candidate(3, { round: 6 }), 'observe'),
+			reviewed(candidate(4, { round: 6 }), 'propose')
+		], period);
+		expect(result.rows.slice(0, 4).map((row) => row.observationOnly)).toEqual([false, true, true, true]);
+		expect(result.rows[1].issues).toEqual(['decision-outside-scope']);
+		expect(result.rows[3].allowed).not.toContain('propose');
+		expect(result.counts).toEqual({ pending: 66, propose: 1, observe: 1, exclude: 0, duplicate: 0 });
+		expect(result).toMatchObject({ scopeFrozen: true, newRequirements: 0, enabled: false, comparison: 'not-run' });
+	});
+
+	it('separates source channels, even for the same service change and version pair', () => {
+		const change = candidate(1, { kind: 'service-change', toVersion: '1.0' });
+		const rows = [
+			reviewed(change, 'propose'),
+			reviewed({ ...change, slot: 2, source: 'tenant-admin', sourceRef: 'fixture:notice' }, 'observe'),
+			reviewed({ ...change, slot: 3, source: 'independent', sourceRef: 'fixture:report' }, 'propose'),
+			reviewed({ ...change, slot: 4, source: 'public-preview', sourceRef: 'fixture:preview', kind: 'preview' }, 'observe'),
+			reviewed({ ...change, slot: 5, source: 'retirement', sourceRef: 'fixture:retired' }, 'exclude'),
+			reviewed(candidate(6, { applicable: false }), 'propose')
+		];
+		const result = adjudicateRollingAudit(rows, period);
+		expect(result.counts).toEqual({ pending: 64, propose: 1, observe: 2, exclude: 1, duplicate: 0 });
+		expect(result.rows.slice(1, 4).map((row) => row.allowed)).toEqual([
+			['observe', 'exclude'], ['observe', 'exclude'], ['observe', 'exclude']
+		]);
+		expect(result.rows[4].allowed).toEqual(['exclude']);
+		expect(result.rows[5].allowed).toEqual(['exclude']);
+	});
+
+	it('holds both sides of a source reference labelled as two different channels', () => {
+		const ga = reviewed(candidate(1), 'propose');
+		const notice = reviewed(candidate(2, { source: 'tenant-admin', sourceRef: ga.sourceRef }), 'observe');
+		const result = adjudicateRollingAudit([ga, notice], period);
+		expect(result.counts.pending).toBe(68);
+		expect(result.rows[0].issues).toEqual(['conflicting-source']);
+		expect(result.rows[1].issues).toEqual(['conflicting-source']);
+	});
+
+	it('does not let a receipt compensate for unverified or incomplete evidence', () => {
+		const signed = reviewed(candidate(1), 'propose');
+		const invalid: readonly Partial<RollingCandidate>[] = [
+			{ product: '' }, { scope: ' ' }, { applicable: undefined }, { changeId: '' },
+			{ sourceRef: ' ' }, { verified: false }, { publishedOn: '2024-02-30' },
+			{ publishedOn: '2024-06-11' }, { verifiedOn: '2024-06-16' }, { fromVersion: '' },
+			{ toVersion: '1.0' }, { kind: 'preview' }, { duplicateOf: undefined },
+			{ basis: '' }, { expected: '' }, { actual: ' ' }, { difference: '' },
+			{ source: 'installation' }, { source: 'screenshot' }, { source: 'mock' },
+			{ round: 0 }, { round: 2.5 }, { round: 7 }
+		];
+		for (const patch of invalid) {
+			const result = adjudicateRollingAudit([{ ...signed, ...patch }], period);
+			expect(result.rows[0]).toMatchObject({ verdict: 'pending', target: null, allowed: [] });
+		}
+		expect(adjudicateRollingAudit([signed], { ...period, finalRound: 1 }).counts.pending).toBe(68);
+		expect(adjudicateRollingAudit([signed], { ...period, asOf: '2024-13-01' }).counts.pending).toBe(68);
+	});
+
+	it('requires a current, dated owner decision bound to the exact evidence and round boundary', () => {
+		const signed = reviewed(candidate(1), 'propose');
+		for (const patch of [
+			{ ownerId: ' ' }, { receiptRef: '' }, { decidedOn: '2024-06-09' }, { decidedOn: '2024-06-16' }
+		]) {
+			const row = { ...signed, review: { ...signed.review, ...patch } };
+			expect(adjudicateRollingAudit([row], period).rows[0].issues).toEqual(['owner-review-required']);
+		}
+		for (const patch of [{ actual: 'Changed' }, { sourceRef: 'fixture:other' }, { toVersion: '1.2' }]) {
+			expect(adjudicateRollingAudit([{ ...signed, ...patch }], period).rows[0].issues).toEqual(['stale-review']);
+		}
+		const shifted = adjudicateRollingAudit([signed], { ...period, finalRound: 7 });
+		expect(shifted.rows[0].issues).toEqual(['stale-review']);
+	});
+
+	it('counts a checked duplicate once and refuses ambiguous, circular or unrelated links', () => {
+		const first = reviewed(candidate(1), 'propose');
+		const repeat = candidate(2, { product: ' MAIL ', changeId: 'change-1', round: 5 });
+		const duplicate = reviewed({ ...repeat, duplicateOf: 1 }, 'duplicate', [first]);
+		const result = adjudicateRollingAudit([duplicate, first], period);
+		expect(result.counts).toEqual({ pending: 66, propose: 1, observe: 0, exclude: 0, duplicate: 1 });
+		expect(adjudicateRollingAudit([first, repeat], period).counts.pending).toBe(68);
+		expect(adjudicateRollingAudit([duplicate], period).counts.pending).toBe(68);
+		for (const other of [
+			{ ...first, duplicateOf: 2 }, { ...first, scope: 'Mobile' }, { ...first, round: 6 },
+			{ ...first, verified: false }, { ...first, toVersion: '1.2' }
+		]) {
+			expect(adjudicateRollingAudit([duplicate, other], period).rows[1].issues).toContain('unresolved-duplicate');
+		}
+	});
+
+	it('freezes detached snapshots including reviews, issue lists and out-of-scope entries', () => {
+		const input = reviewed(candidate(1), 'propose');
+		const result = adjudicateRollingAudit([input, candidate(69)], period);
+		input.review.ownerId = 'changed';
+		const row = result.rows[0];
+		expect(row.submissions[0].review?.ownerId).toBe('synthetic-owner');
+		for (const value of [
+			result, result.counts, result.rows, row, row.allowed, row.issues, row.submissions,
+			row.submissions[0], row.submissions[0].review, result.outsideScope, result.outsideScope[0]
+		]) {
+			expect(Object.isFrozen(value)).toBe(true);
+		}
+	});
+});
