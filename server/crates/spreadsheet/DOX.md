@@ -1070,6 +1070,69 @@ cache set to -9001. Tests check the dependent result, dirty counts after a
 source edit, full recalculation, saved caches and recalculation after reopen.
 Separate cases cover expansion limits and atomic work-budget exhaustion.
 
+### X12 text functions
+
+`src/functions_x12.rs` is a private child of the evaluator (#1086).
+The same dispatch accepts case-insensitive names with an optional `_xlfn.`
+prefix. The following deterministic profile never reads host locale settings.
+Examples and expected results come from synthetic workbook tests.
+
+| Function | Result and supported behavior |
+| --- | --- |
+| ARRAYTOTEXT | One text value. Mode 0 joins row-major entries with comma-space. Mode 1 uses braces, commas between columns and semicolons between rows. |
+| BAHTTEXT | Thai baht and satang words, including zero and negative amounts. Absolute value must stay below one trillion baht before and after rounding. |
+| DOLLAR | Text with a dollar sign, grouped thousands and parentheses for negative numbers. |
+| FIXED | Text with optional grouping suppression. Both FIXED and DOLLAR default to two decimals and truncate the places argument to an integer in −308…308. |
+| NUMBERVALUE | Finite number. Defaults to decimal point and grouping comma when both are omitted. An explicit decimal separator alone disables grouping. Uses the first scalar of each separator, including an explicit space. Ignores other whitespace and applies each trailing percent sign. Equal or empty separators and grouping after the decimal fail. |
+| T | Text unchanged, other non-error values become empty text. Maps over arrays. |
+| VALUE | Finite number from decimal or exponent text with optional US grouping, dollar sign, parentheses or one trailing percent. ISO calendar dates and 24-hour times with optional seconds require ASCII digits in each field and yield 1900-system serials or day fractions. |
+| VALUETOTEXT | Text per element. Both conversion functions render error values as text and in mode 1 surround strings with quotes and double embedded quotes. Other modes outside 0 and 1 fail. |
+| CONCAT | Text from up to 253 arguments, including sparse ranges and arrays in row-major order. |
+| CONCATENATE | Legacy text join for up to 255 scalar arguments. |
+| TEXTAFTER | Text after the requested non-overlapping delimiter, or the typed fallback (default `#N/A`). |
+| TEXTBEFORE | Text before the same match. Negative instances search from the end. Mode 1 compares uppercase Unicode scalars. Match-end adds the search boundary as a final match. An empty delimiter matches immediately. Both functions apply these rules and the fallback to empty input, where only instances 1 and −1 are valid. |
+| TEXTJOIN | Text from up to 252 inputs, cycling a delimiter list. Ignoring empty entries skips blanks and empty text. Keeping them preserves absent cells. |
+| TEXTSPLIT | Rectangular spill with optional row delimiters. Row matches precede column matches, with list order breaking ties. Empty delimiters fail. Empty fields are retained by default. Ignoring all fields yields `#CALC!`. Short rows use the supplied scalar pad or `#N/A`. |
+| REPLACE | Text with a one-based Unicode scalar span replaced. Positions beyond the end append. |
+| REPLACEB | Deterministic DBCS approximation. ASCII and half-width katakana U+FF61…U+FF9F occupy one byte, other scalars two. Each retained half of a cut character becomes one ASCII space. |
+| REPT | Text repeated a nonnegative number of times, dropping fractional repetitions. |
+| SUBSTITUTE | Case-sensitive literal replacement of all non-overlapping matches or one positive occurrence. Empty search text leaves the source intact. |
+| TEXT | Text rendered using the bounded format profile below. |
+
+Numbers use the evaluator's shortest decimal display. Fixed-point rounding
+uses decimal digits with ties away from zero, including baht to satang.
+`TEXT` accepts up to 255 UTF-16 units and four semicolon-separated sections
+(positive, negative, zero and text), quoted literals, backslash escapes,
+`General`, `@`, one contiguous numeric mask with `0`, `#`, grouping comma,
+decimal point and percent scaling. Each trailing comma after the integer
+or fractional placeholders divides the displayed value by 1,000 before
+rounding. The fourth section preserves literal case. Square brackets must
+be quoted or escaped in every section. Date/time tokens cover `y` through
+`yyyy`, `m` through `mmmm`, `d` through `dddd`, `h`/`hh`, `s`/`ss` and
+`AM/PM`. Names are English. Minutes follow hours or precede seconds.
+Rounding to the nearest second carries midnight into the next serial day
+and rejects overflow past serial 2,958,465. Serial 60 retains Excel's
+fictitious leap day. Scientific, fraction,
+conditional, color, elapsed-time and locale-specific masks are outside
+this profile. Invalid formats and arguments return `#VALUE!`.
+
+Input errors propagate except when rendered as data, supplied as a pad or
+in an unused fallback. Text growth is checked against 32,767 UTF-16 units
+per cell, with overflow yielding `#VALUE!`. Repetition checks the product
+before allocation. Joins check each append. Split borrows slices from the
+bounded source and checks the rectangle against 65,536 cells and repeated
+padding against 1 MiB before allocating output. Delimiter comparisons and
+expanded array text consume the C02 work budget. Budget exhaustion aborts
+recalculation without committing partial caches.
+
+`tests/x12_text_format.rs` checks exact values, types, errors and spill
+coordinates. Numeric examples use zero absolute and relative tolerance.
+For each function the suite calculates a clean workbook, replaces each
+formula cache with 999999, reopens, evaluates, runs incremental calculation,
+edits the source, compares incremental and full results, then saves, reopens
+and recalculates. **Native Windows Excel LTSC 2024 applicability, locale
+parity and independent reopen remain pending** for all 19 functions.
+
 ## Values, dates and formats
 
 The default date base is Excel 1900. Serial 1 = 1900-01-01, 59 = 1900-02-28, 60 is

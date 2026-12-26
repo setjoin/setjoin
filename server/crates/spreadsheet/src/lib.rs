@@ -1,5 +1,6 @@
 //! Setjoin's pure spreadsheet-engine seam: the XLSX slice for C01 (#994) plus
-//! formula evaluation and dependency-driven recalculation for C02 (#1028).
+//! formula evaluation and dependency-driven recalculation for C02 (#1028)
+//! and text combination, splitting and formatting for X12 (#1086).
 //!
 //! The crate owns workbook structure, sheet identity, sheet-reference
 //! rewriting, value/format classification and safe XLSX serialization. It has

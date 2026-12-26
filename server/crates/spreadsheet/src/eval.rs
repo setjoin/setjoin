@@ -40,6 +40,8 @@ use random_seq::{Generator, RandomStream};
 #[path = "functions_x06.rs"]
 pub(crate) mod functions_x06;
 mod lambda;
+#[path = "functions_x12.rs"]
+mod functions_x12;
 
 /// Maximum nesting depth accepted while parsing or evaluating one formula.
 pub(crate) const MAX_FORMULA_DEPTH: usize = 256;
@@ -2667,33 +2669,6 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 None => Value::error(ERR_VALUE),
             }
         }
-        "CONCAT" | "CONCATENATE" => {
-            let mut output = String::new();
-            let mut units = 0usize;
-            for arg in args {
-                let text = match flatten_text(arg) {
-                    Ok(text) => text,
-                    Err(value) => return value,
-                };
-                if !ctx.charge_text(&text) {
-                    return Value::error(ERR_VALUE);
-                }
-                if !append_within_text_limit(&mut output, &mut units, &text) {
-                    return Value::error(ERR_VALUE);
-                }
-            }
-            Value::Text(output)
-        }
-        "VALUE" => {
-            if args.len() != 1 {
-                return Value::error(ERR_VALUE);
-            }
-            match args.into_iter().next().map(Value::coerce_number) {
-                Some(Ok(number)) => Value::Number(number),
-                Some(Err(literal)) => Value::Error(literal),
-                None => Value::error(ERR_VALUE),
-            }
-        }
         "NA" | "TRUE" | "FALSE" => {
             if !args.is_empty() {
                 return Value::error(ERR_VALUE);
@@ -2703,6 +2678,7 @@ fn evaluate_function(name: &str, args: Vec<Value>, ctx: &mut EvalContext<'_>) ->
                 _ => Value::Bool(name == "TRUE"),
             }
         }
+        _ if matches!(name.strip_prefix("_XLFN.").unwrap_or(name), "T" | "BAHTTEXT" | "VALUE" | "ARRAYTOTEXT" | "VALUETOTEXT" | "DOLLAR" | "FIXED" | "NUMBERVALUE" | "CONCAT" | "CONCATENATE" | "TEXTJOIN" | "TEXTAFTER" | "TEXTBEFORE" | "TEXTSPLIT" | "REPLACE" | "REPLACEB" | "SUBSTITUTE" | "REPT" | "TEXT") => functions_x12::evaluate(name, args, ctx),
         "_XLFN.UNICHAR" | "_XLFN.UNICODE" | "_XLFN.DBCS" | "CHAR" | "UNICHAR" | "CODE" | "UNICODE" | "PHONETIC" | "EXACT" | "LEN" | "LENB" | "LEFT" | "LEFTB" | "RIGHT" | "RIGHTB" | "MID" | "MIDB" | "FIND" | "FINDB" | "SEARCH" | "SEARCHB" | "ASC" | "DBCS" | "JIS" | "CLEAN" | "LOWER" | "UPPER" | "TRIM" | "PROPER" => crate::functions_x11::evaluate(name, args, ctx).unwrap_or_else(Value::Error),
         _ if array_shape::arity(name).is_some() => {
             array_result(array_shape::evaluate(name, args, ctx))
