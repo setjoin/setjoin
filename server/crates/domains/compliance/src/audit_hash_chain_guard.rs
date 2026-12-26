@@ -161,23 +161,8 @@ pub fn verify(
     })
 }
 
-// Match the audit export's single-line action codes and multiline bodies.
 fn entry_digest(parent: Digest, row: AuditEntry<'_>) -> Result<Digest, Error> {
-    if !(1..=128).contains(&row.action.len())
-        || !(1..=MAX_PAYLOAD_BYTES).contains(&row.payload.len())
-        || !row
-            .action
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        || row.payload.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-                || matches!(
-                    c,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}'
-                        | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}'
-                )
-        })
-    {
+    if !row.has_valid_text() {
         return Err(Error::InvalidEntry);
     }
     let action_len = u64::try_from(row.action.len()).map_err(|_| Error::TooManyBytes)?;
@@ -454,7 +439,22 @@ mod tests {
             );
         }
         changed = a;
-        for payload in ["", "a\0b", "a\u{202e}", &"a".repeat(MAX_PAYLOAD_BYTES + 1)] {
+        for payload in [
+            "",
+            "a\0b",
+            "a\u{00ad}",
+            "a\u{034f}",
+            "a\u{180e}",
+            "a\u{200b}",
+            "a\u{202e}",
+            "a\u{2060}",
+            "a\u{2065}",
+            "a\u{feff}",
+            "a\u{e0000}",
+            "a\u{e0001}",
+            "a\u{e007f}",
+            &"a".repeat(MAX_PAYLOAD_BYTES + 1),
+        ] {
             changed.entry.payload = payload;
             assert_eq!(
                 verify(7, ROOT, pin(a), &[changed]),

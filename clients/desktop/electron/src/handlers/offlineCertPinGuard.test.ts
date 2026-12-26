@@ -24,6 +24,40 @@ QQDwNEmMAD/+huAi7eq9V2DocRy7fwfeXwdzvty/AxGXJgA+Y9NGuZm+AaZInrMe
 -----END CERTIFICATE-----
 `;
 const leafPin = "2575db95e0c823232b7c5e80dd7d3006549a3edecc5793fc7759c77f8b69d556";
+
+// OpenSSL test certificates with CN=mail.example.test, valid throughout 2027.
+// Only the CA has an exact DNS SAN. No private keys are needed for verification.
+const caPem = `-----BEGIN CERTIFICATE-----
+MIIBSTCB/KADAgECAhQ1o6Oy9qELr5auUtrj73LIv7ERHzAFBgMrZXAwHDEaMBgG
+A1UEAwwRbWFpbC5leGFtcGxlLnRlc3QwHhcNMjYwMTAxMDAwMDAwWhcNMjgwMTAx
+MDAwMDAwWjAcMRowGAYDVQQDDBFtYWlsLmV4YW1wbGUudGVzdDAqMAUGAytlcAMh
+AE2+u9YLzt1TjRt46DEeHE9TmzqNSdfcqL4djCoNS2kNo1AwTjAdBgNVHQ4EFgQU
+CNVAo7K2edn7UKNriSRvvKukRVowDwYDVR0TAQH/BAUwAwEB/zAcBgNVHREEFTAT
+ghFtYWlsLmV4YW1wbGUudGVzdDAFBgMrZXADQQD/S71h/f0h51ebSjA9c7doXBvi
+XIiIJmGicZ8ZEWescJBdwqh32j3cM6DRjPBzS2YyY+JwJNdtParvqs8OVOYL
+-----END CERTIFICATE-----
+`;
+const cnOnlyPem = `-----BEGIN CERTIFICATE-----
+MIIBKDCB26ADAgECAhQmLgXPdSgMWJ9MKf1NHmmACjPpfzAFBgMrZXAwHDEaMBgG
+A1UEAwwRbWFpbC5leGFtcGxlLnRlc3QwHhcNMjYwMTAxMDAwMDAwWhcNMjgwMTAx
+MDAwMDAwWjAcMRowGAYDVQQDDBFtYWlsLmV4YW1wbGUudGVzdDAqMAUGAytlcAMh
+AKSKW1E54lqSUJHzkCLZep49N6i5JOmhDOuSXSMwpG2+oy8wLTAdBgNVHQ4EFgQU
+u3kUX8ZLEEoLA36Dy1UjFiB2f6IwDAYDVR0TAQH/BAIwADAFBgMrZXADQQBU2lPH
+PjHS7uaPuUDnQGN8EIb3erq7tLDOa0fGusC36PsIHWJiuR7qoao3UtN5s/P4q/Yz
+Ne+YJX536y09Z+8K
+-----END CERTIFICATE-----
+`;
+const wildcardPem = `-----BEGIN CERTIFICATE-----
+MIIBQzCB9qADAgECAhRf4cmlDfTkewmuZ9axFX9ar4aOpTAFBgMrZXAwHDEaMBgG
+A1UEAwwRbWFpbC5leGFtcGxlLnRlc3QwHhcNMjYwMTAxMDAwMDAwWhcNMjgwMTAx
+MDAwMDAwWjAcMRowGAYDVQQDDBFtYWlsLmV4YW1wbGUudGVzdDAqMAUGAytlcAMh
+AJnWfJcRL2rByeJJhqB9zGAM8gRKSeYYIkGxzZr5yDUro0owSDAdBgNVHQ4EFgQU
+KMBmtXA0/bl8jkOihfb2Jd8o8WEwDAYDVR0TAQH/BAIwADAZBgNVHREEEjAQgg4q
+LmV4YW1wbGUudGVzdDAFBgMrZXADQQDv04bLUDASdmaveb5Gd5JTCpdiJXV5vnSV
+tmQbnHxlesvFMDTLqqLlgE2NJ/z8QIWWKMvbodEiYTUfluzCeloC
+-----END CERTIFICATE-----
+`;
+
 const otherPin = "ab".repeat(32);
 const now = Date.UTC(2027, 0, 1);
 const policy: OfflineCertPinOptions = {
@@ -104,6 +138,28 @@ describe("ADR-013 TLS certificate pins", () => {
 		const end = leaf.validToDate.getTime();
 		expect(guard.verify(peer, end - 1)).toStrictEqual(allow);
 		expect(guard.verify(peer, end)).toStrictEqual(deny);
+	});
+
+	it.each([
+		{ name: "CA with exact SAN", pem: caPem, ca: true, san: "DNS:mail.example.test" },
+		{ name: "CN-only leaf", pem: cnOnlyPem, ca: false, san: undefined },
+		{ name: "wildcard SAN leaf", pem: wildcardPem, ca: false, san: "DNS:*.example.test" },
+	])("rejects a pinned $name before comparing pins", ({ pem, ca, san }) => {
+		const hostname = "mail.example.test";
+		const cert = new X509Certificate(pem);
+		expect(cert.toString()).toBe(pem);
+		expect(cert.ca).toBe(ca);
+		expect(cert.subjectAltName).toBe(san);
+		expect(cert.checkHost(hostname)).toBeDefined();
+		expect(cert.validFromDate.getTime()).toBeLessThanOrEqual(now);
+		expect(cert.validToDate.getTime()).toBeGreaterThan(now);
+
+		const spki = cert.publicKey.export({ type: "spki", format: "der" });
+		const primarySpkiSha256 = createHash("sha256").update(spki).digest("hex");
+		const guard = createOfflineCertPinGuard({ ...policy, hostname, primarySpkiSha256 });
+		vi.mocked(timingSafeEqual).mockClear();
+		expect(guard.verify({ ...peer, hostname, certificatePem: pem }, now)).toStrictEqual(deny);
+		expect(timingSafeEqual).not.toHaveBeenCalled();
 	});
 
 	it("binds the exact configured host even when both names are on the certificate", () => {
