@@ -2392,6 +2392,22 @@ The pure helper grants no access and performs no cache cleanup. Live status stay
 unverified. Rollout remains off pending approval, server and admin UI integration,
 and isolated comparisons with licensed originals on each device and assistive setup.
 
+### Identity mapping and unmigratable items (H04, #1047)
+
+The [pure Stage 0 model](src/lib/migration/identityMappingDisposition.ts) and
+[synthetic tests](src/lib/migration/identityMappingDisposition.test.ts) cover one
+inventory revision. Admins review stable IDs and access ceilings. Names never
+resolve identities. Conflicts block all claimants. Each item records the owner's
+requested outcome and the preview result. Missing approval or evidence keeps
+cutover on hold. Unknown protection blocks even with a custody plan.
+
+Deleted, orphaned and expired identities can only retain material at source.
+Retention requires approved read-only custody, an active custodian, an item-specific
+lookup receipt and a future review date. The model trusts synthetic receipts and
+performs no lookup, target write or delivery. H04 stays **default OFF**, separate
+from mailbox migration. Live server enforcement, admin UI, device checks and
+authorized isolated comparison with independent review remain pending.
+
 ### Exchange replacement assessment
 
 A new discovery session retires open mailbox dialogs and assessment
