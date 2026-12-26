@@ -691,11 +691,22 @@ async fn free_busy(
     else {
         return error(500, "failed to parse free/busy data");
     };
+    if results.len() != ids.len() {
+        return error(500, "incomplete free/busy data");
+    }
     let mut rendered = Vec::new();
     for result in &results {
         let Some(entry) = result.as_object() else {
             return error(500, "failed to parse free/busy data");
         };
+        match entry.get("state").and_then(serde_json::Value::as_str) {
+            Some("unknown") => {
+                rendered.push(r#"{"state":"unknown","intervals":null}"#.to_owned());
+                continue;
+            }
+            Some("known") => {}
+            _ => return error(500, "invalid free/busy state"),
+        }
         let text = |name: &str| match entry.get(name) {
             None | Some(serde_json::Value::Null) => Ok(String::new()),
             Some(serde_json::Value::String(s)) => Ok(s.clone()),
@@ -707,7 +718,6 @@ async fn free_busy(
             return error(500, "failed to parse free/busy data");
         };
         let intervals = match entry.get("intervals") {
-            None | Some(serde_json::Value::Null) => "null".to_owned(),
             Some(serde_json::Value::Array(list)) => {
                 let mut items = Vec::new();
                 for item in list {
@@ -748,7 +758,7 @@ async fn free_busy(
             kind = "user".into();
         }
         rendered.push(format!(
-            "{{\"entity_id\":{},\"email\":{},\"type\":{},\"intervals\":{intervals}}}",
+            "{{\"state\":\"known\",\"entity_id\":{},\"email\":{},\"type\":{},\"intervals\":{intervals}}}",
             json_string(&entity),
             json_string(&email),
             json_string(&kind),

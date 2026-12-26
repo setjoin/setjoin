@@ -86,6 +86,17 @@ and coverage wrappers under `http::family::seam`. Use the conformance
 harness for disposable fixtures. The [domain tests](tests/domain_seams.rs)
 cover scope narrowing, batch correlation and actor-bound blob projection.
 
+## Shared calendar occurrences
+
+`CalendarEvent/setOccurrence` uses the personal account and verified actor
+in the first two SQL positions. The [wrapper](../../../../sql/reducers/calendar_recurrence.sql)
+passes the actor to the locked occurrence edit. Explicit writers can change
+one public instance. They cannot book a room on the owner's behalf.
+`CalendarEvent/freeBusy` preserves mailbox order and returns null intervals
+for unknown targets. Both `freeBusy` and `queryFreeSlots` take mailbox IDs in
+`userIds`. With unknown coverage `queryFreeSlots` yields no suggestions. This
+does not restrict whom the organizer may invite.
+
 ## Personal calendar availability
 
 `CalendarEvent/queryAvailability` uses `urn:ietf:params:jmap:calendars` over

@@ -1474,7 +1474,7 @@ pub const FAMILY_JMAP_CALENDAR_EVENT_COUNTER: SqlContract = SqlContract {
 pub const FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE: SqlContract = SqlContract {
     id: "jmap.family.jmap_calendar_event_set_occurrence",
     domain: "jmap",
-    sql: "SELECT jmap_calendar_event_set_occurrence($1,$4,$5::text::timestamptz,$6,$7::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
+    sql: "SELECT jmap_calendar_event_set_occurrence_as_actor($1,$2,$4,$5::text::timestamptz,$6,$7::text::jsonb)::text WHERE $2::bigint>0 AND $3::text<>''",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,

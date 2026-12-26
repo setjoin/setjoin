@@ -103,80 +103,101 @@ pub(crate) async fn process(
             s @ ("accepted" | "tentative" | "declined") => s,
             _ => "needs-action",
         };
+        let recurrence = event
+            .recurrence_id
+            .filter(|v| *v != -62_135_596_800)
+            .map(|v| timestamp(Some(v)));
+        let Some((mailbox, _)) =
+            crate::delivery::resolve_recipient_mailbox(pool_db, transport.to).await
+        else {
+            return;
+        };
         let _ = crate::worker_query(
             pool_db,
-            "SELECT calendar_process_itip_reply($1,$2,$3,$4,0,NULL)",
+            "SELECT calendar_process_itip_reply($1,$2,$3,$4,$5,$6,$7::text::timestamptz)",
             &[
                 (&event.uid, Type::TEXT),
                 (&email, Type::TEXT),
                 (&name, Type::TEXT),
                 (&status, Type::TEXT),
+                (&event.sequence, Type::INT4),
+                (&mailbox, Type::INT8),
+                (&recurrence, Type::TEXT),
             ],
         )
         .await;
         return;
     }
-    if method == "CANCEL" {
-        let recurrence = event
-            .recurrence_id
-            .filter(|v| *v != -62_135_596_800)
-            .map(|v| timestamp(Some(v)));
-        let organizer = event
-            .migration
-            .get("organizer_email")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let mut mailbox = 0i64;
-        if recurrence.is_some() {
-            for to in transport.recipients {
-                if let Some((mb_id, _)) =
-                    crate::delivery::resolve_recipient_mailbox(pool_db, to).await
-                {
-                    mailbox = mb_id;
-                    break;
-                }
-            }
-            if mailbox == 0 {
-                return;
-            }
-        }
-        let query = if recurrence.is_some() {
-            "SELECT ce.organizer_email,lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id LEFT JOIN domains d ON d.id=mb.domain_id WHERE ce.uid=$1 AND c.mailbox_id=$2 AND ce.recurrence_override IS NULL LIMIT 1"
-        } else {
-            "SELECT organizer_email,''::text FROM calendar_events WHERE uid=$1 AND status<>'cancelled' AND $2::bigint=0 LIMIT 1"
-        };
-        let Ok(rows) = crate::worker_query(
-            pool_db,
-            query,
-            &[(&event.uid, Type::TEXT), (&mailbox, Type::INT8)],
-        )
-        .await
-        else {
-            return;
-        };
-        let Some(db_organizer) = rows.first().and_then(|r| r.get::<_, Option<String>>(0)) else {
-            return;
-        };
-        if organizer.is_empty() || !equal(organizer, &db_organizer) {
-            return;
-        }
-        let dns = transport.dns(&db_organizer);
-        let signed = smime
-            .as_ref()
-            .filter(|(v, s)| smime_role(v, s, &db_organizer, true));
-        if !dns && signed.is_none() {
-            return;
-        }
-        let accepts = |domain: &str| dns || signed.is_some_and(|(_, s)| s.covers(domain));
-        if let Some(recurrence)=recurrence {
-   let domain=rows[0].get::<_,Option<String>>(1).unwrap_or_default();if !accepts(&domain){return}
-   let _=crate::worker_query(pool_db, "SELECT rust_smtp_imip_cancel_occurrence($1,$2,$3,$4::text::timestamptz)",&[(&event.uid,Type::TEXT),(&mailbox,Type::INT8),(&db_organizer,Type::TEXT),(&recurrence,Type::TEXT)]).await;
-  } else if let Ok(domains)=crate::worker_query(pool_db, "SELECT DISTINCT lower(d.name) FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id JOIN mailboxes mb ON mb.id=c.mailbox_id JOIN domains d ON d.id=mb.domain_id WHERE ce.uid=$1 AND lower(ce.organizer_email)=lower($2) AND ce.status<>'cancelled'",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT)]).await {
-   for domain in domains {let domain:String=domain.get(0);if !accepts(&domain) {continue} let _=crate::worker_query(pool_db, "SELECT calendar_process_itip_cancel($1,NULL,$2,$3)",&[(&event.uid,Type::TEXT),(&db_organizer,Type::TEXT),(&domain,Type::TEXT)]).await;}
-  }
+    if !matches!(method.as_str(), "REQUEST" | "CANCEL") {
         return;
     }
-    if method != "REQUEST" {
+    let recurrence = event.recurrence_id.map(|v| timestamp(Some(v)));
+    let organizer = event
+        .migration
+        .get("organizer_email")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let sent_by = event.migration.get("sent_by").and_then(|v| v.as_str());
+    let sender = sent_by.unwrap_or(organizer);
+    // SENT-BY names the sole transport role. Never fall back to the organizer
+    // after a failed delegated check. SQL locks that sender's live grant.
+    let require_sender =
+        method == "CANCEL" || recurrence.is_some() || sent_by.is_some() || event.sequence > 0;
+    let dns = transport.dns(sender);
+    let signed = smime
+        .as_ref()
+        .filter(|(v, scope)| smime_role(v, scope, sender, true));
+    if require_sender
+        && (organizer.is_empty()
+            || sender.is_empty()
+            || sent_by.is_some_and(|s| equal(s, organizer))
+            || (!dns && signed.is_none()))
+    {
+        return;
+    }
+    let accepts = |domain: &str| dns || signed.is_some_and(|(_, scope)| scope.covers(domain));
+    if method == "CANCEL" {
+        let mailbox = if recurrence.is_some() {
+            let Some((id, _)) =
+                crate::delivery::resolve_recipient_mailbox(pool_db, transport.to).await
+            else {
+                return;
+            };
+            Some(id)
+        } else {
+            None
+        };
+        let Ok(domains) = crate::worker_query(
+            pool_db,
+            "SELECT DISTINCT lower(d.name) FROM public.calendar_events ce \
+             JOIN public.calendars c ON c.id=ce.calendar_id \
+             JOIN public.mailboxes mb ON mb.id=c.mailbox_id JOIN public.domains d ON d.id=mb.domain_id \
+             WHERE ce.uid=$1 AND lower(ce.organizer_email)=lower($2) AND ce.status<>'cancelled' \
+               AND ($3::bigint IS NULL OR c.mailbox_id=$3)",
+            &[(&event.uid, Type::TEXT), (&organizer, Type::TEXT), (&mailbox, Type::INT8)],
+        ).await else {
+            return;
+        };
+        for row in domains {
+            let domain: String = row.get(0);
+            if !accepts(&domain) {
+                continue;
+            }
+            let _ = crate::worker_query(
+                pool_db,
+                "SELECT rust_smtp_imip_cancel($1,$2,$3,$4,$5,$6,$7::text::timestamptz)",
+                &[
+                    (&event.uid, Type::TEXT),
+                    (&organizer, Type::TEXT),
+                    (&sender, Type::TEXT),
+                    (&event.sequence, Type::INT4),
+                    (&domain, Type::TEXT),
+                    (&mailbox, Type::INT8),
+                    (&recurrence, Type::TEXT),
+                ],
+            )
+            .await;
+        }
         return;
     }
     let attendees = json!(event.attendees).to_string();
@@ -195,7 +216,21 @@ pub(crate) async fn process(
     let Some(context) = rows.first().and_then(|r| r.get::<_, Option<String>>(0)) else {
         return;
     };
-    let mut obj = json!({"uid":event.uid,"title":event.title,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":"tentative"});
+    // Only the server-owned gate context can carry transport evidence.
+    let Ok(mut context) = serde_json::from_str::<serde_json::Value>(&context) else {
+        return;
+    };
+    if require_sender {
+        let Some(domain) = context["domain"].as_str() else {
+            return;
+        };
+        if !accepts(domain) {
+            return;
+        }
+        context["authenticatedSender"] = json!(sender);
+    }
+    let context = context.to_string();
+    let mut obj = json!({"uid":event.uid,"sequence":event.sequence,"title":event.title,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":"tentative"});
     for (name, value) in [
         ("description", event.description),
         ("location", event.location),
@@ -233,10 +268,6 @@ pub(crate) async fn process(
             .collect();
         obj["exdates"] = json!(exdates);
     }
-    let recurrence = event
-        .recurrence_id
-        .filter(|v| *v != -62_135_596_800)
-        .map(|v| timestamp(Some(v)));
     let obj = obj.to_string();
     let _ = crate::worker_query(
         pool_db,

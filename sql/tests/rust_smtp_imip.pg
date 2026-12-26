@@ -1,6 +1,6 @@
 -- Worker-only transport identity; body IDs cannot select another mailbox.
 BEGIN;
-SELECT plan(24);
+SELECT plan(42);
 SELECT mk_account('smtp6-imip-owner') AS mb \gset
 SELECT mk_account('smtp6-imip-foreign') AS other \gset
 INSERT INTO calendars(mailbox_id,name,is_default) VALUES(:mb,'iMIP',true);
@@ -48,6 +48,60 @@ SELECT ok(NOT has_function_privilege('setjoin_app','rust_smtp_imip_cancel_occurr
 UPDATE calendar_events e SET organizer_email='organizer@smtp6.invalid' FROM calendars c WHERE c.id=e.calendar_id AND c.mailbox_id=:mb AND e.uid='smtp6-itip-unit';
 SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:other,'organizer@smtp6.invalid','2030-01-02 10:00Z'),NULL::jsonb,'occurrence cannot target foreign mailbox');
 SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:mb,'forged@smtp6.invalid','2030-01-02 10:00Z'),NULL::jsonb,'organizer re-proved inside mutation');
+-- V019. The transport owns the incoming sequence and cannot cause attendee egress.
+SELECT ok(NOT has_function_privilege('setjoin_app',
+  'rust_smtp_imip_cancel_occurrence(text,bigint,text,timestamptz,integer)','EXECUTE'),
+  'sequenced occurrence CANCEL stays worker-only after provisioning');
+SELECT set_config('app.current_user_id', '', true);
+UPDATE calendar_events e SET rrule='FREQ=WEEKLY;COUNT=4' FROM calendars c
+ WHERE e.calendar_id=c.id AND c.mailbox_id=:mb AND e.uid='smtp6-itip-unit';
+CREATE TEMP TABLE a04_request AS SELECT ctx || '{"authenticatedSender":"org@smtp6.invalid"}'::jsonb AS ctx,
+  obj || jsonb_build_object(
+  'sequence',3,'start','2030-01-16T12:00:00Z','end','2030-01-16T13:00:00Z') AS patch
+  FROM smtp6_imip_obj CROSS JOIN smtp6_imip_ctx;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2030-01-16 10:00Z') FROM a04_request),
+          NULL::jsonb,'foreign organizer cannot target an existing UID');
+UPDATE a04_request SET ctx=ctx-'authenticatedSender', patch=patch || '{"organizerEmail":"Organizer@smtp6.invalid"}'::jsonb;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2030-01-16 10:00Z') FROM a04_request),
+          NULL::jsonb,'matching body organizer alone is not authentication');
+UPDATE a04_request SET ctx=ctx || '{"authenticatedSender":"wrong@smtp6.invalid"}'::jsonb;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2030-01-16 10:00Z') FROM a04_request),
+          NULL::jsonb,'authenticated stranger cannot change an occurrence');
+UPDATE a04_request SET ctx=ctx || '{"authenticatedSender":"organizer@smtp6.invalid"}'::jsonb;
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"sequence":2147483647}'::jsonb,
+          '2030-01-16 10:00Z') FROM a04_request),NULL::jsonb,'reject int4 maximum before pinning');
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"timeZone":"Factory"}'::jsonb,
+          '2030-01-16 10:00Z') FROM a04_request),NULL::jsonb,'reject invalid SMTP zone');
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch,'2030-01-16 10:00Z')->'invitePayload'
+           FROM a04_request),'null'::jsonb,'worker edits with no user GUC and emits no invitation');
+SELECT is((SELECT e.sequence FROM calendar_events e JOIN calendars c ON e.calendar_id=c.id
+            WHERE c.mailbox_id=:mb AND e.uid='smtp6-itip-unit' AND e.recurrence_override='2030-01-16 10:00Z'),
+          3,'organizer sequence is preserved on the override');
+SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:mb,'organizer@smtp6.invalid',
+          '2030-01-16 10:00Z',2)->>'reason','stale_sequence','older CANCEL cannot erase a later REQUEST');
+SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:mb,'organizer@smtp6.invalid',
+          '2030-01-16 10:00Z',4)->'invitePayload','null'::jsonb,'CANCEL has no attendee egress');
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"sequence":4}'::jsonb,
+          '2030-01-16 10:00Z')->>'reason' FROM a04_request),'stale_sequence','equal sequence cannot resurrect');
+SELECT ok((SELECT count(*)=1 AND max(e.sequence)=0 AND bool_and(e.recurrence_override IS NULL)
+          FROM calendar_events e JOIN calendars c ON e.calendar_id=c.id
+          WHERE c.mailbox_id=:mb AND e.uid='smtp6-itip-unit'),'single cancellation preserves series sequence');
+
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"sequence":2}'::jsonb,
+          '2030-01-23 10:00Z')->>'ok' FROM a04_request),'true','older sibling REQUEST is independent');
+SELECT is((SELECT rust_smtp_imip_request_apply(ctx,patch || '{"uid":"a04-first","timeZone":""}'::jsonb,
+          '2030-01-16 10:00Z')->'notCreated' FROM a04_request),'{}'::jsonb,
+          'verified first occurrence creates a standalone meeting');
+SELECT ok(EXISTS (SELECT FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id
+          WHERE e.uid='a04-first' AND c.mailbox_id=:mb AND e.rrule IS NULL AND e.exdate IS NULL
+            AND e.timezone='UTC' AND e.sequence=3),'standalone import has normalized UTC and no series');
+SELECT is(calendar_process_itip_cancel('a04-first',NULL,'organizer@smtp6.invalid','mk.test',2)->>'reason',
+          'stale_sequence','stale whole-series cancellation ignored');
+SELECT is(calendar_process_itip_cancel('a04-first',NULL,'organizer@smtp6.invalid','mk.test',4)->>'cancelled',
+          'true','current whole-series cancellation applied');
+SELECT is((SELECT e.sequence FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id
+          WHERE e.uid='a04-first' AND c.mailbox_id=:mb),4,'CANCEL persists wire sequence');
+
 -- #271 item 7: smtp_inbound_deliver writes baseline mailbox_audit_log row unless app.skip_audit='true'
 SELECT set_config('app.skip_audit','true',true);
 SELECT message_id FROM smtp_inbound_deliver(

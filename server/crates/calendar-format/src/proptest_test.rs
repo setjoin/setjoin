@@ -120,7 +120,7 @@ fn invalid_feed_encoding_rejects_the_entire_update() {
         serde_json::from_str::<serde_json::Value>(&payload).ok(),
         Some(serde_json::json!([{
             "uid":"ok", "title":"tea & <cake>", "start":"2026-05-01T12:00:00Z",
-            "status":"confirmed", "isAllDay":false, "timeZone":"",
+            "status":"confirmed", "isAllDay":false, "timeZone":"UTC",
             "description":"", "location":"", "recurrenceRule":""
         }]))
     );

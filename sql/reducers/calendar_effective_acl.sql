@@ -40,14 +40,14 @@ BEGIN
   -- (calendars_default_idx guarantees at most one is_default per mailbox;
   -- fall back to the lowest id if none is flagged).
   SELECT c.id INTO v_primary_cal
-    FROM calendars c
-    JOIN mailboxes m ON m.id = c.mailbox_id
+    FROM public.calendars c
+    JOIN public.mailboxes m ON m.id = c.mailbox_id
    WHERE m.user_id = p_owner_user_id AND m.is_primary
    ORDER BY c.is_default DESC, c.id
    LIMIT 1;
 
   IF v_primary_cal IS NOT NULL THEN
-    SELECT permission INTO v_level FROM calendar_acls
+    SELECT permission INTO v_level FROM public.calendar_acls
      WHERE calendar_id = v_primary_cal AND user_id = p_viewer_user_id;
     IF v_level IS NOT NULL THEN
       RETURN v_level;
@@ -55,12 +55,12 @@ BEGIN
   END IF;
 
   -- D11: toggle OFF ⇒ explicit-only (the ladder never runs).
-  IF NOT COALESCE((SELECT enabled FROM feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
+  IF NOT COALESCE((SELECT enabled FROM public.feature_toggles WHERE key = 'sharing.defaults'), FALSE) THEN
     RETURN 'none';
   END IF;
 
   RETURN sharing_default_resolve(p_viewer_user_id, p_owner_user_id, 'calendar');
 END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public;
+$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp;
 
 SELECT public.apply_worker_ownership('public.calendar_effective_acl(bigint,bigint)'::regprocedure);

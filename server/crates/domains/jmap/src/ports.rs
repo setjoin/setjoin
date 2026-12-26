@@ -163,6 +163,8 @@ pub enum AdmissionScope {
 
 /// Calendar owns construction, sender validation, object upload and queueing.
 pub struct Invitation {
+    /// SQL-produced identifiers for post-commit authorization and deduplication.
+    pub queue_context: String,
     pub message_id: String,
     pub from: String,
     pub recipients: Vec<String>,

@@ -14,6 +14,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Notes sharing (E04 / V018)](DOX.md#notes-sharing-v018) covers membership, scoped revocation, attachment roots, grant-bound replay and [pgTAP](tests/notes_sharing.pg).
 - [Notes (E03 / V012)](DOX.md#notes-e03--v012-999) — notebooks, sections, pages, conflict copies, search, FORCE RLS, receipts, audit and quick-notes protection.
 - [All Mail (V010)](DOX.md#all-mail-v010) covers mailbox-scoped query filters, upgrade admission and rollback.
+- [Shared scheduling (V019)](DOX.md#shared-scheduling-v019) covers ACLs, DST, occurrence delivery, cancellation and rooms.
 - [Scheduling windows (V008)](DOX.md#scheduling-windows) cover legacy slot ranking and midnight. [Verified calendar availability (V009)](DOX.md#verified-calendar-availability) covers personal scope, bounded recurrence and unknown participants.
 - [Compliance holds](DOX.md#rust-compliance-ediscovery-289) cover partition-aware references and V004 retirement.
 - [V006 identity entry points](DOX.md#v006-identity-entry-points) cover source-bound SCIM and historical address reports.

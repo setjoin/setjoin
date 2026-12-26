@@ -1227,6 +1227,15 @@ mod tests {
         include_str!("../../../../../../../bins/setjoind/data/jmap_methods.tsv");
 
     #[test]
+    fn occurrence_write_binds_actor_before_master_and_patch() {
+        let entry = &crate::sql::FAMILY_JMAP_CALENDAR_EVENT_SET_OCCURRENCE;
+        assert!(owner_bound(entry.sql, Shape::Write, 4));
+        assert!(entry.sql.starts_with(
+            "SELECT jmap_calendar_event_set_occurrence_as_actor($1,$2,$4,$5::text::timestamptz,$6,$7::text::jsonb)"
+        ));
+    }
+
+    #[test]
     fn calendar_availability_binds_mailbox_and_actor_before_person_ids() {
         use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlScope};
 
@@ -1781,6 +1790,7 @@ mod tests {
         send_imip(
             &cx,
             Imip {
+                queue_context: String::new(),
                 message_id: "u".into(),
                 from: "a@x.test".into(),
                 recipients: vec!["b@y.test".into()],
@@ -1826,6 +1836,7 @@ mod tests {
                 assert!(!counter);
                 let request: serde_json::Value = serde_json::from_str(payload).ok()?;
                 Some(Imip {
+                    queue_context: String::new(),
                     message_id: request["uid"].as_str()?.to_owned(),
                     from: request["organizerEmail"].as_str()?.to_owned(),
                     recipients: vec![request["attendees"][0]["email"].as_str()?.to_owned()],
@@ -1880,6 +1891,7 @@ mod tests {
         let auth = probe_auth();
         let cx = Cx::new(exec.clone(), None, &auth, 1, 2, &IMIP_PROBE, "{}");
         let mail = || Imip {
+            queue_context: String::new(),
             message_id: "u".into(),
             from: "a@x.test".into(),
             recipients: vec!["b@y.test".into()],
@@ -2186,10 +2198,10 @@ mod db {
         ("jmap_calendar_event_counter", "p_start", "calendar_itip.sql:437: counter-proposal start time"),
         ("jmap_calendar_event_counter", "p_end", "calendar_itip.sql:437: counter-proposal end time"),
         ("jmap_calendar_event_counter", "p_attendee_name", "calendar_itip.sql:437: attendee display name"),
-        ("jmap_calendar_event_set_occurrence", "p_master_id", "calendar_recurrence.sql:28: master event id resolved under p_mailbox_id"),
-        ("jmap_calendar_event_set_occurrence", "p_recurrence_id", "calendar_recurrence.sql:28: occurrence timestamp"),
-        ("jmap_calendar_event_set_occurrence", "p_scope", "calendar_recurrence.sql:28: recurrence edit scope enum"),
-        ("jmap_calendar_event_set_occurrence", "p_patch", "calendar_recurrence.sql:28: JSON patch payload"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_master_id", "calendar_recurrence.sql: calendar ownership or locked explicit write grant for the verified actor"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_recurrence_id", "calendar_recurrence.sql:28: occurrence timestamp"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_scope", "calendar_recurrence.sql:28: recurrence edit scope enum"),
+        ("jmap_calendar_event_set_occurrence_as_actor", "p_patch", "calendar_recurrence.sql:28: JSON patch payload"),
         ("jmap_calendar_event_send_update", "p_event_id", "calendar_itip.sql:377,388: event id resolved WHERE c.mailbox_id = p_mailbox_id"),
         (
             "quick_step_apply",
