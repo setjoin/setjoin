@@ -43,6 +43,7 @@ pub mod spf_macro_guard;
 pub mod sql;
 pub mod threat;
 pub mod tls;
+pub mod tls_rpt_aggregate_guard;
 pub mod tlsrpt_report_parser;
 pub mod trace;
 pub mod worker;

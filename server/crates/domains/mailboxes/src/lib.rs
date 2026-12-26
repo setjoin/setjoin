@@ -29,6 +29,7 @@ pub mod inbox_quota_warn_guard;
 pub mod inbox_rule_quota;
 pub mod journal_envelope_integ;
 pub mod lifecycle;
+pub mod mailbox_alias_limit_guard;
 pub mod mailbox_move_guard;
 pub mod mailbox_move_plan;
 pub mod mailbox_quota;

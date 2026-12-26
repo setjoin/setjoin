@@ -19,6 +19,7 @@ pub mod hls_segment_hmac_guard;
 pub mod hls_segment_manifest;
 pub mod meet_office_session;
 pub mod office_deck_broadcast;
+pub mod playback_seek_acl_guard;
 pub mod playback_token_guard;
 pub mod retention_auto_purge_guard;
 pub mod retention_gc_planner;

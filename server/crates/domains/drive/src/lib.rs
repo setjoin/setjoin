@@ -14,6 +14,7 @@ pub mod git_lfs_lock_table;
 pub mod git_lfs_quota_guard;
 pub mod git_merge_trees;
 pub mod git_notes_policy;
+pub mod git_object_gc_fence_guard;
 pub mod git_pack_delta_guard;
 pub mod git_pack_index;
 pub mod git_pack_index_guard;

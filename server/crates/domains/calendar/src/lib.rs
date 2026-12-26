@@ -27,6 +27,7 @@ pub mod http;
 pub mod ical_alarm_cap_guard;
 pub mod ical_uid_dedup;
 mod ical_wire;
+pub mod ics_import_sanitizer_guard;
 pub mod ics_organizer_guard;
 pub mod imip;
 pub mod invite_flood_guard;

@@ -49,6 +49,7 @@ pub mod tls_downgrade_ledger;
 pub mod tlsrpt_dispatch_budget;
 pub mod tnef_summary;
 pub mod verp_bounce_classifier;
+pub mod vrfy_expn_disable_guard;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
 use envelope::Envelope;
 use std::{io, sync::Arc, time::Duration};
