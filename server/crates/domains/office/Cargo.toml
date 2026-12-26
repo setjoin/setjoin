@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+setjoin-mime = { path = "../../mime" }
 setjoin-office-docx = { path = "../../office-docx" }
 setjoin-pg = { path = "../../pg" }
 serde_json = "=1.0.157"
