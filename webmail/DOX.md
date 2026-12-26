@@ -910,6 +910,18 @@ and [calendar store cases](src/lib/stores/calendar.test.ts).
 - **Contact ranking** (`src/lib/utils/contactRanking.ts`): tracks send frequency to weight GAL autocomplete suggestions. Entry shape `{[email]: {count, name}}` (legacy bare-`number` shape still read for back-compat). Exposes `recordSend(email, name?)`, `getSendCount`, `rankContacts`, plus the A4 auto-complete cache: `suggestRecipients(query, limit)` (frequency-ranked, prefix/substring over name OR address) and `removeRecipient(email)`. Consumed by the compose recipient autocomplete.
 - **Container-responsive**: extracts to `<ContactsApp>` for split-view slot (M6).
 
+#### Organization address maps (#1019)
+
+`src/lib/contacts/orgAddressMap.ts` is a pure helper with synthetic cases in
+`orgAddressMap.test.ts`. It performs no lookup or navigation. On click, show
+only the approved HTTPS host and whether the service receives the postal
+address (`{address}`) or coordinates (`{lat}` and `{lon}`) in query values.
+Keep the address local for copying. Only explicit confirmation with current
+connectivity, availability and unchanged approved template yields a link.
+Cancel, missing or disabled configuration and invalid inputs yield no link.
+Live server policy and postal fields, localized UI, browser and device
+handoff, and isolated provider and Outlook Classic comparisons remain pending.
+
 ---
 
 ### Tasks (`src/routes/tasks/+page.svelte`)
