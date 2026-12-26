@@ -96,7 +96,10 @@ describe('Receive connectors', () => {
 		expect(summary).toHaveFocus();
 	});
 
-	it.each(['host:25', '256.0.0.1:25', '1.2.3:25', '127.0.0.1:0', '[::]:65536', '[:::]:25', '::1:25'])(
+	it.each([
+		'host:25', '256.0.0.1:25', '1.2.3:25', '127.0.0.1:0', '127.0.0.1:00025',
+		'[::]:0587', '[::]:65536', '[:::]:25', '::1:25'
+	])(
 		'flags malformed binding %s even alongside a valid endpoint', (binding) => {
 			const bad = { ...connector, bindings: [connector.bindings[0], binding] };
 			render(Panel, { props: { ...snapshot, connectors: [bad] } });
