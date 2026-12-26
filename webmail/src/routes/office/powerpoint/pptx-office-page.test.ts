@@ -1,0 +1,237 @@
+import { crc32, deflateRawSync } from 'node:zlib';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { page } from '$app/state';
+import { getNodesMeta, type DriveNodeMeta } from '$lib/drive/api';
+import { t } from '$lib/i18n';
+import { exportOfficePdf, OfficeApiError, openOfficeDocument } from '$lib/office/nativeOfficeApi';
+import { downloadBlob } from '$lib/utils/downloadBlob';
+import PowerPoint from './+page.svelte';
+
+const session = vi.hoisted(() => ({ login: new AbortController(), guest: false, drive: true }));
+vi.mock('$app/state', async () => {
+	const { SvelteURL } = await import('svelte/reactivity');
+	return { page: { url: new SvelteURL('https://example.test/office/powerpoint') } };
+});
+vi.mock('$lib/stores/session', async () => {
+	const { readable } = await import('svelte/store');
+	return {
+		effectiveCaps: readable({}, set => set({ enabledApps: session.drive ? ['drive'] : [] })),
+		isGuestSession: readable(false, set => set(session.guest)),
+		sessionResolved: readable(true)
+	};
+});
+vi.mock('$lib/offline/mailLogin', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/offline/mailLogin')>(),
+	mailLoginSignal: () => session.login.signal
+}));
+vi.mock('$lib/drive/api', () => ({ getNodesMeta: vi.fn(), DriveError: class extends Error {} }));
+vi.mock('$lib/office/nativeOfficeApi', async importOriginal => ({
+	...await importOriginal<typeof import('$lib/office/nativeOfficeApi')>(),
+	openOfficeDocument: vi.fn(),
+	exportOfficePdf: vi.fn()
+}));
+vi.mock('$lib/utils/downloadBlob', () => ({ downloadBlob: vi.fn() }));
+
+// Minimal ZIP with both stored and deflated XML. File order deliberately differs
+// from presentation order, and the hidden page must never enter the slideshow.
+function fixture() {
+	const p = 'http://schemas.openxmlformats.org/presentationml/2006/main';
+	const a = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+	const r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+	const slide = (text: string, attrs = '', extra = '') =>
+		`<p:sld xmlns:p="${p}" xmlns:a="${a}" ${attrs}><p:cSld><p:spTree><p:sp><p:txBody>
+			<a:p><a:r><a:t>${text}</a:t></a:r></a:p><a:p><a:r><a:t>Q2 &amp; Q3</a:t></a:r></a:p>
+		</p:txBody></p:sp></p:spTree></p:cSld>${extra}</p:sld>`;
+	const parts = {
+		'ppt/presentation.xml': `<p:presentation xmlns:p="${p}" xmlns:r="${r}"><p:sldIdLst>
+			<p:sldId id="258" r:id="c"/><p:sldId id="257" r:id="b"/><p:sldId id="256" r:id="a"/>
+		</p:sldIdLst></p:presentation>`,
+		'ppt/_rels/presentation.xml.rels': `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+			<Relationship Id="a" Type="${r}/slide" Target="slides/slide1.xml"/>
+			<Relationship Id="b" Type="${r}/slide" Target="slides/slide2.xml"/>
+			<Relationship Id="c" Type="${r}/slide" Target="slides/slide3.xml"/>
+		</Relationships>`,
+		'ppt/slides/slide1.xml': slide('Forecast', '', '<p:transition/><p:timing/><p:media/>'),
+		'ppt/slides/slide2.xml': slide('Hidden content', 'show="0"'),
+		'ppt/slides/slide3.xml': slide('Overview')
+	};
+	const records: Buffer[] = [];
+	const directory: Buffer[] = [];
+	let offset = 0;
+	for (const [name, xml] of Object.entries(parts)) {
+		const raw = Buffer.from(xml);
+		const data = name.includes('/slides/') ? deflateRawSync(raw) : raw;
+		const local = Buffer.alloc(30);
+		local.writeUInt32LE(0x04034b50);
+		local.writeUInt16LE(20, 4);
+		local.writeUInt16LE(data === raw ? 0 : 8, 8);
+		local.writeUInt32LE(crc32(raw), 14);
+		local.writeUInt32LE(data.length, 18);
+		local.writeUInt32LE(raw.length, 22);
+		local.writeUInt16LE(name.length, 26);
+		const central = Buffer.alloc(46);
+		central.writeUInt32LE(0x02014b50);
+		local.copy(central, 6, 4, 30);
+		central.writeUInt32LE(offset, 42);
+		records.push(local, Buffer.from(name), data);
+		directory.push(central, Buffer.from(name));
+		offset += local.length + name.length + data.length;
+	}
+	const end = Buffer.alloc(22);
+	end.writeUInt32LE(0x06054b50);
+	end.writeUInt16LE(Object.keys(parts).length, 8);
+	end.writeUInt16LE(Object.keys(parts).length, 10);
+	end.writeUInt32LE(Buffer.concat(directory).length, 12);
+	end.writeUInt32LE(offset, 16);
+	return Buffer.concat([...records, ...directory, end]).toString('base64');
+}
+
+const file: DriveNodeMeta = {
+	nodeId: 17, spaceId: 2, parentId: null, name: 'Review.pptx', kind: 'file', deletedAt: null,
+	headVersionId: 42, sizeBytes: null, contentType: null, contentSha256: null, branchCount: 0,
+	capabilities: ['read_metadata', 'preview', 'download'], traverseOnly: false
+};
+const target = { nodeId: 17, versionId: 42, family: 'pptx' } as const;
+const pin = { ...target, versionToken: 'private-pin' };
+const opened = { ...pin, contentBase64: fixture() };
+const toolbarExport = () => within(screen.getByRole('toolbar', { name: 'Document actions' }))
+	.getByRole('button', { name: 'Export' });
+
+beforeEach(() => {
+	vi.resetAllMocks();
+	session.login = new AbortController();
+	session.guest = false;
+	session.drive = true;
+	page.url.search = '?fileId=17';
+	vi.mocked(getNodesMeta).mockResolvedValue([file]);
+	vi.mocked(openOfficeDocument).mockResolvedValue(opened);
+	vi.mocked(exportOfficePdf).mockResolvedValue({ ...target, pdfBase64: 'JVBERi0xLjc=' });
+});
+
+describe('/office/powerpoint', () => {
+	it.each(['', 'fileId=', 'fileId=0', 'fileId=-1', 'fileId=1.2', 'fileId=1e3', 'fileId=01',
+		'fileId=+17', 'fileId=17x', 'fileId=9007199254740992', 'fileId=17&fileId=18',
+		'fileId=17&versionId=0', 'fileId=17&versionId=42&versionId=41'
+	])('rejects ambiguous or invalid input before requesting metadata (%s)', query => {
+		page.url.search = query;
+		render(PowerPoint);
+		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ322'));
+		expect(getNodesMeta).not.toHaveBeenCalled();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
+	});
+
+	it.each(['guest', 'disabled'])('blocks a %s session before opening Drive', state => {
+		session.guest = state === 'guest';
+		session.drive = state !== 'disabled';
+		render(PowerPoint);
+		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
+		expect(getNodesMeta).not.toHaveBeenCalled();
+	});
+
+	it.each([{ nodeId: 18 }, { name: 'Review.docx' }, { headVersionId: null }, { capabilities: [] }])(
+		'requires matching authorized Drive metadata and a real version %j', async change => {
+			vi.mocked(getNodesMeta).mockResolvedValue([{ ...file, ...change }]);
+			render(PowerPoint);
+			expect(await screen.findByRole('alert')).toBeVisible();
+			expect(openOfficeDocument).not.toHaveBeenCalled();
+		}
+	);
+
+	it('previews visible slide text in deck order and exports the pinned PDF', async () => {
+		const { container } = render(PowerPoint);
+		expect(screen.getByRole('status')).toHaveAttribute('aria-busy', 'true');
+		const rail = await screen.findByRole('tablist', { name: 'Slides' });
+		expect(getNodesMeta).toHaveBeenCalledWith([17]);
+		const [request, signal] = vi.mocked(openOfficeDocument).mock.calls[0];
+		expect(request).toEqual(target);
+		expect(signal).toBeInstanceOf(AbortSignal);
+		expect(within(rail).getAllByRole('tab')).toHaveLength(2);
+		expect(within(rail).getByRole('tab', { selected: true })).toHaveTextContent('Overview');
+		expect(within(screen.getByRole('tabpanel', { name: /Overview/ })).getByText('Q2 & Q3')).toBeVisible();
+		expect(container).not.toHaveTextContent('Hidden content');
+		expect(container).not.toHaveTextContent(pin.versionToken);
+		expect(screen.getByRole('button', { name: 'Add slide' })).toBeDisabled();
+		await fireEvent.click(within(rail).getByRole('tab', { name: /Forecast/ }));
+		await fireEvent.click(screen.getByRole('button', { name: 'Start slideshow' }));
+		expect(screen.getByRole('dialog')).toHaveTextContent('Forecast');
+		await fireEvent.click(screen.getByRole('button', { name: 'End slideshow' }));
+		await fireEvent.click(screen.getByText(t('drive.history.tab.details')));
+		for (const name of ['Slide transition', 'Animation timeline', 'Presenter view', 'Media and narration']) {
+			expect(screen.getByRole('heading', { name })).toBeVisible();
+		}
+		expect(screen.getByRole('button', { name: 'Record narration' })).toBeDisabled();
+		await fireEvent.change(screen.getByLabelText(t('drive.office.pptx')), { target: { value: '256' } });
+		expect(screen.getByText(t('meet.presentation.warningAnimation'))).toBeVisible();
+		expect(screen.getByText(t('meet.presentation.warningMedia'))).toBeVisible();
+		await fireEvent.click(toolbarExport());
+		expect(exportOfficePdf).toHaveBeenCalledWith(pin, signal);
+		expect(downloadBlob).toHaveBeenCalledWith(expect.objectContaining({ type: 'application/pdf' }), 'Review.pdf');
+	});
+
+	it('retries a failed open with the explicit pin and never exposes diagnostics or fabricated slides', async () => {
+		page.url.searchParams.set('versionId', '31');
+		vi.mocked(openOfficeDocument).mockRejectedValueOnce(new Error('private diagnostics'))
+			.mockResolvedValueOnce({ ...opened, versionId: 31, contentBase64: 'UEsDBBQAAAA=' });
+		render(PowerPoint);
+		expect(await screen.findByRole('alert')).toHaveTextContent(t('drive.viewer.loadFailed'));
+		await fireEvent.click(screen.getByRole('button', { name: t('common.retry') }));
+		expect(await screen.findByText(t('drive.viewer.previewUnsupported'))).toBeVisible();
+		expect(vi.mocked(openOfficeDocument).mock.calls.map(([input]) => input)).toEqual([
+			{ ...target, versionId: 31 }, { ...target, versionId: 31 }
+		]);
+		expect(screen.queryByRole('tab')).toBeNull();
+	});
+
+	it('does not start an open after unmount while Drive metadata is pending', async () => {
+		const pending = Promise.withResolvers<DriveNodeMeta[]>();
+		vi.mocked(getNodesMeta).mockReturnValueOnce(pending.promise);
+		const { unmount } = render(PowerPoint);
+		expect(getNodesMeta).toHaveBeenCalledWith([17]);
+		unmount();
+		pending.resolve([file]);
+		await tick();
+		expect(openOfficeDocument).not.toHaveBeenCalled();
+	});
+
+	it('discards a late open when the URL changes', async () => {
+		const pending = Promise.withResolvers<typeof opened>();
+		vi.mocked(openOfficeDocument).mockReturnValueOnce(pending.promise);
+		render(PowerPoint);
+		await tick();
+		const [, signal] = vi.mocked(openOfficeDocument).mock.calls[0];
+		page.url.search = '?fileId=invalid';
+		await tick();
+		expect(signal.aborted).toBe(true);
+		pending.resolve(opened);
+		await tick();
+		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ322'));
+		expect(screen.queryByText(file.name)).toBeNull();
+	});
+
+	it('removes the presentation on revocation during export', async () => {
+		vi.mocked(exportOfficePdf).mockRejectedValue(new OfficeApiError('revoked'));
+		render(PowerPoint);
+		await screen.findByText(file.name);
+		await fireEvent.click(toolbarExport());
+		expect(screen.getByRole('alert')).toHaveTextContent(t('drive.errors.BZ323'));
+		expect(screen.queryByText(file.name)).toBeNull();
+		expect(downloadBlob).not.toHaveBeenCalled();
+	});
+
+	it('aborts an export on logout and ignores a late PDF', async () => {
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof exportOfficePdf>>>();
+		vi.mocked(exportOfficePdf).mockReturnValueOnce(pending.promise);
+		render(PowerPoint);
+		await screen.findByText(file.name);
+		await fireEvent.click(toolbarExport());
+		expect(toolbarExport()).toBeDisabled();
+		session.login.abort();
+		pending.resolve({ ...target, pdfBase64: 'JVBERi0xLjc=' });
+		await tick();
+		expect(vi.mocked(exportOfficePdf).mock.calls[0][1].aborted).toBe(true);
+		expect(screen.queryByText(file.name)).toBeNull();
+		expect(downloadBlob).not.toHaveBeenCalled();
+	});
+});
