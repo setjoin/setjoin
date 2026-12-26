@@ -12,6 +12,7 @@ pub mod exchange_idle_bridge;
 pub mod expunge_vanished_plan;
 mod folders;
 mod hooks;
+pub mod id_command_guard;
 mod idle;
 pub mod idle_notify;
 mod messages;
