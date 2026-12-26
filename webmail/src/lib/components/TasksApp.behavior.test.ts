@@ -129,6 +129,32 @@ describe('TasksApp behavior', () => {
 		}
 	});
 
+	it('displays local minutes, preserves an unedited instant and clears a reminder', async () => {
+		const due = '2026-07-30T10:45:34.123456+08:00';
+		h.tasks.set([{ ...parent, dueAt: due, reminderAt: '2026-07-30T09:45:00+08:00' }]);
+		const view = render(TasksApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'Edit task — Prepare launch' }));
+		const local = new Date(due);
+		const expected = new Date(local.getTime() - local.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+		expect(view.container.ownerDocument.querySelector('input[name="dueAt"]')).toHaveValue(expected);
+		await fireEvent.input(view.container.ownerDocument.querySelector('input[name="reminderAt"]')!, { target: { value: '' } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+		await vi.waitFor(() => expect(h.updateTask).toHaveBeenCalledWith('11', expect.objectContaining({
+			dueAt: due, reminderAt: null,
+		})));
+	});
+
+	it('withdraws an open mail link when primary access is revoked', async () => {
+		render(TasksApp);
+		await fireEvent.click(await screen.findByRole('button', { name: 'View task — Prepare launch' }));
+		expect(await screen.findByRole('button', { name: 'Open email' })).toBeVisible();
+		await getWebmailSyncCoordinator('member').handleScopeRevoked({
+			scopeKind: 'mailbox', scopeId: 'primary', reason: 'grant_revoked',
+		});
+		await settled();
+		expect(screen.queryByRole('button', { name: 'Open email' })).toBeNull();
+	});
+
 	it('edits, completes, deletes, and offers a behavioral undo', async () => {
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByText('Prepare launch')).toBeTruthy());

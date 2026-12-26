@@ -1,6 +1,6 @@
 -- pgTAP: flag-for-follow-up due/reminder fields on Email/set + Email/get (A2).
 BEGIN;
-SELECT plan(6);
+SELECT plan(10);
 
 INSERT INTO domains (name, is_local) VALUES ('fu.test', TRUE);
 INSERT INTO mailboxes (id, domain_id, email, display_name, type)
@@ -37,5 +37,35 @@ SELECT ok(
   AND (SELECT flag_reminder_at FROM messages WHERE id = 6001) IS NULL,
   'clearing the flag nulls due + reminder');
 
+-- Both pending and already fired reminders must be withdrawn on change, clear and Trash.
+CREATE FUNCTION pg_temp.arm_flag() RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE messages SET is_flagged=true, flag_reminder_at=now() WHERE id=6001 AND mailbox_id=910;
+  INSERT INTO reminders(mailbox_id,source_type,source_id,fire_at,fired_at,title)
+    VALUES(910,'flag',6001,clock_timestamp(),now(),'Follow up');
+  PERFORM enqueue_scheduled_action('remind',now(),'{"source_type":"flag","source_id":6001}',910);
+END;
+$$;
+CREATE FUNCTION pg_temp.flag_withdrawn() RETURNS boolean LANGUAGE sql AS $$
+  SELECT NOT EXISTS (SELECT FROM reminders WHERE mailbox_id=910 AND source_type='flag' AND dismissed_at IS NULL)
+     AND NOT EXISTS (SELECT FROM scheduled_actions WHERE mailbox_id=910 AND action_kind='remind')
+$$;
+SELECT pg_temp.arm_flag();
+SELECT jmap_email_set_update(910,'{"6001":{"flagReminderAt":"2030-01-01T14:00:00+08:00"}}');
+SELECT ok(pg_temp.flag_withdrawn(), 'changed instant withdraws flag reminders');
+SELECT pg_temp.arm_flag();
+SELECT jmap_email_set_update(910,'{"6001":{"flagReminderAt":null}}');
+SELECT ok(pg_temp.flag_withdrawn(), 'cleared instant withdraws flag reminders');
+SELECT pg_temp.arm_flag();
+SELECT jmap_email_set_update(910,jsonb_build_object('6001',jsonb_build_object('mailboxIds',
+  jsonb_build_object(get_tag_id('Trash',910)::text,true))));
+SELECT ok(pg_temp.flag_withdrawn() AND (SELECT flag_reminder_at IS NULL FROM messages WHERE id=6001 AND mailbox_id=910),
+  'mailboxIds Trash move cancels follow-up work');
+SELECT jmap_email_set_update(910,jsonb_build_object('6001',jsonb_build_object('mailboxIds',
+  jsonb_build_object(get_tag_id('Inbox',910)::text,true))));
+SELECT pg_temp.arm_flag();
+SELECT jmap_email_set_destroy(910, ARRAY[6001::bigint]);
+SELECT ok(pg_temp.flag_withdrawn() AND (SELECT flag_reminder_at IS NULL FROM messages WHERE id=6001 AND mailbox_id=910),
+  'Trash move withdraws flag reminders and prevents rescan');
 SELECT * FROM finish();
 ROLLBACK;

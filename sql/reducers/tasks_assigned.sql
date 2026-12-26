@@ -28,7 +28,8 @@ BEGIN
       USING ERRCODE = 'BZ034', HINT = '{"type":"missing_user"}';
   END IF;
   FOR v_row IN
-    SELECT t.*, tl.name AS list_name,
+    SELECT t.id, t.title, t.description, t.status, t.priority, t.start_at, t.due_at,
+           t.completed_at, t.checklist, t.list_id, t.updated_at, tl.name AS list_name,
            mb.email AS owner_email, mb.display_name AS owner_name
     FROM tasks t
     LEFT JOIN task_lists tl ON tl.id = t.list_id
@@ -63,6 +64,7 @@ CREATE OR REPLACE FUNCTION task_assignee_set_status(
 ) RETURNS JSONB AS $$
 DECLARE
   v_row        public.tasks%ROWTYPE;
+  v_prev_status TEXT;
   v_mailbox_id BIGINT;
   v_list_id    BIGINT;
 BEGIN
@@ -91,10 +93,14 @@ BEGIN
 
   -- Canonical lock order: users -> mailboxes -> task_lists -> tasks -> task_activity -> journal.
   PERFORM 1 FROM public.users WHERE id = p_user_id FOR KEY SHARE;
-  PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox_id FOR KEY SHARE;
+  PERFORM 1 FROM public.mailboxes WHERE id = v_mailbox_id FOR NO KEY UPDATE;
   IF v_list_id IS NOT NULL THEN
     PERFORM 1 FROM public.task_lists WHERE id = v_list_id FOR NO KEY UPDATE;
   END IF;
+
+  SELECT status INTO v_prev_status FROM public.tasks
+  WHERE id = p_task_id AND mailbox_id = v_mailbox_id AND assignee_user_id = p_user_id
+    AND (list_id IS NULL OR public.task_list_role(list_id, p_user_id) IS NOT NULL) FOR UPDATE;
 
   UPDATE public.tasks SET
     status = p_status,
@@ -105,7 +111,7 @@ BEGIN
     END,
     updated_at = now(),
     jmap_state = jmap_state + 1
-  WHERE id = p_task_id
+  WHERE id = p_task_id AND mailbox_id = v_mailbox_id
     AND assignee_user_id = p_user_id
     AND (list_id IS NULL OR public.task_list_role(list_id, p_user_id) IS NOT NULL)
   RETURNING * INTO v_row;
@@ -113,6 +119,11 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'task not found or not assigned to caller'
       USING ERRCODE = 'BZ132', HINT = '{"type":"notFound"}';
+  END IF;
+
+  IF p_status IN ('completed','cancelled') AND v_prev_status NOT IN ('completed','cancelled') THEN
+    PERFORM public.cancel_source_reminders(v_mailbox_id, 'task', p_task_id);
+    PERFORM public.finish_task_followup(v_mailbox_id, p_task_id, p_user_id);
   END IF;
 
   INSERT INTO public.task_activity (task_id, mailbox_id, author_user_id, kind, meta)

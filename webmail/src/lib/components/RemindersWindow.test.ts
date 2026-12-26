@@ -50,6 +50,7 @@ function setPrivacyLock(locked: boolean) {
 
 describe('RemindersWindow U09 — item names and single live announcement', () => {
 	beforeEach(() => {
+		endMailLogin();
 		h.reminderGet.mockReset();
 		h.reminderDismiss.mockReset();
 		h.reminderSnooze.mockReset();
@@ -104,6 +105,25 @@ describe('RemindersWindow U09 — item names and single live announcement', () =
 		expect(view.queryByText(flag.title)).toBeNull();
 		next.dispose();
 		store.dispose();
+	});
+
+	it('persists only firing keys across remounts and announces a new snooze once', async () => {
+		updateMailIdentity({ email: 'seen@example.test', userId: 85, hasMailbox: true }, true, false);
+		const view = render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		expect(screen.getByRole('status')).toHaveTextContent('Prepare launch');
+		view.unmount();
+		render(RemindersWindow);
+		await screen.findByText('Prepare launch');
+		await settled();
+		expect(screen.getByRole('status').textContent).toBe('');
+		h.reminderGet.mockResolvedValue([{ ...first, snoozedUntil: '2030-01-01T10:00:00Z' }, second]);
+		await h.refresh?.();
+		await settled();
+		expect(screen.getByRole('status')).toHaveTextContent('Prepare launch');
+		expect(screen.getByRole('status')).not.toHaveTextContent('Board review');
+		endMailLogin();
 	});
 
 	it('distinguishes every reminder action by its reminder title and still targets that reminder', async () => {

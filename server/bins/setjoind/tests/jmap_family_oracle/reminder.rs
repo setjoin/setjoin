@@ -19,8 +19,13 @@ impl<'a> Call<'a> {
         let id = s[0].to_string();
         if self.method == "Reminder/get" {
             let when = "2026-01-01T00:00:00+00:00";
+            let row = e.original("reminders", json!({"mailbox_id":m,"id":s[0]}))?;
             return self.ok(json!({"accountId":m.to_string(),"state":"0","list":[{"id":id,
-                "sourceType":"flag","sourceId":"101","fireAt":when,"firedAt":when,"title":"Own reminder","body":"Body"}]}));
+                "sourceType":"flag","sourceId":row["source_id"].to_string(),"fireAt":when,"firedAt":when,"snoozedUntil":null,"title":"Own reminder","body":null}]}));
+        }
+        if self.method == "Reminder/snooze" && self.step == Step::Repeat {
+            return self
+                .ok(json!({"snoozed":true,"reminderId":id,"until":"2099-01-01T00:00:00+00:00"}));
         }
         let state = e.bump("mailboxes", json!({"id":m}), "jmap_reminder_state", 1)?;
         e.notify(

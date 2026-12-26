@@ -152,9 +152,8 @@ impl MailboxDataTypes {
 
     pub fn allows(self, data_type: &str) -> bool {
         match data_type {
-            "Email" | "Mailbox" | "Thread" | "Identity" | "EmailSubmission" | "Reminder" => {
-                self.mail
-            }
+            "Email" | "Mailbox" | "Thread" | "Identity" | "EmailSubmission" => self.mail,
+            "Reminder" => self.mail || self.calendar || self.tasks,
             "Calendar" | "CalendarEvent" => self.calendar,
             "Contact" | "AddressBook" => self.contacts,
             "Task" | "TaskList" => self.tasks,
@@ -2577,6 +2576,24 @@ pub fn format_scope_detach_response(request_id: &str, detached: &[ScopeDescripto
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn reminder_wakes_tasks_only_and_calendar_only_scopes() {
+        let tasks = MailboxDataTypes {
+            tasks: true,
+            calendar: false,
+            ..MailboxDataTypes::CALENDAR_ONLY
+        };
+        assert!(tasks.allows("Reminder"));
+        assert!(!tasks.allows("Email"));
+        assert!(MailboxDataTypes::CALENDAR_ONLY.allows("Reminder"));
+        assert!(!MailboxDataTypes {
+            tasks: false,
+            contacts: true,
+            ..tasks
+        }
+        .allows("Reminder"));
+    }
 
     #[test]
     fn parses_sync_bells_for_all_scope_kinds() {

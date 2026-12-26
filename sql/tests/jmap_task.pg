@@ -1,7 +1,7 @@
 -- pgTAP: jmap_task.sql — task query with filters + the notFound scope FIX +
 -- assignee authz (assigneeEmail resolve, raw-id oracle closed) + recurring tasks.
 BEGIN;
-SELECT plan(57);
+SELECT plan(67);
 
 INSERT INTO domains (name, is_local) VALUES ('tsk.test', TRUE);
 -- ADR-003: DIVERGENT ids (user 105101 != mailbox 5101). Reducer takes the MAILBOX id.
@@ -537,6 +537,45 @@ SELECT jmap_task_set_destroy(:mb_c1o, ARRAY[:c1_tid::BIGINT]);
 SELECT ok(
   (SELECT state_seq FROM task_lists WHERE id = :c1_lid) > :c1_state_before3,
   'C1: personal Task/set destroy on a shared-list task bumps task_lists.state_seq');
+
+INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, size_bytes,
+  thread_id, raw_ref, received_at, is_flagged, flag_due_at, flag_reminder_at)
+VALUES (5101, get_tag_id('Inbox', 5101), '<a08@tsk.test>', 'Private mail', 'a@tsk.test', 100,
+  'thr-a08', 's3://raw-a08', now(), true, now(), now()) RETURNING id AS mid \gset
+SELECT jsonb_build_object('a',jsonb_build_object('title','Follow up',
+  'linkedMessageId',:mid::text,'linkedMessageReceivedAt',now())) AS linked \gset
+SET LOCAL SESSION AUTHORIZATION setjoin_app;
+SELECT set_config('app.current_user_id','105101',true);
+SELECT set_config('app.current_mailbox_id','5101',true);
+SELECT is(jmap_task_set_create(5101, :'linked'::jsonb #- '{a,linkedMessageReceivedAt}') #>> '{notCreated,a,type}',
+  'notFound', 'partition key required');
+SELECT jmap_task_set_create(5101, :'linked'::jsonb) #>> '{created,a,id}' AS linked_id \gset
+SELECT is(jmap_task_get(5101,ARRAY[:linked_id::bigint]) #>> '{list,0,linkedMessageId}', :'mid', 'live owner link');
+SELECT is(jmap_task_set_create(5101, :'linked'::jsonb) #>> '{notCreated,a,type}',
+  'alreadyExists', 'accessible duplicate is reported');
+SELECT ok(NOT (jmap_task_get(5101,ARRAY[:linked_id::bigint]) #> '{list,0}') ?| ARRAY['sourceDedupKey','source_dedup_key'],
+  'private creation key is never returned');
+SELECT is(jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('linkedMessageId',:'mid')))
+  #>> ARRAY['notUpdated',:'linked_id','type'], 'notFound', 'incomplete relink fails closed');
+SELECT jmap_task_set_create(5101,'{"b":{"title":"Second task"}}') #>> '{created,b,id}' AS second_id \gset
+SELECT jmap_task_set_update(5101,jsonb_build_object(:'second_id',:'linked'::jsonb->'a'));
+SELECT jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('status','completed')));
+SELECT ok((SELECT is_flagged FROM messages WHERE mailbox_id=5101 AND id=:mid), 'another open link preserves the flag');
+SELECT jmap_task_set_update(5101,jsonb_build_object(:'second_id',jsonb_build_object('status','cancelled')));
+SELECT ok((SELECT NOT is_flagged AND flag_reminder_at IS NULL AND flag_due_at IS NULL
+  FROM messages WHERE mailbox_id=5101 AND id=:mid), 'last open link clears follow-up metadata');
+SELECT jmap_task_set_update(5101,jsonb_build_object(:'linked_id',jsonb_build_object('linkedMessageId',NULL)));
+SELECT ok((SELECT linked_message_id IS NULL AND linked_message_received_at IS NULL AND length(source_dedup_key)=64
+  FROM tasks WHERE mailbox_id=5101 AND id=:linked_id), 'detach retains only the creation key');
+RESET SESSION AUTHORIZATION;
+INSERT INTO user_app_entitlements (user_id,app,enabled) VALUES (105101,'mail',false)
+  ON CONFLICT (user_id,app) DO UPDATE SET enabled=false;
+SELECT is(jmap_task_set_create(5101, :'linked'::jsonb) #>> '{notCreated,a,type}',
+  'notFound', 'revocation masks duplicate');
+UPDATE user_app_entitlements SET enabled=true WHERE user_id=105101 AND app='mail';
+DELETE FROM messages WHERE id=:mid AND mailbox_id=5101;
+SELECT is(jmap_task_set_create(5101, :'linked'::jsonb) #>> '{notCreated,a,type}',
+  'notFound', 'hard deletion masks duplicate');
 
 SELECT * FROM finish();
 ROLLBACK;

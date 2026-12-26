@@ -7,6 +7,7 @@ import { hasCapability } from "$lib/native";
 import { deviceBlock } from "$lib/stores/deviceBlock";
 import { validateAvailabilityQuery, checkedAvailability, isPositiveBigIntId } from "./calendarAvailability";
 import type {
+  Reminder,
   JmapSession,
   JmapMethodCall,
   JmapResponse,
@@ -2126,15 +2127,7 @@ export async function setMessageFocus(
 
 // ── Reminders (A6 — Scheduled Actions remind surface) ──
 
-export interface Reminder {
-  id: string;
-  sourceType: "event" | "task" | "flag";
-  sourceId: string;
-  fireAt: string;
-  firedAt: string | null;
-  title: string;
-  body: string | null;
-}
+export type { Reminder } from "$lib/types/jmap";
 
 /** Reminder/get — the account's active (fired, not dismissed, not snoozed) reminders. */
 export async function reminderGet(signal = mailLoginSignal()): Promise<Reminder[]> {

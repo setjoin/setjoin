@@ -8,7 +8,7 @@
 -- source per run). The fix adds a ledger-existence guard: a reminders row for
 -- (mailbox_id, source_type, source_id, fire_at) means it already fired → skip.
 BEGIN;
-SELECT plan(3);
+SELECT plan(4);
 
 INSERT INTO domains (id, name, is_local) VALUES (5888, 'remind.scan.test', TRUE);
 INSERT INTO users (id, username, domain_id, email, display_name)
@@ -25,6 +25,9 @@ SELECT count(*) FROM scan_due_reminders();
 SELECT is(
   (SELECT count(*)::int FROM scheduled_actions WHERE mailbox_id = 9888 AND action_kind = 'remind'),
   1, 'first scan enqueues one remind action');
+
+SELECT is((SELECT count(*) FROM scan_due_reminders() AS a(id) WHERE a.id IS NULL),
+  0::bigint, 'duplicate pending queue keys never emit NULL UUIDs');
 
 -- Simulate the action firing: dispatch marks it done, and the remind handler wrote
 -- the fire-once ledger row.

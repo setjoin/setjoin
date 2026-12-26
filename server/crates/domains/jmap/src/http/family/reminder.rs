@@ -1,7 +1,7 @@
 //! #377 Reminder/get, Reminder/dismiss and Reminder/snooze (frozen Go reminder.go).
 
 use super::args::{self, Kind};
-use super::seam::{read, read_sql, resolve, write, write_sql, Type};
+use super::seam::{app_entitled, parse_rfc3339, read, read_sql, resolve, write, write_sql, Type};
 use super::{Answer, Cx, Gate, Method, MethodError, Reply};
 
 const CAPABILITY: &str = "urn:setjoin:params:jmap:reminders";
@@ -39,6 +39,16 @@ pub(super) const METHODS: &[Method] = &[
     },
 ];
 
+async fn allowed_sources(cx: &Cx<'_>) -> Vec<&'static str> {
+    let mut sources = Vec::new();
+    for (app, source) in [("mail", "flag"), ("tasks", "task"), ("calendar", "event")] {
+        if app_entitled(cx, app).await {
+            sources.push(source);
+        }
+    }
+    sources
+}
+
 fn clamp_limit(limit: i64) -> i32 {
     if limit <= 0 || limit > 500 {
         100
@@ -53,11 +63,12 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let args = args::decode(cx.args(), FIELDS)?;
         let limit = clamp_limit(args.int("limit"));
         let scope = resolve(cx, args.str("accountId")).await?;
+        let sources = allowed_sources(cx).await;
         let raw = read(
             cx,
             &scope,
             read_sql!(FAMILY_REMINDERS_GET),
-            &[(&limit, Type::INT4)],
+            &[(&limit, Type::INT4), (&sources, Type::TEXT_ARRAY)],
         )
         .await?;
         Ok(Answer {
@@ -76,9 +87,16 @@ fn dismiss<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         ];
         let args = args::decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
+        let sources = allowed_sources(cx).await;
         let reminder_id = args.str("reminderId");
         let raw = if args.bool("all") || reminder_id.is_empty() {
-            write(cx, &scope, write_sql!(FAMILY_REMINDER_DISMISS_ALL), &[]).await?
+            write(
+                cx,
+                &scope,
+                write_sql!(FAMILY_REMINDER_DISMISS_ALL),
+                &[(&sources, Type::TEXT_ARRAY)],
+            )
+            .await?
         } else {
             let rid = super::parse_id(reminder_id)
                 .ok_or_else(|| MethodError::new("invalidArguments", "invalid reminderId"))?;
@@ -86,7 +104,7 @@ fn dismiss<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
                 cx,
                 &scope,
                 write_sql!(FAMILY_REMINDER_DISMISS),
-                &[(&rid, Type::INT8)],
+                &[(&rid, Type::INT8), (&sources, Type::TEXT_ARRAY)],
             )
             .await?
         };
@@ -106,14 +124,20 @@ fn snooze<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         ];
         let args = args::decode(cx.args(), FIELDS)?;
         let scope = resolve(cx, args.str("accountId")).await?;
+        let sources = allowed_sources(cx).await;
         let rid = super::parse_id(args.str("reminderId"))
             .ok_or_else(|| MethodError::new("invalidArguments", "invalid reminderId"))?;
-        let until = args.str("until");
+        let until = parse_rfc3339(args.str("until"))
+            .ok_or_else(|| MethodError::new("invalidArguments", "until must be RFC 3339"))?;
         let raw = write(
             cx,
             &scope,
             write_sql!(FAMILY_REMINDER_SNOOZE),
-            &[(&rid, Type::INT8), (&until, Type::TEXT)],
+            &[
+                (&rid, Type::INT8),
+                (&until, Type::TEXT),
+                (&sources, Type::TEXT_ARRAY),
+            ],
         )
         .await?;
         Ok(Answer {

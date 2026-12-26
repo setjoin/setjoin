@@ -502,6 +502,8 @@ DECLARE
   -- Patchable message fields before/after this message's patch, and whether
   -- anything (fields or labels) actually changed.
   v_fields_before JSONB;
+  v_unflag BOOLEAN;
+  v_trash BOOLEAN;
   v_fields_after  JSONB;
   v_changed       BOOL;
   -- RFC 8620 §5.3 JSON Pointer patch-path accumulators (per message).
@@ -631,6 +633,10 @@ BEGIN
         CONTINUE;
       END IF;
 
+      v_unflag := COALESCE((CASE WHEN v_has_kw_patch THEN v_patch_kw ELSE v_patch->'keywords' END
+                            ->>'$flagged')::BOOLEAN = FALSE, FALSE);
+      v_trash := FALSE;
+
       -- Handle keywords update (whole object or RFC 8620 keywords/* patch paths)
       IF v_patch ? 'keywords' OR v_has_kw_patch THEN
         DECLARE
@@ -668,12 +674,12 @@ BEGIN
         END;
       END IF;
 
-      -- Handle follow-up flag fields (A2). Stored only; A6's scan fires them.
-      IF v_patch ? 'flagDueAt' THEN
+      -- Only flagReminderAt schedules delivery. Unflag wins over dates in the same patch.
+      IF NOT v_unflag AND v_patch ? 'flagDueAt' THEN
         UPDATE messages SET flag_due_at = NULLIF(v_patch->>'flagDueAt', '')::TIMESTAMPTZ
         WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
-      IF v_patch ? 'flagReminderAt' THEN
+      IF NOT v_unflag AND v_patch ? 'flagReminderAt' THEN
         UPDATE messages SET flag_reminder_at = NULLIF(v_patch->>'flagReminderAt', '')::TIMESTAMPTZ
         WHERE id = v_id AND received_at = v_msg_received_at AND mailbox_id = p_mailbox_id;
       END IF;
@@ -800,6 +806,11 @@ BEGIN
                       v_new_primary IS NOT NULL AND v_tag_id = v_new_primary);
             END LOOP;
 
+            v_trash := EXISTS (
+              SELECT 1 FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+              WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at
+                AND t.mailbox_id = p_mailbox_id AND t.tag_type = 'system' AND t.name = 'Trash'
+            );
             IF v_return_to_inbox THEN
               PERFORM public.rule_rescue(p_mailbox_id, v_id, v_msg_received_at, 'inbox');
             END IF;
@@ -808,6 +819,15 @@ BEGIN
             v_changed := TRUE;
           END IF;
         END;
+      END IF;
+
+      IF v_trash THEN
+        UPDATE messages SET flag_reminder_at = NULL
+        WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_msg_received_at;
+      END IF;
+      IF v_unflag OR v_trash OR (v_patch ? 'flagReminderAt' AND
+          (v_fields_before->>5)::TIMESTAMPTZ IS DISTINCT FROM NULLIF(v_patch->>'flagReminderAt','')::TIMESTAMPTZ) THEN
+        PERFORM cancel_source_reminders(p_mailbox_id, 'flag', v_id);
       END IF;
 
       -- Collect id for the post-loop batch bump (one bump + N journal rows + one
@@ -897,13 +917,17 @@ BEGIN
       -- Verify message exists and get metadata
       SELECT received_at, size_bytes, imap_uid INTO v_received_at, v_size_bytes, v_imap_uid
       FROM messages
-      WHERE id = v_id AND mailbox_id = p_mailbox_id AND NOT is_deleted;
+      WHERE id = v_id AND mailbox_id = p_mailbox_id AND NOT is_deleted FOR UPDATE;
 
       IF NOT FOUND THEN
         v_notDestroyed := v_notDestroyed || jsonb_build_object(v_id::TEXT,
           jsonb_build_object('type', 'notFound'));
         CONTINUE;
       END IF;
+
+      UPDATE messages SET flag_reminder_at = NULL
+      WHERE mailbox_id = p_mailbox_id AND id = v_id AND received_at = v_received_at;
+      PERFORM cancel_source_reminders(p_mailbox_id, 'flag', v_id);
 
       -- Find current primary (location) tag
       SELECT tag_id INTO v_primary_tag

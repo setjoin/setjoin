@@ -132,6 +132,22 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<SetRequest> {
             let map: BTreeMap<String, Box<RawValue>> = serde_json::from_str(raw.get()).ok()?;
             let mut ordinary: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
             for (id, patch) in map {
+                if let Ok(Value::Object(fields)) = serde_json::from_str(patch.get()) {
+                    for name in ["flagDueAt", "flagReminderAt"] {
+                        if let Some(date) = fields.get(name).filter(|date| !date.is_null()) {
+                            if date
+                                .as_str()
+                                .and_then(super::family::seam::parse_rfc3339)
+                                .is_none()
+                            {
+                                return Some(SetRequest {
+                                    client_id: client_id.to_owned(),
+                                    args: SetArgs::Invalid(format!("{name} must be RFC 3339")),
+                                });
+                            }
+                        }
+                    }
+                }
                 if let Some(until) = parse_snooze_until(patch.get()) {
                     snooze_updates.push((id, until));
                 } else {

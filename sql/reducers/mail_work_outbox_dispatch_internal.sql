@@ -32,7 +32,8 @@ BEGIN
       RAISE EXCEPTION 'task source is unavailable' USING ERRCODE='BZ005';
     END IF;
     v_task:=jmap_task_set_create(v_actor_mailbox,jsonb_build_object('mailwork',jsonb_build_object(
-      'title',v_subject,'description','Setjoin shared mailbox '||v_event.mailbox_id||' thread '||v_event.thread_id,
+      -- User-requested title snapshot. Only mail_work_action_links stores the reference.
+      'title',v_subject,
       'categories',jsonb_build_array('shared-mail'))));
     v_result_id:=NULLIF(v_task#>>'{created,mailwork,id}','')::bigint;
     IF v_result_id IS NULL THEN RAISE EXCEPTION 'task creation failed' USING ERRCODE='BZ304'; END IF;
@@ -67,4 +68,5 @@ BEGIN
   INSERT INTO mail_work_consumer_effects(outbox_id,receipt) VALUES(p_outbox_id,v_receipt);
   RETURN v_receipt;
 END $$;
-ALTER FUNCTION mail_work_outbox_dispatch_internal(bigint) OWNER TO setjoin_worker;
+SELECT public.apply_worker_ownership('public.mail_work_outbox_dispatch_internal(bigint)'::regprocedure);
+REVOKE EXECUTE ON FUNCTION public.mail_work_outbox_dispatch_internal(bigint) FROM setjoin_app;

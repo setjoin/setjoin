@@ -34,8 +34,7 @@ SELECT is(:'task_receipt'::jsonb->>'outcome','completed','task action returns a 
 SELECT is((SELECT count(*) FROM tasks WHERE mailbox_id=:actor_mb AND title='Customer escalation')::int,1,
   'task is created in the actor personal mailbox');
 SELECT is((SELECT description FROM tasks WHERE id=(:'task_receipt'::jsonb->>'resultId')::bigint),
-  'Setjoin shared mailbox '||:shared_mb||' thread actions-thread-1',
-  'task contains only the bounded internal locator');
+  NULL::text, 'task description does not expose the shared mailbox or thread');
 SELECT is((mail_work_outbox_dispatch_internal((:'task_request'::jsonb->>'outboxId')::bigint)->>'replayed')::boolean,true,
   'response-loss replay returns the same task receipt');
 SELECT is((SELECT count(*) FROM tasks WHERE mailbox_id=:actor_mb AND title='Customer escalation')::int,1,

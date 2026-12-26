@@ -38,7 +38,8 @@ BEGIN
       'assigneeEmail', au.email,
       'assigneeName', au.display_name,
       'parentId', t.parent_id::TEXT,
-      'linkedMessageId', t.linked_message_id::TEXT,
+      'linkedMessageId', m.id::TEXT,
+      'linkedMessageReceivedAt', m.received_at,
       'linkedEventId', t.linked_event_id::TEXT,
       'categories', t.categories,
       'recurrenceRule', t.rrule,
@@ -53,6 +54,9 @@ BEGIN
     FROM tasks t
     LEFT JOIN users au ON au.id = t.assignee_user_id
     JOIN mailboxes mb ON mb.id = t.mailbox_id
+    LEFT JOIN messages m ON m.mailbox_id = t.mailbox_id AND mb.user_id = p_user_id
+      AND m.id = t.linked_message_id AND m.received_at = t.linked_message_received_at
+      AND NOT m.is_deleted AND check_user_app_entitlement(p_user_id, 'mail')
     WHERE t.list_id = l.id
   ), '[]'::JSONB) INTO v_state, v_result
   FROM task_lists l
@@ -91,6 +95,8 @@ DECLARE
   v_notUpdated    JSONB := '{}'::JSONB;
   v_destroyed     JSONB := '[]'::JSONB;
   v_notDestroyed  JSONB := '{}'::JSONB;
+  v_key           TEXT;
+  v_constraint    TEXT;
   v_client_key    TEXT;
   v_obj           JSONB;
   v_patch         JSONB;
@@ -101,7 +107,8 @@ DECLARE
   v_row           tasks%ROWTYPE;
   v_prev_status   TEXT;
   v_prev_assignee BIGINT;
-  v_prev_due      TIMESTAMPTZ;
+  v_prev_due     TIMESTAMPTZ;
+  v_prev_reminder TIMESTAMPTZ;
   v_new_id        BIGINT;
   v_anchor        TIMESTAMPTZ;
   v_next          TIMESTAMPTZ;
@@ -163,7 +170,7 @@ BEGIN
   ) m;
 
   IF v_mailbox_ids IS NOT NULL THEN
-    PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR KEY SHARE;
+    PERFORM 1 FROM mailboxes WHERE id = ANY(v_mailbox_ids) ORDER BY id FOR NO KEY UPDATE;
   END IF;
 
   SELECT state_seq INTO v_old_state FROM task_lists
@@ -196,10 +203,19 @@ BEGIN
           END IF;
         END IF;
 
+        v_key := NULL;
+        IF v_obj->>'linkedMessageId' IS NOT NULL OR v_obj->>'linkedMessageReceivedAt' IS NOT NULL THEN
+          v_key := task_message_key(v_mailbox_id, (v_obj->>'linkedMessageId')::BIGINT,
+                                    (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ);
+          IF v_key IS NULL THEN
+            v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','notFound'));
+            CONTINUE;
+          END IF;
+        END IF;
         INSERT INTO tasks (
           mailbox_id, list_id, parent_id, title, description, status, priority,
           start_at, due_at, reminder_at, assignee_user_id,
-          linked_message_id, linked_message_received_at, linked_event_id,
+          source_dedup_key, linked_message_id, linked_message_received_at, linked_event_id,
           categories, rrule, sort_order, checklist, jmap_state
         )
         SELECT v_mailbox_id, p_list_id,
@@ -212,7 +228,7 @@ BEGIN
           (v_obj->>'dueAt')::TIMESTAMPTZ,
           (v_obj->>'reminderAt')::TIMESTAMPTZ,
           v_assignee_id,
-          (SELECT id FROM messages WHERE id = (v_obj->>'linkedMessageId')::BIGINT AND mailbox_id = v_mailbox_id),
+          v_key, (v_obj->>'linkedMessageId')::BIGINT,
           (v_obj->>'linkedMessageReceivedAt')::TIMESTAMPTZ,
           (SELECT ce.id FROM calendar_events ce JOIN calendars c ON c.id = ce.calendar_id
             WHERE ce.id = (v_obj->>'linkedEventId')::BIGINT AND c.mailbox_id = v_mailbox_id),
@@ -246,7 +262,11 @@ BEGIN
         END IF;
 
         v_created := v_created || jsonb_build_object(v_client_key, jsonb_build_object('id', v_id::TEXT));
-      EXCEPTION WHEN OTHERS THEN
+      EXCEPTION WHEN unique_violation THEN
+        GET STACKED DIAGNOSTICS v_constraint = CONSTRAINT_NAME;
+        IF v_constraint <> 'tasks_mailbox_source_dedup_uidx' THEN RAISE; END IF;
+        v_notCreated := v_notCreated || jsonb_build_object(v_client_key, jsonb_build_object('type','alreadyExists'));
+      WHEN OTHERS THEN
         v_notCreated := v_notCreated || jsonb_build_object(
           v_client_key, jsonb_build_object('type', 'invalidArguments', 'description', 'creation failed'));
       END;
@@ -271,18 +291,19 @@ BEGIN
           END IF;
         END IF;
 
-        SELECT status, assignee_user_id, due_at INTO v_prev_status, v_prev_assignee, v_prev_due
+        SELECT status, assignee_user_id, due_at, reminder_at
+        INTO v_prev_status, v_prev_assignee, v_prev_due, v_prev_reminder
         FROM tasks WHERE id = v_id AND list_id = p_list_id
-          AND task_list_role(p_list_id, p_user_id) IS NOT NULL;
+          AND task_list_role(p_list_id, p_user_id) IS NOT NULL FOR UPDATE;
 
         UPDATE tasks SET
           title = COALESCE(v_patch->>'title', title),
           description = COALESCE(v_patch->>'description', description),
           status = COALESCE(v_patch->>'status', status),
           priority = COALESCE((v_patch->>'priority')::INT, priority),
-          start_at = COALESCE((v_patch->>'startAt')::TIMESTAMPTZ, start_at),
-          due_at = COALESCE((v_patch->>'dueAt')::TIMESTAMPTZ, due_at),
-          reminder_at = COALESCE((v_patch->>'reminderAt')::TIMESTAMPTZ, reminder_at),
+          start_at = CASE WHEN v_patch ? 'startAt' THEN (v_patch->>'startAt')::TIMESTAMPTZ ELSE start_at END,
+          due_at = CASE WHEN v_patch ? 'dueAt' THEN (v_patch->>'dueAt')::TIMESTAMPTZ ELSE due_at END,
+          reminder_at = CASE WHEN v_patch ? 'reminderAt' THEN (v_patch->>'reminderAt')::TIMESTAMPTZ ELSE reminder_at END,
           completed_at = CASE
             WHEN v_patch->>'status' = 'completed' AND status != 'completed' AND NOT v_patch ? 'completedAt' THEN now()
             WHEN v_patch ? 'completedAt' THEN (v_patch->>'completedAt')::TIMESTAMPTZ
@@ -308,7 +329,6 @@ BEGIN
         RETURNING * INTO v_row;
 
         IF FOUND THEN
-          v_updated := v_updated || to_jsonb(v_id);
           PERFORM notify_task_list_state(p_list_id, 'task_updated', v_id);
 
           IF v_row.status IS DISTINCT FROM v_prev_status THEN
@@ -384,6 +404,14 @@ BEGIN
               END IF;
             END IF;
           END IF;
+          IF v_row.reminder_at IS DISTINCT FROM v_prev_reminder
+             OR v_row.status IN ('completed','cancelled') THEN
+            PERFORM cancel_source_reminders(v_row.mailbox_id, 'task', v_id);
+          END IF;
+          IF v_prev_status NOT IN ('completed','cancelled') AND v_row.status IN ('completed','cancelled') THEN
+            PERFORM finish_task_followup(v_row.mailbox_id, v_id, p_user_id);
+          END IF;
+          v_updated := v_updated || to_jsonb(v_id);
         ELSE
           v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
             jsonb_build_object('type', 'notFound', 'description', 'task not found'));
@@ -401,8 +429,9 @@ BEGIN
     LOOP
       BEGIN
         DELETE FROM tasks WHERE id = v_id AND list_id = p_list_id
-          AND task_list_role(p_list_id, p_user_id) IS NOT NULL;
+          AND task_list_role(p_list_id, p_user_id) IS NOT NULL RETURNING mailbox_id INTO v_mailbox_id;
         IF FOUND THEN
+          PERFORM cancel_source_reminders(v_mailbox_id, 'task', v_id);
           v_destroyed := v_destroyed || to_jsonb(v_id);
           PERFORM notify_task_list_state(p_list_id, 'task_destroyed', v_id);
         ELSE

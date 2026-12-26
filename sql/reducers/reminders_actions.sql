@@ -42,18 +42,49 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- Restrict even legacy callers that omit the new scope parameter.
+CREATE OR REPLACE FUNCTION reminder_sources(p_mailbox_id BIGINT, p_requested TEXT[])
+RETURNS TEXT[] LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN ARRAY(
+        SELECT s.kind FROM public.mailboxes mb
+        CROSS JOIN (VALUES ('flag','mail'), ('event','calendar'), ('task','tasks')) s(kind, app)
+        WHERE mb.id = p_mailbox_id AND s.kind = ANY(p_requested)
+          AND public.check_user_app_entitlement(mb.user_id, s.app)
+    );
+END;
+$$;
+
+-- Caller holds the source row. Processing actions revalidate it on dispatch.
+CREATE OR REPLACE FUNCTION cancel_source_reminders(
+    p_mailbox_id BIGINT, p_source_type TEXT, p_source_id BIGINT
+) RETURNS VOID AS $$
+BEGIN
+    PERFORM cancel_scheduled_action(p_mailbox_id, 'remind',
+        jsonb_build_object('source_type', p_source_type, 'source_id', p_source_id));
+    UPDATE public.reminders SET dismissed_at = now()
+    WHERE mailbox_id = p_mailbox_id AND source_type = p_source_type
+      AND source_id = p_source_id AND dismissed_at IS NULL;
+    IF FOUND THEN PERFORM bump_reminder_state(p_mailbox_id); END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 -- reminder_dismiss: mark a single reminder dismissed (owner-scoped, R3).
 CREATE OR REPLACE FUNCTION reminder_dismiss(
     p_mailbox_id  BIGINT,
-    p_reminder_id BIGINT
+    p_reminder_id BIGINT,
+    p_allowed_source_types TEXT[] DEFAULT '{event,task,flag}'::TEXT[]
 ) RETURNS JSONB AS $$
 DECLARE
     v_found INT;
 BEGIN
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
     WITH upd AS (
         UPDATE reminders
         SET dismissed_at = now()
         WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
+          AND source_type = ANY(p_allowed_source_types)
         RETURNING 1
     )
     SELECT count(*) INTO v_found FROM upd;
@@ -71,15 +102,19 @@ $$ LANGUAGE plpgsql;
 
 -- reminder_dismiss_all: dismiss every active reminder for the owner.
 CREATE OR REPLACE FUNCTION reminder_dismiss_all(
-    p_mailbox_id BIGINT
+    p_mailbox_id BIGINT,
+    p_allowed_source_types TEXT[] DEFAULT '{event,task,flag}'::TEXT[]
 ) RETURNS JSONB AS $$
 DECLARE
     v_count INT;
 BEGIN
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
     WITH upd AS (
         UPDATE reminders
         SET dismissed_at = now()
         WHERE mailbox_id = p_mailbox_id AND dismissed_at IS NULL
+          AND source_type = ANY(p_allowed_source_types)
         RETURNING 1
     )
     SELECT count(*) INTO v_count FROM upd;
@@ -97,32 +132,38 @@ $$ LANGUAGE plpgsql;
 CREATE OR REPLACE FUNCTION reminder_snooze(
     p_mailbox_id  BIGINT,
     p_reminder_id BIGINT,
-    p_until       TIMESTAMPTZ
+    p_until       TIMESTAMPTZ,
+    p_allowed_source_types TEXT[] DEFAULT '{event,task,flag}'::TEXT[]
 ) RETURNS JSONB AS $$
 DECLARE
-    v_found INT;
+    v_row public.reminders%ROWTYPE;
+    v_id UUID;
 BEGIN
-    IF p_until IS NULL OR p_until <= now() THEN
-        RAISE EXCEPTION 'Snooze time must be in the future'
-            USING ERRCODE = 'BZ039',
-                  HINT = jsonb_build_object('type','reminder_snooze_past','until',p_until)::TEXT;
-    END IF;
-
-    WITH upd AS (
-        UPDATE reminders
-        SET snoozed_until = p_until, dismissed_at = NULL
-        WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
-        RETURNING 1
-    )
-    SELECT count(*) INTO v_found FROM upd;
-
-    IF v_found = 0 THEN
+    PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR NO KEY UPDATE;
+    p_allowed_source_types := reminder_sources(p_mailbox_id, p_allowed_source_types);
+    SELECT * INTO v_row FROM public.reminders
+    WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
+      AND source_type = ANY(p_allowed_source_types) FOR UPDATE;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'Reminder not found'
-            USING ERRCODE = 'BZ038',
-                  HINT = jsonb_build_object('type','reminder_not_found','reminder_id',p_reminder_id)::TEXT;
+            USING ERRCODE = 'BZ038', HINT = '{"type":"reminder_not_found"}';
+    END IF;
+    IF p_until IS NULL OR NOT isfinite(p_until) OR p_until <= now() THEN
+        RAISE EXCEPTION 'Snooze time must be in the future'
+            USING ERRCODE = 'BZ039', HINT = '{"type":"reminder_snooze_past"}';
     END IF;
 
-    PERFORM bump_reminder_state(p_mailbox_id);
+    v_id := enqueue_scheduled_action('remind', p_until,
+        jsonb_build_object('kind','snooze_wakeup','reminder_id',p_reminder_id,
+                           'source_type',v_row.source_type,'source_id',v_row.source_id,
+                           'mailbox_id',p_mailbox_id,'fire_at',p_until),
+        p_mailbox_id, concat_ws(':','wake',p_mailbox_id,p_reminder_id,extract(epoch FROM p_until)));
+    IF v_id IS NOT NULL THEN
+        UPDATE public.reminders SET snoozed_until = p_until, dismissed_at = NULL
+        WHERE id = p_reminder_id AND mailbox_id = p_mailbox_id
+          AND source_type = ANY(p_allowed_source_types);
+        PERFORM bump_reminder_state(p_mailbox_id);
+    END IF;
     RETURN jsonb_build_object('snoozed', TRUE, 'reminderId', p_reminder_id::TEXT, 'until', p_until);
 END;
 $$ LANGUAGE plpgsql;

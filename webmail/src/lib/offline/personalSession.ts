@@ -170,7 +170,17 @@ export function revokeMailPolicy(): void {
 	clearMailPolicy();
 }
 
+// Only opaque reminder IDs and firing instants are persisted in this tab.
+export function reminderSessionKey(): string | null {
+	return principal?.userId && !principal.impersonating
+		? `setjoin.reminders.seen.${principal.userId}.${generation}` : null;
+}
+
 export function endMailLogin(): void {
+	const key = reminderSessionKey();
+	if (key) {
+		try { sessionStorage.removeItem(key); } catch { /* Storage unavailable. */ }
+	}
 	const publish = rotateLoginActivity();
 	generation++;
 	principal = null;

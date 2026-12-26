@@ -270,6 +270,16 @@ const TASK_SET_SUCCESS: Case = Case {
         r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Buy milk"}}},"c1"]]}"#,
     )
 };
+const TASK_SET_OFFSETS: Case = Case {
+    name: "task-set-offsets",
+    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","startAt":"2030-02-02T08:00:00+08:00","dueAt":"2030-02-01T19:00:00-07:00","reminderAt":"2030-02-02T02:00:00+01:00"}}},"c1"]]}"#,
+    ..TASK_SET_SUCCESS
+};
+const TASK_SET_LOCAL_TIME: Case = Case {
+    name: "task-set-offset-required",
+    request: r#"{"using":["urn:ietf:params:jmap:tasks"],"methodCalls":[["Task/set",{"accountId":"{a.mailbox}","create":{"c1":{"title":"Zone test","dueAt":"2030-02-02T08:00"}}},"c1"]]}"#,
+    ..TASK_SET_INVALID_INPUT
+};
 const TASK_SET_REPEAT: Case = Case {
     name: "task-set-repeat",
     kind: "repeat",
@@ -1027,6 +1037,8 @@ jmap_test!(task_set_success, TASK_SET_SUCCESS);
 jmap_test!(task_set_repeat, TASK_SET_REPEAT);
 jmap_test!(task_set_update_destroy, TASK_SET_UPDATE_DESTROY);
 jmap_test!(task_set_cross_tenant, TASK_SET_CROSS_TENANT);
+jmap_test!(task_set_offsets, TASK_SET_OFFSETS);
+jmap_test!(task_set_local_time, TASK_SET_LOCAL_TIME);
 jmap_test!(task_set_invalid_input, TASK_SET_INVALID_INPUT);
 jmap_test!(task_set_delegate_personal, TASK_SET_DELEGATE_PERSONAL);
 jmap_test!(task_set_entitlement_denied, TASK_SET_ENTITLEMENT_DENIED);
