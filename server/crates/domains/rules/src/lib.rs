@@ -15,6 +15,7 @@ pub mod hygiene;
 pub mod input;
 pub mod keyword_scan_budget;
 pub mod mail_rule_conflict_lint;
+pub mod recipient_expand_cap;
 pub mod rule_action_throttle;
 pub mod rule_eval_budget;
 pub mod sender_spoof_guard;
