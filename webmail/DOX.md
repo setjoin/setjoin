@@ -2909,6 +2909,16 @@ existing controls. Never run an older unscoped reader on a marked queue.
 
 - All JMAP domain types: `Email` (incl. A2 `flagDueAt`/`flagReminderAt`), `Mailbox`, `Calendar`, `CalendarEvent` (incl. `valarm?: EventAlarm[]` reminder alerts), `EventAlarm` (`{trigger, action?}`), `AddressBook`, `ContactCard` (with ARCH-004 `addresses?: DirectoryAddress[]` for GAL/directory cards), `DirectoryAddress` (`{email, type, isPrimary}`), `Task`, `Identity`, `JmapSession`, `FreeSlot`, `QuickStep`/`QuickStepAction` (A2), etc. `JmapMethodName` includes `QuickStep/{get,set,apply}`.
 
+#### Agent authorization and approval policy (W06, #896)
+
+The [pure Stage-0 contract](src/lib/acceptance/webmail06ApprovalPolicy.ts)
+and [synthetic tests](src/lib/acceptance/webmail06ApprovalPolicy.test.ts)
+limit task recovery to preview and pair the 11 raw scopes with localized labels.
+Independent review requires a current pending request, a distinct assigned
+approver and scopes covered by the active grant, client and policy. Missing
+evidence denies review. Rollout stays OFF by default. Live server enforcement,
+UI integration and browser E2E checks for T10, T31 and T36 remain pending.
+
 #### Controlled acceptance requests by scenario (J06, #1056)
 
 [`scenarioAcceptanceRequest.ts`](src/lib/acceptance/scenarioAcceptanceRequest.ts)
