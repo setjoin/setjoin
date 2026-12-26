@@ -3253,6 +3253,27 @@ There is no live server, UI, database, Odoo or migration execution. T09 field
 integration and live control verification remain pending. T42 receiving,
 rollout approval and changes to G0 sampling are outside this boundary.
 
+#### Cross-company partner and product fields (ERP T27)
+
+The [Stage-0 pure synthetic TypeScript ERP boundary model](src/lib/erp/erpCrossCompanyFieldProjection.ts)
+stays default OFF (`enabled: false`, `g0Status: 'no-go'`, `liveVerification: 'pending'`).
+Each fixture supplies a T04 selection, one owner and model, one current grant
+for the exact actor, device, company and action, and verified T36 partner/contact
+or T37 product receipts. Ambiguous imports, disconnected mappings and stale
+revisions deny the batch. Names never establish identity.
+
+The [synthetic scenarios](src/lib/erp/erpCrossCompanyFieldProjection.test.ts)
+apply the same field registry to list, search, export and readback. Only the
+owning company can see local terms, cost or quote basis. Shared partners expose at
+most a name. Shared products can expose a name, SKU and unit category.
+Direct parent managers need an explicit grant and cannot see unit category.
+Search matches only projected values. Readback uses the receiving company's
+mapped keys.
+
+T27 creates no relationships and changes no prices. No live server, UI,
+database, Odoo or migration execution occurs. Live `master_projection`
+verification and acceptance remain pending.
+
 #### Team batch freeze and cutover (H09, #1191)
 
 The [pure Stage 0 model](src/lib/migration/teamBatchFreezeCutover.ts) is
