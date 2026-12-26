@@ -150,7 +150,8 @@
 		<h2 id="{uid}-title" tabindex="-1" bind:this={heading}>{text.title}</h2>
 		{#if refresh}
 			<Button variant="secondary" aria-disabled={refresh.state === 'pending'}
-				aria-describedby="{uid}-status" onclick={() => void reload()}>
+				aria-busy={refresh.state === 'pending'} aria-describedby="{uid}-status"
+				onclick={() => void reload()}>
 				{#snippet icon()}<Icon name="RefreshCw" size={16} strokeWidth={1.75} aria-hidden={true} />{/snippet}
 				{text.refresh}
 			</Button>
@@ -281,9 +282,9 @@
 		.subrepo-pin :global(button.sj-btn[aria-disabled='true']),
 		.subrepo-pin :global(button.sj-btn[aria-disabled='true']:hover),
 		.subrepo-pin :global(button.sj-btn[aria-disabled='true']:active) {
-			background: var(--surface-disabled);
-			border-color: var(--border-disabled);
-			color: var(--text-secondary);
+			opacity: 0.5;
+			background: var(--surface-card);
+			border-color: var(--border-default);
 			cursor: not-allowed;
 		}
 		h2:focus, .subrepo-pin :global(button.sj-btn:focus-visible) {

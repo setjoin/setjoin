@@ -210,6 +210,10 @@ impl Pass<'_> {
 
 // These fields can veto evaluation, never grant it or set trusted counters.
 const LOOP_MARKERS: &[&str] = &[
+    // Exchange also stamps latency on ordinary mail. This isolated guard has
+    // no trusted Exchange hop history to distinguish first delivery from
+    // re-entry. Its strict policy accepts false positives to avoid replaying
+    // rules, so the field alone vetoes a pass regardless of the duration.
     "X-MS-Exchange-Transport-EndToEndLatency",
     "X-MS-Exchange-Transport-Rules-Loop",
     "X-MS-Exchange-Inbox-Rules-Loop",
@@ -571,6 +575,21 @@ mod tests {
             check_headers(&[("Auto-Submitted", "no"); 2], 0),
             Err(BounceBack)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn strict_policy_blocks_exchange_latency_even_on_the_first_pass() -> Result<(), Denial> {
+        let mut guard = Guard::new(SCOPE, Limits::default())?;
+        let headers = [(
+            "X-MS-Exchange-Transport-EndToEndLatency",
+            "00:00:00.1250000",
+        )];
+        assert_eq!(
+            guard.enter(SCOPE, Regular, &headers).err(),
+            Some(LoopMarker)
+        );
+        assert_eq!((guard.hops(), guard.evaluations()), (0, 0));
         Ok(())
     }
 

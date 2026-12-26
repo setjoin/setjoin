@@ -82,6 +82,14 @@ const labels = new Map<string, string>([
 	['/drive/git-notes-policy', 'shell.page.drive_git_notes_policy'],
 	['/office/excel/sparkline-budget', 'shell.page.office_excel_sparkline_budget'],
 	['/admin/oof-loop-guard', 'shell.page.admin_oof_loop_guard'],
+	['/admin/dlp-rule-priority', 'shell.page.admin_dlp_rule_priority'],
+	['/settings/auto-forward-loop', 'shell.page.settings_auto_forward_loop'],
+	['/calendar/resource-booking', 'shell.page.calendar_resource_booking'],
+	['/drive/git-submodule-policy', 'shell.page.drive_git_submodule_policy'],
+	['/admin/abq-quarantine', 'shell.page.admin_abq_quarantine'],
+	['/drive/git-archive', 'shell.page.drive_git_archive'],
+	['/drive/git-bundle', 'shell.page.drive_git_bundle'],
+	['/drive/git-subrepo', 'shell.page.drive_git_subrepo'],
 	['/office/excel/pivot-cache', 'shell.page.office_excel_pivot_cache'],
 	['/office/word/comment-anchor', 'shell.page.office_word_comment_anchor'],
 	['/drive/git-tag-gpg', 'shell.page.drive_git_tag_gpg'],
@@ -127,7 +135,7 @@ export function pageTitle(pathname: string, errorStatus = 0): string {
 	if (!key) return t('shell.view_unknown');
 	if (key === 'shell.page.settings_about') return t(key);
 	const area = path === '/admin' || path.startsWith('/admin/') ? ' · ' + t('app.admin') : '';
-	return t(key) + area + ' · Setjoin';
+	return (t(key) + area + ' · Setjoin').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, '');
 }
 
 export function homeLabelFor(href: string): string {

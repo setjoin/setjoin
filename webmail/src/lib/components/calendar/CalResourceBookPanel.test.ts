@@ -13,6 +13,7 @@ const room: ResourceBookingLimits = {
 const report: CalResourceBookReport = { resources: [room] };
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	cleanup();
 	setLocale('en');
 });
@@ -40,6 +41,16 @@ describe('Resource booking limits', () => {
 		expect(limits[3]).toHaveTextContent(/^1,234$/);
 		expect(Array.from(second.querySelectorAll('bdi[dir="auto"]'), node => node.textContent))
 			.toEqual(['Projector', '0 days', '1 min', '0 min', '0 min', '0 min', '0']);
+	});
+
+	it('strips controls and separators from formatted days, minutes and refusal counts', () => {
+		const prototype: { readonly format: unknown } = Intl.NumberFormat.prototype;
+		const format = new Intl.NumberFormat('en').format;
+		vi.spyOn(prototype, 'format', 'get')
+			.mockReturnValue((n: number) => '\u2066\u0000' + format(n) + '\u0085\u2028\u2029\u2069');
+		const { container } = render(Panel, { report });
+		expect(Array.from(container.querySelectorAll('dd bdi[dir="auto"]'), node => node.textContent))
+			.toEqual(['180', '90', '15', '5', '10', '1,234']);
 	});
 
 	it('isolates resource labels and never renders event metadata, identifiers or markup', () => {
@@ -216,7 +227,6 @@ describe('Resource booking panel styles', () => {
 	const normal = '(forced-colors: none)';
 	const forced = '(forced-colors: active)';
 	const button = '.resource-book :global(button.sj-btn)';
-	const disabled = '.resource-book :global(button.sj-btn[aria-disabled="true"])';
 	const hover = '.resource-book :global(button.sj-btn:not([aria-disabled="true"]):hover)';
 
 	function style(selector: string, condition?: string) {
@@ -239,11 +249,15 @@ describe('Resource booking panel styles', () => {
 		expect(style(button, normal)?.borderColor).toBe('var(--text-caption)');
 		expect(style(hover, normal)?.borderColor).toBe('var(--text-primary)');
 		expect(style(hover, forced)?.borderColor).toMatch(/^Highlight$/i);
-		expect(style(disabled, normal)).toMatchObject({
-			background: 'var(--surface-disabled)', borderColor: 'var(--border-disabled)'
-		});
-		expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
-		expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
+		for (const state of ['', ':hover', ':active']) {
+			const disabled = '.resource-book :global(button.sj-btn[aria-disabled="true"]' + state + ')';
+			expect(style(disabled, normal)).toMatchObject({
+				opacity: '0.5', background: 'var(--surface-card)', borderColor: 'var(--border-default)'
+			});
+			expect(style(disabled, forced)?.background).toMatch(/^ButtonFace$/i);
+			expect(style(disabled, forced)?.color).toMatch(/^GrayText$/i);
+			expect(style(disabled, forced)?.borderColor).toMatch(/^GrayText$/i);
+		}
 		for (const selector of ['.resource-book', button]) {
 			expect(style(selector, forced)?.border).toMatch(/^1px solid ButtonBorder$/i);
 			expect(style(selector, forced)?.boxShadow).toBe('none');

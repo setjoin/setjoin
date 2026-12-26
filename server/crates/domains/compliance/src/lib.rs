@@ -1,9 +1,11 @@
 //! Compliance (F04), foundation dependencies only. See DOX.md.
 #![forbid(unsafe_code)]
+pub mod archive_retention_export_guard;
 pub mod archive_stub_resolver;
 pub mod audit;
 pub mod audit_export_hmac_guard;
 pub mod audit_hash_chain;
+pub mod audit_hash_chain_guard;
 pub mod audit_seal_guard;
 pub mod auto_expand_archive;
 pub mod chat;

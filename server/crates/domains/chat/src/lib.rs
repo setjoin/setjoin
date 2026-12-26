@@ -5,6 +5,7 @@ pub mod bot_slash_cmd_guard;
 pub mod channel_export_plan;
 pub mod channel_federation_policy;
 pub mod channel_retention_guard;
+pub mod channel_topic_sanitize_guard;
 pub mod channels;
 pub mod chat_lifecycle_facade;
 pub mod edit_history_guard;
@@ -33,6 +34,7 @@ pub mod thread_unread_cursor;
 pub mod upload_scan_gate;
 pub mod webhook_egress_guard;
 pub mod webhook_replay_guard;
+pub mod webhook_token_rotate_guard;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};

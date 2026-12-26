@@ -35,11 +35,13 @@ pub mod qresync_modseq_fence;
 pub mod qresync_plan;
 pub mod quota_move;
 pub mod quota_root_guard;
+pub mod quota_status_acl_guard;
 pub mod quota_tree_guard;
 mod registry {
     pub use setjoin_threat::registry::*;
 }
 pub mod search_ast_planner;
+pub mod select_mailbox_acl_guard;
 mod session;
 pub mod shared_namespace;
 pub mod sort_collation_plan;

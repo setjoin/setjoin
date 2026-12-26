@@ -127,6 +127,26 @@ fn forbidden(c: char) -> bool {
         )
 }
 
+fn push_path_char(path: &mut String, c: char) -> Result<(), TagError> {
+    if path
+        .len()
+        .checked_add(c.len_utf8())
+        .is_none_or(|len| len > MAX_TAG_BYTES)
+    {
+        return Err(TagError::InvalidPath);
+    }
+    path.push(c);
+    Ok(())
+}
+
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_uppercase().flat_map(move |upper| {
+        // Preserve dotless i instead of mapping it through ASCII I.
+        let letter = if c == '\u{0131}' { c } else { upper };
+        letter.to_lowercase()
+    })
+}
+
 fn tag_key(raw: &str, max_depth: usize) -> Result<String, TagError> {
     // Check before trimming so line separators and controls cannot disappear.
     if raw.len() > MAX_TAG_BYTES || raw.chars().any(forbidden) {
@@ -143,32 +163,32 @@ fn tag_key(raw: &str, max_depth: usize) -> Result<String, TagError> {
             return Err(TagError::InvalidPath);
         }
         if depth != 0 {
-            path.push('/');
+            push_path_char(&mut path, '/')?;
         }
         // Match the tag index's whitespace, NFC and lowercase length check.
         for (i, word) in part.split_whitespace().enumerate() {
             if i != 0 {
-                path.push(' ');
+                push_path_char(&mut path, ' ')?;
             }
-            path.extend(word.nfc().flat_map(char::to_lowercase).nfc());
+            for c in word.nfc().flat_map(char::to_lowercase).nfc() {
+                push_path_char(&mut path, c)?;
+            }
         }
     }
     if path.chars().count() > CATEGORY_LEN_MAX {
         return Err(TagError::InvalidPath);
     }
 
-    // As in hierarchy_cycle_guard, compare expanded case forms (including
-    // sharp s and final sigma) while preserving dotless i. Never store this
-    // comparison key as the display label.
+    // The comparison key can expand beyond the display path's byte limit.
+    // Stream the final NFC form so every growth of the key is fallible.
     let mut folded = String::new();
-    for c in path.nfd() {
-        if c == '\u{0131}' {
-            folded.push(c);
-        } else {
-            folded.extend(c.to_uppercase().flat_map(char::to_lowercase));
-        }
+    for c in path.nfd().flat_map(fold_case).nfc() {
+        folded
+            .try_reserve(c.len_utf8())
+            .map_err(|_| TagError::Capacity)?;
+        folded.push(c);
     }
-    Ok(folded.nfc().collect())
+    Ok(folded)
 }
 
 #[cfg(test)]
@@ -348,6 +368,31 @@ mod tests {
         ] {
             assert_eq!(check(&[tag(&raw)]), Err(InvalidPath));
         }
+    }
+
+    #[test]
+    fn normalized_path_checks_bytes_before_appending_expanded_text() {
+        // U+1D15E decomposes into two four-byte scalars even under NFC.
+        let exact = "\u{1d15e}".repeat(MAX_TAG_BYTES / 8);
+        assert_eq!(check(&[tag(&exact)]), Ok(()));
+        for suffix in ["a", "/a", " a"] {
+            let raw = format!("{exact}{suffix}");
+            assert_eq!(check(&[tag(&raw)]), Err(InvalidPath));
+        }
+        let mut path = "a".repeat(MAX_TAG_BYTES - 1);
+        assert_eq!(push_path_char(&mut path, '\u{307}'), Err(InvalidPath));
+        assert_eq!(path.len(), MAX_TAG_BYTES - 1);
+    }
+
+    #[test]
+    fn expanded_comparison_keys_preserve_valid_paths() -> Result<(), TagError> {
+        // Greek alpha with iota subscript folds to two letters.
+        let raw = "\u{1f80}".repeat(CATEGORY_LEN_MAX);
+        let key = tag_key(&raw, MAX_TAG_DEPTH)?;
+        assert_eq!(key, "\u{1f00}ι".repeat(CATEGORY_LEN_MAX));
+        assert!(key.len() > MAX_TAG_BYTES);
+        assert_eq!(check(&[tag(&raw), tag(&raw)]), Err(DuplicateKey));
+        Ok(())
     }
 
     #[test]
