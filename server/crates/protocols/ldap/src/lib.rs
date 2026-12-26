@@ -3,6 +3,7 @@
 mod cancel;
 mod directory;
 mod filter;
+pub mod gal_filter;
 mod tls;
 mod wire;
 use futures_util::{SinkExt, StreamExt};
