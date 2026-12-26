@@ -162,7 +162,12 @@ fn response(status: StatusCode, bytes: Vec<u8>) -> Response<Body> {
     } else if status != StatusCode::NOT_FOUND {
         headers.insert("x-responsecode", HeaderValue::from_static("1"));
     }
-    if status == StatusCode::METHOD_NOT_ALLOWED {
+    if status == StatusCode::UNAUTHORIZED {
+        headers.insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
+        );
+    } else if status == StatusCode::METHOD_NOT_ALLOWED {
         headers.insert(header::ALLOW, HeaderValue::from_static("POST"));
     }
     response
@@ -191,6 +196,14 @@ mod tests {
     async fn refused(response: Response<Body>, status: u16) {
         assert_eq!(response.status(), status);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        if status == 401 {
+            assert_eq!(
+                response.headers()[header::WWW_AUTHENTICATE],
+                "Negotiate, Bearer realm=\"mailserver\""
+            );
+        } else {
+            assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+        }
         if status == 404 {
             assert!(!response.headers().contains_key("x-responsecode"));
         } else {
@@ -320,6 +333,7 @@ mod tests {
 
     async fn completed(response: Response<Body>) -> Vec<u8> {
         assert_eq!(response.status(), 200);
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         assert_eq!(response.headers()["x-responsecode"], "0");
         assert_eq!(
