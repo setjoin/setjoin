@@ -22,6 +22,7 @@ pub mod rule_eval_budget;
 pub mod sender_domain_guard;
 pub mod sender_spoof_guard;
 pub mod sql;
+pub mod subject_prefix_guard;
 macro_rules! encode_or_rollback {
     ($json:expr) => {
         match $json {
