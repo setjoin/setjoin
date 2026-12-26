@@ -83,6 +83,7 @@ fn require_direct_user(
     admin: (ActorId, Generation),
 ) -> Result<(), Denial> {
     if actor_tenant_id != binding.tenant_id
+        || user.domain_id() != Some(binding.tenant_id)
         || user.is_guest()
         || user.impersonator().is_some()
         || user.agent_grant_id().is_some()
@@ -208,9 +209,20 @@ impl Grant {
         now: i64,
         max_ttl_secs: i64,
     ) -> Result<Self, Denial> {
-        let grant = Self::prepare(binding, request, now, max_ttl_secs)?;
+        Self::validate_binding(binding)?;
         access.authorize(binding)?;
-        Ok(grant)
+        Self::prepare(binding, request, now, max_ttl_secs)
+    }
+
+    fn validate_binding(binding: Binding) -> Result<(), Denial> {
+        if binding.tenant_id <= 0
+            || binding.grant_id == OperationId([0; 16])
+            || binding.generation == Generation(0)
+            || binding.actor == binding.target
+        {
+            return Err(Denial::Forbidden);
+        }
+        Ok(())
     }
 
     fn prepare(
@@ -219,13 +231,7 @@ impl Grant {
         now: i64,
         max_ttl_secs: i64,
     ) -> Result<Self, Denial> {
-        if binding.tenant_id <= 0
-            || binding.grant_id == OperationId([0; 16])
-            || binding.generation == Generation(0)
-            || binding.actor == binding.target
-        {
-            return Err(Denial::Forbidden);
-        }
+        Self::validate_binding(binding)?;
         if now < 0 {
             return Err(Denial::InvalidClock);
         }
@@ -258,18 +264,18 @@ impl Grant {
         now: i64,
         max_ttl_secs: i64,
     ) -> Result<(), Denial> {
-        self.observe(binding, status, now, max_ttl_secs)?;
+        self.observe_terminal(binding, status, now)?;
         access.ok_or(Denial::Forbidden)?.authorize(binding)?;
+        self.check_nonterminal(now, max_ttl_secs)?;
         self.last_seen = now;
         Ok(())
     }
 
-    fn observe(
+    fn observe_terminal(
         &mut self,
         binding: Binding,
         status: Status,
         now: i64,
-        max_ttl_secs: i64,
     ) -> Result<(), Denial> {
         if binding != self.binding {
             return Err(Denial::Forbidden);
@@ -288,10 +294,25 @@ impl Grant {
             Status::Expired => return Err(Denial::Expired),
             Status::Active => {}
         }
+        Ok(())
+    }
+
+    fn check_nonterminal(&self, now: i64, max_ttl_secs: i64) -> Result<(), Denial> {
         if now < self.last_seen {
             return Err(Denial::InvalidClock);
         }
         validate_ttl(self.ttl_secs, max_ttl_secs)
+    }
+
+    fn observe(
+        &mut self,
+        binding: Binding,
+        status: Status,
+        now: i64,
+        max_ttl_secs: i64,
+    ) -> Result<(), Denial> {
+        self.observe_terminal(binding, status, now)?;
+        self.check_nonterminal(now, max_ttl_secs)
     }
 }
 
@@ -322,11 +343,11 @@ mod tests {
     fn only_a_direct_user_matching_the_live_admin_and_binding_qualifies() {
         let b = binding();
         let admin = (b.actor, b.generation);
-        let user = |guest, impersonator, generation| {
+        let user = |guest, impersonator, generation, domain_id| {
             UserPrincipal::new(
                 b.actor,
                 guest,
-                None,
+                domain_id,
                 Default::default(),
                 BTreeSet::new(),
                 generation,
@@ -334,13 +355,15 @@ mod tests {
                 AuditMeta::new("", ""),
             )
         };
-        let direct = user(false, None, b.generation);
+        let direct = user(false, None, b.generation, Some(b.tenant_id));
         assert_eq!(require_direct_user(b, 7, &direct, admin), Ok(()));
         for invalid in [
-            user(true, None, b.generation),
-            user(false, Some(b.target), b.generation),
+            user(true, None, b.generation, Some(b.tenant_id)),
+            user(false, Some(b.target), b.generation, Some(b.tenant_id)),
             direct.clone().with_agent_grant_id(Some(String::new())),
-            user(false, None, Generation(0)),
+            user(false, None, Generation(0), Some(b.tenant_id)),
+            user(false, None, b.generation, None),
+            user(false, None, b.generation, Some(8)),
         ] {
             assert_eq!(
                 require_direct_user(b, 7, &invalid, admin),

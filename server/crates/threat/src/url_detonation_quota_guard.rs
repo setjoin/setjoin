@@ -277,15 +277,17 @@ impl UrlDetonationQuotaGuard {
         now_ms: i64,
         phase: Phase,
     ) -> Result<Duration, Denial> {
-        if self.last_ms >= attempt.deadline_ms || now_ms >= attempt.deadline_ms {
-            if now_ms > self.last_ms {
-                self.last_ms = now_ms;
-            }
+        if self.last_ms >= attempt.deadline_ms {
             attempt.timeout();
             return Err(Denial::TimedOut);
         }
-        if now_ms < 0 || now_ms < self.last_ms {
+        if now_ms < 0 || now_ms < self.last_ms || now_ms.checked_add(DAY_MS).is_none() {
             return Err(Denial::InvalidTime);
+        }
+        if now_ms >= attempt.deadline_ms {
+            self.last_ms = now_ms;
+            attempt.timeout();
+            return Err(Denial::TimedOut);
         }
         if attempt.phase != phase || !self.tenants.contains_key(&attempt.tenant_id) {
             return Err(Denial::InvalidState);
@@ -392,10 +394,11 @@ fn validate_escapes(raw: &str) -> Result<(), Denial> {
     if text.chars().any(|c| {
         c.is_control()
             || matches!(c,
-                '\\' | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
+                '\\' | '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}'
+                | '\u{70f}' | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}' | '\u{1160}'
                 | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}'
-                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
-                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}'
                 | '\u{e0000}'..='\u{e0fff}'
             )
     }) {
@@ -910,6 +913,17 @@ mod tests {
         );
         assert_eq!(guard.finish(&mut attempt, 99), Err(Denial::TimedOut));
         assert_eq!(guard.finish(&mut attempt, -1), Err(Denial::TimedOut));
+        // Overflowing clock must not poison shared watermark across tenants.
+        let other = TenantPolicy {
+            tenant_id: 2,
+            ..POLICY
+        };
+        let mut live_attempt = guard.admit(other, NEXT, 100).unwrap();
+        assert_eq!(
+            guard.dispatch(&mut live_attempt, &[PUBLIC], i64::MAX),
+            Err(Denial::InvalidTime)
+        );
+        assert!(guard.dispatch(&mut live_attempt, &[PUBLIC], 101).is_ok());
     }
 
     #[test]

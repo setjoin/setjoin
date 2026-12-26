@@ -154,7 +154,8 @@ fn forbidden_char(ch: char) -> bool {
     matches!(
         ch.general_category(),
         Control | Format | LineSeparator | ParagraphSeparator | Unassigned | PrivateUse
-    ) || matches!(ch,
+    ) || (ch.is_whitespace() && ch != ' ')
+        || matches!(ch,
             '\u{034f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
             | '\u{180b}'..='\u{180f}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}'
             | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e0fff}')
@@ -292,6 +293,10 @@ impl MfaExemptionPolicyGuard {
     ) -> Result<(), Denial> {
         self.require_binding(request.binding, live)?;
         let existing = self.observe(live, now)?.is_some();
+        let [first, second] = verify()?;
+        if first == second {
+            return Err(Denial::Forbidden);
+        }
         if live.account != Account::Ordinary {
             return Err(Denial::Forbidden);
         }
@@ -303,10 +308,6 @@ impl MfaExemptionPolicyGuard {
             .filter(|_| now >= 0)
             .ok_or(Denial::InvalidTime)?;
         request.validate_justification()?;
-        let [first, second] = verify()?;
-        if first == second {
-            return Err(Denial::Forbidden);
-        }
         if existing {
             return Err(Denial::AlreadyIssued);
         }

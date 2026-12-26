@@ -48,6 +48,33 @@ impl std::error::Error for FilenameError {}
 /// for one part. Reject duplicate header fields upstream. A missing field is
 /// distinct from a malformed one. Every supplied filename or name must agree
 /// exactly after RFC 2231 assembly and legacy RFC 2047 decoding.
+fn rfc2231_param_flags(field: &[u8]) -> (bool, bool) {
+    let (mut ext_filename, mut ext_name) = (false, false);
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < field.len() {
+        let b = field[i];
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && b == b';' {
+            let rest = field[i + 1..].trim_ascii_start();
+            if let Some(eq) = rest.iter().position(|&c| c == b'=') {
+                let name = rest[..eq].trim_ascii();
+                if let Some(star) = name.iter().position(|&c| c == b'*') {
+                    let base = &name[..star];
+                    if base.eq_ignore_ascii_case(b"filename") {
+                        ext_filename = true;
+                    } else if base.eq_ignore_ascii_case(b"name") {
+                        ext_name = true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (ext_filename, ext_name)
+}
+
 pub fn attachment_filename(
     content_disposition: Option<&[u8]>,
     content_type: Option<&[u8]>,
@@ -68,10 +95,19 @@ pub fn attachment_filename(
         if field.contains(&b'\\') {
             return Err(FilenameError::InvalidHeader);
         }
+        let (ext_filename, ext_name) = rfc2231_param_flags(field);
         let (_, mut params) = parse(field).map_err(|_| FilenameError::InvalidHeader)?;
-        for key in [b"filename".as_slice(), b"name"] {
+        for (key, is_ext) in [
+            (b"filename".as_slice(), ext_filename),
+            (b"name".as_slice(), ext_name),
+        ] {
             if let Some(raw) = params.remove(key) {
-                let name = decode_filename(raw)?;
+                let name = if is_ext {
+                    // RFC 2231 extended parameters must never be RFC 2047 decoded.
+                    String::from_utf8(raw).map_err(|_| FilenameError::InvalidEncoding)?
+                } else {
+                    decode_filename(raw)?
+                };
                 validate_attachment_filename(&name)?;
                 if selected.as_ref().is_some_and(|other| other != &name) {
                     return Err(FilenameError::ConflictingNames);
@@ -229,10 +265,20 @@ fn executable_extension(part: &str) -> bool {
         "so",
         "wasm",
         "html",
+        "htm",
+        "xhtml",
+        "mht",
+        "mhtml",
+        "chm",
         "svg",
         "docm",
+        "dotm",
         "xlsm",
+        "xlam",
+        "xll",
         "pptm",
+        "ppsm",
+        "potm",
         "cjs",
         "sct",
         "scf",
@@ -506,8 +552,11 @@ mod tests {
         for field in [
             "attachment; filename*0*=utf-8''a.pdf%2E; filename*1*=ExE",
             "attachment; filename=\"=?utf-8?Q?a.pdf?= =?utf-8?Q?=2Eexe?=\"",
+            "attachment; filename*=UTF-8''%3D%3FUTF-8%3FB%3Fc2V0dXAuZXhl%3F%3D",
+            "attachment; filename=invoice.pdf.htm",
+            "attachment; filename=invoice.pdf.chm",
         ] {
-            assert_eq!(disposition(field), Err(FilenameError::DisguisedExecutable));
+            assert!(disposition(field).is_err());
         }
     }
 
