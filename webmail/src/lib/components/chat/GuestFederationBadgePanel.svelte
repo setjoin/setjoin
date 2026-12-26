@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { tick } from 'svelte';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
+	import { locale, localeCode } from '$lib/i18n';
 
 	// Only active, server-classified memberships belong here. Domains are display data.
 	interface Guest {
@@ -47,8 +48,11 @@
 		return groups;
 	});
 	const pending = $derived([...new SvelteSet(pendingInviteDomains.map(domainKey))]);
-	const timestamp = new Intl.DateTimeFormat('en-GB', {
-		dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC',
+	const timestamp = $derived.by(() => {
+		void $locale;
+		return new Intl.DateTimeFormat(localeCode(), {
+			dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC', hourCycle: 'h23',
+		});
 	});
 
 	interface Confirmation {
@@ -61,6 +65,7 @@
 	}
 
 	let selection = $state.raw<Confirmation | null>(null);
+	const selectedMember = $derived(selection && guests.find((guest) => guest.userId === selection?.userId));
 	let phase = $state<'confirm' | 'pending' | 'failed' | 'complete'>('confirm');
 	let cancelButton = $state<HTMLButtonElement>();
 	let heading: HTMLHeadingElement | undefined;
@@ -75,9 +80,8 @@
 	$effect(() => {
 		const target = selection;
 		if (!target) return;
-		const member = guests.find((guest) => guest.userId === target.userId);
-		// A confirmed removal can reach the roster before the callback resolves.
-		const valid = member ? matches(target, member) : phase === 'pending' || phase === 'complete';
+		// A roster refresh can remove the row before either outcome is known.
+		const valid = selectedMember ? matches(target, selectedMember) : phase !== 'confirm';
 		if (!onRevokeGuest || channelId !== target.channelId || !valid) selection = null;
 	});
 
@@ -122,10 +126,14 @@
 				heading?.focus();
 			}
 		} catch {
-			if (selection === target) phase = 'failed';
+			if (selection === target && channelId === target.channelId) phase = 'failed';
 		}
 	}
 </script>
+
+{#snippet revokeFailure()}
+	<p role="alert">Could not revoke access. Check the room membership and try again.</p>
+{/snippet}
 
 <section aria-labelledby={panelId}>
 	<header>
@@ -143,6 +151,10 @@
 			{:else if phase === 'complete'}Access revoked for <bdi>{selection.displayName}</bdi>.{/if}
 		{/if}
 	</div>
+
+	{#if selection && selection.channelId === channelId && phase === 'failed' && !selectedMember}
+		{@render revokeFailure()}
+	{/if}
 
 	{#if pending.length}
 		<div class="warning" role="alert">
@@ -213,7 +225,7 @@
 											onclick={() => void revoke()} onkeydown={handleKey}>Confirm revocation</button>
 									</div>
 									{#if phase === 'failed'}
-										<p role="alert">Could not revoke access. Check the room membership and try again.</p>
+										{@render revokeFailure()}
 									{/if}
 								</fieldset>
 							{/if}
@@ -263,8 +275,8 @@
 		border-radius: var(--radius-sm);
 	}
 	svg {
-		width: 1.15em;
-		height: 1.15em;
+		width: var(--space-4);
+		height: var(--space-4);
 		fill: none;
 		stroke: currentColor;
 		stroke-width: 1.75;
