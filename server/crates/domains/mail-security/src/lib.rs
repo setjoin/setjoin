@@ -12,6 +12,7 @@ pub mod arc_signer_policy;
 pub mod bimi_cache_guard;
 pub mod bimi_svg_policy_guard;
 pub mod bimi_vmc_policy;
+pub mod bimi_vmc_verify_guard;
 pub mod cert_pin_rotate;
 pub mod certificate;
 pub mod dane_tlsa_guard;
