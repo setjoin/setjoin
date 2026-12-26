@@ -42,6 +42,7 @@ pub mod contacts;
 pub mod dav_auth;
 pub mod deny;
 pub mod drive;
+pub mod drive_git_handler;
 pub mod drive_native;
 pub mod exchange;
 pub mod exchange_deletion;
