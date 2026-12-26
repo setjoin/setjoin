@@ -222,11 +222,11 @@ impl Guard<'_> {
     /// grants access. A bad clock, incomplete ACL or stale
     /// healthy snapshot cannot erase a matching terminal observation.
     pub fn observe(&self, live: Snapshot<'_>) -> Result<(), Error> {
-        if self.fenced.load(Ordering::Acquire) {
-            return Err(Error::Fenced);
-        }
         if live.binding != self.binding {
             return Err(Error::AccessDenied);
+        }
+        if self.fenced.load(Ordering::Acquire) {
+            return Err(Error::Fenced);
         }
         if live.revoked || live.frozen {
             self.fenced.store(true, Ordering::Release);
@@ -1087,6 +1087,22 @@ mod tests {
             );
             released(&budget);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_binding_still_returns_access_denied_after_fenced() -> Result<(), Error> {
+        let budget = TenantBudget::new(1, Policy::default())?;
+        let guard = bind(&budget, TARGET)?;
+        let rights = evaluate(DelegateRole::Owner.grant(), "");
+        let revoked = Snapshot {
+            revoked: true,
+            ..live(&rights)
+        };
+        assert_eq!(guard.observe(revoked), Err(Error::Fenced));
+        let mut foreign = live(&rights);
+        foreign.binding.tenant_id = 999;
+        assert_eq!(guard.observe(foreign), Err(Error::AccessDenied));
         Ok(())
     }
 }

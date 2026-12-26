@@ -107,11 +107,6 @@ impl Access<'_> {
         has_write: impl FnOnce(&[&str], bool) -> bool,
     ) -> Result<Plan, Denial> {
         self.require_direct_user(request.tenant_id)?;
-        let policy = live.ok_or(Denial::InvalidPolicy)?;
-        if policy.tenant_id != request.tenant_id {
-            return Err(Denial::InvalidScope);
-        }
-        let next_hop_count = request.hop_count.checked_add(1).ok_or(Denial::HopLimit)?;
         // With multiple roles, an unrelated unconfined grant must never
         // broaden a write permission restricted to an OU or scope set.
         if self.roles == 0
@@ -123,6 +118,11 @@ impl Access<'_> {
         {
             return Err(Denial::Forbidden);
         }
+        let policy = live.ok_or(Denial::InvalidPolicy)?;
+        if policy.tenant_id != request.tenant_id {
+            return Err(Denial::InvalidScope);
+        }
+        let next_hop_count = request.hop_count.checked_add(1).ok_or(Denial::HopLimit)?;
         plan(request, policy, next_hop_count)
     }
 }
@@ -365,22 +365,6 @@ mod tests {
             invalid_tenant.evaluate(invalid, Some(&POLICY), &mut grant),
             Err(Forbidden)
         );
-        let foreign = Policy {
-            tenant_id: 8,
-            ..POLICY
-        };
-        assert_eq!(
-            access.evaluate(REQUEST, Some(&foreign), &mut grant),
-            Err(InvalidScope)
-        );
-        let overflow = Redirect {
-            hop_count: usize::MAX,
-            ..REQUEST
-        };
-        assert_eq!(
-            access.evaluate(overflow, Some(&POLICY), &mut grant),
-            Err(HopLimit)
-        );
         for denied in [
             Access {
                 guest: true,
@@ -446,6 +430,37 @@ mod tests {
             );
         }
         assert!(!called);
+        let foreign = Policy {
+            tenant_id: 8,
+            ..POLICY
+        };
+        assert_eq!(
+            access.evaluate(REQUEST, Some(&foreign), |_, _| true),
+            Err(InvalidScope)
+        );
+        let overflow = Redirect {
+            hop_count: usize::MAX,
+            ..REQUEST
+        };
+        assert_eq!(
+            access.evaluate(overflow, Some(&POLICY), |_, _| true),
+            Err(HopLimit)
+        );
+        for denied in [
+            Access { roles: 0, ..access },
+            Access {
+                unconfined: false,
+                ..access
+            },
+        ] {
+            for (req, pol) in [
+                (REQUEST, None),
+                (REQUEST, Some(&foreign)),
+                (overflow, Some(&POLICY)),
+            ] {
+                assert_eq!(denied.evaluate(req, pol, |_, _| true), Err(Forbidden));
+            }
+        }
         for perm in [
             "security.write",
             "compliance.write",
