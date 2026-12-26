@@ -18,10 +18,10 @@ pub const MAX_WINDOW_SECONDS: i64 = 86_400;
 pub struct Policy {
     /// Total space for failures and outstanding verifications across tenants.
     pub capacity: usize,
-    /// Strictly below capacity so one tenant cannot monopolize the guard.
+    /// Caps both a single tenant and a single peer across all tenants.
+    /// One peer must also leave two slots for others (one for a two-slot guard).
     pub max_per_tenant: usize,
-    /// Across all principals in a tenant. Across tenants, a single IP also
-    /// leaves at least one of the global slots available to other sources.
+    /// Per peer across all principals within one tenant.
     pub max_per_peer: usize,
     /// Across all peers in a tenant.
     pub max_per_principal: usize,
@@ -94,7 +94,7 @@ struct Charge {
     until: i64,
 }
 
-/// Each attempt occupies one slot across all three limits. A bounded scan
+/// Each attempt occupies one slot across all limits. A bounded scan
 /// avoids allocating separate histories for attacker-controlled identities.
 pub struct BindThrottleGuard {
     policy: Policy,
@@ -136,8 +136,8 @@ impl BindThrottleGuard {
         let mut tenant = self.policy.max_per_tenant;
         let mut peer = self.policy.max_per_peer;
         let mut principal = self.policy.max_per_principal;
-        // Keep a slot for another source even if a peer rotates tenants too.
-        let mut source = total.checked_sub(1).ok_or(Rejection::InvalidPolicy)?;
+        // Even a permissive tenant policy must leave room for other peers.
+        let mut source = tenant.min(total.saturating_sub(2).max(1));
         for charge in self.charges.iter().rev().filter(|c| now < c.until) {
             total = total.saturating_sub(1);
             let other = &charge.scope;
@@ -455,15 +455,62 @@ mod tests {
     }
 
     #[test]
-    fn rotating_tenants_cannot_take_the_last_slot_and_full_guard_never_evicts_live_work() {
-        let mut guard = BindThrottleGuard::new(POLICY).unwrap();
-        for tenant in 1..=5 {
+    fn peer_shares_one_tenant_budget_across_tenants_and_ip_spellings() {
+        let mut guard = BindThrottleGuard::new(Policy {
+            capacity: 10,
+            ..POLICY
+        })
+        .unwrap();
+        for tenant in 1..=3 {
             fail(&mut guard, scope(tenant, 1, 1), tenant);
         }
+        let mapped = Scope {
+            peer: IpAddr::V6(Ipv4Addr::new(192, 0, 2, 1).to_ipv6_mapped()),
+            ..scope(4, 1, 2)
+        };
+        let pending = guard.begin(mapped, Sasl, true, 4).unwrap();
         assert_eq!(
-            guard.begin(scope(6, 1, 1), Sasl, true, 5).unwrap_err(),
+            guard.begin(scope(5, 1, 3), Simple, true, 5).unwrap_err(),
             Throttled
         );
+        assert_eq!(guard.charges.len(), POLICY.max_per_tenant);
+        guard.record_success(pending, 5).unwrap();
+        fail(&mut guard, scope(5, 1, 3), 5);
+    }
+
+    #[test]
+    fn permissive_tenant_limits_still_reserve_space_for_other_peers() {
+        for (capacity, slots) in [(2, 1), (3, 1), (6, 4)] {
+            let mut guard = BindThrottleGuard::new(Policy {
+                capacity,
+                max_per_tenant: capacity - 1,
+                max_per_peer: 1,
+                max_per_principal: 1,
+                ..POLICY
+            })
+            .unwrap();
+            for tenant in 1..=slots {
+                fail(&mut guard, scope(tenant, 1, 1), 0);
+            }
+            assert_eq!(
+                guard.begin(scope(7, 1, 1), Simple, true, 0).unwrap_err(),
+                Throttled
+            );
+            fail(&mut guard, scope(7, 2, 1), 0);
+            if capacity > 2 {
+                fail(&mut guard, scope(8, 3, 1), 0);
+            }
+            assert_eq!(guard.charges.len(), capacity);
+        }
+    }
+
+    #[test]
+    fn full_guard_never_evicts_live_work() {
+        let mut guard = BindThrottleGuard::new(POLICY).unwrap();
+        for tenant in 1..=4 {
+            fail(&mut guard, scope(tenant, 1, 1), tenant);
+        }
+        fail(&mut guard, scope(5, 2, 1), 5);
         let last = guard.begin(scope(6, 2, 1), Simple, true, 5).unwrap();
         assert_eq!(
             guard.begin(scope(7, 3, 1), Simple, true, 10).unwrap_err(),
