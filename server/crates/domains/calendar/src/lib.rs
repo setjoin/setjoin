@@ -15,6 +15,7 @@ pub mod contacts;
 pub mod dav;
 pub mod delegate_acl;
 pub mod http;
+pub mod ical_uid_dedup;
 mod ical_wire;
 pub mod imip;
 pub mod org_freebusy;
