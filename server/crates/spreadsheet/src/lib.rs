@@ -53,6 +53,8 @@
 //! return display values and GETPIVOTDATA requires a current pivot snapshot.
 //! [`power_query`] previews and refreshes approved in-memory snapshots
 //! independently of XLSX loading and formula calculation.
+//! [`data_model`] evaluates explicit in-memory relational reports and
+//! provides read-only refusal receipts for unsupported model sources.
 //!
 //! Formulas can be evaluated with [`Workbook::evaluate_cell`] and calculated
 //! with [`Workbook::recalculate`] (full) or
@@ -95,6 +97,7 @@ mod address;
 mod calc_mode;
 pub mod charts;
 mod conditional_format;
+pub mod data_model;
 mod date;
 mod error;
 mod eval;
