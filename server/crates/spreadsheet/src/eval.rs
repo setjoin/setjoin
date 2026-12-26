@@ -3231,15 +3231,6 @@ pub(crate) fn parse_defined_name_expressions(
     parsed
 }
 
-/// True when a preserved `<row ...>` start tag marks the row as hidden.
-fn row_is_hidden(open: &str) -> bool {
-    let lower = open.to_ascii_lowercase();
-    lower.contains("hidden=\"1\"")
-        || lower.contains("hidden=\"true\"")
-        || lower.contains("hidden='1'")
-        || lower.contains("hidden='true'")
-}
-
 /// Remove values originating on hidden rows for `SUBTOTAL(10x, ...)`.
 fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
     match value {
@@ -3255,10 +3246,7 @@ fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
                 let mut kept = Vec::with_capacity(items.len());
                 for (idx, item) in items.into_iter().enumerate() {
                     let row_num = origin.row_start + (idx / cols) as u32;
-                    let hidden = sheet
-                        .rows
-                        .get(&row_num)
-                        .is_some_and(|r| row_is_hidden(&r.open));
+                    let hidden = sheet.rows.get(&row_num).is_some_and(|r| r.hidden);
                     if !hidden {
                         kept.push(item);
                     }
@@ -3269,7 +3257,7 @@ fn filter_hidden_rows_from_value(value: Value, workbook: &Workbook) -> Value {
             let mut kept = Vec::with_capacity(items.len());
             let mut iter = items.into_iter();
             for (_row_num, row) in sheet.rows.range(origin.row_start..=origin.row_end) {
-                let hidden = row_is_hidden(&row.open);
+                let hidden = row.hidden;
                 for _ in row.cells.range(origin.column_start..=origin.column_end) {
                     if let Some(item) = iter.next() {
                         if !hidden {

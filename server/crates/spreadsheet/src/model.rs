@@ -65,6 +65,7 @@ impl Cell {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Row {
+    pub hidden: bool,
     /// Raw `<row ...>` start tag with `r` and the derived `spans` hint removed.
     /// Preserving the tag text keeps row attributes and namespace prefixes
     /// verbatim without needing to re-resolve them.
@@ -76,6 +77,7 @@ impl Default for Row {
     fn default() -> Self {
         Self {
             open: "<row>".to_owned(),
+            hidden: false,
             cells: BTreeMap::new(),
         }
     }
@@ -169,6 +171,8 @@ pub(crate) struct WorkbookMeta {
     pub file_version: Option<String>,
     pub date_1904: bool,
     pub pivots: Vec<crate::pivot::PivotTable>,
+    pub charts: Vec<crate::charts::Chart>,
+    pub chart_version: u64,
     /// Raw `<workbookPr .../>` element.
     pub workbook_pr: Option<String>,
     /// Raw empty `<workbookProtection/>` element (non-empty protection refused).
@@ -988,6 +992,7 @@ impl Workbook {
                 }
             }
         }
+        self.delete_sheet_charts(&deleted_name)?;
         self.meta
             .pivots
             .retain(|p| !sheet_names_equal(&p.definition().sheet, &deleted_name));
@@ -1164,6 +1169,7 @@ impl Workbook {
         let sheet_names: Vec<String> = self.sheets.iter().map(|sheet| sheet.name.clone()).collect();
         let names_before = names::parse_defined_names(self.meta.defined_names.as_deref())?;
         self.shift_pivots(sheet_index, edit)?;
+        self.shift_charts(&edited_name, edit)?;
         transform_dirty_for_grid_edit(&mut self.calc, sheet_index, edit);
 
         // Move rows and cells first, so formula text can be translated at the
@@ -1847,7 +1853,7 @@ impl Workbook {
     /// `Cell.cached`. The next save writes these values with computed caches
     /// retained; the non-native `#CYCLE!` literal is never produced or saved.
     pub fn recalculate(&mut self) -> Result<RecalcReport> {
-        recalc::recalculate(self, RecalcMode::Full)
+        self.recalculate_charts(RecalcMode::Full, None)
     }
 
     /// Recalculate only formulas made dirty by edits since the last run.
@@ -1859,7 +1865,7 @@ impl Workbook {
     /// references and transitive formula dependencies before topological
     /// evaluation.
     pub fn recalculate_incremental(&mut self) -> Result<RecalcReport> {
-        recalc::recalculate(self, RecalcMode::Incremental)
+        self.recalculate_charts(RecalcMode::Incremental, None)
     }
 
     /// Internal setter used by data-validation custom formula probing.

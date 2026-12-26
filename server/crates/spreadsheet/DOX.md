@@ -1,4 +1,4 @@
-# Spreadsheet engine (C01, C02, C04, C05, C06, C08)
+# Spreadsheet engine (C01, C02, C04, C05, C06, C07, C08)
 
 `setjoin-spreadsheet` is the first pure-library seam for Setjoin's native
 spreadsheet work (ARCH-043 direction, accepted 2026-12-23 in the root
@@ -35,7 +35,7 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   template) with canonical parts: `[Content_Types].xml`, `_rels/.rels`,
   `xl/workbook.xml`, `xl/_rels/workbook.xml.rels`, `xl/worksheets/sheetN.xml`,
   optional `xl/styles.xml`, `xl/sharedStrings.xml`, `xl/theme/themeN.xml`,
-  `docProps/core.xml`, `docProps/app.xml`, and the table and internal pivot
+  `docProps/core.xml`, `docProps/app.xml`, and the table, internal pivot and chart
   parts below. Other ZIP entries are refused.
 - One or more **visible** worksheets, each selected by `sheetId`, `r:id`, and
   canonical part name. Hidden/veryHidden sheets, duplicate names (case
@@ -84,8 +84,9 @@ inside this profile. Otherwise `Workbook::open`/`from_bytes` returns
   `mc:Ignorable`/`x14ac`. Row/column edits translate `mergeCells` ranges and
   column groups as described in the grid-edit section; all other layout
   fragments stay verbatim. Unsupported worksheet children, worksheet relationships
-  other than tables and internal pivot tables, `sheetProtection`, worksheet-level autofilters outside
-  tables, drawings, comments, extensions and any dangling `r:` attributes are
+  other than tables, internal pivot tables and C07 drawings, `sheetProtection`,
+  worksheet-level autofilters outside tables, other drawings, comments,
+  extensions and any dangling `r:` attributes are
   refused.
 - Refused workbook features include protection, external references, external
   pivot caches, macros/VBA, calculation chains, additional views, hidden sheets and
@@ -586,7 +587,7 @@ example Drive version commits) must stage a new file at the higher layer.
 Corrupt ZIP/CRC, missing parts, malformed XML, out-of-range shared-string or
 style indices, invalid numbers, duplicate names and out-of-range `activeTab`
 all return `Invalid` before any edit. Unsupported objects (`vbaProject`,
-`calcChain`, charts, macro content types, unknown relationships/parts, hidden
+`calcChain`, unsupported drawings, macro content types, unknown relationships/parts, hidden
 or protected sheets, 3D/external/shared formulas, rich text,
 `sheetProtection` and unsupported extensions) return `Unsupported`; tests assert the input bytes and any
 existing destination are unchanged and no temp file remains. ZIP entries are
@@ -903,8 +904,8 @@ header fails refresh. For an intentional schema replacement, rebind to a
 new source or recreate the report.
 
 - `src/pivot/mod.rs` owns refresh. Editing cells, formulas, names, tables,
-  sheets or the date system conservatively invalidates reports. Refresh
-  runs full C02 recalculation, including spill cells, then builds the cache,
+  sheets or the date system conservatively invalidates reports. Explicit
+  `refresh_pivot` runs full C02 recalculation, including spill cells, then builds the cache,
   results and display from live rows. Only a complete success advances
   `version()`, publishes `current()` and clears `stale()` and `last_error()`.
   Failure returns a typed crate error and retains the last successful
@@ -944,7 +945,8 @@ new source or recreate the report.
   filters, slicer selections, revision and fingerprint. It does not create
   graphical Excel slicer controls. Unknown root children and extension payloads
   are retained. Unsupported nested constructs, external or shared caches and
-  invalid links are refused. Reopening always requires explicit refresh.
+  invalid links are refused. Reopening requires refresh. C07 calculation
+  refreshes linked reports automatically.
 - Limits include 32 reports, 100,000 records, 128 fields including derived
   ones, 32,768 items per field, 8,192 buckets, 16 axis fields, 32 measures,
   500,000 source cells and display positions per report, 2,000,000 retained
@@ -955,6 +957,61 @@ Run `cargo test --locked --offline -p setjoin-spreadsheet --test c06_pivots`
 from `server/` for the synthetic departmental ledger, edit and reopen cases,
 forged caches, errors and limits. Native Excel LTSC 2024 comparison of the
 same operations remains pending in an authorized isolated environment.
+
+## Editable charts (C07, #1162)
+
+Use `charts::ChartDefinition::new(name, sheet, anchor, source)` and
+`Workbook::add_chart`. Inspect `charts()`, `chart(name).definition()` and
+`Chart::current()`. Edit a cloned definition with `update_chart` or remove
+the drawing with `remove_chart`. Names are unique across the workbook under
+the worksheet lookup rules. The library builds series and drawing parts.
+Rendering and native Excel LTSC 2024 comparison remain pending.
+
+- `ChartSource::Ranges` holds ordered `ChartSeries` with a literal or
+  single-cell title and equal-length category and value vectors. Use
+  `ChartRange::parse` with sheet-qualified A1 references. Saving normalizes
+  them to absolute addresses. Grid edits translate endpoints and anchors,
+  refusing deleted or misaligned references atomically. Deleting a sheet
+  removes its charts and refuses broken links from surviving charts.
+- Category and date axes use line charts. A value X axis uses an XY scatter
+  chart with lines and markers. The Y axis is numeric. Dates retain fractional
+  serials and use `serial_day` for ISO day captions. Numeric and date pivot
+  axis items also keep their types in the worksheet display. Choose a legend
+  position or hide it. Data labels combine series, category and value in
+  that order. Captions use deterministic text and numeric formatting.
+- True blanks produce `Gap`, `Zero` or `Connect` (span between adjacent
+  markers). Errors remain distinct. Text values including formula empty
+  strings and booleans plot as zero. `plot_visible_only` defaults to true.
+  It skips a pair if either source row is hidden and retains source indices.
+  `set_row_hidden` and imported row visibility also drive SUBTOTAL 10x.
+  C05 preserves filter criteria. C07 reads the materialized hidden flags,
+  which do not distinguish filter results from manual hiding.
+- `ChartSource::Pivot(name)` reads C06 after filters and slicers. Each leaf
+  column path and measure produces a series. Leaf row paths supply categories.
+  Reference unions skip subtotal rows. An unplaced axis contributes its
+  aggregate. An empty selection can yield zero series while keeping the pivot
+  link. Date axes require a single numeric or date row field. XY PivotCharts
+  are refused. Remove or rebind dependent charts before removing a report.
+- With charts present, `recalculate`, `recalculate_incremental` and
+  `refresh_pivot` stage one formula pass, rebuild linked pivots and publish
+  their snapshots and every chart at one revision. Failure withholds current
+  charts and linked reports and preserves the previous successful pivot
+  revision. Undo and redo restore the complete state. Unlinked reports
+  retain C06's explicit refresh requirement.
+- Save requires current snapshots. The supported package has one chart-only
+  drawing per host sheet with fixed-size `oneCellAnchor` frames, internal
+  relationships and `xl/charts/chartN.xml` with live formulas. PivotCharts
+  include `c:pivotSource`. On reopen the reader validates the canonical C07
+  shape, discards chart caches and requires calculation before serving points.
+  Other layouts, external sources and unsupported drawing content fail closed.
+- Limits are 32 charts, 64 series and 32,768 source positions per chart,
+  131,072 positions per workbook, 1,024 bytes per label, 2 MiB of category
+  and label text per chart, 8 KiB per generated reference, 8 MiB per XML
+  part and 32 MiB across chart and drawing parts.
+
+Run `cargo test --locked --offline -p setjoin-spreadsheet --test charts_c07`
+from `server/` for the synthetic ledger, visibility, spill, rollback, cache
+tampering, reference translation, resource limits and editable reopen checks.
 
 ## Unverified and next owners
 
@@ -979,7 +1036,7 @@ same operations remains pending in an authorized isolated environment.
   Row/column edit, copy offset and dependency rules are implemented from the
   documented profile and are not cross-checked against a native build.
 - Refused outside this slice: `shared`/`dataTable` formulas, sheet rename,
-  rich text, comments, charts/drawings, external pivots, worksheet-level
+  rich text, comments, drawings outside C07, external pivots, worksheet-level
   autofilters outside tables, protection, macros, external links,
   `calcChain`, custom XML/metadata parts, hidden sheets, templates
   and non-canonical package layouts. (C05 adds structured tables with table

@@ -14,6 +14,7 @@ use super::{
     SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
 use crate::conditional_format::{parse_conditional_formatting, ConditionalFormatRule};
 use crate::date::ExcelDate;
 use crate::error::{Error, Result};
@@ -628,6 +629,7 @@ struct ParsedSheet {
     data_validations: Vec<DataValidationRule>,
     conditional_formats: Vec<ConditionalFormatRule>,
     table_part_rel_ids: Vec<String>,
+    drawing_id: Option<String>,
 }
 
 fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
@@ -668,13 +670,17 @@ fn parse_sheet_rels(xml: &str, part: &str) -> Result<BTreeMap<String, String>> {
                 )));
             }
         }
-        if rel_type != REL_TYPE_TABLE && rel_type != pivots::TABLE_REL {
+        if !matches!(
+            rel_type,
+            REL_TYPE_TABLE | pivots::TABLE_REL | charts::DRAWING_REL
+        ) {
             return Err(Error::Unsupported(format!(
                 "{part}: worksheet relationship type {rel_type:?} is outside the supported profile"
             )));
         }
         let resolved = resolve_target("xl/worksheets", target)?;
         if (rel_type == REL_TYPE_TABLE && !is_table_part(&resolved))
+            || (rel_type == charts::DRAWING_REL && !charts::drawing_path(&resolved))
             || (rel_type == pivots::TABLE_REL && !pivots::table_path(&resolved))
         {
             return Err(Error::Unsupported(format!(
@@ -720,6 +726,7 @@ fn parse_sheet(
     let mut next_cf_id: u32 = 1;
     let mut total_cf_sqref: usize = 0;
     let mut table_part_rel_ids: Vec<String> = Vec::new();
+    let mut drawing_id = None;
     for child in element_children(root) {
         require_main_element(child, part)?;
         let name = child.tag_name().name();
@@ -788,6 +795,16 @@ fn parse_sheet(
                 )?;
                 conditional_formats.append(&mut parsed);
             }
+            "drawing" => {
+                if drawing_id.is_some() || child.attributes().len() != 1 || child.has_children() {
+                    return Err(Error::Unsupported("non-canonical worksheet drawing".into()));
+                }
+                drawing_id = Some(
+                    rel_id(child)
+                        .ok_or_else(|| Error::Invalid("missing drawing r:id".into()))?
+                        .to_owned(),
+                );
+            }
             "tableParts" => {
                 if !seen_layout.insert(name) {
                     return Err(Error::Invalid(format!("{part}: duplicate <{name}>")));
@@ -849,6 +866,7 @@ fn parse_sheet(
         data_validations,
         conditional_formats,
         table_part_rel_ids,
+        drawing_id,
     })
 }
 
@@ -921,6 +939,8 @@ fn parse_sheet_data(
         }
         let open = remove_attr(&remove_attr(start_tag, "r"), "spans");
         let mut row = Row {
+            hidden: parse_bool_attr(row_node.attribute("hidden").unwrap_or("0"))
+                .ok_or_else(|| Error::Invalid("invalid row visibility".into()))?,
             open,
             cells: BTreeMap::new(),
         };
@@ -1733,6 +1753,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     }
     let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_uncompressed: usize = 0;
+    let mut chart_bytes = 0;
     for index in 0..entry_count {
         let mut file = archive
             .by_index(index)
@@ -1764,7 +1785,18 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         let remaining = limits
             .max_uncompressed_bytes
             .saturating_sub(total_uncompressed);
-        let part_limit = remaining.min(limits.max_part_bytes);
+        let chart_part = name.starts_with("xl/charts/") || name.starts_with("xl/drawings/");
+        let mut part_limit = remaining.min(limits.max_part_bytes);
+        if chart_part {
+            part_limit = part_limit
+                .min(crate::charts::MAX_XML_BYTES)
+                .min(crate::charts::MAX_BOOK_XML.saturating_sub(chart_bytes));
+            if declared > part_limit as u64 {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
+        }
         let mut data = Vec::new();
         let read_result = {
             let mut limited = (&mut file).take((part_limit as u64).saturating_add(1));
@@ -1786,6 +1818,11 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             }
         })?;
         if data.len() > part_limit {
+            if chart_part {
+                return Err(Error::LimitExceeded(
+                    "chart XML exceeds remaining budget".into(),
+                ));
+            }
             if part_limit == limits.max_part_bytes {
                 return Err(Error::LimitExceeded(format!(
                     "part {name:?} exceeds {} uncompressed bytes",
@@ -1805,6 +1842,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
                 "uncompressed parts exceed {} bytes",
                 limits.max_uncompressed_bytes
             )));
+        }
+        if chart_part {
+            chart_bytes += data.len();
         }
         entries.insert(name, data);
     }
@@ -1855,6 +1895,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
     .collect();
     let mut sheet_table_rels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut reports = Vec::new();
+    let mut drawings = BTreeMap::new();
     let mut seen_table_parts: BTreeSet<String> = BTreeSet::new();
     for sheet in &raw_sheets {
         expected.insert(sheet.part.clone());
@@ -1862,8 +1903,14 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             if entries.contains_key(&rels_path) {
                 let rels_xml = read_part_utf8(&entries, &rels_path)?;
                 let mut table_rels = parse_sheet_rels(rels_xml, &rels_path)?;
-                table_rels.retain(|_, path| {
-                    if pivots::table_path(path) {
+                table_rels.retain(|id, path| {
+                    if charts::drawing_path(path) {
+                        drawings
+                            .entry(sheet.name.clone())
+                            .or_insert_with(Vec::new)
+                            .push((id.clone(), path.clone()));
+                        false
+                    } else if pivots::table_path(path) {
                         reports.push((sheet.name.clone(), path.clone()));
                         false
                     } else {
@@ -1890,6 +1937,7 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         reports,
         meta.date_1904,
     )?;
+    let chart_defs = charts::read(&entries, &mut expected, &drawings, &meta)?;
     if let Some((_, path)) = &workbook_rels.styles {
         expected.insert(path.clone());
     }
@@ -1966,6 +2014,14 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
             limits,
             &mut total_cells,
         )?;
+        if parsed.drawing_id.as_ref()
+            != drawings
+                .get(&raw.name)
+                .and_then(|v| v.first())
+                .map(|(id, _)| id)
+        {
+            return Err(Error::Invalid("unmatched worksheet drawing".into()));
+        }
         for rule in &mut parsed.conditional_formats {
             if let Some(dxf_id) = rule.dxf_id {
                 if let Some(style) = styles.dxf(dxf_id) {
@@ -2100,6 +2156,9 @@ pub(crate) fn read_workbook(bytes: &[u8], limits: &Limits) -> Result<Workbook> {
         undo: crate::undo::UndoHistory::default(),
     };
     crate::pivot::display::quarantine(&mut book)?;
+    for def in chart_defs {
+        book.add_chart(def)?;
+    }
     Ok(book)
 }
 

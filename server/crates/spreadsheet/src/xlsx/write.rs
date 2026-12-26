@@ -14,6 +14,7 @@ use super::{
     ROOT_RELS_PART, SHARED_STRINGS_PART, STYLES_PART, WORKBOOK_PART, WORKBOOK_RELS_PART,
 };
 use crate::address::CellAddr;
+use crate::charts::package as charts;
 use crate::conditional_format::{serialize_conditional_formatting, ConditionalFormatRule};
 use crate::error::{Error, Result};
 use crate::formula::{scan_sheet_references, sheet_names_equal};
@@ -214,6 +215,11 @@ fn ensure_root_attrs(
     out
 }
 
+struct SheetLinks<'a> {
+    tables: &'a [&'a str],
+    drawing: bool,
+}
+
 fn write_sheet(
     sheet: &Sheet,
     shared_index: &BTreeMap<String, usize>,
@@ -221,18 +227,22 @@ fn write_sheet(
     array_refs: &BTreeMap<CellAddr, String>,
     validations: &[DataValidationRule],
     cf_rules: &[ConditionalFormatRule],
-    table_rel_ids: &[&str],
+    links: SheetLinks<'_>,
 ) -> Result<String> {
+    let table_rel_ids = links.tables;
     let mut out = String::with_capacity(1024);
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    let root_attrs = ensure_root_attrs(&sheet.layout.root_attrs, !table_rel_ids.is_empty());
+    let root_attrs = ensure_root_attrs(
+        &sheet.layout.root_attrs,
+        links.drawing || !table_rel_ids.is_empty(),
+    );
     out.push_str("<worksheet");
     out.push_str(&attr_list(&root_attrs));
     out.push('>');
 
     // Schema order: sheetPr, dimension, sheetViews, sheetFormatPr, cols,
     // sheetData, mergeCells, conditionalFormatting, dataValidations,
-    // printOptions, pageMargins, pageSetup, headerFooter, tableParts.
+    // printOptions, pageMargins, pageSetup, headerFooter, drawing, tableParts.
     for (name, xml) in &sheet.layout.before_data {
         if name == "sheetPr" {
             out.push_str(xml);
@@ -286,6 +296,9 @@ fn write_sheet(
         if name != "mergeCells" {
             out.push_str(xml);
         }
+    }
+    if links.drawing {
+        out.push_str(r#"<drawing r:id="rDrawing"/>"#);
     }
     if !table_rel_ids.is_empty() {
         out.push_str(&format!("<tableParts count=\"{}\">", table_rel_ids.len()));
@@ -522,6 +535,7 @@ fn write_content_types(workbook: &Workbook) -> String {
         ));
     }
     out.push_str(&pivots::content_types(workbook));
+    out.push_str(&charts::content_types(workbook));
     if workbook.extras.iter().any(|part| part.name == CORE_PART) {
         out.push_str(&format!(
             "<Override PartName=\"/{CORE_PART}\" ContentType=\"{CONTENT_TYPE_CORE}\"/>"
@@ -844,6 +858,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
             .get(sheet_index)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let drawing = charts::sheet_link(workbook, sheet_index)?;
         sheet_xml.push((
             sheet.part.clone(),
             write_sheet(
@@ -853,10 +868,13 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
                 &array_refs,
                 validations,
                 cf_rules,
-                &table_rel_ids,
+                SheetLinks {
+                    tables: &table_rel_ids,
+                    drawing: !drawing.is_empty(),
+                },
             )?,
         ));
-        let reports = pivots::sheet_links(workbook, sheet_index)?;
+        let reports = pivots::sheet_links(workbook, sheet_index)? + &drawing;
         if !sheet_tables.is_empty() || !reports.is_empty() {
             if let Some(rels_path) = sheet_rels_part(&sheet.part) {
                 sheet_rels_xml.push((rels_path, write_sheet_rels(&sheet_tables, &reports)));
@@ -866,6 +884,7 @@ pub(crate) fn write_workbook(workbook: &Workbook) -> Result<Vec<u8>> {
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     pivots::write(workbook, &mut entries)?;
+    charts::write(workbook, &mut entries)?;
     entries.push((CONTENT_TYPES_PART.to_owned(), content_types.into_bytes()));
     entries.push((ROOT_RELS_PART.to_owned(), root_rels.into_bytes()));
     for extra in &workbook.extras {
@@ -1130,7 +1149,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\"/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(2.0)));
         write_row(&mut out, 1, &row, &shared, true, &no_arrays)
@@ -1140,7 +1159,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row r=\"1\" ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Number(3.0)));
         write_row(&mut out, 1, &row, &shared, true, &no_arrays).expect("open row with cells");
@@ -1149,7 +1168,7 @@ mod tests {
         let mut out = String::new();
         let row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty self-closing row");
         assert_eq!(out, "<row r=\"5\"/>");
@@ -1157,7 +1176,7 @@ mod tests {
         let mut out = String::new();
         let row = Row {
             open: "<row ht=\"20\">".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         write_row(&mut out, 5, &row, &shared, true, &no_arrays).expect("empty open row");
         assert_eq!(out, "<row ht=\"20\" r=\"5\"/>");
@@ -1165,7 +1184,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(1, cell(CellValue::Empty));
         let error =
@@ -1178,7 +1197,7 @@ mod tests {
         let mut out = String::new();
         let mut row = Row {
             open: "<row/>".to_owned(),
-            cells: BTreeMap::new(),
+            ..Row::default()
         };
         row.cells.insert(0, cell(CellValue::Empty));
         let error =

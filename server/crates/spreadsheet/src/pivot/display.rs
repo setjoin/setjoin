@@ -119,7 +119,7 @@ pub(crate) fn stage(book: &Workbook) -> Result<Workbook> {
 }
 
 /// Lexicographic siblings, children before the subtotal for their prefix.
-pub(super) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
+pub(crate) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
     let mut keys: Vec<_> = grid
         .keys()
         .map(|(r, c)| if rows { r.as_slice() } else { c.as_slice() })
@@ -135,17 +135,24 @@ pub(super) fn axes(grid: &PivotGrid, rows: bool) -> Vec<&[Item]> {
     keys
 }
 
-fn caption(key: &[Item], level: usize) -> String {
+fn caption(key: &[Item], level: usize) -> CellValue {
     if let Some(v) = key.get(level) {
-        v.caption()
-    } else if key.len() == level {
-        if level == 0 {
-            "Grand Total".into()
-        } else {
-            "Subtotal".into()
+        // Date axes need real serials when a consumer rebuilds chart caches.
+        match v.value() {
+            value @ (CellValue::Number(_) | CellValue::Date(_)) => value.clone(),
+            _ => CellValue::Text(v.caption()),
         }
+    } else if key.len() == level {
+        CellValue::Text(
+            if level == 0 {
+                "Grand Total"
+            } else {
+                "Subtotal"
+            }
+            .into(),
+        )
     } else {
-        String::new()
+        CellValue::Empty
     }
 }
 
@@ -175,17 +182,19 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
         }
     }
     let mut bytes = 0;
-    let mut title = |r, c, text: String| -> Result<()> {
-        if !text.is_empty() {
-            crate::value::validate_text(&text)?;
+    let mut title = |r, c, value: CellValue| -> Result<()> {
+        if let CellValue::Text(text) = &value {
+            crate::value::validate_text(text)?;
             bytes += text.len();
             bound(bytes, MAX_XML_BYTES, "display text")?;
-            s.display.insert(addr(r, c)?, CellValue::Text(text));
+        }
+        if !value.is_empty() {
+            s.display.insert(addr(r, c)?, value);
         }
         Ok(())
     };
     for (i, name) in d.rows.iter().enumerate() {
-        title(top - 1, i, name.clone())?;
+        title(top - 1, i, CellValue::Text(name.clone()))?;
     }
     for (i, key) in rows.iter().enumerate() {
         for level in 0..left {
@@ -198,7 +207,11 @@ pub(super) fn render(book: &Workbook, index: usize, s: &mut PivotSnapshot) -> Re
             for level in 0..d.columns.len() {
                 title(level, col, caption(key, level))?;
             }
-            title(top - 1, col, format!("{} of {name}", f.as_xml()))?;
+            title(
+                top - 1,
+                col,
+                CellValue::Text(format!("{} of {name}", f.as_xml())),
+            )?;
         }
     }
     let row_pos: BTreeMap<_, _> = rows
