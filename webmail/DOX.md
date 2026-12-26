@@ -1068,6 +1068,24 @@ Rollout remains off. Live inventory, signature and approval checks, UI wiring,
 isolated Office comparison and verified restoration remain pending. Production
 Office stays untouched.
 
+### Scripts, cloud connectors and Python in Excel (#1052)
+
+[`assessScriptsConnectors`](src/lib/extensions/scriptsConnectorsAssessment.ts)
+is a pure assessment of synthetic metadata. Only a workbook-only Office Script
+rewrite without secrets or egress is a local candidate. Cloud paths require
+a matching script service, connector provider or Python compute service,
+isolated processing of selected inputs and separate transfer approval. Other
+paths are unsupported. For authorized samples the model compares redacted
+trigger, input, output, return type, retry, offline, replay and revocation
+labels for the same operation. Missing evidence,
+uncertain reproducibility or an unavailable required service keeps review
+pending. Differences, denials and revocations block it.
+
+[Synthetic tests](src/lib/extensions/scriptsConnectorsAssessment.test.ts) cover
+these rules and English, Chinese and German summaries. Keep the original tool.
+Nothing runs, uploads a workbook or requests system access. Live UI, approval
+and service wiring and authorized comparisons with originals remain pending.
+
 ### Office.js add-in inspection and revocation (#1124)
 
 [`officeJsHost.ts`](src/lib/extensions/officeJsHost.ts) inspects a structured
