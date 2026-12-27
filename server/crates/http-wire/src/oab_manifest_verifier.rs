@@ -2,12 +2,17 @@
 //! Authenticate the document and its publication scope independently. A hash in
 //! an untrusted XML document cannot authenticate the publisher.
 //!
-//! Check the chosen Full with `File::verify_download` and each Diff with
-//! `Manifest::verify_patch` before LZX decoding. Bound decoder output by the
-//! declared size and commit a revision only after checking its size and CRCs.
+//! Check the chosen Full with `File::verify_download`. For Diffs use
+//! `VerifiedManifest::verify_incremental` and commit only the complete result.
+//! On FallbackToFullOab discard all deltas and fetch a fresh authenticated
+//! Full for the same scope. Never treat authorization failure as fallback.
 #![forbid(unsafe_code)]
 
-use crate::oab_binpatch::{self, Digest, File, Manifest, Scope, MAX_DIFFS, VERSION};
+use crate::mapi_nspi::DirectoryPrincipal;
+use crate::oab_binpatch::{
+    self, Digest, DigestProvider, File, Manifest, Revision, Scope, MAX_DIFFS, MAX_FILE_BYTES,
+    VERSION,
+};
 
 /// Also enforce this limit while reading the HTTP body.
 pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
@@ -18,6 +23,7 @@ pub enum Error {
     ForbiddenMarkup,
     InvalidNumber,
     InvalidManifest(oab_binpatch::Error),
+    FallbackToFullOab,
 }
 
 impl From<oab_binpatch::Error> for Error {
@@ -65,14 +71,42 @@ pub struct VerifiedManifest {
 pub enum Plan<'a> {
     Current,
     Full(File<'a>),
-    /// In application order, starting immediately after the cached sequence.
+    /// Download candidates only. No revision is approved for publication yet.
     Incremental(Vec<File<'a>>),
+}
+
+/// A previously verified, uncompressed revision and its original cache key.
+#[derive(Clone, Copy)]
+pub struct CachedBook<'a> {
+    pub scope: Scope,
+    pub oal_id: &'a str,
+    pub revision: Revision,
+    pub bytes: &'a [u8],
+}
+
+/// Pin both sequence numbers and decoded SHA-256 values independently from
+/// trusted publication metadata. The Diff SHA in XML covers the wire bytes.
+#[derive(Clone, Copy)]
+pub struct BinPatch<'a> {
+    pub base_seq: u32,
+    pub target_seq: u32,
+    pub parent_sha256: [u8; 32],
+    pub patched_sha256: [u8; 32],
+    pub url: &'a str,
+    pub bytes: &'a [u8],
+}
+
+fn authorize(principal: DirectoryPrincipal, publication: Scope) -> Result<(), Error> {
+    if principal.scope() != Some(publication) {
+        return Err(oab_binpatch::Error::WrongScope.into());
+    }
+    Ok(())
 }
 
 impl VerifiedManifest {
     /// Borrow the decoded OAL for cache identity checks and patch verification.
     /// The temporary file table has at most MAX_DIFFS entries.
-    pub fn with_manifest<T>(&self, use_book: impl FnOnce(&Manifest<'_>) -> T) -> T {
+    fn with_manifest<T>(&self, use_book: impl FnOnce(&Manifest<'_>) -> T) -> T {
         let diffs: Vec<_> = self.diffs.iter().map(Download::file).collect();
         use_book(&Manifest {
             scope: self.scope,
@@ -84,23 +118,39 @@ impl VerifiedManifest {
         })
     }
 
-    /// Supply only a verified cached sequence for this exact scope and OAL.
-    /// A cache miss or expired history requires Full. Prefer Full on a byte
-    /// tie, and reject rollback even when no patches were published.
-    pub fn plan(&self, cached_seq: Option<u32>) -> Result<Plan<'_>, oab_binpatch::Error> {
-        use oab_binpatch::Error::{InvalidSequence, LimitExceeded};
+    /// Reauthorize before revealing even a basename or cache hit. Prefer Full
+    /// on a byte tie, and reject rollback even without published patches.
+    pub fn plan(
+        &self,
+        principal: DirectoryPrincipal,
+        cached: Option<CachedBook<'_>>,
+    ) -> Result<Plan<'_>, Error> {
+        use Error::FallbackToFullOab;
 
+        authorize(principal, self.scope)?;
         let full = self.full.file();
-        let Some(seq) = cached_seq else {
+        let Some(cache) = cached else {
             return Ok(Plan::Full(full));
         };
+        if cache.scope != self.scope || cache.oal_id != self.id {
+            return Err(oab_binpatch::Error::WrongScope.into());
+        }
+        let seq = cache.revision.seq;
         if seq == 0 || seq > full.seq {
-            return Err(InvalidSequence);
+            return Err(oab_binpatch::Error::InvalidSequence.into());
+        }
+        if cache.revision.size > MAX_FILE_BYTES
+            || u32::try_from(cache.bytes.len()) != Ok(cache.revision.size)
+        {
+            return Err(FallbackToFullOab);
         }
         if seq == full.seq {
+            if cache.revision.size != full.uncompressed_size {
+                return Err(FallbackToFullOab);
+            }
             return Ok(Plan::Current);
         }
-        let next = seq.checked_add(1).ok_or(InvalidSequence)?;
+        let next = seq.checked_add(1).ok_or(FallbackToFullOab)?;
         // Validation proves every suffix is contiguous through Full.seq.
         let mut chain = self
             .diffs
@@ -108,18 +158,88 @@ impl VerifiedManifest {
             .skip_while(|diff| diff.seq < next)
             .peekable();
         if chain.peek().is_none_or(|diff| diff.seq != next) {
-            return Ok(Plan::Full(full));
+            return Err(FallbackToFullOab);
         }
         let mut bytes = 0_u32;
+        let mut decoded_budget = MAX_FILE_BYTES;
         let mut patches = Vec::new();
         for diff in chain {
-            bytes = bytes.checked_add(diff.size).ok_or(LimitExceeded)?;
+            bytes = bytes.checked_add(diff.size).ok_or(FallbackToFullOab)?;
             if bytes >= full.size {
                 return Ok(Plan::Full(full));
             }
+            decoded_budget = decoded_budget
+                .checked_sub(diff.uncompressed_size)
+                .ok_or(FallbackToFullOab)?;
             patches.push(diff.file());
         }
         Ok(Plan::Incremental(patches))
+    }
+
+    /// Decode into the bounded output slice, checking block CRCs and returning
+    /// the actual bytes written and computed whole-book CRC. None means failure.
+    /// Keep intermediate books private until the entire suffix has verified.
+    pub fn verify_incremental(
+        &self,
+        principal: DirectoryPrincipal,
+        cache: CachedBook<'_>,
+        patches: &[BinPatch<'_>],
+        hashes: &impl DigestProvider,
+        mut decode: impl FnMut(&[u8], &[u8], &mut [u8]) -> Option<(usize, u32)>,
+    ) -> Result<(Revision, Vec<u8>), Error> {
+        use Error::FallbackToFullOab;
+
+        let plan = self
+            .plan(principal, Some(cache))
+            .map_err(|error| match error {
+                Error::InvalidManifest(oab_binpatch::Error::InvalidSequence) => FallbackToFullOab,
+                other => other,
+            })?;
+        let Plan::Incremental(files) = plan else {
+            return Err(FallbackToFullOab);
+        };
+        if patches.len() != files.len() {
+            return Err(FallbackToFullOab);
+        }
+        self.with_manifest(|manifest| {
+            let mut revision = cache.revision;
+            let mut staged: Option<Vec<u8>> = None;
+            let prefix = format!("/OAB/{}/{}/", self.scope.tenant_id, self.scope.abp_id);
+            let mut digest = hashes.sha256(cache.bytes).ok_or(FallbackToFullOab)?;
+            for (file, patch) in files.iter().zip(patches) {
+                if !patch.url.starts_with(&prefix) {
+                    return Err(oab_binpatch::Error::WrongScope.into());
+                }
+                if patch.base_seq != revision.seq
+                    || patch.base_seq.checked_add(1) != Some(patch.target_seq)
+                    || patch.target_seq != file.seq
+                    || patch.parent_sha256 != digest
+                    || u32::try_from(patch.bytes.len()) != Ok(file.size)
+                {
+                    return Err(FallbackToFullOab);
+                }
+                let target = manifest
+                    .verify_patch(self.scope, revision, patch.url, patch.bytes, hashes)
+                    .map_err(|_| FallbackToFullOab)?;
+                let size = usize::try_from(target.size).map_err(|_| FallbackToFullOab)?;
+                let mut output = Vec::new();
+                output
+                    .try_reserve_exact(size)
+                    .map_err(|_| FallbackToFullOab)?;
+                output.resize(size, 0);
+                let parent = staged.as_deref().unwrap_or(cache.bytes);
+                if decode(parent, patch.bytes, &mut output) != Some((size, target.crc)) {
+                    return Err(FallbackToFullOab);
+                }
+                digest = hashes.sha256(&output).ok_or(FallbackToFullOab)?;
+                if digest != patch.patched_sha256 {
+                    return Err(FallbackToFullOab);
+                }
+                revision = target;
+                staged = Some(output);
+            }
+            Ok((revision, staged.ok_or(FallbackToFullOab)?))
+        })
     }
 }
 
@@ -128,11 +248,9 @@ impl VerifiedManifest {
 pub fn verify_manifest(
     xml: &[u8],
     publication: Scope,
-    authorized: Scope,
+    principal: DirectoryPrincipal,
 ) -> Result<VerifiedManifest, Error> {
-    if authorized != publication || authorized.tenant_id <= 0 || authorized.abp_id <= 0 {
-        return Err(oab_binpatch::Error::WrongScope.into());
-    }
+    authorize(principal, publication)?;
     if xml.len() > MAX_MANIFEST_BYTES {
         return Err(oab_binpatch::Error::LimitExceeded.into());
     }
@@ -176,7 +294,12 @@ pub fn verify_manifest(
         full,
         diffs,
     };
-    book.with_manifest(|manifest| manifest.validate(authorized))?;
+    book.with_manifest(|manifest| match manifest.validate(publication) {
+        Err(oab_binpatch::Error::InvalidSequence) if manifest.full.seq != 0 => {
+            Err(Error::FallbackToFullOab)
+        }
+        result => result.map_err(Error::from),
+    })?;
     Ok(book)
 }
 
@@ -355,12 +478,13 @@ fn unescape(mut text: &str) -> Result<String, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oab_binpatch::{DigestProvider, Error as PatchError, Revision};
+    use oab_binpatch::Error as PatchError;
 
     const SCOPE: Scope = Scope {
         tenant_id: 12,
         abp_id: 7,
     };
+    const ACTIVE: DirectoryPrincipal = DirectoryPrincipal::Active(SCOPE);
     const SHA: &str = "a54cbcfe9efb7832aa9bf78378951e1d6feae890ba1f14cf7502bcfd691b1545";
 
     fn xml(full_seq: u32, full_size: u32, diffs: &[u32]) -> String {
@@ -380,36 +504,61 @@ mod tests {
     }
 
     fn verify(doc: &str) -> Result<VerifiedManifest, Error> {
-        verify_manifest(doc.as_bytes(), SCOPE, SCOPE)
+        verify_manifest(doc.as_bytes(), SCOPE, ACTIVE)
+    }
+
+    fn cache(seq: u32) -> CachedBook<'static> {
+        CachedBook {
+            scope: SCOPE,
+            oal_id: "abc",
+            revision: Revision {
+                seq,
+                size: 16,
+                crc: 11,
+            },
+            bytes: &[0; 16],
+        }
     }
 
     #[test]
     fn chooses_only_the_needed_suffix_and_prefers_full_on_ties() {
         for size in [95, 96, 97] {
             let book = verify(&xml(5, size, &[4, 5])).unwrap();
-            let full = book.plan(None).unwrap();
+            let full = book.plan(ACTIVE, None).unwrap();
             assert!(
                 matches!(full, Plan::Full(file) if file.seq == 5 && file.filename == "full.lzx")
             );
-            assert_eq!(book.plan(Some(1)).unwrap(), full);
-            assert_eq!(book.plan(Some(2)).unwrap(), full);
-            let both = book.plan(Some(3)).unwrap();
+            for seq in [1, 2] {
+                assert_eq!(
+                    book.plan(ACTIVE, Some(cache(seq))),
+                    Err(Error::FallbackToFullOab)
+                );
+            }
+            let both = book.plan(ACTIVE, Some(cache(3))).unwrap();
             if size <= 96 {
                 assert_eq!(both, full);
             } else {
                 assert!(matches!(both, Plan::Incremental(files)
                     if files.iter().map(|f| f.seq).eq([4, 5])));
             }
-            assert!(matches!(book.plan(Some(4)), Ok(Plan::Incremental(files))
-                if files.iter().map(|f| f.filename).eq(["5.binpatch"])));
-            assert_eq!(book.plan(Some(5)), Ok(Plan::Current));
+            assert!(
+                matches!(book.plan(ACTIVE, Some(cache(4))), Ok(Plan::Incremental(files))
+                if files.iter().map(|f| f.filename).eq(["5.binpatch"]))
+            );
+            assert_eq!(book.plan(ACTIVE, Some(cache(5))), Ok(Plan::Current));
             for invalid in [0, 6, u32::MAX] {
-                assert_eq!(book.plan(Some(invalid)), Err(PatchError::InvalidSequence));
+                assert_eq!(
+                    book.plan(ACTIVE, Some(cache(invalid))),
+                    Err(PatchError::InvalidSequence.into())
+                );
             }
         }
         let book = verify(&xml(u32::MAX, 48, &[])).unwrap();
-        assert_eq!(book.plan(Some(u32::MAX)), Ok(Plan::Current));
-        assert!(matches!(book.plan(Some(u32::MAX - 1)), Ok(Plan::Full(_))));
+        assert_eq!(book.plan(ACTIVE, Some(cache(u32::MAX))), Ok(Plan::Current));
+        assert_eq!(
+            book.plan(ACTIVE, Some(cache(u32::MAX - 1))),
+            Err(Error::FallbackToFullOab)
+        );
     }
 
     #[test]
@@ -417,15 +566,12 @@ mod tests {
         for diffs in [&[1, 2, 3, 4][..], &[2, 4], &[4, 3], &[3], &[5]] {
             assert_eq!(
                 verify(&xml(4, 40, diffs)).unwrap_err(),
-                PatchError::InvalidSequence.into()
+                Error::FallbackToFullOab
             );
         }
         // Keep the basenames distinct so the sequence check is reached.
         let duplicate = xml(4, 40, &[3, 4]).replace("seq='3'", "seq='4'");
-        assert_eq!(
-            verify(&duplicate).unwrap_err(),
-            PatchError::InvalidSequence.into()
-        );
+        assert_eq!(verify(&duplicate).unwrap_err(), Error::FallbackToFullOab);
         assert!(verify(&xml(0, 48, &[])).is_err());
         let doc = xml(3, 48, &[3]);
         assert_eq!(
@@ -449,17 +595,84 @@ mod tests {
             (Scope { abp_id: 0, ..SCOPE }, Scope { abp_id: 0, ..SCOPE }),
         ] {
             assert_eq!(
-                verify_manifest(doc.as_bytes(), publication, authorized).unwrap_err(),
+                verify_manifest(
+                    doc.as_bytes(),
+                    publication,
+                    DirectoryPrincipal::Active(authorized)
+                )
+                .unwrap_err(),
                 PatchError::WrongScope.into()
             );
         }
     }
 
     #[test]
+    fn verify_and_plan_deny_inactive_principals_and_foreign_cache_keys() {
+        let book = verify(&xml(3, 100, &[3])).unwrap();
+        let denied = Error::from(PatchError::WrongScope);
+        for principal in [
+            DirectoryPrincipal::Revoked,
+            DirectoryPrincipal::Disabled,
+            DirectoryPrincipal::Active(Scope { abp_id: 8, ..SCOPE }),
+            DirectoryPrincipal::Active(Scope {
+                tenant_id: 13,
+                ..SCOPE
+            }),
+        ] {
+            assert_eq!(
+                verify_manifest(b"invalid", SCOPE, principal).unwrap_err(),
+                denied
+            );
+            for cached in [None, Some(cache(2)), Some(cache(3))] {
+                assert_eq!(book.plan(principal, cached), Err(denied));
+            }
+        }
+        for cached in [
+            CachedBook {
+                scope: Scope { abp_id: 8, ..SCOPE },
+                ..cache(3)
+            },
+            CachedBook {
+                scope: Scope {
+                    tenant_id: 13,
+                    ..SCOPE
+                },
+                ..cache(2)
+            },
+            CachedBook {
+                oal_id: "other",
+                ..cache(2)
+            },
+        ] {
+            assert_eq!(book.plan(ACTIVE, Some(cached)), Err(denied));
+        }
+    }
+
+    #[test]
+    fn individual_and_aggregate_patch_limits_apply_before_decode() {
+        let oversized =
+            xml(3, 100, &[3]).replace("size='48'", &format!("size='{}'", MAX_FILE_BYTES + 1));
+        assert_eq!(
+            verify(&oversized).unwrap_err(),
+            PatchError::LimitExceeded.into()
+        );
+        // Two individually valid 70 MiB revisions exceed the decoded budget.
+        let doc = xml(4, 2_000_000, &[3, 4])
+            .replace("size='48'", "size='800000'")
+            .replace("uncompressedsize='16'", "uncompressedsize='73400320'")
+            .replace("uncompressedsize=\"16\"", "uncompressedsize=\"73400320\"");
+        let book = verify(&doc).unwrap();
+        assert_eq!(
+            book.plan(ACTIVE, Some(cache(2))),
+            Err(Error::FallbackToFullOab)
+        );
+    }
+
+    #[test]
     fn rejects_external_entities_ambiguous_xml_and_all_truncated_prefixes() {
         let doc = xml(3, 48, &[3]);
         for end in 0..doc.len() {
-            assert!(verify_manifest(&doc.as_bytes()[..end], SCOPE, SCOPE).is_err());
+            assert!(verify_manifest(&doc.as_bytes()[..end], SCOPE, ACTIVE).is_err());
         }
         for (from, to) in [
             (
@@ -485,7 +698,7 @@ mod tests {
             assert!(verify(&doc.replace(from, to)).is_err(), "{to}");
         }
         assert!(verify(&doc.repeat(2)).is_err());
-        assert!(verify_manifest(&[0xff], SCOPE, SCOPE).is_err());
+        assert!(verify_manifest(&[0xff], SCOPE, ACTIVE).is_err());
     }
 
     #[test]
