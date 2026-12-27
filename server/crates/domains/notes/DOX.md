@@ -342,6 +342,22 @@ reports every unmapped live occurrence verbatim. A share requires explicit
 reissue with the same or narrower audience and a fresh path. Preserve old
 revocation times and revoke replaced links when applying a reissue. Check
 live permissions and issue credentials separately. Stage A performs no writes.
+## Quick Notes convergence (E14, #1115)
+
+Stage A uses [`DualSync`](src/note_dual_sync.rs) to simulate two devices
+starting from one trusted private note. Supply the verified tenant, user and
+note on every call. Revisions range from 1 through 2^53 − 1. A plain text
+update must fit 64 KiB and 20,000 Unicode scalar values.
+
+`write` requires the current revision and returns a complete replacement
+for the peer. Keep rejected drafts. Replay deliveries in any order within
+the same pair. A delete covers edits its author saw. A concurrent edit
+remains available in `DeleteVsUpdate` alongside the tombstone. Conflicts
+block writes and tombstones cannot be restored. `verify_convergence`
+requires both latest deliveries and can return an unresolved conflict.
+
+Inline unit tests cover synthetic deliveries only. Live sync, durable
+storage and conflict resolution remain outside Stage A. `feature.notes` stays OFF.
 
 ## Out of scope (W2+)
 
