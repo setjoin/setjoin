@@ -11,6 +11,7 @@ pub mod alerts;
 pub mod apps;
 pub mod auth_methods;
 pub mod branding;
+pub mod channel_import_silence;
 pub mod config;
 pub mod deploy;
 pub mod discovery;
