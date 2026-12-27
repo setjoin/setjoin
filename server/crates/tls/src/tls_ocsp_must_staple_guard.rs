@@ -563,6 +563,7 @@ mod tests {
                 Err(Denial::InvalidWindow)
             );
         }
+        let mut g = guard(REQUIRED);
         let limit = Policy {
             max_window_secs: MAX_WINDOW_SECS,
             ..STRICT
