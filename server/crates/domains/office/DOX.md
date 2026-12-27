@@ -796,6 +796,22 @@ The receipt binds the big-endian version ID and both SHA-256 digests.
 The [B08 writer](../../office-docx/DOX.md#contract-pdf-export-slice-b08--1072-refs-only)
 currently relies on viewer fonts, so its output alone cannot pass. This
 in-memory gate does no rendering, font extraction, authorization or publishing.
+## DOCX styles and sections (B14 Stage A, #1073)
+
+[`docx_style_structure`](src/docx_style_structure.rs) checks borrowed
+[B14 template data](../../office-docx/DOX.md#b14-templates-and-long-documents-1073)
+in memory. Pass `validate_styles` the declarations before deduplication and all
+referenced style kinds and IDs. It checks up to 4,096 styles and 32 styles per
+`basedOn` chain, including both endpoints. Only `basedOn` contributes properties.
+`StyleTable::resolve` overlays declarations from root to child, then direct
+formatting, preserving explicit off values. The editor handles toggle rendering.
+
+For `validate_sections`, pair each section with the DOCX reader's resolved
+bindings and its displayed page span from the same revision. Include the
+implicit final section in the 4,096 limit. Paragraph ranges must partition the
+body. Omitted default, first and even slots inherit independently. Each span
+has at least one page and continues from the preceding span or explicitly
+restarts at a positive number. Package admission and pagination stay upstream.
 
 ## Pinned XLSX handoff (#1067)
 
