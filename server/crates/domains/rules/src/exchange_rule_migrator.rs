@@ -40,6 +40,9 @@ pub struct ExchangeRule {
     pub priority: i32,
     /// For transport rules, derive this from State independently of Mode.
     pub enabled: bool,
+    /// Carry Outlook Rules.Item(...).IsLocalRule through normalized inventories.
+    #[serde(default, alias = "IsLocalRule")]
+    pub client_only: bool,
     /// Required for transport. Audit modes must never become enforcing rules.
     pub mode: Option<String>,
     pub stop_processing_rules: bool,
@@ -131,6 +134,13 @@ fn translate(source_index: usize, rule: &ExchangeRule, blocked_stop: bool) -> Ru
             Source::Rule,
             "Mode",
             "specify Enforce for transport rules and omit Mode for inbox rules",
+        );
+    }
+    if rule.client_only {
+        report(
+            Source::Rule,
+            "ClientOnly",
+            "requires Outlook on the client, review the entire rule before server migration",
         );
     }
     if !personal && rule.stop_processing_rules {
@@ -416,6 +426,7 @@ mod tests {
             name: "Example".into(),
             priority,
             enabled: true,
+            client_only: false,
             mode: (kind == TransportRule).then(|| "Enforce".into()),
             stop_processing_rules: true,
             predicates: vec![],
@@ -427,6 +438,23 @@ mod tests {
         Clause {
             name: name.into(),
             value,
+        }
+    }
+
+    #[test]
+    fn client_only_stop_withholds_even_server_compatible_actions_and_followups() {
+        for marker in ["ClientOnly", "IsLocalRule"] {
+            let local = serde_json::from_value(json!({
+                "Kind":"InboxRule", "Name":"local", "Priority":1, "Enabled":true,
+                (marker):true, "StopProcessingRules":true, "Predicates":[],
+                "Actions":[{"Name":"MarkAsRead","Value":true}]
+            }))
+            .unwrap();
+            let plan = translate_rules(&[rule(InboxRule, 2), local]);
+            assert_eq!(plan[0].source_index, 1);
+            assert_eq!(plan[0].remediation[0].name, "ClientOnly");
+            assert_eq!(plan[1].remediation[0].name, "EarlierStopProcessingRules");
+            assert!(plan.iter().all(|r| r.translated.is_none()));
         }
     }
 

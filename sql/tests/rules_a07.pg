@@ -1,0 +1,60 @@
+-- A07. No client, SMTP worker or committed queue entries.
+BEGIN;
+SELECT plan(7);
+SET LOCAL app.skip_rules = 'false';
+SET LOCAL app.skip_vacation = 'false';
+SELECT mk_account('a07-owner') AS mb, mk_account('a07-sender') AS sender_mb \gset
+SELECT email AS recipient FROM mailboxes WHERE id = :mb \gset
+SELECT email AS sender FROM mailboxes WHERE id = :sender_mb \gset
+SELECT set_vacation(:mb, TRUE, 'Away', 'A07 reply', NULL, NULL, NULL, NULL, NULL, 'none');
+
+-- Insert the fallback first so ID order alone would give the wrong result.
+INSERT INTO rules(mailbox_id, name, priority, enabled, run_on, stop_processing, conditions, actions)
+VALUES
+(:mb, 'fallback', 40, TRUE, 'server', TRUE,
+ '[{"field":"subject","op":"contains","value":"order"}]', '[{"type":"flag"}]'),
+(:mb, 'disabled', 10, FALSE, 'server', TRUE, '[]', '[{"type":"mark_read"}]'),
+(:mb, 'desktop', 20, TRUE, 'client', TRUE, '[]', '[{"type":"mark_read"}]'),
+(:mb, 'process', 30, TRUE, 'both', TRUE,
+ '[{"field":"subject","op":"contains","value":"order"},
+   {"operator":"NOT","conditions":[{"field":"subject","op":"contains","value":"hold"}]}]',
+ '[{"type":"categorize","params":{"category":"Orders"}},
+   {"type":"forward_to","params":{"address":"archive@a07.test"}}]');
+
+CREATE FUNCTION pg_temp.a07_receive(recipient text, sender text, sample text)
+RETURNS bigint LANGUAGE sql AS $$
+    SELECT deliver('a07-raw', '<' || sample || '@a07.test>', sender, 'Sender', recipient,
+        '[]', '[]', '[]', sample, NULL, NULL, 'synthetic', NULL, 100, FALSE, now(),
+        'pass', 'pass', 'pass', 0.0, NULL)
+$$;
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order') AS hit \gset
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:sender_mb AND body_text='A07 reply'),
+          1::bigint, 'a stopping rule still allows the first internal vacation reply');
+SELECT apply_rules(:hit, now(), :mb, 'server');
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'order-hold') AS held \gset
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'other') AS missed \gset
+
+SELECT ok((SELECT categories = ARRAY['Orders'] AND NOT is_flagged AND NOT is_read
+             FROM messages WHERE mailbox_id=:mb AND id=:hit),
+          'the higher priority match stops the fallback even on replay');
+SELECT ok((SELECT cardinality(categories)=0 AND is_flagged AND NOT is_read
+             FROM messages WHERE mailbox_id=:mb AND id=:held),
+          'the exception bypasses both the first action and its stop');
+SELECT ok((SELECT cardinality(categories)=0 AND NOT is_flagged AND NOT is_read
+             FROM messages WHERE mailbox_id=:mb AND id=:missed),
+          'disabled and client-only catchalls leave an unmatched message untouched');
+SELECT pg_temp.a07_receive(:'recipient', :'sender', 'other');
+SELECT is((SELECT count(*) FROM messages WHERE mailbox_id=:sender_mb AND body_text='A07 reply'),
+          1::bigint, 'repeated same-sender deliveries within the window produce only one reply');
+SELECT results_eq(
+    $$SELECT message_id, rcpt_addrs FROM outbound_queue WHERE rcpt_addrs @> ARRAY['archive@a07.test']$$,
+    $$VALUES ('<order@a07.test>'::text, ARRAY['archive@a07.test'])$$,
+    'only the hit queues a forward and replay cannot queue a second copy');
+SELECT results_eq(
+    format($q$SELECT details, actor_user_id IS NULL, message_id IS NULL FROM mailbox_audit_log
+               WHERE mailbox_id=%s AND action='rule.match' ORDER BY details$q$, :mb),
+    format($q$SELECT jsonb_build_object('rule_id', id), TRUE, TRUE FROM rules
+               WHERE mailbox_id=%s AND name IN ('process','fallback') ORDER BY 1$q$, :mb),
+    'one metadata-only audit event per acting rule, including after replay');
+SELECT * FROM finish();
+ROLLBACK;

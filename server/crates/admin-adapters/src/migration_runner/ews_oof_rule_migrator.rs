@@ -62,6 +62,8 @@ pub struct EwsInboxRule<'a> {
     pub name: &'a str,
     pub priority: i32,
     pub enabled: bool,
+    /// From the paired Outlook inventory. EWS IsNotSupported alone is ambiguous.
+    pub client_only: bool,
     /// EWS can omit clauses on a rule it cannot fully represent.
     pub is_not_supported: bool,
     pub is_in_error: bool,
@@ -78,6 +80,7 @@ pub enum ReviewReason {
     InvalidSchedule,
     InvalidReply,
     UnsupportedRule,
+    ClientOnly,
     UnsupportedCondition,
     UnsupportedException,
     UnsupportedAction,
@@ -266,6 +269,9 @@ fn action(a: Action<'_>, remaining: &mut usize) -> Result<Clause, ReviewReason> 
 }
 
 fn translate_rule(rule: &EwsInboxRule<'_>) -> Result<RuleInput, ReviewReason> {
+    if rule.client_only {
+        return Err(ReviewReason::ClientOnly);
+    }
     if rule.is_not_supported {
         return Err(ReviewReason::UnsupportedRule);
     }
@@ -300,6 +306,7 @@ fn translate_rule(rule: &EwsInboxRule<'_>) -> Result<RuleInput, ReviewReason> {
         name: rule.name.into(),
         priority: rule.priority,
         enabled: rule.enabled,
+        client_only: rule.client_only,
         mode: None,
         stop_processing_rules: rule.stop_processing,
         predicates,
@@ -384,6 +391,7 @@ mod tests {
         name: "private rule",
         priority: 2,
         enabled: true,
+        client_only: false,
         is_not_supported: false,
         is_in_error: false,
         stop_processing: false,
@@ -510,6 +518,14 @@ mod tests {
     #[test]
     fn quarantines_the_entire_rule_even_when_disabled() -> Result<(), ReviewReason> {
         let cases = [
+            (
+                EwsInboxRule {
+                    client_only: true,
+                    is_not_supported: true,
+                    ..RULE
+                },
+                ReviewReason::ClientOnly,
+            ),
             (
                 EwsInboxRule {
                     conditions: &[Predicate::HasAttachments, Predicate::Unsupported],

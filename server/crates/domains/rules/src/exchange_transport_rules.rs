@@ -61,6 +61,7 @@ pub enum Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Disabled,
+    ClientOnly,
     Unmatched,
     Excepted,
     Applied,
@@ -257,7 +258,8 @@ fn ordered(rules: &[ExchangeRule]) -> Result<Vec<&ExchangeRule>, Error> {
     for kind in [TransportRule, InboxRule] {
         let mut tier = BTreeMap::new();
         for r in rules.iter().filter(|r| r.kind == kind) {
-            if !valid_text(&r.name, 200)
+            if (kind == TransportRule && r.client_only)
+                || !valid_text(&r.name, 200)
                 || !(0..=100).contains(&r.priority)
                 || !matches!(
                     (kind, r.mode.as_deref()),
@@ -540,10 +542,12 @@ pub fn evaluate<'a>(
         if stopped == Some(rule.kind) {
             continue;
         }
-        let mut outcome = if rule.enabled {
-            decision(rule, message, &result.headers, &mut budget)?
-        } else {
+        let mut outcome = if !rule.enabled {
             Outcome::Disabled
+        } else if rule.client_only {
+            Outcome::ClientOnly
+        } else {
+            decision(rule, message, &result.headers, &mut budget)?
         };
         if matches!(outcome, Outcome::Applied | Outcome::Stopped)
             && apply(rule, &message.delivery, policy, &mut result)?
@@ -692,6 +696,24 @@ mod tests {
         ] {
             assert!(!trace.contains(secret));
         }
+    }
+
+    #[test]
+    fn client_only_stop_is_visible_but_cannot_act_or_block_server_rules() {
+        let mut local = rule(
+            InboxRule,
+            1,
+            json!([]),
+            json!([{"Name":"MarkAsRead","Value":true}]),
+        );
+        local.client_only = true;
+        let rules = [local, rule(InboxRule, 2, json!([]), json!([]))];
+        let result = run(&rules, &message(&[])).unwrap();
+        assert!(result.effects.is_empty());
+        assert_eq!(
+            result.audit.iter().map(|t| t.outcome).collect::<Vec<_>>(),
+            [ClientOnly, Stopped]
+        );
     }
 
     #[test]
