@@ -6,6 +6,7 @@ pub mod connections;
 pub mod email_batch;
 pub mod email_changes;
 pub mod email_get;
+pub mod email_import_mime_cap_guard;
 pub mod email_list;
 pub mod email_query;
 pub mod email_query_budget_guard;
