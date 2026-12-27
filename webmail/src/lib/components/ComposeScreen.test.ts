@@ -2365,6 +2365,22 @@ describe('ComposeScreen', () => {
 			expect(summary.querySelectorAll('[data-recipient-section="to"] [data-source]')).toHaveLength(2);
 		});
 
+		it('dismisses suggestions from a focused button and returns focus to To on Escape', async () => {
+			recordSend('alice@x.test', 'Alice Smith');
+			openCompose();
+			render(ComposeScreen);
+			const to = screen.getByPlaceholderText('alice@example.com, bob@example.com');
+			await fireEvent.input(to, { target: { value: 'ali' } });
+			const button = await screen.findByLabelText('Remove alice@x.test from suggestions');
+			button.focus();
+			expect(button).toHaveFocus();
+			await fireEvent.keyDown(button, { key: 'Escape' });
+			expect(to).toHaveFocus();
+			expect(to).toHaveAttribute('aria-expanded', 'false');
+			expect(to).toHaveValue('ali');
+			expect(screen.queryByRole('listbox')).toBeNull();
+		});
+
 		it('removing a cached suggestion forgets it for next time', async () => {
 			recordSend('dave@x.test', 'Dave');
 			openCompose();

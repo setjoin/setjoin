@@ -846,8 +846,12 @@ Full-screen overlay (absolute, inset:0, z-index:100) inside the mail app's `posi
   resolve locally. Personal contacts and GAL search wait 200 ms. Directory
   cache entries require fresh GAL validation. Keyboard order is groups,
   personal contacts, cache, GAL. A pick replaces only the searched entry.
-  Apply group expansion together if the field is unchanged. Review addresses,
-  source and visibility by field before sending. Keep Bcc separate.
+  Escape from a suggestion returns focus to its field. Dismissing the list,
+  including removing its last suggestion, cancels pending search results.
+  Block Send until each selected group resolves or a new edit or selection
+  supersedes it in that field. Apply members together if the field is unchanged.
+  Review addresses, source and visibility by field before sending. Keep Bcc
+  separate.
   See [recipient tests](src/lib/stores/composeStore.svelte.test.ts).
 - **Subject**: `<input>` with 998-char max, bold weight.
 - **TipTap rich text editor** (`RichTextEditor.svelte` + `RichTextEditorToolbar.svelte`): bold/italic/underline/lists/links + **inline image** (TipTap `Image`, URL-only, `allowBase64:false`; toolbar opens an image-URL dialog mirroring the link dialog) + **table** (TipTap `TableKit` from `@tiptap/extension-table`, `3.26` line, configured `table:{resizable:true}` — `resizable` lives under `table:`, not top-level; toolbar has an insert-table rows×cols dialog cloned from the image dialog + contextual add-row/delete-row/add-column/delete-column/delete-table `IconButton`s shown only when `editor.isActive('table')`; table tags/attrs already sanitizer-allowlisted, so no `sanitize.ts` change; editor-only gridline CSS in `RichTextEditor.svelte`, inline per-cell borders for received-mail parity deliberately skipped) + **font family / size / text color** (TipTap `TextStyle`/`Color`/`FontFamily`/`FontSize`, all bundled in `@tiptap/extension-text-style` on the 3.26 line; toolbar `Font`/`Size` selects + `<input type=color>`). Imperative methods `insertImage(src,alt)`, `setFontFamily(family)`, `setTextColor(color)` (A1).

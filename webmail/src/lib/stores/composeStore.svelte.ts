@@ -284,8 +284,10 @@ export class ComposeStore {
 	#galSeq = 0;
 	#recipientEdit: RecipientEdit | null = null;
 	// Equal text can represent a later edit or a different group selection.
-	#recipientGeneration: Record<RecipientField, number> = { to: 0, cc: 0, bcc: 0, replyTo: 0 };
-	#ownerToken = 0;
+	#pendingGroups = new SvelteMap<RecipientField, symbol>();
+	get expandingGroup() {
+		return this.#pendingGroups.size > 0;
+	}
 	#validatedDirectoryEmails = new SvelteSet<string>();
 	#observedOrgDomains = new SvelteSet<string>();
 	#recipientSources = new SvelteMap<string, RecipientCacheSource>();
@@ -568,12 +570,14 @@ export class ComposeStore {
 		trackDraft?: (id: string) => void,
 	): Promise<{ emailId: string; held: boolean; copy?: SentCopy } | { emailId: string; queued: true }> {
 		this.#checkProtection();
-		if (this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
+		if (this.expandingGroup || this.#activeWrite || this.draftSaving || this.pendingDelivery || this.sentCopy.sent) throw new MailWriteIssue('busy');
 		const copy = this.sentCopy.choice === null ? null : this.sentCopy;
 		if (copy && (copy.invalid || (copy.custom && scheduleMode !== 'now'))) {
 			throw new SentCopyUnavailable();
 		}
-		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(allowed);
+		const { ticket, current, account: sender, draft, shared, setDraft } = this.#captureWrite(
+			() => !this.expandingGroup && allowed()
+		);
 		const account = copy?.accountId ?? sender;
 		const options = copy || this.encryptionMode !== 'standard' ? { current, onlineOnly: true } : { current };
 		let staged: string | null = null;
@@ -754,7 +758,7 @@ export class ComposeStore {
 	}
 
 	onGalInput(target: RecipientField, val: string, selectionStart?: number | null) {
-		this.#recipientGeneration[target]++;
+		this.#pendingGroups.delete(target);
 		const caret = selectionStart ?? val.length;
 		this.galTarget = target;
 		const start = val.slice(0, caret).lastIndexOf(',') + 1;
@@ -912,13 +916,13 @@ export class ComposeStore {
 	}
 
 	appendRecipient(display: string) {
-		this.#recipientGeneration[this.galTarget]++;
+		this.#pendingGroups.delete(this.galTarget);
 		this.#appendRecipientTo(this.galTarget, display);
 	}
 
 	#insertSuggestion(target: RecipientField, display: string, edit: RecipientEdit | null) {
 		if (edit && (edit.target !== target || this[target] !== edit.value)) return false;
-		this.#recipientGeneration[target]++;
+		this.#pendingGroups.delete(target);
 		if (edit && target !== 'replyTo') {
 			const prefix = edit.value.slice(0, edit.start);
 			this[target] = (prefix ? prefix + ' ' : '') + display + edit.value.slice(edit.end);
@@ -957,15 +961,14 @@ export class ComposeStore {
 	// "Send to group" (Outlook behavior): expand the group and append every member.
 	async pickGroup(g: ContactGroup) {
 		const target = this.galTarget;
-		const owner = this.#ownerToken;
 		const edit = this.#recipientEdit;
 		const original = this[target];
-		const generation = ++this.#recipientGeneration[target];
+		const ticket = Symbol();
+		this.#pendingGroups.set(target, ticket);
 		this.#dismissGalDropdown();
 		try {
 			const recipients = await expandGroup(g.id);
-			if (this.#closed || owner !== this.#ownerToken) return;
-			if (generation !== this.#recipientGeneration[target] || this[target] !== original) return;
+			if (this.#closed || this.#pendingGroups.get(target) !== ticket || this[target] !== original) return;
 			if (!recipients.length || recipients.some((r) => !singleAddress(r.email))) return;
 			const display = recipients.map((r) => recipientText(r.email, r.name)).join(', ');
 			if (!this.#insertSuggestion(target, display, edit)) return;
@@ -979,6 +982,8 @@ export class ComposeStore {
 			}
 		} catch {
 			// Expansion failed — leave the field untouched rather than inserting a bad token.
+		} finally {
+			if (this.#pendingGroups.get(target) === ticket) this.#pendingGroups.delete(target);
 		}
 	}
 
@@ -987,7 +992,8 @@ export class ComposeStore {
 		e.stopPropagation();
 		removeRecipient(email, this.sharedAccountId);
 		this.refreshLocalSuggestions(this.galQuery.trim());
-		this.galShow = this.suggestionCount() > 0;
+		if (this.suggestionCount() === 0) return this.#dismissGalDropdown();
+		this.galShow = true;
 		this.galActive = -1;
 	}
 
@@ -1363,7 +1369,7 @@ export class ComposeStore {
 		this.groupSuggestions = [];
 		this.galValidated = false;
 		this.#galSeq += 1;
-		this.#ownerToken += 1;
+		this.#pendingGroups.clear();
 		this.#validatedDirectoryEmails.clear();
 		this.#observedOrgDomains.clear();
 		this.#recipientSources.clear();
@@ -1528,6 +1534,7 @@ export class ComposeStore {
 	// Clear the autocomplete/mailtips debounce timers — the component's onDestroy
 	// calls this so they never fire after unmount.
 	teardown() {
+		this.#pendingGroups.clear();
 		this.#closed = true;
 		this.#login.removeEventListener('abort', this.#retire);
 		this.#mailbox.abort();

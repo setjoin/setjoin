@@ -882,7 +882,15 @@
 
 	function handleDialogKeydown(e: KeyboardEvent) {
 		if (e.defaultPrevented || e.isComposing || e.key === 'Process') return;
-		if (exitPromptOpen || nestedLayerOpen(e)) return;
+		if (exitPromptOpen) return;
+		if (e.key === 'Escape' && compose.galShow && !hasActiveEscapeLayer() &&
+			e.target instanceof Element && e.target.closest('.gal-dropdown')) {
+			compose.onGalKeydown(compose.galTarget, e);
+			e.stopPropagation();
+			document.getElementById(`${uid}-${compose.galTarget}`)?.focus();
+			return;
+		}
+		if (nestedLayerOpen(e)) return;
 		if ((showSignatureMenu || showTemplateMenu) && (e.key === 'Escape' || e.key === 'Enter')) {
 			if (e.key === 'Escape') {
 				e.preventDefault();
@@ -1275,7 +1283,7 @@
 	}
 
 	async function handleSend() {
-		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly ||
+		if (sensitivityBlocked || encryptionError || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly ||
 			(compose.dlpTip.violated && compose.dlpTip.action === 'block')) return;
 		error = '';
 		formErrors = {};
@@ -2102,7 +2110,7 @@
 
 				<div class="sj-send-bar">
 					<Button variant="primary" size="sm"
-						disabled={sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
+						disabled={sensitivityBlocked || !!encryptionError || !compose.to.trim() || writeBlocked || exitSaveBusy || compose.uploading || compose.expandingGroup || compose.sharedDraftReadOnly || (compose.dlpTip.violated && compose.dlpTip.action === 'block')}
 						onclick={handleSend}>
 
 						<Icon name="Send" size={14} />

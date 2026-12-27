@@ -699,9 +699,11 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 			a.resolve([{ name: '', email: 'a@example.test' }]);
 			await pickA;
 			expect(c[field]).toBe('prior@example.test, Team');
+			expect(c.expandingGroup).toBe(true);
 		}
 		b.resolve([{ name: '', email: 'b@example.test' }]);
 		await pickB;
+		expect(c.expandingGroup).toBe(false);
 		if (first === 'B') {
 			a.resolve([{ name: '', email: 'a@example.test' }]);
 			await pickA;
@@ -720,6 +722,7 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		const pick = c.pickGroup({ id: 'a', name: 'Team A', memberCount: 1 });
 		c.bcc = 'Tea';
 		c.onGalInput('bcc', c.bcc);
+		expect(c.expandingGroup).toBe(false);
 		c.bcc = 'Team';
 		c.onGalInput('bcc', c.bcc);
 		await pick;
@@ -750,6 +753,26 @@ describe('ComposeStore A05 recipient resolution & disambiguation', () => {
 		c.pickPersonalContact({ id: 'a', email: 'alex@example.test' });
 		expect(c.to).toBe('other@example.test');
 		c.teardown();
+	});
+
+	it.each([false, true])('forgetting the last suggestion cancels search (in flight=%s)', async (started) => {
+		const c = new ComposeStore();
+		const search = Promise.withResolvers<Awaited<ReturnType<typeof galSearch>>>();
+		vi.mocked(galSearch).mockReturnValueOnce(search.promise);
+		vi.mocked(suggestRecipients).mockReturnValueOnce([
+			{ name: 'Alex', email: 'alex@vendor.test', count: 1, source: 'external' }
+		]);
+		c.to = 'alex';
+		c.onGalInput('to', c.to);
+		expect(c.suggestionCount()).toBe(1);
+		if (started) await vi.advanceTimersByTimeAsync(200);
+		c.forgetSuggestion('alex@vendor.test', new Event('click'));
+		expect(c.galShow).toBe(false);
+		search.resolve([{ id: 'a', email: 'alex@example.test' }]);
+		await vi.advanceTimersByTimeAsync(200);
+		expect(galSearch).toHaveBeenCalledTimes(started ? 1 : 0);
+		expect(c.galShow).toBe(false);
+		expect(c.galResults).toEqual([]);
 	});
 
 	it.each([false, true])('Escape cancels a debounced search with local results=%s', async (local) => {
@@ -1253,6 +1276,33 @@ describe('ComposeStore.createAndSubmit orchestration', () => {
 		vi.mocked(mailDraftReplace).mockReset();
 		vi.mocked(emailSubmissionSet).mockReset();
 		vi.mocked(recordSend).mockReset();
+	});
+
+	it('blocks submission of an address-shaped group query until members replace it', async () => {
+		const c = new ComposeStore();
+		c.mailboxes = MAILBOXES;
+		c.to = 'team@example.test';
+		c.onGalInput('to', c.to);
+		const pending = Promise.withResolvers<Awaited<ReturnType<typeof expandGroup>>>();
+		vi.mocked(expandGroup).mockReturnValueOnce(pending.promise);
+		const pick = c.pickGroup({ id: 'g', name: c.to, memberCount: 1 });
+		const send = () => c.createAndSubmit(null, 'me@x.test', 'now', 30);
+		await expect(send()).rejects.toMatchObject({ reason: 'busy' });
+		expect(emailSet).not.toHaveBeenCalled();
+		expect(emailSubmissionSet).not.toHaveBeenCalled();
+
+		pending.resolve([{ name: '', email: 'member@example.test' }]);
+		await pick;
+		vi.mocked(emailSet).mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'email-1': { id: 'new-email' } } }
+		} as never);
+		vi.mocked(emailSubmissionSet).mockResolvedValueOnce({
+			kind: 'online', response: { created: { 'sub-1': { id: 'ok' } } }
+		});
+		await send();
+		expect(vi.mocked(emailSet).mock.calls[0][0]).toMatchObject({
+			'email-1': { to: [{ email: 'member@example.test' }] }
+		});
 	});
 
 	it('refuses to send without a drafts mailbox', async () => {
