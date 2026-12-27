@@ -620,10 +620,7 @@ mod tests {
             ..live()
         };
         for now in [-1, 3, i64::MAX] {
-            assert_eq!(
-                g.check(&larger, op, now, allow),
-                Err(Denial::InvalidTime)
-            );
+            assert_eq!(g.check(&larger, op, now, allow), Err(Denial::InvalidTime));
         }
         for policy in [
             None,
@@ -668,7 +665,15 @@ mod tests {
             Err(Denial::Forbidden)
         );
         assert_eq!(
-            g.check(&Snapshot { state: State::Unavailable, ..larger }, SHRINK, MAX_TIME, |_| Err(Denial::Forbidden)),
+            g.check(
+                &Snapshot {
+                    state: State::Unavailable,
+                    ..larger
+                },
+                SHRINK,
+                MAX_TIME,
+                |_| Err(Denial::Forbidden)
+            ),
             Err(Denial::Forbidden)
         );
         assert_eq!((g.held_floor, g.last_now), (20, 4));
@@ -687,10 +692,7 @@ mod tests {
             }),
             ..live()
         };
-        assert_eq!(
-            g.check(&stale, SHRINK, 5, allow),
-            Err(Denial::HeldUsage)
-        );
+        assert_eq!(g.check(&stale, SHRINK, 5, allow), Err(Denial::HeldUsage));
         assert_eq!(
             g.check(&stale, Operation::SetQuota { bytes: 25 }, 5, allow),
             Err(Denial::HeldUsage)
