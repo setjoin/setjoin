@@ -155,8 +155,8 @@
       "format": "pptx",
       "class": "synthetic-seed",
       "status": "frozen",
-      "byteSize": 40403,
-      "sha256": "7244cd1379093fb7dbd559ddb72d2393cf31d5e56f639538db9c93faedbd1141",
+      "byteSize": 43828,
+      "sha256": "2808b9a0b51170015b11545eb393d71b8b4dd87cddf09e5b325bd45bc04d17d6",
       "countKind": "slides",
       "count": 20,
       "benchmarkRole": "reference20-shape",
@@ -169,7 +169,7 @@
         "script": "scripts/dev/gen-meet-m0-corpus.sh",
         "seed": "m0corpus/pptx/reference20"
       },
-      "provenance": "Original generated fixture; minimal well-formed OOXML written by the script, NOT Office-authored. Synthetic seed — never producer-pinned evidence. Doubles as the deterministic INPUT for the pinned LibreOffice pptx→pdf and pptx→odp recipes. Amended in revision 2 (same run, still deterministic): slide shapes gained explicit a:xfrm geometry/run color (the pinned producer DROPS empty-spPr shapes, which had produced all-blank pages) and the slideMaster relationship moved FIRST in presentation.xml.rels (a trailing master relationship made the pinned producer's pptx import drop slide 1's content, shift every slide one page early and append a blank page — measured 2026-09-20)."
+      "provenance": "Original generated fixture; minimal well-formed OOXML written by the script, NOT Office-authored. Synthetic seed — never producer-pinned evidence. Doubles as the deterministic INPUT for the pinned LibreOffice pptx→pdf and pptx→odp recipes. Amended in revision 2 (same run, still deterministic): slide shapes gained explicit a:xfrm geometry/run color (the pinned producer DROPS empty-spPr shapes, which had produced all-blank pages) and the slideMaster relationship moved FIRST in presentation.xml.rels (a trailing master relationship made the pinned producer's pptx import drop slide 1's content, shift every slide one page early and append a blank page — measured 2026-09-20). PowerPoint compatibility amendment restores part types, master links, theme, shape metadata and notes structure while preserving the original text. The frozen PDF and ODP captures used the earlier 40403-byte seed (SHA-256 7244cd1379093fb7dbd559ddb72d2393cf31d5e56f639538db9c93faedbd1141)."
     },
     {
       "file": "m0corpus-docx-paged12.docx",

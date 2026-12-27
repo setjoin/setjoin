@@ -163,6 +163,7 @@ pub mod header_footer_guard;
 pub mod header_footer_sections;
 pub mod hyperlink_scheme_guard;
 pub mod hyperlinks_rel_guard;
+pub mod ltsc_2024_roundtrip;
 pub mod macro_activex_guard;
 pub mod mail_merge;
 pub mod mail_merge_eval;

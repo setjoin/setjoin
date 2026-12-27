@@ -218,6 +218,10 @@ def make_pptx(slug, slides):
         '<Override PartName="/ppt/notesSlides/notesSlide%d.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>' % (i, i)
         for i in range(1, slides + 1))
     ct = CT_XML.format(overrides=slide_cts +
+                       '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+                       '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
+                       '<Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/>'
+                       '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
                        '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
                        '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
                        '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>')
@@ -228,9 +232,11 @@ def make_pptx(slug, slides):
             '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
             'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-            '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+            '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>' +
+            ('<p:notesMasterIdLst><p:notesMasterId r:id="rId%d"/></p:notesMasterIdLst>' % (slides + 2)) +
             '<p:sldIdLst>' + sld_ids + '</p:sldIdLst>'
             '<p:sldSz cx="12192000" cy="6858000"/>'
+            '<p:notesSz cx="6858000" cy="9144000"/>'
             '</p:presentation>')
 
     # The slideMaster relationship MUST be FIRST in presentation.xml.rels
@@ -244,9 +250,13 @@ def make_pptx(slug, slides):
     pres_rels_items += "".join(
         '<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide%d.xml"/>' % (i + 1, i)
         for i in range(1, slides + 1))
+    pres_rels_items += '<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="notesMasters/notesMaster1.xml"/>' % (slides + 2)
     pres_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                  + pres_rels_items + '</Relationships>')
+
+    group = '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+    color_map = '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
 
     def slide_xml(i):
         body = filler_text("%s/pptx/slide/%d" % (slug, i), 18)
@@ -260,7 +270,7 @@ def make_pptx(slug, slides):
                 '<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
                 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
                 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-                '<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>'
+                '<p:cSld><p:spTree>' + group + '<p:grpSpPr/>'
                 '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Title %d"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr/></p:nvSpPr>'
                 '<p:spPr><a:xfrm><a:off x="838200" y="609600"/><a:ext cx="10515600" cy="1371600"/></a:xfrm></p:spPr>'
                 '<p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="en-US" sz="2800" b="1"><a:solidFill><a:srgbClr val="1A1A1A"/></a:solidFill></a:rPr><a:t>MEET M0 synthetic seed slide %d of %d</a:t></a:r></a:p></p:txBody></p:sp>'
@@ -274,8 +284,8 @@ def make_pptx(slug, slides):
                 '<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
                 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
                 'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-                '<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/>'
-                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder %d"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+                '<p:cSld><p:spTree>' + group + '<p:grpSpPr/>'
+                '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Placeholder %d"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
                 '<p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>PROTECTED synthetic speaker note %d: %s</a:t></a:r></a:p></p:txBody></p:sp>'
                 '</p:spTree></p:cSld></p:notes>') % (i, i, filler_text("%s/pptx/notes/%d" % (slug, i), 24))
 
@@ -283,9 +293,45 @@ def make_pptx(slug, slides):
               '<p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
               'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
               'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
-              '<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/></p:spTree></p:cSld>'
-              '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
-              '<p:sldLayoutIdLst/></p:sldMaster>')
+              '<p:cSld><p:spTree>' + group + '<p:grpSpPr/></p:spTree></p:cSld>'
+              + color_map +
+              '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
+              '<p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles></p:sldMaster>')
+
+    notes_master = (
+        '<p:notesMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<p:cSld><p:spTree>' + group + '<p:grpSpPr/>'
+        '<p:sp><p:nvSpPr><p:cNvPr id="2" name="Notes Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>'
+        '<p:spPr><a:xfrm><a:off x="457200" y="4572000"/><a:ext cx="5943600" cy="4114800"/></a:xfrm></p:spPr></p:sp></p:spTree></p:cSld>'
+        + color_map +
+        '<p:notesStyle/></p:notesMaster>')
+
+    # DrawingML requires at least three entries in each format style list.
+    font = '<a:latin typeface="Arial"/><a:ea typeface=""/><a:cs typeface=""/>'
+    fill = '<a:solidFill><a:schemeClr val="phClr"/></a:solidFill>'
+    theme = (
+        '<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="M0"><a:themeElements><a:clrScheme name="M0">'
+        '<a:dk1><a:srgbClr val="000000"/></a:dk1>'
+        '<a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>'
+        '<a:dk2><a:srgbClr val="203040"/></a:dk2>'
+        '<a:lt2><a:srgbClr val="EEEEEE"/></a:lt2>'
+        '<a:accent1><a:srgbClr val="305080"/></a:accent1>'
+        '<a:accent2><a:srgbClr val="C05040"/></a:accent2>'
+        '<a:accent3><a:srgbClr val="608030"/></a:accent3>'
+        '<a:accent4><a:srgbClr val="705090"/></a:accent4>'
+        '<a:accent5><a:srgbClr val="3090A0"/></a:accent5>'
+        '<a:accent6><a:srgbClr val="E09040"/></a:accent6>'
+        '<a:hlink><a:srgbClr val="0000FF"/></a:hlink>'
+        '<a:folHlink><a:srgbClr val="800080"/></a:folHlink>'
+        '</a:clrScheme><a:fontScheme name="M0">'
+        f'<a:majorFont>{font}</a:majorFont><a:minorFont>{font}</a:minorFont>'
+        '</a:fontScheme><a:fmtScheme name="M0">'
+        f'<a:fillStyleLst>{fill * 3}</a:fillStyleLst>'
+        '<a:lnStyleLst>' + ''.join(f'<a:ln w="{w}">{fill}</a:ln>' for w in (9525, 19050, 28575)) +
+        '</a:lnStyleLst><a:effectStyleLst>' + '<a:effectStyle><a:effectLst/></a:effectStyle>' * 3 +
+        '</a:effectStyleLst>'
+        f'<a:bgFillStyleLst>{fill * 3}</a:bgFillStyleLst>'
+        '</a:fmtScheme></a:themeElements></a:theme>')
 
     app = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
            '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" '
@@ -298,6 +344,24 @@ def make_pptx(slug, slides):
              ("docProps/app.xml", app.encode(), False),
              ("ppt/presentation.xml", pres.encode(), False),
              ("ppt/_rels/presentation.xml.rels", pres_rels.encode(), False),
+             ("ppt/slideMasters/_rels/slideMaster1.xml.rels",
+              (
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+               '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+               '</Relationships>').encode(), False),
+             ("ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+              (
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
+               '</Relationships>').encode(), False),
+             ("ppt/notesMasters/_rels/notesMaster1.xml.rels",
+              (
+               '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+               '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>'
+               '</Relationships>').encode(), False),
+             ("ppt/theme/theme1.xml", theme.encode(), False),
+             ("ppt/notesMasters/notesMaster1.xml", notes_master.encode(), False),
              ("ppt/slideMasters/slideMaster1.xml", master.encode(), False)]
     for i in range(1, slides + 1):
         items.append(("ppt/slides/slide%d.xml" % i, slide_xml(i).encode(), False))
@@ -312,13 +376,14 @@ def make_pptx(slug, slides):
                       ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="../slides/slide%d.xml"/>'
+                       '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesMaster" Target="../notesMasters/notesMaster1.xml"/>'
                        '</Relationships>') % i, False))
     items.append(("ppt/slideLayouts/slideLayout1.xml",
                   ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                    '<p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" '
                    'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank">'
-                   '<p:cSld><p:spTree><p:nvGrpSpPr/><p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>').encode(), False))
+                   '<p:cSld><p:spTree>' + group + '<p:grpSpPr/></p:spTree></p:cSld></p:sldLayout>').encode(), False))
     return make_zip(items)
 
 def make_docx(slug, declared_pages):
