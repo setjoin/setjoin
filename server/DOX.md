@@ -1628,6 +1628,10 @@ Relocated verbatim from `server/AGENTS.md` to preserve child-rail byte headroom.
 
 ## Stage A feature index
 
+### Meet
+
+- [Meeting artifact governance](crates/domains/meet/DOX.md#meeting-artifact-governance) (#1188) checks separate recording, transcript and caption consent, participant notices and lifecycle confirmations in memory.
+
 ### Mail and channel history
 
   - [Monthly report PDF draft](crates/domains/mail-security/DOX.md#monthly-report-pdf-draft) covers offline approval and duplicate checks for I01 Stage A.

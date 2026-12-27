@@ -6,6 +6,18 @@ The gateway injects the verified member and its `TxFactory`. Public lobby
 and webhook routes have a narrow `PublicMeetExecutor`. External services
 hold no authoritative state. Tests use loopback peers and disposable PostgreSQL.
 
+## Meeting artifact governance
+
+The [G16 Stage A guard and unit tests](src/artifact_governance.rs) (#1188)
+check SP-C approval and every subject’s consent separately for recording,
+transcription and live captions. Each decision binds the room, generation,
+recipient actions and expiry. Delivery also requires [artifact access](src/artifact_authz.rs).
+Meeting roles confer no investigation rights. Participant notices show observed
+capture, permitted audience, deadline and progress. Revocation, expiry and
+deletion require matching confirmation and a stopped capture. Holds block
+disposal. This in-memory check supplements the live gates without wiring
+routes or media. SP-C approval and isolated comparison remain pending.
+
 ## Route groups
 
 - `golden-routes` (#285): `GET|POST /meet`, `GET /meet/{id}`, `GET /meet/by-slug/{slug}`,
