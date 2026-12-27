@@ -115,6 +115,21 @@ before retrying. The controller checks the assembled length and SHA-256,
 including reused content, and returns the save operation once. This state
 is in memory. The caller still owns durable recovery, live access checks and
 the [version save](#sub-router-b-275). The module's unit tests use no I/O.
+## Multi-space sync planning (F09 Stage A, #1118)
+
+[`SyncPlanner`](src/sync_root_relocation.rs) operates on a trusted in-memory
+snapshot. Key roots, shortcuts and targets by tenant, space and node ID.
+Shortcut access is capped by the containing root and the target grant.
+Supply verified ancestry for each item. Exclusion only changes a local
+filter and preserves upload receipts. Moving a root keeps both journal
+and access cursors. Matching node, digest and length resume at the confirmed
+offset or skip a completed upload.
+
+Preview each move and confirm against a fresh host observation. Known-folder
+redirection also requires an explicit inverse move and reserves the return
+path until rollback. Report uncertain paths, foreign markers and conflicts
+as `FolderState::Conflict`. The host owns grant rechecks, persistence and
+filesystem operations. Verify the `sync_root_relocation::tests` unit cases.
 
 ## Sub-router B (#275)
 
