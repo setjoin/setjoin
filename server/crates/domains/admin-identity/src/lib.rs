@@ -9,6 +9,7 @@ pub mod access_reviews;
 pub mod address_book_policy;
 pub mod admin_role_expiry_guard;
 pub mod api_key_rotation_guard;
+pub mod api_key_scope_floor_guard;
 pub mod break_glass_account_guard;
 pub mod idv2;
 pub mod idv2_ops;
@@ -23,9 +24,7 @@ pub mod password_policy_floor_guard;
 pub mod privilege_escalation_guard;
 pub mod roles;
 pub mod scope_sets;
-pub mod service_acct_scopes_guard;
 pub mod sod;
-pub mod sod_matrix_change_guard;
 pub mod sql;
 
 /// Static typed SQL contract catalog for `setjoin-admin-identity` (#546d).

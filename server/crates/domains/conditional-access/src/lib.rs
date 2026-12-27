@@ -10,13 +10,13 @@
 #![forbid(unsafe_code)]
 mod cmd;
 pub mod console;
-pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;
 pub mod exchange;
 pub mod impossible_travel_guard;
 pub mod ip_geo_fence_guard;
 pub mod legacy_auth_block_guard;
 pub mod locations;
+pub mod mam_policy_floor_guard;
 pub mod policies;
 pub mod policy;
 pub mod risk;
@@ -24,7 +24,6 @@ pub mod risk_score_policy_guard;
 pub mod session_lifetime_cap_guard;
 pub mod sql;
 pub mod strengths;
-pub mod token_binding_ip_shift_guard;
 
 pub use sql::SQL_CONTRACTS;
 
