@@ -2771,11 +2771,16 @@ describe('ComposeScreen — default_for auto-selection', () => {
 			id: 7, alias_email: 'me@corp.test', default_for: 'both', is_default: true,
 			signature_text: 'Old plain', signature_html: '<p><strong>Old rich</strong></p>',
 		};
+		const puts: unknown[] = [];
 		vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
 			if (url === '/api/settings/signatures-list') return Response.json([row]);
 			if (url === '/api/settings/signatures' && init?.method === 'PUT') {
 				const body = JSON.parse(String(init.body));
-				Object.assign(row, body, { is_default: body.is_default === 'true' });
+				puts.push(body);
+				Object.assign(row, body, {
+					is_default: body.is_default === 'true',
+					default_for: body.default_for || 'none',
+				});
 				return new Response('{"status":"ok"}');
 			}
 			return Response.json({ delegates: [], email: row.alias_email });
@@ -2787,6 +2792,13 @@ describe('ComposeScreen — default_for auto-selection', () => {
 		await fireEvent.input(screen.getByLabelText('Signature'), { target: { value: text } });
 		await fireEvent.click(screen.getByTestId('sig-save-btn'));
 		expect(await screen.findByText('Research & Development <Support>')).toBeVisible();
+		expect(puts).toStrictEqual([{
+			alias_email: 'me@corp.test',
+			signature_text: text,
+			signature_html: '<p>Research &amp; Development<br>&lt;Support&gt;</p>',
+			is_default: 'true',
+			default_for: 'both',
+		}]);
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		expect(screen.getByLabelText('Signature')).toHaveValue(text);
 		settings.unmount();

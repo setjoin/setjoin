@@ -71,6 +71,7 @@ describe('Quick Steps settings page (A2)', () => {
 			expect(option.closest('label')?.querySelector('svg')).toBeVisible();
 		}
 		await fireEvent.click(icons.getByRole('radio', { name: 'Archive' }));
+		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'flag' } });
 		await fireEvent.click(screen.getByTestId('qs-add-action'));
 		await fireEvent.click(screen.getByTestId('qs-save-btn'));
 		await waitFor(() => {
@@ -78,7 +79,11 @@ describe('Quick Steps settings page (A2)', () => {
 			const arg = saveQuickStep.mock.calls[0][0];
 			expect(arg.name).toBe('Archive it');
 			expect(arg.icon).toBe('Archive');
-			expect(arg.actions.length).toBeGreaterThanOrEqual(1);
+			expect(arg.actions).toHaveLength(2);
+			expect(arg.actions).toStrictEqual([
+				{ type: 'flag', params: {} },
+				{ type: 'mark_read', params: {} },
+			]);
 		});
 	});
 
