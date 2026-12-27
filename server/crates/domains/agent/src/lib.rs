@@ -8,6 +8,7 @@ pub mod agent_grant_scope_cap_guard;
 pub mod agent_prompt_inject_guard;
 pub mod agent_rate_budget_guard;
 pub mod agent_tool_allowlist_guard;
+pub mod agent_tool_scope_pin_guard;
 pub mod agent_webhook_egress_guard;
 pub mod calendar;
 pub mod chat;

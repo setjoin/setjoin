@@ -4,6 +4,7 @@
 #![allow(clippy::result_unit_err)]
 mod addr;
 pub mod attachment_filename_guard;
+pub mod boundary_nest_cap_guard;
 mod bytes;
 pub mod calendar_invite_ics_guard;
 pub mod content_type_param_guard;
@@ -17,6 +18,7 @@ mod media;
 pub mod nested_multipart_depth_guard;
 pub mod office;
 mod rewrite;
+pub mod rfc2047_encoded_word_cap_guard;
 mod transfer;
 pub mod transfer_enc_smuggle_guard;
 mod walk;

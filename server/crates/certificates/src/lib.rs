@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 pub mod acme_account_key_guard;
 pub mod acme_challenge_token_guard;
+pub mod acme_renew_cadence_guard;
 pub mod ca_chain_depth_guard;
 pub mod certificate;
 pub mod crl_delta_freshness_guard;

@@ -50,6 +50,7 @@ pub mod oof_suppression_ledger;
 pub mod permission_migrator;
 pub mod pf_pst_migrator;
 pub mod pop3_retr_budget_guard;
+pub mod shared_inbox_rule_cap_guard;
 pub use setjoin_mime as mimeutil;
 pub mod private_policy;
 pub mod pst_header;
