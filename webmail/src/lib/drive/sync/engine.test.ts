@@ -4,7 +4,7 @@ import { boundedConflictSiblingName, MAX_NODE_NAME_CHARS } from './names.js';
 import { memDb } from './schema.test.js';
 import { applySchema, SqlMirrorIndex } from './schema.js';
 import { SyncEngine, type ChangesResult, type DriveHttpLike, type EngineDeps } from './engine.js';
-import { DriveApiError, type PutVersionBody, type PutVersionResult, type VersionMeta } from './protocol.js';
+import { DriveApiError, DriveHttp, type PutVersionBody, type PutVersionResult, type VersionMeta } from './protocol.js';
 import type {
 	AccessInvalidationPage,
 	BranchMeta,
@@ -831,6 +831,34 @@ describe('SyncEngine — ACL visibility and revocation', () => {
 		expect(http.putVersionCalls).toEqual([]);
 		expect(await index.due(Number.MAX_SAFE_INTEGER, 10)).toEqual([]);
 		expect((await index.issues(1)).map((issue) => issue.code)).toContain('permission-denied');
+	});
+
+	it.each([1, 2])('preserves mirrors and cursors on HTTP 206 at visibility request %i', async (partial) => {
+		const { engine, http, index, store } = await seedRevokedFile();
+		const before = await index.getSyncState(1);
+		http.accessPage = { cursor: 'new', epoch: '2', invalidations: [], hasMore: false, fullReconcile: true };
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		let calls = 0;
+		const transport = new DriveHttp(async () => Response.json({
+			epoch: '2', rootCapabilities: [], nodes: [], nextAfter: '0', hasMore: false,
+		}, { status: ++calls === partial ? 206 : 200 }), '/api/drive');
+		http.visibilityHandler = transport.visibilitySnapshot.bind(transport);
+		await expect(engine.reconcileVisibility()).rejects.toMatchObject({ status: 206 });
+		expect(store.revokeCalls).toEqual([]);
+		expect(await index.getMirror(7)).toBeTruthy();
+		expect(await index.getSyncState(1)).toEqual(before);
+	});
+
+	it('rejects an unfinished final visibility probe before applying removals', async () => {
+		const { engine, http, index, store } = await seedRevokedFile();
+		const before = await index.getSyncState(1);
+		http.changesBySince.set(ANCHOR, { resync: false, newState: '6', changed: [], hasMore: false });
+		http.visibilityHandler = async () => ({
+			epoch: '0', rootCapabilities: [], nodes: [], nextAfter: '0', hasMore: http.visibilityCalls.length > 1,
+		});
+		await expect(engine.reconcileVisibility()).rejects.toThrow('Visibility changed');
+		expect(store.revokeCalls).toEqual([]);
+		expect(await index.getSyncState(1)).toEqual(before);
 	});
 
 	it('purges a visible metadata-only file before advancing the ACL cursor', async () => {

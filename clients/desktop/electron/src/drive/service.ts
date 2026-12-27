@@ -39,8 +39,8 @@ function validMembership(spaces: Membership): boolean {
 	const ids = new Set<number>();
 	return Array.isArray(spaces) && spaces.every((row) => {
 		if (!row || typeof row !== 'object' || !Number.isSafeInteger(row.id) || row.id < 1 || ids.has(row.id) ||
-			typeof row.name !== 'string' || !row.name.trim() || typeof row.role !== 'string' || !row.role.trim() ||
-			typeof row.classification !== 'string' || !row.classification.trim() || row.aclMode !== 'acl' ||
+			typeof row.name !== 'string' || !row.name.trim() || !['manager', 'editor', 'viewer'].includes(row.role) ||
+			!['regular', 'secure', 'gxp'].includes(row.classification) || row.aclMode !== 'acl' ||
 			!Number.isSafeInteger(row.changeSeq) || row.changeSeq < 0 ||
 			!Number.isSafeInteger(row.aclEpoch) || row.aclEpoch < 0) return false;
 		ids.add(row.id);
@@ -93,6 +93,7 @@ export function normalizeLocale(locale: string): TrayLocale {
 
 export interface MirrorServiceDeps {
 	windowsRoots?: WindowsRoots;
+	serverOrigin?: string;
 	native: NativeBinding;
 	userDataDir: string;
 	/** Raw, un-authenticated fetch (Node's global fetch / Electron's net.fetch).
@@ -179,7 +180,7 @@ export class MirrorService {
 	private token: string | null = null;
 	private accountId: number | null = null;
 	private tokenExpiresAt: number | null = null;
-	private serverOrigin = '';
+	private serverOrigin: string;
 	private pendingSpaces: MirrorSpaceConfig[] = [];
 	private spaces = new Map<number, SpaceRuntime>();
 	private blockedSpaces = new Map<number, BlockedSpace>();
@@ -210,7 +211,9 @@ export class MirrorService {
 	/** Task 16 auto-soft-checkout dedupe: nodeId -> last-fired wall-clock ms. */
 	private lastSoftLockAtMs = new Map<number, number>();
 
-	constructor(private deps: MirrorServiceDeps) {}
+	constructor(private deps: MirrorServiceDeps) {
+		this.serverOrigin = deps.serverOrigin ?? '';
+	}
 
 	// ── bridge-facing API ──────────────────────────────────────────────────
 
@@ -703,8 +706,9 @@ export class MirrorService {
 				http, index: this.index, store, spaceId, deviceLabel: this.deps.deviceLabel,
 				isExcluded: () => false, todayYmd: () => new Date().toISOString().slice(0, 10), now: Date.now,
 			});
-			await this.index.discardStoppedWatchPaths({ serverOrigin, userId, spaceId, root });
-			if ((await engine.purgeSpaceLocal()).busy > 0) this.scheduleBusyRevocationRetry(spaceId, engine);
+			const scope = { serverOrigin, userId, spaceId, root };
+			await this.index.discardStoppedWatchPaths(scope);
+			if ((await engine.purgeSpaceLocal()).busy > 0) this.scheduleBusyRevocationRetry(spaceId, engine, scope);
 		}
 	}
 
@@ -775,6 +779,20 @@ export class MirrorService {
 				if (!remoteSpace || userId === null) continue;
 				const selected = await this.deps.windowsRoots.select({
 					serverOrigin: checkedOrigin, accountId: userId, space: remoteSpace, http,
+					currentSpace: async () => {
+						const token = this.token;
+						const membership = await http.spaces().catch((error: unknown) => {
+							// A denied list request is not proof of space revocation.
+							if (error instanceof DriveApiError && error.status === 403) throw new Error('Drive membership unavailable');
+							throw error;
+						});
+						if (!token || token !== this.token || !validMembership(membership)) {
+							throw new Error('Invalid Drive membership');
+						}
+						const space = membership.find((s) => s.id === cfg.spaceId);
+						if (!space) throw new MissingVisibilityError();
+						return space;
+					},
 					excludes: () => this.pendingSpaces.find((s) => s.spaceId === cfg.spaceId)?.excludes ?? [],
 					resident: async () => {
 						const rows = await nativeDbLike(this.deps.native).query<PlannedDownload>(
@@ -850,22 +868,34 @@ export class MirrorService {
 		}
 	}
 
-	private scheduleBusyRevocationRetry(spaceId: number, engine: SyncEngine): void {
+	private async verifiedPurgeRoot(scope: WatchScope | null): Promise<boolean> {
+		const roots = this.deps.windowsRoots;
+		if (!roots) return true;
+		if (!scope) return false;
+		const verified = await roots.revokedRoots(scope.serverOrigin, scope.userId, (id) => id === scope.spaceId);
+		return !this.shutdown.signal.aborted && verified.some(({ spaceId, root }) =>
+			spaceId === scope.spaceId && root === scope.root);
+	}
+
+	private scheduleBusyRevocationRetry(spaceId: number, engine: SyncEngine, scope: WatchScope | null): void {
 		if (this.shutdown.signal.aborted || this.busyRetryTimers.has(spaceId)) return;
 		const retryMs = this.deps.busyRevocationRetryMs ?? 5_000;
 		const timer = setTimeout(() => {
 			this.busyRetryTimers.delete(spaceId);
 			if (this.shutdown.signal.aborted) return;
-			void engine
-				.drainPendingRevocations()
+			void this.verifiedPurgeRoot(scope)
+				.then((verified) => {
+					if (!verified) throw new Error('Unverified Drive root');
+					return engine.drainPendingRevocations();
+				})
 				.then((drained) => {
 					if (drained.remaining > 0) {
-						this.scheduleBusyRevocationRetry(spaceId, engine);
+						this.scheduleBusyRevocationRetry(spaceId, engine, scope);
 					}
 					this.notify();
 				})
 				.catch(() => {
-					this.scheduleBusyRevocationRetry(spaceId, engine);
+					this.scheduleBusyRevocationRetry(spaceId, engine, scope);
 				});
 		}, retryMs);
 		this.busyRetryTimers.set(spaceId, timer);
@@ -969,10 +999,14 @@ export class MirrorService {
 				this.adapterUnsubs.delete(rt.spaceId);
 				await rt.mirror.stop();
 				const scope = this.currentWatchScope(rt);
+				if (!await this.verifiedPurgeRoot(scope)) {
+					this.notify();
+					return; // Detached. A later membership check can retry the registered root.
+				}
 				if (scope) await this.index?.discardStoppedWatchPaths(scope);
 				const purged = await rt.engine.purgeSpaceLocal();
 				if (purged.busy > 0) {
-					this.scheduleBusyRevocationRetry(rt.spaceId, rt.engine);
+					this.scheduleBusyRevocationRetry(rt.spaceId, rt.engine, scope);
 				}
 				this.notify();
 			},

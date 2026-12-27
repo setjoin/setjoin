@@ -457,6 +457,8 @@ function createWindow(): void {
 			},
 			mirrorBase: mirrorBaseDir,
 			windowsRoots: process.platform === "win32" ? new WindowsRoots(userDataDir, rootDialogs(trayLocale)) : undefined,
+			// The hosted renderer can hand off a bearer before the first configure.
+			serverOrigin: process.platform === "win32" && devServerUrl ? parseTrustedServerOrigin(appOrigins[0]) ?? "" : "",
 			deviceLabel: os.hostname(),
 			locale: app.getLocale(),
 			openPath: (p) => void shell.openPath(p),

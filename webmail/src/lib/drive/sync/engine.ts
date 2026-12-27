@@ -1481,9 +1481,16 @@ export class SyncEngine {
 			let epoch=expectedEpoch;
 			let rootCapabilities: string[]=[];
 			try {
-				for (let pageNo=0;pageNo<10_000;pageNo++) {
+				for (let pageNo=0; ;pageNo++) {
+					if (pageNo >= 10_000) throw new Error('Incomplete visibility snapshot');
 					this.assertAllowed(exec);
 					const page=await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch);
+					if (typeof page.epoch !== 'string' || !page.epoch || (epoch != null && page.epoch !== epoch) ||
+						typeof page.hasMore !== 'boolean' || typeof page.nextAfter !== 'string' ||
+						!Array.isArray(page.nodes) || !Array.isArray(page.rootCapabilities) ||
+						(page.hasMore && (!page.nodes.length || page.nextAfter === after))) {
+						throw new Error('Incomplete visibility snapshot');
+					}
 					if (epoch==null) epoch=page.epoch;
 					rootCapabilities=page.rootCapabilities;
 					visible.push(...page.nodes);
@@ -1491,7 +1498,10 @@ export class SyncEngine {
 					if (!page.hasMore) {
 						// Final empty/page-edge probe closes the epoch-change window between
 						// the penultimate page and local commit.
-						await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch,1);
+						const edge=await this.d.http.visibilitySnapshot(this.d.spaceId,after,epoch,1);
+						if (edge.epoch !== epoch || edge.hasMore !== false || !Array.isArray(edge.nodes) || edge.nodes.length) {
+							throw new Error('Visibility changed');
+						}
 						break;
 					}
 				}

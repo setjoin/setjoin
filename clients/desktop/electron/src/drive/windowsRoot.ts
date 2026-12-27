@@ -127,6 +127,7 @@ interface Selection {
 	serverOrigin: string;
 	accountId: number;
 	space: SpaceSnapshot & { id: number };
+	currentSpace(): Promise<SpaceSnapshot>;
 	http: Pick<DriveHttp, 'visibilitySnapshot'>;
 	current(): boolean;
 	excludes(): readonly string[];
@@ -219,7 +220,15 @@ export class WindowsRoots {
 		const root = known?.path ?? await this.dialogs.choose(space);
 		if (!root || !current()) return null;
 		let checkedEpoch = '';
+		const regularSpace = async () => {
+			const latest = await input.currentSpace();
+			if (latest.id !== space.id || latest.classification !== 'regular' || !current()) {
+				throw new Error('Plaintext sync unavailable');
+			}
+			return latest;
+		};
 		const decide = async () => {
+			const latest = await regularSpace();
 			const { nodes, rootCapabilities, epoch } = await snapshot(http, space.id);
 			checkedEpoch = epoch;
 			const otherSyncRoots = await this.providers(root);
@@ -229,7 +238,7 @@ export class WindowsRoots {
 			const resident = known || target.rootMarker?.state === 'present' ? await input.resident() : new Map<number, PlannedDownload>();
 			if (!current()) throw new Error('Stale selection');
 			return preflightRootSelection({
-				managerId: registry.managerId, serverOrigin, accountId, space: { ...space, rootCapabilities },
+				managerId: registry.managerId, serverOrigin, accountId, space: { ...latest, rootCapabilities },
 				nodes, target, capacity: { freeBytes }, knownRoots: registry.roots, otherSyncRoots,
 				protectedPaths: this.protectedPaths(),
 			}, { excludes: input.excludes(), resident });
@@ -269,8 +278,10 @@ export class WindowsRoots {
 				if (entries.length !== 1 || entries[0] !== path.basename(staged) || !current()) {
 					throw new Error('Selection changed');
 				}
-				await fs.rename(staged, markerPath);
+				// A hard link publishes flushed bytes atomically and fails on EEXIST.
+				await fs.link(staged, markerPath);
 				try {
+					await fs.rm(staged);
 					await verify();
 					await fs.rename(temp, this.file);
 				} catch (error) {
@@ -326,6 +337,7 @@ export class WindowsRoots {
 					file.contentSha256 !== plan.contentSha256 || file.bytes !== plan.size) throw new Error('Download denied');
 				const edge = await http.visibilitySnapshot(space.id, '0', checkedEpoch, 1);
 				if (edge.epoch !== checkedEpoch) throw new Error('Visibility changed');
+				await regularSpace();
 				const volume = await fs.statfs(root, { bigint: true });
 				if (volume.bavail * volume.bsize < BigInt(file.bytes)) throw new Error('Insufficient space');
 				await verify();

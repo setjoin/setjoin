@@ -18,6 +18,7 @@ vi.mock('node:fs/promises', () => ({
 	readdir: (file: string) => fs.readdir(local(file)),
 	readFile: (file: string) => fs.readFile(local(file), 'utf8'),
 	writeFile: vi.fn((file: string, body: string, options: { flag: string; flush?: boolean }) => fs.writeFile(local(file), body, options)),
+	link: vi.fn((from: string, to: string) => fs.link(local(from), local(to))),
 	rename: vi.fn((from: string, to: string) => fs.rename(local(from), local(to))),
 	rm: (file: string) => fs.rm(local(file), { force: true }),
 	statfs: async () => ({ bavail: 5n, bsize: 1n }),
@@ -53,6 +54,7 @@ function fixture() {
 	const input = {
 		serverOrigin: 'https://drive.example.test', accountId: 11,
 		space: { id: 7, name: 'Team', classification: 'regular' },
+		currentSpace: async () => ({ id: 7, name: 'Team', classification: 'regular' }),
 		http: {
 			visibilitySnapshot: async (_space: number, after: string) => ({
 				epoch: '8', nodes: after === '0' ? [file] : after === '2' ? [restricted] : [],
@@ -93,11 +95,34 @@ it('pins the full binding, excludes restricted rows and checks the exact head be
 	await expect(session!.check(2, file.name, plan)).rejects.toThrow();
 });
 
+it('blocks a previously approved head when the space becomes secure', async () => {
+	const { select, input, file, plan } = fixture();
+	const session = await select();
+	await session!.refresh();
+	expect(session!.includes(file, file.name)).toBe(true);
+	input.currentSpace = async () => ({ ...input.space, classification: 'secure' });
+	await expect(session!.check(2, file.name, plan)).rejects.toThrow('Plaintext sync unavailable');
+	await expect(session!.refresh()).rejects.toThrow('Plaintext sync unavailable');
+	expect(() => session!.includes(file, file.name)).toThrow();
+});
+
+it('preserves a competing marker created after the last directory check', async () => {
+	const { select } = fixture();
+	const { link } = await import('node:fs/promises');
+	vi.mocked(link).mockImplementationOnce(async (from, to) => {
+		await fs.writeFile(local(marker), 'foreign');
+		await fs.link(local(String(from)), local(String(to)));
+	});
+	expect(await select()).toBeNull();
+	expect(await fs.readFile(local(marker), 'utf8')).toBe('foreign');
+	expect(await fs.readdir(local(root))).toEqual([ROOT_MARKER_FILE_NAME]);
+	expect(await fs.readdir(local(profile))).toEqual([]);
+});
+
 it('rolls back the first marker and permits retry after a failed registry rename', async () => {
 	const { select } = fixture();
 	const { rename } = await import('node:fs/promises');
-	vi.mocked(rename).mockImplementationOnce((from, to) => fs.rename(local(String(from)), local(String(to))))
-		.mockRejectedValueOnce(new Error('Registry unavailable'));
+	vi.mocked(rename).mockRejectedValueOnce(new Error('Registry unavailable'));
 	expect(await select()).toBeNull();
 	expect(await fs.readdir(local(root))).toEqual([]);
 	expect(await fs.readdir(local(profile))).toEqual([]);
@@ -123,14 +148,17 @@ it('removes a partially written temporary marker and permits retry', async () =>
 });
 
 it('resolves only verified stopped roots for the matching account', async () => {
-	const { select, input } = fixture();
+	const { select, input, providers } = fixture();
 	await select();
 	const restarted = new WindowsRoots(profile, {
 		choose: async () => undefined, review: async () => false, failed: async () => {},
-	}, async () => []);
+	}, async () => providers);
 	const lookup = () => restarted.revokedRoots(input.serverOrigin, input.accountId, () => true);
 	expect(await lookup()).toEqual([{ spaceId: 7, root }]);
 	await expect(restarted.revokedRoots(input.serverOrigin, 12, () => true)).rejects.toThrow();
+	providers.push(root);
+	expect(await lookup()).toEqual([]);
+	providers.length = 0;
 	await fs.unlink(local(marker));
 	expect(await lookup()).toEqual([]);
 });
