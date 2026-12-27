@@ -1491,6 +1491,7 @@ Use the owner below for implementation contracts and the nearest `AGENTS.md` for
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
 - `crates/domains/meet` (`setjoin-meet`, #285) — F13 HTTP, RTC, LiveKit and supervised reconciliation. [Contract](crates/domains/meet/DOX.md).
 - `crates/domains/notes` (`setjoin-notes`, #999) — E03/V012 Notes notebooks, sections, pages, conflict copies, same-source search and `/api/notes/*` HTTP adapter; `feature.notes` defaults OFF. [Contract](crates/domains/notes/DOX.md).
+  - [E07 canvas layout](crates/domains/notes/DOX.md#freeform-canvas-e07-1111) validates object bounds, table spans and file printout references in memory.
   - [E11 OneNote import planning](crates/domains/notes/DOX.md#onenote-preflight-and-import-plan-e11-1114) covers permission checks, per-item losses and in-memory retries. A real parser, native parity (E12, #1149) and live server/SQL wiring remain pending.
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
