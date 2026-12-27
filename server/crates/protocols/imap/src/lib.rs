@@ -41,6 +41,7 @@ pub mod namespace_prefix_cap_guard;
 pub mod notify_event_guard;
 mod oauth;
 pub mod qresync_modseq_fence;
+pub mod qresync_param_cap_guard;
 pub mod qresync_plan;
 pub mod quota_move;
 pub mod quota_root_guard;
@@ -60,6 +61,7 @@ pub mod sort_thread;
 pub mod sort_thread_depth_cap;
 pub mod sort_thread_depth_guard;
 pub mod special_use_mapper;
+pub mod status_batch_cap_guard;
 pub mod thread_references_plan;
 mod tls;
 mod tracker {

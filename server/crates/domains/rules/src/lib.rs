@@ -27,6 +27,7 @@ pub mod mail_rule_conflict_lint;
 pub mod mailflow_loop_depth_guard;
 pub mod priority_reorder_guard;
 pub mod quarantine_action_guard;
+pub mod recipient_domain_cap_guard;
 pub mod recipient_expand_cap;
 pub mod recipient_expand_cap_guard;
 pub mod redirect_chain_cap_guard;
@@ -38,6 +39,7 @@ pub mod sender_domain_guard;
 pub mod sender_spoof_guard;
 pub mod sql;
 pub mod subject_prefix_guard;
+pub mod subject_regex_cost_guard;
 macro_rules! encode_or_rollback {
     ($json:expr) => {
         match $json {

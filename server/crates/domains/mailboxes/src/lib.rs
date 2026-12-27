@@ -10,6 +10,7 @@
 pub mod archive_mailbox_policy;
 pub mod archive_move_quota_guard;
 pub mod archive_quota_tier_guard;
+pub mod auto_archive_move_guard;
 pub mod auto_forward_gate;
 pub mod auto_forward_loop_guard;
 pub mod cutover_preflight;
@@ -59,6 +60,7 @@ pub mod recoverable_items_quota_guard;
 pub mod recoverable_quota_guard;
 pub mod recovery_deleted_items;
 pub mod retention_archive_move_guard;
+pub mod retention_tag_apply_guard;
 pub mod retention_tag_assign;
 pub mod retention_tag_guard;
 pub mod send_grant_revoke_fence;

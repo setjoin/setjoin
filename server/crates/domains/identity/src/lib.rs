@@ -23,6 +23,7 @@ pub async fn password_policy(exec: &AuthDb) -> Result<Value, StatementFailure> {
 }
 pub mod magic_link_token_guard;
 pub mod passkey_aaguid_allow_guard;
+pub mod passkey_challenge_ttl_guard;
 pub mod recovery_code_rotate_guard;
 pub mod sql;
 

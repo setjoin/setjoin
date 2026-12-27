@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod blob;
 pub mod blob_copy_quota_guard;
+pub mod blob_upload_rate_guard;
 pub mod connections;
 pub mod email_batch;
 pub mod email_changes;
@@ -10,6 +11,7 @@ pub mod email_query;
 pub mod email_query_budget_guard;
 pub mod email_set;
 pub mod email_set_batch_cap_guard;
+pub mod event_source_cap_guard;
 pub mod failure;
 pub mod http;
 pub mod http_blob;
