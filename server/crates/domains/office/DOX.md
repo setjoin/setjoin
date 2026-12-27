@@ -663,6 +663,21 @@ Both inverses require 0 < p < 1 and an absolute CDF residual at most 1e-9
 after scaling. Invalid domains, nonfinite results, singular densities and
 failed convergence return `#NUM!`. The module's unit tests exercise these
 checks in memory. Workbook evaluation and Drive saves are unchanged.
+## XLSX statistical verifier (X18 Stage A, #1092)
+
+[`xlsx_stat_tests_verify`](src/xlsx_stat_tests_verify.rs) independently computes
+`CONFIDENCE.NORM` and `CONFIDENCE.T` half-widths and `Z.TEST`, `T.TEST`,
+`F.TEST` and `CHISQ.TEST` probabilities. Callers supply numeric slices of up
+to 8,192 values each and integer sizes and selectors. The verifier runs in
+memory and leaves [worksheet evaluation](../../spreadsheet/DOX.md#x18-statistical-functions)
+unchanged.
+
+Stage A returns `#DIV/0!` for zero variance, fewer than two distribution
+degrees of freedom, unequal paired samples or zero expected counts.
+Independent samples may differ in length. Welch degrees retain their
+fractional part. Mismatched frequency arrays give `#N/A`. Negative expected
+counts, alpha outside (0, 1), non-finite inputs and exceeded limits give
+`#NUM!`. The module's unit tests cover reference values and these boundaries.
 
 ## Pinned XLSX handoff (#1067)
 
