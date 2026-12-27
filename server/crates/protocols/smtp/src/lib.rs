@@ -49,6 +49,7 @@ pub mod recipient_rcpt_rate_guard;
 mod reducer_reply;
 pub mod relay_hop_guard;
 pub mod requiretls_policy;
+pub mod requiretls_policy_guard;
 pub mod size_ext_param_guard;
 pub mod smime;
 pub mod smime_policy;

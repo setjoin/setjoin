@@ -7,6 +7,7 @@ pub mod dnsbl_query_budget_guard;
 pub mod header_forge_detect_guard;
 pub mod header_score_cap_guard;
 pub mod model;
+pub mod rbl_dnsbl_timeout_guard;
 pub mod received_hop_trust_guard;
 pub mod reputation_decay_cap_guard;
 pub mod spf_dmarc_weight_guard;

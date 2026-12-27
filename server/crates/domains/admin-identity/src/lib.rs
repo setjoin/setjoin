@@ -19,6 +19,7 @@ pub mod idv2_source;
 pub mod idv2_transitions;
 pub mod idv2_upgrade;
 pub mod idv2_writes;
+pub mod just_in_time_approval_guard;
 pub mod lifecycle;
 pub mod mfa_exemption_policy_guard;
 pub mod org_policies;

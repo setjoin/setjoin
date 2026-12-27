@@ -50,6 +50,7 @@ pub mod quota_root_guard;
 pub mod quota_root_policy_guard;
 pub mod quota_status_acl_guard;
 pub mod quota_tree_guard;
+pub mod special_use_flag_acl_guard;
 mod registry {
     pub use setjoin_threat::registry::*;
 }

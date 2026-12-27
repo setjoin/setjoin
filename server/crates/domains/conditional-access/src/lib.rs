@@ -9,6 +9,7 @@
 //! HTML-escaped, with the trailing newline of Go's `Encoder`.
 #![forbid(unsafe_code)]
 mod cmd;
+pub mod compliant_device_grace_guard;
 pub mod console;
 pub mod device_cert_pin_guard;
 pub mod device_trust_floor_guard;

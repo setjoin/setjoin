@@ -32,6 +32,7 @@ pub mod sql;
 pub mod submission;
 pub mod submission_rate_guard;
 pub mod sync_hub;
+pub mod thread_changes_cap_guard;
 pub mod vacation_response_guard;
 
 pub use email_batch::{email_batch, nudge_dismiss, read_paged, BatchOp, EmailBatch, Paged};
