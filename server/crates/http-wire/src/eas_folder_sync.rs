@@ -336,7 +336,7 @@ fn path<'a>(folders: &Hierarchy<'a>, mut id: &'a str) -> Result<Vec<&'a str>, Er
     Ok(seen)
 }
 
-fn hierarchy<'a>(folders: &[Folder<'a>], deleting: Option<&str>) -> Result<Hierarchy<'a>, Error> {
+fn hierarchy<'a>(folders: &[Folder<'a>], command: Command<'_>) -> Result<Hierarchy<'a>, Error> {
     if folders.len() > MAX_FOLDERS {
         return Err(Error::TooManyFolders);
     }
@@ -347,11 +347,26 @@ fn hierarchy<'a>(folders: &[Folder<'a>], deleting: Option<&str>) -> Result<Hiera
             return Err(Error::DuplicateId);
         }
     }
+    // Check the original paths before editing the index. A move or cascading
+    // delete of a user folder must not relocate or remove a system descendant.
+    // Renaming an ordinary ancestor leaves the path of IDs unchanged.
+    let displaced = match command {
+        Command::FolderDelete { server_id } => Some(server_id),
+        Command::FolderUpdate {
+            server_id,
+            parent_id,
+            ..
+        } => index
+            .get(server_id)
+            .filter(|folder| folder.parent_id != parent_id)
+            .map(|folder| folder.server_id),
+        _ => None,
+    };
     for folder in folders {
         let ancestors = path(&index, folder.server_id)?;
         // The path includes the folder itself and every parent up to the root.
         if is_protected_folder_type(folder.folder_type)
-            && deleting.is_some_and(|id| ancestors.contains(&id))
+            && displaced.is_some_and(|id| ancestors.contains(&id))
         {
             return Err(Error::ProtectedFolder);
         }
@@ -361,7 +376,7 @@ fn hierarchy<'a>(folders: &[Folder<'a>], deleting: Option<&str>) -> Result<Hiera
 
 /// Validate an entire server snapshot, including disconnected components.
 pub fn validate_hierarchy(folders: &[Folder<'_>]) -> Result<(), Error> {
-    hierarchy(folders, None).map(|_| ())
+    hierarchy(folders, Command::FolderSync).map(|_| ())
 }
 
 /// Only a validated command can emit a successful response. FolderSync
@@ -387,11 +402,7 @@ impl<'a> Request<'a> {
             return Err(Error::InvalidNextKey);
         }
         self.command.check_fields()?;
-        let deleting = match self.command {
-            Command::FolderDelete { server_id } => Some(server_id),
-            _ => None,
-        };
-        let mut index = hierarchy(folders, deleting)?;
+        let mut index = hierarchy(folders, self.command)?;
         match self.command {
             Command::FolderSync => {}
             Command::FolderCreate { parent_id, .. } => {
@@ -722,6 +733,30 @@ mod tests {
     }
 
     #[test]
+    fn full_and_incremental_sync_check_every_path_before_encoding() {
+        let ids: Vec<_> = (0..=MAX_DEPTH + 1).map(|i| i.to_string()).collect();
+        let mut chain: Vec<_> = ids
+            .iter()
+            .zip(ids.iter().skip(1))
+            .map(|(parent, id)| folder(id, parent))
+            .collect();
+        chain.reverse();
+        for request in [INITIAL, SYNC] {
+            let key = request.sync_key;
+            assert_eq!(request.validate(key, &chain), Err(Error::TooDeep));
+            assert!(request.validate(key, &chain[1..]).is_ok());
+            for (tail, error) in [
+                (folder("a", "b"), Error::Cycle),
+                (folder("a", "absent"), Error::ParentNotFound),
+                (folder("b", "0"), Error::DuplicateId),
+            ] {
+                let folders = [folder("valid", "0"), folder("b", "a"), tail];
+                assert_eq!(request.validate(key, &folders), Err(error));
+            }
+        }
+    }
+
+    #[test]
     fn caps_include_new_children_and_the_deepest_moved_leaf() {
         let ids: Vec<_> = (0..=MAX_FOLDERS).map(|i| i.to_string()).collect();
         let mut folders: Vec<_> = ids
@@ -785,6 +820,28 @@ mod tests {
             assert!(delete("user").validate(KEY, &folders).is_ok());
         }
         assert_eq!(Error::ProtectedFolder.status(), 3);
+    }
+
+    #[test]
+    fn protected_paths_cannot_be_moved_through_user_ancestors() {
+        let folders = [
+            Folder {
+                folder_type: 9,
+                ..folder("calendar", "parent")
+            },
+            folder("parent", "top"),
+            folder("top", "0"),
+            folder("other", "0"),
+        ];
+        for id in ["top", "parent", "calendar"] {
+            for request in [update(id, "other"), delete(id)] {
+                let bytes = request.encode().unwrap();
+                let decoded = Request::decode(&bytes).unwrap();
+                assert_eq!(decoded.validate(KEY, &folders), Err(Error::ProtectedFolder));
+            }
+        }
+        assert!(update("parent", "top").validate(KEY, &folders).is_ok());
+        assert!(update("other", "parent").validate(KEY, &folders).is_ok());
     }
 
     #[test]
