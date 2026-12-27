@@ -53,7 +53,7 @@ describe('JWT algorithm confusion protection (RFC 8725)', () => {
 			...report, jwt: 'private-token', kid: 'private-key', sub: 'private-subject', iss: 'private-issuer'
 		};
 		const enumerate = vi.fn(() => { throw new Error('private'); });
-		const input = new Proxy(extra, { get: read, ownKeys: enumerate });
+		const input = new Proxy<JwtAlgConfusionReport>(extra as JwtAlgConfusionReport, { get: read, ownKeys: enumerate });
 		const { container } = render(Panel, { props: { report: input } });
 		const region = screen.getByRole('region', { name: 'JWT algorithm confusion protection (RFC 8725)' });
 		expect(region).toHaveAttribute('lang', 'en');
