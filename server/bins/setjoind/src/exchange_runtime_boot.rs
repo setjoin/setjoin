@@ -1,22 +1,18 @@
-//! Optional library preflight for a dedicated TLS Exchange service host.
-//! The live runtime does not call this helper. It resolves protocol flags for
-//! the shared gateway without enforcing this helper's service requirements.
-//!
-//! An integrating caller must use `prepare` in place of the runtime flag override
-//! after TLS activation and certificate loading. On success with enabled flags
-//! it takes the HTTPS listener and clears the options' flags. The caller must
-//! serve that listener separately and keep Exchange off the plaintext gateway.
+//! Exchange startup after TLS activation and certificate loading. Enabled
+//! protocols and their service provider belong exclusively to the HTTPS copy.
 #![forbid(unsafe_code)]
 
 use std::env::VarError;
 use std::future::Future;
 use std::sync::Arc;
 
+use setjoin_admin_adapters::exchange_protocols_admin::{BackendHealth, Surface};
 use setjoin_authz::auth_authority::AuthAuthority;
 use setjoin_http_adapters::exchange_protocol_router::ProtocolSurfaceFlags;
 use setjoin_tls::Frontend;
 use tokio::net::TcpListener;
 
+use crate::exchange_protocols_admin_http::{self, HealthProbe};
 use crate::exchange_service_host::{ExchangeBackend, ServiceExchangeHostProvider};
 use crate::runtime::RuntimeOptions;
 use crate::{parse_exchange_protocols, ExchangeHostProvider, Gateway};
@@ -76,28 +72,46 @@ type BindAuthority =
 
 /// A provider alone cannot prove that its optional backend is present.
 /// Erase the concrete backend type only after capturing a real backend.
-pub struct ServiceBackend(BindAuthority);
+pub struct ServiceBackend {
+    bind: BindAuthority,
+    probe: Option<Arc<HealthProbe>>,
+}
 
 impl ServiceBackend {
     pub fn new<B: ExchangeBackend + 'static>(backend: Arc<B>) -> Self {
-        Self(Box::new(move |authority| {
-            Arc::new(ServiceExchangeHostProvider::new(
-                Some(authority),
-                Some(backend),
-            ))
-        }))
+        Self {
+            bind: Box::new(move |authority| {
+                Arc::new(ServiceExchangeHostProvider::new(
+                    Some(authority),
+                    Some(backend),
+                ))
+            }),
+            probe: None,
+        }
+    }
+
+    /// Read current, nonblocking evidence from the same backend as dispatch.
+    /// Return Unavailable for unbound surfaces or missing or stale observations.
+    pub fn with_health_probe<B: ExchangeBackend + 'static>(
+        backend: Arc<B>,
+        probe: fn(&B, Surface) -> BackendHealth,
+    ) -> Self {
+        let mut service = Self::new(backend.clone());
+        service.probe = Some(Arc::new(move |surface| probe(&backend, surface)));
+        service
     }
 }
 
 pub struct ExchangeRuntimeBoot {
     flags: ProtocolSurfaceFlags,
     provider: Arc<dyn ExchangeHostProvider>,
+    probe: Option<Arc<HealthProbe>>,
     listener: TcpListener,
     frontend: Arc<Frontend>,
 }
 
 impl ExchangeRuntimeBoot {
-    /// Resolve the environment once in place of the runtime's flag override.
+    /// Resolve the environment once before starting any listeners.
     /// An absent setting preserves explicit options, which default to all off.
     /// On refusal leave the sockets and options untouched.
     pub fn prepare(
@@ -105,7 +119,16 @@ impl ExchangeRuntimeBoot {
         frontend: Option<&Arc<Frontend>>,
         backend: Option<ServiceBackend>,
     ) -> Result<Option<Self>, String> {
-        let flags = resolve(std::env::var(PROTOCOLS), options.exchange_protocols)?;
+        Self::prepare_with_setting(options, frontend, backend, std::env::var(PROTOCOLS))
+    }
+
+    fn prepare_with_setting(
+        options: &mut RuntimeOptions,
+        frontend: Option<&Arc<Frontend>>,
+        backend: Option<ServiceBackend>,
+        setting: Result<String, VarError>,
+    ) -> Result<Option<Self>, String> {
+        let flags = resolve(setting, options.exchange_protocols)?;
         validate_gateway(
             flags,
             Wiring {
@@ -132,15 +155,24 @@ impl ExchangeRuntimeBoot {
         options.exchange_protocols = ProtocolSurfaceFlags::default();
         Ok(Some(Self {
             flags,
-            provider: (backend.0)(authority),
+            provider: (backend.bind)(authority),
+            probe: backend.probe,
             listener,
             frontend: frontend.clone(),
         }))
     }
 
+    pub(crate) fn bind_report(&self, routes: &mut crate::RouteTable) {
+        if let Some(probe) = &self.probe {
+            exchange_protocols_admin_http::bind_probe(routes, self.flags, Arc::downgrade(probe));
+        }
+    }
+
     /// Configure only the TLS copy. A forwarded scheme on the plaintext
     /// gateway must never make Exchange available on that listener.
     pub async fn serve_until(self, gateway: Gateway, shutdown: impl Future<Output = ()>) {
+        // The shared route table must not keep a stopped service healthy.
+        let _probe = self.probe;
         gateway
             .with_exchange_protocols(self.flags)
             .with_exchange_host_provider(self.provider)
@@ -161,16 +193,119 @@ mod tests {
         backend: true,
     };
 
-    #[test]
-    fn absent_by_default_requires_no_services_or_tls() {
-        let flags = resolve(Err(VarError::NotPresent), ProtocolSurfaceFlags::default()).unwrap();
-        assert_eq!(flags, ProtocolSurfaceFlags::default());
-        assert_eq!(validate_gateway(flags, Wiring::default()), Ok(()));
-        assert_eq!(validate_gateway(flags, READY), Ok(()));
+    fn http_options() -> RuntimeOptions {
+        RuntimeOptions::new(
+            setjoin_boot::Subsystems {
+                http: true,
+                ..setjoin_boot::Subsystems::NONE
+            },
+            crate::activation::Activated::default(),
+            crate::activation::SdNotify::from_socket(None),
+            tokio_util::sync::CancellationToken::new(),
+            Arc::new(setjoin_boot::BootPosture::bare()),
+        )
+    }
+
+    #[tokio::test]
+    async fn absent_by_default_requires_no_services_or_tls() {
+        let mut options = http_options();
+        let off = |options: &mut RuntimeOptions| {
+            ExchangeRuntimeBoot::prepare_with_setting(
+                options,
+                None,
+                None,
+                Err(VarError::NotPresent),
+            )
+        };
+        assert!(off(&mut options).unwrap().is_none());
+        assert_eq!(options.exchange_protocols, ProtocolSurfaceFlags::default());
+
+        // Existing HTTPS stays with the ordinary gateway.
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        options.activated.https = Some(listener);
+        assert!(off(&mut options).unwrap().is_none());
+        assert_eq!(options.activated.https.unwrap().local_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
+    async fn live_startup_cancels_before_serving_exchange_on_plain_http() {
+        use crate::configuration::{Runtime, Settings};
+        let settings = Settings::load_ordered(&[]).unwrap();
+        let config = Arc::new(Runtime::new_ordered(Vec::new(), settings).unwrap());
+        let mut options = http_options();
+        let stop = options.shutdown.clone();
+        options.exchange_protocols.ews = true;
+        options.activated.http = Some(
+            TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(crate::runtime::run_with_options(config, options)),
+        )
+        .await
+        .expect("startup must refuse plaintext Exchange")
+        .unwrap_err();
+        assert!(
+            error.contains(PROTOCOLS) && error.contains("HTTPS"),
+            "{error}"
+        );
+        assert!(stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn enabled_boot_refuses_missing_tls_authority_and_concrete_backend() {
+        use setjoin_authz::auth_authority::RemoteAuthAuthority;
+        let mut options = http_options();
+        options.exchange_protocols.ews = true;
+        let refused =
+            |options: &mut RuntimeOptions, frontend: Option<&Arc<Frontend>>, reason: &str| {
+                let result = ExchangeRuntimeBoot::prepare_with_setting(
+                    options,
+                    frontend,
+                    None,
+                    Err(VarError::NotPresent),
+                );
+                assert!(matches!(result, Err(message) if message.contains(reason)));
+                assert!(options.exchange_protocols.ews);
+            };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        options.activated.https = Some(listener);
+        refused(&mut options, None, "TLS frontend");
+
+        setjoin_tls::install_default_provider();
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("TLS_CERT"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.path().join("TLS_KEY"), pair.signing_key.serialize_pem()).unwrap();
+        let frontend = Frontend::from_env(&|name| match name {
+            "TLS_CERT" | "TLS_KEY" => Some(dir.path().join(name).display().to_string()),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        refused(&mut options, Some(&frontend), "auth authority");
+        let authority =
+            Arc::new(RemoteAuthAuthority::new("https://auth.invalid", None, "", None).unwrap());
+        options.auth_authority = Some(authority.clone());
+        options.exchange_host_provider = Some(Arc::new(crate::AuthAuthorityProtocolHost::new(
+            Some(authority),
+        )));
+        refused(&mut options, Some(&frontend), "service backend");
+        assert_eq!(options.activated.https.unwrap().local_addr().unwrap(), addr);
     }
 
     #[test]
     fn explicit_options_survive_absence_but_never_bypass_checks() {
+        let default = resolve(Err(VarError::NotPresent), ProtocolSurfaceFlags::default()).unwrap();
+        assert_eq!(validate_gateway(default, Wiring::default()), Ok(()));
         let options = ProtocolSurfaceFlags {
             ews: true,
             ..Default::default()
