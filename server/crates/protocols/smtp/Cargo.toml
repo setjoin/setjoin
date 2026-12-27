@@ -65,5 +65,8 @@ name = "suite_misc"
 path = "tests/suite_misc.rs"
 
 [[test]]
+name = "smtp_relay_guards_e2e"
+path = "tests/smtp_relay_guards_e2e.rs"
+
 name = "runtime_guard_chain_e2e"
 path = "tests/runtime_guard_chain_e2e.rs"
