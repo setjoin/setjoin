@@ -1088,6 +1088,23 @@ The guard performs no conversion, decryption, activation or writes.
 Run `cargo test --locked -p setjoin-office --lib xlsx_exchange` in `server/`
 for synthetic cases. Native Excel LTSC 2024 comparison remains pending.
 
+## XLSX round trip (C01 Stage A, #994)
+
+[`xlsx_roundtrip::prepare`](src/xlsx_roundtrip.rs) checks a batch of 1–32
+changes against the host's tenant, account and document epoch and the
+[pinned launch](#pinned-xlsx-handoff-1067) for the actor, space, file and
+base version. Targets use stable sheet IDs. Insert and move destinations
+are zero-based positions. Insert and copy allocate the highest ID plus one.
+Structural checks compare the active ID, ordered tabs, typed cells, styles,
+formulas and scoped names. The handoff also checks the date system on reopen.
+
+Only the complete batch yields `Prepared`. Keep the original on any refusal,
+including names outside the [static profile](../../spreadsheet/src/named_range_guard.rs),
+tables, pivots, charts, annotations, validation rules, conditional formats
+and array formulas or spills. No I/O or runtime wiring. The [synthetic tests](src/xlsx_roundtrip/tests.rs)
+expect a second editor's change from 7 to 11 to leave the copy at 7 and
+raise Cover!A1 from 23 to 27. Native Excel LTSC 2024 comparison remains pending.
+
 ## Pinned XLSX handoff (#1067)
 
 [`xlsx_handoff`](src/xlsx_handoff.rs) is a library entry point for the

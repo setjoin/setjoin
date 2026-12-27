@@ -83,6 +83,7 @@ pub mod xlsx_pivot_chart_bind;
 pub mod xlsx_pivot_refresh;
 pub mod xlsx_print_area;
 pub mod xlsx_rand_sequence;
+pub mod xlsx_roundtrip;
 pub mod xlsx_scale_limits;
 pub mod xlsx_spill_recovery;
 pub mod xlsx_stat_cont_verify;

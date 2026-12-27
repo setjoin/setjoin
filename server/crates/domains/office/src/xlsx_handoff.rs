@@ -11,7 +11,7 @@ use std::io::Cursor;
 use zip::ZipArchive;
 
 pub const CONTENT_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
-const LIMITS: Limits = Limits {
+pub(super) const LIMITS: Limits = Limits {
     max_package_bytes: 4 * 1024 * 1024,
     max_entries: 128,
     max_part_bytes: 4 * 1024 * 1024,
@@ -193,6 +193,7 @@ fn checked_bytes(book: &mut Workbook, sheets: &Value) -> Result<Vec<u8>, Refusal
     let mut styles = std::collections::BTreeSet::new();
     // Both models have now undergone independent full calculations.
     if identity(&reopened) != *sheets
+        || book.date1904() != reopened.date1904()
         || book.active_sheet_index() != reopened.active_sheet_index()
         || book.all_defined_names()? != reopened.all_defined_names()?
         || book
