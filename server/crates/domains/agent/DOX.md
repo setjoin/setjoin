@@ -93,6 +93,16 @@ Successful admissions charge both rolling budgets. Revoking an installation
 preserves its tenant charges. The tenant kill switch clears the allowlist.
 Restore authority and unexpired charges after state loss or fail closed.
 The module's unit tests cover these decisions without storage or transport.
+## Monthly report resume (I02 Stage A, #1185)
+
+The [checkpoint verifier](src/monthly_report_resume.rs) runs in memory with
+no runtime wiring. Restore only trusted checkpoints. Supply the authenticated
+tenant, YYYYMM and current snapshot SHA-256 on every resume and commit.
+The verifier checks the sum of signed integer minor units against the approved
+total before accepting a PDF digest. Retain the draft store across retries.
+The full report key identifies one draft, and a conflicting PDF or total
+leaves the existing draft untouched. The caller owns persistence. Rendering
+and mail delivery are outside this module.
 
 ## Grant review evidence
 
