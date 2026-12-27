@@ -18,6 +18,7 @@ pub mod guest_invite_rate_cap_guard;
 pub mod guest_mailbox_isolation_guard;
 pub mod guest_reverify_cadence_guard;
 pub mod guest_session_idle_cap_guard;
+pub mod guest_session_lifetime_cap_guard;
 pub mod guest_session_scope_guard;
 pub mod guest_sponsor_transfer_guard;
 pub mod guest_teams_share_cap_guard;

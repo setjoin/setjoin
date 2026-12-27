@@ -19,6 +19,7 @@ pub mod inline_image_svg_guard;
 pub mod journal_envelope;
 mod media;
 pub mod mime_boundary_nesting_guard;
+pub mod mime_encoded_word_depth_guard;
 pub mod mime_encoded_word_len_guard;
 pub mod mime_filename_spoof_ext_guard;
 pub mod mime_rtf_winmail_cap_guard;

@@ -17,6 +17,7 @@ pub mod compliance_audit_export_sign_guard;
 pub mod compliance_dlp_override_audit_guard;
 pub mod compliance_journal_encrypt_guard;
 pub mod compliance_retention_lock_pin_guard;
+pub mod compliance_supervision_sample_guard;
 pub mod content;
 pub mod custodian_bundle;
 pub mod custodian_hold_matrix;

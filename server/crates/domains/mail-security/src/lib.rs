@@ -43,6 +43,7 @@ pub mod dmarc;
 pub mod dmarc_align_policy_guard;
 pub mod dmarc_aspf_adkim_mode_guard;
 pub mod dmarc_forensic_redact_guard;
+pub mod dmarc_pct_enforcement_floor_guard;
 pub mod dmarc_pct_enforcement_guard;
 pub mod dmarc_report_quota;
 pub mod dmarc_rua_parser;
