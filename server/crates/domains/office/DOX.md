@@ -204,6 +204,20 @@ no blank labels or control characters). The module tests cover conflicts, exits,
 reserved keys and label boundaries. Browser focus and screen-reader integration
 remain pending.
 
+## Office.js host capabilities (I07 Stage A, #1124)
+
+[`office_js_caps::inspect`](src/office_js_caps.rs) compares a decoded original
+with a trusted Word, Excel, PowerPoint or Outlook build profile. Numeric minima
+apply to host and requirement versions. Only an exact build and a full match
+allow approval. Partial reviews list matched entries and individual gaps.
+
+The shell pins the original ID, HTTPS source, version and digest, supplies live
+tenant, account, generation and exact grants, and advances the generation on
+replacement or authority changes. Refresh on disable, revocation or uninstall
+to close all handles. Recheck before reads and event delivery.
+[Synthetic tests](src/office_js_caps/tests.rs) exercise the in-memory guard.
+No plugin runs or substitutes for the original. Desktop parity remains unverified.
+
 ## Offline recovery (#1065)
 
 [`offline::OfflineCopy`](src/offline.rs) models one document in memory.
