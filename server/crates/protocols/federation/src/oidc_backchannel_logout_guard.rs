@@ -993,7 +993,10 @@ mod tests {
         };
         assert_eq!(g.consume(&user, &live, &jwt, 100), Err(Denied));
         // Duplicate remains denied throughout its lifetime across clients/generations.
-        assert_eq!(consume(&mut g, PRIMARY, claims(PRIMARY, "same"), 209), Err(Denied));
+        assert_eq!(
+            consume(&mut g, PRIMARY, claims(PRIMARY, "same"), 209),
+            Err(Denied)
+        );
         assert_eq!(g.provider.authorizations.get(), 1);
     }
 
