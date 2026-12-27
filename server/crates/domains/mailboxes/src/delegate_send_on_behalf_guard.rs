@@ -157,6 +157,26 @@ impl DelegateSendOnBehalfGuard {
         })
     }
 
+    /// Record trusted lifecycle evidence without live principals or a clock.
+    /// Verifies the full binding first; hold takes precedence over revocation.
+    pub fn observe(&mut self, live: &Snapshot<'_>) -> Result<(), Denial> {
+        if live.binding != self.binding {
+            return Err(Denial::Forbidden);
+        }
+        if let Some(reason) = self.terminal {
+            return Err(reason);
+        }
+        if matches!(live.hold, Some(Hold::Litigation | Hold::Discovery)) {
+            self.terminal = Some(Denial::MailboxHold);
+            return Err(Denial::MailboxHold);
+        }
+        if live.revoked == Some(true) {
+            self.terminal = Some(Denial::Revoked);
+            return Err(Denial::Revoked);
+        }
+        Ok(())
+    }
+
     /// Preflight a fresh generation. Returns the exclusive Unix expiry for
     /// the reducer. An admin needs live reach over an ownerless mailbox.
     pub fn grant(
@@ -167,6 +187,7 @@ impl DelegateSendOnBehalfGuard {
         now: i64,
         ttl_secs: i64,
     ) -> Result<i64, Denial> {
+        self.observe(live)?;
         let session = Session::from(user);
         let mailbox = self.binding.mailbox;
         let tenant = mailbox.tenant_id;
@@ -248,6 +269,7 @@ impl DelegateSendOnBehalfGuard {
     }
 
     fn send(&mut self, session: Session, live: &Snapshot<'_>, now: i64) -> Result<(), Denial> {
+        self.observe(live)?;
         session.require_direct_user(self.binding.mailbox.tenant_id)?;
         if session.actor != self.binding.delegate_user_id {
             return Err(Denial::Forbidden);
@@ -266,22 +288,9 @@ impl DelegateSendOnBehalfGuard {
     }
 
     fn check(&mut self, live: &Snapshot<'_>, now: i64) -> Result<Policy, Denial> {
-        if live.binding != self.binding {
-            return Err(Denial::Forbidden);
-        }
         // Only the binding qualifies terminal evidence. A bad clock, missing
         // directory row or unreadable policy must never lose the first fence.
-        if let Some(reason) = self.terminal {
-            return Err(reason);
-        }
-        if live.revoked == Some(true) {
-            self.terminal = Some(Denial::Revoked);
-            return Err(Denial::Revoked);
-        }
-        if matches!(live.hold, Some(Hold::Litigation | Hold::Discovery)) {
-            self.terminal = Some(Denial::MailboxHold);
-            return Err(Denial::MailboxHold);
-        }
+        self.observe(live)?;
         if !(0..=MAX_TIME).contains(&now) {
             return Err(Denial::InvalidTime);
         }
@@ -475,8 +484,7 @@ mod tests {
             Err(Forbidden)
         );
         let mut guard = issued();
-        let mut revoked = snapshot(&[]);
-        revoked.revoked = Some(true);
+        let non_terminal = snapshot(&[b]);
         for bad in [
             owner,
             Session {
@@ -504,9 +512,13 @@ mod tests {
                 ..delegate
             },
         ] {
-            assert_eq!(guard.send(bad, &revoked, -1), Err(Forbidden));
+            assert_eq!(guard.send(bad, &non_terminal, -1), Err(Forbidden));
         }
         assert_eq!(guard.send(delegate, &snapshot(&[b]), 10), Ok(()));
+        let mut revoked = snapshot(&[]);
+        revoked.revoked = Some(true);
+        assert_eq!(guard.send(owner, &revoked, -1), Err(Revoked));
+        assert_eq!(guard.send(delegate, &snapshot(&[b]), 10), Err(Revoked));
     }
 
     #[test]
@@ -868,7 +880,8 @@ mod tests {
             (Some(true), None, Revoked),
             (None, Some(Hold::Litigation), MailboxHold),
             (None, Some(Hold::Discovery), MailboxHold),
-            (Some(true), Some(Hold::Litigation), Revoked),
+            (Some(true), Some(Hold::Litigation), MailboxHold),
+            (Some(true), Some(Hold::Discovery), MailboxHold),
         ] {
             let terminal = Snapshot {
                 binding: b,

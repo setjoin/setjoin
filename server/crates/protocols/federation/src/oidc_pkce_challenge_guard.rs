@@ -200,10 +200,9 @@ impl<P: PkceProvider> OidcPkceChallengeGuard<P> {
         })
     }
 
-    fn key(&self, user: &P::User, binding: &Binding<'_>) -> Result<Key<P::Output>, Denial> {
+    fn binding_key(&self, binding: &Binding<'_>) -> Result<Key<P::Output>, Denial> {
         if binding.tenant_id != self.tenant_id
             || binding.generation == Generation(0)
-            || !self.provider.require_direct_user(user, binding)
             || !visible(binding.client_id, MAX_CLIENT_BYTES)
             || !visible(binding.auth_code_id, MAX_CODE_BYTES)
         {
@@ -221,6 +220,41 @@ impl<P: PkceProvider> OidcPkceChallengeGuard<P> {
             client,
             code,
         })
+    }
+
+    fn key(&self, user: &P::User, binding: &Binding<'_>) -> Result<Key<P::Output>, Denial> {
+        let key = self.binding_key(binding)?;
+        if !self.provider.require_direct_user(user, binding) {
+            return Err(Denial::InvalidBinding);
+        }
+        Ok(key)
+    }
+
+    /// Record authoritative revocation/consumption/replay evidence without a
+    /// live principal or clock. Full binding is verified before latch access.
+    pub fn observe(&mut self, live: &LiveCode<'_>) -> Result<(), Denial> {
+        let key = self.binding_key(&live.binding)?;
+        let Some(grant) = self
+            .grants
+            .iter_mut()
+            .find(|grant| grant.key.code == key.code)
+        else {
+            return Ok(());
+        };
+        if grant.key.client != key.client
+            || grant.key.owner != key.owner
+            || grant.key.generation != key.generation
+        {
+            return Err(Denial::InvalidBinding);
+        }
+        if let Some(reason) = grant.terminal {
+            return Err(reason.denial());
+        }
+        if let Some(reason) = live.terminal {
+            grant.terminal = Some(reason);
+            return Err(reason.denial());
+        }
+        Ok(())
     }
 
     pub fn bind(
@@ -278,8 +312,9 @@ impl<P: PkceProvider> OidcPkceChallengeGuard<P> {
         code_verifier: Option<&str>,
         now: i64,
     ) -> Result<(), Denial> {
+        self.observe(live)?;
         let key = self.key(user, &live.binding)?;
-        let grant = Grant::observe(&mut self.grants, &key, live.terminal, now)?
+        let grant = Grant::observe(&mut self.grants, &key, None, now)?
             .ok_or(Denial::InvalidBinding)?;
         let verifier = code_verifier
             .filter(|v| valid_verifier(v))
@@ -515,14 +550,22 @@ mod tests {
                     binding,
                     terminal: Some(Terminal::Revoked),
                 };
-                assert_eq!(
-                    guard.redeem(&user, &wrong, None, -1),
-                    Err(Denial::InvalidBinding)
-                );
+                let expected_err = if binding.owner == b.owner
+                    && binding.generation == b.generation
+                    && binding.tenant_id == b.tenant_id
+                    && binding.client_id == b.client_id
+                    && binding.auth_code_id == b.auth_code_id
+                {
+                    expected.map_or(Denial::Revoked, Terminal::denial)
+                } else {
+                    Denial::InvalidBinding
+                };
+                assert_eq!(guard.redeem(&user, &wrong, None, -1), Err(expected_err));
             }
-            assert_eq!(guard.grants[0].terminal, expected);
-            if expected.is_none() {
-                guard.redeem(&USER, &live(), Some(VERIFIER), 10).unwrap();
+            if let Some(reason) = expected {
+                assert_eq!(guard.grants[0].terminal, Some(reason));
+            } else {
+                assert_eq!(guard.grants[0].terminal, Some(Terminal::Revoked));
             }
         }
     }

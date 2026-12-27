@@ -75,6 +75,14 @@ impl From<&UserPrincipal> for Actor {
     }
 }
 
+/// Independently resolved LDAP bind identity for out-of-band revocation.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Binding {
+    pub tenant_id: i64,
+    pub user_id: i64,
+    pub generation: setjoin_authz::Generation,
+}
+
 pub struct ControlAllowlistGuard {
     tenant_id: i64,
     user_id: i64,
@@ -103,6 +111,24 @@ impl ControlAllowlistGuard {
             generation: actor.generation,
             revoked: false,
         })
+    }
+
+    /// Record an out-of-band revocation event without a live principal.
+    /// Binding is verified before reading or writing the terminal latch.
+    pub fn observe(&mut self, binding: Binding, status: BindStatus) -> Result<(), LdapResultCode> {
+        if binding.tenant_id != self.tenant_id
+            || binding.user_id != self.user_id
+            || binding.generation.0 != self.generation
+        {
+            return Err(InsufficentAccessRights);
+        }
+        if status == BindStatus::Revoked {
+            self.revoked = true;
+        }
+        if self.revoked {
+            return Err(InsufficentAccessRights);
+        }
+        Ok(())
     }
 
     /// Pass every control in wire order. An empty slice means the field was
