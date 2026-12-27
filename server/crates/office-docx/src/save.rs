@@ -41,6 +41,7 @@ pub(crate) fn rewrite_part(
             .map_err(|error| SaveError::Package(format!("copy archive comment: {error}")))?;
     }
     // Count the replacement instead of the old part, even when it compresses well.
+    let limit = limits.max_total_uncompressed_bytes as u64;
     let mut total = replacement.len() as u64;
     for index in 0..source.len() {
         let file = source
@@ -60,16 +61,21 @@ pub(crate) fn rewrite_part(
                 .write_all(replacement)
                 .map_err(|error| SaveError::Package(format!("write {part}: {error}")))?;
         } else {
-            total = total.saturating_add(file.size());
+            total = total
+                .checked_add(file.size())
+                .ok_or(SaveError::TotalUncompressedTooLarge {
+                    bytes: u64::MAX,
+                    limit,
+                })?;
             writer
                 .raw_copy_file(file)
                 .map_err(|error| SaveError::Package(format!("copy entry {name}: {error}")))?;
         }
     }
-    if total > limits.max_total_uncompressed_bytes as u64 {
+    if total > limit {
         return Err(SaveError::TotalUncompressedTooLarge {
             bytes: total,
-            limit: limits.max_total_uncompressed_bytes as u64,
+            limit,
         });
     }
     let cursor = writer
@@ -123,4 +129,41 @@ pub(crate) fn save_as_new_file(
         });
     }
     Ok(bytes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn rejects_zip64_total_overflow_at_max_limit() {
+        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default();
+        writer.start_file(DOCUMENT_PART, options).expect("document");
+        let other = "word/media/image.png";
+        writer
+            .start_file(other, options.large_file(true))
+            .expect("ZIP64 entry");
+        let mut original = writer.finish().expect("finish ZIP").into_inner();
+
+        // The last filename is in the central directory. The ZIP64 extra field
+        // starts with its ID and length, then the declared uncompressed size.
+        let extra = original
+            .windows(other.len())
+            .rposition(|w| w == other.as_bytes())
+            .expect("central entry")
+            + other.len();
+        assert_eq!(&original[extra..extra + 2], &[1, 0]);
+        original[extra + 4..extra + 12].copy_from_slice(&u64::MAX.to_le_bytes());
+
+        let limits = Limits {
+            max_total_uncompressed_bytes: usize::MAX,
+            ..Limits::default()
+        };
+        assert!(matches!(
+            rewrite_package(&original, b"x", &limits),
+            Err(SaveError::TotalUncompressedTooLarge { .. })
+        ));
+    }
 }

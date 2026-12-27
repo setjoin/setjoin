@@ -300,6 +300,7 @@ pub enum SaveError {
     /// The rendered `word/document.xml` would exceed the configured limit.
     DocumentTooLarge { bytes: usize, limit: usize },
     /// The replacement and unchanged entries together exceed the reopen limit.
+    /// `bytes` is capped at `u64::MAX` if the sum overflows.
     TotalUncompressedTooLarge { bytes: u64, limit: u64 },
     /// The produced ZIP would exceed the configured package limit.
     PackageTooLarge { bytes: usize, limit: usize },
@@ -324,6 +325,9 @@ impl fmt::Display for SaveError {
                     f,
                     "rendered word/document.xml is {bytes} bytes, limit is {limit}"
                 )
+            }
+            Self::TotalUncompressedTooLarge { bytes, limit } if bytes == limit => {
+                write!(f, "uncompressed DOCX size overflows the {limit}-byte limit")
             }
             Self::TotalUncompressedTooLarge { bytes, limit } => {
                 write!(f, "uncompressed DOCX size {bytes} exceeds limit {limit}")
