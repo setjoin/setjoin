@@ -114,7 +114,8 @@ export class NotesStore {
 					this.problem = t('notes.obsolete');
 					return;
 				}
-				if (e.status < 500) {
+				if (e.status >= 300 && e.status < 500
+					&& e.status !== 408 && e.status !== 429 && !e.problem.retryable) {
 					this.problem = t('notes.failed');
 					return;
 				}

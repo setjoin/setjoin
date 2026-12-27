@@ -395,7 +395,7 @@
 			pendingNote = undefined;
 		} catch (error) {
 			if (!current()) return;
-			if (error instanceof EdgeProblemError && error.status < 500
+			if (error instanceof EdgeProblemError && error.status >= 300 && error.status < 500
 				&& error.status !== 408 && error.status !== 429 && !error.problem.retryable) {
 				pendingNote = undefined;
 				showToast(t('notes.failed'), { variant: 'danger' });

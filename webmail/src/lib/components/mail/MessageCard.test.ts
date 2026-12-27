@@ -99,11 +99,15 @@ describe('Mail to Notes', () => {
 		expect(fromMail).toHaveBeenCalledTimes(1);
 	});
 
-	it('retries an unknown write with the original key and request only on demand', async () => {
-		fromMail.mockRejectedValueOnce(new TypeError('connection closed')).mockResolvedValue({ pageId });
+	it.each([
+		new TypeError('connection closed'),
+		toEdgeProblemError(null, new Response(null, { status: 201 }))
+	])('retries an unknown write with the original key and request only on demand after %s', async error => {
+		fromMail.mockRejectedValueOnce(error).mockResolvedValue({ pageId });
 		await openNote();
 		const retry = await screen.findByRole('button', { name: 'Retry' });
 		expect(fromMail).toHaveBeenCalledTimes(1);
+		expect(page).not.toHaveBeenCalled();
 		const key = notesApi.mock.calls[0][1];
 		expect(key).toBeTruthy();
 		await fireEvent.click(retry);
